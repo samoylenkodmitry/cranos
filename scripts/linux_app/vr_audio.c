@@ -84,6 +84,37 @@ static int configure_capture(snd_pcm_t *pcm) {
     return snd_pcm_prepare(pcm);
 }
 
+static snd_pcm_t *open_capture(const char *device, int *err) {
+    snd_pcm_t *pcm = NULL;
+    *err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_CAPTURE, 0);
+    if (*err >= 0) *err = configure_capture(pcm);
+    if (*err >= 0) return pcm;
+    if (pcm) snd_pcm_close(pcm);
+    return NULL;
+}
+
+/*
+ * Nothing starts this program again, so an error must not end it. ALSA
+ * reports EIO after 100 ms without progress, for example when a virtual CPU
+ * stood still. The stream runs on in that case and rejects a bare prepare.
+ */
+static int restart_capture(snd_pcm_t *pcm) {
+    snd_pcm_drop(pcm);
+    return snd_pcm_prepare(pcm);
+}
+
+/* Wait 10 ms after the second failure in a row, then twice as long each time, up to one second. */
+static void pause_after(unsigned failures) {
+    if (failures > 1 && !g_stop) usleep(failures > 8 ? 1000000 : 10000u << (failures - 2));
+}
+
+static int send_period(int sock, const struct sockaddr_un *dst, const void *pcm, size_t bytes) {
+    if (sendto(sock, pcm, bytes, MSG_DONTWAIT, (const struct sockaddr *)dst, sizeof(*dst)) >= 0) return 0;
+    int e = errno;
+    // A missing or slow receiver loses this period.
+    return e == ENOENT || e == EAGAIN || e == EWOULDBLOCK || e == ECONNREFUSED || e == EINTR ? 0 : -1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) {
         fprintf(stderr, "usage: %s <unix-dgram-socket|--speakers> [alsa-device]\n", argv[0]);
@@ -114,68 +145,36 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    snd_pcm_t *pcm = NULL;
-    int err = snd_pcm_open(&pcm, alsa_dev, SND_PCM_STREAM_CAPTURE, 0);
-    if (err < 0) {
-        fprintf(stderr, "vr_audio: snd_pcm_open(%s): %s\n", alsa_dev, snd_strerror(err));
-        if (sock >= 0) close(sock);
-        return 1;
-    }
-    err = configure_capture(pcm);
-    if (err < 0) {
-        fprintf(stderr, "vr_audio: configure_capture(%s): %s\n", alsa_dev, snd_strerror(err));
-        snd_pcm_close(pcm);
-        if (sock >= 0) close(sock);
-        return 1;
-    }
-
     static _Alignas(4096) int16_t buf[4096 / sizeof(int16_t)];
+    snd_pcm_t *pcm = NULL;
+    unsigned failures = 0;
     while (!g_stop) {
-        snd_pcm_sframes_t frames = snd_pcm_readi(pcm, buf, AUDIO_PERIOD_FRAMES);
-        if (frames == -EPIPE) {
-            if (snd_pcm_prepare(pcm) < 0) break;
-            continue;
-        }
-        if (frames == -ESTRPIPE) {
-            while ((err = snd_pcm_resume(pcm)) == -EAGAIN && !g_stop) {
-                usleep(10000);
-            }
-            if (err < 0 && snd_pcm_prepare(pcm) < 0) break;
-            continue;
-        }
-        if (frames == -EINTR) {
-            continue;
-        }
+        int err = 0;
+        if (!pcm) pcm = open_capture(alsa_dev, &err);
+        snd_pcm_sframes_t frames = pcm ? snd_pcm_readi(pcm, buf, AUDIO_PERIOD_FRAMES) : err;
+        if (frames == 0 || frames == -EINTR) continue;
         if (frames < 0) {
-            fprintf(stderr, "vr_audio: snd_pcm_readi: %s\n", snd_strerror((int)frames));
-            break;
-        }
-        if (frames == 0) {
-            continue;
-        }
-        size_t bytes = (size_t)frames * AUDIO_BYTES_PER_FRAME;
-        if (speakers) {
-            // One resident writable guest page. A full queue drops this period
-            // to bound latency. Capture must keep pace with Linux playback.
-            if (submit_period((unsigned char *)buf, bytes) < 0) {
-                fprintf(stderr, "vr_audio: speaker service unavailable\n");
+            if (++failures == 2)
+                fprintf(stderr, "vr_audio: capture from %s: %s\n", alsa_dev, snd_strerror((int)frames));
+            if (pcm && (failures > 1 || restart_capture(pcm) < 0)) {
                 snd_pcm_close(pcm);
-                return 1;
+                pcm = NULL;
             }
+            pause_after(failures);
             continue;
         }
-        ssize_t sent = sendto(
-            sock, buf, bytes, MSG_DONTWAIT, (const struct sockaddr *)&dst, sizeof(dst));
-        if (sent < 0) {
-            int e = errno;
-            if (e != ENOENT && e != EAGAIN && e != EWOULDBLOCK && e != ECONNREFUSED && e != EINTR) {
-                fprintf(stderr, "vr_audio: sendto: %s\n", strerror(e));
-                break;
-            }
+        // One resident writable guest page. A full queue drops this period
+        // to bound latency. Capture must keep pace with Linux playback.
+        size_t bytes = (size_t)frames * AUDIO_BYTES_PER_FRAME;
+        if ((speakers ? submit_period((unsigned char *)buf, bytes) : send_period(sock, &dst, buf, bytes)) == 0) {
+            failures = 0;
+            continue;
         }
+        if (++failures == 2) fprintf(stderr, "vr_audio: the receiver rejects the sound\n");
+        pause_after(failures);
     }
 
-    snd_pcm_close(pcm);
+    if (pcm) snd_pcm_close(pcm);
     if (sock >= 0) close(sock);
     return 0;
 }

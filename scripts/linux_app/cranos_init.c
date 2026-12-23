@@ -1,18 +1,21 @@
 /*
- * Minimal compiled native guest hot-path launcher (`/mnt/cranos_init`) for CranOS (#252 Phase 1).
+ * Minimal compiled native guest hot-path launcher (`/mnt/cranos_init`) for CranOS (#252).
  *
  * Replaces multi-process bash startup (`launch.sh` + `session.sh`) on the warm `base:{image}`
- * restore hot path for shared Zygote hosts and dedicated X11 apps:
- * - Decides eligibility BEFORE starting VFS, mounting anything, or touching `/tmp/home`,
- *   falling back immediately to `/usr/bin/bash /mnt/launch.sh <prog>` for Wine, Steam, Venus,
- *   Wayland, LiveSnap, Audio, DirectGPU, NVENC, VR, Web, `:cow` overlays, legacy `.img` volumes,
- *   `CRANOS_OPEN_FILE`, or older prebuilt helpers.
+ * restore hot path for shared Zygote hosts, dedicated X11 apps, and Venus Wayland desktop apps
+ * (including `CRANOS_OPEN_FILE`, `CRANOS_WEB=1` native net setup, `CRANOS_LIVE_SNAP=1`, and
+ * optional `venus-output` DRM primary fd handoff):
+ * - Decides eligibility BEFORE starting VFS, mounting anything, touching `/tmp/home`, staging
+ *   `/tmp/open`, or spawning `/mnt/net`, falling back immediately to `/usr/bin/bash /mnt/launch.sh`
+ *   for Wine, Steam, Audio, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
+ *   legacy `.img` volumes, Venus+X11 fallback, or older prebuilt helpers.
  * - Executes scoped `vfs_ro --daemon`, direct `mount(MS_BIND)` syscalls, `~/Host/<alias>`
- *   symlinks, GTK/Qt bookmark seeding, and `lstat`-guarded `chown` (skipping redundant cross-VM
- *   FUSE `SETATTR` RPCs when `uid == 1000 && gid == 1000`).
- * - Execs `/mnt/cranos_zygote` directly for shared groups, or runs an in-process X11 session
- *   supervisor (preserving `session.sh`'s exact keep-alive exit-14 / exit-13, app-index ordering,
- *   PID files, and silent control-FIFO behavior) with zero bash startup overhead.
+ *   symlinks, GTK/Qt bookmark seeding, atomic `CRANOS_OPEN_FILE` staging (preserving open inodes
+ *   across same-basename re-opens), and Linux ioctl `cran0`/`usb0` interface setup (zero `ip`
+ *   forks).
+ * - Execs `/mnt/cranos_zygote` directly for shared groups, or supervises X11 / Venus Wayland
+ *   sessions (matching `session.sh`'s exact keep-alive exit-12/13/14, app-index ordering,
+ *   lazy `Xwayland` for `.x11` ctl apps, PID files, and silent control-FIFO contracts).
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -33,7 +36,12 @@
 #include <unistd.h>
 
 #ifdef __linux__
+#include <arpa/inet.h>
 #include <grp.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #endif
 
@@ -48,6 +56,7 @@ enum init_elig {
     ELIG_NATIVE = 0,
     ELIG_FALLBACK_SHELL = 1,
     ELIG_BAD_ARG = 64,
+    ELIG_BAD_NET = 77,
     ELIG_BAD_MOUNT = 79,
 };
 
@@ -58,6 +67,7 @@ struct mount_spec {
 };
 
 struct cranos_init_cfg {
+    const char *self_bin;
     const char *mnt_dir;
     const char *tmp_dir;
     const char *run_dir;
@@ -66,22 +76,37 @@ struct cranos_init_cfg {
     const char *grants_dir;
     const char *vfs_base_dir;
     const char *vfs_ready_file;
+    const char *sys_net_dir;
+    const char *net_bin;
+    const char *net_ready_default;
+    const char *net_log_path;
+    const char *dri_render_path;
+    const char *dri_card_path;
+    const char *venus_output_root_bin;
+    const char *snap_wait_bin;
+    const char *wl_headless_bin;
+    const char *xwayland_bin;
     const char *x11_sock_path;
     const char *ctl_fifo_path;
     const char *first_present_path;
     const char *output_path;
     const char *x11_pid_path;
+    const char *wl_pid_path;
     const char *app_pid_path;
     const char *mode_marker_path;
+    const char *chrome_open_handler_path;
     const char *xvfb_bin;
     const char *x11_bin;
     const char *bash_bin;
     int drop_privs;
     int check_fuse_dev;
+    int check_dri_char_dev;
+    int configure_net_ioctl;
 };
 
 #ifndef CRANOS_INIT_TEST
 static const struct cranos_init_cfg PROD_CFG = {
+    .self_bin = "/mnt/cranos_init",
     .mnt_dir = "/mnt",
     .tmp_dir = "/tmp",
     .run_dir = "/tmp/run",
@@ -90,18 +115,32 @@ static const struct cranos_init_cfg PROD_CFG = {
     .grants_dir = "/grants",
     .vfs_base_dir = "/run/cranos-vfs",
     .vfs_ready_file = "/tmp/cranos-vfs-scoped.ready",
+    .sys_net_dir = "/sys/class/net",
+    .net_bin = "/mnt/net",
+    .net_ready_default = "/tmp/cranos-net.ready",
+    .net_log_path = NULL,
+    .dri_render_path = "/dev/dri/renderD128",
+    .dri_card_path = "/dev/dri/card0",
+    .venus_output_root_bin = "/venus-output",
+    .snap_wait_bin = "/mnt/cranos_snap_wait",
+    .wl_headless_bin = "/mnt/wl_headless",
+    .xwayland_bin = "/usr/bin/Xwayland",
     .x11_sock_path = "/tmp/.X11-unix/X0",
     .ctl_fifo_path = "/tmp/cranos-ctl.fifo",
     .first_present_path = "/tmp/cranos-first-present",
     .output_path = "/tmp/output",
     .x11_pid_path = "/tmp/cranos-x11.pid",
+    .wl_pid_path = "/tmp/cranos-wl.pid",
     .app_pid_path = "/tmp/cranos-app.pid",
     .mode_marker_path = "/tmp/cranos-init.mode",
+    .chrome_open_handler_path = "/tmp/cranos-chrome-open.sh",
     .xvfb_bin = "/usr/bin/Xvfb",
     .x11_bin = "/mnt/x11",
     .bash_bin = "/usr/bin/bash",
     .drop_privs = 1,
     .check_fuse_dev = 1,
+    .check_dri_char_dev = 1,
+    .configure_net_ioctl = 1,
 };
 #endif
 
@@ -152,6 +191,20 @@ static int valid_mount_alias(const char *s) {
     return 1;
 }
 
+static int valid_open_basename(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    size_t n = strlen(s);
+    if (n > 96) return 0;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!isalnum(c0) && c0 != '_' && c0 != '-') return 0;
+    for (size_t i = 1; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0;
+    }
+    return 1;
+}
+
 /* Parses CRANOS_MOUNTS (`alias:ro,alias2:rw`). Returns mount count >= 0, or -1 on invalid spec. */
 static int parse_mounts_csv(const char *csv, struct mount_spec *out, size_t max_out) {
     if (!csv || !csv[0]) return 0;
@@ -191,19 +244,29 @@ static int parse_mounts_csv(const char *csv, struct mount_spec *out, size_t max_
     return (int)count;
 }
 
+static int path_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0;
+}
+
 static int path_is_dir(const char *path) {
     struct stat st;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static int path_is_reg_file(const char *path) {
     struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static int path_is_char_dev(const char *path) {
     struct stat st;
-    return stat(path, &st) == 0 && S_ISCHR(st.st_mode);
+    return path && stat(path, &st) == 0 && S_ISCHR(st.st_mode);
+}
+
+static int dri_node_ready(const struct cranos_init_cfg *cfg, const char *path) {
+    if (!path || !path[0]) return 0;
+    return cfg->check_dri_char_dev ? path_is_char_dev(path) : path_exists(path);
 }
 
 static void mkdir_p(const char *path, mode_t mode) {
@@ -251,7 +314,29 @@ static int write_file_exact(const char *path, const char *data, size_t len, mode
     return 0;
 }
 
+static int append_file_exact(const char *path, const char *data, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
 static void write_pid_file(const char *path, pid_t pid) {
+    if (!path || !path[0]) return;
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%d\n", (int)pid);
     if (n > 0) {
@@ -259,14 +344,53 @@ static void write_pid_file(const char *path, pid_t pid) {
     }
 }
 
-/* Decides hot-path eligibility BEFORE starting VFS, mounting, or touching `/tmp/home`. */
+static int should_use_wayland(const struct cranos_init_cfg *cfg, const char *prog) {
+    if (!env_eq_one("CRANOS_VENUS") || !env_eq_one("CRANOS_WAYLAND")) return 0;
+    if (!dri_node_ready(cfg, cfg->dri_render_path)) return 0;
+    if (!cfg->wl_headless_bin || access(cfg->wl_headless_bin, X_OK) != 0) return 0;
+    char x11_flag[320];
+    snprintf(x11_flag, sizeof(x11_flag), "%s/apps/%s.x11", cfg->mnt_dir, prog);
+    return !path_exists(x11_flag);
+}
+
+static int resolve_venus_output(
+    const struct cranos_init_cfg *cfg,
+    const char *prog,
+    char *out,
+    size_t out_sz
+) {
+    if (!env_eq_one("CRANOS_VENUS") || !env_eq_one("CRANOS_WAYLAND")) return 0;
+    if (!dri_node_ready(cfg, cfg->dri_card_path)) return 0;
+    char x11_flag[320];
+    snprintf(x11_flag, sizeof(x11_flag), "%s/apps/%s.x11", cfg->mnt_dir, prog);
+    if (path_exists(x11_flag)) return 0;
+    if (cfg->venus_output_root_bin && cfg->venus_output_root_bin[0] &&
+        access(cfg->venus_output_root_bin, X_OK) == 0) {
+        snprintf(out, out_sz, "%s", cfg->venus_output_root_bin);
+        return 1;
+    }
+    char mnt_owner[320];
+    snprintf(mnt_owner, sizeof(mnt_owner), "%s/venus-output", cfg->mnt_dir);
+    if (access(mnt_owner, X_OK) == 0) {
+        snprintf(out, out_sz, "%s", mnt_owner);
+        return 1;
+    }
+    return 0;
+}
+
+/* Decides hot-path eligibility BEFORE starting VFS, mounting, staging files, or spawning net. */
 static enum init_elig check_hot_path_eligibility(
     const struct cranos_init_cfg *cfg,
     const char *prog,
     struct mount_spec *mounts,
     int *out_mount_count,
-    int *out_need_scoped_vfs
+    int *out_need_scoped_vfs,
+    int *out_use_wayland
 ) {
+    *out_mount_count = 0;
+    *out_need_scoped_vfs = 0;
+    *out_use_wayland = 0;
+
     char check[320];
     snprintf(check, sizeof(check), "%s/etc/cran-guest", cfg->mnt_dir);
     if (access(check, R_OK) != 0) return ELIG_BAD_ARG;
@@ -295,12 +419,10 @@ static enum init_elig check_hot_path_eligibility(
     *out_mount_count = mcnt;
 
     if (env_eq_one("CRANOS_HOME") || env_eq_one("CRANOS_AUDIO") ||
-        env_nonempty("CRANOS_VR_PORT") || env_eq_one("CRANOS_VR_BUS") ||
-        env_eq_one("CRANOS_VR_AUDIO") || env_eq_one("CRANOS_DIRECT_GPU") ||
-        env_eq_one("CRANOS_NVENC") || env_eq_one("CRANOS_WEB") ||
-        env_eq_one("CRANOS_VFS_RO") || env_eq_one("CRANOS_VENUS") ||
-        env_eq_one("CRANOS_WAYLAND") || env_eq_one("CRANOS_LIVE_SNAP") ||
-        env_eq_one("CRANOS_SNAPSHOT_PREPARE") || env_nonempty("CRANOS_OPEN_FILE") ||
+        env_nonempty("CRANOS_VR_PORT") || env_nonempty("CRANOS_VR_UDP_PORTS") ||
+        env_eq_one("CRANOS_VR_BUS") || env_eq_one("CRANOS_VR_AUDIO") ||
+        env_eq_one("CRANOS_DIRECT_GPU") || env_eq_one("CRANOS_NVENC") ||
+        env_eq_one("CRANOS_VFS_RO") || env_eq_one("CRANOS_SNAPSHOT_PREPARE") ||
         env_nonempty("WINEPREFIX")) {
         return ELIG_FALLBACK_SHELL;
     }
@@ -308,10 +430,25 @@ static enum init_elig check_hot_path_eligibility(
         if (mounts[i].cow) return ELIG_FALLBACK_SHELL;
     }
 
+    int want_venus = env_eq_one("CRANOS_VENUS");
+    int want_wayland = env_eq_one("CRANOS_WAYLAND");
+    if (!is_zygote) {
+        if (want_venus) {
+            if (should_use_wayland(cfg, prog)) {
+                *out_use_wayland = 1;
+            } else {
+                /* Venus + .x11 / missing wl_headless / missing renderD128 stays on session.sh. */
+                return ELIG_FALLBACK_SHELL;
+            }
+        } else if (want_wayland) {
+            return ELIG_FALLBACK_SHELL;
+        }
+    }
+
     int dir_home = env_eq_one("CRANOS_DIR_HOME");
     int has_mounts_env = env_nonempty("CRANOS_MOUNTS");
     const char *grants_env = getenv("CRANOS_GRANTS");
-    int allow_grants = (!grants_env || strcmp(grants_env, "0") != 0);
+    int allow_grants = (!grants_env || !grants_env[0] || strcmp(grants_env, "1") == 0);
     char vfs_bin[320];
     snprintf(vfs_bin, sizeof(vfs_bin), "%s/vfs_ro", cfg->mnt_dir);
     int has_vfs_bin = (access(vfs_bin, X_OK) == 0);
@@ -329,6 +466,12 @@ static enum init_elig check_hot_path_eligibility(
         snprintf(daemon_marker, sizeof(daemon_marker), "%s/etc/cran-vfs-daemon-v1", cfg->mnt_dir);
         if (!path_is_reg_file(daemon_marker) || !has_fuse_dev) {
             return ELIG_FALLBACK_SHELL;
+        }
+    }
+
+    if (env_eq_one("CRANOS_WEB")) {
+        if (!cfg->net_bin || access(cfg->net_bin, X_OK) != 0) {
+            return ELIG_BAD_NET;
         }
     }
     return ELIG_NATIVE;
@@ -412,6 +555,284 @@ static void seed_home_and_bookmarks(
             }
         }
     }
+}
+
+/*
+ * Validates and stages CRANOS_OPEN_FILE matching launch.sh.
+ * Regular files outside `/grants/` are staged via `mkstemp` + atomic `rename` into
+ * `<tmp_dir>/open/<base>` (mode `0444`, owner `1000:1000`) so a second open with the same
+ * basename atomically replaces the path without mutating the inode held open by a live app.
+ */
+static int stage_open_file(const struct cranos_init_cfg *cfg) {
+    const char *raw = getenv("CRANOS_OPEN_FILE");
+    if (!raw || !raw[0]) return 0;
+
+    char grants_prefix[320];
+    snprintf(grants_prefix, sizeof(grants_prefix), "%s/", cfg->grants_dir);
+    size_t gplen = strlen(grants_prefix);
+
+    struct stat lst;
+    if (strncmp(raw, grants_prefix, gplen) == 0 &&
+        strstr(raw, "..") == NULL &&
+        lstat(raw, &lst) == 0 && !S_ISLNK(lst.st_mode)) {
+        return 0;
+    }
+
+    if (lstat(raw, &lst) == 0 && S_ISREG(lst.st_mode)) {
+        const char *slash = strrchr(raw, '/');
+        const char *base = slash ? slash + 1 : raw;
+        if (!valid_open_basename(base)) {
+            fprintf(stderr, "cranos_init: rejected unsafe CRANOS_OPEN_FILE basename: %s\n", base);
+            unsetenv("CRANOS_OPEN_FILE");
+            return 0;
+        }
+        int sfd = open(raw, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (sfd < 0) {
+            fprintf(stderr, "cranos_init: CRANOS_OPEN_FILE missing or symlink: %s\n", raw);
+            unsetenv("CRANOS_OPEN_FILE");
+            return 0;
+        }
+        struct stat fst;
+        if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+            close(sfd);
+            fprintf(stderr, "cranos_init: CRANOS_OPEN_FILE missing or symlink: %s\n", raw);
+            unsetenv("CRANOS_OPEN_FILE");
+            return 0;
+        }
+
+        char open_dir[384];
+        snprintf(open_dir, sizeof(open_dir), "%s/open", cfg->tmp_dir);
+        mkdir_p(open_dir, 0755);
+        (void)chmod(open_dir, 0755);
+        chown_if_needed(open_dir, 1000, 1000, cfg->drop_privs);
+
+        char tmp_path[448];
+        snprintf(tmp_path, sizeof(tmp_path), "%s/.stage.XXXXXX", open_dir);
+        int dfd = mkstemp(tmp_path);
+        if (dfd < 0) {
+            close(sfd);
+            return -1;
+        }
+        (void)fcntl(dfd, F_SETFD, FD_CLOEXEC);
+
+        char buf[16384];
+        int copy_err = 0;
+        for (;;) {
+            ssize_t rn = read(sfd, buf, sizeof(buf));
+            if (rn < 0) {
+                if (errno == EINTR) continue;
+                copy_err = 1;
+                break;
+            }
+            if (rn == 0) break;
+            size_t off = 0;
+            while (off < (size_t)rn) {
+                ssize_t wn = write(dfd, buf + off, (size_t)rn - off);
+                if (wn < 0) {
+                    if (errno == EINTR) continue;
+                    copy_err = 1;
+                    break;
+                }
+                if (wn == 0) {
+                    copy_err = 1;
+                    break;
+                }
+                off += (size_t)wn;
+            }
+            if (copy_err) break;
+        }
+        close(sfd);
+        if (copy_err || fchmod(dfd, 0444) != 0) {
+            close(dfd);
+            (void)unlink(tmp_path);
+            return -1;
+        }
+        if (cfg->drop_privs) {
+            if (fchown(dfd, 1000, 1000) != 0) {
+                (void)errno;
+            }
+        }
+        close(dfd);
+
+        char dst[512];
+        snprintf(dst, sizeof(dst), "%s/%.96s", open_dir, base);
+        if (rename(tmp_path, dst) != 0) {
+            (void)unlink(tmp_path);
+            return -1;
+        }
+        setenv("CRANOS_OPEN_FILE", dst, 1);
+        return 0;
+    }
+
+    fprintf(stderr, "cranos_init: CRANOS_OPEN_FILE missing or symlink: %s\n", raw);
+    unsetenv("CRANOS_OPEN_FILE");
+    return 0;
+}
+
+#ifdef __linux__
+static int configure_ipv4_iface_linux(
+    const char *ifname,
+    uint32_t ip_host,
+    uint32_t mask_host,
+    int add_default_route
+) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+
+    if (ip_host != 0U) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+        sin->sin_family = AF_INET;
+        sin->sin_addr.s_addr = htonl(ip_host);
+        if (ioctl(s, SIOCSIFADDR, &ifr) != 0) {
+            close(s);
+            return -1;
+        }
+
+        memset(&ifr.ifr_addr, 0, sizeof(ifr.ifr_addr));
+        sin->sin_family = AF_INET;
+        sin->sin_addr.s_addr = htonl(mask_host);
+        if (ioctl(s, SIOCSIFNETMASK, &ifr) != 0) {
+            close(s);
+            return -1;
+        }
+    }
+
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) != 0) {
+        close(s);
+        return -1;
+    }
+    ifr.ifr_flags |= IFF_UP;
+    if (ioctl(s, SIOCSIFFLAGS, &ifr) != 0) {
+        close(s);
+        return -1;
+    }
+
+    if (add_default_route) {
+        struct rtentry rt;
+        memset(&rt, 0, sizeof(rt));
+        struct sockaddr_in *dst = (struct sockaddr_in *)&rt.rt_dst;
+        struct sockaddr_in *gen = (struct sockaddr_in *)&rt.rt_genmask;
+        dst->sin_family = AF_INET;
+        dst->sin_addr.s_addr = htonl(0U);
+        gen->sin_family = AF_INET;
+        gen->sin_addr.s_addr = htonl(0U);
+        rt.rt_flags = RTF_UP;
+        rt.rt_dev = (char *)ifname;
+        if (ioctl(s, SIOCADDRT, &rt) != 0 && errno != EEXIST) {
+            close(s);
+            return -1;
+        }
+    }
+
+    close(s);
+    return 0;
+}
+#endif
+
+static void terminate_and_reap_child(pid_t pid, int grace_ms) {
+    if (pid <= 1) return;
+    (void)kill(pid, SIGTERM);
+    int64_t deadline = init_mono_ms() + grace_ms;
+    for (;;) {
+        pid_t w = waitpid(pid, NULL, WNOHANG);
+        if (w == pid || (w < 0 && errno == ECHILD)) return;
+        if (init_mono_ms() >= deadline) break;
+        struct timespec ts = {0, 2000000}; /* 2 ms */
+        nanosleep(&ts, NULL);
+    }
+    (void)kill(pid, SIGKILL);
+    for (;;) {
+        pid_t w = waitpid(pid, NULL, 0);
+        if (w == pid || (w < 0 && errno != EINTR)) break;
+    }
+}
+
+/* Spawns /mnt/net and configures cran0/usb0 identically to launch.sh without invoking `ip`. */
+static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_pid) {
+    if (out_net_pid) *out_net_pid = -1;
+    if (!env_eq_one("CRANOS_WEB")) return 0;
+    if (!cfg->net_bin || access(cfg->net_bin, X_OK) != 0) return 77;
+
+    const char *env_ready = getenv("CRANOS_NET_READY");
+    const char *net_ready = (env_ready && env_ready[0]) ? env_ready : cfg->net_ready_default;
+    (void)unlink(net_ready);
+
+    pid_t net_pid = fork();
+    if (net_pid < 0) return 11;
+    if (net_pid == 0) {
+        setenv("CRANOS_NET_READY", net_ready, 1);
+        execl(cfg->net_bin, cfg->net_bin, (char *)NULL);
+        _exit(127);
+    }
+
+    char cran0_dir[384], usb0_dir[384];
+    snprintf(cran0_dir, sizeof(cran0_dir), "%s/cran0", cfg->sys_net_dir);
+    snprintf(usb0_dir, sizeof(usb0_dir), "%s/usb0", cfg->sys_net_dir);
+
+    int64_t t0 = init_mono_ms();
+    int64_t deadline = t0 + 1300;
+    for (;;) {
+        if (g_init_stop) {
+            terminate_and_reap_child(net_pid, 200);
+            return 11;
+        }
+        if (path_is_reg_file(net_ready)) break;
+        if (path_is_dir(cran0_dir) && !path_is_dir(usb0_dir)) break;
+        int wst = 0;
+        if (waitpid(net_pid, &wst, WNOHANG) == net_pid) {
+            return 11;
+        }
+        int64_t now = init_mono_ms();
+        if (now >= deadline) break;
+        struct timespec ts = {0, (now - t0 < 50) ? 1000000L : 5000000L};
+        nanosleep(&ts, NULL);
+    }
+
+    int has_cran0 = path_is_dir(cran0_dir);
+    int has_usb0 = path_is_dir(usb0_dir);
+    int has_ready = path_is_reg_file(net_ready);
+    if ((!has_cran0 && !has_usb0) || (has_usb0 && !has_ready)) {
+        terminate_and_reap_child(net_pid, 200);
+        return 11;
+    }
+
+    if (has_cran0) {
+        if (cfg->configure_net_ioctl) {
+#ifdef __linux__
+            if (configure_ipv4_iface_linux("cran0", 0x0A4D0002U, 0xFFFFFFFCU, 1) != 0) {
+                terminate_and_reap_child(net_pid, 200);
+                return 1;
+            }
+#endif
+        } else if (cfg->net_log_path && cfg->net_log_path[0]) {
+            const char *line = "cran0 10.77.0.2/30 up default\n";
+            (void)append_file_exact(cfg->net_log_path, line, strlen(line), 0644);
+        }
+    }
+    if (has_usb0) {
+        if (cfg->configure_net_ioctl) {
+#ifdef __linux__
+            if (configure_ipv4_iface_linux("usb0", 0U, 0U, 0) != 0) {
+                terminate_and_reap_child(net_pid, 200);
+                return 1;
+            }
+#endif
+        } else if (cfg->net_log_path && cfg->net_log_path[0]) {
+            const char *line = "usb0 up\n";
+            (void)append_file_exact(cfg->net_log_path, line, strlen(line), 0644);
+        }
+    }
+
+    int wst = 0;
+    if (waitpid(net_pid, &wst, WNOHANG) == net_pid || kill(net_pid, 0) != 0) {
+        return 1;
+    }
+    if (out_net_pid) *out_net_pid = net_pid;
+    return 0;
 }
 
 static int cmp_str_ptr(const void *a, const void *b) {
@@ -592,6 +1013,37 @@ static int wait_for_display_inproc(pid_t server_pid, const char *sock_path, int 
     }
 }
 
+static int drop_to_unprivileged(const struct cranos_init_cfg *cfg) {
+#ifdef __linux__
+    if (cfg->drop_privs && getuid() == 0) {
+        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+            perror("cranos_init: drop privileges");
+            return -1;
+        }
+    }
+#else
+    (void)cfg;
+#endif
+    return 0;
+}
+
+static int open_dri_card_fd197(const char *card_path) {
+    int fd = open(card_path, O_RDWR);
+    if (fd < 0) return -1;
+    if (fd != 197) {
+        if (dup2(fd, 197) < 0) {
+            close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+    int flags = fcntl(197, F_GETFD);
+    if (flags >= 0 && (flags & FD_CLOEXEC)) {
+        (void)fcntl(197, F_SETFD, flags & ~FD_CLOEXEC);
+    }
+    return 0;
+}
+
 struct starting_entry {
     pid_t pid;
     char name[64];
@@ -600,7 +1052,8 @@ struct starting_entry {
 static pid_t spawn_client_app(
     const struct cranos_init_cfg *cfg,
     const char *prog_name,
-    int append_output
+    int append_output,
+    int force_x11_under_wl
 ) {
     char script[320];
     snprintf(script, sizeof(script), "%s/apps/%s.sh", cfg->mnt_dir, prog_name);
@@ -616,6 +1069,13 @@ static pid_t spawn_client_app(
             (void)dup2(ofd, STDERR_FILENO);
             close(ofd);
         }
+        if (force_x11_under_wl) {
+            unsetenv("WAYLAND_DISPLAY");
+            unsetenv("CRANOS_WAYLAND");
+            setenv("CRANOS_X11_GEOMETRY", "1280x720", 1);
+            setenv("DISPLAY", ":0", 1);
+            setenv("GDK_BACKEND", "x11", 1);
+        }
         char *argv[] = { (char *)cfg->bash_bin, script, NULL };
         execv(argv[0], argv);
         _exit(127);
@@ -624,26 +1084,76 @@ static pid_t spawn_client_app(
     return p;
 }
 
-static void kill_all_session_procs(pid_t server, pid_t bridge, const pid_t *clients, size_t n_clients) {
-    for (size_t i = 0; i < n_clients; i++) {
-        if (clients[i] > 1) (void)kill(clients[i], SIGTERM);
+static void kill_all_session_procs(
+    pid_t primary,
+    pid_t bridge,
+    pid_t xwl_pid,
+    const pid_t *clients,
+    size_t n_clients
+) {
+    pid_t live[MAX_SPAWNED_PIDS + 4];
+    size_t n_live = 0;
+    for (size_t i = 0; i < n_clients && n_live < MAX_SPAWNED_PIDS; i++) {
+        if (clients[i] > 1) live[n_live++] = clients[i];
     }
-    if (bridge > 1) (void)kill(bridge, SIGTERM);
-    if (server > 1) (void)kill(server, SIGTERM);
-    int64_t deadline = init_mono_ms() + 150;
+    if (bridge > 1) live[n_live++] = bridge;
+    if (xwl_pid > 1) live[n_live++] = xwl_pid;
+    if (primary > 1) live[n_live++] = primary;
+
+    for (size_t i = 0; i < n_live; i++) {
+        if (waitpid(live[i], NULL, WNOHANG) == 0) {
+            (void)kill(live[i], SIGTERM);
+        } else {
+            live[i] = 0;
+        }
+    }
+
+    int all_reaped = 0;
+    int64_t deadline = init_mono_ms() + 250;
     while (init_mono_ms() < deadline) {
         pid_t w = waitpid(-1, NULL, WNOHANG);
-        if (w < 0 && errno == ECHILD) break;
-        if (w <= 0) {
-            struct timespec ts = {0, 2000000}; /* 2 ms */
-            nanosleep(&ts, NULL);
+        if (w < 0 && errno == ECHILD) {
+            all_reaped = 1;
+            break;
+        }
+        if (w > 0) {
+            for (size_t i = 0; i < n_live; i++) {
+                if (live[i] == w) live[i] = 0;
+            }
+            continue;
+        }
+        struct timespec ts = {0, 2000000}; /* 2 ms */
+        nanosleep(&ts, NULL);
+    }
+    if (!all_reaped) {
+        for (size_t i = 0; i < n_live; i++) {
+            if (live[i] > 1 && waitpid(live[i], NULL, WNOHANG) == 0) {
+                (void)kill(live[i], SIGKILL);
+            } else {
+                live[i] = 0;
+            }
+        }
+        int64_t kill_deadline = init_mono_ms() + 500;
+        while (init_mono_ms() < kill_deadline) {
+            pid_t w = waitpid(-1, NULL, WNOHANG);
+            if (w < 0 && errno == ECHILD) break;
+            if (w <= 0) {
+                struct timespec ts = {0, 2000000}; /* 2 ms */
+                nanosleep(&ts, NULL);
+            }
         }
     }
 }
 
-struct x11_session_state {
+struct session_supervisor {
+    int is_wayland;
     int ctl_fd;
     const char *prog;
+    pid_t primary_pid;
+    const char *primary_name;
+    pid_t bridge_pid;
+    const char *bridge_name;
+    pid_t xwl_pid;
     char **ctl_apps;
     size_t n_ctl_apps;
     char line_buf[128];
@@ -656,7 +1166,40 @@ struct x11_session_state {
     int seen_first_present;
 };
 
-static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct x11_session_state *st) {
+static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct session_supervisor *st) {
+    if (st->xwl_pid > 1 && kill(st->xwl_pid, 0) == 0) {
+        int wst = 0;
+        if (waitpid(st->xwl_pid, &wst, WNOHANG) != st->xwl_pid) {
+            return;
+        }
+        st->xwl_pid = -1;
+    }
+    if (!cfg->xwayland_bin || access(cfg->xwayland_bin, X_OK) != 0) return;
+
+    pid_t xp = fork();
+    if (xp < 0) return;
+    if (xp == 0) {
+        char xlog[384];
+        snprintf(xlog, sizeof(xlog), "%s/xwayland.log", cfg->tmp_dir);
+        int lfd = open(xlog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (lfd >= 0) {
+            (void)dup2(lfd, STDOUT_FILENO);
+            (void)dup2(lfd, STDERR_FILENO);
+            close(lfd);
+        }
+        char *argv[] = {
+            (char *)cfg->xwayland_bin, ":0", "-shm",
+            "-geometry", "1280x720", "-nolisten", "tcp", "-noreset",
+            NULL,
+        };
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    st->xwl_pid = xp;
+    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, 2500, NULL);
+}
+
+static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct session_supervisor *st) {
     if (st->ctl_fd < 0) return;
     char rbuf[64];
     for (;;) {
@@ -669,7 +1212,17 @@ static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct x11_session
                 if (parse_nonneg_decimal(st->line_buf, &idx) == 0 &&
                     idx >= 0 && (size_t)idx <= st->n_ctl_apps) {
                     const char *target = (idx == 0) ? st->prog : st->ctl_apps[(size_t)idx - 1U];
-                    pid_t cp = spawn_client_app(cfg, target, 1);
+                    int force_x11 = 0;
+                    if (st->is_wayland) {
+                        char x11_flag[320];
+                        snprintf(x11_flag, sizeof(x11_flag), "%s/apps/%s.x11", cfg->mnt_dir, target);
+                        if (path_exists(x11_flag) && cfg->xwayland_bin &&
+                            access(cfg->xwayland_bin, X_OK) == 0) {
+                            ensure_xwayland_running(cfg, st);
+                            force_x11 = 1;
+                        }
+                    }
+                    pid_t cp = spawn_client_app(cfg, target, 1, force_x11);
                     if (cp > 0) {
                         if (st->all_clients_cnt < MAX_SPAWNED_PIDS) {
                             st->all_clients[st->all_clients_cnt++] = cp;
@@ -691,30 +1244,198 @@ static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct x11_session
     }
 }
 
-/* Native X11 session supervisor matching session.sh keep-alive & exit-13/14 contracts. */
-static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char *prog) {
-#ifdef __linux__
-    if (cfg->drop_privs) {
-        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
-            perror("cranos_init: drop privileges");
-            return 126;
+static void record_reaped_child(
+    struct session_supervisor *sess,
+    pid_t w,
+    int wst,
+    int *primary_exited,
+    int *primary_st,
+    int *bridge_exited,
+    int *bridge_st
+) {
+    if (w == sess->primary_pid) {
+        *primary_exited = 1;
+        *primary_st = wst;
+        return;
+    }
+    if (sess->bridge_pid > 0 && w == sess->bridge_pid) {
+        *bridge_exited = 1;
+        *bridge_st = wst;
+        return;
+    }
+    if (sess->xwl_pid > 0 && w == sess->xwl_pid) {
+        sess->xwl_pid = -1;
+        return;
+    }
+    for (size_t k = 0; k < sess->starting_cnt; k++) {
+        if (sess->starting[k].pid == w) {
+            int c = status_to_code(wst);
+            if (c != 0) {
+                snprintf(sess->failed_msg, sizeof(sess->failed_msg),
+                         "%s ended with status %d before a frame", sess->starting[k].name, c);
+            }
+            sess->starting[k] = sess->starting[--sess->starting_cnt];
+            break;
         }
     }
-#endif
+    for (size_t k = 0; k < sess->all_clients_cnt; k++) {
+        if (sess->all_clients[k] == w) {
+            sess->all_clients[k] = sess->all_clients[--sess->all_clients_cnt];
+            break;
+        }
+    }
+}
+
+/* Shared session supervisor for both X11 and Venus Wayland sessions. */
+static int run_session_supervisor(
+    const struct cranos_init_cfg *cfg,
+    struct session_supervisor *sess
+) {
+    pid_t first_client = spawn_client_app(cfg, sess->prog, 0, 0);
+    if (first_client < 0) {
+        kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid, NULL, 0);
+        return 127;
+    }
+    sess->all_clients[sess->all_clients_cnt++] = first_client;
+    sess->starting[sess->starting_cnt].pid = first_client;
+    snprintf(sess->starting[sess->starting_cnt].name,
+             sizeof(sess->starting[sess->starting_cnt].name), "%s", sess->prog);
+    sess->starting_cnt++;
+
+    if (!env_eq_one("CRANOS_KEEP_ALIVE")) {
+        int rc = 0;
+        for (;;) {
+            int st = 0;
+            pid_t w = waitpid(-1, &st, 0);
+            if (w < 0) {
+                if (errno == EINTR && !g_init_stop) continue;
+                break;
+            }
+            if (w == sess->primary_pid ||
+                (sess->bridge_pid > 0 && w == sess->bridge_pid) ||
+                w == first_client) {
+                rc = status_to_code(st);
+                break;
+            }
+        }
+        kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+                               sess->all_clients, sess->all_clients_cnt);
+        dump_output_tail(cfg->output_path);
+        return rc;
+    }
+
+    int primary_exited = 0, bridge_exited = 0;
+    int primary_st = 0, bridge_st = 0;
+    for (int i = 0; i < 50 && !g_init_stop; i++) {
+        struct stat st;
+        if (stat(cfg->ctl_fifo_path, &st) == 0 && S_ISFIFO(st.st_mode)) break;
+        int wst = 0;
+        pid_t w;
+        while ((w = waitpid(-1, &wst, WNOHANG)) > 0) {
+            record_reaped_child(sess, w, wst, &primary_exited, &primary_st,
+                                &bridge_exited, &bridge_st);
+        }
+        if (primary_exited || bridge_exited) break;
+        struct timespec ts = {0, 10000000}; /* 10 ms */
+        nanosleep(&ts, NULL);
+    }
+
+    struct stat fst;
+    if (!primary_exited && !bridge_exited &&
+        (stat(cfg->ctl_fifo_path, &fst) != 0 || !S_ISFIFO(fst.st_mode))) {
+        (void)mkfifo(cfg->ctl_fifo_path, 0600);
+    }
+    if (!primary_exited && !bridge_exited) {
+        sess->ctl_fd = open(cfg->ctl_fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    }
+
+    (void)collect_ctl_apps(cfg, &sess->ctl_apps, &sess->n_ctl_apps);
+
+    while (!g_init_stop && !primary_exited && !bridge_exited) {
+        int wst = 0;
+        pid_t w;
+        while ((w = waitpid(-1, &wst, WNOHANG)) > 0) {
+            record_reaped_child(sess, w, wst, &primary_exited, &primary_st,
+                                &bridge_exited, &bridge_st);
+        }
+        if (primary_exited || bridge_exited) break;
+
+        drain_ctl_fifo(cfg, sess);
+
+        if (!sess->seen_first_present && access(cfg->first_present_path, F_OK) == 0) {
+            sess->seen_first_present = 1;
+            sess->starting_cnt = 0;
+            sess->failed_msg[0] = '\0';
+        } else if (!sess->seen_first_present && sess->failed_msg[0] != '\0' &&
+                   sess->starting_cnt == 0) {
+            if (sess->ctl_fd >= 0) close(sess->ctl_fd);
+            free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
+            kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+                                   sess->all_clients, sess->all_clients_cnt);
+            dump_output_tail(cfg->output_path);
+            printf("%s\n", sess->failed_msg);
+            fflush(stdout);
+            return 14;
+        }
+
+        if (sess->ctl_fd >= 0) {
+            struct pollfd pfd = { .fd = sess->ctl_fd, .events = POLLIN };
+            int pr = poll(&pfd, 1, 50);
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                drain_ctl_fifo(cfg, sess);
+            }
+        } else {
+            struct timespec ts = {0, 50000000}; /* 50 ms */
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    if (sess->ctl_fd >= 0) close(sess->ctl_fd);
+    free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
+    kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+                           sess->all_clients, sess->all_clients_cnt);
+    dump_output_tail(cfg->output_path);
+
+    int rc = 0;
+    if (primary_exited) {
+        int c = status_to_code(primary_st);
+        if (c != 0) {
+            printf("%s ended with status %d\n", sess->primary_name, c);
+            rc = 13;
+        }
+    }
+    if (bridge_exited && sess->bridge_name) {
+        int c = status_to_code(bridge_st);
+        if (c != 0) {
+            printf("%s ended with status %d\n", sess->bridge_name, c);
+            rc = 13;
+        }
+    }
+    fflush(stdout);
+    return rc;
+}
+
+static int prepare_session_process(const struct cranos_init_cfg *cfg) {
+    if (drop_to_unprivileged(cfg) != 0) return -1;
     if (!env_nonempty("XDG_DATA_DIRS")) {
         setenv("XDG_DATA_DIRS", "/usr/share:/usr/local/share", 1);
     }
     if (chdir(cfg->home_dir) != 0 && chdir(cfg->tmp_dir) != 0) {
         perror("cranos_init: chdir");
-        return 126;
+        return -1;
     }
-
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_init_signal;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    return 0;
+}
+
+/* Native X11 session launcher matching session.sh keep-alive & exit-10/13/14 contracts. */
+static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char *prog) {
+    if (prepare_session_process(cfg) != 0) return 126;
 
     pid_t server = fork();
     if (server < 0) return 10;
@@ -732,15 +1453,13 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
 
     int server_st = 0;
     if (wait_for_display_inproc(server, cfg->x11_sock_path, 2500, &server_st) != 0) {
-        (void)kill(server, SIGTERM);
-        (void)waitpid(server, NULL, 0);
+        terminate_and_reap_child(server, 200);
         return 10;
     }
 
     pid_t bridge = fork();
     if (bridge < 0) {
-        (void)kill(server, SIGTERM);
-        (void)waitpid(server, NULL, 0);
+        terminate_and_reap_child(server, 200);
         return 13;
     }
     if (bridge == 0) {
@@ -750,164 +1469,212 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     }
     write_pid_file(cfg->x11_pid_path, bridge);
 
-    struct x11_session_state sess;
+    struct session_supervisor sess;
     memset(&sess, 0, sizeof(sess));
+    sess.is_wayland = 0;
     sess.ctl_fd = -1;
     sess.prog = prog;
+    sess.primary_pid = server;
+    sess.primary_name = "X server";
+    sess.bridge_pid = bridge;
+    sess.bridge_name = "X11 bridge";
+    sess.xwl_pid = -1;
+    return run_session_supervisor(cfg, &sess);
+}
 
-    pid_t first_client = spawn_client_app(cfg, prog, 0);
-    if (first_client < 0) {
-        kill_all_session_procs(server, bridge, NULL, 0);
+/* Native Venus Wayland session launcher matching session.sh keep-alive & exit-12/13/14 contracts. */
+static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const char *prog) {
+    if (prepare_session_process(cfg) != 0) return 126;
+
+    setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json", 1);
+    setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/virtio_icd.json", 1);
+    setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
+    setenv("GALLIUM_DRIVER", "zink", 1);
+    setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
+    setenv("GBM_BACKEND", "venus", 1);
+    setenv("GBM_BACKENDS_PATH", "/usr/lib/gbm", 1);
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+    setenv("GDK_BACKEND", "wayland", 1);
+    unsetenv("DISPLAY");
+
+    if (strcmp(prog, "chrome") == 0 && !env_nonempty("CRANOS_OPEN_HANDLER") &&
+        cfg->chrome_open_handler_path && cfg->chrome_open_handler_path[0]) {
+        setenv("CRANOS_OPEN_HANDLER", cfg->chrome_open_handler_path, 1);
+    }
+
+    const char *xdg_run = getenv("XDG_RUNTIME_DIR");
+    if (!xdg_run || !xdg_run[0]) xdg_run = cfg->run_dir;
+
+    char opaque_path[384];
+    opaque_path[0] = '\0';
+    unsetenv("CRANOS_WL_OPAQUE_FD_FILE");
+    char venus_core_marker[320];
+    snprintf(venus_core_marker, sizeof(venus_core_marker), "%s/etc/cran-venus-core", cfg->mnt_dir);
+    if (path_is_reg_file(venus_core_marker)) {
+        snprintf(opaque_path, sizeof(opaque_path), "%s/venus-opaque-fd", xdg_run);
+        setenv("CRANOS_WL_OPAQUE_FD_FILE", opaque_path, 1);
+        (void)unlink(opaque_path);
+    }
+
+    char *wl_argv[24];
+    int ac = 0;
+    wl_argv[ac++] = (char *)cfg->wl_headless_bin;
+    wl_argv[ac++] = "--width";
+    wl_argv[ac++] = "1280";
+    wl_argv[ac++] = "--height";
+    wl_argv[ac++] = "720";
+    wl_argv[ac++] = "--drm";
+    wl_argv[ac++] = (char *)cfg->dri_render_path;
+    wl_argv[ac++] = "--socket";
+    wl_argv[ac++] = "wayland-0";
+    if (env_eq_one("CRANOS_KEEP_ALIVE")) {
+        wl_argv[ac++] = "--switch-windows";
+    }
+    const char *wl_hc = getenv("CRANOS_WAYLAND_HYPERCALL");
+    if (!wl_hc || !wl_hc[0] || strcmp(wl_hc, "1") == 0) {
+        wl_argv[ac++] = "--hypercall";
+    }
+    const char *wl_dump = getenv("CRANOS_WL_DUMP");
+    if (wl_dump && wl_dump[0]) {
+        wl_argv[ac++] = "--dump";
+        wl_argv[ac++] = (char *)wl_dump;
+    }
+    const char *wl_events = getenv("CRANOS_WL_EVENTS");
+    if (wl_events && wl_events[0]) {
+        wl_argv[ac++] = "--event-fifo";
+        wl_argv[ac++] = (char *)wl_events;
+    }
+    const char *wl_clip = getenv("CRANOS_WL_CLIPBOARD");
+    if (wl_clip && wl_clip[0]) {
+        wl_argv[ac++] = "--clipboard-out";
+        wl_argv[ac++] = (char *)wl_clip;
+    }
+    wl_argv[ac] = NULL;
+
+    pid_t wl_pid = fork();
+    if (wl_pid < 0) return 12;
+    if (wl_pid == 0) {
+        execv(wl_argv[0], wl_argv);
+        _exit(127);
+    }
+    write_pid_file(cfg->wl_pid_path, wl_pid);
+
+    if (env_nonempty("CRANOS_WL_OUTPUT")) {
+        (void)close(198);
+        unsetenv("CRANOS_WL_OUTPUT");
+    }
+
+    char wl_sock[384];
+    snprintf(wl_sock, sizeof(wl_sock), "%s/wayland-0", xdg_run);
+    int wl_st = 0;
+    if (wait_for_display_inproc(wl_pid, wl_sock, 2500, &wl_st) != 0) {
+        terminate_and_reap_child(wl_pid, 200);
+        return 12;
+    }
+
+    if (opaque_path[0] && path_is_reg_file(opaque_path)) {
+        setenv("CRANOS_VENUS_OPAQUE_FD", "1", 1);
+    } else {
+        setenv("CRANOS_VENUS_OPAQUE_FD", "0", 1);
+    }
+    unsetenv("CRANOS_WL_OPAQUE_FD_FILE");
+
+    pid_t observer = -1;
+    const char *obs_bin = getenv("CRANOS_WL_OBSERVER");
+    if (obs_bin && obs_bin[0] && access(obs_bin, X_OK) == 0) {
+        observer = fork();
+        if (observer == 0) {
+            execl(obs_bin, obs_bin, (char *)NULL);
+            _exit(127);
+        }
+    }
+
+    struct session_supervisor sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.is_wayland = 1;
+    sess.ctl_fd = -1;
+    sess.prog = prog;
+    sess.primary_pid = wl_pid;
+    sess.primary_name = "wl_headless";
+    sess.bridge_pid = observer;
+    sess.bridge_name = (observer > 0) ? "observer" : NULL;
+    sess.xwl_pid = -1;
+    return run_session_supervisor(cfg, &sess);
+}
+
+/* Executes session-only entry (invoked after cranos_snap_wait --live-session and/or venus-output). */
+static int run_session_only(const struct cranos_init_cfg *cfg, const char *prog) {
+    if (!valid_prog_name(prog)) return 64;
+    char app_script[320];
+    snprintf(app_script, sizeof(app_script), "%s/apps/%s.sh", cfg->mnt_dir, prog);
+    if (!path_is_reg_file(app_script)) return 64;
+
+    if (drop_to_unprivileged(cfg) != 0) return 126;
+
+    if (fcntl(197, F_GETFD) >= 0) {
+        char venus_owner[384];
+        if (!env_nonempty("CRANOS_WL_OUTPUT") &&
+            resolve_venus_output(cfg, prog, venus_owner, sizeof(venus_owner))) {
+            execl(venus_owner, venus_owner, cfg->self_bin, "--session-only", prog, (char *)NULL);
+            perror("cranos_init: exec venus-output");
+            return 127;
+        }
+        (void)close(197);
+    }
+
+    if (should_use_wayland(cfg, prog)) {
+        return run_native_wayland_session(cfg, prog);
+    }
+    return run_native_x11_session(cfg, prog);
+}
+
+/* Hands off an eligible non-zygote session, optionally via live-snap and/or venus-output. */
+static int launch_native_session_handoff(
+    const struct cranos_init_cfg *cfg,
+    const char *prog,
+    int use_wayland
+) {
+    if (use_wayland && strcmp(prog, "chrome") == 0 && !env_nonempty("CRANOS_OPEN_HANDLER") &&
+        cfg->chrome_open_handler_path && cfg->chrome_open_handler_path[0]) {
+        /* Export before cranos_snap_wait --live-session so restore open-target dispatch sees it. */
+        setenv("CRANOS_OPEN_HANDLER", cfg->chrome_open_handler_path, 1);
+    }
+
+    int use_live_snap = env_eq_one("CRANOS_LIVE_SNAP") &&
+                        !env_eq_one("CRANOS_SNAPSHOT_PREPARE") &&
+                        cfg->snap_wait_bin && access(cfg->snap_wait_bin, X_OK) == 0;
+    char venus_owner[384];
+    int has_venus_owner = resolve_venus_output(cfg, prog, venus_owner, sizeof(venus_owner));
+
+    if (use_live_snap) {
+        if (has_venus_owner) {
+            if (open_dri_card_fd197(cfg->dri_card_path) != 0) {
+                perror("cranos_init: open dri card0");
+                return 1;
+            }
+        }
+        execl(cfg->snap_wait_bin, cfg->snap_wait_bin,
+              "--live-session", "--", cfg->self_bin, "--session-only", prog, (char *)NULL);
+        perror("cranos_init: exec cranos_snap_wait --live-session");
         return 127;
     }
-    sess.all_clients[sess.all_clients_cnt++] = first_client;
-    sess.starting[sess.starting_cnt].pid = first_client;
-    snprintf(sess.starting[sess.starting_cnt].name, sizeof(sess.starting[sess.starting_cnt].name), "%s", prog);
-    sess.starting_cnt++;
 
-    int keep_alive = env_eq_one("CRANOS_KEEP_ALIVE");
-    if (!keep_alive) {
-        int rc = 0;
-        for (;;) {
-            int st = 0;
-            pid_t w = waitpid(-1, &st, 0);
-            if (w < 0) {
-                if (errno == EINTR && !g_init_stop) continue;
-                break;
-            }
-            if (w == server || w == bridge || w == first_client) {
-                rc = status_to_code(st);
-                break;
-            }
+    if (has_venus_owner) {
+        if (open_dri_card_fd197(cfg->dri_card_path) != 0) {
+            perror("cranos_init: open dri card0");
+            return 1;
         }
-        kill_all_session_procs(server, bridge, sess.all_clients, sess.all_clients_cnt);
-        dump_output_tail(cfg->output_path);
-        return rc;
+        if (drop_to_unprivileged(cfg) != 0) return 126;
+        execl(venus_owner, venus_owner, cfg->self_bin, "--session-only", prog, (char *)NULL);
+        perror("cranos_init: exec venus-output");
+        return 127;
     }
 
-    /* Keep-alive mode: wait up to 500 ms for x11 bridge to create ctl FIFO, else create it. */
-    int server_exited = 0, bridge_exited = 0;
-    int bridge_st = 0;
-    for (int i = 0; i < 50 && !g_init_stop; i++) {
-        struct stat st;
-        if (stat(cfg->ctl_fifo_path, &st) == 0 && S_ISFIFO(st.st_mode)) break;
-        int wst = 0;
-        pid_t w = waitpid(-1, &wst, WNOHANG);
-        while (w > 0) {
-            if (w == server) { server_exited = 1; server_st = wst; }
-            else if (w == bridge) { bridge_exited = 1; bridge_st = wst; }
-            else {
-                for (size_t k = 0; k < sess.starting_cnt; k++) {
-                    if (sess.starting[k].pid == w) {
-                        int c = status_to_code(wst);
-                        if (c != 0) {
-                            snprintf(sess.failed_msg, sizeof(sess.failed_msg),
-                                     "%s ended with status %d before a frame", sess.starting[k].name, c);
-                        }
-                        sess.starting[k] = sess.starting[--sess.starting_cnt];
-                        break;
-                    }
-                }
-            }
-            w = waitpid(-1, &wst, WNOHANG);
-        }
-        if (server_exited || bridge_exited) break;
-        struct timespec ts = {0, 10000000}; /* 10 ms */
-        nanosleep(&ts, NULL);
+    if (use_wayland) {
+        return run_native_wayland_session(cfg, prog);
     }
-    struct stat fst;
-    if (!server_exited && !bridge_exited &&
-        (stat(cfg->ctl_fifo_path, &fst) != 0 || !S_ISFIFO(fst.st_mode))) {
-        (void)mkfifo(cfg->ctl_fifo_path, 0600);
-    }
-    if (!server_exited && !bridge_exited) {
-        sess.ctl_fd = open(cfg->ctl_fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    }
-
-    (void)collect_ctl_apps(cfg, &sess.ctl_apps, &sess.n_ctl_apps);
-
-    while (!g_init_stop && !server_exited && !bridge_exited) {
-        int wst = 0;
-        pid_t w;
-        while ((w = waitpid(-1, &wst, WNOHANG)) > 0) {
-            if (w == server) {
-                server_exited = 1;
-                server_st = wst;
-            } else if (w == bridge) {
-                bridge_exited = 1;
-                bridge_st = wst;
-            } else {
-                for (size_t k = 0; k < sess.starting_cnt; k++) {
-                    if (sess.starting[k].pid == w) {
-                        int c = status_to_code(wst);
-                        if (c != 0) {
-                            snprintf(sess.failed_msg, sizeof(sess.failed_msg),
-                                     "%s ended with status %d before a frame", sess.starting[k].name, c);
-                        }
-                        sess.starting[k] = sess.starting[--sess.starting_cnt];
-                        break;
-                    }
-                }
-                for (size_t k = 0; k < sess.all_clients_cnt; k++) {
-                    if (sess.all_clients[k] == w) {
-                        sess.all_clients[k] = sess.all_clients[--sess.all_clients_cnt];
-                        break;
-                    }
-                }
-            }
-        }
-        if (server_exited || bridge_exited) break;
-
-        drain_ctl_fifo(cfg, &sess);
-
-        if (!sess.seen_first_present && access(cfg->first_present_path, F_OK) == 0) {
-            sess.seen_first_present = 1;
-            sess.starting_cnt = 0;
-            sess.failed_msg[0] = '\0';
-        } else if (!sess.seen_first_present && sess.failed_msg[0] != '\0' && sess.starting_cnt == 0) {
-            if (sess.ctl_fd >= 0) close(sess.ctl_fd);
-            free_ctl_apps(sess.ctl_apps, sess.n_ctl_apps);
-            kill_all_session_procs(server, bridge, sess.all_clients, sess.all_clients_cnt);
-            dump_output_tail(cfg->output_path);
-            printf("%s\n", sess.failed_msg);
-            fflush(stdout);
-            return 14;
-        }
-
-        if (sess.ctl_fd >= 0) {
-            struct pollfd pfd = { .fd = sess.ctl_fd, .events = POLLIN };
-            int pr = poll(&pfd, 1, 50);
-            if (pr > 0 && (pfd.revents & POLLIN)) {
-                drain_ctl_fifo(cfg, &sess);
-            }
-        } else {
-            struct timespec ts = {0, 50000000}; /* 50 ms */
-            nanosleep(&ts, NULL);
-        }
-    }
-
-    if (sess.ctl_fd >= 0) close(sess.ctl_fd);
-    free_ctl_apps(sess.ctl_apps, sess.n_ctl_apps);
-    kill_all_session_procs(server, bridge, sess.all_clients, sess.all_clients_cnt);
-    dump_output_tail(cfg->output_path);
-
-    int rc = 0;
-    if (server_exited) {
-        int c = status_to_code(server_st);
-        if (c != 0) {
-            printf("X server ended with status %d\n", c);
-            rc = 13;
-        }
-    }
-    if (bridge_exited) {
-        int c = status_to_code(bridge_st);
-        if (c != 0) {
-            printf("X11 bridge ended with status %d\n", c);
-            rc = 13;
-        }
-    }
-    fflush(stdout);
-    return rc;
+    return run_native_x11_session(cfg, prog);
 }
 
 #ifndef CRANOS_INIT_TEST
@@ -956,15 +1723,22 @@ static void log_init_serial(const char *line) {
 }
 
 int main(int argc, char **argv) {
+    const struct cranos_init_cfg *cfg = &PROD_CFG;
+    if (argc == 3 && strcmp(argv[1], "--session-only") == 0) {
+        return run_session_only(cfg, argv[2]);
+    }
     if (argc != 2) return 64;
     const char *prog = argv[1];
-    const struct cranos_init_cfg *cfg = &PROD_CFG;
 
     struct mount_spec mounts[MAX_MOUNTS];
     int mcnt = 0;
     int need_scoped = 0;
-    enum init_elig elig = check_hot_path_eligibility(cfg, prog, mounts, &mcnt, &need_scoped);
+    int use_wayland = 0;
+    enum init_elig elig = check_hot_path_eligibility(
+        cfg, prog, mounts, &mcnt, &need_scoped, &use_wayland
+    );
     if (elig == ELIG_BAD_ARG) return 64;
+    if (elig == ELIG_BAD_NET) return 77;
     if (elig == ELIG_BAD_MOUNT) return 79;
     if (elig == ELIG_FALLBACK_SHELL) {
         execl("/usr/bin/bash", "/usr/bin/bash", "/mnt/launch.sh", prog, (char *)NULL);
@@ -990,7 +1764,7 @@ int main(int argc, char **argv) {
     int dir_home = env_eq_one("CRANOS_DIR_HOME");
     int has_mounts_env = env_nonempty("CRANOS_MOUNTS");
     const char *grants_env = getenv("CRANOS_GRANTS");
-    int allow_grants = (!grants_env || strcmp(grants_env, "0") != 0);
+    int allow_grants = (!grants_env || !grants_env[0] || strcmp(grants_env, "1") == 0);
     int vfs_active = 0;
 
     if (need_scoped) {
@@ -1032,20 +1806,39 @@ int main(int argc, char **argv) {
         seed_home_and_bookmarks(cfg, mounts, mcnt);
     }
 
+    if (stage_open_file(cfg) != 0) {
+        return 1;
+    }
+
+    struct sigaction init_sa;
+    memset(&init_sa, 0, sizeof(init_sa));
+    init_sa.sa_handler = on_init_signal;
+    sigaction(SIGTERM, &init_sa, NULL);
+    sigaction(SIGINT, &init_sa, NULL);
+
+    int net_rc = setup_web_network(cfg, NULL);
+    if (net_rc != 0) {
+        return net_rc;
+    }
+
     int is_zygote = (strcmp(prog, "zygote") == 0);
     int64_t setup_ms = init_mono_ms() - t0;
-    const char *mode_str = is_zygote ? "zygote\n" : "x11\n";
-    (void)write_file_exact(cfg->mode_marker_path, mode_str, strlen(mode_str), 0644);
+    const char *mode_tag = is_zygote ? "zygote" : (use_wayland ? "wayland" : "x11");
+    char mode_line[32];
+    int mlen_tag = snprintf(mode_line, sizeof(mode_line), "%s\n", mode_tag);
+    if (mlen_tag > 0) {
+        (void)write_file_exact(cfg->mode_marker_path, mode_line, (size_t)mlen_tag, 0644);
+    }
     char ms_buf[32];
     int mlen = snprintf(ms_buf, sizeof(ms_buf), "%lld\n", (long long)setup_ms);
     if (mlen > 0) {
         (void)write_file_exact("/tmp/cranos-init.ms", ms_buf, (size_t)mlen, 0644);
     }
-    char trace[192];
+    char trace[224];
     snprintf(trace, sizeof(trace),
-             "[cranos-init] mode=%s prog=%s vfs=%d mounts=%d setup_ms=%lld\n",
-             is_zygote ? "zygote" : "x11", prog, vfs_active, mcnt,
-             (long long)setup_ms);
+             "[cranos-init] mode=%s prog=%s vfs=%d mounts=%d web=%d live=%d setup_ms=%lld\n",
+             mode_tag, prog, vfs_active, mcnt, env_eq_one("CRANOS_WEB"),
+             env_eq_one("CRANOS_LIVE_SNAP"), (long long)setup_ms);
     log_init_serial(trace);
 
     if (is_zygote) {
@@ -1053,6 +1846,6 @@ int main(int argc, char **argv) {
         perror("cranos_init: exec /mnt/cranos_zygote");
         return 127;
     }
-    return run_native_x11_session(cfg, prog);
+    return launch_native_session_handoff(cfg, prog, use_wayland);
 }
 #endif /* CRANOS_INIT_TEST */

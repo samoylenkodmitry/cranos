@@ -64,6 +64,8 @@ const RESTART_WAIT_NS: u64 = 60_000_000_000;
 
 /// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
+/// The jobs of these copies failed. The disk can still have an older copy of the same program.
+static FAILED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 /// [`finish`] runs, so nothing else moves on.
 static RESTARTS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +91,7 @@ pub fn step() -> bool {
         Poll::Ready(Ok(())) => {}
         Poll::Ready(Err(error)) => {
             crate::kprintln!("[vm-snapshot-store] persist '{}' skipped: {error}", job.key);
+            FAILED.lock().push(job.key);
         }
     }
     true
@@ -122,11 +125,12 @@ pub fn time_left_ns(key: &str) -> Option<u64> {
 
 /// Returns true when the newest copy of `key` is on the disk.
 pub fn is_saved(key: &str) -> bool {
-    time_left_ns(key).is_none() && super::has_slot(key)
+    time_left_ns(key).is_none() && !FAILED.lock().iter().any(|failed| failed == key) && super::has_slot(key)
 }
 
 /// Ends the job of `key`. The caller deletes the copy or has a newer one.
 pub fn cancel(key: &str) {
+    FAILED.lock().retain(|failed| failed != key);
     let mut jobs = JOBS.lock();
     if jobs.front().is_some_and(|job| job.key == key) {
         DONE_MIB.store(0, Ordering::Relaxed);

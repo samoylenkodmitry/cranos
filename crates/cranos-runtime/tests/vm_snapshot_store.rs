@@ -660,6 +660,25 @@ fn a_deleted_copy_never_comes_back() {
 }
 
 #[test]
+fn an_older_copy_does_not_count_as_the_newest_one() {
+    let _lock = boot();
+    save("one", 1).unwrap();
+    // The store opens again and does not find its file in time.
+    disk().resets += 1;
+    disk().service_thinks = true;
+    start("one", 2);
+    while pass() {
+        disk().now += 100_000_000;
+    }
+    disk().service_thinks = false;
+    idle(5);
+    assert_eq!(entries().len(), 1);
+    assert!(!save::is_saved("one"), "the disk has only the older copy");
+    save("one", 3).unwrap();
+    assert_eq!(load("one"), Some(3));
+}
+
+#[test]
 fn a_newer_copy_replaces_a_running_one() {
     for steps in 0.. {
         let _lock = boot();

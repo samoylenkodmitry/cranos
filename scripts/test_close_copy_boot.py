@@ -86,11 +86,10 @@ class Session:
         reply = self.desktop.post("/storage/vfs", dict(action="read", path=f"/vol1/{program}/report"))
         return dict(re.findall(r"(\w+)=(\w+)", reply.get("text", ""))) if reply["ok"] else {}
 
-    def start(self, program, limit=None, picture=False):
+    def start(self, program, limit=None):
         """Start the program and check its memory. Return its report.
 
         `limit` is the longest allowed pause until its first picture, for a memory from the disk.
-        `picture` saves the window that shows how much of the memory is there.
         """
         before = self.report(program)
         self.longest_ms()
@@ -102,10 +101,8 @@ class Session:
             assert surface in surfaces(window), f"the program ended: {self.text()[-3000:]}"
             return window["surface_id"] == surface and window["presented"]
 
-        if limit or picture:
+        if limit:
             wait_for("progress", lambda: self.memory()["loading_percent"], 10)
-        if picture:
-            self.desktop.screen("coming-back", settle=0)
         wait_for("first picture", shown, 90)
         pause = self.longest_ms()
         print(f"  {program}: a picture after {time.monotonic() - began:.1f} s, longest pause {pause:.1f} ms", flush=True)
@@ -129,6 +126,7 @@ class Session:
         """Close the window while the memory of the program comes from the disk."""
         surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
         percent = wait_for("progress", lambda: self.memory()["loading_percent"], 10)
+        self.desktop.screen("coming-back", settle=0)
         self.desktop.press(tag="window:close", owner="desktop:guest")
         wait_for("end of the start", lambda: surface not in surfaces(self.desktop.get("/vm/window")), 10)
         assert self.memory()["loading_percent"] is None and "vm-snapshot-store] loaded" not in self.text()
@@ -261,7 +259,7 @@ def little_memory(session, limit):
     told = session.told("first")
     session.close("second", surface, limit)
     session.wait_saved(limit)
-    _, again = session.start("first", picture=not told)
+    _, again = session.start("first")
     if told:
         assert again["run"] != report["run"], (again, report)
     else:

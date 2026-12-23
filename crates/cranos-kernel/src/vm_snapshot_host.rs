@@ -631,7 +631,8 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     let was_there = list.len() < count;
     drop(list);
     if was_there && !save::is_saved(snap.store_key()) {
-        save::cancel(snap.store_key());
+        // The disk can have an older copy. The program must not go back to it.
+        let _ = crate::vm_snapshot_store::forget(snap.store_key());
         if let Some(label) = program_label(snap.store_key()) {
             tell(format!("The memory was not enough to keep {label}. It starts new next time."));
         }

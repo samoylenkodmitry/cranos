@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyModifiers};
 use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Screen, View};
 use cranos_runtime::session_end::{Goal, Origin};
+use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
 use cranos_shell::icons::{Symbol, SymbolView};
 use cranos_shell::theme::{FollowLook, size, space, strong, text};
@@ -343,7 +344,8 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
             }
             if let Some(name) = view.field {
                 let dots = "•".repeat(view.letters);
-                TextField("lock:password".into(), None, dots, name.into(), true, Modifier::empty().width(FIELD_W), || {});
+                let cursor = Some(TextEdit::at_end(&dots));
+                TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), || {});
             }
             // The line keeps its place, so nothing moves when a message appears.
             let message = if view.busy { "Checking…".into() } else { view.message.clone() };

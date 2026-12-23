@@ -478,6 +478,16 @@ pub fn request_shutdown(binding: Binding) -> bool {
     true
 }
 
+/// The second order to a group that ends already. It ends its programs at once and writes its files.
+pub fn end_programs(binding: Binding) -> bool {
+    let mut groups = GROUPS.lock();
+    let Some(slot) = groups.iter_mut().find(|g| g.binding == binding && g.table.is_closing()) else {
+        return false;
+    };
+    slot.table.enqueue_shutdown();
+    true
+}
+
 /// Formats JSON telemetry for `GET /zygote/status` and `/vm/status`.
 pub fn status_json() -> String {
     let guard = GROUPS.lock();

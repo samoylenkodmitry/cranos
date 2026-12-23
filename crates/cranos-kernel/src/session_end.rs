@@ -24,9 +24,6 @@ static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
 
-/// A guest gives its programs 5 seconds. Then it saves.
-const GUEST_END_NS: u64 = 15_000_000_000;
-const WINDOWS_END_NS: u64 = 120_000_000_000;
 /// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
 const READ_NS: u64 = 5_000_000_000;
@@ -85,7 +82,7 @@ pub fn cancel() {
 }
 
 pub fn anyway() {
-    STATE.lock().anyway();
+    STATE.lock().anyway(now_nanos());
 }
 
 /// Works on the end of the session. Returns the goal when nothing holds the computer any more.
@@ -131,9 +128,12 @@ fn run(steps: Vec<Step>) {
             Step::Save(id) => {
                 crate::home_mark::save(id, true);
             }
-            Step::Write(id) => {
-                crate::home_mark::write_files(id);
-            }
+            Step::Write(WINDOWS) => stop(WINDOWS),
+            Step::Write(id) => with_guest(id, |guest| {
+                if !zygote_bridge::end_programs(guest) {
+                    crate::home_mark::write_files(id);
+                }
+            }),
             Step::End(id) => with_guest(id, |guest| {
                 if !zygote_bridge::request_shutdown(guest) && !live_window::end_display(guest) {
                     tools::close_guest(guest.instance, true);
@@ -188,8 +188,7 @@ fn programs() -> Vec<Program> {
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
     if svm_uefi::is_running() {
-        let way = Way::Request { end_ns: WINDOWS_END_NS };
-        out.push(without_window(WINDOWS, "Windows".into(), way));
+        out.push(without_window(WINDOWS, "Windows".into(), Way::Request));
     }
     if tools::is_building() && out.iter().all(|program| program.id != COMPILER) {
         out.push(without_window(COMPILER, "The compiler".into(), Way::Nothing));
@@ -202,7 +201,7 @@ fn program(guest: Running) -> Program {
     let way = if !guest.app {
         Way::Nothing
     } else if guest.asks_windows || !guest.open || zygote_bridge::is_zygote_host(guest.id) {
-        Way::Request { end_ns: GUEST_END_NS }
+        Way::Request
     } else {
         let copies = crate::home_mark::save_order(guest.id.surface).is_some_and(|order| order.copies());
         Way::Snapshot { kept: copies && crate::vm_snapshot_store::is_open() }

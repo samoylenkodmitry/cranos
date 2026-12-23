@@ -2474,6 +2474,11 @@ class CranosInitParityTests(unittest.TestCase):
         # The program is a child of its script, so the signal must reach the whole group.
         saves = f"trap 'sleep .5; echo saved >>\"$HOME/order\"; exit 0' TERM; touch $HOME/ready; {loop}"
         hangs = f"trap '' TERM; touch $HOME/ready; {loop}"
+        # Each write follows the last one within the 5 seconds. All of them need more time.
+        writes = "for n in {1..4}; do sleep 1.8; echo %s; done; echo saved >>\"$HOME/order\""
+        disk = writes % "\"254 0 vda 9 0 9 0 $n 0 9 0 0 0 0\" >\"$HOME/diskstats\""
+        folder = writes % "$((n * 2)) >\"$HOME/vfs-changes\""
+        long_write = "echo 7 >$HOME/vfs-changes; sleep 7; echo 8 >$HOME/vfs-changes; echo saved >>\"$HOME/order\""
         # The shell script finds the processes in /proc.
         runners = ("cranos_init",) if sys.platform == "darwin" else ("session.sh", "cranos_init")
         cases = [
@@ -2481,6 +2486,10 @@ class CranosInitParityTests(unittest.TestCase):
             for name, expected, program in (
                 ("program saves", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
                 ("program hangs", ["display"], f"bash -c {shlex.quote(hangs)}; true"),
+                *(
+                    (name, ["saved", "display"], f"trap {shlex.quote(save + '; exit 0')} TERM; touch $HOME/ready; {loop}")
+                    for name, save in (("writes to a disk", disk), ("writes to a folder", folder), ("one long write", long_write))
+                ),
             )
             for runner in runners
         ]
@@ -2530,6 +2539,8 @@ sys.exit(4)
                 session.replace("/tmp/", td + "/")
                 .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
                 .replace("/mnt/", td + "/")
+                .replace("/proc/diskstats", f"{td}/diskstats")
+                .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
             )
             cmd = ["bash", "-c", script, "session", f"{td}/apps/{first_name}.sh"]
         else:

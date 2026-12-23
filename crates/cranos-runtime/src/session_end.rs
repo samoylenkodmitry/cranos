@@ -4,17 +4,16 @@
 //! restarts or turns off. The kernel calls [`SessionEnd::update`] on each pass with the programs that
 //! still run and carries out the returned steps. Nothing here waits.
 //!
-//! Only this module decides that a program ends by force. It does so after the consent of the person,
-//! or when a guest has not answered for [`SILENT_STOP_NS`].
+//! Only this module decides that a program ends by force. It does so after a click of the person, or when
+//! a guest has not answered for [`SILENT_STOP_NS`]. Each click allows one step: the program gets the
+//! signal to end, then its guest writes its files without it, then the guest stops.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 const SECOND: u64 = 1_000_000_000;
-/// The time for a guest to write its files and to stand still for the copy of its memory.
-pub const SAVE_NS: u64 = 30 * SECOND;
-/// From here on the panel says that a guest writes slowly.
+/// From here on the panel says that a guest writes slowly, and a click allows the next step.
 pub const SLOW_SAVE_NS: u64 = 10 * SECOND;
 /// From here on the panel says that a guest does not answer.
 pub const SILENT_NS: u64 = 10 * SECOND;
@@ -59,9 +58,9 @@ pub enum Origin {
 /// How a program can end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// It takes a request and may refuse it. After its last window or after the consent it gets
-    /// `end_ns` to end.
-    Request { end_ns: u64 },
+    /// It takes a request and may refuse it. After its last window or after a click it gets the signal
+    /// to end.
+    Request,
     /// It takes no request, but its guest can write its files. `kept`: CranOS also copies its memory
     /// to the disk, so the program comes back at the next start. Otherwise the person decides.
     Snapshot { kept: bool },
@@ -101,9 +100,9 @@ pub enum Step {
     GoOn(u64),
     /// Let the guest write its files, copy its memory, then end the guest.
     Save(u64),
-    /// Let the guest write its files, then end the guest.
+    /// Let the guest write its files, then end the guest. The program itself saves nothing more.
     Write(u64),
-    /// Signal the program to end, wait for it and sync.
+    /// Signal the program to end. Its guest waits while the program writes files, then syncs and ends.
     End(u64),
     /// Drop the guest.
     Stop(u64),
@@ -125,7 +124,7 @@ enum Stage {
 struct Member {
     program: Program,
     stage: Stage,
-    /// The person saw this name and clicked "Restart Anyway".
+    /// The person saw this name and clicked "Restart Anyway". The next step uses this up.
     consent: bool,
     /// The last time with an open window.
     open_ns: u64,
@@ -140,42 +139,56 @@ impl Member {
         let id = self.program.id;
         let consent = self.consent;
         let silent = self.silent_ns(now);
-        let late = |since: u64, limit: u64| consent && now.saturating_sub(since) >= limit;
         let closed = self.stage == Stage::Asked && now.saturating_sub(self.open_ns) >= CLOSED_NS;
         let (stage, step) = match (self.stage, self.program.way) {
             (Stage::Stopped, _) => return None,
+            // The display of such a guest can end before its files are on the disk, so its silence says
+            // nothing.
+            (Stage::Ending { .. }, _) if consent => (Stage::Saving { since: now }, Step::Write(id)),
+            (Stage::Saving { .. }, _) if consent => (Stage::Stopped, Step::Stop(id)),
+            (Stage::Ending { .. } | Stage::Saving { .. }, _) => return None,
             // A guest without a sign of life has no use for a request.
             _ if silent >= SILENT_STOP_NS => (Stage::Stopped, Step::Stop(id)),
-            (_, Way::Request { .. }) if consent && silent >= SILENT_NS => (Stage::Stopped, Step::Stop(id)),
-            (Stage::Ending { since }, Way::Request { end_ns }) if late(since, end_ns) => {
-                (Stage::Stopped, Step::Stop(id))
-            }
-            (Stage::Saving { since }, _) if late(since, SAVE_NS) => (Stage::Stopped, Step::Stop(id)),
+            (_, Way::Request) if consent && silent >= SILENT_NS => (Stage::Stopped, Step::Stop(id)),
             (_, Way::Nothing) if consent => (Stage::Stopped, Step::Stop(id)),
-            (Stage::New | Stage::Asked, Way::Request { .. }) if consent || closed => {
-                (Stage::Ending { since: now }, Step::End(id))
-            }
-            (Stage::New, Way::Request { .. }) => (Stage::Asked, Step::Ask(id)),
-            (Stage::New | Stage::Asked, Way::Snapshot { kept }) if kept || consent => {
+            (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
+            (Stage::New, Way::Request) => (Stage::Asked, Step::Ask(id)),
+            (_, Way::Snapshot { kept }) if kept || consent => {
                 (Stage::Saving { since: now }, if kept { Step::Save(id) } else { Step::Write(id) })
             }
             _ => return None,
         };
         self.stage = stage;
+        self.consent = false;
         Some(step)
+    }
+
+    /// A step that began gets [`SLOW_SAVE_NS`], so a double click allows one step only.
+    fn takes_consent(&self, now: u64) -> bool {
+        match self.stage {
+            Stage::New | Stage::Asked => !self.consent,
+            Stage::Ending { since } | Stage::Saving { since } => {
+                !self.consent && now.saturating_sub(since) >= SLOW_SAVE_NS
+            }
+            Stage::Stopped => false,
+        }
     }
 
     fn status(&self, now: u64) -> &'static str {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "ends now",
-            _ if self.silent_ns(now) >= SILENT_NS => "does not answer",
+            (Stage::Ending { since } | Stage::Saving { since }, _)
+                if now.saturating_sub(since) >= SLOW_SAVE_NS =>
+            {
+                "still saves its files. Without this its last changes are lost"
+            }
             (Stage::Ending { .. }, _) => "saves its work and ends",
-            (Stage::Saving { since }, way) if now.saturating_sub(since) < SLOW_SAVE_NS => match way {
-                Way::Snapshot { kept: true } => "is being saved and comes back at the next start",
-                _ => "saves its files and ends",
-            },
-            (Stage::Saving { .. }, _) => "takes long to save its files",
-            (_, Way::Request { .. }) => "has not closed yet",
+            (Stage::Saving { .. }, Way::Snapshot { kept: true }) => {
+                "is being saved and comes back at the next start"
+            }
+            (Stage::Saving { .. }, _) => "saves its files and ends",
+            _ if self.silent_ns(now) >= SILENT_NS => "does not answer",
+            (_, Way::Request) => "has not closed yet",
             (_, Way::Snapshot { .. } | Way::Nothing) => "still runs. CranOS cannot ask it to end",
         }
     }
@@ -296,14 +309,12 @@ impl SessionEnd {
 
     /// The person accepts the loss for everything on the panel. A program that appears later gets a
     /// request first.
-    pub fn anyway(&mut self) {
+    pub fn anyway(&mut self, now: u64) {
         let Some(run) = &mut self.run else { return };
         if let Phase::Disks { anyway, .. } = &mut run.phase {
             *anyway = true;
         }
-        for member in &mut run.members {
-            member.consent = true;
-        }
+        run.accept(now);
     }
 
     /// Takes the programs that run now and the state of the disks. The caller carries out the steps in
@@ -319,7 +330,7 @@ impl SessionEnd {
                 return self.leave(Outcome::OutOfTime(open));
             }
             Origin::Watchdog if elapsed >= UNATTENDED_NS => {
-                run.members.iter_mut().for_each(|member| member.consent = true);
+                run.accept(now);
             }
             _ => {}
         }
@@ -332,6 +343,12 @@ impl SessionEnd {
 }
 
 impl Run {
+    fn accept(&mut self, now: u64) {
+        for member in self.members.iter_mut().filter(|member| member.takes_consent(now)) {
+            member.consent = true;
+        }
+    }
+
     fn take(&mut self, now: u64, programs: Vec<Program>) {
         self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
         for program in programs {
@@ -409,7 +426,7 @@ impl Run {
                 .iter()
                 .map(|member| format!("{} {}.", member.program.name, member.status(now)))
                 .collect();
-            view.anyway = self.members.iter().any(|member| !member.consent).then_some(force);
+            view.anyway = self.members.iter().any(|member| member.takes_consent(now)).then_some(force);
             return view;
         }
         match (&self.phase, &self.disks) {

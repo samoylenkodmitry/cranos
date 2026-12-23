@@ -2,7 +2,7 @@ use cranos_runtime::session_end::*;
 
 const S: u64 = 1_000_000_000;
 const RESTART: Goal = Goal::Restart { entry: None };
-const ASKS: Way = Way::Request { end_ns: 15 * S };
+const ASKS: Way = Way::Request;
 
 /// A desktop with programs. Time and answers come from the test.
 struct Desk {
@@ -95,14 +95,32 @@ fn a_program_that_refuses_waits_for_the_person() {
     assert!(view.lines[0].contains("Editor") && view.cancel, "{view:?}");
     assert_eq!(view.anyway, Some("Restart Anyway"));
 
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::End(1)], "it still gets time to save");
     assert_eq!(desk.view().anyway, None);
-    desk.end.anyway();
-    assert_eq!(desk.wait(14, 0), [], "a second click does not make it faster");
-    assert_eq!(desk.wait(2, 0), [Step::Stop(1)]);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [], "a double click allows one step only");
     desk.ends(1);
     assert_eq!(desk.wait(1, 0), [Step::Eject]);
+}
+
+#[test]
+fn a_program_that_writes_for_long_ends_only_with_a_click() {
+    let mut desk = Desk::new(&[(1, "Browser", ASKS)]);
+    desk.begin(RESTART, Origin::Person);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+    // Its display has ended, so the guest gives no sign of life while it writes to a slow disk.
+    assert_eq!(desk.wait(600, 1), []);
+    let view = desk.view();
+    assert_eq!(view.lines, ["Browser still saves its files. Without this its last changes are lost."]);
+    assert_eq!(view.anyway, Some("Restart Anyway"));
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(9, 1), [Step::Write(1)], "its files go to the disk without the program");
+    assert_eq!(desk.view().anyway, None);
+    assert_eq!(desk.wait(600, 1), []);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(600, 1), [Step::Stop(1)]);
 }
 
 #[test]
@@ -120,8 +138,8 @@ fn a_guest_without_a_window_ends_without_a_click() {
     // Its program still works. Without a click no force ends it.
     assert_eq!(desk.wait(300, 0), []);
     assert_eq!(desk.view().anyway, Some("Restart Anyway"));
-    desk.end.anyway();
-    assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
 }
 
 #[test]
@@ -191,7 +209,7 @@ fn consent_stops_a_silent_guest_at_once() {
     let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
     desk.begin(RESTART, Origin::Person);
     desk.wait(11, 1);
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 1), [Step::Stop(1)]);
 }
 
@@ -208,7 +226,7 @@ fn a_guest_that_answers_again_stays() {
 fn a_program_that_starts_late_is_asked_and_has_no_consent() {
     let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
     desk.begin(RESTART, Origin::Person);
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::End(1)]);
     desk.start(2, "Browser", ASKS);
     assert_eq!(desk.wait(1, 0), [Step::Ask(2)]);
@@ -233,9 +251,9 @@ fn a_program_that_comes_back_needs_no_click() {
     assert!(desk.view().lines[0].contains("comes back at the next start"));
     // Its files go to a slow disk. No force ends it without a click.
     assert_eq!(desk.wait(300, 0), []);
-    assert!(desk.view().lines[0].contains("takes long"));
+    assert!(desk.view().lines[0].contains("still saves its files"));
     assert_eq!(desk.view().anyway, Some("Restart Anyway"));
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
 
@@ -255,13 +273,13 @@ fn a_program_that_does_not_come_back_needs_a_click_and_saves_its_files() {
     assert_eq!(desk.begin(RESTART, Origin::Person), []);
     assert_eq!(desk.wait(100, 0), []);
     assert!(desk.view().lines[0].contains("cannot ask it to end"));
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
     assert!(desk.view().lines[0].contains("saves its files"));
-    // The time of a slow disk has an end, because the person accepted the loss.
-    assert_eq!(desk.wait(10, 0), []);
-    assert!(desk.view().lines[0].contains("takes long to save its files"));
-    assert_eq!(desk.wait(19, 0), []);
+    // The click was no consent to lose the files of a slow disk.
+    assert_eq!(desk.wait(300, 0), []);
+    assert!(desk.view().lines[0].contains("still saves its files"));
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
 
@@ -271,7 +289,7 @@ fn a_program_without_any_way_waits_for_the_click() {
     assert_eq!(desk.begin(RESTART, Origin::Person), []);
     assert_eq!(desk.wait(100, 0), []);
     assert!(desk.view().lines[0].contains("cannot ask it to end"));
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
 
@@ -296,7 +314,8 @@ fn the_watchdog_restarts_in_every_case() {
     assert_eq!(desk.wait(59, 0), []);
     assert_eq!(desk.wait(1, 0), [Step::End(1), Step::Stop(2)]);
     let steps = desk.wait(30, 0);
-    assert_eq!(steps, [Step::Stop(1), Step::Eject, Step::Finish(RESTART)], "also when nothing ends");
+    let forced = [Step::Write(1), Step::Stop(1), Step::Eject, Step::Finish(RESTART)];
+    assert_eq!(steps, forced, "also when nothing ends");
 }
 
 #[test]
@@ -311,7 +330,7 @@ fn a_slow_disk_is_shown_and_needs_a_click() {
     assert_eq!((view.cancel, view.anyway), (false, Some("Restart Anyway")));
     assert_eq!(desk.end.cancel(), [], "the volumes are on their way out");
     assert!(desk.end.is_active());
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     assert_eq!(desk.wait(2, 0), [Step::Finish(RESTART)]);
 }
 
@@ -319,7 +338,7 @@ fn a_slow_disk_is_shown_and_needs_a_click() {
 fn consent_for_a_program_is_no_consent_for_a_disk() {
     let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
     desk.begin(RESTART, Origin::Person);
-    desk.end.anyway();
+    desk.end.anyway(desk.now);
     desk.wait(1, 0);
     desk.ends(1);
     assert_eq!(desk.wait(1, 0), [Step::Eject]);

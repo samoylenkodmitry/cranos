@@ -25,17 +25,32 @@ programs_run() {
     return 1
 }
 
-# The programs end first, so they can write their files and still have their display.
+# Counts the finished writes of this guest into "written". True while a write is on its way.
+# files_written.h does the same for the other supervisors.
+count_writes() {
+    local fields busy=0
+    written=0
+    if read -r written </run/cranos-vfs-changes; then busy=$((written & 1)); fi
+    while read -r -a fields; do
+        ((written += fields[7], busy |= fields[11] > 0)) || true
+    done </proc/diskstats
+    ((busy))
+} 2>/dev/null
+
+# The programs end first, so they can write their files and still have their display. A program that
+# writes no file for 5 seconds ends by force.
 cleanup() {
-    local signal client i
+    local signal client quiet written seen=
     trap '' TERM
     if (( ${#clients[@]} )); then
         for signal in TERM KILL; do
             for client in "${clients[@]}"; do
                 kill -s "$signal" -- "-$client" 2>/dev/null || true
             done
-            for ((i=0;i<100;i++)); do
+            for ((quiet=0;quiet<100;quiet++)); do
                 programs_run || break 2
+                if count_writes || [[ $written != "$seen" ]]; then quiet=0; fi
+                seen=$written
                 sleep .05
             done
         done

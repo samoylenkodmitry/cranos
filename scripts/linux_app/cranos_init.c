@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "files_written.h"
 #include "open_file_stage.h"
 
 #ifdef __linux__
@@ -984,7 +985,8 @@ static pid_t spawn_client_app(
 }
 
 /* The host waits 15 seconds for the end of the whole guest. */
-#define PROGRAM_END_MS 5000
+/* A program that ends gets this time after its last write. */
+#define PROGRAM_QUIET_MS 5000
 
 /* Reaps the children that have ended. Returns the number of process groups that still run. */
 static size_t reap_groups(const pid_t *groups, size_t n) {
@@ -996,14 +998,14 @@ static size_t reap_groups(const pid_t *groups, size_t n) {
     return live;
 }
 
-/* Sends a signal to all programs and waits for their end. */
-static size_t end_groups(const pid_t *groups, size_t n, int signal_nr, int wait_ms) {
+/* Sends a signal to all programs. Waits for their end, or until nothing writes a file for this time. */
+static size_t end_groups(const pid_t *groups, size_t n, int signal_nr, int quiet_ms) {
     for (size_t i = 0; i < n; i++) {
         if (groups[i] > 1) (void)kill(-groups[i], signal_nr);
     }
-    int64_t deadline = init_mono_ms() + wait_ms;
+    struct write_watch watch = {0};
     size_t live;
-    while ((live = reap_groups(groups, n)) > 0 && init_mono_ms() < deadline) {
+    while ((live = reap_groups(groups, n)) > 0 && ms_without_write(&watch, init_mono_ms()) < quiet_ms) {
         struct timespec ts = {0, 2000000}; /* 2 ms */
         nanosleep(&ts, NULL);
     }
@@ -1019,7 +1021,7 @@ static void kill_all_session_procs(
     const pid_t *clients,
     size_t n_clients
 ) {
-    if (end_groups(clients, n_clients, SIGTERM, PROGRAM_END_MS) > 0) {
+    if (end_groups(clients, n_clients, SIGTERM, PROGRAM_QUIET_MS) > 0) {
         (void)end_groups(clients, n_clients, SIGKILL, 500);
     }
     const pid_t display[] = {bridge, xwl_pid, primary};

@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "files_written.h"
+
 #ifdef __linux__
 #include <grp.h>
 #include <linux/fuse.h>
@@ -1961,6 +1963,34 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
 /* Image.vfs_ro() writes etc/cran-vfs-daemon-v1 only when this marker is present in the binary. */
 __attribute__((used)) static const char VFS_DAEMON_MARKER[] = "cran-vfs-daemon-v1";
 
+static int changes_files(uint32_t opcode) {
+    switch (opcode) {
+    case FUSE_WRITE:
+    case FUSE_FSYNC:
+    case FUSE_FSYNCDIR:
+    case FUSE_SETATTR:
+    case FUSE_FALLOCATE:
+    case FUSE_CREATE:
+    case FUSE_MKDIR:
+    case FUSE_SYMLINK:
+    case FUSE_UNLINK:
+    case FUSE_RMDIR:
+    case FUSE_RENAME:
+    case FUSE_RENAME2:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Counts the start and the end of a change for the program that ends the session. */
+static void count_change(int fd, uint64_t *count) {
+    char text[24];
+    int len = snprintf(text, sizeof(text), "%llu\n", (unsigned long long)++*count);
+    ssize_t written = pwrite(fd, text, (size_t)len, 0);
+    (void)written;
+}
+
 static int write_ready_file(const char *ready_path) {
     if (!ready_path) {
         return 0;
@@ -2027,6 +2057,12 @@ int main(int argc, char **argv) {
         perror("vfs_ro: mount fuse");
         close(fuse_fd);
         return 1;
+    }
+
+    int changes_fd = -1;
+    uint64_t changes = 0;
+    if (rw_mode) {
+        changes_fd = open(CRANOS_VFS_CHANGES_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     }
 
     /* Drop root privileges immediately after mount before serving any request. */
@@ -2139,8 +2175,15 @@ int main(int argc, char **argv) {
             continue;
         }
         size_t resp_len = 0;
+        struct fuse_in_header head = {0};
+        if ((size_t)n >= sizeof(head)) {
+            memcpy(&head, req_buf, sizeof(head));
+        }
+        int counts = changes_fd >= 0 && changes_files(head.opcode);
+        if (counts) count_change(changes_fd, &changes);
         vfs_handle_fuse_msg(&st, req_buf, (size_t)n, resp_buf, io_cap,
                             &resp_len);
+        if (counts) count_change(changes_fd, &changes);
         if (resp_len > 0) {
             if (write_all(fuse_fd, resp_buf, resp_len) != 0 &&
                 errno == ENODEV) {

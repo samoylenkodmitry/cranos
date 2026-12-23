@@ -7,9 +7,19 @@
  * exact same behavioral parity suite against both `launch.sh`/`session.sh` and `cranos_init`.
  */
 #define CRANOS_INIT_TEST 1
+/* The test counts the writes. Another program of this computer can write at any time. */
+static const char *test_path(const char *name);
+#define CRANOS_DISKSTATS_PATH test_path("diskstats")
+#define CRANOS_VFS_CHANGES_PATH test_path("vfs-changes")
 #include "cranos_init.c"
 
 #include <assert.h>
+
+static const char *test_path(const char *name) {
+    static char path[256];
+    snprintf(path, sizeof(path), "%s/%s", getenv("HOME"), name);
+    return path;
+}
 
 static void run_self_tests(void) {
     /* 1. Mount CSV parser parity with launch.sh regex. */

@@ -1,0 +1,228 @@
+//! The text cursor of a field and the text that a person selected.
+//!
+//! The owner of a field keeps its text as a string. [`TextEdit`] has only two places in it, so each field
+//! and the editor use the same rules for the keys.
+
+use alloc::string::String;
+use core::ops::Range;
+
+/// What a field accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    /// The text can have more than one line.
+    pub lines: bool,
+    /// Largest length in bytes.
+    pub max: usize,
+    /// The screen hides the text, so nobody can copy it.
+    pub secret: bool,
+}
+
+/// A key that a field knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKey {
+    Char(char),
+    Enter,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// What the owner of the field does after a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// The key is not for this field.
+    Ignored,
+    /// The field used the key. The text is the same.
+    Used,
+    /// The text changed.
+    Changed,
+    /// The clipboard gets this text. The text of the field is the same.
+    Copy(String),
+    /// The clipboard gets this text, and the field lost it.
+    Cut(String),
+    /// The owner reads the clipboard and calls [`TextEdit::paste`].
+    Paste,
+}
+
+/// Place of the cursor and the other end of the selection. Both are bytes in the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextEdit {
+    cursor: usize,
+    mark: usize,
+    /// Characters before the cursor in its line, while Up and Down cross shorter lines.
+    column: Option<usize>,
+}
+
+impl TextEdit {
+    /// The cursor stands after the last character.
+    pub fn at_end(text: &str) -> Self {
+        Self::at(text, text.len())
+    }
+
+    /// The cursor stands at a byte, or at the start of the character there.
+    pub fn at(text: &str, byte: usize) -> Self {
+        let cursor = start_of_character(text, byte);
+        Self { cursor, mark: cursor, column: None }
+    }
+
+    /// The same places. When the text changed somewhere else and has no such places, the cursor goes to its end.
+    pub fn within(self, text: &str) -> Self {
+        let fits = |at| at <= text.len() && text.is_char_boundary(at);
+        if fits(self.cursor) && fits(self.mark) { self } else { Self::at_end(text) }
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// The selected bytes. The range is empty without a selection.
+    pub fn selection(&self) -> Range<usize> {
+        self.cursor.min(self.mark)..self.cursor.max(self.mark)
+    }
+
+    /// Handles a key. A letter of a shortcut comes as the Latin letter.
+    pub fn key(&mut self, text: &mut String, key: EditKey, shift: bool, ctrl: bool, rules: Rules) -> Reply {
+        *self = self.within(text);
+        let column = self.column.take();
+        match key {
+            EditKey::Char(c) if ctrl => return self.shortcut(text, c.to_ascii_lowercase(), rules),
+            EditKey::Char(c) => return self.insert(text, c.encode_utf8(&mut [0; 4]), rules),
+            EditKey::Enter if rules.lines && !ctrl => return self.insert(text, "\n", rules),
+            EditKey::Enter => return Reply::Ignored,
+            EditKey::Backspace | EditKey::Delete => {
+                let mut range = self.selection();
+                if range.is_empty() && key == EditKey::Backspace {
+                    range.start = before(text, self.cursor);
+                } else if range.is_empty() {
+                    range.end = after(text, self.cursor);
+                }
+                if range.is_empty() {
+                    return Reply::Used;
+                }
+                self.replace(text, range, "");
+                return Reply::Changed;
+            }
+            EditKey::Up | EditKey::Down if !rules.lines => return Reply::Ignored,
+            _ => {}
+        }
+        let selected = self.selection();
+        let line = line_of(text, self.cursor);
+        self.cursor = match key {
+            // Without Shift an arrow key goes to the end of the selection first.
+            EditKey::Left if !shift && !selected.is_empty() => selected.start,
+            EditKey::Right if !shift && !selected.is_empty() => selected.end,
+            EditKey::Left => before(text, self.cursor),
+            EditKey::Right => after(text, self.cursor),
+            EditKey::Home if ctrl => 0,
+            EditKey::End if ctrl => text.len(),
+            EditKey::Home => line.start,
+            EditKey::End => line.end,
+            _ => {
+                let wanted = column.unwrap_or_else(|| text[line.start..self.cursor].chars().count());
+                self.column = Some(wanted);
+                let other = match key {
+                    EditKey::Up if line.start > 0 => Some(line_of(text, line.start - 1)),
+                    EditKey::Down if line.end < text.len() => Some(line_of(text, line.end + 1)),
+                    _ => None,
+                };
+                match other {
+                    Some(line) => {
+                        let found = text[line.clone()].char_indices().nth(wanted);
+                        found.map_or(line.end, |(at, _)| line.start + at)
+                    }
+                    None if key == EditKey::Up => 0,
+                    None => text.len(),
+                }
+            }
+        };
+        if !shift {
+            self.mark = self.cursor;
+        }
+        Reply::Used
+    }
+
+    /// Puts text from the clipboard in the place of the selection.
+    pub fn paste(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
+        *self = self.within(text);
+        self.column = None;
+        let new = if rules.lines { new } else { new.trim_end_matches(['\r', '\n']) };
+        let mut clean = String::new();
+        for c in new.replace("\r\n", "\n").chars() {
+            match c {
+                '\n' if rules.lines => clean.push(c),
+                '\n' | '\r' | '\t' => clean.push(' '),
+                c if c.is_control() => {}
+                c => clean.push(c),
+            }
+        }
+        self.insert(text, &clean, rules)
+    }
+
+    fn shortcut(&mut self, text: &mut String, letter: char, rules: Rules) -> Reply {
+        let range = self.selection();
+        match letter {
+            'a' => {
+                (self.mark, self.cursor) = (0, text.len());
+                Reply::Used
+            }
+            'v' => Reply::Paste,
+            // Without a selection Ctrl+C keeps its other meaning, for example to stop an answer.
+            'c' if range.is_empty() => Reply::Ignored,
+            'c' | 'x' if rules.secret || range.is_empty() => Reply::Used,
+            'c' => Reply::Copy(text[range].into()),
+            'x' => {
+                let cut = String::from(&text[range.clone()]);
+                self.replace(text, range, "");
+                Reply::Cut(cut)
+            }
+            _ => Reply::Ignored,
+        }
+    }
+
+    /// Puts the part of `new` that has room in the place of the selection.
+    fn insert(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
+        let range = self.selection();
+        let room = rules.max.saturating_sub(text.len() - range.len());
+        let new = &new[..start_of_character(new, room)];
+        if new.is_empty() {
+            return Reply::Used;
+        }
+        self.replace(text, range, new);
+        Reply::Changed
+    }
+
+    fn replace(&mut self, text: &mut String, range: Range<usize>, new: &str) {
+        self.cursor = range.start + new.len();
+        self.mark = self.cursor;
+        text.replace_range(range, new);
+    }
+}
+
+/// Largest start of a character that is not after `byte`.
+fn start_of_character(text: &str, byte: usize) -> usize {
+    let mut at = byte.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn before(text: &str, at: usize) -> usize {
+    text[..at].char_indices().next_back().map_or(0, |(start, _)| start)
+}
+
+fn after(text: &str, at: usize) -> usize {
+    text[at..].chars().next().map_or(at, |c| at + c.len_utf8())
+}
+
+/// Bytes of the line around `at`, without its line end.
+fn line_of(text: &str, at: usize) -> Range<usize> {
+    let start = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |end| at + end);
+    start..end
+}

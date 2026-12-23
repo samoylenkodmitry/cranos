@@ -147,11 +147,16 @@ static int run_setup_web_cli(const char *mnt_dir, const char *sys_net_dir, const
     cfg.net_log_path = net_log;
     cfg.configure_net_ioctl = 0;
 
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_init_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
     pid_t net_pid = -1;
     int rc = setup_web_network(&cfg, &net_pid);
     if (net_pid > 1) {
-        (void)kill(net_pid, SIGTERM);
-        (void)waitpid(net_pid, NULL, 0);
+        terminate_and_reap_child(net_pid, 200);
     }
     return rc;
 }

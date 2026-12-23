@@ -3203,6 +3203,72 @@ time.sleep(15)
             self.assertNotEqual(wl_pid_1, wl_pid_2)
             self.assertNotEqual(obs_pids[0], obs_pids[1])
 
+        # 4. Startup cancellation with SIGTERM-ignoring server/net helper MUST escalate to SIGKILL
+        #    within bounded grace and reap the exact child (no 7 s hang or orphan process).
+        for mode, expect_rc in (("x11", 10), ("wayland", 12), ("web", 11)):
+            with self.subTest(term_ignoring_cancel=mode), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                import signal
+                import time
+
+                root = Path(td)
+                ready_file = root / "started.pid"
+                stub = (
+                    "#!/bin/bash\n"
+                    "trap '' TERM\n"
+                    f"printf '%s\\n' \"$$\" > {ready_file}\n"
+                    "exec sleep 7\n"
+                )
+                if mode == "web":
+                    mnt = root / "mnt"
+                    sys_net = root / "sys_net"
+                    tmp_dir = root / "tmp"
+                    mnt.mkdir()
+                    sys_net.mkdir()
+                    tmp_dir.mkdir()
+                    (mnt / "net").write_text(stub, encoding="utf-8")
+                    (mnt / "net").chmod(0o755)
+                    cmd = [str(self._bin), "--setup-web", str(mnt), str(sys_net), str(tmp_dir)]
+                    env = {"PATH": "/usr/bin:/bin", "CRANOS_WEB": "1"}
+                else:
+                    (root / "apps").mkdir()
+                    (root / "etc").mkdir()
+                    (root / "dri").mkdir()
+                    (root / "dri/renderD128").write_text("", encoding="utf-8")
+                    (root / "apps/chrome.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                    (root / "apps/chrome.sh").chmod(0o755)
+                    srv_name = "wl_headless" if mode == "wayland" else "Xvfb"
+                    (root / srv_name).write_text(stub, encoding="utf-8")
+                    (root / srv_name).chmod(0o755)
+                    (root / "x11").write_text("#!/bin/bash\nexec sleep 7\n", encoding="utf-8")
+                    (root / "x11").chmod(0o755)
+                    cmd = [str(self._bin), "--session", td, "chrome"]
+                    env = {
+                        "HOME": td,
+                        "XDG_RUNTIME_DIR": td,
+                        "PATH": f"{td}:/usr/bin:/bin",
+                        "CRANOS_KEEP_ALIVE": "1",
+                    }
+                    if mode == "wayland":
+                        env["CRANOS_VENUS"] = "1"
+                        env["CRANOS_WAYLAND"] = "1"
+
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if ready_file.exists() and ready_file.read_text().strip().isdigit():
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(ready_file.exists(), f"{mode} stub never started")
+                child_pid = int(ready_file.read_text().strip())
+                t_term = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=2.0)
+                elapsed = time.monotonic() - t_term
+                self.assertEqual(proc.returncode, expect_rc, mode)
+                self.assertLess(elapsed, 1.5, f"{mode} startup cancel blocked for {elapsed:.2f}s")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
 
 class XkbcompCacheTests(unittest.TestCase):
     """Verify compiled `/usr/bin/xkbcomp` keymap cache hit, lossless fallback, and fail-closed checks."""

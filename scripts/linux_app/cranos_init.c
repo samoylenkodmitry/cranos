@@ -733,6 +733,24 @@ static int configure_ipv4_iface_linux(
 }
 #endif
 
+static void terminate_and_reap_child(pid_t pid, int grace_ms) {
+    if (pid <= 1) return;
+    (void)kill(pid, SIGTERM);
+    int64_t deadline = init_mono_ms() + grace_ms;
+    for (;;) {
+        pid_t w = waitpid(pid, NULL, WNOHANG);
+        if (w == pid || (w < 0 && errno == ECHILD)) return;
+        if (init_mono_ms() >= deadline) break;
+        struct timespec ts = {0, 2000000}; /* 2 ms */
+        nanosleep(&ts, NULL);
+    }
+    (void)kill(pid, SIGKILL);
+    for (;;) {
+        pid_t w = waitpid(pid, NULL, 0);
+        if (w == pid || (w < 0 && errno != EINTR)) break;
+    }
+}
+
 /* Spawns /mnt/net and configures cran0/usb0 identically to launch.sh without invoking `ip`. */
 static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_pid) {
     if (out_net_pid) *out_net_pid = -1;
@@ -758,6 +776,10 @@ static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_p
     int64_t t0 = init_mono_ms();
     int64_t deadline = t0 + 1300;
     for (;;) {
+        if (g_init_stop) {
+            terminate_and_reap_child(net_pid, 200);
+            return 11;
+        }
         if (path_is_reg_file(net_ready)) break;
         if (path_is_dir(cran0_dir) && !path_is_dir(usb0_dir)) break;
         int wst = 0;
@@ -774,8 +796,7 @@ static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_p
     int has_usb0 = path_is_dir(usb0_dir);
     int has_ready = path_is_reg_file(net_ready);
     if ((!has_cran0 && !has_usb0) || (has_usb0 && !has_ready)) {
-        (void)kill(net_pid, SIGTERM);
-        (void)waitpid(net_pid, NULL, 0);
+        terminate_and_reap_child(net_pid, 200);
         return 11;
     }
 
@@ -783,8 +804,7 @@ static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_p
         if (cfg->configure_net_ioctl) {
 #ifdef __linux__
             if (configure_ipv4_iface_linux("cran0", 0x0A4D0002U, 0xFFFFFFFCU, 1) != 0) {
-                (void)kill(net_pid, SIGTERM);
-                (void)waitpid(net_pid, NULL, 0);
+                terminate_and_reap_child(net_pid, 200);
                 return 1;
             }
 #endif
@@ -797,8 +817,7 @@ static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_p
         if (cfg->configure_net_ioctl) {
 #ifdef __linux__
             if (configure_ipv4_iface_linux("usb0", 0U, 0U, 0) != 0) {
-                (void)kill(net_pid, SIGTERM);
-                (void)waitpid(net_pid, NULL, 0);
+                terminate_and_reap_child(net_pid, 200);
                 return 1;
             }
 #endif
@@ -1078,13 +1097,35 @@ static void kill_all_session_procs(
     if (bridge > 1) (void)kill(bridge, SIGTERM);
     if (xwl_pid > 1) (void)kill(xwl_pid, SIGTERM);
     if (primary > 1) (void)kill(primary, SIGTERM);
-    int64_t deadline = init_mono_ms() + 1000;
+
+    int all_reaped = 0;
+    int64_t deadline = init_mono_ms() + 250;
     while (init_mono_ms() < deadline) {
         pid_t w = waitpid(-1, NULL, WNOHANG);
-        if (w < 0 && errno == ECHILD) break;
+        if (w < 0 && errno == ECHILD) {
+            all_reaped = 1;
+            break;
+        }
         if (w <= 0) {
             struct timespec ts = {0, 2000000}; /* 2 ms */
             nanosleep(&ts, NULL);
+        }
+    }
+    if (!all_reaped) {
+        for (size_t i = 0; i < n_clients; i++) {
+            if (clients[i] > 1) (void)kill(clients[i], SIGKILL);
+        }
+        if (bridge > 1) (void)kill(bridge, SIGKILL);
+        if (xwl_pid > 1) (void)kill(xwl_pid, SIGKILL);
+        if (primary > 1) (void)kill(primary, SIGKILL);
+        int64_t kill_deadline = init_mono_ms() + 500;
+        while (init_mono_ms() < kill_deadline) {
+            pid_t w = waitpid(-1, NULL, WNOHANG);
+            if (w < 0 && errno == ECHILD) break;
+            if (w <= 0) {
+                struct timespec ts = {0, 2000000}; /* 2 ms */
+                nanosleep(&ts, NULL);
+            }
         }
     }
 }
@@ -1397,15 +1438,13 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
 
     int server_st = 0;
     if (wait_for_display_inproc(server, cfg->x11_sock_path, 2500, &server_st) != 0) {
-        (void)kill(server, SIGTERM);
-        (void)waitpid(server, NULL, 0);
+        terminate_and_reap_child(server, 200);
         return 10;
     }
 
     pid_t bridge = fork();
     if (bridge < 0) {
-        (void)kill(server, SIGTERM);
-        (void)waitpid(server, NULL, 0);
+        terminate_and_reap_child(server, 200);
         return 13;
     }
     if (bridge == 0) {
@@ -1515,8 +1554,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     snprintf(wl_sock, sizeof(wl_sock), "%s/wayland-0", xdg_run);
     int wl_st = 0;
     if (wait_for_display_inproc(wl_pid, wl_sock, 2500, &wl_st) != 0) {
-        (void)kill(wl_pid, SIGTERM);
-        (void)waitpid(wl_pid, NULL, 0);
+        terminate_and_reap_child(wl_pid, 200);
         return 12;
     }
 
@@ -1756,6 +1794,12 @@ int main(int argc, char **argv) {
     if (stage_open_file(cfg) != 0) {
         return 1;
     }
+
+    struct sigaction init_sa;
+    memset(&init_sa, 0, sizeof(init_sa));
+    init_sa.sa_handler = on_init_signal;
+    sigaction(SIGTERM, &init_sa, NULL);
+    sigaction(SIGINT, &init_sa, NULL);
 
     int net_rc = setup_web_network(cfg, NULL);
     if (net_rc != 0) {

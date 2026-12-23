@@ -11,7 +11,7 @@ import urllib.error
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
 from test_boot_timing import record
-from test_nvme_recovery import Monitor
+from test_disk_faults_boot import Monitor
 from test_task_boot import probe
 
 

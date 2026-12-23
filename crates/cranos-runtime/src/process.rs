@@ -19,6 +19,17 @@ use crate::elf;
 use alloc::string::String;
 
 pub const BASE: u64 = 0x80_0000_0000;
+
+/// Report whether the kernel can map a device at its physical address. Firmware can place a
+/// device above 512 GiB. The bootstrap sandbox owns the first GiB from `BASE`.
+pub fn is_device_range(phys: u64, size: u64) -> bool {
+    const LOWER_HALF: u64 = 1 << 47;
+    phys != 0
+        && size != 0
+        && phys
+            .checked_add(size)
+            .is_some_and(|end| end <= LOWER_HALF && (end <= BASE || phys >= BASE + (1 << 30)))
+}
 pub const IMAGE_START: u64 = BASE + (2 << 20);
 pub const IMAGE_END: u64 = BASE + (64 << 20);
 pub const IMAGE_LIMIT: usize = 24 << 20;

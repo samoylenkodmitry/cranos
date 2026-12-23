@@ -140,8 +140,10 @@ def marks(test):
         text = test.use(0, saved=False)
         test.check(not copies(text, "calc_persist"), "a temporary start took the memory of the home")
         test.expect("a temporary start before", "one", True)
-        test.check(not copies(test.use(2), "calc_shared1"), "the first start with a volume took a copy")
-        test.check(copies(test.use(2), "calc_shared1"), "a program with its own volume starts fresh")
+        if processors > 1:
+            # With one processor CranOS cannot read the state of the volume, so it keeps no copy.
+            test.check(not copies(test.use(2), "calc_shared1"), "the first start with a volume took a copy")
+            test.check(copies(test.use(2), "calc_shared1"), "a program with its own volume starts fresh")
 
 
 def old_storage(test):

@@ -1,0 +1,391 @@
+//! Items, keys and menu of the launcher. `cranos_shell::launcher` draws the panel and ranks
+//! the matches.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use cranos_runtime::system_config::{BootApp, container_key};
+use cranos_shell::controls::Action;
+use cranos_shell::icons::AppIcon;
+use cranos_shell::launcher::{
+    Board, LaunchItem, Launcher, LauncherPanel, MenuSink, Step, WIDTH, search,
+};
+use cranos_shell::menu::{Command, MenuItem};
+use cranpose::prelude::*;
+
+use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, SYSTEM_APPS, TOOL_APPS, TOP_BAR_H};
+use crate::input::KeyCode;
+use crate::shell_ui::{GAP, MenuPopover, Popover, Shared, act, app_icon, open_settings, program_icon};
+use crate::system_config::ConfigChange;
+use crate::system_ui::SystemTab;
+use crate::ui::{UiAction, UiShared};
+
+const QUERY_LIMIT: usize = 120;
+const APPLICATIONS: &str = "Applications";
+const SYSTEM: &str = "CranOS";
+
+/// Query and selection of the open launcher.
+#[derive(Clone, Debug, Default)]
+pub struct LauncherState {
+    pub query: String,
+    /// Place in the visible items.
+    pub selected: Option<usize>,
+    /// Tag of the item with an open menu and the place of the pointer.
+    pub menu: Option<(String, f32, f32)>,
+}
+
+impl LauncherState {
+    fn set_query(&mut self, query: String) {
+        self.selected = (!query.trim().is_empty()).then_some(0);
+        self.query = query;
+        self.menu = None;
+    }
+}
+
+fn builtin_tag(id: AppId) -> String {
+    format!("launcher:app:{}", id.dock_label().to_ascii_lowercase())
+}
+
+fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
+    let (tag, words) = match id {
+        AppId::Guest => (String::from("launcher:containers"), "linux container virtual machine"),
+        AppId::Files => (builtin_tag(id), "folder disk documents search"),
+        AppId::Chat => (builtin_tag(id), "assistant llm ask"),
+        AppId::Models => (builtin_tag(id), "gpu gguf llm ai"),
+        AppId::Triage => (builtin_tag(id), "preferences system triage configuration"),
+        AppId::Terminal => (builtin_tag(id), "shell console command"),
+        AppId::Editor => (builtin_tag(id), "text code editor script assembly"),
+        AppId::Kiwix => (builtin_tag(id), "wikipedia zim library offline"),
+        AppId::Web => (builtin_tag(id), "browser internet"),
+        AppId::ComposeApp => (builtin_tag(id), "cranscript compose apps"),
+        AppId::CranVr => (builtin_tag(id), "quest headset virtual reality"),
+    };
+    LaunchItem {
+        tag,
+        name: String::from(id.name()),
+        detail: String::from("CranOS app"),
+        icon: app_icon(id),
+        running: s.desktop.windows[id.index()].open,
+        section: Some(SYSTEM),
+        words,
+        open: Action::new(act(shared, UiAction::WinOpen(id))),
+    }
+}
+
+/// Applications, built-in apps and the pages of System Settings.
+fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
+    let mut items: Vec<LaunchItem> = crate::applications::entries()
+        .into_iter()
+        .filter(|entry| entry.pinned)
+        .map(|entry| LaunchItem {
+            tag: format!("launcher:run:{}", entry.status.handle),
+            icon: program_icon(&entry),
+            detail: String::from(entry.kind),
+            running: entry.status.run.is_some(),
+            section: Some(APPLICATIONS),
+            words: "",
+            open: Action::new(act(shared, UiAction::OpenApplication(entry.status.handle))),
+            name: entry.name,
+        })
+        .collect();
+    let config = crate::system_config::snapshot();
+    for (index, entry) in crate::live_window::catalog().iter().enumerate() {
+        if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
+            continue;
+        }
+        let running = crate::live_window::is_app_running(index);
+        let saved = entry.has_persistent_home() && !config.default_temporary(entry);
+        let gpu = match entry.render {
+            Some(cranos_runtime::render::Backend::Venus) => "Venus GPU",
+            Some(cranos_runtime::render::Backend::DirectGpu) => "Direct GPU",
+            Some(cranos_runtime::render::Backend::Hardware) => "GPU",
+            _ => "CPU",
+        };
+        let state = match (running, saved) {
+            (true, _) => "Running",
+            (false, true) => "Saved",
+            (false, false) => "Temporary",
+        };
+        items.push(LaunchItem {
+            tag: format!("launcher:container:{index}"),
+            name: entry.label.clone(),
+            detail: format!("Linux app, {gpu}, {state}"),
+            icon: AppIcon::Letter(entry.label.clone()),
+            running,
+            section: Some(APPLICATIONS),
+            words: "linux",
+            open: Action::new(act(shared, UiAction::OpenOrResumeContainer(index))),
+        });
+    }
+    items.push(LaunchItem {
+        tag: "launcher:installer".into(),
+        name: "App Installer".into(),
+        detail: "Arch and AUR packages".into(),
+        icon: AppIcon::Installer,
+        running: false,
+        section: Some(APPLICATIONS),
+        words: "install arch aur package linux software",
+        open: Action::new(act(shared, UiAction::OpenAppInstaller)),
+    });
+    for id in SYSTEM_APPS.into_iter().chain(TOOL_APPS).chain([AppId::Guest]) {
+        items.push(builtin(shared, s, id));
+    }
+    for (tab, words) in [
+        (SystemTab::Apps, "startup boot login programs"),
+        (SystemTab::Storage, "containers disk share folder"),
+        (SystemTab::Shortcuts, "keyboard hotkey keys"),
+        (SystemTab::Audio, "audio volume speaker microphone"),
+        (SystemTab::Network, "wifi wlan ethernet internet address"),
+        (SystemTab::Displays, "screen monitor resolution"),
+        (SystemTab::Triage, "hardware report diagnostics about"),
+    ] {
+        items.push(LaunchItem {
+            tag: format!("launcher:settings:{}", tab.name().to_lowercase()),
+            name: String::from(tab.name()),
+            detail: "System Settings".into(),
+            icon: AppIcon::Settings,
+            running: false,
+            section: None,
+            words,
+            open: Action::new(open_settings(shared, tab)),
+        });
+    }
+    items
+}
+
+/// Commands that pass the query to an app.
+fn commands(shared: &Shared, s: &UiShared, query: &str) -> Vec<LaunchItem> {
+    let command = |tag: &str, name: String, detail: &str, icon, open| LaunchItem {
+        tag: String::from(tag),
+        name,
+        detail: String::from(detail),
+        icon,
+        running: false,
+        section: None,
+        words: "",
+        open,
+    };
+    let with = |id: AppId, set: fn(&mut UiShared, String), action: UiAction| {
+        let (shared, query) = (Rc::clone(shared), String::from(query));
+        Action::new(move || {
+            let mut s = shared.borrow_mut();
+            set(&mut s, query.clone());
+            s.actions.push(UiAction::WinOpen(id));
+            s.actions.push(action.clone());
+            s.desktop.close_popovers();
+            s.notify();
+        })
+    };
+    let mut items = vec![
+        command(
+            "launcher:web",
+            format!("Search the web for \u{201c}{query}\u{201d}"),
+            "Web Search",
+            AppIcon::Web,
+            with(AppId::Web, |s, q| s.web.query = q, UiAction::WebGo),
+        ),
+        command(
+            "launcher:files",
+            format!("Search files for \u{201c}{query}\u{201d}"),
+            "Files",
+            AppIcon::Files,
+            with(AppId::Files, |s, q| s.files.search_query = q, UiAction::FilesQuery),
+        ),
+    ];
+    if s.sys.has_model {
+        items.push(command(
+            "launcher:chat",
+            format!("Ask \u{201c}{query}\u{201d}"),
+            "AI Chat",
+            AppIcon::Chat,
+            Action::new(act(shared, UiAction::SendPrompt(String::from(query)))),
+        ));
+    }
+    items
+}
+
+/// Items that the panel shows and their places.
+fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board) {
+    let all = all_items(shared, s);
+    let query = query.trim();
+    if query.is_empty() {
+        let items: Vec<_> = all.into_iter().filter(|item| item.section.is_some()).collect();
+        let board = Board::grid(&items);
+        return (items, board);
+    }
+    let mut items = search(&all, query);
+    items.append(&mut commands(shared, s, query));
+    let board = Board::list(items.len());
+    (items, board)
+}
+
+/// Gives a key to the open launcher. Returns false when the key belongs to somebody else.
+pub fn key(shared: &Shared, key: KeyCode, ctrl: bool, alt: bool) -> bool {
+    if alt {
+        return false;
+    }
+    let open = {
+        let s = shared.borrow();
+        let Some(state) = &s.desktop.launcher else {
+            return false;
+        };
+        let mut next = state.clone();
+        let mut open = None;
+        let mut close = false;
+        match key {
+            KeyCode::Escape if next.menu.is_some() => next.menu = None,
+            KeyCode::Escape if !next.query.is_empty() => next.set_query(String::new()),
+            KeyCode::Escape => close = true,
+            KeyCode::Enter => {
+                let (items, _) = visible(shared, &s, &next.query);
+                open = next.selected.and_then(|at| items.get(at)).map(|item| item.open.clone());
+            }
+            KeyCode::Backspace => {
+                let mut query = next.query.clone();
+                if ctrl {
+                    query.clear();
+                } else {
+                    query.pop();
+                }
+                next.set_query(query);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if next.query.chars().count() < QUERY_LIMIT {
+                    next.set_query(format!("{}{c}", next.query));
+                }
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
+                let step = match key {
+                    KeyCode::Left => Step::Left,
+                    KeyCode::Up => Step::Up,
+                    KeyCode::Down => Step::Down,
+                    _ => Step::Right,
+                };
+                let (_, board) = visible(shared, &s, &next.query);
+                next.selected = board.step(next.selected, step);
+                next.menu = None;
+            }
+            KeyCode::Char(_)
+            | KeyCode::Delete
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown => {}
+            // The function keys keep their work.
+            _ => return false,
+        }
+        drop(s);
+        if open.is_none() {
+            let mut s = shared.borrow_mut();
+            if close {
+                s.desktop.close_popovers();
+            } else {
+                s.desktop.launcher = Some(next);
+            }
+            s.notify();
+        }
+        open
+    };
+    if let Some(open) = open {
+        open.run();
+    }
+    true
+}
+
+/// Panel with the search field and the applications.
+#[composable]
+pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
+    let _ = rev;
+    let shared = shared.0;
+    let s = shared.borrow();
+    let Some(state) = s.desktop.launcher.clone() else {
+        return;
+    };
+    let screen = Size::new(s.desktop.screen_w, s.desktop.screen_h);
+    let (items, board) = visible(&shared, &s, &state.query);
+    let limit = screen.height - TOP_BAR_H - DOCK_AREA_H - 4.0 * GAP;
+    // The search field keeps its place while the list below it changes.
+    let grid = visible(&shared, &s, "").1.height().min(limit);
+    let height = board.height().min(limit);
+    let place = Rect {
+        x: libm::roundf((screen.width - WIDTH) * 0.5).max(0.0),
+        y: libm::roundf(TOP_BAR_H + 2.0 * GAP + (limit - grid) * 0.36),
+        width: WIDTH,
+        height,
+    };
+    let menu = state.menu.clone().map(|(tag, x, y)| (item_menu(&shared, &tag, &items), x, y));
+    let sink = {
+        let shared = Rc::clone(&shared);
+        let tags: Vec<String> = items.iter().map(|item| item.tag.clone()).collect();
+        MenuSink::new(move |index, at| {
+            let mut s = shared.borrow_mut();
+            if let Some(state) = s.desktop.launcher.as_mut()
+                && let Some(tag) = tags.get(index)
+            {
+                state.selected = Some(index);
+                state.menu = Some((tag.clone(), at.x, at.y));
+                s.notify();
+            }
+        })
+    };
+    let panel = Launcher {
+        query: state.query,
+        items,
+        board,
+        selected: state.selected,
+        keys: crate::shell_ui::launcher_shortcut(),
+        height,
+        on_menu: sink,
+    };
+    drop(s);
+    Popover("__launcher", place, move || LauncherPanel(panel.clone()));
+    if let Some((commands, x, y)) = menu
+        && !commands.is_empty()
+    {
+        MenuPopover("__launcher_menu", x, y, screen, commands);
+    }
+}
+
+/// Menu of one item: open it, open it in another way, open it at startup.
+fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> {
+    let Some(item) = items.iter().find(|item| item.tag == tag) else {
+        return Vec::new();
+    };
+    let open = item.open.clone();
+    let mut menu: Vec<MenuItem> = vec![Command::new("Open", move || open.run()).tag("item:open").into()];
+    let container = tag.strip_prefix("launcher:container:").and_then(|index| index.parse::<usize>().ok());
+    let boot = if let Some(index) = container {
+        let catalog = crate::live_window::catalog();
+        let Some(entry) = catalog.get(index) else {
+            return menu;
+        };
+        if entry.has_persistent_home() {
+            for (label, tag, temporary) in [
+                ("Open Saved Session", "item:saved", false),
+                ("Open Temporary Session", "item:temporary", true),
+            ] {
+                let run = act(shared, UiAction::StartGuest(Some(index), temporary));
+                menu.push(Command::new(label, run).tag(tag).into());
+            }
+        }
+        let edit = act(shared, UiAction::OpenContainerEditor(Some(index)));
+        menu.push(Command::new("Folders and Settings…", edit).tag("item:settings").into());
+        Some(BootApp::Container(container_key(entry)))
+    } else {
+        ALL_APPS
+            .into_iter()
+            .find(|&id| builtin_tag(id) == tag)
+            .and_then(AppId::to_builtin_boot_app)
+            .map(BootApp::Builtin)
+    };
+    if let Some(app) = boot {
+        let on = crate::system_config::boot_on_start(&app);
+        let change = UiAction::UpdateConfig(ConfigChange::SetBootOnStart { app, enabled: !on });
+        menu.push(MenuItem::Separator);
+        menu.push(Command::new("Open at Startup", act(shared, change)).tag("item:startup").checked(on).into());
+    }
+    menu
+}

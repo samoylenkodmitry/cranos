@@ -35,13 +35,13 @@ use crate::llm_session::SessionPhase;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiHandle, UiShared};
 
-type Shared = Rc<RefCell<UiShared>>;
+pub type Shared = Rc<RefCell<UiShared>>;
 
 /// Space between the menu bar and a popover, and between a popover and the screen edge.
-const GAP: f32 = 6.0;
+pub const GAP: f32 = 6.0;
 
 /// Callback that closes the open menu and queues one action.
-fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {
+pub fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {
     let shared = Rc::clone(shared);
     move || {
         let mut s = shared.borrow_mut();
@@ -62,7 +62,7 @@ fn change(shared: &Shared, run: impl Fn(&mut DesktopState) + 'static) -> impl Fn
     }
 }
 
-fn open_settings(shared: &Shared, tab: SystemTab) -> impl Fn() + 'static {
+pub fn open_settings(shared: &Shared, tab: SystemTab) -> impl Fn() + 'static {
     let shared = Rc::clone(shared);
     move || {
         let mut s = shared.borrow_mut();
@@ -75,7 +75,7 @@ fn open_settings(shared: &Shared, tab: SystemTab) -> impl Fn() + 'static {
 
 /// Window over the desktop with the shape of a panel.
 #[composable]
-fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
+pub fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
     let level = WindowLevel::AlwaysOnTop;
     let config = WindowConfig::borderless(name, place.width, place.height)
         .with_position(place.x, place.y)
@@ -108,7 +108,7 @@ fn Banner(name: &'static str, place: Rect, content: impl Fn() + 'static) {
 
 /// Menu with its left edge at `x`, inside the screen.
 #[composable]
-fn MenuPopover(name: &'static str, x: f32, y: f32, screen: Size, items: Vec<MenuItem>) {
+pub fn MenuPopover(name: &'static str, x: f32, y: f32, screen: Size, items: Vec<MenuItem>) {
     let width = menu_width(&items);
     let height = menu_height(&items).min(screen.height - TOP_BAR_H - DOCK_AREA_H);
     let place = Rect {
@@ -500,7 +500,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if d.clipboard_open {
         ClipboardPanel(&shared, screen);
     }
-    if !d.has_popover() || d.launcher_open {
+    if !d.has_popover() || d.launcher.is_some() {
         Notifications(&shared, &s);
     }
     if let Some(zone) = d.snap_preview {
@@ -509,7 +509,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
 }
 
 fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
-    let launcher = change(shared, |d| d.launcher_open = true);
+    let launcher = change(shared, DesktopState::open_launcher);
     vec![
         Command::new("About This Computer", open_settings(shared, SystemTab::Triage))
             .tag("menu:about")
@@ -550,7 +550,7 @@ fn workspace_command(shared: &Shared, d: &DesktopState, ws: u8) -> Command {
 }
 
 /// Keys that open the launcher, as the user set them.
-fn launcher_shortcut() -> String {
+pub fn launcher_shortcut() -> String {
     use cranos_runtime::hotkeys::HotkeyAction;
     crate::system_config::effective_hotkeys()
         .into_iter()
@@ -711,7 +711,7 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
 fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
     let other = 1 - d.active_ws;
     vec![
-        Command::new("Applications…", change(shared, |d| d.launcher_open = true)).into(),
+        Command::new("Applications…", change(shared, DesktopState::open_launcher)).into(),
         Command::new("Models & GPU", act(shared, UiAction::WinOpen(AppId::Models))).into(),
         Command::new("System Settings…", act(shared, UiAction::WinOpen(AppId::Triage))).into(),
         MenuItem::Separator,
@@ -1384,7 +1384,7 @@ fn named_programs() -> Vec<(Entry, String)> {
     programs.into_iter().zip(names).collect()
 }
 
-fn program_icon(entry: &Entry) -> AppIcon {
+pub fn program_icon(entry: &Entry) -> AppIcon {
     if entry.kind == "Monitor" { AppIcon::Monitor } else { AppIcon::Letter(entry.name.clone()) }
 }
 
@@ -1523,7 +1523,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         icon: AppIcon::Launcher,
         badge: String::new(),
         running: false,
-        open: d.launcher_open,
+        open: d.launcher.is_some(),
         on_click: Action::new({
             let shared = Rc::clone(shared);
             move || {

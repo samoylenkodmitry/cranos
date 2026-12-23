@@ -391,7 +391,8 @@ pub struct DesktopState {
     pub active_ws: u8,
     pub ws_layouts: [LayoutMode; 2],
     pub layout: LayoutMode,
-    pub launcher_open: bool,
+    /// Present while the launcher is open.
+    pub launcher: Option<crate::launcher::LauncherState>,
     pub power_menu_open: bool,
     pub clipboard_open: bool,
     pub dock_overflow_open: bool,
@@ -471,7 +472,7 @@ impl DesktopState {
             active_ws: 0,
             ws_layouts: [LayoutMode::Floating, LayoutMode::Floating],
             layout: LayoutMode::Floating,
-            launcher_open: false,
+            launcher: None,
             power_menu_open: false,
             clipboard_open: false,
             dock_overflow_open: false,
@@ -603,7 +604,7 @@ impl DesktopState {
     }
 
     pub fn has_popover(&self) -> bool {
-        self.launcher_open
+        self.launcher.is_some()
             || self.power_menu_open
             || self.clipboard_open
             || self.dock_overflow_open
@@ -614,7 +615,7 @@ impl DesktopState {
     }
 
     pub fn close_popovers(&mut self) {
-        self.launcher_open = false;
+        self.launcher = None;
         self.power_menu_open = false;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
@@ -625,9 +626,15 @@ impl DesktopState {
     }
 
     pub fn toggle_launcher(&mut self) {
-        let next = !self.launcher_open;
+        let next = self.launcher.is_none();
         self.close_popovers();
-        self.launcher_open = next;
+        if next {
+            self.open_launcher();
+        }
+    }
+
+    pub fn open_launcher(&mut self) {
+        self.launcher = Some(crate::launcher::LauncherState::default());
     }
 
     pub fn toggle_clipboard(&mut self) {
@@ -1524,7 +1531,7 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         .display_text(wifi_live.as_live_status())
         .unwrap_or_default();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"power_menu\":{},\"clipboard_open\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"launcher_query\":\"{}\",\"power_menu\":{},\"clipboard_open\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
@@ -1533,7 +1540,8 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         wifi_snap.passphrase_len,
         crate::tools::json_escape(&wifi_notice),
         s.models_scanned,
-        d.launcher_open,
+        d.launcher.is_some(),
+        crate::tools::json_escape(d.launcher.as_ref().map_or("", |l| &l.query)),
         d.power_menu_open,
         d.clipboard_open,
         ctx_json,

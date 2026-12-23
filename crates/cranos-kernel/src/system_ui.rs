@@ -45,6 +45,22 @@ pub enum SystemTab {
     Triage,
 }
 
+impl SystemTab {
+    /// Name of the page in System Settings and in the launcher.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Apps => "Applications",
+            Self::Storage => "Containers & Storage",
+            Self::Shortcuts => "Keyboard Shortcuts",
+            Self::Installer => "App Installer",
+            Self::Audio => "Sound",
+            Self::Network => "Network",
+            Self::Displays => "Displays",
+            Self::Triage => "Diagnostics",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SystemViewProps {
     pub tab: SystemTab,

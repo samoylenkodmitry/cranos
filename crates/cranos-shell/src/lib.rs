@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod controls;
 pub mod edge;
 pub mod icons;
+pub mod launcher;
 pub mod menu;
 pub mod shell;
 pub mod theme;

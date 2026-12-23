@@ -325,51 +325,6 @@ pub fn RoundSymbol(symbol: Symbol, on: bool, side: f32) {
     );
 }
 
-/// Icon with a name under it, for the grid of applications.
-#[composable]
-pub fn GridIcon(tag: String, icon: AppIcon, name: String, running: bool, selected: bool, on_click: impl Fn() + 'static) {
-    let p = palette();
-    Button(
-        Modifier::empty()
-            .test_tag(tag)
-            .size_points(104.0, 104.0)
-            .background(if selected { p.control_hover } else { Color::TRANSPARENT })
-            .rounded_corners(radius::PANEL)
-            .padding_symmetric(space::XS, space::S),
-        ButtonSpec::default(),
-        move || on_click(),
-        move || {
-            let (icon, name) = (icon.clone(), name.clone());
-            Column(
-                Modifier::empty().fill_max_size(),
-                ColumnSpec::default()
-                    .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
-                    .vertical_arrangement(LinearArrangement::spaced_by(space::XS)),
-                move || {
-                    AppIconView(icon.clone(), 58.0, String::new());
-                    let name = name.clone();
-                    Row(
-                        Modifier::empty(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            if running {
-                                Box(
-                                    Modifier::empty().size_points(5.0, 5.0).background(p.green).rounded_corners(3.0),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                            }
-                            Label(name.clone(), text(p.label, size::CAPTION), Modifier::empty());
-                        },
-                    );
-                },
-            );
-        },
-    );
-}
-
 /// Date of the menu bar, as in `Wed Dec 23`. A clock without a valid date gives `None`.
 pub fn date_text(year: u16, month: u8, day: u8) -> Option<String> {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

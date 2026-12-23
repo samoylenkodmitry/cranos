@@ -15,6 +15,7 @@ mod startup;
 mod build_job;
 mod build_service;
 mod clipboard;
+mod launcher;
 mod live_window;
 mod compose_rt;
 mod core_tls;
@@ -3170,18 +3171,14 @@ fn kernel_main(
                             }
                             "launcher" => {
                                 let mut s = shared.borrow_mut();
-                                s.desktop.launcher_open = !s.desktop.launcher_open;
-                                s.desktop.power_menu_open = false;
-                                s.desktop.dock_overflow_open = false;
-                                s.desktop.context_menu = None;
+                                s.desktop.toggle_launcher();
                                 s.notify();
                             }
                             "power_menu" => {
                                 let mut s = shared.borrow_mut();
-                                s.desktop.power_menu_open = !s.desktop.power_menu_open;
-                                s.desktop.launcher_open = false;
-                                s.desktop.dock_overflow_open = false;
-                                s.desktop.context_menu = None;
+                                let next = !s.desktop.power_menu_open;
+                                s.desktop.close_popovers();
+                                s.desktop.power_menu_open = next;
                                 s.notify();
                             }
                             "kiwix_search" => {
@@ -4384,6 +4381,13 @@ fn kernel_main(
                     }
                 }
             }
+            // The open launcher takes the keys before every window.
+            if let InputEvent::KeyDown { key, ctrl, alt, .. } = ev
+                && launcher::key(&shared, key, ctrl, alt)
+            {
+                input_triggered_render = true;
+                continue;
+            }
             if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
                 let v2_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
@@ -5236,7 +5240,7 @@ fn kernel_main(
                 UiAction::OpenAppInstaller => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.desktop.launcher_open = false;
+                        s.desktop.launcher = None;
                         s.desktop.open_or_focus(desktop::AppId::Triage);
                         s.system_tab = system_ui::SystemTab::Installer;
                         s.desktop.active_input = desktop::InputTarget::InstallerQuery;
@@ -5655,7 +5659,7 @@ fn kernel_main(
                     {
                         {
                             let mut s = shared.borrow_mut();
-                            s.desktop.launcher_open = false;
+                            s.desktop.launcher = None;
                             s.desktop.open_or_focus(desktop::AppId::Guest);
                             s.notify();
                         }
@@ -5669,7 +5673,7 @@ fn kernel_main(
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
-                        s.desktop.launcher_open = false;
+                        s.desktop.launcher = None;
                         s.desktop.open_or_focus(desktop::AppId::Guest);
                         s.notify();
                     }
@@ -5680,7 +5684,7 @@ fn kernel_main(
                     {
                         {
                             let mut s = shared.borrow_mut();
-                            s.desktop.launcher_open = false;
+                            s.desktop.launcher = None;
                             s.desktop.open_or_focus(desktop::AppId::Guest);
                             s.notify();
                         }
@@ -5698,7 +5702,7 @@ fn kernel_main(
                         } else {
                             {
                                 let mut s = shared.borrow_mut();
-                                s.desktop.launcher_open = false;
+                                s.desktop.launcher = None;
                                 s.desktop.open_or_focus(desktop::AppId::Guest);
                                 s.notify();
                             }

@@ -1,6 +1,7 @@
 /*
- * Read-only FUSE 7.x bridge exposing CranOS mounted filesystems (/vol0..N,
- * /ntfs0..N, /esp0, /ram) to explicitly granted (+vfs=ro) Linux containers.
+ * FUSE 7.x bridge between CranOS file systems and a container. The desktop
+ * decides for each path if the container can read or change it. A document that
+ * the person opened can be writable in a mount that is read-only otherwise.
  *
  * Uses zero external libraries: speaks the Linux kernel /dev/fuse wire ABI
  * directly and fetches metadata/directory pages/file slices via HC_VFS_RO.
@@ -529,6 +530,7 @@ typedef struct {
     int is_dir;
     int is_symlink;
     int writable;
+    int dirty;
     int used;
     char path[VFS_MAX_PATH + 1];
 } VfsInode;
@@ -614,6 +616,7 @@ static VfsInode *inode_intern(VfsState *st, uint64_t parent, const char *path,
     node->nlookup = 1;
     node->size = size;
     node->is_dir = is_dir;
+    node->dirty = 0;
     node->used = 1;
     snprintf(node->path, sizeof(node->path), "%s", path);
     return node;
@@ -750,6 +753,24 @@ static int build_child_path(const char *parent, const char *name, char *out,
         return -ENAMETOOLONG;
     }
     return 0;
+}
+
+static int flush_node(VfsInode *node) {
+    int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, 0, node->path, NULL, 0,
+                         NULL, NULL, NULL, NULL, NULL, 0, NULL);
+    if (err == 0) {
+        node->dirty = 0;
+    }
+    return err;
+}
+
+/* A document that the person opened reaches the disk when the program closes it.
+ * The program gets the error of this flush. */
+static int flush_document(VfsInode *node) {
+    if (!node || !node->dirty || strncmp(node->path, "/grants/", 8) != 0) {
+        return 0;
+    }
+    return flush_node(node);
 }
 
 static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
@@ -1073,6 +1094,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 return;
             }
             node->size = 0;
+            node->dirty = 1;
         }
         struct fuse_open_out out;
         memset(&out, 0, sizeof(out));
@@ -1142,8 +1164,13 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
     }
 
     case FUSE_RELEASE:
-    case FUSE_RELEASEDIR:
     case FUSE_FLUSH: {
+        int err = flush_document(inode_find_by_id(st, in.nodeid));
+        write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        return;
+    }
+
+    case FUSE_RELEASEDIR: {
         write_reply(resp_buf, resp_cap, in.unique, 0, NULL, 0, resp_len_out);
         return;
     }
@@ -1224,6 +1251,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
         }
+        node->dirty = 1;
         if (wr.offset + written > node->size) {
             node->size = wr.offset + written;
         }
@@ -1275,6 +1303,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             return;
         }
         child->writable = 1;
+        child->dirty = 1;
         child->mode = mode;
         child->mtime = mtime;
         struct {
@@ -1456,6 +1485,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 return;
             }
             node->size = sa.size;
+            node->dirty = 1;
         }
         if ((sa.valid & FATTR_MODE) != 0) {
             int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_CHMOD, 0, sa.mode & 07777u, 0, node->path,
@@ -1577,9 +1607,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
             return;
         }
-        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, 0, node->path, NULL, 0,
-                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
-        write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        write_reply(resp_buf, resp_cap, in.unique, flush_node(node), NULL, 0, resp_len_out);
         return;
     }
 
@@ -1604,6 +1632,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FALLOCATE, fa.offset, fa.mode,
                              (uint32_t)strlen(node->path), node->path, len_le, 8u,
                              NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        node->dirty |= err == 0;
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;
     }
@@ -1652,6 +1681,8 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
 
 /* Image.vfs_ro() writes etc/cran-vfs-daemon-v1 only when this marker is present in the binary. */
 __attribute__((used)) static const char VFS_DAEMON_MARKER[] = "cran-vfs-daemon-v1";
+/* The desktop lets a program change an opened document only when the image names this. */
+__attribute__((used)) static const char DOCUMENT_WRITE_MARKER[] = "cran-document-write-v1";
 
 static int write_ready_file(const char *ready_path) {
     if (!ready_path) {
@@ -1713,7 +1744,9 @@ int main(int argc, char **argv) {
     snprintf(opts, sizeof(opts),
              "fd=%d,rootmode=40000,user_id=1000,group_id=1000,allow_other",
              fuse_fd);
-    unsigned long mflags = MS_NOSUID | MS_NODEV | (rw_mode ? 0UL : (MS_RDONLY | MS_NOEXEC));
+    /* The desktop refuses each change that it did not allow. A mount flag for the whole tree would
+     * also refuse the document of the person. */
+    unsigned long mflags = MS_NOSUID | MS_NODEV | (rw_mode ? 0UL : MS_NOEXEC);
     const char *fstype = rw_mode ? "fuse.cranos-vfs" : "fuse.cranos-vfs-ro";
     if (mount("cranos-vfs", mountpoint, fstype, mflags, opts) != 0) {
         perror("vfs_ro: mount fuse");
@@ -1781,7 +1814,7 @@ int main(int argc, char **argv) {
         close(fuse_fd);
         return 1;
     }
-    st.rw_enabled = rw_mode;
+    st.rw_enabled = 1;
 
     const size_t io_cap = VFS_MAX_READ_REPLY + 65536u;
     uint8_t *req_buf = malloc(io_cap);

@@ -7,8 +7,11 @@
 #include <sys/types.h>
 /* The test does not run as root, so it notes the new owner of an entry. */
 static int note_owner(int dir, const char *name, uid_t uid, gid_t gid, int flags);
+static int note_owner_of(int fd, uid_t uid, gid_t gid);
 #define fchownat note_owner
+#define fchown note_owner_of
 #include "storage_svc.c"
+#undef fchown
 #undef fchownat
 #undef main
 
@@ -21,6 +24,17 @@ static struct { int calls, error; ino_t entry; uid_t uid; gid_t gid; } owned;
 static int note_owner(int dir, const char *name, uid_t uid, gid_t gid, int flags) {
     struct stat st;
     assert(flags == AT_SYMLINK_NOFOLLOW && fstatat(dir, name, &st, flags) == 0);
+    owned.calls++;
+    owned.entry = st.st_ino;
+    owned.uid = uid;
+    owned.gid = gid;
+    errno = owned.error;
+    return owned.error ? -1 : 0;
+}
+
+static int note_owner_of(int fd, uid_t uid, gid_t gid) {
+    struct stat st;
+    assert(fstat(fd, &st) == 0);
     owned.calls++;
     owned.entry = st.st_ino;
     owned.uid = uid;
@@ -64,6 +78,10 @@ static int renames(const char *from, uint32_t from_base, const char *to, uint32_
     return send(OP_RENAME, from_base | to_base << 16, from, to, strlen(to), 0);
 }
 
+static int replaces(const char *from, const char *to, uint32_t keep_old) {
+    return send(OP_REPLACE, BASE | BASE << 16, from, to, strlen(to), keep_old);
+}
+
 static int reply_is(const char *text) {
     return rd_u32(buf + 20) == strlen(text) && memcmp(buf + VFS_HEADER_BYTES, text, strlen(text)) == 0;
 }
@@ -82,6 +100,60 @@ static int holds(const char *path, const char *text) {
     return n == strlen(text) && strcmp(got, text) == 0;
 }
 
+static mode_t mode_of(const char *path) {
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    return st.st_mode & 07777;
+}
+
+/* A complete new file becomes the document. The document keeps its owner and its mode. */
+static void test_replace(void) {
+    const mode_t modes[] = {0600, 0644};
+    for (int i = 0; i < 2; i++) {
+        put("parts" HOME "/letter", "old");
+        put("parts" HOME "/.new", "new text");
+        assert(chmod("parts" HOME "/letter", modes[i]) == 0 && chmod("parts" HOME "/.new", 0666) == 0);
+        struct stat old;
+        assert(stat("parts" HOME "/letter", &old) == 0);
+        owned.calls = 0;
+        assert(replaces(HOME "/.new", HOME "/letter", 0) == 0 && rd_u64(buf + 8) == 0);
+        assert(took_owner("parts" HOME "/letter", "parts" HOME) && owned.uid == old.st_uid);
+        assert(holds("parts" HOME "/letter", "new text") && mode_of("parts" HOME "/letter") == modes[i]);
+        assert(access("parts" HOME "/.new", F_OK) != 0);
+
+        /* A program that keeps a backup gets the old content under the other name. */
+        put("parts" HOME "/.new", "third");
+        assert(replaces(HOME "/.new", HOME "/letter", REPLACE_KEEP_OLD) == 0 && rd_u64(buf + 8) == 1);
+        assert(holds("parts" HOME "/letter", "third") && holds("parts" HOME "/.new", "new text"));
+        assert(mode_of("parts" HOME "/letter") == modes[i]);
+    }
+    /* A volume without owners still takes the document. Another error leaves the old one. */
+    owned.error = EPERM;
+    assert(replaces(HOME "/.new", HOME "/letter", 0) == 0 && holds("parts" HOME "/letter", "new text"));
+    put("parts" HOME "/.new", "lost");
+    owned.error = EIO;
+    assert(replaces(HOME "/.new", HOME "/letter", 0) == -EIO && holds("parts" HOME "/letter", "new text"));
+    assert(holds("parts" HOME "/.new", "lost"));
+    owned.error = 0;
+
+    /* The document went away in the meantime. */
+    assert(unlink("parts" HOME "/letter") == 0);
+    assert(replaces(HOME "/.new", HOME "/letter", REPLACE_KEEP_OLD) == 0 && rd_u64(buf + 8) == 0);
+    assert(holds("parts" HOME "/letter", "lost") && access("parts" HOME "/.new", F_OK) != 0);
+
+    /* Only a file replaces a file, and only in a granted folder. */
+    assert(replaces(HOME "/.new", HOME "/letter", 0) == -ENOENT);
+    put("parts" HOME "/.new", "x");
+    assert(mkdir("parts" HOME "/folder", 0755) == 0 && symlink("letter", "parts" HOME "/other") == 0);
+    assert(replaces(HOME "/.new", HOME "/folder", 0) < 0 && replaces(HOME "/folder", HOME "/letter", 0) < 0);
+    assert(replaces(HOME "/.new", HOME "/other", 0) < 0 && replaces(HOME "/other", HOME "/letter", 0) < 0);
+    assert(send(OP_REPLACE, 0, HOME "/.new", HOME "/letter", strlen(HOME "/letter"), 0) == -EINVAL);
+    assert(holds("parts" HOME "/letter", "lost") && holds("parts" HOME "/.new", "x"));
+    assert(unlink("parts" HOME "/letter") == 0 && unlink("parts" HOME "/.new") == 0);
+    assert(unlink("parts" HOME "/other") == 0 && rmdir("parts" HOME "/folder") == 0);
+    owned.calls = 0;
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -89,6 +161,8 @@ int main(void) {
     assert(mkdir("parts/vol0/homes", 0755) == 0 && mkdir("parts" HOME, 0755) == 0);
     assert(mkdir("parts/vol0/private", 0755) == 0 && mkdir("parts/vol0/private/sub", 0755) == 0);
     put("parts/vol0/private/key", "secret");
+
+    test_replace();
 
     /* Ordinary work in the folder. */
     assert(guest(OP_MKDIR, HOME "/a") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);

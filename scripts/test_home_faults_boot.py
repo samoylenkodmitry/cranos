@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).with_name("linux_app")))
 
@@ -55,10 +56,10 @@ echo > tried && sync tried || report "no marker"
 %s
 """
 FAULTS = {
-    # The journal is quiet after 7 s. The file keeps its place on the disk, so the direct write reaches
-    # the drive without a flush. The kernel shows no report of a guest with a lost write. The guest
-    # ends early only after an error.
-    "own": """sleep 7
+    # The first sync also writes the metadata, so the disk is quiet. The file keeps its place on the
+    # disk, so the direct write needs no flush. The kernel shows no report of a guest with a lost
+    # write. The guest ends early only after an error.
+    "own": """sync; sleep 7
 yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc status=none || report "no write"
 sleep 7; sync new && sleep 100; exit 3""",
     "boot": """n=0
@@ -190,6 +191,13 @@ def own(test):
     lost = test.home.cut_power() * SECTOR
     test.break_controller()
     test.home.powered = True
+    # This read meets the broken controller before the guest. A failed write of the guest would hide a
+    # driver that forgets the lost write.
+    try:
+        test.client.get("/disk/raw?disk=1&count=1", timeout=20)
+        raise AssertionError("the controller still works")
+    except HTTPError as error:
+        assert error.code == 400, error
     print(f"  disk: {lost // 1024} KiB without a flush are lost", flush=True)
     assert lost >= MIB, "the guest sent a flush before the fault"
     test.recovered()

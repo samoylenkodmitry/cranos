@@ -2285,6 +2285,15 @@ class CranosInitParityTests(unittest.TestCase):
             ("preserve dangling symlink", "docs:ro", ["docs"], {
                 "config/gtk-3.0/bookmarks": ("symlink", "/nonexistent/user-target"),
             }),
+            ("preserve existing Host regular file", "docs:ro", ["docs"], {
+                "Host/docs": b"my saved work",
+            }),
+            ("preserve existing Host directory without nested link", "docs:ro", ["docs"], {
+                "Host/docs/note.txt": b"keep me",
+            }),
+            ("preserve user-created Host symlink", "docs:ro", ["docs"], {
+                "Host/docs": ("symlink", "/custom/user/folder"),
+            }),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory(dir="/tmp") as td:
                 sh_root = Path(td) / "sh"
@@ -2303,10 +2312,37 @@ class CranosInitParityTests(unittest.TestCase):
                             dst.write_bytes(payload)
                 self._run_shell_bookmarks(sh_root, mounts_csv)
                 self._run_native_bookmarks(na_root, mounts_csv)
-                self.assertEqual(
-                    normalize(self._snapshot_tree(sh_root / "home"), sh_root),
-                    normalize(self._snapshot_tree(na_root / "home"), na_root),
-                )
+                sh_first = normalize(self._snapshot_tree(sh_root / "home"), sh_root)
+                na_first = normalize(self._snapshot_tree(na_root / "home"), na_root)
+                self.assertEqual(sh_first, na_first)
+
+                # Collision cases must preserve preexisting file/dir/user-symlink AND still seed bookmarks.
+                if "Host/docs" in pre_files:
+                    payload = pre_files["Host/docs"]
+                    for root in (sh_root, na_root):
+                        entry = root / "home/Host/docs"
+                        if isinstance(payload, tuple):
+                            self.assertTrue(entry.is_symlink())
+                            self.assertEqual(os.readlink(entry), payload[1])
+                        else:
+                            self.assertFalse(entry.is_symlink())
+                            self.assertEqual(entry.read_bytes(), payload)
+                        self.assertIn(f"file://{root}/host/docs", (root / "home/.config/gtk-3.0/bookmarks").read_text())
+                        self.assertIn(f"file://{root}/host/docs", (root / "home/.config/QtProject.conf").read_text())
+                if "Host/docs/note.txt" in pre_files:
+                    for root in (sh_root, na_root):
+                        self.assertTrue((root / "home/Host/docs").is_dir() and not (root / "home/Host/docs").is_symlink())
+                        self.assertEqual((root / "home/Host/docs/note.txt").read_bytes(), b"keep me")
+                        self.assertFalse((root / "home/Host/docs/docs").exists())
+                        self.assertFalse((root / "home/Host/docs/docs").is_symlink())
+                        self.assertIn(f"file://{root}/host/docs", (root / "home/.config/gtk-3.0/bookmarks").read_text())
+                        self.assertIn(f"file://{root}/host/docs", (root / "home/.config/QtProject.conf").read_text())
+
+                # Second launch on the same saved home must stay byte-for-byte identical on both paths.
+                self._run_shell_bookmarks(sh_root, mounts_csv)
+                self._run_native_bookmarks(na_root, mounts_csv)
+                self.assertEqual(normalize(self._snapshot_tree(sh_root / "home"), sh_root), sh_first)
+                self.assertEqual(normalize(self._snapshot_tree(na_root / "home"), na_root), na_first)
 
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str], extra_env: dict[str, str] | None = None):
         server = f"#!{sys.executable}\n" + """
@@ -2483,6 +2519,38 @@ sys.exit(4)
             self.assertTrue(x11_pid_ok, runner)
 
         self.assertEqual(results["cranos_init"][0], results["session.sh"][0])
+
+    def test_ctl_fifo_over_64_apps_preserves_full_sorted_list_parity(self) -> None:
+        # Host registry allows 128 apps; verify >64 apps (app001..app065 + zmain) never truncate
+        # or mis-sort before indexing, both via directory scan and via CRANOS_CTL_APPS.
+        driver = (
+            "touch /tmp/cranos-first-present\n"
+            "printf 'zmain\\n' >> /tmp/launch.log\n"
+            "if [[ ! -f /tmp/sent ]]; then\n"
+            "  : > /tmp/sent\n"
+            "  until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done\n"
+            "  for cmd in 1 64 65; do\n"
+            "    printf '%s\\n' \"$cmd\" > /tmp/cranos-ctl.fifo\n"
+            "    sleep .08\n"
+            "  done\n"
+            "fi\n"
+        )
+        app_names = [f"app{i:03d}" for i in range(1, 66)]
+        clients = {"zmain": driver}
+        for name in app_names:
+            clients[name] = f"printf '{name}\\n' >> /tmp/launch.log\n"
+
+        for mode, extra_env in (
+            ("dir_scan", {}),
+            ("env_list", {"CRANOS_CTL_APPS": ",".join(app_names)}),
+        ):
+            for runner in ("session.sh", "cranos_init"):
+                with self.subTest(mode=mode, runner=runner):
+                    run = self._prepare_dual_keep_alive(runner, "exec sleep 15", "1.5", clients, extra_env)
+                    rc, _lines, err, root = run()
+                    self.assertEqual(rc, 13, err)
+                    launched = (root / "launch.log").read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(launched, ["zmain", "app001", "app064", "app065"], (mode, runner, launched))
 
 
 if __name__ == "__main__":

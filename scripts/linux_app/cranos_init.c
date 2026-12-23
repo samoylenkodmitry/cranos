@@ -41,9 +41,8 @@
 __attribute__((used)) static const char CRANOS_INIT_MARKER[] = "cran-init-v1";
 
 #define MAX_MOUNTS 32
-#define MAX_CTL_APPS 64
 #define MAX_STARTING 32
-#define MAX_SPAWNED_PIDS 128
+#define MAX_SPAWNED_PIDS 256
 
 enum init_elig {
     ELIG_NATIVE = 0,
@@ -364,25 +363,17 @@ static void seed_home_and_bookmarks(
         if (!path_is_dir(target)) continue;
         char link_path[384];
         snprintf(link_path, sizeof(link_path), "%s/Host/%.32s", cfg->home_dir, mounts[i].alias);
-        char existing[384];
-        ssize_t rlen = readlink(link_path, existing, sizeof(existing) - 1);
-        int linked = 0;
-        if (rlen > 0) {
-            existing[rlen] = '\0';
-            if (strcmp(existing, target) == 0) {
-                linked = 1;
+        struct stat lst;
+        if (lstat(link_path, &lst) != 0 && errno == ENOENT) {
+            if (symlink(target, link_path) != 0) {
+                /* Non-fatal if home forbids symlinks; bookmark still points directly to target. */
+                (void)errno;
             }
         }
-        if (!linked) {
-            (void)unlink(link_path);
-            linked = (symlink(target, link_path) == 0);
-        }
-        if (linked) {
-            snprintf(bm_urls[n_bm], sizeof(bm_urls[n_bm]), "file://%s", target);
-            snprintf(bm_lines[n_bm], sizeof(bm_lines[n_bm]), "file://%s Host: %.32s",
-                     target, mounts[i].alias);
-            n_bm++;
-        }
+        snprintf(bm_urls[n_bm], sizeof(bm_urls[n_bm]), "file://%s", target);
+        snprintf(bm_lines[n_bm], sizeof(bm_lines[n_bm]), "file://%s Host: %.32s",
+                 target, mounts[i].alias);
+        n_bm++;
     }
 
     if (n_bm == 0) return;
@@ -435,23 +426,51 @@ static int is_excluded_ctl_app(const char *prog) {
            strcmp(prog, "wine") == 0 || strcmp(prog, "beatsaber") == 0;
 }
 
-static int collect_ctl_apps(const struct cranos_init_cfg *cfg, char out[MAX_CTL_APPS][64]) {
+static int append_ctl_app(char ***out_list, size_t *out_len, size_t *out_cap, const char *name, size_t len) {
+    if (*out_len == *out_cap) {
+        size_t next_cap = (*out_cap == 0) ? 64U : (*out_cap * 2U);
+        char **grown = realloc(*out_list, next_cap * sizeof(*grown));
+        if (!grown) return -1;
+        *out_list = grown;
+        *out_cap = next_cap;
+    }
+    char *copy = malloc(len + 1U);
+    if (!copy) return -1;
+    memcpy(copy, name, len);
+    copy[len] = '\0';
+    (*out_list)[(*out_len)++] = copy;
+    return 0;
+}
+
+static void free_ctl_apps(char **list, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        free(list[i]);
+    }
+    free(list);
+}
+
+static int collect_ctl_apps(const struct cranos_init_cfg *cfg, char ***out_list, size_t *out_len) {
+    *out_list = NULL;
+    *out_len = 0;
+    size_t cap = 0;
     const char *raw = getenv("CRANOS_CTL_APPS");
     if (raw && raw[0]) {
-        int n = 0;
         const char *p = raw;
-        while (*p && n < MAX_CTL_APPS) {
+        while (*p) {
             const char *c = strchr(p, ',');
             size_t len = c ? (size_t)(c - p) : strlen(p);
-            if (len > 0 && len < 64) {
-                memcpy(out[n], p, len);
-                out[n][len] = '\0';
-                n++;
+            if (len > 0) {
+                if (append_ctl_app(out_list, out_len, &cap, p, len) != 0) {
+                    free_ctl_apps(*out_list, *out_len);
+                    *out_list = NULL;
+                    *out_len = 0;
+                    return -1;
+                }
             }
             if (!c) break;
             p = c + 1;
         }
-        return n;
+        return 0;
     }
 
     char apps_dir[320];
@@ -459,10 +478,8 @@ static int collect_ctl_apps(const struct cranos_init_cfg *cfg, char out[MAX_CTL_
     DIR *dir = opendir(apps_dir);
     if (!dir) return 0;
 
-    char *names[MAX_CTL_APPS];
-    int count = 0;
     struct dirent *de;
-    while ((de = readdir(dir)) != NULL && count < MAX_CTL_APPS) {
+    while ((de = readdir(dir)) != NULL) {
         size_t len = strlen(de->d_name);
         if (len <= 3 || strcmp(de->d_name + len - 3, ".sh") != 0) continue;
         char full[384];
@@ -474,17 +491,20 @@ static int collect_ctl_apps(const struct cranos_init_cfg *cfg, char out[MAX_CTL_
         memcpy(base, de->d_name, base_len);
         base[base_len] = '\0';
         if (is_excluded_ctl_app(base)) continue;
-        names[count] = strdup(base);
-        if (names[count]) count++;
+        if (append_ctl_app(out_list, out_len, &cap, base, base_len) != 0) {
+            closedir(dir);
+            free_ctl_apps(*out_list, *out_len);
+            *out_list = NULL;
+            *out_len = 0;
+            return -1;
+        }
     }
     closedir(dir);
 
-    qsort(names, (size_t)count, sizeof(names[0]), cmp_str_ptr);
-    for (int i = 0; i < count; i++) {
-        snprintf(out[i], 64, "%s", names[i]);
-        free(names[i]);
+    if (*out_len > 1) {
+        qsort(*out_list, *out_len, sizeof((*out_list)[0]), cmp_str_ptr);
     }
-    return count;
+    return 0;
 }
 
 static void dump_output_tail(const char *path) {
@@ -624,8 +644,8 @@ static void kill_all_session_procs(pid_t server, pid_t bridge, const pid_t *clie
 struct x11_session_state {
     int ctl_fd;
     const char *prog;
-    char ctl_apps[MAX_CTL_APPS][64];
-    int n_ctl_apps;
+    char **ctl_apps;
+    size_t n_ctl_apps;
     char line_buf[128];
     size_t line_len;
     pid_t all_clients[MAX_SPAWNED_PIDS];
@@ -646,8 +666,9 @@ static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct x11_session
             if (rbuf[i] == '\n') {
                 st->line_buf[st->line_len] = '\0';
                 long idx = -1;
-                if (parse_nonneg_decimal(st->line_buf, &idx) == 0 && idx >= 0 && idx <= st->n_ctl_apps) {
-                    const char *target = (idx == 0) ? st->prog : st->ctl_apps[idx - 1];
+                if (parse_nonneg_decimal(st->line_buf, &idx) == 0 &&
+                    idx >= 0 && (size_t)idx <= st->n_ctl_apps) {
+                    const char *target = (idx == 0) ? st->prog : st->ctl_apps[(size_t)idx - 1U];
                     pid_t cp = spawn_client_app(cfg, target, 1);
                     if (cp > 0) {
                         if (st->all_clients_cnt < MAX_SPAWNED_PIDS) {
@@ -803,7 +824,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
         sess.ctl_fd = open(cfg->ctl_fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     }
 
-    sess.n_ctl_apps = collect_ctl_apps(cfg, sess.ctl_apps);
+    (void)collect_ctl_apps(cfg, &sess.ctl_apps, &sess.n_ctl_apps);
 
     while (!g_init_stop && !server_exited && !bridge_exited) {
         int wst = 0;
@@ -845,6 +866,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             sess.failed_msg[0] = '\0';
         } else if (!sess.seen_first_present && sess.failed_msg[0] != '\0' && sess.starting_cnt == 0) {
             if (sess.ctl_fd >= 0) close(sess.ctl_fd);
+            free_ctl_apps(sess.ctl_apps, sess.n_ctl_apps);
             kill_all_session_procs(server, bridge, sess.all_clients, sess.all_clients_cnt);
             dump_output_tail(cfg->output_path);
             printf("%s\n", sess.failed_msg);
@@ -865,6 +887,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     }
 
     if (sess.ctl_fd >= 0) close(sess.ctl_fd);
+    free_ctl_apps(sess.ctl_apps, sess.n_ctl_apps);
     kill_all_session_procs(server, bridge, sess.all_clients, sess.all_clients_cnt);
     dump_output_tail(cfg->output_path);
 

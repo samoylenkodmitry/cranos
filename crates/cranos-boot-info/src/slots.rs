@@ -23,6 +23,44 @@ pub struct BootInfoV2 {
     pub prefix: BootInfo,
     pub update: BootUpdate,
     pub esp_guid: [u8; 16],
+    pub hibernate_location: HibernateLocation,
+}
+
+/// The EFI variable `HibernateLocation` of systemd. It exists while a Linux system sleeps on a disk.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HibernateLocation {
+    /// A loader without this field leaves other bytes here.
+    mark: u64,
+    exists: u32,
+    len: u32,
+    text: [u8; 512],
+}
+
+impl HibernateLocation {
+    const MARK: u64 = u64::from_le_bytes(*b"CRANHIB1");
+    pub const NONE: Self = Self { mark: Self::MARK, exists: 0, len: 0, text: [0; 512] };
+
+    /// Takes the UTF-16 bytes of the variable. The start of a longer text has the important values.
+    pub fn new(utf16: &[u8]) -> Self {
+        let mut location = Self { exists: 1, ..Self::NONE };
+        for (byte, unit) in location.text.iter_mut().zip(utf16.chunks_exact(2)) {
+            match u16::from_le_bytes([unit[0], unit[1]]) {
+                0 => break,
+                unit => *byte = u8::try_from(unit).ok().filter(u8::is_ascii).unwrap_or(b'?'),
+            }
+            location.len += 1;
+        }
+        location
+    }
+
+    /// Returns the text of the variable, or nothing without a variable.
+    pub fn text(&self) -> Option<&str> {
+        if self.mark != Self::MARK || self.exists == 0 {
+            return None;
+        }
+        Some(self.text.get(..self.len as usize).and_then(|text| str::from_utf8(text).ok()).unwrap_or(""))
+    }
 }
 
 const _: () = assert!(size_of::<BootInfoV2>() <= 4096);

@@ -74,11 +74,11 @@ def fill(disk, path, source):
     assert done * BLOCK == source.stat().st_size, f"{path} has {done} blocks"
 
 
-def build_disk(tmp, args):
-    """Return the identifier of the home in the image file."""
+def build_disk(tmp, args, more={}):
+    """Return the identifier of the home in the image file. `more` has the sizes of other files."""
     volume = tmp / "volume.img"
     identifier = create(volume, 128)
-    sizes = {HOME: volume.stat().st_size}
+    sizes = {HOME: volume.stat().st_size, **more}
     if not args.without_store:
         sizes[STORE] = 1024 * MIB
     extra = tmp / "extra"
@@ -98,6 +98,19 @@ def build_disk(tmp, args):
     return identifier
 
 
+def build(tmp, args, more={}):
+    """Build the disk with the files and the EFI partition with the programs."""
+    build_initrd(tmp / "CRANOSBL.CPO")
+    if args.old_storage:
+        shutil.copyfile(args.old_storage, tmp / "STORAGE.CPO")
+    else:
+        build_storage_initrd(tmp / "STORAGE.CPO")
+    build_test_image(tmp / "pvfs.img")
+    (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=build_disk(tmp, args, more)))
+    build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
+        (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+
+
 class Test:
     def __init__(self, tmp, capture, stores, one_processor):
         self.tmp, self.capture, self.stores, self.one_processor, self.boots = tmp, capture, stores, one_processor, 0
@@ -105,12 +118,12 @@ class Test:
         self.programs = {}
         self.faults = []
 
-    def boot(self):
+    def boot(self, **options):
         self.boots += 1
         endpoints = [self.tmp / f"{name}-{self.boots}" for name in ("disk", "monitor")]
         self.disk = FaultDisk(self.tmp / "data.img", endpoints[0])
         self.qemu, port, self.log = start_qemu(self.tmp, self.tmp / "esp.img", self.disk.uri, cpus=4,
-                                               more=("-qmp", f"unix:{endpoints[1]},server=on,wait=off"))
+                                               more=("-qmp", f"unix:{endpoints[1]},server=on,wait=off"), **options)
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.settimeout(60)
         self.sock.connect(str(endpoints[1]))
@@ -311,7 +324,7 @@ def run_old(test):
     test.lose_power()
 
 
-def check_files(test, tmp):
+def check_files(test, tmp, lines=True):
     """Both file systems are whole, and each fresh start left its line in the home."""
     disk, home = tmp / "data.img", tmp / "home.img"
     blocks = extents(disk, HOME)
@@ -324,11 +337,13 @@ def check_files(test, tmp):
         subprocess.run(["e2fsck", "-fy", "-E", "journal_only", f"{image}?offset={offset}"], capture_output=True)
         check = subprocess.run(["e2fsck", "-fn", f"{image}?offset={offset}"], capture_output=True, text=True)
         test.check(check.returncode == 0, f"{image.name}: {check.stdout[-1500:]}")
+    if not lines:
+        return
     for image, offset, path, label in ((disk, START, "homes/one", FOLDER), (home, BLOCK, "files", VOLUME)):
-        lines = subprocess.run(["debugfs", "-R", f"cat /{path}/launches.log", f"{image}?offset={offset}"],
+        found = subprocess.run(["debugfs", "-R", f"cat /{path}/launches.log", f"{image}?offset={offset}"],
                                capture_output=True, text=True).stdout.splitlines()
-        test.check(lines == [PROGRAMS[label]] * test.fresh[label], f"{label}: {lines}, not {test.fresh[label]} starts")
-        print(f"  {label}: {len(lines)} fresh starts in its home", flush=True)
+        test.check(found == [PROGRAMS[label]] * test.fresh[label], f"{label}: {found}, not {test.fresh[label]} starts")
+        print(f"  {label}: {len(found)} fresh starts in its home", flush=True)
 
 
 def main():
@@ -346,15 +361,7 @@ def main():
     for first in [args.first] if args.first else [FOLDER] if args.old_storage or args.one_processor else LABELS:
         with tempfile.TemporaryDirectory(prefix="cranos-shared-partition-", dir=args.work) as directory:
             tmp = Path(directory)
-            build_initrd(tmp / "CRANOSBL.CPO")
-            if args.old_storage:
-                shutil.copyfile(args.old_storage, tmp / "STORAGE.CPO")
-            else:
-                build_storage_initrd(tmp / "STORAGE.CPO")
-            build_test_image(tmp / "pvfs.img")
-            (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=build_disk(tmp, args)))
-            build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
-                (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+            build(tmp, args)
             test = Test(tmp, args.capture and args.capture / first, not args.without_store, args.one_processor)
             try:
                 if args.old_storage:

@@ -858,6 +858,15 @@ pub fn foreground_uses_v2() -> bool {
     !w.v2.windows().is_empty()
 }
 
+/// Returns `true` when each running guest has windows of its own. The common window of the guests is
+/// not on the desktop then.
+pub fn guests_have_own_windows() -> bool {
+    let recovery = crate::win_agent_host::recovery_desktop_binding();
+    let slot = windows();
+    let own = |w: &Window| !w.v2.windows().is_empty() && recovery != Some(w.channel.id);
+    !slot.menu && !slot.items.is_empty() && slot.items.iter().all(own)
+}
+
 /// Drains any pending `META_OP_START_MOVE` drag request targeting a specific v2 [`HostWindowId`].
 pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
     let mut slot = windows();
@@ -941,11 +950,11 @@ pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
     let mapped: Vec<_> = {
         let st = V2_HOST_WINDOWS.lock();
         let entries = v2_window_entries_locked(&st);
-        let eligible = entries.iter().map(|entry| is_v2_focus_eligible(entry.kind));
+        let top_level = entries.iter().map(is_v2_dock_eligible);
         st.windows
             .iter()
-            .zip(eligible)
-            .filter(|(_, eligible)| *eligible)
+            .zip(top_level)
+            .filter(|(_, top_level)| *top_level)
             .map(|(w, _)| (w.host_id, w.binding, w.launch_id))
             .collect()
     };

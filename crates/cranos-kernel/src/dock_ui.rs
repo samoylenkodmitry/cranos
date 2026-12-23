@@ -82,10 +82,17 @@ fn kept_programs() -> Vec<Program> {
     crate::system_config::dock().programs().iter().filter_map(|app| Program::find(app, &catalog)).collect()
 }
 
+/// Built-in apps with a window on a desktop or in the dock.
+fn open_apps(d: &DesktopState) -> impl Iterator<Item = AppId> + '_ {
+    let no_common_window = live_window::guests_have_own_windows();
+    ALL_APPS
+        .into_iter()
+        .filter(move |&id| d.windows[id.index()].open && !(id == AppId::Guest && no_common_window))
+}
+
 /// Open built-in apps that a person does not keep in the dock.
 fn other_apps(d: &DesktopState, kept: &[Program]) -> Vec<AppId> {
-    let open = |id: &AppId| d.windows[id.index()].open;
-    ALL_APPS.into_iter().filter(|id| open(id) && !kept.contains(&Program::Builtin(*id))).collect()
+    open_apps(d).filter(|&id| !kept.contains(&Program::Builtin(id))).collect()
 }
 
 /// Names of the kept programs and of the other open built-in apps. The tag of an icon is `dock:`
@@ -359,11 +366,10 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         running.push(guest_item(shared, task));
     }
 
-    let apps = ALL_APPS
-        .into_iter()
+    let apps = open_apps(d)
         .filter(|id| {
             let w = d.windows[id.index()];
-            w.open && w.minimized && w.workspace == d.active_ws
+            w.minimized && w.workspace == d.active_ws
         })
         .map(|id| DockItem {
             tag: format!("dock:minimized:{}", id.dock_label().to_ascii_lowercase()),

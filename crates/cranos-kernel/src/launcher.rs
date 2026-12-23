@@ -19,7 +19,6 @@ use cranpose::prelude::*;
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, SYSTEM_APPS, TOOL_APPS, TOP_BAR_H};
 use crate::input::KeyCode;
 use crate::shell_ui::{GAP, MenuPopover, Popover, Shared, act, app_icon, named_programs, open_settings, program_icon};
-use crate::system_config::ConfigChange;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiShared};
 

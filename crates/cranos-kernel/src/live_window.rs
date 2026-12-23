@@ -336,7 +336,7 @@ pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &s
         }
     };
     if let Some(w) = windows().find(id) {
-        w.kept_open = Some(kept_open_of(&item));
+        w.kept_open = kept_open_of(&item);
         w.open_inbox.push_front(item);
     }
 }
@@ -345,11 +345,13 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn kept_open_of(item: &OpenInboxItem) -> KeptOpen {
+/// A click on a message is no file. Nobody needs a text when the program does not take it.
+fn kept_open_of(item: &OpenInboxItem) -> Option<KeptOpen> {
     match item {
-        OpenInboxItem::Copied { name, .. } => KeptOpen::file(name),
-        OpenInboxItem::DirectPath(path) => KeptOpen::file(file_name(path)),
-        OpenInboxItem::Link(_) => KeptOpen::address(),
+        OpenInboxItem::Copied { name, .. } => Some(KeptOpen::file(name)),
+        OpenInboxItem::DirectPath(path) => Some(KeptOpen::file(file_name(path))),
+        OpenInboxItem::Link(_) => Some(KeptOpen::address()),
+        OpenInboxItem::Notice(_) => None,
     }
 }
 
@@ -378,11 +380,10 @@ pub fn take_lost_open(now_ns: u64) -> Option<String> {
     let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
     let open = w.kept_open.take()?;
     w.open_inbox.pop_front();
-    w.kept_open = w.open_inbox.front().map(|item| {
-        let mut next = kept_open_of(item);
+    w.kept_open = w.open_inbox.front().and_then(kept_open_of);
+    if let Some(next) = &mut w.kept_open {
         next.wake(now_ns);
-        next
-    });
+    }
     let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
     Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }

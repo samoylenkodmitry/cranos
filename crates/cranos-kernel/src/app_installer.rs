@@ -21,8 +21,8 @@ use cranos_runtime::app_model::{
 };
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
-    InstallStage, TargetChoice, aur_question, display_disk_path, pack_progress,
-    package_list_has_aur, parse_builder_progress_line, unpack_progress,
+    InstallStage, StorageWait, StorageWaitStep, TargetChoice, aur_question, display_disk_path,
+    pack_progress, package_list_has_aur, parse_builder_progress_line, unpack_progress,
 };
 use cranos_runtime::linux_app::{
     InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
@@ -188,6 +188,8 @@ struct InstallerState {
     persistent_home: bool,
     auto_clipboard: bool,
     lifecycle: InstallLifecycle<Arc<ActiveInstall>>,
+    /// An install that starts as soon as the storage service is ready.
+    storage_wait: Option<StorageWait<InstallOptions>>,
     probe_epoch: u64,
     builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
     target_cache: Option<(TargetProbeKey, TargetProbeResult)>,
@@ -298,6 +300,7 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     persistent_home: true,
     auto_clipboard: false,
     lifecycle: InstallLifecycle::new(),
+    storage_wait: None,
     probe_epoch: 1,
     builder_cache: None,
     target_cache: None,
@@ -588,21 +591,24 @@ pub fn snapshot() -> InstallerSnapshot {
     );
     let st = STATE.lock();
     let results = st.search.visible_results(featured_packages);
-    let active_install = st.lifecycle.active().map(|job| {
-        let elapsed_secs = now_ns.saturating_sub(job.started_ns) / 1_000_000_000;
-        let description = job
-            .stage
-            .describe(&job.package, job.item_count, elapsed_secs);
+    let shown = |job_id, package: &String, stage: InstallStage, item_count, started_ns| {
+        let elapsed_secs = now_ns.saturating_sub(started_ns) / 1_000_000_000;
         ActiveInstallSnapshot {
-            job_id: job.job_id,
-            package: job.package.clone(),
-            stage: job.stage,
-            item_count: job.item_count,
+            job_id,
+            package: package.clone(),
+            stage,
+            item_count,
             elapsed_secs,
-            can_cancel: job.stage.can_cancel(),
-            description,
+            can_cancel: stage.can_cancel(),
+            description: stage.describe(package, item_count, elapsed_secs),
         }
-    });
+    };
+    let waits = st.storage_wait.as_ref();
+    let active_install = st
+        .lifecycle
+        .active()
+        .map(|job| shown(job.job_id, &job.package, job.stage, job.item_count, job.started_ns))
+        .or_else(|| waits.map(|w| shown(w.job_id, &w.package, InstallStage::StartingStorage, 0, w.started_ns)));
     InstallerSnapshot {
         query: st.search.query.clone(),
         searching: st.search.searching,
@@ -859,9 +865,13 @@ fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
 }
 
 /// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
+/// An install that needs the storage service waits for it, see [`StorageWait`].
 pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
+    }
+    if let Some(wait) = &STATE.lock().storage_wait {
+        return Err(format!("Already installing '{}'.", wait.package));
     }
     if let Some(cur) = STATE.lock().lifecycle.active() {
         if cur.stage == InstallStage::Cancelling {
@@ -883,7 +893,18 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     let in_use = target.is_some() || !used.programs.is_empty();
     if (in_use || opts.source == PackageSource::Aur) && !crate::storage_bridge::is_service_ready() {
         crate::tools::start_storage_service_vm()?;
-        return Err(String::from("The storage service starts now. Install again in a few seconds."));
+        let job_id = getrandom::u64().map_err(|_| "no random number for the install")?.max(1);
+        let status = format!("Starting the storage service for the install of '{}'.", opts.package);
+        let mut st = STATE.lock();
+        st.search.status = status.clone();
+        st.search.error = None;
+        st.storage_wait = Some(StorageWait {
+            job_id,
+            package: opts.package.clone(),
+            started_ns: crate::cpu::now_nanos(),
+            payload: opts,
+        });
+        return Ok(status);
     }
     let out_vol = preferred_native_home_vol();
     let disk = format!("vol0:/cranos/{image}.img");
@@ -1011,6 +1032,12 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
 pub fn cancel_install(job_id: u64) -> Result<String, String> {
     let decision = {
         let mut st = STATE.lock();
+        if let Some(package) = StorageWait::cancel(&mut st.storage_wait, job_id) {
+            let msg = format!("Cancelled install of '{package}'");
+            st.target.install_ended();
+            st.search.status = msg.clone();
+            return Ok(msg);
+        }
         let res = st.lifecycle.request_cancel(job_id)?;
         if let CancelDecision::StopBuilder { ref package, .. } = res {
             st.search.status = format!("Cancelling install of '{package}'...");
@@ -1112,8 +1139,11 @@ fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<serd
 pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
     let mut st = STATE.lock();
     let Some(job_id) = st.lifecycle.active().map(|j| j.job_id) else {
-        st.last_ui_tick = (0, 0, 0, 0);
-        return false;
+        let tick = st.storage_wait.as_ref().map_or((0, 0, 0, 0), |wait| {
+            let elapsed_secs = now_ns.saturating_sub(wait.started_ns) / 1_000_000_000;
+            (wait.job_id, InstallStage::StartingStorage as u8, 0, elapsed_secs)
+        });
+        return core::mem::replace(&mut st.last_ui_tick, tick) != tick && tick.0 != 0;
     };
     if BUILDER_JOB.load(Ordering::Acquire) == job_id {
         let (stage, count) = unpack_progress(BUILDER_PROGRESS.load(Ordering::Acquire));
@@ -1136,6 +1166,23 @@ pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
 /// `finish_install` even if a receipt exists) or moves the new image into place and updates
 /// `LINUX.CFG` and the launcher.
 pub fn poll_install_completion() -> Option<String> {
+    let ready = crate::storage_bridge::is_service_ready();
+    let running = crate::tools::is_storage_service_running();
+    let step = StorageWait::step(&mut STATE.lock().storage_wait, ready, running, crate::cpu::now_nanos());
+    let started = match step {
+        StorageWaitStep::Wait => None,
+        StorageWaitStep::Install(opts) => Some(start_install(opts)),
+        StorageWaitStep::Failed(error) => Some(Err(error)),
+    };
+    if let Some(started) = started {
+        return Some(started.unwrap_or_else(|error| {
+            let mut st = STATE.lock();
+            st.target.install_ended();
+            st.search.status = String::new();
+            st.search.error = Some(error.clone());
+            error
+        }));
+    }
     let decision = {
         let mut st = STATE.lock();
         let job_id = st.lifecycle.active()?.job_id;

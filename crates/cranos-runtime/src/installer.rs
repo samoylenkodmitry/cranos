@@ -167,6 +167,8 @@ pub enum InstallStage {
     Publishing = 6,
     /// Cancel has been requested; waiting for the builder guest to stop before releasing locks.
     Cancelling = 7,
+    /// The install needs files that only the storage service can read. The service starts first.
+    StartingStorage = 8,
 }
 
 impl InstallStage {
@@ -181,6 +183,7 @@ impl InstallStage {
             5 => Some(Self::Saving),
             6 => Some(Self::Publishing),
             7 => Some(Self::Cancelling),
+            8 => Some(Self::StartingStorage),
             _ => None,
         }
     }
@@ -196,6 +199,7 @@ impl InstallStage {
             Self::Saving => "saving",
             Self::Publishing => "publishing",
             Self::Cancelling => "cancelling",
+            Self::StartingStorage => "starting_storage",
         }
     }
 
@@ -210,6 +214,7 @@ impl InstallStage {
             Self::Saving => "Saving image to disk",
             Self::Publishing => "Finishing install",
             Self::Cancelling => "Cancelling install",
+            Self::StartingStorage => "Starting the storage service",
         }
     }
 
@@ -522,6 +527,60 @@ impl<T> InstallLifecycle<T> {
         } else {
             None
         }
+    }
+}
+
+/// An install that waits for the storage service. The person presses the button once.
+#[derive(Debug)]
+pub struct StorageWait<T> {
+    pub job_id: u64,
+    pub package: String,
+    pub started_ns: u64,
+    pub payload: T,
+}
+
+/// The next step of a [`StorageWait`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum StorageWaitStep<T> {
+    Wait,
+    /// The service is ready, so the install can start.
+    Install(T),
+    /// The text tells the person why the install did not start.
+    Failed(String),
+}
+
+impl<T> StorageWait<T> {
+    /// The service needs a few seconds. A disk with many errors can need more.
+    pub const LIMIT_NS: u64 = 60_000_000_000;
+
+    /// Looks at the service. Every answer except [`StorageWaitStep::Wait`] empties the slot.
+    pub fn step(slot: &mut Option<Self>, ready: bool, running: bool, now_ns: u64) -> StorageWaitStep<T> {
+        let Some(wait) = slot.as_ref() else {
+            return StorageWaitStep::Wait;
+        };
+        let late = now_ns.saturating_sub(wait.started_ns) >= Self::LIMIT_NS;
+        if !ready && running && !late {
+            return StorageWaitStep::Wait;
+        }
+        let Some(wait) = slot.take() else {
+            return StorageWaitStep::Wait;
+        };
+        match (ready, running) {
+            (true, _) => StorageWaitStep::Install(wait.payload),
+            (false, false) => StorageWaitStep::Failed(format!(
+                "Cannot install '{}': the storage service did not start.", wait.package
+            )),
+            (false, true) => StorageWaitStep::Failed(format!(
+                "Cannot install '{}': the storage service is not ready after {} s.",
+                wait.package,
+                Self::LIMIT_NS / 1_000_000_000
+            )),
+        }
+    }
+
+    /// Ends the wait with the number `job_id`. Returns the name of its package.
+    pub fn cancel(slot: &mut Option<Self>, job_id: u64) -> Option<String> {
+        slot.take_if(|wait| wait.job_id == job_id).map(|wait| wait.package)
     }
 }
 

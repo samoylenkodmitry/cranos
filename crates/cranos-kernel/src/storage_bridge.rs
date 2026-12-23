@@ -17,9 +17,10 @@ use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
 use cranos_runtime::vfs_bridge::{
-    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_MKDIR, OP_READ,
+    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR, OP_READ,
     OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_TRUNCATE, OP_UNLINK,
     OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
+    unpack_readdir_page,
 };
 
 use crate::sync::SpinMutex;
@@ -955,6 +956,95 @@ pub fn host_vfs_op(
             Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"removed\":\"{svc_path}\"}}"))
         }
         other => Err(format!("unknown storage VFS action: {other}")),
+    }
+}
+
+/// A folder that a guest filled. A name in it can be a link, so no request here follows one.
+pub struct GuestFolder {
+    vol: String,
+    path: String,
+}
+
+impl GuestFolder {
+    /// `path` is a service path, like `/vol0/cranos/images/job-1`.
+    pub fn new(vol: &str, path: String) -> Self {
+        Self { vol: String::from(vol), path }
+    }
+
+    fn call(&self, op: u16, below: &str, arg0: u64, arg1: u32) -> Result<VfsMessage, String> {
+        let writes = !matches!(op, OP_STAT | OP_READDIR | OP_READ);
+        let path = format!("{}{below}", self.path).into_bytes();
+        checked(op, execute_vfs2_rpc(&self.vol, writes, op, arg0, arg1, 0, self.path.len() as u32, path))
+    }
+
+    /// Reads a text file of at most `max` bytes.
+    pub fn read_text(&self, name: &str, max: u32) -> Result<String, String> {
+        let bytes = self.call(OP_READ, &format!("/{name}"), 0, max + 1)?.payload;
+        if bytes.len() > max as usize {
+            return Err(format!("{name} is too long"));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{name} is not a text"))
+    }
+
+    /// Moves the regular file `name` to the service path `dst` on the same volume. The data is on the
+    /// disk before the move, so a power loss leaves the old or the new file at `dst`.
+    pub fn publish(&self, name: &str, dst: &str) -> Result<(), String> {
+        const TYPE: u32 = 0o170000;
+        const REGULAR: u32 = 0o100000;
+        let below = format!("/{name}");
+        if self.call(OP_STAT, &below, 0, 0)?.aux0 & TYPE != REGULAR {
+            return Err(format!("{name} is not a file"));
+        }
+        self.call(OP_FSYNC, &below, 0, 0)?;
+        let src = format!("{}{below}", self.path);
+        // The base of the first path is in the low half. The host chose the second path.
+        let (len, base) = (src.len() as u32, self.path.len() as u32);
+        let paths = format!("{src}{dst}").into_bytes();
+        checked(OP_RENAME, execute_vfs2_rpc(&self.vol, true, OP_RENAME, 0, 0, len, base, paths))?;
+        let parent = dst.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let synced = execute_vfs2_rpc(&self.vol, true, OP_FSYNC, 0, 0, 0, 0, parent.as_bytes().to_vec());
+        if let Err(error) = checked(OP_FSYNC, synced) {
+            crate::kprintln!("[storage] {dst} is in place, but its folder is not on the disk yet: {error}");
+        }
+        Ok(())
+    }
+
+    /// Removes the folder and at most `budget` entries in it.
+    pub fn remove(&self, budget: usize) -> Result<(), String> {
+        let mut left = budget;
+        let mut open = alloc::vec![String::new()];
+        while let Some(folder) = open.last().cloned() {
+            let list = self.call(OP_READDIR, &folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32)?;
+            let entries = unpack_readdir_page(&list.payload)
+                .map_err(|_| String::from("the storage service sent a broken list"))?;
+            let mut child = None;
+            for entry in &entries {
+                let path = format!("{folder}/{}", entry.name);
+                if entry.is_dir {
+                    child = Some(path);
+                    continue;
+                }
+                left = left.checked_sub(1).ok_or("the folder has too many files")?;
+                self.call(OP_UNLINK, &path, 0, 0)?;
+            }
+            if let Some(child) = child {
+                left = left.checked_sub(1).ok_or("the folder has too many files")?;
+                open.push(child);
+            } else if list.arg1 == 0 {
+                self.call(OP_RMDIR, &folder, 0, 0)?;
+                open.pop();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn checked(op: u16, reply: Result<VfsMessage, i16>) -> Result<VfsMessage, String> {
+    match reply {
+        Ok(reply) if reply.status == STATUS_OK => Ok(reply),
+        Ok(VfsMessage { status, .. }) | Err(status) => {
+            Err(format!("storage request {op} failed with status {status}"))
+        }
     }
 }
 

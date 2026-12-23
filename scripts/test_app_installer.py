@@ -24,8 +24,7 @@ from test_task_boot import probe
 sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
 from test_pkgbuilder import write_database
 
-CATALOG = ("pkgbuilder pkgbuilder+web+vfs=ro+mount=esp=/esp:ro+ram=8192+vcpus=4"
-           " Arch Package Builder\n")
+CATALOG = "pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n"
 
 
 def offer_altered(builder, source, tmp):
@@ -78,7 +77,7 @@ def install(client, package, timeout):
         time.sleep(2)
     print(f"{package}: {state['status']} ({state['error']}) in {time.monotonic() - started:.0f}s", flush=True)
     listing = post("/storage/vfs", {"action": "readdir", "path": "/vol0/cranos/images"})
-    images = {e["name"]: e["size"] for e in listing["entries"] if ".img" in e["name"]}
+    images = {e["name"]: e["size"] for e in listing["entries"]}
     return state, images
 
 

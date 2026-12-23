@@ -630,6 +630,33 @@ pub fn package_image(package: &str) -> String {
     image
 }
 
+/// Checks the application of a package for a catalog row. The builder guest can run foreign code, so
+/// the program must be a plain name. The label loses the characters that a row cannot hold.
+pub fn package_app(package: &str, program: &str, label: &str) -> Result<(String, String), String> {
+    if !identifier(program) {
+        return Err(String::from("the builder sent an invalid program name"));
+    }
+    let clean = |text: &str| {
+        let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_LABEL_CHARS).collect();
+        String::from(text.trim())
+    };
+    let label = Some(clean(label)).filter(|l| !l.is_empty()).unwrap_or_else(|| clean(package));
+    Ok((program.into(), label))
+}
+
+/// The folder of one install. The builder guest writes only there.
+pub fn install_folder(job_id: u64) -> String {
+    format!("{INSTALL_FOLDER}{job_id:016x}")
+}
+
+/// Returns true for the name of a folder from [`install_folder`].
+pub fn is_install_folder(name: &str) -> bool {
+    name.strip_prefix(INSTALL_FOLDER)
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+const INSTALL_FOLDER: &str = "job-";
+
 /// Returns true for the image names of the package installer.
 pub fn is_package_image(image: &str) -> bool {
     image.starts_with("pkg_") || image.starts_with("pkg2_")
@@ -1069,6 +1096,31 @@ mod tests {
         }
         assert!(plan_install(&[], &package_image(&"x".repeat(44)), None).is_ok());
         assert!(plan_install(&[], &package_image(&"x".repeat(45)), None).is_err());
+    }
+
+    #[test]
+    fn a_package_cannot_add_rights_through_its_names() {
+        for program in ["", "shop+vfs=ro", "shop Shop\nshop", "../shop", "shop\n"] {
+            assert!(package_app("shop", program, "Shop").is_err(), "{program:?}");
+        }
+        let label = |text: &str| package_app("shop", "shop-app", text).unwrap().1;
+        assert_eq!(label(" My Shop "), "My Shop");
+        assert_eq!(label("Shop\npkg_shop shop+vfs=ro Other"), "Shoppkg_shop shop+vfs=ro Other");
+        assert_eq!(label("\n\t "), "shop");
+        assert_eq!(label(&"x".repeat(500)).chars().count(), MAX_LABEL_CHARS);
+        let row = format!("pkg_shop shop-app {}", label("+vfs=ro +web"));
+        let entry = parse(row.as_bytes()).unwrap().remove(0);
+        assert_eq!((entry.program(), entry.vfs_ro, entry.web), ("shop-app", false, false));
+    }
+
+    #[test]
+    fn an_install_folder_is_known_by_its_name() {
+        for id in [0, 7, u64::MAX] {
+            assert!(is_install_folder(&install_folder(id)));
+        }
+        for name in ["job-", "job-1", "pkg_shop.img", "job-000000000000000g", "xjob-0000000000000000"] {
+            assert!(!is_install_folder(name), "{name}");
+        }
     }
 
     #[test]

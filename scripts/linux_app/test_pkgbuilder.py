@@ -204,6 +204,20 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual((receipt["ok"], receipt.get("program")), (True, "hello-app"), log)
         self.assertEqual(images, {"pkg_shop.img": b"other\nhello\n"})
 
+    def test_the_job_can_bring_the_package_list(self):
+        # The builder of a new CranOS gets an empty folder. It cannot read the installed image.
+        job = {"image": "pkg_shop", "programs": ["old-name"], "add": True}
+        receipt, images, log = self.install(
+            signer=self.packager, names={**job, "installed": "other official old-name\n"})
+        self.assertEqual((receipt["ok"], receipt.get("program")), (True, "hello"), log)
+        self.assertEqual(images, {"pkg_shop.img": b"other\nhello\n"})
+        for text, reason in ((None, "no package list"), ("", "list of the image is broken"),
+                             ("words official -\n", "does not name the program old-name")):
+            receipt, images, log = self.install(signer=self.packager, names={**job, "installed": text})
+            self.assertFalse(receipt["ok"], log)
+            self.assertRegex(receipt["error"], reason)
+            self.assertEqual(images, {})
+
     def test_a_failed_addition_keeps_the_installed_image(self):
         job = {"image": "pkg_shop", "programs": ["other"], "add": True}
         listed = {image_packages.NAME: "other official other\n"}

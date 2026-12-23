@@ -1480,10 +1480,8 @@ fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     })
 }
 
-fn nested_read_dir_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, inode: &Inode) -> Option<Vec<u8>> {
-    if !inode.is_dir() {
-        return None;
-    }
+/// Reads the first 256 KiB of a directory or a file in a container image.
+fn nested_read_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, inode: &Inode) -> Option<Vec<u8>> {
     let total = (inode.size as usize).min(256 * 1024);
     let mut out = vec![0u8; total];
     let bs = sb.block_size;
@@ -1528,8 +1526,8 @@ fn nested_read_dir_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Sup
 }
 
 fn nested_list_dir(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, dir_ino: u32) -> Option<Vec<(String, u32)>> {
-    let inode = nested_read_inode(file, sb, dir_ino)?;
-    let data = nested_read_dir_bytes(file, sb, &inode)?;
+    let inode = nested_read_inode(file, sb, dir_ino).filter(Inode::is_dir)?;
+    let data = nested_read_bytes(file, sb, &inode)?;
     let mut out = Vec::new();
     let bs = (sb.block_size as usize).max(1024);
     let mut pos = 0usize;
@@ -1625,6 +1623,21 @@ fn inspect_container_image(
 /// (capable of mounting `/grants` and `/host/<alias>` via `HC_VFS_RO`).
 pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
     container_image_has_root_file(disk_path, "vfs_ro")
+}
+
+/// Reads the text file `file_name` in the root directory of a container image. Returns `None` for an
+/// image without this file. The text has at most 256 KiB.
+pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Option<String>, String> {
+    let mut file = crate::svm_mmio::GuestDiskFile::open(disk_path)?;
+    let broken = || String::from("cannot read the installed image");
+    let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
+    let root = nested_list_dir(&mut file, &sb, ROOT_INO).ok_or_else(broken)?;
+    let Some((_, ino)) = root.iter().find(|(name, _)| name == file_name) else {
+        return Ok(None);
+    };
+    let inode = nested_read_inode(&mut file, &sb, *ino).filter(Inode::is_regular).ok_or_else(broken)?;
+    let bytes = nested_read_bytes(&mut file, &sb, &inode).ok_or_else(broken)?;
+    String::from_utf8(bytes).map(Some).map_err(|_| broken())
 }
 
 /// Returns true when the root directory of a container image has an entry called `file_name`.

@@ -578,9 +578,14 @@ pub fn window_name(id: AppId) -> String {
 /// no guest.
 pub fn quit(id: AppId) -> UiAction {
     if id == AppId::Guest && crate::live_window::common_window_name().is_some() {
-        return UiAction::CloseGuest(crate::live_window::surface());
+        return quit_guest(crate::live_window::surface());
     }
     UiAction::WinClose(id)
+}
+
+/// Action of each "Quit" for a guest that uses the common window.
+pub fn quit_guest(surface: u64) -> UiAction {
+    UiAction::CloseGuest(surface)
 }
 
 /// Menu below the name of the front program.

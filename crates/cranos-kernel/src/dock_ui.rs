@@ -21,7 +21,7 @@ use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, prelud
 use crate::applications::Entry;
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, DesktopState};
 use crate::live_window::{self, CommonGuest};
-use crate::shell_ui::{Shared, act, app_icon, guest_name, program_icon, quit, running_programs};
+use crate::shell_ui::{Shared, act, app_icon, guest_name, program_icon, quit, quit_guest, running_programs};
 use crate::system_config::ConfigChange;
 use crate::ui::{UiAction, UiHandle, UiShared};
 
@@ -572,7 +572,7 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
                 // The other programs of a shared guest go on.
                 let goes_on = |launch| crate::zygote_bridge::end_launch(guest.binding, launch);
                 if !guest.launch.is_some_and(goes_on) {
-                    s.actions.push(UiAction::CloseGuest(guest.binding.surface));
+                    s.actions.push(quit_guest(guest.binding.surface));
                 }
             }
             s.desktop.close_popovers();

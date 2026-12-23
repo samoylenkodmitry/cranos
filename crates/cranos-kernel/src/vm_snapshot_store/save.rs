@@ -183,8 +183,9 @@ async fn write(copy: Copy) -> Result<(), String> {
     let place =
         out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key))?;
     out.flush().await?;
-    let place =
+    let (place, removed) =
         place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+    removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
 
     let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
     for ((chunk, &(_, frame)), &offset) in chunks {

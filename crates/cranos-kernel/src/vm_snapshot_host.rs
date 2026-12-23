@@ -542,10 +542,22 @@ async fn load_checked(
 /// Tells the person why a program starts new.
 pub fn tell_unreadable(slot: &str) {
     if let Some(label) = program_label(slot) {
-        let text = format!("CranOS cannot read the saved memory of {label}. It starts new.");
-        crate::kprintln!("[vm-snapshot] {text}");
-        crate::zygote_bridge::set_notice(text);
+        tell(format!("CranOS cannot read the saved memory of {label}. It starts new."));
     }
+}
+
+/// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
+pub fn tell_removed(slot: &str) {
+    if get_snapshot(&cache_name(slot)).is_none()
+        && let Some(label) = program_label(slot)
+    {
+        tell(format!("The disk was not large enough to keep {label}. It starts new next time."));
+    }
+}
+
+fn tell(text: String) {
+    crate::kprintln!("[vm-snapshot] {text}");
+    crate::zygote_bridge::set_notice(text);
 }
 
 /// A start of another program waits this long for the disk copy of a closed one.
@@ -621,9 +633,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         save::cancel(snap.store_key());
         if let Some(label) = program_label(snap.store_key()) {
-            let text = format!("The memory was not enough to keep {label}. It starts new next time.");
-            crate::kprintln!("[vm-snapshot] {text}");
-            crate::zygote_bridge::set_notice(text);
+            tell(format!("The memory was not enough to keep {label}. It starts new next time."));
         }
     }
 }

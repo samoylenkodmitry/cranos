@@ -1471,7 +1471,21 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         allow_reuse_key: Option<&str>,
     ) -> Option<u64> {
-        let aligned_need = need_bytes.div_ceil(Self::SLOT_ALIGN) * Self::SLOT_ALIGN;
+        self.find_place(capacity_bytes, need_bytes, allow_reuse_key, 0)
+    }
+
+    /// Leaves `reserve` sixteenths of its size free behind each copy.
+    fn find_place(
+        &self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        allow_reuse_key: Option<&str>,
+        reserve: u64,
+    ) -> Option<u64> {
+        let size = |bytes: u64| {
+            bytes.saturating_add(bytes / 16 * reserve).div_ceil(Self::SLOT_ALIGN) * Self::SLOT_ALIGN
+        };
+        let aligned_need = size(need_bytes);
         if aligned_need == 0 || capacity_bytes < Self::DATA_BASE_OFFSET.saturating_add(aligned_need)
         {
             return None;
@@ -1480,12 +1494,7 @@ impl SnapshotStoreIndex {
             .slots
             .iter()
             .filter(|s| allow_reuse_key != Some(s.app_key.as_str()))
-            .map(|s| {
-                let end = s
-                    .offset
-                    .saturating_add(s.byte_len.div_ceil(Self::SLOT_ALIGN) * Self::SLOT_ALIGN);
-                (s.offset, end)
-            })
+            .map(|s| (s.offset, s.offset.saturating_add(size(s.byte_len))))
             .collect();
         occupied.sort_unstable_by_key(|&(start, _)| start);
         let mut cursor = Self::DATA_BASE_OFFSET;
@@ -1505,18 +1514,31 @@ impl SnapshotStoreIndex {
     }
 
     /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
-    /// place. The caller must not write there before this index is on the disk. A request that can
-    /// never fit removes only the entry of `key`, because it is older than the request.
-    pub fn make_room(&mut self, capacity_bytes: u64, need_bytes: u64, key: &str) -> Option<u64> {
+    /// place and the names of the other removed entries. The caller must not write there before this
+    /// index is on the disk. A request that can never fit removes only the entry of `key`, because it is
+    /// older than the request.
+    ///
+    /// The next copy of a program often has some more blocks. With a reserve it fits into its old place.
+    pub fn make_room(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+    ) -> Option<(u64, Vec<String>)> {
         self.slots.retain(|s| s.app_key != key);
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
         self.slots.sort_by_key(|s| s.generation);
+        let mut removed = Vec::new();
         loop {
-            let place = self.find_free_region(capacity_bytes, need_bytes, None);
-            if place.is_some() && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
-                return place;
+            let place = self
+                .find_place(capacity_bytes, need_bytes, None, 1)
+                .or_else(|| self.find_free_region(capacity_bytes, need_bytes, None));
+            if let Some(place) = place
+                && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
+            {
+                return Some((place, removed));
             }
-            self.slots.remove(0);
+            removed.push(self.slots.remove(0).app_key);
         }
     }
 

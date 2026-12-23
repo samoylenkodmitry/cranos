@@ -60,6 +60,8 @@ struct Disk {
     cached: Vec<(String, u8)>,
     /// The person read so often that CranOS cannot read a saved memory.
     unreadable: usize,
+    /// The person read that the copies of these programs left the disk.
+    removed: Vec<String>,
     /// The time for a read of one chunk.
     read_ns: u64,
     now: u64,
@@ -88,6 +90,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     service_starts: 0,
     cached: Vec::new(),
     unreadable: 0,
+    removed: Vec::new(),
     read_ns: 0,
     now: 0,
 });
@@ -314,6 +317,9 @@ mod vm_snapshot_host {
     pub fn tell_unreadable(_: &str) {
         super::disk().unreadable += 1;
     }
+    pub fn tell_removed(key: &str) {
+        super::disk().removed.push(key.into());
+    }
     pub fn insert_snapshot(snapshot: Arc<LiveVmSnapshot>) {
         let first = unsafe { *(snapshot.chunk_frames[0].1 as *const u8) };
         super::disk().cached.push((snapshot.manifest.name.clone(), first));
@@ -417,6 +423,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
     disk.broken_resets = false;
     (disk.unreadable, disk.read_ns) = (0, 0);
+    disk.removed.clear();
     disk.cached.clear();
     lock
 }
@@ -897,7 +904,9 @@ fn a_damaged_copy_does_not_continue() {
         restart();
         idle(20);
         assert!(cached().is_empty());
-        assert_eq!((disk().unreadable, load("one"), disk().unreadable), (0, None, 1));
+        assert_eq!(disk().unreadable, 0);
+        assert_eq!(load("one"), None);
+        assert_eq!(disk().unreadable, 1);
     }
 }
 
@@ -938,6 +947,7 @@ fn a_copy_never_takes_the_place_of_a_starting_program() {
     assert_eq!(memory, Some(1));
     drop(start);
     while pass() {}
+    assert_eq!(disk().removed, ["one"]);
     assert_eq!((load("one"), load("two")), (None, Some(2)));
     // A cancelled start holds nothing back.
     let mut start = begin_start("two");

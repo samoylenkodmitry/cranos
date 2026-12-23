@@ -5,6 +5,7 @@ pub mod controller;
 pub mod crypto;
 pub mod eapol;
 pub mod frame;
+pub mod init;
 pub mod mlme;
 pub mod notice;
 pub mod profile;

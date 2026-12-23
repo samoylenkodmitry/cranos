@@ -170,12 +170,18 @@ def build_data_disk(
     stage_root: Path,
     app_kernel: Path,
     storage_kernel: Path,
+    extra: Path | None = None,
     store: Path | None = None,
 ) -> None:
-    """`store` becomes the file with the memory of closed programs. Its zero blocks would be holes."""
+    """`extra` is a folder with more files for the ext4 partition.
+
+    `store` becomes the file with the memory of closed programs. Its zero blocks would be holes.
+    """
     if stage_root.exists():
         shutil.rmtree(stage_root)
-    (stage_root / "cranos").mkdir(parents=True)
+    if extra:
+        extra.rename(stage_root)
+    (stage_root / "cranos").mkdir(parents=True, exist_ok=True)
     (stage_root / "boot").mkdir(parents=True)
     shutil.copyfile(app_kernel, stage_root / "cranos/vmlinuz-cranos-app")
     shutil.copyfile(storage_kernel, stage_root / "cranos/vmlinuz-cranos-storage")
@@ -196,7 +202,7 @@ def build_data_disk(
     file_mb = (total_bytes + (1 << 20) - 1) >> 20
     model_mb = file_mb + max(128, (file_mb // 10) + 128)
     subprocess.check_call(["truncate", "-s", f"{model_mb}M", str(part_img)])
-    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-m", "0", "-d", str(stage_root), str(part_img)])
+    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-d", str(stage_root), str(part_img)])
 
     ntfs_blob = build_minimal_ntfs_partition()
     ntfs_sectors = len(ntfs_blob) // SECTOR
@@ -261,7 +267,7 @@ def build_data_disk(
     part_img.unlink()
 
 
-def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int = 8192, volumes=()):
+def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib: int = 8192, volumes=(), more=()):
     code, template = ovmf_paths()
     vars_fd = tmp / "vars.fd"
     shutil.copyfile(template, vars_fd)
@@ -281,7 +287,7 @@ def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int =
         "-drive", f"id=esp,if=none,format=raw,file={esp}",
         "-device", "nvme,drive=esp,serial=PVFSESP",
         "-drive", f"id=data,if=none,format=raw,file={disk}",
-        "-device", "nvme,drive=data,serial=PVFSDATA",
+        "-device", "nvme,id=disk,drive=data,serial=PVFSDATA",
         "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080",
         "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0",
         "-vga", "std",
@@ -289,6 +295,7 @@ def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int =
         "-serial", f"file:{log}",
         "-monitor", "none",
         "-no-reboot",
+        *more,
     ]
     for i, volume in enumerate(volumes):
         cmd += ["-drive", f"id=volume{i},if=none,format=raw,file={volume}",

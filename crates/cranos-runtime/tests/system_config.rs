@@ -2,6 +2,8 @@ use cranos_runtime::block_volume::{
     GPT_VOLUME_TYPE_GUID, HEADER, Id, crc32_ieee, discover_all_volumes,
 };
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
+use cranos_runtime::hotkeys::{HotkeyChord, KEYBOARD_SWITCH, earlier_binding};
+use cranos_runtime::keyboard::Layout;
 use cranos_runtime::linux_app;
 use cranos_runtime::system_config::{
     BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAGIC, MAX_BOOT_APPS,
@@ -435,6 +437,58 @@ fn the_clock_settings_keep_old_files_and_later_zones() {
     assert!(cfg.unknown.is_empty());
     let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
     assert!(saved.contains("time.clock=12h\n") && !saved.contains("time.zone"), "{saved}");
+}
+
+#[test]
+fn the_keyboard_settings_keep_old_files_and_later_layouts() {
+    let usual = SystemConfig::default();
+    assert!(!String::from_utf8_lossy(&usual.encode().unwrap()[12..]).contains("keyboard"));
+    assert_eq!(usual.effective_hotkeys().last().unwrap().chord.display_label(), "Super+Space");
+
+    let mut cfg = SystemConfig::default();
+    cfg.set_keyboard_layouts(Layout::parse_list("us,de").unwrap());
+    let mut switch = cfg.effective_hotkeys().pop().unwrap();
+    switch.chord = HotkeyChord::parse("ctrl+space").unwrap();
+    cfg.set_hotkey(switch.clone()).unwrap();
+    // The other shortcuts stay at their defaults. An older desktop refuses a file with an unknown
+    // action in the list of shortcuts, so the switch stays out of that list.
+    assert!(!cfg.hotkeys_custom);
+    let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
+    assert!(!saved.lines().any(|line| line.starts_with("hotkey") && line.contains("system:keyboard")), "{saved}");
+    let back = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
+    assert_eq!(back, cfg);
+    assert_eq!(back.effective_hotkeys().last(), Some(&switch));
+
+    assert!(cfg.remove_hotkey(KEYBOARD_SWITCH));
+    let cfg = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
+    assert!(cfg.effective_hotkeys().iter().all(|hotkey| hotkey.id != KEYBOARD_SWITCH));
+
+    // Settings from a later version stay in the file until the person changes them.
+    let later = "vr.fps=90\nkeyboard.layouts=us,xx\nkeyboard.switch=fn+globe\n";
+    let mut cfg = SystemConfig::decode(&file(later)).unwrap();
+    assert_eq!((cfg.vr.stream.refresh_hz, cfg.keyboard_layouts.len()), (90, 0));
+    assert_eq!(cfg.unknown, ["keyboard.layouts=us,xx", "keyboard.switch=fn+globe"]);
+    cfg.set_keyboard_layouts(Layout::parse_list("fr").unwrap());
+    cfg.reset_hotkeys();
+    assert!(cfg.unknown.is_empty());
+}
+
+#[test]
+fn an_older_shortcut_keeps_its_keys() {
+    let mut cfg = SystemConfig::default();
+    let mut clipboard = cfg.effective_hotkeys().into_iter().find(|hotkey| hotkey.id == "clipboard").unwrap();
+    assert_eq!(earlier_binding(&cfg.effective_hotkeys(), KEYBOARD_SWITCH), None);
+    clipboard.chord = HotkeyChord::parse("super+space").unwrap();
+    cfg.set_hotkey(clipboard).unwrap();
+    let all = cfg.effective_hotkeys();
+    let first = all.iter().find(|hotkey| hotkey.chord == HotkeyChord::parse("super+space").unwrap());
+    assert_eq!(first.unwrap().id, "clipboard");
+    assert_eq!(earlier_binding(&all, KEYBOARD_SWITCH).unwrap().id, "clipboard");
+    assert_eq!(earlier_binding(&all, "clipboard"), None);
+    // The action belongs to its own binding only.
+    let mut other = all.last().unwrap().clone();
+    other.id = "other".into();
+    assert!(cfg.set_hotkey(other).is_err());
 }
 
 fn file(body: &str) -> Vec<u8> {

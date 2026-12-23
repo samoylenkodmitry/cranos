@@ -474,10 +474,7 @@ pub fn load_or_get_base_snapshot_checked(
     let found = load_checked(&slot, None, expected, 0, mem_mib, vcpus);
     if found.is_none() && REJECTED_IMAGE.swap(false, Ordering::Relaxed) {
         let _ = crate::vm_snapshot_store::delete_slot(&slot);
-        let mut old = OLD_TEMPLATES.lock();
-        if !old.iter().any(|name| name == image) {
-            old.push(String::from(image));
-        }
+        add_old_template(image);
     }
     found
 }
@@ -485,6 +482,13 @@ pub fn load_or_get_base_snapshot_checked(
 /// Set when the last check met a template of another image or of other guest tools.
 static REJECTED_IMAGE: AtomicBool = AtomicBool::new(false);
 static OLD_TEMPLATES: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+pub fn add_old_template(image: &str) {
+    let mut old = OLD_TEMPLATES.lock();
+    if !old.iter().any(|name| name == image) {
+        old.push(String::from(image));
+    }
+}
 
 /// Returns the next image with an old template. An update of CranOS changes the guest tools, so the
 /// desktop makes these templates again while no program runs.

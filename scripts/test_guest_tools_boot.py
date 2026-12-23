@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Boot installed images under a CranOS that brings its own guest tools.
+
+The image comes from an earlier builder. Its programs must get the tools of the running EFI. The test
+makes a second EFI with other tools from the same file, so no kernel build takes part. A third EFI
+has display programs that do not start. The same disk goes through all boots.
+
+A program writes the checksums of the tools that run to its output. The kernel prints this output
+when the session ends. The test needs no GPU and no internet. It runs on Linux with KVM, a C
+compiler, wayland-scanner and debugfs."""
+import argparse
+import gzip
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, surfaces
+from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
+from test_guest_windows_boot import add_files, build_client, libraries, windows
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "linux_app"))
+from build import build_compositor  # noqa: E402
+
+STORE_BYTES = 3 << 30
+FILES = ("x11", "wl_headless", "launch.sh", "session.sh", "cranos_snap_wait", "cranos_init", "cranos_zygote")
+# The number of the start tells if the program came back from its kept memory.
+REPORT = r"""#!/bin/bash
+set -euo pipefail
+start=$RANDOM$RANDOM
+export WAYLAND_DISPLAY=tools-0
+/mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket tools-0 &
+display=$!
+for ((i = 0; i < 200; i++)); do
+    [[ ! -S $XDG_RUNTIME_DIR/tools-0 ]] || break
+    sleep .05
+done
+sum() { local text; text=$(sha256sum "$1" 2>/dev/null) || text=none; printf '%s' "${text:0:16}"; }
+report() {
+    local path line="REPORT start=$start when=$1 place=$(realpath /mnt/usr/bin/bash)"
+    line+=" display=$(sum "/proc/$display/exe") bridge=$(sum "/proc/$(< /tmp/cranos-x11.pid)/exe")"
+    for path in {files}; do
+        [[ ! -e /mnt/$path ]] || line+=" $path=$(sum "/mnt/$path")"
+    done
+    for path in /mnt/etc/cran-*; do line+=" ${path##*/}=mark"; done
+    if : 2>/dev/null >/mnt/new; then line+=" mnt=writable"; else line+=" mnt=readonly"; fi
+    printf '%s\n' "$line"
+}
+report start
+# The debug output of the Wayland library names each key. The number of the key 1 is 2.
+while IFS= read -r line; do
+    [[ ! $line =~ wl_keyboard.*key\([0-9]+,\ [0-9]+,\ 2,\ 1\) ]] || report key
+done < <(WAYLAND_DEBUG=1 /mnt/twins own 2>&1)
+sleep .2
+kill "$(< /tmp/cranos-x11.pid)"
+""".replace("{files}", " ".join(FILES))
+CATALOG = ("desktop report Report\n"
+           "desktop calc Calculator\n"
+           "own report Own tools\n")
+
+
+class Tools:
+    """The archive inside an EFI."""
+
+    def __init__(self, efi):
+        self.efi = efi.read_bytes()
+        for found in re.finditer(re.escape(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02"), self.efi):
+            reader = zlib.decompressobj(31)
+            try:
+                plain = reader.decompress(self.efi[found.start():found.start() + (8 << 20)])
+            except zlib.error:
+                continue
+            if reader.eof and b"tools/cranos_tools\0" in plain:
+                self.at, self.plain = found.start(), plain
+                self.size = len(self.efi[found.start():found.start() + (8 << 20)]) - len(reader.unused_data)
+                break
+        else:
+            raise SystemExit(f"{efi} has no guest tools")
+        self.files = dict(self.entries())
+
+    def entries(self):
+        at = 0
+        while True:
+            fields = [int(self.plain[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+            name_at, size, name_size = at + 110, fields[6], fields[11]
+            name = self.plain[name_at:name_at + name_size - 1].decode()
+            data_at = (name_at + name_size + 3) & ~3
+            if name == "TRAILER!!!":
+                return
+            yield name, (data_at, size)
+            at = (data_at + size + 3) & ~3
+
+    def data(self, name):
+        at, size = self.files[f"tools/{name}"]
+        return self.plain[at:at + size]
+
+    def sum(self, name):
+        data = self.data(name)
+        if data == b"/tools/cranos_tools":
+            data = self.data("cranos_tools")
+        return hashlib.sha256(data).hexdigest()[:16]
+
+    def write(self, out, change):
+        """Write an EFI with other tools of the same size. Zeros may follow the compressed part."""
+        plain = bytearray(self.plain)
+        for name, new in change.items():
+            at, size = self.files[f"tools/{name}"]
+            assert len(new) == size, name
+            plain[at:at + size] = new
+        packed = gzip.compress(bytes(plain), 9, mtime=0)
+        assert len(packed) <= self.size, (len(packed), self.size)
+        out.write_bytes(self.efi[:self.at] + packed.ljust(self.size, b"\0") + self.efi[self.at + self.size:])
+        return Tools(out)
+
+
+def without_comment(script):
+    """Take the longest comment out. The script works as before."""
+    comments = re.findall(rb"(?m)^# .*$", script)
+    longest = max(comments, key=len)
+    return script.replace(longest, b"#".ljust(len(longest)), 1)
+
+
+def of_image(image, tmp):
+    """The checksums of the tools in an image."""
+    found = {}
+    for name in FILES:
+        copy = tmp / "copy"
+        copy.unlink(missing_ok=True)
+        subprocess.run(["debugfs", "-R", f"dump /{name} {copy}", image], check=True, capture_output=True)
+        if copy.exists() and copy.stat().st_size:
+            found[name] = hashlib.sha256(copy.read_bytes()).hexdigest()[:16]
+    return found
+
+
+def images(tmp, source):
+    # An installed image has a display program from an earlier build.
+    early = tmp / "early"
+    early.mkdir()
+    server, client = build_compositor(early, ("-O1", "-g")), build_client(tmp)
+    report, one = tmp / "report.sh", tmp / "one"
+    report.write_text(REPORT)
+    one.write_text("1\n")
+    system, own = tmp / "desktop.img", tmp / "own.img"
+    shutil.copyfile(source, system)
+    add_files(system, {"/twins": client, "/wl_headless": server, "/apps/report.sh": report,
+                       **libraries(server, ("libwayland-server.so", "libvulkan.so"))})
+    shutil.copyfile(system, own)
+    add_files(own, {"/etc/cran-own-tools": one})
+    return system, own
+
+
+class Boot:
+    def __init__(self, client, log, capture):
+        self.d = Desktop(client, capture)
+        self.log = log
+
+    def text(self):
+        return self.log.read_text(errors="replace")
+
+    def wait(self, label, ready, timeout=60):
+        end = time.monotonic() + timeout
+        while not (found := ready()):
+            assert time.monotonic() < end, (label, self.d.get("/vm/window"), self.text()[-4000:])
+            time.sleep(0.05)
+        return found
+
+    def saved(self, name):
+        return name in [s["name"] for s in self.d.get("/vm/snapshots")["snapshots"]]
+
+    def report(self, index, close=False):
+        """Start the program, ask it once more with a key, and return its lines."""
+        d, before = self.d, len(self.text())
+        surface = start_entry(d, index, saved=True)
+        [host] = self.wait("the window", lambda: [w["host_id"] for w in windows(d).values()], 90)
+        d.click(d.center(d.control(window_id=host, tag="guest:view")))
+        self.wait("focus", lambda: windows(d)[host]["focused"])
+        time.sleep(1)
+        d.post("/input", {"type": "key", "code": "1"})
+        time.sleep(2)
+        d.screen(f"report-{index}-{self.log.parent.name}")
+        if close:
+            d.press(tag="bar:container")
+            d.press(tag="menu:close-container")
+        else:
+            d.post("/input", {"type": "key", "code": "q"})
+        self.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+        if close:
+            return None
+        text = self.wait("the report", lambda: (t := self.text()[before:]).count("REPORT") >= 2 and t, 30)
+        lines = [dict(pair.split("=", 1) for pair in line.split()) for line in re.findall(r"REPORT (.*)", text)]
+        assert [line["when"] for line in lines] == ["start", "key"], lines
+        assert lines[0]["start"] == lines[1]["start"], lines
+        assert all(line["mnt"] == "readonly" and line["place"] == "/mnt/usr/bin/bash" for line in lines), lines
+        return lines, text
+
+
+def expect(line, want):
+    """The files in the image and the programs that run come from the same tools."""
+    got = {name: line[name] for name in want}
+    assert got == want, {name: (got[name], want[name]) for name in want if got[name] != want[name]}
+    assert (line["display"], line["bridge"]) == (want["wl_headless"], want["x11"]), line
+
+
+def first(boot, tools, image):
+    """The desktop with the tools A."""
+    d = boot.d
+    own, _ = boot.report(2)
+    expect(own[0], image)
+    assert "cran-own-tools" in own[0], own
+    print("PASS an image with its own tools kept them", flush=True)
+
+    d.post("/vm/warm_base", {"image": "desktop"})
+    boot.wait("the template", lambda: boot.saved("base:desktop"), 90)
+    lines, text = boot.report(0)
+    assert "forked 'base:desktop'" in text, text[-3000:]
+    expect(lines[0], {name: tools.sum(name) for name in image})
+    if "cranos_snap_wait" in image:
+        assert lines[0].get("cran-wait-socket-v1") == "mark", lines
+    # The image has no vfs_ro. So no script may see its marker.
+    assert "vfs_ro" in image or "cran-vfs-ro-v1" not in lines[0], lines
+    print("PASS an installed image runs with the tools of the EFI, also from its template", flush=True)
+
+    before = len(boot.text())
+    surface = start_entry(d, 1)
+    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
+    d.screen("calculator")
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+    assert "keeps" not in boot.text()[before:]
+    print("PASS an X11 program of the image draws through the bridge of the EFI", flush=True)
+
+    boot.report(0, close=True)
+    boot.wait("the kept memory", lambda: boot.saved("app:desktop/report"))
+    time.sleep(3)
+
+
+def second(boot, tools, image, old):
+    """The desktop with the tools B. The template and the kept memory have the tools A."""
+    d = boot.d
+    assert boot.saved("base:desktop") or "slot(s)" in boot.text(), d.get("/vm/snapshots")
+    before = len(boot.text())
+    lines, text = boot.report(0)
+    assert "forked 'app:desktop/report'" in text, text[-3000:]
+    # The first line comes from the time before the restart.
+    expect(lines[1], {name: old.sum(name) for name in image})
+    print("PASS a program from kept memory kept its tools", flush=True)
+
+    surface = start_entry(d, 1)
+    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+    text = boot.text()[before:]
+    assert "forked 'base:desktop'" not in text, text[-3000:]
+    boot.wait("work on the template", lambda: "[base-pool] new template for desktop" in boot.text()[before:])
+    # The person starts a program in the middle of this work.
+    surface = start_entry(d, 1)
+    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
+    assert "[base-pool] the template of desktop waits" in boot.text()[before:], boot.text()[-3000:]
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+    boot.wait("the new template", lambda: "base:desktop warm template ready" in boot.text()[before:], 120)
+    print("PASS the desktop made the old template again and stopped for a program", flush=True)
+
+    # The program ended by itself. Its next start is a fresh one.
+    if boot.saved("app:desktop/report"):
+        d.client.delete("/vm/snapshots")
+    lines, text = boot.report(0)
+    assert "forked 'app:desktop/report'" not in text, text[-3000:]
+    expect(lines[0], {name: tools.sum(name) for name in image})
+    print("PASS a fresh start got the new tools", flush=True)
+
+
+def broken(boot, tools, image):
+    """The display programs of this EFI do not start in the image."""
+    boot.d.client.delete("/vm/snapshots")
+    lines, text = boot.report(0)
+    want = {name: tools.sum(name) for name in image} | {name: image[name] for name in ("x11", "wl_headless")}
+    expect(lines[0], want)
+    for name in ("x11", "wl_headless"):
+        assert f"CranOS keeps {name} of this image" in text, text[-3000:]
+    print("PASS a tool that does not start left the copy of the image", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("efi", "kernel", "app-kernel", "initrd", "image", "capture"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cranos-tools-") as directory:
+        tmp = Path(directory)
+        tools = Tools(args.efi)
+        assert tools.size < 1 << 20, tools.size
+        script = {name: without_comment(tools.data(name)) for name in ("launch.sh", "session.sh")}
+        later = tools.write(tmp / "later.efi", script)
+        # The scripts are the later ones too. So a mixed set would show.
+        no_start = later.write(tmp / "broken.efi", {
+            name: b"#!/usr/bin/false\n".ljust(len(tools.data(name)), b"\n") for name in ("x11", "wl_headless")})
+        system, own = images(tmp, args.image)
+        image = of_image(system, tmp)
+        assert {"x11", "wl_headless", "launch.sh", "session.sh"} <= image.keys(), image
+        print("The image has", ", ".join(image), flush=True)
+        for name in image:
+            assert image[name] != tools.sum(name), f"{name} of the image is the one of the EFI"
+        cfg, store, disk = tmp / "LINUX.CFG", tmp / "snapshots.img", tmp / "disk.img"
+        cfg.write_text(CATALOG)
+        with store.open("wb") as file:
+            file.truncate(STORE_BYTES)
+        build_gpt_ext4_disk(str(system), str(disk), str(tmp / "root"), kernel=str(args.kernel),
+                            others={"cranos/own.img": own, "cranos/vmlinuz-cranos-app": args.app_kernel,
+                                    "cranos/snapshots.img": store})
+        for name, efi, exercise in (("a", args.efi, lambda b: first(b, tools, image)),
+                                    ("b", tmp / "later.efi", lambda b: second(b, later, image, tools)),
+                                    ("c", tmp / "broken.efi", lambda b: broken(b, no_start, image))):
+            home = tmp / name
+            home.mkdir()
+            esp = home / "esp.img"
+            build_image(str(efi), str(esp), None,
+                        extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
+            try:
+                probe(home, esp, model_disk=disk, memory_mib=8192, cpus=4, exercise=lambda port: exercise(
+                    Boot(CranosClient("127.0.0.1", port), home / "serial.log", args.capture)))
+            finally:
+                shutil.copyfile(home / "serial.log", args.capture / f"serial-{name}.log")
+
+
+if __name__ == "__main__":
+    main()

@@ -1209,14 +1209,8 @@ impl BootAutostart {
         ui: &mut CranposeHost,
     ) -> bool {
         if self.pending.is_empty() {
-            if !live_window::has_apps()
-                && !tools::guests_busy()
-                && let Some(image) = vm_snapshot_host::take_old_template()
-            {
-                match tools::warm_base_container(&image) {
-                    Ok(msg) => kprintln!("[base-pool] {msg}"),
-                    Err(err) => kprintln!("[base-pool] no new template for {image}: {err}"),
-                }
+            if !live_window::has_apps() {
+                tools::renew_old_template();
             }
             if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
                 self.warmed_base_pool = true;

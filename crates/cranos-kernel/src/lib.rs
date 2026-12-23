@@ -2339,6 +2339,7 @@ fn kernel_main(
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
+    let mut delete_held = false;
     let mut was_guest_target: Option<cranos_runtime::focus_contract::HostWindowId> = None;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
@@ -4187,12 +4188,22 @@ fn kernel_main(
                 }
                 continue;
             }
+            let delete_was_held = delete_held;
+            match ev {
+                InputEvent::KeyDown { key: KeyCode::Delete, .. } => delete_held = true,
+                InputEvent::KeyUp { key: KeyCode::Delete } => delete_held = false,
+                _ => {}
+            }
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
                 let asked = shared.borrow().desktop.restart_dialog;
                 if key == KeyCode::Delete && ctrl && alt {
-                    // The second time restarts, so a computer without a pointer can do it.
-                    let action = if asked { UiAction::Reboot } else { UiAction::AskRestart };
-                    shared.borrow_mut().actions.push(action);
+                    // A second press restarts, so a computer without a pointer can do it. A held
+                    // key repeats its down event. Such a repeat confirms nothing.
+                    if !asked {
+                        shared.borrow_mut().actions.push(UiAction::AskRestart);
+                    } else if !delete_was_held {
+                        shared.borrow_mut().actions.push(UiAction::Reboot);
+                    }
                     input_triggered_render = true;
                     continue;
                 }

@@ -210,9 +210,10 @@ class Boot:
 
     def report(self, index, close=False):
         """Start the program, ask it once more with a key, and return its lines."""
-        d, before = self.d, len(self.text())
+        d, before, began = self.d, len(self.text()), time.monotonic()
         surface = start_entry(d, index)
         [host] = self.wait("the window", lambda: [w["host_id"] for w in windows(d).values()], 90)
+        self.took = time.monotonic() - began
         d.click(d.center(d.control(window_id=host, tag="guest:view")))
         self.wait("focus", lambda: windows(d)[host]["focused"])
         time.sleep(1)
@@ -248,7 +249,11 @@ def first(boot, tools, image):
     own, _ = boot.report(2)
     expect(own[0], image)
     assert "cran-own-tools" in own[0], own
-    print("PASS an image with its own tools kept them", flush=True)
+    print(f"PASS an image with its own tools kept them, first window after {boot.took:.2f} s", flush=True)
+    lines, text = boot.report(0)
+    assert "forked" not in text, text[-3000:]
+    expect(lines[0], {name: tools.sum(name) for name in image})
+    print(f"PASS a cold start took the tools of the EFI, first window after {boot.took:.2f} s", flush=True)
 
     d.post("/vm/warm_base", {"image": "desktop"})
     boot.wait("the template", lambda: boot.saved("base:desktop"), 90)
@@ -260,7 +265,7 @@ def first(boot, tools, image):
     assert own[0]["link"] != "/mnt/cranos/bin/xdg-open" and lines[0]["link"] == "/mnt/cranos/bin/xdg-open", (own, lines)
     # The image has no vfs_ro. So no script may see its marker.
     assert "vfs_ro" in image or "cran-vfs-ro-v1" not in lines[0], lines
-    print("PASS an installed image runs with the tools of the EFI, also from its template", flush=True)
+    print(f"PASS a start from the template has them too, first window after {boot.took:.2f} s", flush=True)
 
     before = len(boot.text())
     surface = start_entry(d, 1)

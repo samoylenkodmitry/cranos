@@ -1202,48 +1202,86 @@ impl OutboundTxQueue {
 
     /// Writes up to `max_bytes` non-blockingly into `writer`, draining priority control frames
     /// ahead of queued pixel frames once any `in_flight` frame completes.
+    ///
+    /// Invariant: an item moves into `in_flight` ONLY after `writer.write` accepts at least one
+    /// byte (`1 <= offset < len`). An immediate zero-progress `WouldBlock` leaves queued frames in
+    /// `self.frames` with their `local_win_id` and byte accounting intact so lock, unmap, in-place
+    /// replacement, cap enforcement, and control priority still apply until byte 0 hits the wire.
     pub fn flush_nonblocking<W: std::io::Write>(
         &mut self,
         writer: &mut W,
         max_bytes: usize,
     ) -> std::io::Result<usize> {
+        enum Attempt {
+            Wrote(usize),
+            WouldBlock,
+            Interrupted,
+        }
+        fn try_write<W: std::io::Write>(writer: &mut W, buf: &[u8]) -> std::io::Result<Attempt> {
+            match writer.write(buf) {
+                Ok(0) => Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "peer closed during write",
+                )),
+                Ok(n) => Ok(Attempt::Wrote(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(Attempt::WouldBlock),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(Attempt::Interrupted),
+                Err(e) => Err(e),
+            }
+        }
+
         let mut written = 0usize;
         while written < max_bytes {
-            if self.in_flight.is_none() {
-                if let Some(ctrl) = self.control.pop_front() {
-                    self.in_flight = Some((TxPayload::Control(ctrl), 0));
-                } else if let Some((_id, header, data)) = self.frames.pop_front() {
-                    let frame_len = WIN_FRAME_HEADER_BYTES + data.len();
-                    self.queued_frame_bytes = self.queued_frame_bytes.saturating_sub(frame_len);
-                    self.in_flight = Some((TxPayload::WinFrame { header, data }, 0));
-                } else {
-                    break;
+            let budget = max_bytes - written;
+            if let Some((payload, offset)) = self.in_flight.as_mut() {
+                let slice = payload.remaining_slice(*offset);
+                match try_write(writer, &slice[..slice.len().min(budget)])? {
+                    Attempt::Wrote(n) => {
+                        *offset += n;
+                        written += n;
+                        if *offset >= payload.len() {
+                            self.in_flight = None;
+                        }
+                    }
+                    Attempt::WouldBlock => break,
+                    Attempt::Interrupted => continue,
                 }
+                continue;
             }
 
-            let Some((payload, offset)) = self.in_flight.as_mut() else {
-                break;
-            };
-            let slice = payload.remaining_slice(*offset);
-            let want = slice.len().min(max_bytes - written);
-            match writer.write(&slice[..want]) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "peer closed during write",
-                    ));
-                }
-                Ok(n) => {
-                    *offset += n;
-                    written += n;
-                    if *offset >= payload.len() {
-                        self.in_flight = None;
+            if let Some(front) = self.control.front() {
+                match try_write(writer, &front[..front.len().min(budget)])? {
+                    Attempt::Wrote(n) => {
+                        let ctrl = self.control.pop_front().unwrap();
+                        written += n;
+                        if n < ctrl.len() {
+                            self.in_flight = Some((TxPayload::Control(ctrl), n));
+                        }
                     }
+                    Attempt::WouldBlock => break,
+                    Attempt::Interrupted => continue,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                continue;
             }
+
+            if let Some((_, header, _)) = self.frames.front() {
+                match try_write(writer, &header[..header.len().min(budget)])? {
+                    Attempt::Wrote(n) => {
+                        let (_id, header, data) = self.frames.pop_front().unwrap();
+                        let total_len = WIN_FRAME_HEADER_BYTES + data.len();
+                        self.queued_frame_bytes = self.queued_frame_bytes.saturating_sub(total_len);
+                        written += n;
+                        if n < total_len {
+                            self.in_flight = Some((TxPayload::WinFrame { header, data }, n));
+                        }
+                    }
+                    Attempt::WouldBlock => break,
+                    Attempt::Interrupted => continue,
+                }
+                continue;
+            }
+
+            break;
         }
         Ok(written)
     }

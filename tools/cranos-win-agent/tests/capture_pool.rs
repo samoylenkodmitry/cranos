@@ -820,6 +820,86 @@ fn outbound_tx_queue_streams_zero_copy_prioritizes_control_and_handles_lock_unma
 }
 
 #[test]
+fn outbound_tx_queue_zero_progress_would_block_keeps_unsent_frame_cancelable_and_capped() {
+    let frame_sz = WIN_FRAME_HEADER_BYTES + 40;
+    let h1_v1 = encode_win_frame_header(1, 0x10, 1, 8, 8, FrameEncoding::RawBgra, 40);
+    let h1_v2 = encode_win_frame_header(1, 0x10, 2, 8, 8, FrameEncoding::RawBgra, 40);
+    let h2 = encode_win_frame_header(2, 0x20, 1, 8, 8, FrameEncoding::RawBgra, 40);
+
+    // 1. First write immediately returns WouldBlock (0 bytes written): W1 must stay in `frames`
+    //    with its byte accounting intact, still count against the cap, allow in-place replacement,
+    //    and let a newly pushed control frame jump ahead of it!
+    let mut q = OutboundTxQueue::with_max_frame_bytes(frame_sz);
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    let mut blocked = ChunkedWriter::new(64, 0); // blocks on the very first write call
+    assert_eq!(q.flush_nonblocking(&mut blocked, 4096).unwrap(), 0);
+    assert!(blocked.out.is_empty());
+    assert!(q.has_queued_frame_for(1));
+    assert_eq!(q.queued_frame_bytes(), frame_sz);
+    // Cap still enforced (W1 did not escape byte accounting on WouldBlock):
+    assert!(!q.enqueue_win_frame(2, h2, vec![2u8; 40]));
+    // In-place replacement of W1 still works (v1 -> v2, commit_seq 2):
+    assert!(q.enqueue_win_frame(1, h1_v2, vec![9u8; 40]));
+    // Newly pushed control frame jumps strictly AHEAD of wholly-unsent W1:
+    q.push_control(encode_session_state(GuestSessionState::DesktopReadyUnlocked, 1, 7));
+    blocked.would_block_after = 64;
+    q.flush_nonblocking(&mut blocked, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&blocked.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_SESSION_STATE);
+    assert_eq!(parsed[1].0, MSG_WIN_FRAME);
+    assert_eq!(u64::from_le_bytes(parsed[1].1[16..24].try_into().unwrap()), 2);
+
+    // 2. Unmap after immediate zero-progress WouldBlock drops the wholly-unsent frame cleanly.
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2u8; 40]));
+    let mut blocked = ChunkedWriter::new(64, 0);
+    assert_eq!(q.flush_nonblocking(&mut blocked, 4096).unwrap(), 0);
+    assert_eq!(q.drop_window_frames(1), 1);
+    assert!(!q.has_queued_frame_for(1));
+    assert_eq!(q.queued_frame_bytes(), frame_sz);
+    blocked.would_block_after = 64;
+    q.flush_nonblocking(&mut blocked, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&blocked.out);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 2);
+
+    // 3. Session lock after immediate zero-progress WouldBlock drops ALL unsent frames cleanly.
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    let mut blocked = ChunkedWriter::new(64, 0);
+    assert_eq!(q.flush_nonblocking(&mut blocked, 4096).unwrap(), 0);
+    assert_eq!(q.clear_frames(), 1);
+    assert_eq!(q.queued_frame_bytes(), 0);
+    q.push_control(encode_session_state(GuestSessionState::Locked, 1, 7));
+    blocked.would_block_after = 64;
+    q.flush_nonblocking(&mut blocked, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&blocked.out);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].0, MSG_SESSION_STATE);
+
+    // 4. Contrast: once even 1 byte is accepted on the wire, that frame IS in_flight and MUST
+    //    finish intact even if clear_frames() and Locked control arrive immediately afterwards.
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2u8; 40]));
+    let mut one_byte = ChunkedWriter::new(1, 1);
+    assert_eq!(q.flush_nonblocking(&mut one_byte, 4096).unwrap(), 1);
+    assert_eq!(q.clear_frames(), 1); // drops W2 only; W1 has 1 byte already on wire
+    q.push_control(encode_session_state(GuestSessionState::Locked, 1, 7));
+    one_byte.chunk_limit = 1024;
+    one_byte.would_block_after = 64;
+    one_byte.reset_burst();
+    q.flush_nonblocking(&mut one_byte, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&one_byte.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_WIN_FRAME);
+    assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 1);
+    assert_eq!(parsed[1].0, MSG_SESSION_STATE);
+}
+
+#[test]
 fn fast_pixel_hash_detects_single_byte_changes_and_rle_early_bailout_matches_fallback() {
     let mut buf = vec![0x20u8; 64 * 16 * 4 + 3];
     let h0 = hash_bgra_pixels(&buf);

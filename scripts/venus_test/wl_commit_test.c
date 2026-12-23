@@ -50,6 +50,7 @@ static int old_desktop;
 // The pictures of the windows in their order.
 static CranosPresentV2 shown[16];
 static unsigned shown_count;
+static uint64_t surface_flags;
 
 static uint64_t strict_meta(const CranosWindowMetaV2 *m) {
     unsigned at = 0;
@@ -88,6 +89,8 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
     }
     if (op == CRANOS_HC_WINDOW_PRESENT_V2 && shown_count < 16)
         shown[shown_count++] = *(const CranosPresentV2 *)ptr;
+    if (op == HC_SURFACE_META)
+        surface_flags = ptr;
     return 0;
 }
 
@@ -649,6 +652,92 @@ static void check_v2_button_release(struct surface_state *s, struct surface_stat
     wl_resource_destroy(pointer.res);
 }
 
+// Read the messages of the keyboard. Return the number of keymaps and keep the last modifiers.
+static int keyboard_messages(struct wl_resource *keyboard, uint32_t mods[4]) {
+    int keymaps = 0;
+    wl_client_flush(client);
+    uint32_t head[2], body[64];
+    while (recv(wire, head, sizeof(head), MSG_DONTWAIT) == sizeof(head)) {
+        ssize_t size = (ssize_t)(head[1] >> 16) - (ssize_t)sizeof(head);
+        assert(size >= 0 && size <= (ssize_t)sizeof(body) && recv(wire, body, (size_t)size, 0) == size);
+        if (head[0] != wl_resource_get_id(keyboard))
+            continue;
+        keymaps += (head[1] & 0xffff) == WL_KEYBOARD_KEYMAP;
+        if ((head[1] & 0xffff) == WL_KEYBOARD_MODIFIERS)
+            memcpy(mods, body + 1, 4 * sizeof(*mods));
+    }
+    return keymaps;
+}
+
+static xkb_keysym_t typed(uint32_t key) {
+    return xkb_state_key_get_one_sym(srv.xkb_state, key + 8);
+}
+
+// The words are the ones of the test guest_keyboard.rs.
+static void check_keyboard_layouts(void) {
+    enum { US = 612019, RU = US + (1 << 20), RU_CAPS = 5854899, FOUR = 3377843, FOUR_MORE = 215173 };
+    const uint64_t kind = (uint64_t)CRANOS_EV_KEYBOARD << 48;
+    struct wl_resource *seat = wl_resource_create(client, &wl_seat_interface, 5, 0);
+    assert(seat);
+    wl_resource_set_user_data(seat, &srv);
+    srv.keymap_fd = -1;
+    srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(srv.xkb_ctx && !load_keymap(&srv, "us") && typed(KEY_A) == XKB_KEY_a);
+    seat_get_keyboard(client, seat, 0);
+    struct seat_resource *link = wl_container_of(srv.keyboards.next, link, link);
+    struct wl_resource *keyboard = link->res;
+    uint32_t mods[4] = {0};
+
+    // The guest offers the feature at its start and after its memory comes back.
+    int hypercall = srv.hypercall, wm_v2 = srv.wm_v2;
+    srv.hypercall = srv.wm_v2 = 1;
+    struct surface_state *s = toplevel_surface("Keys", "org.example.keys");
+    assert(wm_v2_ensure_mapped(s));
+    surface_flags = 0;
+    offer_layouts(&srv);
+    assert(surface_flags & SURFACE_META_LAYOUTS);
+    surface_flags = 0;
+    on_instant_present(SIGHUP, &srv);
+    assert(surface_flags & SURFACE_META_LAYOUTS);
+
+    wm_v2_dispatch_event(&srv, 6ULL << 48 | 1ULL << 24, s->local_win_id, s->host_token, 1000, 0);
+    assert(keyboard_messages(keyboard, mods) == 1 && !mods[3]);
+    // No window has the number of this event.
+    wm_v2_dispatch_event(&srv, kind | (uint64_t)RU << 24, 99, 1, 1000, 0);
+    assert(typed(KEY_A) == XKB_KEY_Cyrillic_ef && typed(KEY_KP1) == XKB_KEY_KP_1);
+    assert(keyboard_messages(keyboard, mods) == 1 && mods[3] == 1);
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 1, 0);
+    assert(typed(KEY_A) == XKB_KEY_Cyrillic_EF);
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 0, 0);
+    dispatch_input_event(&srv, kind | (uint64_t)RU_CAPS << 24);
+    assert(typed(KEY_A) == XKB_KEY_Cyrillic_EF && typed(KEY_1) == XKB_KEY_1);
+    // The same list needs no new keymap.
+    dispatch_input_event(&srv, kind | (uint64_t)US << 24);
+    assert(typed(KEY_A) == XKB_KEY_a);
+    assert(keyboard_messages(keyboard, mods) == 0 && !mods[3] && !(mods[2] & 2));
+
+    // A held Shift stays when the list changes. Then four layouts, the last one active.
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 1, 0);
+    dispatch_input_event(&srv, kind | (uint64_t)FOUR << 24 | FOUR_MORE);
+    assert(!strcmp(srv.layouts, "us,gb,de,fr") && typed(KEY_1) == XKB_KEY_1 && typed(KEY_A) == XKB_KEY_Q);
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 0, 0);
+    assert(typed(KEY_A) == XKB_KEY_q && keyboard_messages(keyboard, mods) == 1 && mods[3] == 3);
+
+    // An unknown layout or broken words change nothing.
+    const uint32_t wrong[] = {26 << 5 | 26, 0, US | 3 << 20, 31 << 5 | 31};
+    for (unsigned i = 0; i < 4; ++i)
+        dispatch_input_event(&srv, kind | (uint64_t)wrong[i] << 24);
+    assert(typed(KEY_A) == XKB_KEY_q && keyboard_messages(keyboard, mods) == 0);
+
+    wm_v2_dispatch_event(&srv, 6ULL << 48, s->local_win_id, s->host_token, 1000, 0);
+    drain_wire();
+    wl_resource_destroy(keyboard);
+    wl_resource_destroy(seat);
+    assert(wl_list_empty(&srv.keyboards));
+    srv.hypercall = hypercall;
+    srv.wm_v2 = wm_v2;
+}
+
 static void check_v2_modal_sibling_and_cancelled_close(void) {
     int prev_v2 = srv.wm_v2;
     int prev_hc = srv.hypercall;
@@ -938,6 +1027,10 @@ static void check_v2_size_answers(void) {
     present_cached_canvas(&srv);
     strict_table = table_len = 0;
     assert(shown_count >= 2 && !shown[shown_count - 1].request);
+    // The second signal of a restore finds the window in the table.
+    uint32_t known = s->local_win_id;
+    present_cached_canvas(&srv);
+    assert(s->local_win_id == known);
     assert(!next_answer(s, wide));
     serial = ask_size(s, 10, 128, 64);
     xdg_surface_ack(client, s->xdg_surface, serial);
@@ -1165,6 +1258,7 @@ int main(void) {
     check_v2_title_bar_buttons();
     check_v2_size_answers();
     check_restored_windows(second);
+    check_keyboard_layouts();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

@@ -6,19 +6,19 @@ use crate::app_views::{Container, ContainersState, ContainersView, Session};
 use crate::ui_kit::Shared;
 use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::space;
-use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
-    purge_v2_session_windows, release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
+    purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
+use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
+use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
@@ -371,7 +371,7 @@ struct Window {
     opening: bool,
     origin: Option<(u32, u32)>,
     focused: bool,
-    modifiers: [bool; 3],
+    keys: GuestKeyboard,
     idle_until: u64,
     active_until: u64,
     seq: u64,
@@ -405,7 +405,7 @@ struct Window {
     pending_v2_move: Option<HostWindowId>,
     /// Requests of the programs for the dock or for a new size, the newest last.
     pending_v2_state: Vec<MetaResultV2>,
-    v2_modifiers: [bool; 3],
+    v2_keys: GuestKeyboard,
 }
 
 #[derive(Clone)]
@@ -560,6 +560,8 @@ static GRAB_DISMISS_GATE_VR_TARGETED: SpinMutex<GrabDismissGate> =
 /// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
 pub const SURFACE_META_CSD: u64 = 1 << 0;
 pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
+/// The guest knows the event `KEYBOARD`. It sends this at its start and after its saved memory returns.
+pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -771,6 +773,8 @@ pub fn focus_v2_window(host_id: HostWindowId) -> bool {
     }
     slot.menu = false;
     let ok = slot.items.last_mut().is_some_and(|w| {
+        let layouts = w.v2_keys.focus(&crate::input::layouts());
+        w.push_v2_keys(host_id, layouts);
         w.v2.push_event(
             host_id,
             FOCUS,
@@ -798,6 +802,9 @@ pub fn push_v2_event_by_host_id(
     let mut slot = windows();
     for w in &mut slot.items {
         if w.v2.by_host_id(host_id).is_some() {
+            if (kind, a) == (FOCUS, 0) {
+                w.v2_keys.blur();
+            }
             let ok = w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
             drop(slot);
             if ok {
@@ -1443,66 +1450,26 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
     }
 }
 
-/// Delivers a targeted key-up to a specific v2 [`HostWindowId`] on blur.
-pub fn release_v2_evdev_key(host_id: HostWindowId, code: u32) {
-    let mut slot = windows();
-    let Some(w) = slot
-        .items
-        .iter_mut()
-        .find(|w| w.v2.by_host_id(host_id).is_some())
-    else {
-        return;
-    };
-    for code in release_chord(code, &mut w.v2_modifiers) {
-        let _ = w.v2.push_event(host_id, KEY, code, 0, SCALE_1X_MILLI, 0);
-    }
-    drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+/// Sends the release of a key to a specific v2 [`HostWindowId`]. The number is from [`GuestKey::id`].
+pub fn release_v2_key(host_id: HostWindowId, key: u32) -> bool {
+    v2_key(host_id, |keys| keys.release(key))
 }
 
-/// Routes a physical/host keyboard event directly to v2 window `host_id`.
-pub fn keyboard_v2(host_id: HostWindowId, ev: InputEvent) -> bool {
-    let (key, down, mut mods) = match ev {
-        InputEvent::KeyDown {
-            key,
-            shift,
-            ctrl,
-            alt,
-        } => (key, true, [shift, ctrl, alt]),
-        InputEvent::KeyUp { key } => (key, false, [false; 3]),
-        _ => return false,
-    };
-    let Some(code) = keycode_to_linux_evdev(key) else {
+/// Routes the press of a key directly to v2 window `host_id`.
+pub fn press_v2_key(host_id: HostWindowId, key: &GuestKey) -> bool {
+    v2_key(host_id, |keys| keys.press(key))
+}
+
+fn v2_key(host_id: HostWindowId, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+    let mut slot = windows();
+    let Some(w) = slot.items.iter_mut().find(|w| w.v2.by_host_id(host_id).is_some()) else {
         return false;
     };
-    if let KeyCode::Char(c) = key
-        && "!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"~|ZXCVBNM<>?".contains(c)
-    {
-        mods[0] = down;
-    }
-    let mut slot = windows();
-    for w in &mut slot.items {
-        if w.v2.by_host_id(host_id).is_some() {
-            if !down {
-                let _ = w.v2.push_event(host_id, KEY, code, 0, SCALE_1X_MILLI, 0);
-            }
-            for (i, modifier) in [42u32, 29, 56].into_iter().enumerate() {
-                if mods[i] != w.v2_modifiers[i] {
-                    let _ = w
-                        .v2
-                        .push_event(host_id, KEY, modifier, mods[i] as u32, SCALE_1X_MILLI, 0);
-                }
-            }
-            w.v2_modifiers = mods;
-            if down {
-                let _ = w.v2.push_event(host_id, KEY, code, 1, SCALE_1X_MILLI, 0);
-            }
-            drop(slot);
-            crate::gpu_bridge::wake_smp_client_vcpu();
-            return true;
-        }
-    }
-    false
+    let events = change(&mut w.v2_keys);
+    w.push_v2_keys(host_id, events);
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    true
 }
 
 /// Routes a pointer event from Cranpose directly to v2 window `host_id`.
@@ -1663,7 +1630,7 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
         {
             let mut slot = windows();
             if let Some(pos) = slot.items.iter().position(|w| w.channel.id == rb) {
-                slot.items[pos].v2_modifiers = [false; 3];
+                slot.items[pos].v2_keys.blur();
                 let last = slot.items.len().saturating_sub(1);
                 if pos != last {
                     slot.blur();
@@ -2194,6 +2161,13 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
         if (flags & SURFACE_META_START_MOVE) != 0 {
             w.pending_move_drag = true;
         }
+        if (flags & SURFACE_META_LAYOUTS) != 0 {
+            w.keys.share();
+            w.v2_keys.share();
+            if w.focused {
+                w.show_layouts(cpu::now_nanos());
+            }
+        }
     }
 }
 
@@ -2282,13 +2256,31 @@ impl Window {
     fn focus(&mut self, focused: bool, now: u64) {
         if self.focused == focused { return; }
         self.focused = focused;
-        self.modifiers = [false; 3];
-        if !focused {
+        if focused {
+            self.show_layouts(now);
+        } else {
+            self.keys.blur();
             self.pressed_buttons = 0;
         }
         let id = self.channel.id;
         if id.instance != 0 {
             self.channel.push(id, FOCUS, focused as u32, 0, now);
+        }
+    }
+
+    /// Sends the keyboard layouts before the focus and the keys.
+    fn show_layouts(&mut self, now: u64) {
+        let id = self.channel.id;
+        if id.instance != 0
+            && let Some((kind, a, b)) = self.keys.focus(&crate::input::layouts())
+        {
+            self.channel.push(id, kind, a, b, now);
+        }
+    }
+
+    fn push_v2_keys(&mut self, host_id: HostWindowId, events: impl IntoIterator<Item = Event>) {
+        for (kind, a, b) in events {
+            let _ = self.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, 0);
         }
     }
 }
@@ -2646,6 +2638,8 @@ impl Lease {
                 cranos_runtime::clipboard::ClipboardPolicy::Manual,
             )
         };
+        // Windows and other systems with an own start have their own layout setting.
+        let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
         slots.items.push(Window {
             saved,
             app,
@@ -2658,7 +2652,7 @@ impl Lease {
             opening: true,
             origin,
             focused: false,
-            modifiers: [false; 3],
+            keys: GuestKeyboard::new(layouts),
             idle_until: 0,
             active_until: 0,
             seq: 0,
@@ -2691,7 +2685,7 @@ impl Lease {
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
-            v2_modifiers: [false; 3],
+            v2_keys: GuestKeyboard::new(layouts),
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -2769,9 +2763,13 @@ fn close_after(id: Binding, app: bool, wait_ns: u64) {
 /// Force-closes any guest that did not end by its deadline: an app without its
 /// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
+    let cannot_save = crate::home_mark::poll(now_ns);
     let mut expired = Vec::new();
     {
         let mut q = PENDING_CLOSES.lock();
+        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
+            entry.3 = now_ns;
+        }
         let mut i = 0;
         while i < q.len() {
             let (surface, instance, app, deadline) = q[i];
@@ -2805,10 +2803,9 @@ pub fn close(surface: u64) {
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
-            && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
-                || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
+            && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000);
+            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
         } else {
             crate::tools::close_guest(id.instance, app);
         }
@@ -2974,165 +2971,40 @@ pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: b
     crate::gpu_bridge::wake_smp_client_vcpu();
 }
 
-pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
-    if !focused(d) {
-        return false;
-    }
-    let (key, down, mut mods) = match ev {
-        InputEvent::KeyDown { key, shift, ctrl, alt } => (key, true, [shift, ctrl, alt]),
-        InputEvent::KeyUp { key } => (key, false, [false; 3]),
-        _ => return false,
-    };
-    let code = match key {
-        KeyCode::Escape => 1,
-        KeyCode::Enter => 28,
-        KeyCode::Backspace => 14,
-        KeyCode::Tab => 15,
-        KeyCode::Left => 105,
-        KeyCode::Right => 106,
-        KeyCode::Up => 103,
-        KeyCode::Down => 108,
-        KeyCode::Delete => 111,
-        KeyCode::Home => 102,
-        KeyCode::End => 107,
-        KeyCode::PageUp => 104,
-        KeyCode::PageDown => 109,
-        KeyCode::F1 => 59,
-        KeyCode::F2 => 60,
-        KeyCode::F3 => 61,
-        KeyCode::F4 => 62,
-        KeyCode::F5 => 63,
-        KeyCode::F6 => 64,
-        KeyCode::F7 => 65,
-        KeyCode::F8 => 66,
-        KeyCode::F9 => 67,
-        KeyCode::F10 => 68,
-        KeyCode::F11 => 87,
-        KeyCode::F12 => 88,
-        KeyCode::F13 => 183,
-        KeyCode::PrintScreen => 99,
-        KeyCode::Char(' ') => 57,
-        KeyCode::Char(c) => {
-            // Text injection supplies the character, including punctuation.
-            // Physical keyboards also supply explicit modifier bits.
-            let c = c.to_ascii_lowercase();
-            let mut code = None;
-            for (plain, shifted, base) in [
-                ("1234567890-=", "!@#$%^&*()_+", 2),
-                ("qwertyuiop[]", "QWERTYUIOP{}", 16),
-                ("asdfghjkl;'`", "ASDFGHJKL:\"~", 30),
-                ("\\", "|", 43),
-                ("zxcvbnm,./", "ZXCVBNM<>?", 44),
-            ] {
-                if let Some(i) = plain.find(c) {
-                    code = Some(base + i as u32);
-                    break;
-                }
-                if let Some(i) = shifted.find(c) {
-                    mods[0] = down;
-                    code = Some(base + i as u32);
-                    break;
-                }
-            }
-            let Some(code) = code else { return false };
-            code
-        }
-    };
+/// Sends the press of a key to the guest in front.
+pub fn press_guest_key(d: &DesktopState, key: &GuestKey) -> bool {
+    focused(d) && guest_key(|keys| keys.press(key))
+}
+
+/// Sends the release of a key to the guest in front. The number is from [`GuestKey::id`].
+pub fn release_guest_key(key: u32) -> bool {
+    guest_key(|keys| keys.release(key))
+}
+
+fn guest_key(change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let mut slot = windows();
-    if slot.menu { return false; }
-    let Some(w) = slot.items.last_mut() else {
+    if slot.menu {
+        return false;
+    }
+    // CRNW input requires an explicit /remote/input command.
+    let Some(w) = slot.items.last_mut().filter(|w| w.channel.id.instance != 0) else {
         return false;
     };
-    if w.channel.id.instance == 0 {
-        // CRNW input requires an explicit /remote/input command.
-        return false;
-    }
-    let id = w.channel.id;
-    let now = cpu::now_nanos();
-    // Keep each modifier chord balanced even for remote taps with no
-    // separate modifier transitions. Blur releases all keys in the guest.
-    if !down {
-        w.channel.push(id, KEY, code, 0, now);
-    }
-    for (i, modifier) in [42, 29, 56].into_iter().enumerate() {
-        if mods[i] != w.modifiers[i] {
-            w.channel.push(id, KEY, modifier, mods[i] as u32, now);
-        }
-    }
-    w.modifiers = mods;
-    if down {
-        w.channel.push(id, KEY, code, 1, now);
+    let (id, now) = (w.channel.id, cpu::now_nanos());
+    for (kind, a, b) in change(&mut w.keys) {
+        w.channel.push(id, kind, a, b, now);
     }
     drop(slot);
     crate::gpu_bridge::wake_smp_client_vcpu();
     true
 }
 
-/// Maps a [`KeyCode`] to its Linux evdev key code for recipient tracking and blur release.
-pub fn keycode_to_linux_evdev(key: KeyCode) -> Option<u32> {
-    match key {
-        KeyCode::Escape => Some(1),
-        KeyCode::Enter => Some(28),
-        KeyCode::Backspace => Some(14),
-        KeyCode::Tab => Some(15),
-        KeyCode::Left => Some(105),
-        KeyCode::Right => Some(106),
-        KeyCode::Up => Some(103),
-        KeyCode::Down => Some(108),
-        KeyCode::Delete => Some(111),
-        KeyCode::Home => Some(102),
-        KeyCode::End => Some(107),
-        KeyCode::PageUp => Some(104),
-        KeyCode::PageDown => Some(109),
-        KeyCode::F1 => Some(59),
-        KeyCode::F2 => Some(60),
-        KeyCode::F3 => Some(61),
-        KeyCode::F4 => Some(62),
-        KeyCode::F5 => Some(63),
-        KeyCode::F6 => Some(64),
-        KeyCode::F7 => Some(65),
-        KeyCode::F8 => Some(66),
-        KeyCode::F9 => Some(67),
-        KeyCode::F10 => Some(68),
-        KeyCode::F11 => Some(87),
-        KeyCode::F12 => Some(88),
-        KeyCode::F13 => Some(183),
-        KeyCode::PrintScreen => Some(99),
-        KeyCode::Char(' ') => Some(57),
-        KeyCode::Char(c) => {
-            let c = c.to_ascii_lowercase();
-            for (plain, shifted, base) in [
-                ("1234567890-=", "!@#$%^&*()_+", 2),
-                ("qwertyuiop[]", "QWERTYUIOP{}", 16),
-                ("asdfghjkl;'`", "ASDFGHJKL:\"~", 30),
-                ("\\", "|", 43),
-                ("zxcvbnm,./", "ZXCVBNM<>?", 44),
-            ] {
-                if let Some(i) = plain.find(c).or_else(|| shifted.find(c)) {
-                    return Some(base + i as u32);
-                }
-            }
-            None
-        }
-    }
-}
-
-/// Sends a targeted key-up for a specific Linux evdev key code to the active guest on blur.
-pub fn release_guest_evdev_key(code: u32) {
-    let mut slot = windows();
-    let Some(w) = slot.items.last_mut() else {
-        return;
-    };
-    if w.channel.id.instance == 0 {
-        return;
-    }
-    let id = w.channel.id;
-    let now = cpu::now_nanos();
-    for code in release_chord(code, &mut w.modifiers) {
-        w.channel.push(id, KEY, code, 0, now);
-    }
-    drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+/// An open guest takes its keys in this way.
+pub fn has_guest(layouts: GuestLayouts) -> bool {
+    windows().items.iter().any(|w| {
+        let shown = w.front.is_some() || !w.v2.windows().is_empty();
+        shown && w.channel.id.instance != 0 && w.keys.kind() == layouts
+    })
 }
 
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {

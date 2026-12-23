@@ -3,7 +3,7 @@ use cranos_runtime::focus_contract::{
     KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, compute_dock_layout, purge_v2_session_windows, release_chord,
+    capture_focused_owner_chain, compute_dock_layout, purge_v2_session_windows,
     resolve_blocking_modal, resolve_global_bar_app_label, resolve_v2_focus_after_sync,
     topmost_v2_window, window_group, window_of_session,
 };
@@ -408,18 +408,6 @@ fn global_menu_bar_uses_installed_app_label_not_document_title() {
         resolve_global_bar_app_label(None, Some("Shared: desktop"), Some("org.keepassxc.KeePassXC")),
         "org.keepassxc.KeePassXC"
     );
-}
-
-#[test]
-fn a_guest_key_release_also_releases_the_held_modifiers_once() {
-    // Alt+Tab as one remote tap: the guest saw alt (56) and tab (15) go down.
-    let mut held = [false, false, true];
-    assert!(release_chord(15, &mut held).eq([15, 56]));
-    assert_eq!(held, [false; 3]);
-    assert!(release_chord(15, &mut held).eq([15]));
-
-    let mut held = [true; 3];
-    assert!(release_chord(20, &mut held).eq([20, 42, 29, 56]));
 }
 
 fn v2_win_scoped(

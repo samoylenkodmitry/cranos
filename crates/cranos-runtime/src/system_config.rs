@@ -10,8 +10,9 @@ use crate::audio::{AudioConfig, MicSource, OutputSink};
 use crate::desktop_look::{Accent, Appearance, DesktopLook};
 use crate::block_volume::crc32_ieee;
 use crate::hotkeys::{
-    HotkeyBinding, MAX_HOTKEY_BINDINGS, default_hotkeys,
+    HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
 };
+use crate::keyboard::Layout;
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
@@ -323,6 +324,9 @@ pub struct SystemConfig {
     pub audio: AudioConfig,
     pub look: DesktopLook,
     pub time: TimeConfig,
+    /// Keyboard layouts that the person chose. An empty list follows the Linux system on the disk.
+    pub keyboard_layouts: Vec<Layout>,
+    pub keyboard_switch: KeyboardSwitch,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
@@ -487,16 +491,24 @@ impl SystemConfig {
         self.boot_on_start(&BootApp::Container(key))
     }
 
+    /// The shortcuts in the order of their rank. The first one with the pressed keys runs, so the
+    /// switch of the keyboard layout never takes the keys of another shortcut.
     pub fn effective_hotkeys(&self) -> Vec<HotkeyBinding> {
-        if self.hotkeys_custom {
-            self.hotkeys.clone()
-        } else {
-            default_hotkeys()
-        }
+        let mut all = if self.hotkeys_custom { self.hotkeys.clone() } else { default_hotkeys() };
+        all.extend(self.keyboard_switch.binding());
+        all
     }
 
     pub fn set_hotkey(&mut self, binding: HotkeyBinding) -> Result<(), &'static str> {
         let _ = binding.encode_value()?;
+        match (binding.id == KEYBOARD_SWITCH, binding.action == HotkeyAction::SwitchKeyboard) {
+            (true, true) => {
+                self.set_keyboard_switch(KeyboardSwitch::Keys(binding));
+                return Ok(());
+            }
+            (false, false) => {}
+            _ => return Err("the shortcut keyboard only changes the layout"),
+        }
         if !self.hotkeys_custom {
             self.hotkeys = default_hotkeys();
             self.hotkeys_custom = true;
@@ -513,6 +525,10 @@ impl SystemConfig {
     }
 
     pub fn remove_hotkey(&mut self, id: &str) -> bool {
+        if id == KEYBOARD_SWITCH {
+            self.set_keyboard_switch(KeyboardSwitch::Off);
+            return true;
+        }
         if !self.hotkeys_custom {
             self.hotkeys = default_hotkeys();
             self.hotkeys_custom = true;
@@ -525,6 +541,17 @@ impl SystemConfig {
     pub fn reset_hotkeys(&mut self) {
         self.hotkeys.clear();
         self.hotkeys_custom = false;
+        self.set_keyboard_switch(KeyboardSwitch::Standard);
+    }
+
+    fn set_keyboard_switch(&mut self, switch: KeyboardSwitch) {
+        self.keyboard_switch = switch;
+        self.unknown.retain(|line| !line.trim_start().starts_with("keyboard.switch="));
+    }
+
+    pub fn set_keyboard_layouts(&mut self, layouts: Vec<Layout>) {
+        self.keyboard_layouts = layouts;
+        self.unknown.retain(|line| !line.trim_start().starts_with("keyboard.layouts="));
     }
 
     pub fn upsert_profile(&mut self, profile: ContainerProfile) -> Result<(), &'static str> {
@@ -699,6 +726,17 @@ impl SystemConfig {
         if self.time.clock != ClockStyle::default() {
             body.push_str(&format!("time.clock={}\n", self.time.clock.as_str()));
         }
+        if !self.keyboard_layouts.is_empty() {
+            let ids: Vec<_> = self.keyboard_layouts.iter().map(|layout| layout.id()).collect();
+            body.push_str(&format!("keyboard.layouts={}\n", ids.join(",")));
+        }
+        match &self.keyboard_switch {
+            KeyboardSwitch::Standard => {}
+            KeyboardSwitch::Off => body.push_str("keyboard.switch=off\n"),
+            KeyboardSwitch::Keys(binding) => {
+                body.push_str(&format!("keyboard.switch={}\n", binding.encode_value()?));
+            }
+        }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
                 return Err("invalid container config key");
@@ -866,6 +904,17 @@ impl SystemConfig {
                 "time.clock" => match ClockStyle::parse(value) {
                     Some(clock) => cfg.time.clock = clock,
                     None => cfg.unknown.push(String::from(raw_line)),
+                },
+                "keyboard.layouts" => match Layout::parse_list(value) {
+                    Some(layouts) => cfg.keyboard_layouts = layouts,
+                    None => cfg.unknown.push(String::from(raw_line)),
+                },
+                "keyboard.switch" if value == "off" => cfg.keyboard_switch = KeyboardSwitch::Off,
+                "keyboard.switch" => match HotkeyBinding::decode_entry(KEYBOARD_SWITCH, value) {
+                    Ok(binding) if binding.action == HotkeyAction::SwitchKeyboard => {
+                        cfg.keyboard_switch = KeyboardSwitch::Keys(binding);
+                    }
+                    _ => cfg.unknown.push(String::from(raw_line)),
                 },
                 "audio.volume_pct" => {
                     cfg.audio.volume_pct =

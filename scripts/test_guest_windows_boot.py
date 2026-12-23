@@ -334,7 +334,7 @@ def exercise(client, log_path, capture):
     titles = {w["title"] for w in twins.values()}
     assert titles == {title(0, 0, 0)}, twins
     # The desktop shows each picture in its own size, also the small one.
-    views = [d.control(window_id=host, tag="guest:view") for host in twins]
+    views = [d.controls(window_id=host, tag="guest:view")[0] for host in twins]
     assert sorted((v["w"], v["h"]) for v in views) == [(220, 120), (480, 300), (480, 300)], views
     # Move the windows apart. Each view and each title bar is then in reach.
     for host, target in zip(sorted(twins), ((420, 300), (1040, 300), (420, 680))):

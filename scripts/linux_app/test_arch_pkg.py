@@ -67,8 +67,10 @@ def test_desktop_discovery_and_exec_parsing():
             "Name=Scientific   Calculator\n"
             "Exec=galculator %u --expr\n"
             "MimeType=text/x-sum;text/plain;\n"
+            "Icon=org.example.sum\n"
             "[Desktop Action New]\n"
             "Name=WrongSection\n"
+            "Icon=wrong\n"
             "Exec=/usr/bin/wrong\n",
             encoding="utf-8",
         )
@@ -84,7 +86,8 @@ def test_desktop_discovery_and_exec_parsing():
             root=fake_root,
         )
         argv = ["galculator", arch_pkg.TARGET, "--expr"]
-        assert found == ("Scientific Calculator", argv, ["text/x-sum", "text/plain"]), found
+        types = ["text/x-sum", "text/plain"]
+        assert found == ("Scientific Calculator", argv, types, "org.example.sum"), found
         assert arch_pkg.resolve_executable(found.argv, root=fake_root) == ["/usr/bin/galculator", *argv[1:]]
 
         # Office packages have a hidden entry for each kind of document.
@@ -393,7 +396,7 @@ def test_audio_shared_group_and_terminal_wrapper():
             root=root,
             terminal_argv=["/usr/bin/xterm", "-e"],
         )
-        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger", arch_pkg.TARGET], []), wrapped
+        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger", arch_pkg.TARGET], [], ""), wrapped
 
     # 2. Shared member specs parse cleanly and reject malformed/reserved specs.
     assert arch_pkg.parse_shared_member("browser=/usr/bin/firefox --new-window") == (
@@ -652,14 +655,15 @@ def test_every_package_of_a_container_starts_its_own_application():
         arch_pkg.collect_package_files = lambda names, **_: (names, names)
         arch_pkg.discover_desktop_app = lambda files, **_: (
             desktop[files[0]] and arch_pkg.DesktopApp(
-                desktop[files[0]], [f"/usr/bin/{files[0]}", *opens[files[0]]], ["text/plain"]))
+                desktop[files[0]], [f"/usr/bin/{files[0]}", *opens[files[0]]], ["text/plain"], f"{files[0]}-icon"))
         run = lambda listed: arch_pkg.package_members(listed, sysroot=root, terminal_argv=None, x11=False)
         try:
             members, packages, label = run({
                 "shop": ("official", "old-name"), "words": ("official", ""), "editor": ("aur", "")})
             # The desktop entry of the shop takes no file.
-            assert members == [("old-name", ["/usr/bin/shop"], False, None),
-                               ("editor", ["/usr/bin/editor", arch_pkg.TARGET], False, ["text/plain"])], members
+            editor = ["/usr/bin/editor", arch_pkg.TARGET]
+            assert members == [("old-name", ["/usr/bin/shop"], False, None, "shop-icon"),
+                               ("editor", editor, False, ["text/plain"], "editor-icon")], members
             assert packages == {"shop": ("official", "old-name"), "words": ("official", ""),
                                 "editor": ("aur", "editor")}, packages
             assert label == "Editor"

@@ -166,6 +166,18 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 
 `LINUX.CFG` holds the home in one row. The line `#group-home` before another row of the group gives it the same home. An older CranOS version skips this line. It starts the application from Files and at boot with a temporary home.
 
+## Files and links between programs
+
+A program that already runs gets a file or a link in the same session and home. The guest starts the command of the program once more with the new target. The program decides if it opens a tab or one more window. The builder keeps the place of `%f`, `%F`, `%u` or `%U` from the desktop entry of the package. It writes the MIME types of the package into `apps/<program>.open`. The desktop reads them for **Open With** and for links.
+
+A program opens an `http`, `https` or `mailto` address with `xdg-open` or its own system call for links. The [request](../crates/cranos-runtime/src/guest_request.rs) goes from the guest to the desktop. The desktop opens it in the default program for this kind of address. This program can run in another container.
+
+- The desktop takes an address only after a recent click or key in the window of the sender. It limits the rate and the length of the address. It refuses every other scheme, control characters and an address with a user name or a password.
+- The desktop asks when the sender has no network permission and the target has one. It shows the sender, the target, the host and the whole address. The person can allow this pair of programs for the rest of the session.
+- The grants of a container stay the same. A sender without a network permission gets no answer from the page.
+
+An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
+
 ## Public web access
 
 A catalog row can grant web access to one application. A row without the suffix retains loopback access only. The label has no effect on permissions.

@@ -222,7 +222,10 @@ impl FilesUiState {
             }
         });
         self.live = place.as_ref().is_some_and(|place| crate::storage_bridge::active_service_vol(place.vol()).is_some());
-        self.closed = place.as_ref().map_or_else(|| Some("Files cannot change this folder.".into()), |place| file_ops::closed(place.vol()));
+        self.closed = match DiskPlace::parse(&full_path(&self.current_path)) {
+            Ok(place) => file_ops::closed(place.vol()),
+            Err(why) => Some(why),
+        };
     }
 
     /// Folder of the window on its disk.
@@ -553,10 +556,10 @@ fn with_reason(mut items: Vec<MenuItem>, why: Option<String>) -> Vec<MenuItem> {
 
 /// Commands for the selected rows.
 fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
-    let chosen = state.chosen();
-    let count = chosen.len();
-    let places: Vec<DiskPlace> = chosen.into_iter().map(|item| item.place).collect();
-    let closed = places.first().map_or_else(|| Some("Select an item first".into()), |place| file_ops::closed(place.vol()));
+    let count = state.selection.names().len();
+    // A place that is no disk of the service has no items for a change. The window knows the reason.
+    let places: Vec<DiskPlace> = state.chosen().into_iter().map(|item| item.place).collect();
+    let closed = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed(place.vol()));
     let mut items = Vec::new();
     if let Some(open) = state.open_selected().filter(|_| count == 1) {
         items.push(command(shared, "files:menu:open", "Open", move |s| s.actions.push(open.clone())).into());
@@ -610,14 +613,24 @@ fn space_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
 }
 
 fn new_folder(s: &mut UiShared) {
-    if let Some(folder) = s.files.place() {
-        s.files.begin(Change::NewFolder { folder, name: None });
+    match s.files.place() {
+        Some(folder) => s.files.begin(Change::NewFolder { folder, name: None }),
+        None => s.files.bar = s.files.closed.clone().map(Bar::Said),
     }
+}
+
+/// The selected items. In a folder that no disk of the service holds, the bar says why there are none.
+fn take_chosen(s: &mut UiShared) -> Vec<Seen> {
+    let items = s.files.chosen();
+    if items.is_empty() && !s.files.selection.names().is_empty() {
+        s.files.bar = s.files.closed.clone().map(Bar::Said);
+    }
+    items
 }
 
 /// Lets the person type a new name in the selected row.
 fn start_rename(s: &mut UiShared) {
-    let chosen = s.files.chosen();
+    let chosen = take_chosen(s);
     let [item] = chosen.as_slice() else { return };
     let why = file_ops::closed(item.place.vol()).or_else(|| file_ops::refusal(core::slice::from_ref(&item.place)));
     if let Some(why) = why {
@@ -630,7 +643,7 @@ fn start_rename(s: &mut UiShared) {
 }
 
 fn move_to_trash(s: &mut UiShared) {
-    let items = s.files.chosen();
+    let items = take_chosen(s);
     if !items.is_empty() {
         s.files.begin(Change::Trash { items, date: file_ops::date() });
     }

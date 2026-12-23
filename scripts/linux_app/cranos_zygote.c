@@ -419,7 +419,9 @@ static void start_warm_display_stack(void) {
     int has_xvfb = (access("/usr/bin/Xvfb", X_OK) == 0);
 
     mkdir_p_simple("/tmp/run", 0700);
-    if (chown("/tmp/run", 1000, 1000) != 0) {}
+    if (chown("/tmp/run", 1000, 1000) != 0) {
+        perror("cranos_zygote: chown /tmp/run");
+    }
     mkdir_p_simple("/tmp/.X11-unix", 01777);
 
     if (has_dri && has_wl) {
@@ -584,7 +586,10 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         }
     } else {
         mkdir_p_simple(home_dir, 0700);
-        if (chown(home_dir, 1000, 1000) != 0) {}
+        if (chown(home_dir, 1000, 1000) != 0) {
+            send_event(EVT_ERROR, req->app_id, (uint64_t)(-errno), 0, "private home chown failed");
+            return;
+        }
     }
 
     char x11_marker[140];
@@ -689,8 +694,11 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
             setenv("DISPLAY", ":0", 1);
             setenv("GDK_BACKEND", "x11", 1);
         }
-        if (chdir("/tmp/home") != 0) {
-            if (chdir("/tmp") != 0) {}
+        if (chdir("/tmp/home") != 0 && chdir("/tmp") != 0) {
+            int e = errno ? errno : ENOENT;
+            ssize_t wr = write(err_pipe[1], &e, sizeof(e));
+            (void)wr;
+            _exit(126);
         }
         if (req->open_file[0] != '\0' && strcmp(req->program, "wine") != 0) {
             char *argv[] = { "/usr/bin/bash", app_script, (char *)req->open_file, NULL };
@@ -828,7 +836,9 @@ int main(void) {
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     mkdir_p_simple("/tmp/zygote", 0755);
     mkdir_p_simple("/tmp/home", 0700);
-    if (chown("/tmp/home", 1000, 1000) != 0) {}
+    if (chown("/tmp/home", 1000, 1000) != 0) {
+        perror("cranos_zygote: chown /tmp/home");
+    }
 
     if (access("/run/cranos-vfs", R_OK) == 0) g_caps |= CAP_VFS;
     if (access("/sys/class/net/cran0", F_OK) == 0) g_caps |= CAP_NET;

@@ -12,10 +12,9 @@ use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    is_v2_dock_eligible, owned_windows,
-    capture_focused_owner_chain, decide_targeted_window_button,
-    is_v2_focus_eligible, purge_v2_session_windows, release_chord, resolve_blocking_modal,
-    resolve_global_bar_app_label, resolve_v2_focus_after_sync,
+    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
+    purge_v2_session_windows, release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
+    resolve_v2_focus_after_sync, topmost_v2_window, window_group,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
@@ -466,7 +465,11 @@ pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
 }
 
 impl V2HostWindow {
-    fn entry(&self) -> V2WindowEntry {
+    fn is_hidden(&self, recovery: Option<Binding>) -> bool {
+        self.minimized || recovery == Some(self.binding)
+    }
+
+    fn entry(&self, recovery: Option<Binding>) -> V2WindowEntry {
         V2WindowEntry {
             host_id: self.host_id,
             session_id: self.binding.surface,
@@ -476,12 +479,22 @@ impl V2HostWindow {
             modal_scope: self.modal_scope,
             app_label: self.app_label.clone(),
             title: self.title.clone(),
+            hidden: self.is_hidden(recovery),
         }
     }
 }
 
 fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
-    st.windows.iter().map(V2HostWindow::entry).collect()
+    v2_focus_entries_locked(st, None)
+}
+
+/// Every choice of the next focused window starts from this list. `recovery` is the guest whose
+/// recovery desktop is on the screen in place of its windows.
+fn v2_focus_entries_locked(
+    st: &V2HostWindowsState,
+    recovery: Option<Binding>,
+) -> Vec<V2WindowEntry> {
+    st.windows.iter().map(|w| w.entry(recovery)).collect()
 }
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
@@ -714,9 +727,10 @@ pub fn push_v2_event_by_host_id(
 /// Removes ONLY v2 host windows (top-level windows, dialogs, and popups) belonging to departing
 /// `binding`, preserving every sibling guest session's windows, dialogs, and focus untouched.
 pub fn purge_v2_binding(binding: Binding) -> bool {
+    let recovery = crate::win_agent_host::recovery_desktop_binding();
     let (removed_any, prev_focused, next_focused) = {
         let mut st = V2_HOST_WINDOWS.lock();
-        let entries = v2_window_entries_locked(&st);
+        let entries = v2_focus_entries_locked(&st, recovery);
         let (removed, next_foc) =
             purge_v2_session_windows(&entries, st.focused, binding.surface);
         if removed.is_empty() {
@@ -864,21 +878,18 @@ pub fn resolve_v2_focus_target(host_id: HostWindowId) -> Option<HostWindowId> {
 /// Recovery Desktop first so the floating v2 windows remount and receive focus cleanly.
 /// Returns the effective [`HostWindowId`] that received focus and should be raised in Cranpose.
 pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
-    let eff = resolve_v2_focus_target(host_id)?;
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let exit_recovery = {
+    let (eff, exit_recovery) = {
         let mut st = V2_HOST_WINDOWS.lock();
-        let hidden = rec_binding.is_some()
-            && st
-                .windows
-                .iter()
-                .any(|w| w.host_id == eff && rec_binding == Some(w.binding));
+        let guest = st.windows.iter().find(|w| w.host_id == host_id)?.binding;
+        restore_v2_windows_locked(&mut st, host_id);
+        let eff = resolve_blocking_modal(&v2_window_entries_locked(&st), host_id);
+        let hidden = rec_binding == Some(guest);
         if hidden {
             st.saved_recovery_focus = Some(eff);
         }
-        restore_v2_windows_locked(&mut st, eff);
         st.pending_raise = Some(eff);
-        hidden
+        (eff, hidden)
     };
     if exit_recovery {
         let _ = crate::win_agent_host::set_recovery_desktop(false);
@@ -887,18 +898,17 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     Some(eff)
 }
 
-/// Puts `eff`, its owners and all their windows back on the desktop.
-fn restore_v2_windows_locked(st: &mut V2HostWindowsState, eff: HostWindowId) {
-    if !st.windows.iter().any(|w| w.minimized) {
-        return;
-    }
-    let entries = v2_window_entries_locked(st);
-    let owner = capture_focused_owner_chain(&entries, Some(eff)).last().copied().unwrap_or(eff);
-    let back = owned_windows(&entries, owner);
-    for w in st.windows.iter_mut().filter(|w| back.contains(&w.host_id)) {
+/// Puts `host_id` with its owners and their windows back on the desktop.
+fn restore_v2_windows_locked(st: &mut V2HostWindowsState, host_id: HostWindowId) {
+    let back = window_group(&v2_window_entries_locked(st), host_id);
+    let mut changed = false;
+    for w in st.windows.iter_mut().filter(|w| w.minimized && back.contains(&w.host_id)) {
         w.minimized = false;
+        changed = true;
     }
-    st.layout_rev = st.layout_rev.wrapping_add(1);
+    if changed {
+        st.layout_rev = st.layout_rev.wrapping_add(1);
+    }
 }
 
 /// Moves a guest window with its dialogs and menus into the dock. The window below it takes
@@ -907,7 +917,7 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
     let _ = dismiss_grabbing_v2_popups(None);
     let lost_focus = {
         let mut st = V2_HOST_WINDOWS.lock();
-        let gone = only.map(|host| owned_windows(&v2_window_entries_locked(&st), host));
+        let gone = only.map(|host| window_group(&v2_window_entries_locked(&st), host));
         for w in &mut st.windows {
             if gone.as_ref().is_none_or(|gone| gone.contains(&w.host_id)) {
                 w.minimized = true;
@@ -1559,14 +1569,9 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
         let restored_foc = {
             let mut st = V2_HOST_WINDOWS.lock();
             let saved = st.saved_recovery_focus.take().or(st.focused);
-            let entries = v2_window_entries_locked(&st);
-            let next = resolve_v2_focus_after_sync(&entries, saved, &[], &[]).or_else(|| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|w| is_v2_focus_eligible(w.kind))
-                    .map(|w| resolve_blocking_modal(&entries, w.host_id))
-            });
+            let entries = v2_focus_entries_locked(&st, None);
+            let next = resolve_v2_focus_after_sync(&entries, saved, &[], &[])
+                .or_else(|| topmost_v2_window(&entries));
             st.focused = next;
             if let Some(nf) = next {
                 if let Some(pos) = st.windows.iter().position(|w| w.host_id == nf) {
@@ -1781,26 +1786,11 @@ fn sync_v2_windows(
             }
         }
 
-        let cur_entries: Vec<V2WindowEntry> = st
-            .windows
-            .iter()
-            .filter(|w| rec_binding != Some(w.binding) && !w.minimized)
-            .map(V2HostWindow::entry)
-            .collect();
-        let visible_newly_mapped: Vec<HostWindowId> = newly_mapped
-            .iter()
-            .copied()
-            .filter(|&hid| {
-                st.windows
-                    .iter()
-                    .any(|w| w.host_id == hid && rec_binding != Some(w.binding) && !w.minimized)
-            })
-            .collect();
         let next_focused = resolve_v2_focus_after_sync(
-            &cur_entries,
+            &v2_focus_entries_locked(&st, rec_binding),
             focused_before,
             &prev_owner_chain,
-            &visible_newly_mapped,
+            &newly_mapped,
         );
         if next_focused != focused_before {
             st.focused = next_focused;
@@ -1895,7 +1885,7 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
         let visible: Vec<V2HostWindow> = st
             .windows
             .iter()
-            .filter(|w| rec_binding != Some(w.binding) && !w.minimized)
+            .filter(|w| !w.is_hidden(rec_binding))
             .cloned()
             .collect();
         (visible, st.focused, st.layout_rev)
@@ -1976,7 +1966,7 @@ fn V2GuestWindowFrame(
     });
     let active = shared.borrow().desktop.shows_active(win_state, focused);
     let sh_min = Rc::clone(&shared);
-    let minimize = is_v2_dock_eligible(&win.entry()).then(|| {
+    let minimize = is_v2_dock_eligible(&win.entry(None)).then(|| {
         Action::new(move || {
             minimize_v2_windows(Some(hid));
             sh_min.borrow_mut().notify();

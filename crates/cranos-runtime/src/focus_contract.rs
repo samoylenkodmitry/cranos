@@ -779,6 +779,8 @@ pub struct V2WindowEntry {
     pub modal_scope: ModalScope,
     pub app_label: String,
     pub title: String,
+    /// The window is in the dock or below the recovery desktop. It cannot take the focus.
+    pub hidden: bool,
 }
 
 /// One ordinary top-level v2 guest window task rendered in the CranOS bottom Dock.
@@ -855,15 +857,24 @@ pub fn capture_focused_owner_chain(
     chain
 }
 
-/// Returns `owner` and every window that belongs to it: dialogs, menus and their children.
-/// These windows leave the desktop and come back together.
-pub fn owned_windows(windows: &[V2WindowEntry], owner: HostWindowId) -> Vec<HostWindowId> {
+/// Returns the windows that leave the desktop and come back together with `target`: the owner
+/// at the top of its chain, and every dialog and menu that belongs to this owner. A dialog that
+/// blocks a whole program takes all windows of the program with it.
+pub fn window_group(windows: &[V2WindowEntry], target: HostWindowId) -> Vec<HostWindowId> {
+    let Some(target) = windows.iter().find(|w| w.host_id == target) else {
+        return Vec::new();
+    };
+    let top = |id| *capture_focused_owner_chain(windows, Some(id)).last().unwrap_or(&id);
+    let same_program =
+        |w: &V2WindowEntry| w.session_id == target.session_id && w.run_id == target.run_id;
+    let blocked = windows
+        .iter()
+        .any(|w| same_program(w) && w.modal_scope == ModalScope::Run(target.run_id));
+    let owner = top(target.host_id);
     windows
         .iter()
+        .filter(|w| top(w.host_id) == owner || (blocked && same_program(w)))
         .map(|w| w.host_id)
-        .filter(|&id| {
-            id == owner || capture_focused_owner_chain(windows, Some(id)).contains(&owner)
-        })
         .collect()
 }
 
@@ -874,6 +885,7 @@ pub fn owned_windows(windows: &[V2WindowEntry], owner: HostWindowId) -> Vec<Host
 /// Guarantees idempotence (`resolve_blocking_modal(w, resolve_blocking_modal(w, x)) ==
 /// resolve_blocking_modal(w, x)`): a run-scoped modal never redirects its own modal descendant
 /// back to itself, while a strictly higher stacked run-scoped modal still supersedes lower ones.
+/// A hidden dialog blocks no window.
 pub fn resolve_blocking_modal(
     windows: &[V2WindowEntry],
     target: HostWindowId,
@@ -891,7 +903,7 @@ pub fn resolve_blocking_modal(
             .enumerate()
             .rev()
             .find(|&(cand_idx, cand)| {
-                if cand.host_id == cur || visited.contains(&cand.host_id) {
+                if cand.hidden || visited.contains(&cand.host_id) {
                     return false;
                 }
                 match cand.modal_scope {
@@ -949,13 +961,16 @@ pub fn resolve_blocking_modal(
 ///    a background modal or background sibling never steals focus.
 /// 4. If `prev_focused` closed, restore focus to the nearest surviving eligible window in
 ///    `prev_owner_chain`, respecting any other active modal still blocking that owner.
-/// 5. Otherwise fall back to the topmost surviving eligible window in z-order (respecting modals).
+/// 5. Otherwise fall back to [`topmost_v2_window`].
+///
+/// A hidden window counts as closed.
 pub fn resolve_v2_focus_after_sync(
     windows: &[V2WindowEntry],
     prev_focused: Option<HostWindowId>,
     prev_owner_chain: &[HostWindowId],
     newly_mapped: &[HostWindowId],
 ) -> Option<HostWindowId> {
+    let windows = &shown_windows(windows);
     let prev_survives = prev_focused.is_some_and(|prev| {
         windows
             .iter()
@@ -1015,11 +1030,18 @@ pub fn resolve_v2_focus_after_sync(
         }
     }
 
-    windows
-        .iter()
-        .rev()
-        .find(|w| is_v2_focus_eligible(w.kind))
-        .map(|w| resolve_blocking_modal(windows, w.host_id))
+    topmost_v2_window(windows)
+}
+
+/// Returns the highest window on the desktop that can take the focus, or the dialog that blocks it.
+pub fn topmost_v2_window(windows: &[V2WindowEntry]) -> Option<HostWindowId> {
+    let windows = &shown_windows(windows);
+    let top = windows.iter().rev().find(|w| is_v2_focus_eligible(w.kind))?;
+    Some(resolve_blocking_modal(windows, top.host_id))
+}
+
+fn shown_windows(windows: &[V2WindowEntry]) -> Vec<V2WindowEntry> {
+    windows.iter().filter(|w| !w.hidden).cloned().collect()
 }
 
 /// Removes ONLY entries belonging to `departing_session_id` (including its top-level windows,

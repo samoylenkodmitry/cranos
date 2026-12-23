@@ -401,7 +401,7 @@ fn Reader(preview: Preview, leave: Action, modifier: Modifier, scroll: ScrollSta
             OpenButtons(file.clone());
             LeaveButton(leave.clone());
         });
-        Separator(space::M);
+        Separator(0.0);
         let body = preview.text.clone();
         Column(
             Modifier::empty().fill_max_width().weight(1.0).vertical_scroll(scroll, false).padding(space::L),

@@ -517,6 +517,13 @@ def test_an_image_shows_all_window_buttons_until_the_user_chooses():
         compiled = finish(root / "gtk", [schema], str(fake)) / "gschemas.compiled"
         assert "\nbutton-layout='close,minimize,maximize:appmenu'\n" in compiled.read_text(encoding="utf-8")
         assert compiled.stat().st_mode & 0o777 == 0o644
+        settings = root / "gtk/tree/etc/gtk-4.0/settings.ini"
+        assert not settings.exists()
+        (root / "gtk/tree/usr/lib").mkdir()
+        (root / "gtk/tree/usr/lib/libgtk-4.so.1").touch()
+        arch_pkg.linux_build.Image(root / "gtk/tree").window_buttons()
+        assert settings.read_text(encoding="utf-8").splitlines()[1] == "gtk-decoration-layout=close,minimize,maximize:"
+        assert settings.stat().st_mode & 0o777 == 0o644
         # An image without the GNOME schemas has no program that reads the key.
         assert not list(finish(root / "other", ["org.example"], str(fake)).glob("*.override"))
         # A failed compiler must not stop the build of an image.

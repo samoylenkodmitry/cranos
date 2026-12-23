@@ -50,6 +50,7 @@ pub mod guest_request;
 pub mod guest_tcp;
 pub mod guest_user;
 pub mod hid_mouse;
+pub mod home_mark;
 pub mod hotkeys;
 pub mod image_lease;
 pub mod installer;

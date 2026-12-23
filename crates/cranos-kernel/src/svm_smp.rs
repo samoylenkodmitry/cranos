@@ -146,20 +146,12 @@ pub fn request_app_snapshot_by_surface(surface_id: u64, exit_after: bool) -> boo
     false
 }
 
-/// Requests a live snapshot on the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
-pub fn request_active_app_snapshot(exit_after: bool) -> Option<u64> {
-    let cmd = if exit_after { 2 } else { 1 };
-    for i in 0..MAX_SMP_APP_SLOTS {
-        if SMP_APP_ACTIVE[i].load(Ordering::Acquire) {
-            let sid = SMP_APP_SURFACES[i].load(Ordering::Acquire);
-            if sid != 0 {
-                SMP_APP_SNAPSHOT_CMD[i].store(cmd, Ordering::Release);
-                let _ = pool::wake_vm_vcpu(i, 0);
-                return Some(sid);
-            }
-        }
-    }
-    None
+/// Returns the surface of the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
+pub fn active_app_surface() -> Option<u64> {
+    (0..MAX_SMP_APP_SLOTS)
+        .filter(|&i| SMP_APP_ACTIVE[i].load(Ordering::Acquire))
+        .map(|i| SMP_APP_SURFACES[i].load(Ordering::Acquire))
+        .find(|sid| *sid != 0)
 }
 
 #[derive(Clone, Copy)]
@@ -830,7 +822,7 @@ fn poll_pooled_vfs(
                         }
                         crate::vfs_ro::VfsRpcDispatch::StorageService(fwd) => {
                             let op = fwd.opcode();
-                            match fwd.submit() {
+                            match fwd.submit(req.binding) {
                                 Ok((ticket, pending_reply)) => {
                                     *pending = Some(BspPendingVfs {
                                         vcpu_id: req.vcpu_id,
@@ -3884,13 +3876,14 @@ unsafe fn perform_pooled_snapshot_capture(
     let exit_after = (flags & SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0;
 
     // Flush saved home volume and read its ext4 superblock fingerprint while guest is frozen!
-    let home_write_seq = match bsp_vol.as_mut() {
+    let home = match bsp_vol.as_mut() {
         Some(vol) => {
             let _ = vol.flush();
-            vol.superblock_fingerprint()
+            Some(vol.superblock_fingerprint())
         }
-        None => 0,
+        None => crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire), exit_after),
     };
+    let home_write_seq = home.unwrap_or(0);
 
     let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let v0_tsc_off = vcpus
@@ -4053,10 +4046,15 @@ unsafe fn perform_pooled_snapshot_capture(
                     home_write_seq,
                     cap_us,
                 );
-                crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                let should_persist = capture_cfg.is_some_and(|c| c.persist_to_store)
-                    || (flags & SNAP_FLAG_LIVE_SESSION) != 0
-                    || is_base_template;
+                // No later start could prove that such a copy fits the files.
+                let has_proof = home != Some(0);
+                if has_proof {
+                    crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
+                }
+                let should_persist = has_proof
+                    && (capture_cfg.is_some_and(|c| c.persist_to_store)
+                        || (flags & SNAP_FLAG_LIVE_SESSION) != 0
+                        || is_base_template);
                 if should_persist {
                     if let Err(err) = crate::vm_snapshot_store::save_snapshot(
                         &snap,

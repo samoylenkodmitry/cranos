@@ -145,16 +145,20 @@ mod svm_mmio {
     pub use blk::BlkBacking;
     use blk::{BlkDevice, Counters};
 
-    pub struct GuestDiskFile(pub Vec<u8>);
+    /// The data of the image. During a recovery each read fails.
+    pub struct GuestDiskFile(pub Vec<u8>, pub bool);
     impl GuestDiskFile {
         pub fn size(&self) -> u64 {
             self.0.len() as u64
         }
         pub fn is_recovering(&self) -> bool {
-            false
+            self.1
         }
         /// A file can give less than the request asked.
         pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
+            if self.1 {
+                return Err("the controller is in recovery");
+            }
             let len = dst.len().min(700);
             dst[..len].copy_from_slice(&self.0[at as usize..][..len]);
             Ok(len)
@@ -465,6 +469,42 @@ fn a_snapshot_holds_no_running_request() {
 }
 
 #[test]
+fn a_snapshot_waits_for_a_read_of_the_image_during_a_recovery() {
+    let mut file = GuestDiskFile((0..8192).map(|i| (i / 7) as u8).collect(), true);
+    let channel = ApBlkChannel::new();
+    let mut guest = Guest::new(proxy(&channel, 8192));
+    let first = guest.put(READ, 1, 0, 512);
+    let second = guest.put(READ, 2, 4096, 512);
+    guest.notify();
+    // The desktop core does its other work between two turns of this loop.
+    for _ in 0..3 {
+        assert!(!guest.pump(false), "the snapshot starts too early");
+        assert!(!channel.service_once(&mut file));
+    }
+    assert_eq!((guest.answers(), guest.status(first)), (0, 0xFF));
+    file.1 = false;
+    assert!(channel.service_once(&mut file));
+    assert!(guest.pump(false));
+    assert_eq!((guest.answers(), guest.status(first), guest.status(second)), (1, 0, 0xFF));
+    assert!(!channel.has_pending() && !channel.has_reply());
+
+    let (state, ram, sent) = guest.snapshot();
+    let other = ApBlkChannel::new();
+    let mut copy = Guest::new(proxy(&other, 8192));
+    copy.restore(&state, &ram, sent);
+    for (channel, guest) in [(&channel, &mut guest), (&other, &mut copy)] {
+        guest.pump(true);
+        assert!(channel.service_once(&mut file));
+        assert!(guest.pump(true));
+        assert!(!channel.service_once(&mut file));
+        assert_eq!((guest.answers(), guest.status(second)), (2, 0));
+        for (at, sector) in [(0, 1), (4096, 2)] {
+            assert_eq!(guest.data(at, 512), file.0[sector * SECTOR..][..512]);
+        }
+    }
+}
+
+#[test]
 fn a_new_guest_never_gets_the_answer_of_the_old_one() {
     let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
     let mut old = volume(&drive);
@@ -555,7 +595,7 @@ fn an_invalid_request_never_reaches_the_disk() {
 #[test]
 fn a_disk_of_the_guest_cpu_answers_at_once() {
     let image: Vec<u8> = (0..8192).map(|i| (i / 7) as u8).collect();
-    for backing in [BlkBacking::Slice(&image), BlkBacking::File(GuestDiskFile(image.clone()))] {
+    for backing in [BlkBacking::Slice(&image), BlkBacking::File(GuestDiskFile(image.clone(), false))] {
         let mut guest = Guest::new(backing);
         guest.put(READ, 1, 0, 4096);
         guest.notify();
@@ -568,7 +608,7 @@ fn a_disk_of_the_guest_cpu_answers_at_once() {
 fn a_guest_with_one_cpu_waits_for_the_desktop_core() {
     let image: Vec<u8> = (0..8192).map(|i| (i / 7) as u8).collect();
     let channel = ApBlkChannel::new();
-    let mut file = GuestDiskFile(image.clone());
+    let mut file = GuestDiskFile(image.clone(), false);
     std::thread::scope(|scope| {
         scope.spawn(|| while !channel.service_once(&mut file) {});
         let backing = BlkBacking::ApProxy { len: 8192, channel: &channel, waits: true };

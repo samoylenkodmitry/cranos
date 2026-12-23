@@ -944,7 +944,7 @@ fn a_disk_of_windows_without_a_mount_counts_too() {
 
 #[test]
 fn each_closed_disk_says_why() {
-    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true, service_keeps_inside: true };
+    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true, service_keeps_inside: true, linux_sleeps: false };
     assert_eq!(access(open), Access::Write);
     assert_eq!(access(Partition { fs: FsKind::Exfat, ..open }), Access::Write);
     assert_eq!(access(Partition { owner: "host_ro", service_runs: false, ..open }), Access::Later);
@@ -956,6 +956,7 @@ fn each_closed_disk_says_why() {
         (Partition { writable_disk: false, ..open }, "USB and SATA"),
         (Partition { service_keeps_inside: false, ..open }, "older than CranOS"),
         (Partition { rw: false, ..open }, "needs a check"),
+        (Partition { rw: false, linux_sleeps: true, ..open }, "Linux is asleep"),
         (Partition { owner: "legacy_cranvol", ..open }, "as its home"),
         (Partition { owner: "unmounting", ..open }, "ejected"),
         (Partition { owner: "host_ro", ..open }, "did not open"),

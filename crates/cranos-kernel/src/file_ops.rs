@@ -152,6 +152,7 @@ impl Storage for Live {
 fn volumes(sleep: bool) -> Vec<Volume> {
     let ready = bridge::is_service_ready();
     let can_run = ready || crate::svm::is_supported();
+    let linux_sleeps = bridge::LEASES.lock().linux_is_asleep;
     bridge::snapshot_status()
         .partitions
         .into_iter()
@@ -168,6 +169,7 @@ fn volumes(sleep: bool) -> Vec<Volume> {
                     service_runs: ready,
                     service_can_run: can_run,
                     service_keeps_inside: bridge::guests_stay_in_folder(),
+                    linux_sleeps,
                 }),
                 mounted,
                 hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },

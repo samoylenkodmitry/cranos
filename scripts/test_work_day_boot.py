@@ -122,6 +122,7 @@ class Person:
                                          if c["tag"].startswith("files:with:")], 10)
         found = [c for c in rows if program.lower() in c["label"].lower()]
         assert found, (f"{program} is not in the menu", [c["label"] for c in rows])
+        self.steps.picture("the menu Open With")
         self.d.click(self.d.center(found[0]))
 
     # Longer work
@@ -185,10 +186,15 @@ class Person:
         else:
             raise AssertionError(f"the install does not start: {state['error']} {self.said}")
         steps.picture("installing")
+        seen = [None]
         while (state := d.get("/apps/install/status"))["installing"]:
             assert time.monotonic() - began < self.args.timeout, state
             self.message()
             time.sleep(1)
+            if (state["active_install"] or {}).get("stage") not in seen:
+                seen.append(state["active_install"]["stage"])
+                steps.picture(f"stage {seen[-1]}")
+        steps.note(f"stages: {seen}")
         steps.number(f"install of {package}", round(time.monotonic() - began), "s")
         time.sleep(1)
         self.message()
@@ -358,6 +364,7 @@ def day(p, record):
         for entry in filter(None, (second, aur)):
             p.start(entry)
             steps.note(f"messages: {p.said}")
+        steps.picture("two programs")
         p.end_all()
 
     with steps("open a page of the disk in the browser", needs=["install a browser"]):

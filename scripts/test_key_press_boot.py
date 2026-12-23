@@ -24,6 +24,13 @@ def exercise(port, capture):
         found = [c for c in d.controls(clickable=True) if c["tag"].startswith(start)]
         return [c["tag"] for c in sorted(found, key=lambda c: c["y"])]
 
+    def wait(check, message, timeout=15):
+        end = time.monotonic() + timeout
+        while not (value := check()):
+            assert time.monotonic() < end, (message, [c["label"] for c in d.controls()])
+            time.sleep(0.1)
+        return value
+
     def key(code, **held):
         d.post("/input", dict(type="key", code=code, **held))
 
@@ -71,15 +78,25 @@ def exercise(port, capture):
     click_then_press("shortcut:remove:", "keys-shortcuts")
     print("PASS A key does not repeat the last click in a window", flush=True)
 
-    # A text field keeps both keys.
-    d.post("/desktop", dict(action="open", app="chat", x=40, y=30, w=900, h=600))
+    # A text field keeps both keys. Return runs the command, so the field is empty again.
     d.post("/desktop", dict(action="open", app="terminal", x=40, y=30, w=900, h=600))
     d.press(tag="terminal:command")
-    d.post("/input", dict(type="text", text="echo two words\n"))
-    end = time.monotonic() + 15
-    while not any("two words" in c["label"] for c in d.controls()):
-        assert time.monotonic() < end, [c["label"] for c in d.controls()]
-        time.sleep(0.2)
+    d.post("/input", dict(type="text", text="two words\n"))
+    wait(lambda: "Type help" in d.control(tag="terminal:command")["label"], "Return does not run the command")
+    wait(lambda: any("two words" in c["label"] for c in d.controls()), "the command has no Space")
+    # So does the field of a small app. Its window belongs to CranOS, and its content does not.
+    app = """fn App() {
+        let name = remember_text_state("");
+        Column(|| { TextField(name); Text("Name: [" + name.text() + "]"); });
+    }"""
+    reply = d.post("/tool", dict(name="compose_app", args=dict(action="run", name="keys", code=app)))
+    assert reply["ok"], reply
+    label = wait(lambda: [c for c in d.controls() if c["label"] == "Name: []"], "the app does not open")[0]
+    # The field stands above the label.
+    d.post("/input", dict(type="mouse", action="click", x=round(label["x"] + 60), y=round(label["y"] - 14)))
+    d.post("/input", dict(type="text", text="two words"))
+    wait(lambda: any(c["label"] == "Name: [two words]" for c in d.controls()), "the app does not get the Space")
+    d.screen("keys-app")
     print("PASS A text field keeps Return and Space", flush=True)
 
 

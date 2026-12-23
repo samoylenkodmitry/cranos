@@ -1145,6 +1145,10 @@ fn key_reader(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> KeyReader {
             (true, false) => KeyReader::Nobody,
         };
     }
+    // Programs of the person draw in this window. They read their own keys.
+    if s.desktop.is_focused(desktop::AppId::ComposeApp) {
+        return KeyReader::Cranpose;
+    }
     let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
     let reads = match key {
         KeyCode::Tab => input == desktop::InputTarget::EditorBody,

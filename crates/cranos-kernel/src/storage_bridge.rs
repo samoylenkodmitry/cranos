@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::sleeping_linux::{self, ASLEEP};
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
 };
@@ -393,9 +394,29 @@ pub fn release_legacy_range(disk_idx: usize, byte_start: u64, byte_len: u64) {
     LEASES.lock().release_legacy_range(disk_idx, byte_start, byte_len);
 }
 
+fn find_sleeping_linux() -> bool {
+    let mut partitions = Vec::new();
+    for disk in 0..crate::block::disk_count() {
+        let found = crate::block::disk_partitions(disk);
+        if let (Some(info), true) = (crate::block::disk_info(disk), found.is_empty()) {
+            partitions.push((disk, 0, info.total_sectors.saturating_mul(info.sector_size as u64)));
+        }
+        partitions.extend(found.into_iter().map(|(_, start, len)| (disk, start, len)));
+    }
+    sleeping_linux::is_asleep(crate::boot_slots::hibernate_location(), &partitions, |disk, at, bytes| {
+        crate::block::read_bytes(disk, at, bytes).is_ok()
+    })
+}
+
 /// Acquires exclusive single-owner partition leases for a new `storage-service` launch.
 pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
+    let asleep = find_sleeping_linux();
+    let known = core::mem::replace(&mut LEASES.lock().linux_is_asleep, asleep);
+    if asleep && !known {
+        crate::kprintln!("[storage] {ASLEEP}");
+        crate::zygote_bridge::set_notice(String::from(ASLEEP));
+    }
     SERVICE_READY.store(false, Ordering::Release);
     SERVICE_STOPPING.store(false, Ordering::Release);
     EJECT_RECEIVED.store(false, Ordering::Release);
@@ -424,6 +445,14 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
         return None;
     }
     LEASES.lock().active_service_vol(vol_name)
+}
+
+/// Says why the service cannot write to this volume.
+pub fn why_read_only(vol: &str) -> String {
+    if LEASES.lock().linux_is_asleep {
+        return String::from(ASLEEP);
+    }
+    format!("The storage service cannot write to '{vol}'. Eject the disks and try again. An old STORAGE.CPO can be the reason too.")
 }
 
 /// Returns true when the running service follows no link that a guest made.

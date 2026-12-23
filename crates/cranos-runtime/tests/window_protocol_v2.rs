@@ -834,6 +834,18 @@ fn a_full_queue_keeps_the_size_of_each_window() {
     window.answer = (sent >> REQUEST_SHIFT) as u32;
     assert_eq!(window.show(SMALL), None);
     assert_eq!(window.show(OWN), Some(OWN));
+
+    // The program changes its size between the changes of the focus. Each of them names the size.
+    let mut last = SMALL;
+    for step in 0..2 * MAX_POLL_V2_QUEUE as u32 {
+        last = (64 + step % 2, 64);
+        window.show(last);
+        window.push(window.id, FOCUS, step % 2, 0, 0);
+    }
+    let events = window.poll();
+    assert_eq!(events.len(), MAX_POLL_V2_QUEUE);
+    let sizes: Vec<_> = events.iter().filter(|event| event.0 == RESIZE).collect();
+    assert!(matches!(sizes[..], [&(RESIZE, w, h, _)] if (w, h) == last), "{sizes:?}");
 }
 
 #[test]

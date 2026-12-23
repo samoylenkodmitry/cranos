@@ -1056,27 +1056,24 @@ impl WindowSurfaceTableV2 {
         let Some(mut ev) = encode(kind, (a, b), state_flags) else {
             return false;
         };
-        let same = |old: &PollEventV2| {
+        let correction = if kind == FOCUS { win.sizes.correct() } else { None }
+            .and_then(|size| encode(RESIZE, size, win.sizes.flags));
+        let same = |old: &PollEventV2, kind| {
             old.kind() == kind && old.local_win_id() == ev.local_win_id() && old.r8 == ev.r8
         };
-        if kind == MOTION && self.poll_queue.back().is_some_and(same) {
+        if kind == MOTION && self.poll_queue.back().is_some_and(|old| same(old, MOTION)) {
             self.poll_queue.pop_back();
-        } else if kind == RESIZE
-            && let Some(old) = self.poll_queue.iter().position(same)
+        } else if (kind == RESIZE || correction.is_some())
+            && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
             && let Some(old) = self.poll_queue.remove(old)
         {
             // The guest never sees this request, so no answer comes.
             win.sizes.open.retain(|open| u64::from(open.0) != old.r10 >> REQUEST_SHIFT);
         }
-        let mut correction = None;
         if kind == RESIZE {
             self.size_request = self.size_request.wrapping_add(1).max(1);
             win.sizes.ask((a, b), state_flags, self.size_request);
             ev.r10 |= u64::from(self.size_request) << REQUEST_SHIFT;
-        } else if kind == FOCUS
-            && let Some(size) = win.sizes.correct()
-        {
-            correction = encode(RESIZE, size, win.sizes.flags);
         }
         for ev in correction.into_iter().chain([ev]) {
             self.queue_event(ev);

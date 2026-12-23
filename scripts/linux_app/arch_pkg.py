@@ -99,6 +99,7 @@ class DesktopApp(NamedTuple):
     label: str
     argv: list[str]
     types: list[str]
+    icon: str = ""
 
 
 class Member(NamedTuple):
@@ -107,6 +108,7 @@ class Member(NamedTuple):
     argv: list[str]
     x11: bool
     types: list[str] | None
+    icon: str = ""
 
 
 def parse_desktop_entry(text: str, *, allow_terminal: bool = False,
@@ -219,7 +221,7 @@ def discover_desktop_app(
                     types += ";" + entry["MimeType"]
         if parsed.get("Terminal", "").lower() == "true" and terminal_argv:
             argv = [*terminal_argv, *argv]
-        return DesktopApp(label, argv, parse_mime_types(types))
+        return DesktopApp(label, argv, parse_mime_types(types), parsed.get("Icon", ""))
     return None
 
 
@@ -893,7 +895,8 @@ def package_members(listed, *, sysroot: Path, terminal_argv, x11: bool):
             program = program or sanitize_ident(Path(argv[0]).name, fallback="app")
             if any(program == other.program for other in members):
                 raise SystemExit(f"Two packages have a program with the name {program}")
-            members.append(Member(program, argv, x11, found.types if takes_files(argv) else None))
+            types = found.types if takes_files(argv) else None
+            members.append(Member(program, argv, x11, types, found.icon))
         packages[package] = (source, program)
     return members, packages, label
 
@@ -918,7 +921,8 @@ def build_container(args) -> tuple[Path, str]:
             if not (sysroot / resolved[0].lstrip("/")).exists() and not Path(resolved[0]).exists():
                 raise SystemExit(f"Resolved member executable does not exist: {resolved[0]}")
             # The builder of the image wrote this command. It got a file as its last argument before.
-            members.append(Member(prog, resolved, member_x11 or bool(args.x11), []))
+            icon = Path(resolved[0]).name
+            members.append(Member(prog, resolved, member_x11 or bool(args.x11), [], icon))
         program_name = "shared"
         default_label = sanitize_label(" + ".join(m.program for m in members[:3]), fallback="Shared Apps")
     else:
@@ -944,7 +948,8 @@ def build_container(args) -> tuple[Path, str]:
         if not entry_bin.exists():
             raise SystemExit(f"Resolved executable does not exist: {argv[0]}")
         program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
-        members.append(Member(program_name, argv, bool(args.x11), types))
+        icon = discovered.icon if discovered else entry_bin.name
+        members.append(Member(program_name, argv, bool(args.x11), types, icon))
 
     image_name = args.image or sanitize_ident(f"pkg_{args.pkg[0]}", fallback="pkg")
     label = sanitize_label(args.label or default_label)
@@ -1018,6 +1023,7 @@ def build_container(args) -> tuple[Path, str]:
                 img.write(f"apps/{member.program}.x11", "")
             if member.types is not None:
                 img.takes_files(member.program, member.types)
+            img.icon(member.program, member.icon)
         if any("keepassxc" in p.lower() for p in args.pkg) or (tree / "usr/bin/keepassxc-proxy").exists():
             proxy_src = Path("/usr/bin/keepassxc-proxy")
             if proxy_src.is_file() and is_elf_file(proxy_src):

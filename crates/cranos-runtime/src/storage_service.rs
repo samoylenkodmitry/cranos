@@ -330,6 +330,8 @@ pub struct StorageLeaseTable {
     files: Vec<FileClaim>,
     last_file: u64,
     active_generation: u64,
+    /// No partition may change now. See [`crate::sleeping_linux`].
+    pub linux_is_asleep: bool,
 }
 
 impl StorageLeaseTable {
@@ -340,6 +342,7 @@ impl StorageLeaseTable {
             files: Vec::new(),
             last_file: 0,
             active_generation: 0,
+            linux_is_asleep: false,
         }
     }
 
@@ -542,7 +545,7 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw();
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);

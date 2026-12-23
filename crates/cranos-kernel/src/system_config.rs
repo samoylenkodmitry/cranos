@@ -47,6 +47,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     hotkeys_custom: false,
     profiles: Vec::new(),
     apps: Vec::new(),
+    unknown: Vec::new(),
 });
 
 #[derive(Clone, Debug)]
@@ -130,14 +131,15 @@ pub fn restore() {
     match SystemConfig::decode(&raw) {
         Ok(cfg) => {
             kprintln!(
-                "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s), {} boot app(s))",
+                "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s), {} boot app(s), {} unknown key(s))",
                 STORE_PATH,
                 cfg.vr.runtime.as_str(),
                 cfg.vr.stream.refresh_hz,
                 cfg.vr.stream.scale_pct,
                 cfg.vr.floor_offset_mm,
                 cfg.containers.len(),
-                cfg.boot_apps.len()
+                cfg.boot_apps.len(),
+                cfg.unknown.len()
             );
             *CONFIG.lock() = cfg.clone();
             vr_host::sync_from_system_config(&cfg.vr);
@@ -190,7 +192,7 @@ pub fn apply_vr_floor(raw_y: f32) -> f32 {
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
     fat32::write_file_safe(STORE_PATH, &bytes)
-        .map_err(|e| format!("ESP config write failed: {e}"))?;
+        .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
     *CONFIG.lock() = next.clone();
     Ok(next)
 }

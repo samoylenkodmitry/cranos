@@ -261,6 +261,8 @@ Each input event uses the high 16 bits for the kind. The next 24 bits hold A. Th
 
 The host handles window controls. Closing the foreground surface cancels Linux even when the program has stopped polling. The runtime retains the existing guest execution limits.
 
+A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
+
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 
 ## Verification

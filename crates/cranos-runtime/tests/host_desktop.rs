@@ -585,6 +585,7 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
                         pressed,
                         self.popup_grabbing,
                         false,
+                        false,
                         None,
                     ) {
                         TargetedButtonAction::DismissGrabbingPopups => {
@@ -592,6 +593,7 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
                             self.popup_dismissals += 1;
                         }
                         TargetedButtonAction::ConsumeRelease
+                        | TargetedButtonAction::Ignore
                         | TargetedButtonAction::FocusModal(_) => {}
                         TargetedButtonAction::DeliverButton {
                             linux_code,
@@ -702,29 +704,29 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
     let mut modal_gate = GrabDismissGate::new();
     let h_modal = HostWindowId(2002);
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, Some(h_modal)),
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, false, Some(h_modal)),
         TargetedButtonAction::FocusModal(h_modal)
     );
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, Some(h_modal)),
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, false, Some(h_modal)),
         TargetedButtonAction::ConsumeRelease
     );
     assert!(!modal_gate.has_suppressed_buttons());
 
     // Modal closes before release -> matching release is STILL consumed.
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, Some(h_modal)),
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, false, Some(h_modal)),
         TargetedButtonAction::FocusModal(h_modal)
     );
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, None),
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, false, None),
         TargetedButtonAction::ConsumeRelease
     );
     assert!(!modal_gate.has_suppressed_buttons());
 
     // Press delivered BEFORE modal appears -> matching release STILL delivers cleanly!
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, None),
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, false, None),
         TargetedButtonAction::DeliverButton {
             host_id: h_parent,
             linux_code: 272,
@@ -733,7 +735,7 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
         }
     );
     assert_eq!(
-        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, Some(h_modal)),
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, false, Some(h_modal)),
         TargetedButtonAction::DeliverButton {
             host_id: h_parent,
             linux_code: 272,
@@ -741,4 +743,30 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
             focus_target: false,
         }
     );
+}
+
+#[test]
+fn a_late_press_of_a_headset_leaves_a_window_in_the_dock_alone() {
+    use cranos_runtime::focus_contract::{
+        GrabDismissGate, HostWindowId, TargetedButtonAction, decide_targeted_window_button,
+    };
+
+    let window = HostWindowId(2001);
+    let mut gate = GrabDismissGate::new();
+    let mut button = |pressed, menu_open, hidden| {
+        decide_targeted_window_button(&mut gate, window, 0, pressed, menu_open, false, hidden, None)
+    };
+    let delivered = |pressed| TargetedButtonAction::DeliverButton {
+        host_id: window,
+        linux_code: 272,
+        pressed,
+        focus_target: pressed,
+    };
+    // The press also leaves an open menu of another window alone. Its release goes nowhere, also
+    // when the window is back by then.
+    assert_eq!(button(true, true, true), TargetedButtonAction::Ignore);
+    assert_eq!(button(false, true, false), TargetedButtonAction::ConsumeRelease);
+    // The guest gets the release of a press that came before the window went to the dock.
+    assert_eq!(button(true, false, false), delivered(true));
+    assert_eq!(button(false, false, true), delivered(false));
 }

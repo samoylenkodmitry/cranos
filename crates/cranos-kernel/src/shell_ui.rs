@@ -1544,7 +1544,7 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
 pub fn DockArea(rev: u64, handle: UiHandle) {
     let _ = rev;
     let shared = handle.0;
-    let hovered = cranpose::rememberMutableStateOf(|| None::<(String, f32)>);
+    let hovered = cranpose::rememberMutableStateOf(|| None::<String>);
     let (groups, screen, list_open) = {
         let s = shared.borrow();
         let d = &s.desktop;
@@ -1555,6 +1555,7 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
     let width = parts::dock_width(icons, lines);
     let left = libm::roundf((screen.width - width) * 0.5);
     let top = screen.height - DOCK_AREA_H + (DOCK_AREA_H - parts::DOCK_H) * 0.5;
+    let shown = groups.clone();
     let config = WindowConfig::borderless("__dock", width, parts::DOCK_H)
         .with_position(left, top)
         .with_transparent(true)
@@ -1565,28 +1566,26 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
         Modifier::empty().window(config).size_points(width, parts::DOCK_H),
         BoxSpec::default(),
         move || {
-            let sink = HoverSink::new(move |name, center, on| {
-                let same = hovered
-                    .get_non_reactive()
-                    .is_some_and(|(shown, at)| shown == name && at == center);
+            let sink = HoverSink::new(move |tag, on| {
                 if on {
-                    hovered.set(Some((String::from(name), center)));
-                } else if same {
+                    hovered.set(Some(String::from(tag)));
+                } else if hovered.get_non_reactive().is_some_and(|shown| shown == tag) {
                     hovered.set(None);
                 }
             });
-            Dock(groups.clone(), sink);
+            Dock(shown.clone(), sink);
         },
     );
     if !list_open {
-        DockLabel(hovered, left, screen.height - DOCK_AREA_H);
+        DockLabel(hovered, groups, left, screen.height - DOCK_AREA_H);
     }
 }
 
-/// Label over the icon under the pointer. Only this composable reads the hover state.
+/// Label over the icon under the pointer. Only this composable reads the hover state. An icon can
+/// leave the dock or change its name under the pointer, so the label follows the current icons.
 #[composable]
-fn DockLabel(hovered: MutableState<Option<(String, f32)>>, left: f32, top: f32) {
-    let Some((name, center)) = hovered.get() else {
+fn DockLabel(hovered: MutableState<Option<String>>, groups: Vec<Vec<DockItem>>, left: f32, top: f32) {
+    let Some((name, center)) = hovered.get().and_then(|tag| parts::dock_label(&groups, &tag)) else {
         return;
     };
     let (width, height) = parts::hover_label_size(&name);
@@ -1596,7 +1595,7 @@ fn DockLabel(hovered: MutableState<Option<(String, f32)>>, left: f32, top: f32) 
         .with_level(WindowLevel::Overlay)
         .with_focus(WindowFocus::Never);
     Box(
-        Modifier::empty().window(config).size_points(width, height),
+        Modifier::empty().window(config).size_points(width, height).test_tag("dock:label"),
         BoxSpec::default(),
         move || HoverLabel(name.clone()),
     );

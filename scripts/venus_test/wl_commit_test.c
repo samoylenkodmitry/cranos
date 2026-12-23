@@ -42,6 +42,7 @@ static VkResult fake_status(void) {
 static CranosWindowMetaV2 recorded_metas[32];
 static unsigned recorded_meta_count;
 static uint64_t next_test_host_token = 700;
+static int old_desktop;
 
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
@@ -51,7 +52,7 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
             recorded_metas[recorded_meta_count++] = *m;
         if (m->op == CRANOS_META_OP_MAP)
             return next_test_host_token++;
-        return 0;
+        return old_desktop && m->op > CRANOS_META_OP_ACK_CONFIGURE ? UINT64_MAX : 0;
     }
     return 0;
 }
@@ -724,6 +725,76 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     srv.hypercall = prev_hc;
 }
 
+/* Reads one configure event of `top` and returns its states as bits. */
+static uint32_t configured(struct wl_resource *top) {
+    uint32_t msg[64], states = 0;
+    wl_client_flush(client);
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) >= 20);
+    assert(msg[0] == wl_resource_get_id(top) && (msg[1] & 0xffff) == XDG_TOPLEVEL_CONFIGURE);
+    for (uint32_t i = 0; i < msg[4] / 4; ++i)
+        states |= 1U << msg[5 + i];
+    return states;
+}
+
+static void check_v2_title_bar_buttons(void) {
+    const uint32_t active = 1U << XDG_TOPLEVEL_STATE_ACTIVATED;
+    const uint32_t maximized = 1U << XDG_TOPLEVEL_STATE_MAXIMIZED;
+    const uint64_t focus = 6ULL << 48;
+    const uint64_t resize = (5ULL << 48) | (960ULL << 24) | 640ULL;
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    srv.wm_v2 = srv.hypercall = 1;
+    recorded_meta_count = 0;
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
+    struct wl_resource *top = s->xdg_toplevel;
+
+    // A program can restore its maximized state before its first frame. The request waits for
+    // the window. There is no window to hide yet.
+    toplevel_impl.set_minimized(client, top);
+    toplevel_impl.set_maximized(client, top);
+    assert(!recorded_meta_count);
+    assert(wm_v2_ensure_mapped(s));
+    assert(recorded_meta_count == 2 && recorded_metas[0].op == CRANOS_META_OP_MAP);
+    assert(recorded_metas[1].op == CRANOS_META_OP_SET_MAXIMIZED &&
+           recorded_metas[1].configure_serial == 1 && recorded_metas[1].host_token == s->host_token);
+    drain_wire();
+
+    // An older desktop rejects the requests. The program gets an answer from it too.
+    for (old_desktop = 1; old_desktop >= 0; --old_desktop) {
+        recorded_meta_count = 0;
+        toplevel_impl.set_maximized(client, top);
+        assert(configured(top) == 0);
+        toplevel_impl.set_minimized(client, top);
+        assert(recorded_meta_count == 2 && s->v2_mapped);
+        assert(recorded_metas[1].op == CRANOS_META_OP_MINIMIZE &&
+               recorded_metas[1].local_win_id == s->local_win_id &&
+               recorded_metas[1].host_token == s->host_token);
+    }
+    old_desktop = 0;
+
+    // The desktop answers with a size. The states stay correct through the dock and back.
+    wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | CRANOS_STATE_MAXIMIZED);
+    assert(configured(top) == (active | maximized) && s->target_w == 960);
+    wm_v2_dispatch_event(&srv, focus, s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == maximized && !srv.focused_surface);
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == (active | maximized) && srv.focused_surface == s);
+
+    recorded_meta_count = 0;
+    toplevel_impl.unset_maximized(client, top);
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_SET_MAXIMIZED &&
+           recorded_metas[0].configure_serial == 0);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000, CRANOS_STATE_ACTIVATED);
+    assert(configured(top) == active && !s->wants_maximized);
+
+    wl_resource_destroy(top);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+}
+
 int main(void) {
     check_output_retirement();
     check_readback();
@@ -843,6 +914,7 @@ int main(void) {
 
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
+    check_v2_title_bar_buttons();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

@@ -1484,6 +1484,28 @@ impl SnapshotStoreIndex {
             None
         }
     }
+
+    /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
+    /// place. The caller must not write there before this index is on the disk. A request that can
+    /// never fit removes only the entry of `key`, because it is older than the request.
+    pub fn make_room(&mut self, capacity_bytes: u64, need_bytes: u64, key: &str) -> Option<u64> {
+        self.slots.retain(|s| s.app_key != key);
+        Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
+        self.slots.sort_by_key(|s| s.generation);
+        loop {
+            let place = self.find_free_region(capacity_bytes, need_bytes, None);
+            if place.is_some() && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
+                return place;
+            }
+            self.slots.remove(0);
+        }
+    }
+
+    /// Adds the entry of a finished copy as the newest one.
+    pub fn add(&mut self, mut slot: SnapshotStoreSlot) {
+        slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        self.slots.push(slot);
+    }
 }
 
 /// Encodes a [`SnapshotStoreIndex`] into a fixed 4096-byte `CRANIDX1` sector with SHA-256.

@@ -76,6 +76,7 @@ mod nvgpu_ui_kernels;
 mod nvme;
 mod openai;
 mod pal;
+mod pass_time;
 mod pci;
 mod pci_passthrough;
 mod persist;
@@ -2526,6 +2527,7 @@ fn kernel_main(
     let mut net_tasks = net_tasks::NetTasks::new();
 
     loop {
+        pass_time::mark();
         let mut input_triggered_render = false;
         ps2::poll();
         xhci::poll();
@@ -2601,6 +2603,8 @@ fn kernel_main(
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
         }
+        // The copies of closed programs go to the disk in short steps.
+        let saving = vm_snapshot_store::save::step();
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {
@@ -7069,6 +7073,7 @@ fn kernel_main(
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()
+            && !saving
             && !nvme::background::ready_before_idle()
         {
             smp::idle_wait_tick();

@@ -131,8 +131,8 @@ sequenceDiagram
     H->>G: HC_SNAPSHOT_POLL returns 2 (hibernate)
     G->>G: SIGSTOP app -> SIGKILL gpu-process -> SIGUSR1 wl_headless -> unbind virtio_gpu -> sync()
     G->>H: VMMCALL(HC_SNAPSHOT_READY, cookie_gva, LIVE_SESSION|EXIT)
-    H->>H: Quiesce all vCPUs (defer if VMCB_EVENTINJ armed), copy + 16c SHA-256 populated 2 MiB chunks
-    H->>S: Write CRANDSK2 payloads (no per-write flush) -> NVMe flush -> flip A/B CRANIDX1 bank
+    H->>H: Quiesce all vCPUs (defer if VMCB_EVENTINJ armed), the snapshot takes over the populated 2 MiB chunks
+    H-->>S: In steps of the main loop: remove the old entry, SHA-256 and write each chunk, flush, flip A/B CRANIDX1 bank
 
     Note over U,G: Instant Restore — 60.8 ms warm / 64.7 ms post-reboot first click
     U->>H: Click app in Launcher
@@ -147,6 +147,11 @@ sequenceDiagram
   - The `CRANSNP1` v4 manifest records the guest image size and the SHA-256 digest of its 1 KiB ext4 superblock. Each image build creates a filesystem UUID. The digest also covers the write time. Image builders must issue a new UUID when replacing content outside the filesystem.
   - The host checks the container key and image identity before any base or application restore. It also checks guest memory, vCPU count and the home volume fingerprint. A mismatch or an unreadable image identity forces a cold launch. The decoder still accepts v1 through v3 manifests. Installed guests cold start once because those manifests lack an image fingerprint. The slot index and home volume formats stay unchanged.
   - **`CRANDSK2` + `CRANIDX1` persistent store**: Raw verified non-sparse NVMe extents inside `vol0:/cranos/snapshots.img` with alternating power-loss-atomic A/B SHA-256 index banks, zero-copy `nvme::read_bytes_phys`, 16-core SHA-256 verification, and incremental post-boot background prefetch (`8 MiB`/tick).
+- **Memory of a closed program**: The guest never runs again after a close, so its snapshot takes over its 2 MiB blocks. No copy happens in the RAM. A block can belong to several snapshots after a restore. [`FramePool`](../crates/cranos-runtime/src/frame_pool.rs) counts them. A guest with a passed-through device and a snapshot of a running guest still need a copy.
+  - The way to the disk is a [job](../crates/cranos-kernel/src/vm_snapshot_store/save.rs) of the main loop. A step hashes at most 512 KiB and gives it to the drive. The index names a copy only after the flush of all its chunks. A power cut or a failed write thus leaves no half copy. The load checks each hash.
+  - A start of the program uses the copy in the RAM and ends the job. `GET /vm/snapshots` lists the running jobs in `saving`. The list `only_in_ram` has the closed programs that a restart starts new, for example without a `snapshots.img`.
+  - A start of another program can need the memory of a copy. A copy on the disk then leaves the RAM. The start waits up to 5 seconds for the last part of an unfinished copy. After that the copy is lost, and the desktop names the program.
+  - `GET /desktop/pause` returns the longest time between two passes of the main loop since the last call. The [boot test](../scripts/test_close_copy_boot.py) uses it as a limit for a close.
 - **Hardware correctness invariants**:
   - `VMCB_EXITINTINFO` (`0x088`) is re-injected into `VMCB_EVENTINJ` whenever a CoW write `VMEXIT_NPF` interrupts event delivery onto a read-only kernel stack (AMD APM §15.20).
   - Every guest-RAM-writing hypercall (`HC_NET_RECV`, `HC_VFS_RO`, `HC_OPEN_INBOX_*`, `HC_CLIPBOARD_GET`, `HC_ZYGOTE_RECV`) privatizes CoW chunks before DMA/host writes.

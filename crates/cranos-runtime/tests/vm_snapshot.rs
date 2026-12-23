@@ -517,3 +517,49 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         assert!(mounted_group.encode_for_version(unsupported).is_err());
     }
 }
+
+#[test]
+fn a_new_copy_takes_the_place_of_the_oldest_ones() {
+    use cranos_runtime::vm_snapshot::{MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot};
+    const MIB: u64 = 1 << 20;
+    let slot = |key: &str, offset, byte_len| SnapshotStoreSlot {
+        app_key: key.into(),
+        offset,
+        byte_len,
+        ..Default::default()
+    };
+    let keys = |index: &SnapshotStoreIndex| {
+        index.slots.iter().map(|s| s.app_key.clone()).collect::<Vec<_>>()
+    };
+    let mut index = SnapshotStoreIndex::default();
+    for (key, offset) in [("a", 2), ("b", 12), ("c", 22)] {
+        index.add(slot(key, offset * MIB, 9 * MIB + 1));
+    }
+    // The generations count upwards from the oldest entry.
+    assert_eq!(index.slots.iter().map(|s| s.generation).collect::<Vec<_>>(), [1, 2, 3]);
+
+    // The older copy of the same program goes first. Its place is enough.
+    let mut same = index.clone();
+    assert_eq!(same.make_room(32 * MIB, 10 * MIB, "b"), Some(12 * MIB));
+    assert_eq!(keys(&same), ["a", "c"]);
+    // Another program needs the place of the oldest one.
+    let mut other = index.clone();
+    assert_eq!(other.make_room(32 * MIB, 10 * MIB, "d"), Some(2 * MIB));
+    assert_eq!(keys(&other), ["b", "c"]);
+    // A large copy needs two places side by side.
+    let mut large = index.clone();
+    assert_eq!(large.make_room(32 * MIB, 20 * MIB, "d"), Some(2 * MIB));
+    assert_eq!(keys(&large), ["c"]);
+    // A copy that never fits keeps the other programs.
+    let mut never = index.clone();
+    assert_eq!(never.make_room(32 * MIB, 40 * MIB, "b"), None);
+    assert_eq!(keys(&never), ["a", "c"]);
+    // The index has a limited number of entries.
+    let mut full = SnapshotStoreIndex::default();
+    for i in 0..MAX_SNAPSHOT_STORE_SLOTS as u64 {
+        full.add(slot(&i.to_string(), (2 + 2 * i) * MIB, MIB));
+    }
+    assert!(full.make_room(1 << 40, MIB, "new").is_some());
+    assert_eq!(full.slots.len(), MAX_SNAPSHOT_STORE_SLOTS - 1);
+    assert!(!keys(&full).contains(&"0".to_string()));
+}

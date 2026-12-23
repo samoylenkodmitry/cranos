@@ -4424,6 +4424,9 @@ impl NetStack {
                 Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "GET" && path_base == "/desktop/pause" {
+            let body = format!("{{\"longest_us\":{}}}\n", crate::pass_time::take_longest_us());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/snapshots" {
             let body = format!("{}\n", crate::vm_snapshot_host::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

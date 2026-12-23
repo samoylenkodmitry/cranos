@@ -189,6 +189,11 @@ def first_boot(session, limit, store):
 
 
 def second_boot(session, limit, report):
+    session.longest_ms()
+    wait_for("memory of the program", lambda: "prefetched" in session.text(), 60)
+    pause = session.longest_ms()
+    print(f"PASS the memory came from the disk after the boot, longest pause {pause:.1f} ms", flush=True)
+    assert pause < limit, f"the desktop stood still for {pause:.0f} ms"
     surface, again = session.start("first")
     report = same(again, report)
     print("PASS the program goes on after a restart", flush=True)

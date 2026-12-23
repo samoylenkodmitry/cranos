@@ -339,7 +339,7 @@ fn begin_slot_load(
 }
 
 /// Incrementally warms persisted snapshots from `vol0:/cranos/snapshots.img` into `FramePool`
-/// after boot in small slices (~8 MiB / ~2.5 ms per idle tick) so even the first app click
+/// after boot. An idle tick reads 8 MiB and checks their hashes, so even the first app click
 /// after a cold power-off reboot hits RAM CoW restore (`<40–80 ms`) with zero boot delay.
 pub fn step_prefetch() -> Option<String> {
     if PREFETCH_DONE.load(Ordering::Acquire) {
@@ -399,6 +399,13 @@ pub fn step_prefetch() -> Option<String> {
                     return None;
                 }
             }
+            drop(store_guard);
+            let new = state.next_chunk..end;
+            if !verify_chunks_sha256(&hdr.manifest.chunks[new.clone()], &state.chunk_frames[new]) {
+                crate::kprintln!("[vm-snapshot-store] prefetch SHA-256 mismatch for '{}'", state.app_key);
+                *pf_guard = None;
+                return None;
+            }
             state.next_chunk = end;
             if state.next_chunk >= state.chunk_frames.len() {
                 completed = pf_guard.take();
@@ -407,15 +414,6 @@ pub fn step_prefetch() -> Option<String> {
     }
     if let Some(mut state) = completed {
         let hdr = state.hdr.take()?;
-        let t_hash0 = crate::cpu::now_nanos();
-        if !verify_chunks_sha256(&hdr.manifest.chunks, &state.chunk_frames) {
-            crate::kprintln!(
-                "[vm-snapshot-store] prefetch SHA-256 mismatch for '{}'",
-                state.app_key
-            );
-            return None;
-        }
-        let hash_us = crate::cpu::now_nanos().saturating_sub(t_hash0) / 1_000;
         let total_ms = crate::cpu::now_nanos().saturating_sub(state.started_ns) / 1_000_000;
         let chunks = state.chunk_frames.len();
         let vcpus = hdr.manifest.vcpus.len();
@@ -436,13 +434,12 @@ pub fn step_prefetch() -> Option<String> {
         ));
         crate::vm_snapshot_host::insert_snapshot(snap);
         crate::kprintln!(
-            "[vm-snapshot-store] prefetched '{}' ({} chunks = {} MiB, vcpus={}) in {} ms (sha256={} us)",
+            "[vm-snapshot-store] prefetched '{}' ({} chunks = {} MiB, vcpus={}) in {} ms",
             app_key,
             chunks,
             chunks * 2,
             vcpus,
             total_ms,
-            hash_us,
         );
         return Some(app_key);
     }

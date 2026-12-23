@@ -1273,7 +1273,7 @@ impl TerminalUiState {
     }
 }
 
-/// Date and time of the menu bar, as in `Wed 23 Dec   08:00 UTC`.
+/// Date and time of the menu bar, as in `Wed Dec 23   08:00 UTC`.
 pub fn format_clock_utc() -> String {
     let r = crate::power::rtc_utc();
     let time = alloc::format!("{:02}:{:02} UTC", r.hour, r.minute);

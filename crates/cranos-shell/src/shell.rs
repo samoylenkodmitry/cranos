@@ -370,7 +370,7 @@ pub fn GridIcon(tag: String, icon: AppIcon, name: String, running: bool, selecte
     );
 }
 
-/// Date of the menu bar, as in `Wed 23 Dec`. A clock without a valid date gives `None`.
+/// Date of the menu bar, as in `Wed Dec 23`. A clock without a valid date gives `None`.
 pub fn date_text(year: u16, month: u8, day: u8) -> Option<String> {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -383,7 +383,7 @@ pub fn date_text(year: u16, month: u8, day: u8) -> Option<String> {
     }
     let y = u32::from(year) - u32::from(month < 3);
     let weekday = (y + y / 4 - y / 100 + y / 400 + SHIFT[index] + u32::from(day)) % 7;
-    Some(format!("{} {day} {name}", DAYS[weekday as usize]))
+    Some(format!("{} {name} {day}", DAYS[weekday as usize]))
 }
 
 #[cfg(test)]
@@ -393,8 +393,8 @@ mod tests {
     #[test]
     fn date_has_the_right_weekday() {
         for (date, text) in [
-            ((2026, 12, 23), "Wed 23 Dec"), ((2024, 2, 29), "Thu 29 Feb"), ((2024, 3, 1), "Fri 1 Mar"),
-            ((2000, 1, 1), "Sat 1 Jan"), ((2100, 3, 1), "Mon 1 Mar"),
+            ((2026, 12, 23), "Wed Dec 23"), ((2024, 2, 29), "Thu Feb 29"), ((2024, 3, 1), "Fri Mar 1"),
+            ((2000, 1, 1), "Sat Jan 1"), ((2100, 3, 1), "Mon Mar 1"),
         ] {
             assert_eq!(date_text(date.0, date.1, date.2).as_deref(), Some(text));
         }

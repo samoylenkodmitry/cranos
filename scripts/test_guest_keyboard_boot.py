@@ -160,7 +160,10 @@ def main():
         monitor = tmp / "monitor"
 
         def run(name, server, bridge, check):
-            image, esp, disk = tmp / f"{name}.img", tmp / f"{name}-esp.img", tmp / f"{name}-disk.img"
+            folder = tmp / name
+            folder.mkdir()
+            # The disk keeps the name of the image. The program looks for this name.
+            image, esp, disk = folder / "desktop.img", folder / "esp.img", folder / "disk.img"
             shutil.copyfile(args.bundle / "desktop.img", image)
             add_files(image, {
                 "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server,
@@ -169,7 +172,7 @@ def main():
             })
             build_image(str(args.efi), str(esp), None,
                         extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
-            build_gpt_ext4_disk(str(image), str(disk), str(tmp / f"{name}-root"), kernel=str(args.kernel))
+            build_gpt_ext4_disk(str(image), str(disk), str(folder / "root"), kernel=str(args.kernel))
             probe(tmp, esp, model_disk=disk, extra_devices=("-qmp", f"unix:{monitor},server=on,wait=off"),
                   exercise=lambda port: check(Guest(port, args.capture, monitor)))
 

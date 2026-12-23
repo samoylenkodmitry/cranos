@@ -135,7 +135,7 @@ def exercise_desktop(client, log_path, capture):
     assert state["launcher"] and not state["launcher_query"], state
     key("Escape")
     assert not d.get("/desktop")["launcher"]
-    key("Space", alt=True)
+    key(" ", alt=True)
     assert d.get("/desktop")["launcher"]
     d.post("/input", dict(type="text", text="no such program"))
     assert rows() == ["launcher:web", "launcher:files"], rows()

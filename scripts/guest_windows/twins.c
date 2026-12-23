@@ -40,7 +40,7 @@ struct twin {
     struct xdg_dialog_v1 *dialog;
     uint32_t color;
     int keys, presses, releases, drawn;
-    int width, height, active, maximized;
+    int width, height, active, maximized, fullscreen;
 };
 
 static struct wl_display *display;
@@ -70,8 +70,8 @@ static void show_counts(struct twin *t) {
     if (typing)
         snprintf(title, sizeof title, "Typed %s", text);
     else if (own_bar || slow)
-        snprintf(title, sizeof title, "Own keys %d active %d maximized %d size %dx%d", t->keys,
-                 t->active, t->maximized, t->width, t->height);
+        snprintf(title, sizeof title, "Own keys %d active %d maximized %d size %dx%d%s", t->keys,
+                 t->active, t->maximized, t->width, t->height, t->fullscreen ? " full" : "");
     else
         snprintf(title, sizeof title, "Twin keys %d presses %d releases %d", t->keys, t->presses,
                  t->releases);
@@ -133,11 +133,12 @@ static void top_configure(void *data, struct xdg_toplevel *top, int32_t w, int32
         t->width = w;
         t->height = h;
     }
-    t->active = t->maximized = 0;
+    t->active = t->maximized = t->fullscreen = 0;
     uint32_t *state;
     wl_array_for_each(state, states) {
         t->active |= *state == XDG_TOPLEVEL_STATE_ACTIVATED;
         t->maximized |= *state == XDG_TOPLEVEL_STATE_MAXIMIZED;
+        t->fullscreen |= *state == XDG_TOPLEVEL_STATE_FULLSCREEN;
     }
 }
 static void top_close(void *data, struct xdg_toplevel *top) {
@@ -262,6 +263,13 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
     if (own_bar && code == KEY_D && !twins[1].surface) {
         twins[1].color = 0xff2e9e6bu;
         open_window(&twins[1], keyboard_twin);
+        return;
+    }
+    if ((own_bar || slow) && code == KEY_F) {
+        if (keyboard_twin->fullscreen)
+            xdg_toplevel_unset_fullscreen(keyboard_twin->toplevel);
+        else
+            xdg_toplevel_set_fullscreen(keyboard_twin->toplevel, NULL);
         return;
     }
     if ((own_bar || slow) && code == KEY_G) {

@@ -587,7 +587,12 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             };
             let place = format!("disk {}, partition {}", p.disk + 1, p.part);
             let detail = if p.esp { place } else { format!("{place}, {}", p.fs) };
-            rows.row(volume_name(&p.vol), format!("{}, {detail}", gigabytes(p.mib as u64)), move || Badge(state.into(), color));
+            // The sidebar of Files numbers the volumes in the same way.
+            let kind = volume_name(&p.vol);
+            let alone = service.partitions.iter().filter(|other| volume_name(&other.vol) == kind).count() == 1;
+            let number = p.vol.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<usize>().ok().filter(|_| !alone);
+            let name = number.map_or_else(|| kind.into(), |number| format!("{kind} {}", number + 1));
+            rows.row(name, format!("{}, {detail}", gigabytes(p.mib as u64)), move || Badge(state.into(), color));
         }
     });
 

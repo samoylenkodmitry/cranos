@@ -355,10 +355,10 @@ fn policy_clamps_explicit_vs_trial_and_preserves_explicit_on_promotion() {
 
 #[test]
 fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
-    use core::mem::{align_of, offset_of, size_of};
+    use core::mem::{align_of, offset_of};
     use cranos_boot_info::{
         BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, PixelFormat,
-        slots::{BootInfoV2, BootUpdate},
+        slots::{BootInfoV2, BootUpdate, HibernateLocation},
     };
 
     // Zero (legacy loaders), unknown tags, and out-of-range payloads all decode to 0.
@@ -372,13 +372,12 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
     assert_eq!(decode_trial_watchdog_word(encode_trial_watchdog_word(120)), 120);
     assert_eq!(decode_trial_watchdog_word(encode_trial_watchdog_word(999)), 600);
 
-    // BootInfoV2 keeps its exact pre-extension size (prefix + BootUpdate + 16-byte esp_guid).
-    let expected_end = offset_of!(BootInfoV2, esp_guid) + 16;
-    let align = align_of::<BootInfoV2>();
-    let expected_size = (expected_end + align - 1) & !(align - 1);
-    assert_eq!(size_of::<BootInfoV2>(), expected_size);
+    // The first version of BootInfoV2 ended after the 16 bytes of esp_guid. A later field stands
+    // behind it and has a mark, because an older loader does not write it.
+    let first_size = (offset_of!(BootInfoV2, esp_guid) + 16).next_multiple_of(align_of::<BootInfoV2>());
+    assert_eq!(offset_of!(BootInfoV2, hibernate_location), first_size);
 
-    // Simulate an older TIMING_V2 loader that leaves bytes past BootInfoV2 uninitialized (0xDD)
+    // Simulate an older TIMING_V2 loader that leaves bytes past esp_guid uninitialized (0xDD)
     // and writes 0 to the retired model_load_ms / trial_watchdog_tagged slot.
     #[repr(C, align(4096))]
     struct AlignedPage([u8; 4096]);
@@ -429,9 +428,11 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
         },
         update: BootUpdate::trial(1, [0x42; 32], b"tries=1\n"),
         esp_guid: [0x11; 16],
+        hibernate_location: HibernateLocation::NONE,
     };
     let ptr = page.0.as_mut_ptr() as *mut BootInfoV2;
     unsafe { ptr.write(old_v2) };
+    page.0[first_size..].fill(0xDD);
     let read_back = unsafe { &*(page.0.as_ptr() as *const BootInfoV2) };
     assert_eq!(decode_trial_watchdog_word(read_back.prefix.trial_watchdog_tagged), 0);
     let policy = WatchdogPolicy::new(
@@ -440,6 +441,5 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
         read_back.update.trial_boot != 0,
     );
     assert_eq!(policy.effective_secs(), 120);
-    // Tail bytes after BootInfoV2 remain untouched poison (never read or required).
-    assert!(page.0[size_of::<BootInfoV2>()..].iter().all(|&b| b == 0xDD));
+    assert_eq!(read_back.hibernate_location.text(), None);
 }

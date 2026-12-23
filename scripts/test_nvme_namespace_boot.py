@@ -3,11 +3,15 @@
 
 The controller stays on the bus. Private files must reject another volume behind the same
 namespace number. test_disk_faults_boot.py covers faults of the controller.
+QEMU can remove a namespace since version 11. Exit code 77 reports an older version.
 """
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import socket
+import subprocess
+import sys
 import tempfile
 
 from make_data_volume import create
@@ -62,6 +66,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--app", required=True, type=Path)
+    args = parser.parse_args()
+    version = subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0]
+    if int(re.search(r"version (\d+)", version)[1]) < 11:
+        print(f"SKIP {version} cannot remove a namespace")
+        sys.exit(77)
     with tempfile.TemporaryDirectory() as directory:
-        run(parser.parse_args(), Path(directory))
+        run(args, Path(directory))
     print("PASS live namespace removal, rejected replacement and recovery")

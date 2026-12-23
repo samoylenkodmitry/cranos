@@ -870,6 +870,7 @@ static void prewarm_file_sync(const char *path, uint8_t *buf, size_t buf_sz, siz
 
 static void prewarm_base_runtime(void) {
     static const char *const paths[] = {
+        "/mnt/cranos_init",
         "/mnt/launch.sh",
         "/mnt/session.sh",
         "/mnt/vfs_ro",
@@ -1025,6 +1026,10 @@ static int run_base_template(void) {
 
     setenv("CRANOS_SKIP_BASE_INIT", "1", 1);
     setenv("CRANOS_XRGB", "1", 1);
+    if (access("/mnt/cranos_init", X_OK) == 0 && access("/mnt/etc/cran-init-v1", F_OK) == 0) {
+        execl("/mnt/cranos_init", "/mnt/cranos_init", prog, (char *)NULL);
+        perror("cranos_snap_wait base exec /mnt/cranos_init");
+    }
     execl("/usr/bin/bash", "/usr/bin/bash", "/mnt/launch.sh", prog, (char *)NULL);
     perror("cranos_snap_wait base exec /mnt/launch.sh");
     return 127;

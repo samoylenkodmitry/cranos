@@ -17,6 +17,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::process::is_device_range;
+
 use crate::cpu;
 use crate::fb;
 use crate::input::{self, InputEvent, KeyCode};
@@ -657,7 +659,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         0
     };
     let bar0 = (hi << 32) | ((lo & !0xF) as u64);
-    if bar0 == 0 || bar0 >= (512u64 << 30) {
+    if !is_device_range(bar0, 64 * 1024) {
         return None;
     }
 

@@ -337,13 +337,19 @@ pub(crate) unsafe fn inject_user_page_fault(vmcb_pa: u64, fault: PageFault) -> b
     true
 }
 
-pub(crate) unsafe fn handle_vfs_ro_hypercall(
+pub(crate) struct DecodedVfsHypercall {
+    pub(crate) max_payload: usize,
+    pub(crate) reply_magic: u32,
+    pub(crate) decoded: Result<(u32, cranos_runtime::vfs_bridge::Vfs2Request), i16>,
+}
+
+pub(crate) unsafe fn decode_vfs_ro_hypercall(
     id: cranos_runtime::surface::Binding,
     mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     len: usize,
-) -> Option<u64> {
+) -> Option<DecodedVfsHypercall> {
     if !crate::vfs_ro::is_authorized(id) {
         return None;
     }
@@ -399,26 +405,32 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
     } else {
         Err(cranos_runtime::vfs_bridge::STATUS_EINVAL)
     };
+    Some(DecodedVfsHypercall {
+        max_payload,
+        reply_magic,
+        decoded,
+    })
+}
 
-    let (out_magic, op, status, arg0, arg1, aux0, aux1, payload) = match decoded {
-        Ok((m, req)) => {
-            let (op, status, arg0, arg1, aux0, aux1, payload) =
-                crate::vfs_ro::handle_rpc_v2(id, req, max_payload);
-            (m, op, status, arg0, arg1, aux0, aux1, payload)
-        }
-        Err(status) => (reply_magic, 0, status, 0, 0, 0, 0, alloc::vec::Vec::new()),
-    };
-    let take = payload.len().min(max_payload);
+pub(crate) unsafe fn write_vfs_ro_reply(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    max_payload: usize,
+    out_magic: u32,
+    reply: &crate::vfs_ro::VfsReply,
+) -> Option<u64> {
+    let take = reply.payload.len().min(max_payload);
     let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
         cranos_runtime::vfs_bridge::VfsReplyHeader {
             magic: out_magic,
-            op,
-            status,
-            arg0,
-            arg1,
+            op: reply.op,
+            status: reply.status,
+            arg0: reply.arg0,
+            arg1: reply.arg1,
             payload_len: take,
-            aux0,
-            aux1,
+            aux0: reply.aux0,
+            aux1: reply.aux1,
         },
     );
     unsafe {
@@ -428,11 +440,41 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
                 mem,
                 cr3,
                 gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
-                &payload[..take],
+                &reply.payload[..take],
             )?;
         }
     }
     Some(0)
+}
+
+pub(crate) unsafe fn handle_vfs_ro_hypercall(
+    id: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    let DecodedVfsHypercall {
+        max_payload,
+        reply_magic,
+        decoded,
+    } = unsafe { decode_vfs_ro_hypercall(id, mem, cr3, gva, len)? };
+    let (out_magic, reply) = match decoded {
+        Ok((m, req)) => (m, crate::vfs_ro::handle_rpc_v2(id, req, max_payload)),
+        Err(status) => (
+            reply_magic,
+            crate::vfs_ro::VfsReply {
+                op: 0,
+                status,
+                arg0: 0,
+                arg1: 0,
+                aux0: 0,
+                aux1: 0,
+                payload: alloc::vec::Vec::new(),
+            },
+        ),
+    };
+    unsafe { write_vfs_ro_reply(mem, cr3, gva, max_payload, out_magic, &reply) }
 }
 
 pub(crate) unsafe fn handle_storage_svc_hello(
@@ -5448,7 +5490,7 @@ pub async fn run_installed_with_handoff(
             && crate::storage_bridge::active_service_vol(&vol).is_some_and(|(_, rw)| rw)
         {
             let svc_path = format!("/{vol}{rel}");
-            let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path);
+            let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await;
         }
     }
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
@@ -5465,7 +5507,7 @@ pub async fn run_installed_with_handoff(
             ));
         };
         let svc_path = format!("/{vol}{rel}");
-        crate::storage_bridge::ensure_dir_all(&vol, &svc_path)?;
+        crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await?;
         Some(parsed)
     } else {
         None
@@ -6020,9 +6062,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     };
     let total_aps = crate::svm_smp::shared_pool_capacity_aps();
     let target_svc_vcpus = cranos_runtime::mp_table::gpu_service_vcpu_count(total_aps);
-    if target_svc_vcpus >= 1 {
-        crate::svm_smp::reclaim_pool_aps_for_dedicated(target_svc_vcpus);
-    }
+    let _dedicated_claim = if target_svc_vcpus >= 1 {
+        Some(crate::svm_smp::reclaim_pool_aps_for_dedicated(target_svc_vcpus).await)
+    } else {
+        None
+    };
     let svc_smp_handles: Vec<crate::smp::ApHandle> = if target_svc_vcpus >= 2
         && crate::svm_smp::try_acquire_smp_slot_for(crate::svm_smp::SmpSlot::GpuService)
     {
@@ -6052,6 +6096,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     } else {
         Vec::new()
     };
+    drop(_dedicated_claim);
     let use_smp = svc_smp_handles.len() >= 2;
     let mp_tables = if use_smp {
         let leaf1 = ring0::cpuid_read(1, 0);
@@ -6320,11 +6365,15 @@ async fn workspace_job_ex(
     // `MAX_SMP_APP_SLOTS` concurrent containers; Direct-GPU containers reserve pinned APs for
     // physical RTX MSI routing (reclaiming from the pool if needed).
     let direct_gpu = direct_gpu_hw.is_some();
+    let _dedicated_claim = if requested_vcpus >= 2 && direct_gpu {
+        Some(crate::svm_smp::reclaim_pool_aps_for_dedicated(requested_vcpus as usize).await)
+    } else {
+        None
+    };
     let smp_reservation: Option<crate::svm_smp::SmpVcpuReservation> = if requested_vcpus >= 2
         && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
     {
         if direct_gpu {
-            crate::svm_smp::reclaim_pool_aps_for_dedicated(requested_vcpus as usize);
             let avail = crate::smp::available_dedicated_aps();
             let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
             let mut handles = Vec::new();
@@ -6374,6 +6423,7 @@ async fn workspace_job_ex(
     } else {
         None
     };
+    drop(_dedicated_claim);
     let use_smp = smp_reservation.is_some();
     let (blk_ro, smp_vcpus) = if let Some(reservation) = smp_reservation {
         let crate::svm_smp::SmpSlot::App(slot_idx) = reservation.slot() else {

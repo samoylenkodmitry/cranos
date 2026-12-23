@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Take the request buffer of the storage guest away, then end the guest inside a request.
+"""Take the request buffer of the storage guest away, end the guest inside a request, cut the power.
 
 Linux can move a page of the buffer while the storage program is in a hypercall. The first boot does
 that for every page of every frame. The second boot stops the guest while CranOS waits for a reply.
+The third boot uses a disk with a write cache. The disk loses the cache after CranOS reports a clean
+stop. In the fourth boot the disk reports an error for each flush.
 
 The host needs KVM with nested AMD SVM and a C compiler with a static libc. Pass the CranOS guest
 kernel. Its virtio_mmio driver is built in.
@@ -18,6 +20,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_task_boot import probe
@@ -39,6 +42,20 @@ def start(client):
         assert time.monotonic() < deadline, state
         time.sleep(0.5)
     return state["generation"]
+
+
+def wait_stopped(client):
+    deadline = time.monotonic() + 10
+    while (state := json.loads(client.get("/storage/service")[0]))["state"] != "stopped":
+        assert time.monotonic() < deadline, state
+        time.sleep(0.2)
+
+
+def read_ext4(image, path):
+    # The first partition starts at 1 MiB.
+    done = subprocess.run(["debugfs", "-c", "-R", f"cat {path}", f"{image}?offset=1048576"],
+                          check=True, capture_output=True, text=True)
+    return done.stdout
 
 
 def lose_pages(client):
@@ -66,29 +83,63 @@ def stop_in_a_request(client):
     waited = time.monotonic() - asked
     print(f"  the request in the stopped guest failed after {waited:.2f} s: {reply}", flush=True)
     assert not reply["ok"] and waited < 2, (waited, reply)
-    deadline = time.monotonic() + 10
-    while (state := json.loads(client.get("/storage/service")[0]))["state"] != "stopped":
-        assert time.monotonic() < deadline, state
-        time.sleep(0.2)
+    wait_stopped(client)
     second = start(client)
     assert second > first, (first, second)
     assert vfs(client, "read", "/vol0/kept")["text"] == "before the stop"
+
+
+def restart(client):
+    client.post_json("/storage/service/stop", {}, timeout=60)
+    wait_stopped(client)
+    start(client)
+
+
+def lose_power(client, disk):
+    start(client)
+    text = "saved before the power cut " * 2000
+    assert vfs(client, "write", "/vol0/kept", text)["ok"]
+    before = disk.count["flush"]
+    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    lost = disk.cut_power()
+    print(f"  the stop sent {disk.count['flush'] - before} flushes, the disk lost {lost} sectors", flush=True)
+    assert reply["ok"], reply
+    return text
+
+
+def fail_flushes(client, disk):
+    start(client)
+    assert vfs(client, "write", "/vol0/early", "before the fault")["ok"]
+    restart(client)
+    disk.fail.add("flush")
+    deadline = time.monotonic() + 10
+    written = 0
+    # Linux commits its journal once in a second. The volume accepts no write after a failed commit.
+    while (reply := vfs(client, "write", "/vol0/late", f"write {written}"))["ok"]:
+        written += 1
+        assert time.monotonic() < deadline, f"{written} writes passed after a failed flush"
+        time.sleep(0.2)
+    print(f"  the disk refused a flush, then write {written} failed: {reply['error']}", flush=True)
+    disk.fail.clear()
+    restart(client)
+    assert vfs(client, "read", "/vol0/early")["text"] == "before the fault"
+    assert vfs(client, "write", "/vol0/later", "after the fault")["ok"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--case", choices=("pages", "stop"), help="run one case")
+    parser.add_argument("--case", choices=("pages", "stop", "power", "flush"), help="run one case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
 
-    def boot(case, flag, exercise):
+    def boot(case, exercise, *flags, faults=False):
         if args.case not in (None, case):
             return ""
         with tempfile.TemporaryDirectory(prefix="cranos-storage-") as directory:
             tmp = Path(directory)
-            subprocess.run(["bash", BUILD, tmp / "storage.cpio", flag], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["bash", BUILD, tmp / "storage.cpio", *flags], check=True, stdout=subprocess.DEVNULL)
             (tmp / "files.img").write_bytes(b"\0" * (1 << 20))
             build_gpt_ext4_disk(str(tmp / "files.img"), str(tmp / "data.img"), str(tmp / "root"),
                                 kernel=str(args.kernel))
@@ -96,19 +147,29 @@ def main():
             build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
                         extra_esp_files=[("STORAGE.CPO", str(tmp / "storage.cpio"))],
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+            disk = FaultDisk(tmp / "data.img", tmp / "disk") if faults else None
+            extra = (disk,) if faults else ()
             try:
-                probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", cpus=4, console_token=token,
-                      exercise=lambda port: exercise(CranosClient("127.0.0.1", port, token=token)))
+                saved = probe(
+                    tmp, tmp / "esp.img", model_disk=disk.uri if faults else tmp / "data.img", cpus=4,
+                    console_token=token,
+                    exercise=lambda port: exercise(CranosClient("127.0.0.1", port, token=token), *extra))
             finally:
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
+            if saved:
+                assert read_ext4(tmp / "data.img", "/kept") == saved, "the disk lost a saved file"
         return (args.capture / f"{case}.log").read_text(errors="replace")
 
-    if log := boot("pages", "-DSTORAGE_TEST_FAULTS", lose_pages):
+    if log := boot("pages", lose_pages, "-DSTORAGE_TEST_FAULTS"):
         faults = [int(n) for n in re.findall(r"page fault (\d+) in a hypercall", log)]
         assert faults and faults[-1] >= 32, faults
         print(f"PASS the storage guest repeated at least {faults[-1]} hypercalls after a page fault")
-    if boot("stop", f"-DSTORAGE_TEST_EXIT_AFTER={REQUESTS}", stop_in_a_request):
+    if boot("stop", stop_in_a_request, f"-DSTORAGE_TEST_EXIT_AFTER={REQUESTS}"):
         print("PASS a stopped storage guest fails its request at once and starts again")
+    if boot("power", lose_power, faults=True):
+        print("PASS a file survives a power cut after a clean stop of the storage guest")
+    if boot("flush", fail_flushes, faults=True):
+        print("PASS a failed flush ends the writes of the storage guest with an error")
 
 
 if __name__ == "__main__":

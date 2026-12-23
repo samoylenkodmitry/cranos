@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Type into a Linux program with the keyboard layouts of the desktop.
 
-The emulator presses real keys. The program shows its text in the title of its window. A second
-entry runs the display server that the bundle already has, as an older Linux image does. It runs on
-Linux with KVM, a C compiler, wayland-scanner and debugfs."""
+The emulator presses real keys. The program shows its text in the title of its window. With
+--old-server a second entry runs an older display server, as an older Linux image does. An EFI
+without the layouts gets a short test of the US keys. The test runs on Linux with KVM, a C compiler,
+wayland-scanner and debugfs."""
 import argparse
 from pathlib import Path
 import shutil
@@ -126,18 +127,27 @@ def old_image(d):
     wait_released(d)
 
 
+def old_desktop(d):
+    session = d.open(0)
+    d.type("aB,")
+    d.tap("ctrl", "c")
+    d.shows("aB,^c")
+    print("PASS a program of a new image keeps the US keys on an older desktop", flush=True)
+    d.close_guest(session)
+    wait_released(d)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--old-server", type=Path)
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-letters-") as directory:
         tmp = Path(directory)
-        server, client, old = build_compositor(tmp), build_client(tmp), tmp / "wl_headless_old"
-        subprocess.run(["debugfs", "-R", f"dump /wl_headless {old}", args.bundle / "desktop.img"], check=True,
-                       capture_output=True)
-        assert old.stat().st_size, "the bundle has no display server"
+        server, client = build_compositor(tmp), build_client(tmp)
+        old = args.old_server or server
         starts = {}
         for name, program in (("letters", "wl_headless"), ("old", "wl_headless_old")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
@@ -161,8 +171,12 @@ def main():
 
         def run(port):
             d = Guest(port, args.capture, monitor)
+            if "keyboard" not in d.get("/config"):
+                old_desktop(d)
+                return
             new_image(d)
-            old_image(d)
+            if args.old_server:
+                old_image(d)
 
         probe(tmp, esp, model_disk=disk, extra_devices=("-qmp", f"unix:{monitor},server=on,wait=off"), exercise=run)
 

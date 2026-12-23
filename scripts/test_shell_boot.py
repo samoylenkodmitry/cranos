@@ -33,6 +33,7 @@ POPOVER_TITLES = {
     "__app_menubar",
     "__context_menu",
     "__dock_overflow",
+    "__dock_menu",
     "__windows_launches",
     "__windows_temp_disk",
     "__toast",

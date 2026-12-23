@@ -158,6 +158,12 @@ pub fn is_app_running(index: usize) -> bool {
     windows().items.iter().any(|w| w.app == Some(index))
 }
 
+/// Returns `true` when the program of catalog entry `index` runs, alone or in a shared guest.
+pub fn is_program_running(index: usize) -> bool {
+    is_app_running(index)
+        || catalog().get(index).is_some_and(crate::zygote_bridge::is_member_running)
+}
+
 /// Returns `true` when a guest uses catalog entry `index`, alone or for all applications of its home.
 pub fn is_in_use(index: usize) -> bool {
     is_app_running(index)
@@ -927,6 +933,43 @@ pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
         (w.binding, w.launch_id, w.app_id.clone())
     };
     Some((resolve_v2_window_app_label(binding, launch_id, &app_id), binding))
+}
+
+/// Guest windows with the catalog entry of their program, the highest window last. In a shared
+/// guest the launch names the program.
+pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
+    let mapped: Vec<_> = {
+        let st = V2_HOST_WINDOWS.lock();
+        let entries = v2_window_entries_locked(&st);
+        let eligible = entries.iter().map(|entry| is_v2_focus_eligible(entry.kind));
+        st.windows
+            .iter()
+            .zip(eligible)
+            .filter(|(_, eligible)| *eligible)
+            .map(|(w, _)| (w.host_id, w.binding, w.launch_id))
+            .collect()
+    };
+    let sessions: Vec<_> =
+        windows().items.iter().filter_map(|w| Some((w.channel.id, w.app?))).collect();
+    let catalog = catalog();
+    mapped
+        .into_iter()
+        .filter_map(|(host_id, binding, launch_id)| {
+            let index = crate::zygote_bridge::entry_of_launch(&catalog, binding, launch_id)
+                .or_else(|| Some(sessions.iter().find(|(id, _)| *id == binding)?.1))?;
+            Some((host_id, index))
+        })
+        .collect()
+}
+
+/// Window that a person means with a running program: its highest one on the desktop, or the
+/// highest one in the dock when all of them are there.
+pub fn window_of_program(index: usize) -> Option<HostWindowId> {
+    let minimized = v2_minimized();
+    let mut own: Vec<HostWindowId> =
+        v2_program_windows().into_iter().filter(|w| w.1 == index).map(|w| w.0).collect();
+    own.sort_by_key(|host_id| !minimized.contains(host_id));
+    own.pop()
 }
 
 /// Returns live screen-space descriptors of all mapped Normal/Dialog v2 windows for CranVR.

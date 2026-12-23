@@ -116,17 +116,30 @@ fn BarItem(
     );
 }
 
-/// Gets the tag of a dock icon, and whether the pointer is over it.
-#[derive(Clone)]
-pub struct HoverSink(Rc<dyn Fn(&str, bool)>);
+/// What the pointer does with an icon of the dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockEvent {
+    /// It comes over the icon or leaves it.
+    Hover(bool),
+    /// It presses the secondary button.
+    Menu,
+    /// It pulls the icon along the dock. The number of places counts from the start of the pull.
+    Pull(i32),
+    /// It ends the pull. A pull that something else interrupts has no result.
+    Drop { done: bool },
+}
 
-impl HoverSink {
-    pub fn new(sink: impl Fn(&str, bool) + 'static) -> Self {
+/// Gets the tag of a dock icon and what the pointer does with it.
+#[derive(Clone)]
+pub struct DockSink(Rc<dyn Fn(&str, DockEvent)>);
+
+impl DockSink {
+    pub fn new(sink: impl Fn(&str, DockEvent) + 'static) -> Self {
         Self(Rc::new(sink))
     }
 }
 
-impl PartialEq for HoverSink {
+impl PartialEq for DockSink {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
@@ -150,26 +163,28 @@ pub struct DockItem {
 
 /// Width of the dock for a number of icons and separators.
 pub fn dock_width(icons: usize, separators: usize) -> f32 {
-    let cells = icons as f32 * (metric::DOCK_ICON + metric::DOCK_GAP);
+    let cells = icons as f32 * DOCK_STEP;
     cells + separators as f32 * SEPARATOR_W + metric::DOCK_GAP + 2.0
 }
 
 /// Largest number of icons that fit into `width` with two separators.
 pub fn dock_capacity(width: f32) -> usize {
     let free = width - 2.0 * SEPARATOR_W - metric::DOCK_GAP - 2.0;
-    (free / (metric::DOCK_ICON + metric::DOCK_GAP)).max(0.0) as usize
+    (free / DOCK_STEP).max(0.0) as usize
 }
 
 const SEPARATOR_W: f32 = 9.0;
+/// Width of the place of one icon.
+const DOCK_STEP: f32 = metric::DOCK_ICON + metric::DOCK_GAP;
 /// Height of the dock panel: icon, dot and padding.
 pub const DOCK_H: f32 = metric::DOCK_ICON + 16.0;
 
 /// Row of icons on a translucent panel. The wallpaper behind it is smooth, so it needs no blur.
 /// A line separates the groups.
 ///
-/// `on_hover` serves the label over the icons. A pointer sweep composes the label only.
+/// A pointer move calls `sink` only at the edge of an icon, and a pull only at each new place.
 #[composable]
-pub fn Dock(groups: Vec<Vec<DockItem>>, on_hover: HoverSink) {
+pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
     let p = palette();
     Row(
         Modifier::empty()
@@ -193,10 +208,10 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, on_hover: HoverSink) {
                     );
                 }
                 for item in group {
-                    let on_hover = on_hover.clone();
+                    let sink = sink.clone();
                     let item = item.clone();
                     cranpose::key(item.tag.clone(), move || {
-                        DockIcon(item.clone(), on_hover.clone());
+                        DockIcon(item.clone(), sink.clone());
                     });
                 }
             }
@@ -206,21 +221,58 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, on_hover: HoverSink) {
 
 /// Name and center of the dock icon with this tag. An icon that left the dock has none.
 pub fn dock_label(groups: &[Vec<DockItem>], tag: &str) -> Option<(String, f32)> {
-    let step = metric::DOCK_ICON + metric::DOCK_GAP;
     let mut x = metric::DOCK_GAP * 0.5 + 1.0;
     for group in groups.iter().filter(|g| !g.is_empty()) {
         if let Some(place) = group.iter().position(|item| item.tag == tag) {
-            return Some((group[place].name.clone(), x + step * (place as f32 + 0.5)));
+            return Some((group[place].name.clone(), x + DOCK_STEP * (place as f32 + 0.5)));
         }
-        x += step * group.len() as f32 + SEPARATOR_W;
+        x += DOCK_STEP * group.len() as f32 + SEPARATOR_W;
     }
     None
 }
 
+/// Reports the secondary button and the pull of an icon. The icon moves below the pointer during
+/// a pull, so the distance counts in the coordinates of the dock.
+async fn dock_press(scope: PointerInputScope, tag: String, sink: DockSink) {
+    scope
+        .await_pointer_event_scope(|events| async move {
+            // Start of the press and the last reported place.
+            let mut press: Option<(f32, Option<i32>)> = None;
+            loop {
+                let event = events.await_pointer_event().await;
+                let x = event.global_position.x;
+                match event.kind {
+                    PointerEventKind::Down if event.buttons.contains(PointerButton::Secondary) => {
+                        (sink.0)(&tag, DockEvent::Menu);
+                    }
+                    PointerEventKind::Down => press = Some((x, None)),
+                    PointerEventKind::Move => {
+                        if let Some((start, last)) = &mut press {
+                            let places = libm::roundf((x - *start) / DOCK_STEP) as i32;
+                            if places != last.unwrap_or(0) {
+                                *last = Some(places);
+                                (sink.0)(&tag, DockEvent::Pull(places));
+                            }
+                        }
+                    }
+                    PointerEventKind::Up | PointerEventKind::Cancel => {
+                        if let Some((_, Some(_))) = press.take() {
+                            let done = event.kind == PointerEventKind::Up;
+                            (sink.0)(&tag, DockEvent::Drop { done });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+}
+
 #[composable]
-fn DockIcon(item: DockItem, on_hover: HoverSink) {
+fn DockIcon(item: DockItem, sink: DockSink) {
     let p = palette();
     let tag = item.tag.clone();
+    let (press, press_tag) = (sink.clone(), tag.clone());
     let (running, open) = (item.running, item.open);
     let click = item.on_click.clone();
     let icon = item.icon.clone();
@@ -229,7 +281,7 @@ fn DockIcon(item: DockItem, on_hover: HoverSink) {
         Modifier::empty()
             .test_tag(item.tag.clone())
             .content_description(item.name.clone())
-            .width(metric::DOCK_ICON + metric::DOCK_GAP)
+            .width(DOCK_STEP)
             .fill_max_height()
             .draw_behind(move |scope| {
                 let s = scope.size();
@@ -243,9 +295,10 @@ fn DockIcon(item: DockItem, on_hover: HoverSink) {
                 }
             })
             .pointer_input(item.tag.clone(), move |scope| {
-                let (on_hover, tag) = (on_hover.clone(), tag.clone());
-                hover(scope, move |on| (on_hover.0)(&tag, on))
+                let (sink, tag) = (sink.clone(), tag.clone());
+                hover(scope, move |on| (sink.0)(&tag, DockEvent::Hover(on)))
             })
+            .pointer_input(item.tag.clone(), move |scope| dock_press(scope, press_tag.clone(), press.clone()))
             .clickable_with_indication(Indication::NONE, move |_| click.run())
             .padding_each(0.0, 5.0, 0.0, 0.0),
         ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),

@@ -29,6 +29,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod dock_ui;
 mod elf_loader;
 mod elf_store;
 pub mod embedded_apps;
@@ -5449,6 +5450,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::UpdateConfig(change) => {
+                    shared.borrow_mut().desktop.dock_pull = None;
                     match system_config::apply_change(change) {
                         Ok(_) => {
                             let _ = app_registry::refresh();
@@ -5706,7 +5708,11 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenOrResumeContainer(idx) => {
-                    if let Some(binding) = live_window::running_binding_for_app(idx)
+                    if let Some(window) = live_window::window_of_program(idx) {
+                        let mut s = shared.borrow_mut();
+                        s.actions.push(UiAction::FocusV2Window(window));
+                        s.notify();
+                    } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
                         {

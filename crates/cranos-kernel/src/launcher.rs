@@ -95,7 +95,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
             continue;
         }
-        let running = crate::live_window::is_app_running(index);
+        let running = crate::live_window::is_program_running(index);
         let saved = entry.has_persistent_home() && !config.default_temporary(entry);
         let gpu = match entry.render {
             Some(cranos_runtime::render::Backend::Venus) => "Venus GPU",
@@ -350,7 +350,7 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
     }
 }
 
-/// Menu of one item: open it, open it in another way, open it at startup.
+/// Menu of one item: open it, open it in another way, keep it in the dock, open it at startup.
 fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> {
     let Some(item) = items.iter().find(|item| item.tag == tag) else {
         return Vec::new();
@@ -383,10 +383,7 @@ fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> 
             .map(BootApp::Builtin)
     };
     if let Some(app) = boot {
-        let on = crate::system_config::boot_on_start(&app);
-        let change = UiAction::UpdateConfig(ConfigChange::SetBootOnStart { app, enabled: !on });
-        menu.push(MenuItem::Separator);
-        menu.push(Command::new("Open at Startup", act(shared, change)).tag("item:startup").checked(on).into());
+        menu.extend(crate::dock_ui::program_options(shared, app));
     }
     menu
 }

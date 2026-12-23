@@ -1203,7 +1203,7 @@ pub fn CranosApp(handle: UiHandle) {
                 },
             );
 
-            shell_ui::DockArea(rev.get(), bar.clone());
+            crate::dock_ui::DockArea(rev.get(), bar.clone());
                 },
             );
             crate::launcher::LauncherWindow(rev.get(), handle.clone());

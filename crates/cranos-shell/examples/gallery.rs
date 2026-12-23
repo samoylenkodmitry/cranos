@@ -360,7 +360,7 @@ fn Desktop() {
         vec![item("Terminal", AppIcon::Terminal, true), two, item("Chrome", AppIcon::Letter("Google Chrome".into()), true)],
     ];
     let width = dock_width(8, 1);
-    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
+    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), DockSink::new(|_, _| {})));
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

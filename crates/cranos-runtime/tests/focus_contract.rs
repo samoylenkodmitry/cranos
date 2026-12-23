@@ -588,19 +588,24 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 #[test]
 fn dock_layout_keeps_one_place_for_the_overflow_list() {
     let shown = |p: cranos_runtime::focus_contract::DockLayoutPlan| {
-        (p.vis_dynamic_apps, p.vis_running_native, p.vis_v2_tasks)
+        (p.vis_kept, p.vis_dynamic_apps, p.vis_running_native, p.vis_v2_tasks)
     };
     // Everything fits, also when the dock is exactly full.
-    assert_eq!(shown(compute_dock_layout(17, 4, 7, 2, 0)), (7, 2, 0));
-    assert_eq!(shown(compute_dock_layout(17, 4, 7, 2, 4)), (7, 2, 4));
+    assert_eq!(shown(compute_dock_layout(17, 3, 7, 2, 0)), (3, 7, 2, 0));
+    assert_eq!(shown(compute_dock_layout(17, 3, 7, 2, 4)), (3, 7, 2, 4));
 
     // One more window than places: the last place opens the list with the two hidden windows.
-    assert_eq!(shown(compute_dock_layout(17, 4, 7, 2, 5)), (7, 2, 3));
+    assert_eq!(shown(compute_dock_layout(17, 3, 7, 2, 5)), (3, 7, 2, 3));
 
-    // Built-in apps go first, native processes second, guest windows last.
-    assert_eq!(shown(compute_dock_layout(10, 4, 4, 2, 3)), (4, 1, 0));
-    assert_eq!(shown(compute_dock_layout(5, 4, 1, 1, 1)), (0, 0, 0));
-    assert_eq!(shown(compute_dock_layout(2, 4, 1, 0, 0)), (0, 0, 0));
+    // The kept programs go first, then the built-in apps, native processes and guest windows.
+    assert_eq!(shown(compute_dock_layout(10, 3, 4, 2, 3)), (3, 4, 1, 0));
+    assert_eq!(shown(compute_dock_layout(5, 3, 1, 1, 1)), (3, 0, 0, 0));
+
+    // More kept programs than places. The launcher and the list keep their places.
+    assert_eq!(shown(compute_dock_layout(17, 16, 0, 0, 0)), (16, 0, 0, 0));
+    assert_eq!(shown(compute_dock_layout(17, 17, 0, 0, 0)), (15, 0, 0, 0));
+    assert_eq!(shown(compute_dock_layout(17, 16, 0, 0, 1)), (15, 0, 0, 0));
+    assert_eq!(shown(compute_dock_layout(2, 3, 1, 0, 0)), (0, 0, 0, 0));
 }
 
 #[test]

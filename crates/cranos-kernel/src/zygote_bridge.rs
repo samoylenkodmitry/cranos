@@ -278,6 +278,22 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
         .map(String::from)
 }
 
+/// Catalog entry of the program that runs as `launch_id` in the shared guest `binding`. The entry
+/// can have another index than at the launch.
+pub fn entry_of_launch(catalog: &[Entry], binding: Binding, launch_id: u32) -> Option<usize> {
+    let guard = GROUPS.lock();
+    let table = &guard.iter().find(|g| g.binding == binding)?.table;
+    let app = table.apps().iter().find(|app| app.app_id == launch_id)?;
+    let same = |entry: &Entry| {
+        entry.share_group.as_deref() == Some(table.group.as_str())
+            && entry.image() == table.image
+            && entry.program() == app.program
+    };
+    app.catalog_index
+        .filter(|&index| catalog.get(index).is_some_and(same))
+        .or_else(|| catalog.iter().position(same))
+}
+
 /// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
 /// re-verifying readiness and `host_caps` under lock so a host restart between grant minting
 /// and enqueue never delivers to a replacement VM or mismatched policy.

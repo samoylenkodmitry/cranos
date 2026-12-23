@@ -94,8 +94,10 @@ def main():
         time.sleep(0.5)
         after = d.get("/gpu/compositor")
         frames = after["gpu_frames"] - before["gpu_frames"]
-        print(f"window move: {frames} GPU frames, {after['uploads'] - before['uploads']} uploads, "
-              f"mean {after['gpu_avg_us']} us, p99 {after['gpu_p99_us']} us", flush=True)
+        # The desktop measures its GPU frames from the start on. The move has no times of its own.
+        print(f"window move: {frames} GPU frames, {after['uploads'] - before['uploads']} uploads; "
+              f"all {after['gpu_frames']} GPU frames since the start: mean {after['gpu_avg_us']} us, "
+              f"p99 {after['gpu_p99_us']} us", flush=True)
         assert after["backend"] == "gpu_textured_quad" and frames, after
         move(4, 300)
         failed += compare("window-under-the-dock")

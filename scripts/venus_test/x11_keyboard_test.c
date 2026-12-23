@@ -27,7 +27,7 @@ static const struct step {
 };
 
 static Display *client;
-static unsigned step, sent;
+static unsigned step, sent, waits;
 static uint64_t offered;
 
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
@@ -55,6 +55,10 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         else if (ev.type == KeyPress)
             XLookupString(&ev.xkey, NULL, 0, &got, NULL);
     }
+    // The bridge has its own connection. Its key can reach the server after this read.
+    if (got == NoSymbol && ++waits < 2000)
+        return 0;
+    waits = 0;
     if (got != now->expected) {
         fprintf(stderr, "step %u: got %s, not %s\n", step, XKeysymToString(got), XKeysymToString(now->expected));
         exit(1);

@@ -8,6 +8,7 @@ pub struct Lease {
     pub mask: Ip,
     pub gw: Ip,
     pub dns: Ip,
+    pub ntp: Ip,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,7 +89,7 @@ impl Client {
                 o += 6;
             }
         }
-        p[o..o + 6].copy_from_slice(&[55, 3, 1, 3, 6, 255]);
+        p[o..o + 7].copy_from_slice(&[55, 4, 1, 3, 6, 42, 255]);
         p
     }
 }
@@ -102,6 +103,7 @@ mod tests {
         mask: [255, 255, 255, 0],
         gw: SERVER,
         dns: SERVER,
+        ntp: [0; 4],
     };
 
     #[test]
@@ -145,6 +147,8 @@ mod tests {
         assert_eq!(request[242], 3);
         assert_eq!(&request[245..249], &ip);
         assert_eq!(&request[251..255], &SERVER);
+        assert_eq!(&discover[243..250], &[55, 4, 1, 3, 6, 42, 255]);
+        assert_eq!(&request[255..262], &[55, 4, 1, 3, 6, 42, 255]);
     }
 
     #[test]

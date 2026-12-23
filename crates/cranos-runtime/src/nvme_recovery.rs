@@ -147,6 +147,10 @@ impl Client {
     pub fn flushed(&mut self) {
         self.unflushed = None;
     }
+
+    pub fn needs_flush(&self) -> bool {
+        self.unflushed.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

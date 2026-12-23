@@ -34,6 +34,7 @@ pub const STATE_ACTIVATED: u64 = 1 << 0;
 pub const STATE_MAXIMIZED: u64 = 1 << 1;
 pub const STATE_RESIZING: u64 = 1 << 2;
 /// A RESIZE event has a request number above its state flags. [`PresentV2::request`] returns it.
+/// The guest also returns its first number at once, above the serial of an `AckConfigure`.
 pub const REQUEST_SHIFT: u32 = 32;
 
 /// Maximum raster dimensions accepted by `PRESENT_V2_GVA`.
@@ -591,7 +592,6 @@ impl WindowSizes {
     fn show(&mut self, size: (u32, u32), number: u32) {
         let changed = core::mem::replace(&mut self.picture, size) != size;
         self.still = if changed { 0 } else { self.still.saturating_add(1) };
-        self.numbered |= number != 0;
         let answered = if self.numbered {
             self.open.iter().position(|open| open.0 == number)
         } else if changed {
@@ -919,6 +919,7 @@ impl WindowSurfaceTableV2 {
                 else {
                     return MetaResultV2::Rejected;
                 };
+                win.sizes.numbered |= meta.configure_serial >> REQUEST_SHIFT != 0;
                 MetaResultV2::AckedConfigure {
                     host_id: win.host_id,
                     serial: meta.configure_serial,

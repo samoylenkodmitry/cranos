@@ -598,15 +598,17 @@ struct Sized {
     id: HostWindowId,
     token: u64,
     seq: u64,
-    /// Newest request that the program acknowledged. An older Linux image leaves this at 0.
+    /// False for an older Linux image. It ignores the numbers.
+    numbers: bool,
+    /// Newest request that the program acknowledged.
     answer: u32,
 }
 
 impl Sized {
-    fn new() -> Self {
+    fn new(numbers: bool) -> Self {
         let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
         let (id, token) = Self::map(&mut table, 1);
-        Self { table, id, token, seq: 0, answer: 0 }
+        Self { table, id, token, seq: 0, numbers, answer: 0 }
     }
 
     fn map(table: &mut WindowSurfaceTableV2, local: u32) -> (HostWindowId, u64) {
@@ -619,7 +621,7 @@ impl Sized {
     fn picture(&mut self, (w, h): (u32, u32)) -> PresentV2 {
         self.seq += 1;
         let mut picture = make_present(1, self.token, self.seq, w, h, (0, 0, w, h), PixelFormatV2::Xrgb8888);
-        picture.request = self.answer;
+        picture.request = if self.numbers { self.answer } else { 0 };
         picture
     }
 
@@ -648,7 +650,15 @@ impl Sized {
 
     /// Sends a size request to the guest and returns its number.
     fn ask(&mut self, size: (u32, u32), flags: u64) -> u32 {
-        self.ask_window(self.id, size, flags)
+        let number = self.ask_window(self.id, size, flags);
+        if self.numbers {
+            let mut meta = zero_meta(MetaOpV2::AckConfigure, 1);
+            meta.host_token = self.token;
+            meta.configure_serial = u64::from(number) << REQUEST_SHIFT;
+            let answer = self.table.handle_meta(&meta, || unreachable!());
+            assert!(matches!(answer, MetaResultV2::AckedConfigure { .. }));
+        }
+        number
     }
 
     fn ask_window(&mut self, id: HostWindowId, (w, h): (u32, u32), flags: u64) -> u32 {
@@ -674,7 +684,7 @@ const OWN: (u32, u32) = (320, 260);
 
 #[test]
 fn a_window_takes_the_size_that_its_program_chose() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(true);
     assert_eq!(window.show(SMALL), Some(SMALL), "the first picture");
     assert_eq!(window.focus(1), [(FOCUS, 1, 0)], "the desktop asked for no size");
 
@@ -702,7 +712,7 @@ fn a_window_takes_the_size_that_its_program_chose() {
 /// The window goes to another size and back before the program answers. `numbers` is false for an
 /// older Linux image.
 fn there_and_back(away: ((u32, u32), u64), numbers: bool) {
-    let mut window = Sized::new();
+    let mut window = Sized::new(numbers);
     window.show(SMALL);
     window.ask(away.0, away.1);
     let newest = window.ask(SMALL, STATE_ACTIVATED);
@@ -711,7 +721,7 @@ fn there_and_back(away: ((u32, u32), u64), numbers: bool) {
         assert_eq!(window.show(late), None, "a late picture is no choice");
         assert_eq!(window.focus(0), [(FOCUS, 0, 0)]);
     }
-    window.answer = if numbers { newest } else { 0 };
+    window.answer = newest;
     assert_eq!(window.show(SMALL), None);
     assert_eq!(window.show(OWN), Some(OWN));
 }
@@ -732,7 +742,7 @@ fn a_late_picture_of_a_quick_maximize_and_restore_is_no_choice() {
 
 #[test]
 fn one_answer_closes_all_older_requests() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(true);
     window.show(SMALL);
     let first = window.ask(LARGE, 0);
     window.ask((500, 400), 0);
@@ -749,7 +759,7 @@ fn one_answer_closes_all_older_requests() {
 
 #[test]
 fn a_rejected_picture_answers_nothing() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(true);
     window.show(SMALL);
     window.ask(LARGE, 0);
     let newest = window.ask(SMALL, 0);
@@ -774,7 +784,7 @@ fn a_rejected_picture_answers_nothing() {
 
 #[test]
 fn a_picture_answers_only_the_requests_of_its_window() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(true);
     window.show(SMALL);
     let (other, _) = Sized::map(&mut window.table, 2);
     let first = window.ask(LARGE, 0);
@@ -793,7 +803,7 @@ fn a_picture_answers_only_the_requests_of_its_window() {
 
 #[test]
 fn a_request_that_the_guest_never_saw_needs_no_answer() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(true);
     window.show(SMALL);
     for (w, h) in [LARGE, (500, 400), SMALL] {
         window.push(window.id, RESIZE, w, h, 0);
@@ -805,7 +815,7 @@ fn a_request_that_the_guest_never_saw_needs_no_answer() {
 
 #[test]
 fn a_long_drag_passes_the_limit_and_the_end_of_the_numbers() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(true);
     window.show(SMALL);
     let numbers: Vec<u32> = (0..600).map(|step| window.ask((400 + step, 300), 0)).collect();
     let mut sorted = numbers.clone();
@@ -824,7 +834,7 @@ fn a_long_drag_passes_the_limit_and_the_end_of_the_numbers() {
 
     // The program of an older image never answers during the drag. The first request with this
     // size left the list, so the picture answers the last one.
-    let mut window = Sized::new();
+    let mut window = Sized::new(false);
     window.show(SMALL);
     window.ask(LARGE, 0);
     for step in 0..256 {
@@ -837,7 +847,7 @@ fn a_long_drag_passes_the_limit_and_the_end_of_the_numbers() {
 
 #[test]
 fn an_older_image_answers_equal_sizes_in_their_order() {
-    let mut window = Sized::new();
+    let mut window = Sized::new(false);
     window.show(SMALL);
     for size in [LARGE, SMALL, LARGE] {
         window.ask(size, 0);
@@ -852,7 +862,7 @@ fn an_older_image_answers_equal_sizes_in_their_order() {
 fn an_older_image_does_not_wait_for_ever() {
     // The program goes from the first request to the last one in one step. It shows no new size.
     let after = |pictures| {
-        let mut window = Sized::new();
+        let mut window = Sized::new(false);
         window.show(SMALL);
         window.ask(LARGE, 0);
         window.ask(SMALL, 0);
@@ -865,13 +875,15 @@ fn an_older_image_does_not_wait_for_ever() {
     assert_eq!(after(30), Some(OWN));
 
     // An image with numbers says when it has answered, however many pictures it draws before.
-    let mut window = Sized::new();
-    let number = window.ask(LARGE, 0);
-    window.answer = number;
-    window.show(LARGE);
-    window.ask(SMALL, 0);
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    window.ask(LARGE, 0);
+    let newest = window.ask(SMALL, 0);
     for _ in 0..100 {
-        window.show(LARGE);
+        window.show(SMALL);
     }
-    assert_eq!(window.show(OWN), None);
+    assert_eq!(window.show(LARGE), None);
+    window.answer = newest;
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.show(OWN), Some(OWN));
 }

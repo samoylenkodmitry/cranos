@@ -66,7 +66,8 @@
 /* A RESIZE event has a request number above its state flags. Each picture of the window names the
  * newest request that the program had acknowledged with this picture. An answer to a request also
  * answers all requests before it. 0 means no number: an older desktop sends none, and it rejects
- * a picture with a number. */
+ * a picture with a number. The guest returns its first number at once in the upper half of the
+ * serial of an ACK_CONFIGURE. The desktop then does not take it for an older image. */
 #define CRANOS_REQUEST_SHIFT         32
 
 typedef struct {

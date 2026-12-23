@@ -2651,8 +2651,12 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             target->is_resizing = (state_r10 & CRANOS_STATE_RESIZING) != 0;
             if (target->xdg_toplevel)
                 send_xdg_configure(target);
-            if (state_r10 >> CRANOS_REQUEST_SHIFT) {
-                target->request = (uint32_t)(state_r10 >> CRANOS_REQUEST_SHIFT);
+            uint32_t number = (uint32_t)(state_r10 >> CRANOS_REQUEST_SHIFT);
+            if (number) {
+                if (!target->request)
+                    (void)wm_v2_send_meta(target, CRANOS_META_OP_ACK_CONFIGURE,
+                                          (uint64_t)number << CRANOS_REQUEST_SHIFT);
+                target->request = number;
                 target->request_serial = srv->serial;
             }
         }

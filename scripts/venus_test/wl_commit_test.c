@@ -850,8 +850,12 @@ static void check_v2_size_answers(void) {
     shown_count = 0;
     commit(s, wide);
     commit(s, tall);
+    recorded_meta_count = 0;
     uint32_t older = ask_size(s, 7, 960, 640);
     uint32_t newest = ask_size(s, 8, 1, 1);
+    // The first number tells the desktop at once that the pictures have numbers.
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
+           recorded_metas[0].configure_serial == 7ULL << CRANOS_REQUEST_SHIFT);
     xdg_surface_ack(client, s->xdg_surface, older);
     advance(VK_SUCCESS);
     assert(busy && shown_count == 1 && shown[0].geom_w == 2 && !shown[0].request);

@@ -546,15 +546,11 @@ impl StorageVfsForward {
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
     pub fn execute_sync(self, id: Binding) -> VfsReply {
-        let mut pending = PendingStorageReply {
-            op: self.op,
-            kind: self.kind,
-            after: self.after,
-        };
-        let res = self
-            .submit(id)
-            .and_then(|(ticket, _)| crate::storage_bridge::wait_for_rpc(ticket));
-        pending.finish(res)
+        let op = self.op;
+        match self.submit(id) {
+            Ok((ticket, mut pending)) => pending.finish(crate::storage_bridge::wait_for_rpc(ticket)),
+            Err(status) => VfsReply::error(op, status),
+        }
     }
 
     /// Returns the `VFS2` opcode carried by this forward request.

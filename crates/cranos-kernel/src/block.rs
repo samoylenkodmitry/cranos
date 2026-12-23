@@ -88,39 +88,6 @@ pub fn is_writable(disk_idx: usize) -> bool {
     disk_idx < nvme::disk_count()
 }
 
-/// A disk in use by a guest that keeps its own view of the contents. See [`nvme::OpenDisk`].
-#[derive(Clone, Copy)]
-pub struct OpenDisk {
-    pub index: usize,
-    nvme: Option<nvme::OpenDisk>,
-}
-
-impl OpenDisk {
-    pub fn new(index: usize) -> Self {
-        Self {
-            index,
-            nvme: nvme::OpenDisk::new(index).ok(),
-        }
-    }
-
-    pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-        match &self.nvme {
-            Some(disk) => disk.read(offset, dst),
-            None => read_bytes(self.index, offset, dst),
-        }
-    }
-
-    /// The data can stay in the write cache of the drive until `flush`.
-    pub fn write(&mut self, offset: u64, src: &[u8]) -> Result<(), &'static str> {
-        let disk = self.nvme.as_mut().ok_or("block device backend is read-only")?;
-        disk.write(offset, src)
-    }
-
-    pub fn flush(&mut self) -> Result<(), &'static str> {
-        self.nvme.as_mut().map_or(Ok(()), nvme::OpenDisk::flush)
-    }
-}
-
 /// Probes standard superblock offsets (`0`, `1 KiB`, `32 KiB`, `64 KiB`) inside a partition
 /// to classify `ext4`, `ntfs`, `btrfs`, `xfs`, `exfat`, `vfat`, `f2fs`, or `iso9660`.
 pub fn probe_partition_fs(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsKind {

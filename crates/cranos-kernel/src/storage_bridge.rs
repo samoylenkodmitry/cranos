@@ -8,6 +8,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -24,7 +25,7 @@ use cranos_runtime::vfs_bridge::{
     unpack_readdir_page,
 };
 
-use crate::block::OpenDisk;
+use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
 
 mod rpc;
@@ -62,6 +63,7 @@ pub struct StoragePartBlkChannel {
     len: AtomicUsize,
     op: AtomicU8,
     disks: SpinMutex<Vec<OpenDisk>>,
+    job: SpinMutex<Option<Job>>,
 }
 
 impl StoragePartBlkChannel {
@@ -75,15 +77,18 @@ impl StoragePartBlkChannel {
             len: AtomicUsize::new(0),
             op: AtomicU8::new(PART_OP_READ),
             disks: SpinMutex::new(Vec::new()),
+            job: SpinMutex::new(None),
         }
     }
 
     pub fn reset(&self) {
+        *self.job.lock() = None;
         self.mailbox.reset();
     }
 
     pub fn abort(&self) {
         self.mailbox.abort();
+        *self.job.lock() = None;
     }
 
     #[inline]
@@ -154,60 +159,84 @@ impl StoragePartBlkChannel {
         let mut disks: Vec<OpenDisk> = Vec::new();
         for slot in slots {
             if disks.iter().all(|disk| disk.index != slot.desc.disk_idx) {
-                disks.push(OpenDisk::new(slot.desc.disk_idx));
+                // Another drive than NVMe has no entry.
+                disks.extend(OpenDisk::new(slot.desc.disk_idx));
             }
         }
         *self.disks.lock() = disks;
     }
 
-    /// Services one pending `storage-service` VirtIO-blk I/O on BSP with strict partition bounds check.
+    /// Advances the request of the storage guest with strict partition bounds. Returns `true` at
+    /// its end. The guest waits meanwhile. The desktop core continues with its other work.
     pub fn service_once(&self) -> bool {
         if !self.mailbox.has_pending() {
             return false;
         }
-        let generation = self.generation.load(Ordering::Relaxed);
-        let slot = self.slot.load(Ordering::Relaxed);
-        let part_offset = self.offset.load(Ordering::Relaxed);
-        let ptr = self.ptr.load(Ordering::Relaxed);
-        let len = self.len.load(Ordering::Relaxed);
-        let op = self.op.load(Ordering::Relaxed);
+        let mut job = self.job.lock();
         let mut disks = self.disks.lock();
-
-        let ok = if op == PART_OP_FLUSH {
-            let checked = {
-                let guard = LEASES.lock();
-                guard.bounds_check_io(generation, slot, 0, 512, true)
-            };
-            match checked {
-                Ok((index, _)) => opened(&mut disks, index).is_some_and(|disk| disk.flush().is_ok()),
-                Err(_) => false,
-            }
-        } else {
-            let is_write = op == PART_OP_WRITE_NOFLUSH;
-            let checked = {
-                let guard = LEASES.lock();
-                guard.bounds_check_io(generation, slot, part_offset, len, is_write)
-            };
-            match checked {
-                Ok((disk_idx, phys_offset)) if !ptr.is_null() => {
-                    if is_write {
-                        let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-                        opened(&mut disks, disk_idx).is_some_and(|disk| disk.write(phys_offset, src).is_ok())
-                    } else {
-                        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                        opened(&mut disks, disk_idx).is_some_and(|disk| disk.read(phys_offset, dst).is_ok())
-                    }
+        if job.is_none() {
+            match self.start(&disks) {
+                Ok(started) => *job = Some(started),
+                Err(ok) => {
+                    let _ = self.mailbox.complete(ok);
+                    return true;
                 }
-                _ => false,
             }
+        }
+        let Some((disk, result)) = job.as_mut().and_then(Job::poll) else {
+            return false;
         };
+        *job = None;
+        if let Some(opened) = disks.iter_mut().find(|opened| opened.index == disk.index) {
+            *opened = disk;
+        }
+        let ok = result.is_ok();
+        if let Ok(data) = result
+            && self.op.load(Ordering::Relaxed) == PART_OP_READ
+        {
+            let ptr = self.ptr.load(Ordering::Relaxed);
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+        }
         let _ = self.mailbox.complete(ok);
         true
     }
-}
 
-fn opened(disks: &mut [OpenDisk], index: usize) -> Option<&mut OpenDisk> {
-    disks.iter_mut().find(|disk| disk.index == index)
+    /// Returns the result of a request that needs no job.
+    fn start(&self, disks: &[OpenDisk]) -> Result<Job, bool> {
+        let generation = self.generation.load(Ordering::Relaxed);
+        let slot = self.slot.load(Ordering::Relaxed);
+        let op = self.op.load(Ordering::Relaxed);
+        let ptr = self.ptr.load(Ordering::Relaxed);
+        let (offset, len) = if op == PART_OP_FLUSH {
+            (0, 512)
+        } else if ptr.is_null() {
+            return Err(false);
+        } else {
+            (self.offset.load(Ordering::Relaxed), self.len.load(Ordering::Relaxed))
+        };
+        let (index, offset) = LEASES
+            .lock()
+            .bounds_check_io(generation, slot, offset, len, op != PART_OP_READ)
+            .map_err(|_| false)?;
+        let Some(&disk) = disks.iter().find(|disk| disk.index == index) else {
+            // Only NVMe disks accept writes.
+            return Err(match op {
+                PART_OP_READ => {
+                    let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+                    crate::block::read_bytes(index, offset, dst).is_ok()
+                }
+                op => op == PART_OP_FLUSH,
+            });
+        };
+        Ok(match op {
+            PART_OP_READ => Job::read(disk, vec![(offset, len)]),
+            PART_OP_FLUSH => Job::flush(disk),
+            _ => {
+                let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                Job::write(disk, vec![(offset, len)], src)
+            }
+        })
+    }
 }
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();

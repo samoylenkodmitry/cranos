@@ -3379,6 +3379,10 @@ pub fn poll(id: Binding) -> Option<u64> {
     let w = slot.find(id)?;
     let now = cpu::now_nanos();
     w.alive_ns = now;
+    // A program can bring its own display program. The one of the session ends too.
+    if w.ending && w.channel.queued() == 0 {
+        w.channel.push(id, CLOSE, 1, 0, now);
+    }
     let ev = w.channel.poll(id, now);
     // Polling an empty input queue only means the bridge is idle. Give
     // the X server and client time to handle a delivered event on this

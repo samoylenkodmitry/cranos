@@ -89,6 +89,16 @@ pub fn effective_sinks() -> (bool, bool) {
     (route.speakers, route.headset)
 }
 
+/// The settings of the local amplifiers. A route without speakers mutes them.
+pub fn amplifier_config() -> AudioConfig {
+    let cfg = config();
+    let (to_speakers, _) = cfg.output_sink.resolve(vr_runtime::is_connected(), hda::is_ready());
+    AudioConfig {
+        muted: cfg.muted || !to_speakers,
+        ..cfg
+    }
+}
+
 /// Applies a persisted or updated [`AudioConfig`] live to Intel HDA hardware amps and VR mic state.
 pub fn sync_from_system_config(cfg: AudioConfig) {
     let want_mic = {
@@ -99,12 +109,9 @@ pub fn sync_from_system_config(cfg: AudioConfig) {
         }
         cfg.mic_enabled && cfg.mic_source != MicSource::Off && st.mic_consumers > 0
     };
-    let (to_speakers, _) = cfg.output_sink.resolve(vr_runtime::is_connected(), hda::is_ready());
-    hda::set_hw_volume(AudioConfig {
-        muted: cfg.muted || !to_speakers,
-        ..cfg
-    });
-    if !to_speakers || cfg.muted {
+    let amplifier = amplifier_config();
+    hda::set_hw_volume(amplifier);
+    if amplifier.muted {
         hda::stop_speakers_only();
     }
     vr_runtime::set_mic_wanted(want_mic);

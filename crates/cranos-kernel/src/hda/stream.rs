@@ -111,12 +111,12 @@ pub(super) fn poll() {
 
 /// Move the playback clock. Only the desktop core changes the state of the device.
 fn service(player: &mut Player, desktop: bool) {
-    let Some(device) = DEVICE.try_lock() else {
+    let Some(mut device) = DEVICE.try_lock() else {
         return;
     };
     let route = crate::audio::route();
     let now = crate::cpu::now_nanos();
-    let Some(c) = device.as_ref().filter(|c| c.dma_verified) else {
+    let Some(c) = device.as_mut().filter(|c| c.dma_verified) else {
         if desktop {
             player.step(now, route, None, &mut []);
         }
@@ -142,6 +142,7 @@ fn service(player: &mut Player, desktop: bool) {
     let action = player.step(now, route, position, buffer);
     fence(Ordering::SeqCst);
     match action {
+        Action::Keep if running => c.retry.playing(now),
         Action::Keep => {}
         Action::Start => {
             if c.reset_and_start_stream(PCM_BUF_BYTES) {

@@ -151,6 +151,8 @@ def exercise(port, args, tmp, record):
     run = app("open", next(a for a in app("list") if a["kind"] == "Process"))
     state = plays("before a fault")
     for name in args.fault or FAULTS:
+        # An output that worked for five seconds starts again without a pause.
+        time.sleep(6)
         restarts = state.get("output_restarts", 0)
         machine.write(*faults[name])
         at = time.monotonic()
@@ -161,6 +163,14 @@ def exercise(port, args, tmp, record):
         assert state["output_restarts"] > restarts, state
         print(f"PASS {name}: one second of tone after {time.monotonic() - at:.2f} s, "
               f"restarts {state['output_restarts']}, underruns {state['underruns']}", flush=True)
+    for pause in () if args.fault else (.5, 1):
+        # The last restoration is about one second old.
+        machine.write(*faults["stream"])
+        at = time.monotonic()
+        state = plays("another loss")
+        took = time.monotonic() - at
+        assert took >= 1 + pause, (pause, took)
+        print(f"PASS another loss: one second of tone after {took:.2f} s", flush=True)
     app("stop", run)
     wait("idle", lambda: d.get("/audio")["output"] == "idle")
     end = recorded()

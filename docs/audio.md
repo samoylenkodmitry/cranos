@@ -64,11 +64,11 @@ python3 scripts/test_audio_boot.py --efi dist/cranos.efi \
 
 The driver gives up the device in four cases. The stream does not start. The stream does not stop. The device reports no running stream, or it answers no access. The position stands still for 250 ms during playback. The driver then clears the DMA buffer. The state becomes `lost`.
 
-The queues of all sources empty in real time while the device is away. A client continues and its queue stays below 160 ms. The desktop poll tries to restore the device at once, then each 500 ms. A device that fails again gets one attempt per second. The restoration writes the bus address and the command register, resets the controller, starts the verb rings and repeats the settings of the codec. It uses the DMA memory of the first start. Playback continues with the current samples of each source.
+The queues of all sources empty in real time while the device is away. A client continues and its queue stays below 160 ms. The desktop poll tries to restore the device at once. The pause after a failed attempt is 500 ms. It doubles with each further failure, up to 60 seconds. A loss soon after a restoration also waits for this pause and doubles it. The pause ends after five seconds of playback. An empty PCI slot keeps the pause of 500 ms, because this check costs no time. The restoration writes the bus address and the command register, resets the controller, starts the verb rings and repeats the settings of the codec. It uses the DMA memory of the first start. Playback continues with the current samples of each source.
 
-A codec that loses its settings while the controller still moves the position stays unnoticed. A controller from another PCI address also needs a new boot. A controller that does not leave its reset costs the desktop core up to 40 ms at each attempt.
+A codec that loses its settings while the controller still moves the position stays unnoticed. A controller from another PCI address also needs a new boot. A controller that does not leave its reset costs the desktop core up to 40 ms at each attempt, in the end once per minute. Such a controller can stay lost for a minute after it works again.
 
-The [loss test](../scripts/test_audio_loss_boot.py) needs KVM. It writes the device registers through the debug port of QEMU. It stops the stream, takes the converter off the stream, resets the controller and switches the power of the PCI slot for three seconds. The recording must contain the tone again after each fault.
+The [loss test](../scripts/test_audio_loss_boot.py) needs KVM. It writes the device registers through the debug port of QEMU. It stops the stream, takes the converter off the stream, resets the controller and switches the power of the PCI slot for three seconds. The recording must contain the tone again after each fault. Two more faults follow directly. Their pauses must grow.
 
 ```sh
 python3 scripts/test_audio_loss_boot.py --efi dist/cranos.efi \

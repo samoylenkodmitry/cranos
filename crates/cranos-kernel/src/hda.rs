@@ -26,6 +26,7 @@ use crate::pci::{self, pci_read32, pci_write32};
 use crate::ps2;
 use crate::sync::SpinMutex;
 use crate::xhci;
+use cranos_runtime::audio::retry::{Attempt, Retry};
 
 // Intel HDA Global Registers
 const REG_GCAP: usize = 0x00;
@@ -122,6 +123,7 @@ struct HdaController {
     bdl_phys: u64,
     pcm_phys: u64,
     dma_verified: bool,
+    retry: Retry,
 }
 
 static HDA_READY: AtomicBool = AtomicBool::new(false);
@@ -130,11 +132,8 @@ static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static DEVICE: SpinMutex<Option<HdaController>> = SpinMutex::new(None);
 /// The PCI address `bus << 16 | dev << 8 | func` of the claimed controller.
 static LOCATION: AtomicU32 = AtomicU32::new(u32::MAX);
-/// The next attempt to restore a lost output. Zero means that the output works.
-static LOST_NS: AtomicU64 = AtomicU64::new(0);
-static RESTORED_NS: AtomicU64 = AtomicU64::new(0);
+static LOST: AtomicBool = AtomicBool::new(false);
 static RESTARTS: AtomicU64 = AtomicU64::new(0);
-const RETRY_NS: u64 = 500_000_000;
 
 #[inline]
 fn mmio_r8(base: u64, off: usize) -> u8 {
@@ -456,7 +455,7 @@ impl HdaController {
         dac_info
     }
 
-    fn stop_stream(&self) -> bool {
+    fn stop_stream(&mut self) -> bool {
         let sd = self.sd_out_base;
         let ctl = mmio_r32(sd, SD_CTL);
         mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
@@ -476,7 +475,7 @@ impl HdaController {
         true
     }
 
-    fn reset_and_start_stream(&self, total_bytes: usize) -> bool {
+    fn reset_and_start_stream(&mut self, total_bytes: usize) -> bool {
         let sd = self.sd_out_base;
         if !self.stop_stream() {
             return false;
@@ -543,24 +542,22 @@ impl HdaController {
 
     /// Give up the device until the next restoration. A device that still reads
     /// the DMA buffer finds silence there.
-    fn lose(&self, reason: &str) {
+    fn lose(&mut self, reason: &str) {
         unsafe { (self.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
         stream::RUNNING.store(false, Ordering::Release);
         OWNER.store(0, Ordering::Release);
         ASYNC_STOP_NS.store(0, Ordering::Release);
-        if LOST_NS.load(Ordering::Acquire) == 0 {
+        if self.retry.lose(cpu::now_nanos()) {
             kprintln!("[hda] Output lost: {}", reason);
-            // A device that fails again must not keep the desktop core busy.
-            let next = RESTORED_NS.load(Ordering::Acquire) + 2 * RETRY_NS;
-            LOST_NS.store(cpu::now_nanos().max(next), Ordering::Release);
+            LOST.store(true, Ordering::Release);
         }
     }
 
     /// Program a returned controller and its codec again. Use the same DMA memory.
-    fn restore(&mut self) -> bool {
+    fn restore(&mut self) -> Attempt {
         let (bus, dev, func) = self.pci_loc;
         if pci_read32(bus, dev, func, 0) as u16 != self.vendor {
-            return false;
+            return Attempt::Empty;
         }
         // A power cycle clears the bus address and the command register.
         if pci_read32(bus, dev, func, 0x10) & !0xF != self.bar0 as u32 {
@@ -576,7 +573,7 @@ impl HdaController {
         if matches!(mmio_r16(self.bar0, REG_GCAP), 0 | 0xFFFF)
             || reset_link(self.bar0).is_none_or(|codecs| codecs & (1 << self.codec_addr) == 0)
         {
-            return false;
+            return Attempt::Failed;
         }
         start_rings(self.bar0, self.corb_phys, self.rirb_phys);
         self.corb_wp = 0;
@@ -591,10 +588,11 @@ impl HdaController {
             answered
         });
         self.setup = setup;
-        if done {
-            self.set_volume(crate::audio::config());
+        if !done {
+            return Attempt::Failed;
         }
-        done
+        self.set_volume(crate::audio::amplifier_config());
+        Attempt::Restored
     }
 
     /// Program the output amplifiers of all configured DACs.
@@ -621,7 +619,7 @@ impl HdaController {
         mmio_r32(self.sd_out_base, SD_LPIB)
     }
 
-    fn verify_dma_silent(&self) -> (bool, u32) {
+    fn verify_dma_silent(&mut self) -> (bool, u32) {
         let frames = (SAMPLE_RATE * 25) / 1000; // 25 ms
         let bytes = ((frames * 4 + 255) & !255).min(PCM_BUF_BYTES);
         unsafe {
@@ -730,6 +728,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             bdl_phys,
             pcm_phys,
             dma_verified: false,
+            retry: Retry::new(),
         };
 
         let vendor_id = match ctrl.verb(0, 0xF0000) {
@@ -878,7 +877,7 @@ pub fn is_ready() -> bool {
 
 /// The output exists and has not lost its device.
 pub fn is_usable() -> bool {
-    is_ready() && LOST_NS.load(Ordering::Acquire) == 0
+    is_ready() && !LOST.load(Ordering::Acquire)
 }
 
 pub fn restarts() -> u64 {
@@ -947,7 +946,7 @@ pub fn stop_speakers_only() {
 
 pub fn stop() {
     ASYNC_STOP_NS.store(0, Ordering::Release);
-    if let Some(c) = DEVICE.lock().as_ref().filter(|_| is_usable()) {
+    if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
         c.stop_stream();
     }
 }
@@ -962,8 +961,8 @@ pub fn shutdown() {
     // bus mastering stops all DMA of the controller in that case.
     let deadline = cpu::now_nanos() + 5_000_000;
     while cpu::now_nanos() < deadline {
-        if let Some(device) = DEVICE.try_lock() {
-            if let Some(c) = device.as_ref() {
+        if let Some(mut device) = DEVICE.try_lock() {
+            if let Some(c) = device.as_mut() {
                 c.stop_stream();
                 mmio_w32(c.bar0, REG_INTCTL, 0);
                 mmio_w8(c.bar0, REG_CORBCTL, 0);
@@ -980,18 +979,16 @@ pub fn shutdown() {
 /// idle/present loops.
 pub fn poll() {
     let now = cpu::now_nanos();
-    let retry = LOST_NS.load(Ordering::Acquire);
-    if retry != 0
-        && now >= retry
+    if LOST.load(Ordering::Acquire)
         && let Some(c) = DEVICE.lock().as_mut()
+        && c.retry.is_due(now)
     {
-        if c.restore() {
+        let attempt = c.restore();
+        c.retry.tried(cpu::now_nanos(), attempt);
+        if attempt == Attempt::Restored {
             RESTARTS.fetch_add(1, Ordering::AcqRel);
-            RESTORED_NS.store(cpu::now_nanos(), Ordering::Release);
-            LOST_NS.store(0, Ordering::Release);
+            LOST.store(false, Ordering::Release);
             kprintln!("[hda] Output restored");
-        } else {
-            LOST_NS.store(cpu::now_nanos() + RETRY_NS, Ordering::Release);
         }
     }
     let stop_at = ASYNC_STOP_NS.load(Ordering::Acquire);
@@ -1283,8 +1280,8 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
     let (to_speakers, to_headset) = crate::audio::effective_sinks();
     let now = cpu::now_nanos();
     if to_speakers {
-        let device = DEVICE.lock();
-        let c = device.as_ref().filter(|c| c.dma_verified).ok_or(OutputError::Unavailable)?;
+        let mut device = DEVICE.lock();
+        let c = device.as_mut().filter(|c| c.dma_verified).ok_or(OutputError::Unavailable)?;
         if !c.stop_stream() {
             return Err(OutputError::Timeout);
         }

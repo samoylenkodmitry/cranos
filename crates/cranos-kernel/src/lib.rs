@@ -6364,13 +6364,13 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::RefreshApps => {
+                UiAction::RefreshApps(tell) => {
                     let (_, apps, _) = app_registry::refresh();
                     let mut s = shared.borrow_mut();
-                    s.desktop.show_toast(
-                        format!("Discovered {} application(s)", apps.len()),
-                        cpu::now_nanos(),
-                    );
+                    if tell {
+                        let found = format!("Found {} programs", apps.len());
+                        s.desktop.show_toast(found, cpu::now_nanos());
+                    }
                     s.notify();
                 }
                 UiAction::CancelWindowsLaunch(run) => {

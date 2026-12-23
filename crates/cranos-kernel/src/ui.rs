@@ -207,7 +207,8 @@ pub enum UiAction {
     SetAudioConfig(cranos_runtime::audio::AudioConfig),
     PlayAudioTestChime,
     LaunchAppRecord(String),
-    RefreshApps,
+    /// Reads the installed programs again. `true` also shows the number of them.
+    RefreshApps(bool),
     CancelWindowsLaunch(cranos_runtime::win_lifecycle::RunId),
     DismissWindowsTempDiskWarning(cranos_runtime::win_lifecycle::TempDiskOverlayId),
     SetWinRecoveryDesktop(bool),

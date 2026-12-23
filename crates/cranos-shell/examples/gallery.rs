@@ -102,7 +102,7 @@ fn Backdrop() {
 
 /// The Files window with a selected file.
 #[composable]
-fn FilesWindow() {
+fn FilesWindow(width: f32) {
     Backdrop();
     let place = |name: &str, symbol, selected| Place {
         tag: name.into(), name: name.into(), symbol, selected, open: Action::new(none),
@@ -145,8 +145,8 @@ fn FilesWindow() {
     };
     crate::place(140.0, 70.0, move || {
         let state = state.clone();
-        Window("Files".into(), true, 1000.0, 620.0, move || {
-            BrowserView(state.clone(), 1000.0, rememberLazyListState(), remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
+        Window("Files".into(), true, width, 620.0, move || {
+            BrowserView(state.clone(), width, rememberLazyListState(), remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
         });
     });
 }
@@ -437,7 +437,10 @@ fn main() {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
         });
         save(folder.join(format!("files-{}.png", look.name())), || {
-            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), FilesWindow);
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(1000.0));
+        });
+        save(folder.join(format!("files-narrow-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0));
         });
         save(folder.join(format!("reader-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Reader);

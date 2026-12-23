@@ -115,6 +115,8 @@ const KIND_W: f32 = 110.0;
 const PREVIEW_W: f32 = 264.0;
 /// Below this width the preview leaves the window to the list.
 const WIDE: f32 = 720.0;
+/// A narrower list leaves the space of the kinds to the names.
+const KIND_FROM: f32 = 420.0;
 
 /// Folders of `path` below the disk with the name `root`, each with its own path.
 ///
@@ -176,8 +178,11 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
                     }
                     (Some(search), _) => SearchResult(search.clone(), body.stop_search.clone(), list),
                     (None, preview) => {
-                        ItemList(Rc::clone(&body.items), body.pick.clone(), list, list_scroll);
-                        if let Some(preview) = preview.filter(|_| width >= WIDE) {
+                        let preview = preview.filter(|_| width >= WIDE);
+                        let taken = metric::SIDEBAR_W + if preview.is_some() { PREVIEW_W } else { 0.0 };
+                        let kinds = width - taken >= KIND_FROM;
+                        ItemList(Rc::clone(&body.items), kinds, body.pick.clone(), list, list_scroll);
+                        if let Some(preview) = preview {
                             PreviewPane(preview, preview_scroll);
                         }
                     }
@@ -224,7 +229,7 @@ fn Tools(state: Browser, query_w: f32) {
 
 /// Names above the columns of the list.
 #[composable]
-fn ListHeader() {
+fn ListHeader(kinds: bool) {
     let p = palette();
     Row(
         Modifier::empty().fill_max_width().height(ROW_H).padding_symmetric(space::M + space::S, 0.0),
@@ -233,15 +238,17 @@ fn ListHeader() {
             let style = || strong(p.label_secondary, size::SMALL);
             Label("Name".into(), style(), Modifier::empty().weight(1.0));
             Label("Size".into(), style(), Modifier::empty().width(SIZE_W));
-            Label("Kind".into(), style(), Modifier::empty().width(KIND_W));
+            if kinds {
+                Label("Kind".into(), style(), Modifier::empty().width(KIND_W));
+            }
         },
     );
 }
 
 #[composable]
-fn ItemList(items: Rc<[Item]>, pick: Pick, modifier: Modifier, scroll: LazyListState) {
+fn ItemList(items: Rc<[Item]>, kinds: bool, pick: Pick, modifier: Modifier, scroll: LazyListState) {
     Column(modifier, ColumnSpec::default(), move || {
-        ListHeader();
+        ListHeader(kinds);
         Separator(space::M);
         if items.is_empty() {
             Empty("This folder shows no items.");
@@ -257,7 +264,7 @@ fn ItemList(items: Rc<[Item]>, pick: Pick, modifier: Modifier, scroll: LazyListS
                 list.items(LazyItems::new(items.len()), move |index| {
                     let pick = pick.clone();
                     if let Some(item) = rows.get(index) {
-                        ItemRow(item.clone(), index % 2 == 1, move || (pick.0)(index));
+                        ItemRow(item.clone(), kinds, index % 2 == 1, move || (pick.0)(index));
                     }
                 });
             },
@@ -266,7 +273,7 @@ fn ItemList(items: Rc<[Item]>, pick: Pick, modifier: Modifier, scroll: LazyListS
 }
 
 #[composable]
-fn ItemRow(item: Item, odd: bool, on_click: impl Fn() + 'static) {
+fn ItemRow(item: Item, kinds: bool, odd: bool, on_click: impl Fn() + 'static) {
     let p = palette();
     let fill = match (item.selected, odd) {
         (true, _) => p.accent,
@@ -300,7 +307,9 @@ fn ItemRow(item: Item, odd: bool, on_click: impl Fn() + 'static) {
                     );
                     let bytes = item.bytes.map_or_else(|| "--".into(), bytes_text);
                     Label(bytes, text(faint, size::CAPTION), Modifier::empty().width(SIZE_W));
-                    Label(item.kind_name.into(), text(faint, size::CAPTION), Modifier::empty().width(KIND_W));
+                    if kinds {
+                        Label(item.kind_name.into(), text(faint, size::CAPTION), Modifier::empty().width(KIND_W));
+                    }
                 },
             );
         },

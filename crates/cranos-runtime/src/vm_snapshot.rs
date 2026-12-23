@@ -16,9 +16,12 @@ pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
 pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
+pub const SNAPSHOT_COOKIE_VERSION_V2: u32 = 2;
 pub const SNAPSHOT_COOKIE_BYTES: usize = 1024;
+pub const SNAPSHOT_COOKIE_BYTES_V2: usize = 2048;
 pub const SNAPSHOT_COOKIE_SHORT_BYTES: usize = 64;
 pub const SNAPSHOT_COOKIE_STR_BYTES: usize = 384;
+pub const SNAPSHOT_COOKIE_MOUNTS_BYTES: usize = 512;
 pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 /// Hypercall invoked by a live app supervisor to poll whether the host requested a
 /// clean suspend-to-snapshot (e.g. hibernate-on-close or periodic checkpoint).
@@ -354,6 +357,10 @@ pub struct SnapshotCookie {
     pub launch_flags: String,
     pub open_url: String,
     pub open_file: String,
+    /// Optional comma-separated host mount specs (`"alias:ro,other:rw"`) matching `CRANOS_MOUNTS` (v2).
+    pub launch_mounts: String,
+    /// Optional shared container group name matching `CRANOS_SHARE_GROUP` (v2).
+    pub launch_share_group: String,
 }
 
 impl Default for SnapshotCookie {
@@ -368,31 +375,61 @@ impl Default for SnapshotCookie {
             launch_flags: String::new(),
             open_url: String::new(),
             open_file: String::new(),
+            launch_mounts: String::new(),
+            launch_share_group: String::new(),
         }
     }
 }
 
+/// Reads the `CRNSCKY1` cookie protocol version from a 12-byte guest header slice.
+pub fn cookie_version_from_header(header: &[u8]) -> Option<u32> {
+    if header.len() < 12 || &header[0..8] != SNAPSHOT_COOKIE_MAGIC {
+        return None;
+    }
+    Some(u32::from_le_bytes([header[8], header[9], header[10], header[11]]))
+}
+
+/// Returns `true` when a captured `base:{image}` snapshot whose guest helper advertised
+/// `guest_cookie_version` can safely carry `mounts`, `share_group`, and `open_file`.
+///
+/// Fails closed (returns `false`) when mounts or a share group are requested on an older v1
+/// snapshot so the caller falls back to a cold container boot instead of dropping policy.
+pub fn can_restore_base_cookie(
+    guest_cookie_version: u32,
+    mounts: &str,
+    share_group: Option<&str>,
+    open_file: &str,
+) -> bool {
+    let group = share_group.unwrap_or("");
+    if open_file.len() >= SNAPSHOT_COOKIE_STR_BYTES || open_file.as_bytes().contains(&0) {
+        return false;
+    }
+    if mounts.len() >= SNAPSHOT_COOKIE_MOUNTS_BYTES || mounts.as_bytes().contains(&0) {
+        return false;
+    }
+    if group.len() >= SNAPSHOT_COOKIE_SHORT_BYTES || group.as_bytes().contains(&0) {
+        return false;
+    }
+    if !mounts.is_empty() || !group.is_empty() {
+        guest_cookie_version >= SNAPSHOT_COOKIE_VERSION_V2
+    } else {
+        guest_cookie_version >= SNAPSHOT_COOKIE_VERSION
+    }
+}
+
+fn write_cookie_str(dst: &mut [u8], value: &str, err: &'static str) -> Result<(), &'static str> {
+    let bytes = value.as_bytes();
+    if bytes.len() >= dst.len() || bytes.contains(&0) {
+        return Err(err);
+    }
+    dst[..bytes.len()].copy_from_slice(bytes);
+    Ok(())
+}
+
 impl SnapshotCookie {
-    /// Serializes this cookie into the fixed 1024-byte wire layout shared with `cranos_snap_wait.c`.
-    pub fn encode(&self) -> Result<[u8; SNAPSHOT_COOKIE_BYTES], &'static str> {
-        if self.launch_program.len() >= SNAPSHOT_COOKIE_SHORT_BYTES {
-            return Err("snapshot cookie launch_program exceeds 63 bytes");
-        }
-        if self.launch_home.len() >= SNAPSHOT_COOKIE_SHORT_BYTES {
-            return Err("snapshot cookie launch_home exceeds 63 bytes");
-        }
-        if self.launch_flags.len() >= SNAPSHOT_COOKIE_SHORT_BYTES {
-            return Err("snapshot cookie launch_flags exceeds 63 bytes");
-        }
-        if self.open_url.len() >= SNAPSHOT_COOKIE_STR_BYTES {
-            return Err("snapshot cookie open_url exceeds 383 bytes");
-        }
-        if self.open_file.len() >= SNAPSHOT_COOKIE_STR_BYTES {
-            return Err("snapshot cookie open_file exceeds 383 bytes");
-        }
-        let mut out = [0u8; SNAPSHOT_COOKIE_BYTES];
+    fn encode_v1_prefix(&self, version: u32, out: &mut [u8]) -> Result<(), &'static str> {
         out[0..8].copy_from_slice(SNAPSHOT_COOKIE_MAGIC);
-        out[8..12].copy_from_slice(&SNAPSHOT_COOKIE_VERSION.to_le_bytes());
+        out[8..12].copy_from_slice(&version.to_le_bytes());
         out[12..16].copy_from_slice(&self.flags.to_le_bytes());
         out[16..24].copy_from_slice(&self.restore_gen.to_le_bytes());
         out[24..32].copy_from_slice(&self.epoch_secs.to_le_bytes());
@@ -400,30 +437,85 @@ impl SnapshotCookie {
             let off = 32 + i * 8;
             out[off..off + 8].copy_from_slice(&w.to_le_bytes());
         }
-        let prog_bytes = self.launch_program.as_bytes();
-        out[64..64 + prog_bytes.len()].copy_from_slice(prog_bytes);
-        let home_bytes = self.launch_home.as_bytes();
-        out[128..128 + home_bytes.len()].copy_from_slice(home_bytes);
-        let flag_bytes = self.launch_flags.as_bytes();
-        out[192..192 + flag_bytes.len()].copy_from_slice(flag_bytes);
-        let url_bytes = self.open_url.as_bytes();
-        out[256..256 + url_bytes.len()].copy_from_slice(url_bytes);
-        let file_bytes = self.open_file.as_bytes();
-        out[640..640 + file_bytes.len()].copy_from_slice(file_bytes);
+        write_cookie_str(
+            &mut out[64..128],
+            &self.launch_program,
+            "snapshot cookie launch_program exceeds 63 bytes",
+        )?;
+        write_cookie_str(
+            &mut out[128..192],
+            &self.launch_home,
+            "snapshot cookie launch_home exceeds 63 bytes",
+        )?;
+        write_cookie_str(
+            &mut out[192..256],
+            &self.launch_flags,
+            "snapshot cookie launch_flags exceeds 63 bytes",
+        )?;
+        write_cookie_str(
+            &mut out[256..256 + SNAPSHOT_COOKIE_STR_BYTES],
+            &self.open_url,
+            "snapshot cookie open_url exceeds 383 bytes",
+        )?;
+        write_cookie_str(
+            &mut out[640..640 + SNAPSHOT_COOKIE_STR_BYTES],
+            &self.open_file,
+            "snapshot cookie open_file exceeds 383 bytes",
+        )?;
+        Ok(())
+    }
+
+    /// Serializes this cookie into the fixed 1024-byte v1 wire layout shared with `cranos_snap_wait.c`.
+    /// Fails closed if v2-only fields (`launch_mounts`, `launch_share_group`) are populated.
+    pub fn encode(&self) -> Result<[u8; SNAPSHOT_COOKIE_BYTES], &'static str> {
+        if !self.launch_mounts.is_empty() || !self.launch_share_group.is_empty() {
+            return Err("snapshot cookie v2 fields require cookie version 2");
+        }
+        let mut out = [0u8; SNAPSHOT_COOKIE_BYTES];
+        self.encode_v1_prefix(SNAPSHOT_COOKIE_VERSION, &mut out)?;
         Ok(out)
     }
 
-    /// Validates and decodes a fixed 1024-byte `CRNSCKY1` cookie buffer.
+    /// Serializes this cookie into the extended 2048-byte v2 wire layout carrying `launch_mounts`
+    /// and `launch_share_group` inside the guest's 4 KiB cookie page.
+    pub fn encode_v2(&self) -> Result<[u8; SNAPSHOT_COOKIE_BYTES_V2], &'static str> {
+        let mut out = [0u8; SNAPSHOT_COOKIE_BYTES_V2];
+        self.encode_v1_prefix(SNAPSHOT_COOKIE_VERSION_V2, &mut out)?;
+        write_cookie_str(
+            &mut out[1024..1024 + SNAPSHOT_COOKIE_MOUNTS_BYTES],
+            &self.launch_mounts,
+            "snapshot cookie launch_mounts exceeds 511 bytes",
+        )?;
+        write_cookie_str(
+            &mut out[1536..1536 + SNAPSHOT_COOKIE_SHORT_BYTES],
+            &self.launch_share_group,
+            "snapshot cookie launch_share_group exceeds 63 bytes",
+        )?;
+        Ok(out)
+    }
+
+    /// Encodes the cookie matching the `guest_version` advertised in the captured snapshot page.
+    pub fn encode_for_version(&self, guest_version: u32) -> Result<Vec<u8>, &'static str> {
+        if guest_version >= SNAPSHOT_COOKIE_VERSION_V2 {
+            Ok(self.encode_v2()?.to_vec())
+        } else if guest_version == SNAPSHOT_COOKIE_VERSION {
+            Ok(self.encode()?.to_vec())
+        } else {
+            Err("unsupported snapshot cookie version")
+        }
+    }
+
+    /// Validates and decodes a v1 (1024-byte) or v2 (2048-byte) `CRNSCKY1` cookie buffer.
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.len() < SNAPSHOT_COOKIE_BYTES {
             return Err("snapshot cookie buffer too short");
         }
-        if &bytes[0..8] != SNAPSHOT_COOKIE_MAGIC {
-            return Err("bad snapshot cookie magic");
-        }
-        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version != SNAPSHOT_COOKIE_VERSION {
+        let version = cookie_version_from_header(bytes).ok_or("bad snapshot cookie magic")?;
+        if version != SNAPSHOT_COOKIE_VERSION && version != SNAPSHOT_COOKIE_VERSION_V2 {
             return Err("unsupported snapshot cookie version");
+        }
+        if version == SNAPSHOT_COOKIE_VERSION_V2 && bytes.len() < SNAPSHOT_COOKIE_BYTES_V2 {
+            return Err("snapshot cookie v2 buffer too short");
         }
         let mut pos = 12usize;
         let flags = rd_u32(bytes, &mut pos)?;
@@ -438,6 +530,14 @@ impl SnapshotCookie {
         let launch_flags = read_nul_utf8(&bytes[192..256])?;
         let open_url = read_nul_utf8(&bytes[256..256 + SNAPSHOT_COOKIE_STR_BYTES])?;
         let open_file = read_nul_utf8(&bytes[640..640 + SNAPSHOT_COOKIE_STR_BYTES])?;
+        let (launch_mounts, launch_share_group) = if version >= SNAPSHOT_COOKIE_VERSION_V2 {
+            (
+                read_nul_utf8(&bytes[1024..1024 + SNAPSHOT_COOKIE_MOUNTS_BYTES])?,
+                read_nul_utf8(&bytes[1536..1536 + SNAPSHOT_COOKIE_SHORT_BYTES])?,
+            )
+        } else {
+            (String::new(), String::new())
+        };
         Ok(Self {
             flags,
             restore_gen,
@@ -448,6 +548,8 @@ impl SnapshotCookie {
             launch_flags,
             open_url,
             open_file,
+            launch_mounts,
+            launch_share_group,
         })
     }
 }

@@ -4326,6 +4326,7 @@ async unsafe fn run_guest_sliced_ex(
                         &mem_table,
                         sparse_vm_id,
                         p.cookie_gpa,
+                        snap.cookie_version(),
                         cookie,
                         || wr_u8(v, VMCB_TLB_CONTROL, 1),
                     )?;
@@ -5638,20 +5639,55 @@ pub async fn run_installed_with_handoff(
         STOCK_GUEST_KERNEL_PATH
     };
     let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
-    let base_snap_candidate =
-        if let Some(image) = snapshot_image
-            && !target.vrbus && !has_copied_file && target.mounts.is_empty()
-        {
-            crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
-                target.image(),
-                image,
-                guest_mem_mib,
-                requested_vcpus,
+    let is_zygote = target.program() == "zygote";
+    let base_mounts_str: String = target
+        .mounts
+        .iter()
+        .map(|m| format!("{}:{}", m.alias, m.mode.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let base_share_group = target
+        .share_group
+        .as_deref()
+        .filter(|g| cranos_runtime::linux_app::valid_share_group(g));
+    let base_open_file = if is_zygote {
+        ""
+    } else {
+        open_path_arg.unwrap_or("")
+    };
+    let base_compatible_target = matches!(
+        target.render,
+        None | Some(cranos_runtime::render::Backend::Venus)
+    ) && !target.vrbus
+        && !target.nvenc
+        && target.vr_grant.is_none()
+        && target.openvr.is_none()
+        && target.wine_launch.is_none()
+        && direct_gpu_hw.is_none()
+        && !has_copied_file;
+    let base_snap_candidate = if base_compatible_target
+        && let Some(image) = snapshot_image
+    {
+        crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+            target.image(),
+            image,
+            guest_mem_mib,
+            requested_vcpus,
+        )
+        .filter(|snap| {
+            cranos_runtime::vm_snapshot::can_restore_base_cookie(
+                snap.cookie_version(),
+                &base_mounts_str,
+                base_share_group,
+                base_open_file,
             )
-        } else {
-            None
-        };
-    let app_snap_candidate = if let Some(image) = snapshot_image {
+        })
+    } else {
+        None
+    };
+    let app_snap_candidate = if !is_zygote
+        && let Some(image) = snapshot_image
+    {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
             target.program(),
@@ -5712,16 +5748,22 @@ pub async fn run_installed_with_handoff(
                 if target.vfs_ro { fl.push("vfs_ro"); }
                 if !target.allow_grants { fl.push("no_grants"); }
                 if target.render == Some(cranos_runtime::render::Backend::Venus) { fl.push("venus"); }
-                fl.push("keep_alive");
-                fl.push("live_snap");
+                if !is_zygote {
+                    fl.push("keep_alive");
+                    fl.push("live_snap");
+                }
                 let flags_str = fl.join(",");
                 crate::vm_snapshot_host::make_base_launch_cookie(
                     restore_gen,
-                    target.program(),
-                    home_mode,
-                    &flags_str,
-                    "",
-                    open_path_arg.unwrap_or(""),
+                    &crate::vm_snapshot_host::BaseLaunchSpec {
+                        program: target.program(),
+                        home_mode,
+                        flags: &flags_str,
+                        mounts: &base_mounts_str,
+                        share_group: base_share_group.unwrap_or(""),
+                        open_url: "",
+                        open_file: base_open_file,
+                    },
                 )
             } else {
                 crate::vm_snapshot_host::make_fresh_cookie(
@@ -5765,11 +5807,15 @@ pub async fn run_installed_with_handoff(
                         demand_premap: None,
                         storage_service: None,
                         snapshot_capture: None,
-                        smp_snapshot_capture: Some(crate::svm_smp::SmpSnapshotCaptureCfg {
-                            app_key: app_key.clone(),
-                            image,
-                            persist_to_store: true,
-                        }),
+                        smp_snapshot_capture: if is_zygote {
+                            None
+                        } else {
+                            Some(crate::svm_smp::SmpSnapshotCaptureCfg {
+                                app_key: app_key.clone(),
+                                image,
+                                persist_to_store: true,
+                            })
+                        },
                         snapshot_restore: Some((snap, cookie)),
                     },
                 )

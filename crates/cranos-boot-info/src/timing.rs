@@ -36,8 +36,8 @@ pub fn elapsed_us(start: u64, end: u64, hz: u64) -> Option<u64> {
 }
 
 /// Decodes AMD Zen 2/3/4 (Family 0x17 / 0x19) `MSR_AMD_PSTATE_DEF_0` (`0xC001_0064`) P0
-/// core frequency (`CoreCOF = 200 MHz * CpuFid / CpuDfsId`), which equals the invariant TSC
-/// clock rate on bare-metal AMD Zen processors.
+/// nominal core frequency (`CoreCOF = 200 MHz * CpuFid / CpuDfsId`), used as the nominal
+/// invariant TSC clock rate on bare-metal AMD Zen processors.
 pub fn decode_amd_zen_p0_hz(family: u32, p0_def: u64) -> Option<u64> {
     if !matches!(family, 0x17 | 0x19) {
         return None;

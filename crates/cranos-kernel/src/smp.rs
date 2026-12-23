@@ -762,9 +762,8 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
 
     // Keep the CC6 probe off the boot critical path (two 4 ms timer sleeps add up to 8 ms before
     // the first desktop frame).
-    let cc6_sleep_us = 0u64;
     kprintln!(
-        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, cc6_port={:#x}, cc6_cfg={:#x}, cc6_sleep_us={}, ap_cstate_synced={}, bsp_hlt_timer={}",
+        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, cc6_port={:#x}, cc6_cfg={:#x}, cc6_sleep_us=skipped, ap_cstate_synced={}, bsp_hlt_timer={}",
         online_cores(),
         physical_cores(),
         bsp_id,
@@ -772,7 +771,6 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
         USE_MWAIT_IDLE.load(Ordering::Relaxed),
         AMD_CC6_IO_PORT.load(Ordering::Relaxed),
         AMD_CSTATE_CFG_MSR.load(Ordering::Acquire),
-        cc6_sleep_us,
         AP_CSTATE_SYNCED.load(Ordering::Acquire),
         LAPIC_TIMER_READY.load(Ordering::Relaxed)
     );

@@ -38,30 +38,41 @@ def launcher_pixels(bmp):
     return b"".join(rows)
 
 
+def _wait_tight_uptime_edge(
+    d: Desktop,
+    min_uptime: int,
+    deadline: float,
+    max_bracket_s: float = 0.05,
+) -> tuple[int, float, float]:
+    """Wait for a single-second guest `uptime_s` transition >= `min_uptime` whose host
+    bracketing window `[last_old_req, first_new_resp]` is at most `max_bracket_s`."""
+    t_prev_req = time.monotonic()
+    s_prev = int(d.get("/health")["uptime_s"])
+    while time.monotonic() < deadline:
+        time.sleep(0.01)
+        t_req = time.monotonic()
+        s = int(d.get("/health")["uptime_s"])
+        t_resp = time.monotonic()
+        if s > s_prev:
+            if s == s_prev + 1 and s >= min_uptime and (t_resp - t_prev_req) <= max_bracket_s:
+                return s, t_prev_req, t_resp
+            s_prev = s
+            t_prev_req = t_req
+        else:
+            t_prev_req = t_req
+    raise AssertionError(f"guest uptime_s did not produce a tight edge >= {min_uptime} (last={s_prev})")
+
+
 def check_clock_rate(d: Desktop) -> float:
-    """Measure two edge-to-edge guest `uptime_s` ticks against host monotonic time."""
-    s0 = int(d.get("/health")["uptime_s"])
-    deadline = time.monotonic() + 5.0
-    while True:
-        s1 = int(d.get("/health")["uptime_s"])
-        if s1 > s0:
-            t_start = time.monotonic()
-            u_start = s1
-            break
-        assert time.monotonic() < deadline, f"guest uptime_s stalled at {s0}"
-        time.sleep(0.01)
-    deadline = t_start + 6.0
-    while True:
-        s2 = int(d.get("/health")["uptime_s"])
-        if s2 >= u_start + 2:
-            t_end = time.monotonic()
-            ratio = (s2 - u_start) / (t_end - t_start)
-            assert 0.94 <= ratio <= 1.06, (
-                f"guest clock drift out of bounds: guest={s2 - u_start}s host={t_end - t_start:.3f}s ratio={ratio:.4f}"
-            )
-            return ratio
-        assert time.monotonic() < deadline, f"guest uptime_s stalled at {s2}"
-        time.sleep(0.01)
+    """Measure two tightly bracketed guest `uptime_s` edges against host monotonic time."""
+    u_start, lo1, hi1 = _wait_tight_uptime_edge(d, 0, time.monotonic() + 5.0)
+    u_end, lo2, hi2 = _wait_tight_uptime_edge(d, u_start + 2, hi1 + 6.0)
+    host_dt = ((lo2 + hi2) - (lo1 + hi1)) / 2.0
+    ratio = (u_end - u_start) / host_dt
+    assert 0.94 <= ratio <= 1.06, (
+        f"guest clock drift out of bounds: guest={u_end - u_start}s host={host_dt:.3f}s ratio={ratio:.4f}"
+    )
+    return ratio
 
 
 def check(port, log, cpus=None, check_wall_clock=False):

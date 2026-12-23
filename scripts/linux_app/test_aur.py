@@ -202,7 +202,8 @@ class BuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cranos-aur-") as directory:
             base = Path(directory)
             config = base / "pacman.conf"
-            config.write_text("[options]\nArchitecture = x86_64\nGPGDir = /etc/pacman.d/gnupg\n"
+            # The builder guest has no package database of its own.
+            config.write_text("[options]\nArchitecture = x86_64\nDBPath = /nonexistent\nGPGDir = /etc/pacman.d/gnupg\n"
                               "SigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n"
                               "[core]\nInclude = /etc/pacman.d/mirrorlist\n"
                               "[extra]\nInclude = /etc/pacman.d/mirrorlist\n")

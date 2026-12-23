@@ -136,11 +136,13 @@ class Builder:
         self.sources = {}
         self.mounts = []
 
+    def pacman_command(self, *args):
+        return ["pacman", "--config", self.config, "--root", self.root, "--dbpath",
+                self.root / "var/lib/pacman", "--cachedir", self.cache, "--noconfirm", *args]
+
     def pacman(self, *args, quiet=False):
-        command = ["pacman", "--config", self.config, "--root", self.root, "--dbpath",
-                   self.root / "var/lib/pacman", "--cachedir", self.cache, "--noconfirm", *args]
         out = subprocess.DEVNULL if quiet else sys.stderr
-        return subprocess.run(command, stdout=out, stderr=out).returncode == 0
+        return subprocess.run(self.pacman_command(*args), stdout=out, stderr=out).returncode == 0
 
     def prepare(self):
         """Install the build tools. Their hooks and the builds need /proc and /dev."""
@@ -232,8 +234,8 @@ class Builder:
 
     def package_name(self, file: Path) -> str:
         """Ask pacman, because it installs the file later. A package can contain more than one name."""
-        done = subprocess.run(["pacman", "--config", self.config, "-Qpq", file], stdout=subprocess.PIPE,
-                              stderr=sys.stderr, text=True)
+        done = subprocess.run(self.pacman_command("-Qpq", file), stdout=subprocess.PIPE, stderr=sys.stderr,
+                              text=True)
         return done.stdout.strip()
 
     def run(self, wanted: list[str]) -> list[Path]:

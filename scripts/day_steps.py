@@ -125,7 +125,7 @@ def slug(text):
 
 
 def wait_for(what, ready, seconds=30, pause=0.1):
-    """Return the first true value. An answer that does not come counts as not ready."""
+    """Return the first true value. No answer and a missing field count as not ready."""
     end = time.monotonic() + seconds
     last = None
     while True:
@@ -133,8 +133,8 @@ def wait_for(what, ready, seconds=30, pause=0.1):
             if value := ready():
                 return value
             last = value
-        except NO_ANSWER as error:
-            last = error
+        except (*NO_ANSWER, LookupError) as error:
+            last = f"{type(error).__name__} {error}"
         assert time.monotonic() < end, f"no {what} after {seconds} s, last: {str(last)[:300]}"
         time.sleep(pause)
 

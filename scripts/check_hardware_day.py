@@ -116,6 +116,10 @@ put() {
         fi
         sync
     fi
+    if (($(df -Pk "$(dirname "$target")" | awk 'NR == 2 { print $4 }') < $(wc -c <"$new") / 1024 + 16384)); then
+        echo "no space for $2" >&2
+        return 1
+    fi
     cp "$new" "$target.work-day"
     echo "$hash  $target.work-day" | sha256sum -c --quiet
     # A FAT partition refuses both calls. The files there all have the same owner.
@@ -221,6 +225,9 @@ def quoted(*words):
 def prepare(args, state):
     if not args.confirmed_by:
         sys.exit("Nobody confirmed this start. Ask the owner, then name the person with --confirmed-by.")
+    if not args.busy and not args.no_jobs:
+        sys.exit("Name each program that this start must not stop with --busy. A program that waits or uses the "
+                 "graphics card shows no load. When the owner has none, add --no-jobs.")
     new = {}
     for names, base in ((TARGETS, args.esp), (IMAGES, args.data)):
         new |= {name: (getattr(args, kind), f"{base}/{name}") for kind, name in names.items() if getattr(args, kind)}
@@ -237,7 +244,8 @@ def prepare(args, state):
         # A partition holds the new file beside the old one for a moment.
         sizes = [size_of(args.ssh, source) for source, target in new.values() if target.startswith(base + "/")]
         wanted = 64 + (max(sizes, default=0) + (sum(seen["sizes"].values()) if base == args.data else 0) >> 20)
-        if seen["free_mib"].get(base, 0) < wanted:
+        # Only root can read some boot partitions. stage.sh checks the space again.
+        if seen["free_mib"].get(base, wanted) < wanted:
             sys.exit(f"Stop: {base} needs {wanted} MiB of free space.")
     folder = f"{seen['home']}/{args.remote}"
     ssh(args.ssh, quoted("mkdir", "-p", folder))
@@ -268,15 +276,17 @@ def restore(args, state):
     if not state["folder"]:
         sys.exit("There is no result of prepare in this folder.")
     text = state["restore"]
+    roots = dict(pair.split("=", 1) for pair in args.volume)
     for item in state["created"]:
-        volume, _, below = item["home"].strip("/").partition("/")
-        roots = dict(pair.split("=", 1) for pair in args.volume)
-        if volume not in roots:
-            sys.exit(f"Name the Linux folder of {volume} with --volume {volume}=/folder")
-        base = roots[volume].rstrip("/")
-        text += quoted("row", f"{args.esp}/LINUX.CFG", item["image"]) + "\n"
-        text += quoted("aside", f"{base}/{below}", f"{item['image']}.home") + "\n"
-        text += quoted("aside", f"{base}/cranos/images/{item['image']}.img", f"{item['image']}.img") + "\n"
+        image = item["image"]
+        text += quoted("row", f"{args.esp}/LINUX.CFG", image) + "\n"
+        for number, home in enumerate(sorted({home for home in item["homes"] if home})):
+            volume, _, below = home.strip("/").partition("/")
+            if volume not in roots:
+                sys.exit(f"Name the Linux folder of {volume} with --volume {volume}=/folder")
+            base = roots[volume].rstrip("/")
+            text += quoted("aside", f"{base}/{below}", f"{image}.home{number}") + "\n"
+            text += quoted("aside", f"{base}/cranos/images/{image}.img", f"{image}.img") + "\n"
     ssh(state["host"], f"cat > {shlex.quote(state['folder'] + '/restore.sh')}", text)
     print(f"Now a person runs on {state['host']}:\n  sudo bash {state['folder']}/restore.sh\n"
           f"The backup folder is {state['backup']}. The script deletes nothing.")
@@ -332,6 +342,15 @@ class Machine(Person):
         fresh = sorted(set(self.windows()) - known)
         self.steps.note(f"{len(fresh)} windows after {time.monotonic() - began:.1f} s")
         return surface, fresh[0] if fresh else None
+
+    def add(self, package):
+        """Install another package into the container of this test."""
+        made = self.state["created"][-1]
+        entry = self.install(package, into=made["label"])
+        assert entry["image"] == made["image"], entry
+        made = {**made, "programs": [*made["programs"], entry["program"]], "homes": [*made["homes"], entry["home_dir"]]}
+        self.state.save(created=[*self.state["created"][:-1], made])
+        return entry
 
     def finish(self, surface):
         if surface in self.sessions():
@@ -452,14 +471,11 @@ def programs(m, args):
         wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)
         entry = m.install(args.aur, aur=True)
         assert entry["image"] == image, entry
-        m.state.save(created=[*m.state["created"], {"image": image, "home": entry["home_dir"], "label": entry["label"],
-                                                    "programs": [entry["program"]]}])
+        m.state.save(created=[*m.state["created"], {"image": image, "homes": [entry["home_dir"]],
+                                                    "label": entry["label"], "programs": [entry["program"]]}])
     with steps("install a normal package into the same container", needs=["install a package from the AUR"]):
         steps.ready()
-        made = m.state["created"][-1]
-        entry = m.install(args.package, into=made["label"])
-        assert entry["image"] == made["image"], entry
-        m.state.save(created=[*m.state["created"][:-1], {**made, "programs": [*made["programs"], entry["program"]]}])
+        m.add(args.package)
     use_programs(m, args)
 
 
@@ -615,9 +631,7 @@ def later(m, args):
             raise NotRun("add --expect small-windows for a CranOS that gives a window the size of its picture")
         if not m.state["created"]:
             raise NotRun("needs the first install")
-        made = m.state["created"][-1]
-        entry = m.install(args.small, into=made["label"])
-        m.state.save(created=[*m.state["created"][:-1], {**made, "programs": [*made["programs"], entry["program"]]}])
+        entry = m.add(args.small)
         surface, host = m.open(entry)
         window = m.windows()[host]
         m.finish(surface)
@@ -667,6 +681,7 @@ def main():
     linux.add_argument("--confirmed-by", help="who allowed this start of CranOS")
     linux.add_argument("--busy", action="append", default=[], metavar="PATTERN",
                        help="stop when the command line of a process matches. Repeat it for each program")
+    linux.add_argument("--no-jobs", action="store_true", help="the owner has no program that must go on")
     for kind, name in {**TARGETS, **IMAGES}.items():
         linux.add_argument(f"--{kind}", help=f"new {name}. The form :/path names a file on the machine")
     linux.add_argument("--esp", default="/boot/efi/EFI/cranos", help="folder of CranOS on the boot partition")

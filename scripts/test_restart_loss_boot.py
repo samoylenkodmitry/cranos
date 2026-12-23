@@ -9,7 +9,8 @@ must have everything. A program that never ends must stop the restart, and Cance
 
 A close keeps the memory of a program for its next start. The cases close-memory and close-mount use
 a program with much memory and a program with a mounted folder. CranOS can lack the memory copy for
-both of them.
+both of them. The case close-changed changes a file of the closed program on the desktop. The program
+must show the new file after its next start and must not write its old text over it.
 
 --expect-loss turns the result of every case around except close. Use it on a CranOS that ends the
 programs without a request.
@@ -42,7 +43,8 @@ PROGRAMS = {
     "mounted": ("+mount=docs=/vol0/docs:ro", "Mounted"),
 }
 WORK = "It's 5 o'clock: \"A+B\" ~50% (done)?!"
-BLUE, GREEN = (0x20, 0x60, 0xC0), (0x20, 0x80, 0x40)
+CHANGED = "Changed on the desktop after the close"
+BLUE, GREEN, YELLOW = (0x20, 0x60, 0xC0), (0x20, 0x80, 0x40), (0xE0, 0xC0, 0x20)
 READY = "[CRANOS_READY]"
 KEPT = {"save30": "kept", "save5": "kept", "save1": "kept", "work": WORK}
 
@@ -89,6 +91,13 @@ class Session:
     def sessions(self):
         return surfaces(self.desktop.get("/vm/window"))
 
+    def vfs(self, action, path, **more):
+        """Use the file interface of the storage service. It reports an error with the status 200."""
+        reply = self.desktop.post("/storage/vfs", {"action": action, "path": path, **more})
+        if not reply["ok"]:
+            raise LookupError(f"{action} {path}: {reply['error']}")
+        return reply
+
     def storage(self):
         """The service of the folder homes starts on demand. A test must not race with it."""
         self.desktop.client.post_json("/storage/service/start", {}, timeout=60)
@@ -102,33 +111,36 @@ class Session:
     def show(self, surface):
         d = self.desktop
         d.post("/desktop", dict(action="open", app="guest", x=264, y=72, w=1120, h=735))
-        if d.get("/vm/window")["surface_id"] != surface:
+        if d.get("/vm/window").get("surface_id") != surface:
             d.press(tag=f"guest:session:{surface}")
         wait_for("session in front", lambda: d.get("/vm/window")["surface_id"] == surface)
 
     def view(self):
         found = self.desktop.controls(tag="guest:view")
-        assert found, "no guest picture on the desktop"
+        if not found:
+            raise LookupError("no guest picture on the desktop")
         return tuple(round(found[0][key]) for key in ("x", "y", "w", "h"))
 
     def blocks(self):
-        """Count the typed characters and the saved files that the program shows."""
+        """Count the typed characters and the saved files, and see if the program reads its keys."""
         x, y, width, height = self.view()
         picture = Picture(self.desktop.client.get("/screen.bmp?scale=1", timeout=45)[0])
         return (picture.blocks(y + round(68 * height / 700), x, width, BLUE),
-                picture.blocks(y + round(116 * height / 700), x, width, GREEN))
+                picture.blocks(y + round(116 * height / 700), x, width, GREEN),
+                picture.blocks(y + round(176 * height / 700), x, width, YELLOW))
 
     def type(self, text):
         before = self.blocks()[0]
         self.desktop.post("/input", dict(type="text", text=text))
         wait_for("typed text", lambda: self.blocks()[0] == before + len(text))
 
+    def reads_keys(self):
+        wait_for("program that reads its keys", lambda: self.blocks() == (0, 0, 1), 180)
+
     def write(self, program):
         """Type into a program and start its three file saves. Return its surface and the time."""
         surface = self.start(program)
-        wait_for("program with unsaved work", lambda: self.blocks() == (0, 0), 120)
-        # The blank window can come before the program reads its keys.
-        time.sleep(1)
+        self.reads_keys()
         self.type(WORK)
         self.desktop.post("/input", dict(type="key", code="F2"))
         began = time.monotonic()
@@ -166,13 +178,12 @@ class Session:
         """Note the saved files that the storage service has. A copy of the memory can hide a gap."""
         if self.home != "folder":
             return
-        reply = self.desktop.post("/storage/vfs", {"action": "readdir", "path": f"/vol0/homes/{program}"})
-        sizes = {e["name"]: e["size"] for e in reply.get("entries", []) if e["name"].startswith("save")}
+        found = self.vfs("readdir", f"/vol0/homes/{program}")["entries"]
+        sizes = {e["name"]: e["size"] for e in found if e["name"].startswith("save")}
         steps.note(f"files on the disk between the two starts: {sizes}")
 
-    def lost_work(self, program, steps):
-        """Start the program again. It is a new one or it goes on with its old memory."""
-        self.on_disk(program, steps)
+    def again(self, program, steps):
+        """Start the program again. It is a new one or it goes on with its old memory. Return its report."""
         at = len(self.text())
         surface = start_entry(self.desktop, self.programs.index(program), saved=True)
 
@@ -185,7 +196,7 @@ class Session:
             try:
                 self.show(surface)
                 return self.blocks()[0] == len(WORK)
-            except AssertionError:
+            except (AssertionError, LookupError):
                 return None  # A new program ends after its report.
 
         wait_for("program after the second start", back, 120)
@@ -194,7 +205,12 @@ class Session:
         text = wait_for("report of the program", line, 20)[1]
         steps.note(text)
         report = dict(re.findall(r"(\w+)=(\w+)", text.partition(" work=")[0]))
-        report["work"] = text.partition(" work=[")[2].partition("]")[0]
+        report["work"], report["file"] = re.search(r" work=\[(.*)\] file=\[(.*)\]", text).groups()
+        return report
+
+    def lost_work(self, program, steps):
+        self.on_disk(program, steps)
+        report = self.again(program, steps)
         return [f"{name}: {report.get(name) or 'lost'}" for name, value in KEPT.items() if report.get(name) != value]
 
     def found(self, steps, login):
@@ -264,10 +280,40 @@ def close_one(session, steps):
     return session.lost_work(program, steps)
 
 
+def changed_case(session, steps):
+    """Change a file of a closed program. The file belongs to the person, not to the old memory."""
+    vfs, path = session.vfs, "/vol0/homes/unsaved/work"
+    surface = session.start("unsaved")
+    session.reads_keys()
+    session.type(WORK)
+    session.desktop.post("/input", dict(type="key", code="F4"))
+    at = time.monotonic()
+    wait_for("saved text on the disk", lambda: vfs("read", path)["text"] == WORK, 60)
+    steps.note(f"the text was on the disk {time.monotonic() - at:.1f} s after the save")
+    session.close(surface, steps)
+    assert vfs("read", path)["text"] == WORK
+    vfs("write", path, text=CHANGED)
+    assert vfs("read", path)["text"] == CHANGED
+    report, lost = session.again("unsaved", steps), []
+    if report["file"] != CHANGED:
+        lost.append(f"the program reads the old file: {report['file']}")
+    if report["work"] != CHANGED:
+        lost.append(f"the program shows its old text: {report['work']}")
+    if report["start"] == "same":
+        # A person sees a program that is open. The next save is an ordinary step.
+        session.desktop.post("/input", dict(type="key", code="F4"))
+        time.sleep(40)
+    after = vfs("read", path)["text"]
+    steps.note(f"the file on the disk at the end: {after}")
+    if after != CHANGED:
+        lost.append(f"the change on the desktop: {after}")
+    return lost
+
+
 def refuse_case(session, steps):
     """The restart must name the program that does not end. Cancel keeps it."""
     surface = session.start("refuses")
-    time.sleep(2)
+    session.reads_keys()
     session.type("Keep me")
     boots = session.boots()
     session.confirm(session.ask_restart())
@@ -295,11 +341,20 @@ def refuse_case(session, steps):
 
 # Each case: its function, its programs and whether a CranOS without the repair loses something.
 CASES = {
-    "restart": (restart_case, ["unsaved", "chrome"], True),
     "close": (close_case, ["unsaved", "chrome"], False),
+    "close-changed": (changed_case, ["unsaved"], True),
     "close-memory": (close_one, ["heavy"], True),
     "close-mount": (close_one, ["mounted"], True),
+    "restart": (restart_case, ["unsaved", "chrome"], True),
     "refuse": (refuse_case, ["refuses"], True),
+}
+# The desktop reaches only a folder home. The dialog does not depend on the home.
+FOLDER_ONLY = {"close-changed", "refuse"}
+NOTHING = {
+    "restart": "nothing is lost, so this CranOS already asks the programs",
+    "close-changed": "the program took the new file",
+    "close-memory": "nothing is lost. The copy of the memory came in time, see --memory",
+    "close-mount": "nothing is lost, so this CranOS keeps or asks a program with a mount",
 }
 
 
@@ -333,7 +388,7 @@ def run(home, way, args):
             with steps(f"{name}: what is lost"):
                 session.storage()
                 if way == "close-mount":
-                    session.desktop.post("/storage/vfs", {"action": "mkdir", "path": "/vol0/docs"})
+                    session.vfs("mkdir", "/vol0/docs")
                 if way == "refuse":
                     case(session, steps)
                     return steps
@@ -341,7 +396,7 @@ def run(home, way, args):
                 steps.numbers["lost"] = lost
                 steps.note(f"lost: {lost or 'nothing'}")
                 if expect:
-                    assert lost, "nothing is lost, so this CranOS already asks the programs"
+                    assert lost, NOTHING[way]
                 else:
                     assert not lost, f"lost: {lost}"
             return steps
@@ -369,7 +424,7 @@ def main():
     results = []
     for home in args.home or ("folder", "volume"):
         for way in args.case or CASES:
-            if way == "refuse" and (args.expect_loss or home == "volume"):
+            if way in FOLDER_ONLY and home == "volume" or way == "refuse" and args.expect_loss:
                 continue
             results.append(run(home, way, args))
     print("\n".join(steps.table() for steps in results), flush=True)

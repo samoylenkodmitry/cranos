@@ -13,6 +13,7 @@ pkgbuilder.img from linux_app/build_pkgbuilder.py and the CranOS guest kernel.
 import argparse
 import json
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -147,7 +148,9 @@ class Person:
             rows = wait_for("containers", lambda: [c for c in d.controls(clickable=True)
                                                    if c["tag"].startswith("choice:")], 10)
             steps.note(f"containers: {[c['label'] for c in rows]}")
-            d.click(d.center(next(c for c in rows if into.lower() in c["label"].lower())))
+            found = [c for c in rows if into.lower() in c["label"].lower()]
+            assert found, f"no container {into} in the list"
+            d.click(d.center(found[0]))
         elif not self.args.gpu:
             # The emulator has no graphics card for a guest.
             if d.control(tag="installer:option:gpu")["toggled"]:
@@ -212,7 +215,7 @@ class Person:
             self.message()
             state = self.d.get("/vm/window")
             fresh = surfaces(state) - known
-            return state["surface_id"] if state["surface_id"] in fresh and state["presented"] else None
+            return state["surface_id"] if state.get("surface_id") in fresh and state["presented"] else None
 
         surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.3)
         self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
@@ -222,7 +225,7 @@ class Person:
 
     def end(self, surface, seconds=30):
         self.d.post("/desktop", dict(action="open", app="guest"))
-        if self.d.get("/vm/window")["surface_id"] != surface:
+        if self.d.get("/vm/window").get("surface_id") != surface:
             self.d.press(tag=f"guest:session:{surface}")
         self.d.press(tag="window:close", owner="desktop:guest")
         at = time.monotonic()
@@ -240,8 +243,10 @@ class Person:
         return reply
 
     def folder(self, path):
-        """Return the names and sizes of a folder. A missing folder is empty."""
+        """Return the names and sizes of a folder. A folder that is not there yet is empty."""
         reply = self.d.post("/storage/vfs", {"action": "readdir", "path": path})
+        if not reply["ok"] and "readdir status" not in reply["error"]:
+            raise LookupError(f"{path}: {reply['error']}")
         return {e["name"]: e["size"] for e in reply.get("entries", [])}
 
     def restart(self):
@@ -369,6 +374,20 @@ def day(p, record):
         p.page.click("text")
         p.key("v", ctrl=True)
         p.page.wait("pasted text", lambda s: "From CranOS: 100% & more" in s["text"], 15)
+    with steps("copy from one browser to the other", needs=[*page, "install a package from the AUR"]):
+        steps.ready()
+        p.page.click("copy")
+        p.page.wait("copy", lambda s: s["copied"], 10)
+        p.open_folder("docs")
+        p.open_with("work-day.html", aur["label"])
+        p.page.wait("empty page in the other browser", lambda s: not s["copied"], 120)
+        d.press(tag="guest:paste")
+        p.page.click("text")
+        p.key("v", ctrl=True)
+        p.page.wait("pasted text", lambda s: "Copied in the browser: 1 + 1 = 2!" in s["text"], 15)
+        p.end(d.get("/vm/window")["surface_id"])
+        d.post("/desktop", dict(action="open", app="guest"))
+        p.page.wait("first browser", lambda s: s["copied"], 30)
     with steps("sign in", needs=page):
         steps.ready()
         p.page.click("sign")
@@ -403,6 +422,23 @@ def day(p, record):
         refused = [text for text in p.said if "did not open" in text]
         assert not refused, refused
 
+    with steps("open the download in another program", needs=["download a file", "install a package from the AUR"]):
+        steps.ready()
+        known = p.sessions()
+        p.open_folder(*home.split("/")[2:], "Downloads")
+        p.open_with("work-day.txt", aur["label"])
+        surface = wait_for("other program", lambda: next(iter(p.sessions() - known), None), 120)
+        time.sleep(10)
+        steps.picture("the other program shows the file")
+        p.end(surface)
+    with steps("read a file of the computer in a Linux program with a mount"):
+        entry = next((e for e in p.catalog() if e["program"] == "mounted"), None)
+        if not entry:
+            raise NotRun("needs --image with the test programs")
+        surface = p.start(entry)
+        found = re.search(r"REPORT mount=\[(.*)\]", p.log.read_text(errors="replace"))
+        p.end(surface)
+        assert found and found[1] == NOTE.strip(), found and found[1]
     with steps("sound of the browser during file saves", needs=page):
         steps.ready()
         d.post("/desktop", dict(action="open", app="guest"))
@@ -431,12 +467,13 @@ def day(p, record):
     with steps("change a setting"):
         old = d.get("/config")["desktop"]["appearance"]
         p.launcher("dark", "launcher:settings:appearance")
-        d.press(label="Light" if old == "dark" else "Dark", clickable=True)
+        d.press(tag="look:light" if old == "dark" else "look:dark")
         steps.look = wait_for("change", lambda: (now := d.get("/config")["desktop"]["appearance"]) != old and now, 10)
 
     with steps("restart from the menu"):
-        steps.files = p.folder(home) if browser else {}
         p.restart()
+        d.client.post_json("/storage/service/start", {}, timeout=60)
+        wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)
         steps.picture("after")
     again = ["restart from the menu"]
     with steps("the settings and the programs are there after the restart", needs=again):
@@ -559,10 +596,13 @@ def test_image(tmp, source):
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / f"{name}.c", *flags, "-o", tmp / name],
                        check=True)
     (tmp / "refuses.sh").write_text("exec /mnt/test_unsaved refuse\n")
+    (tmp / "mounted.sh").write_text(
+        'echo "REPORT mount=[$(cat /host/docs/note.txt 2>&1)]" >&2\nexec /mnt/test_unsaved\n')
     (tmp / "crash.sh").write_text("/mnt/test_tone 480 left crash 12 &\nexec /mnt/test_unsaved\n")
     commands = [f"write {name} /{name}\nsif /{name} mode 0100755" for name in ("test_unsaved", "test_tone")]
     commands += ["sif /test_tone mode 0104755", "sif /test_tone uid 0"]
-    commands += [f"write {name}.sh /apps/{name}.sh\nsif /apps/{name}.sh mode 0100755" for name in ("refuses", "crash")]
+    commands += [f"write {name}.sh /apps/{name}.sh\nsif /apps/{name}.sh mode 0100755"
+                 for name in ("refuses", "crash", "mounted")]
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input="\n".join(commands) + "\n", text=True,
                    check=True, stdout=subprocess.DEVNULL)
     return image
@@ -588,7 +628,8 @@ def boot(case, args):
             if args.image:
                 files["/cranos/desktop.img"] = test_image(tmp, args.image)
                 catalog += ("desktop refuses+home=dir:/vol0/homes/refuses Refuses\n"
-                            "desktop crash+audio+home=dir:/vol0/homes/crash Crash\n")
+                            "desktop crash+audio+home=dir:/vol0/homes/crash Crash\n"
+                            "desktop mounted+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/mounted Mounted\n")
         disk, esp = tmp / "data.img", tmp / "esp.img"
         build_gpt_ext4_disk(str(seed), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         if files:

@@ -1,12 +1,13 @@
 // A program with unsaved work for the restart test. It keeps the typed text in memory and saves it
 // only when something asks it to end. With the argument "refuse" it never ends on a request. With
-// "memory 6144" it fills this number of MiB before its window opens.
+// "memory 6144" it fills this number of MiB after its window opens. A yellow block shows that it
+// reads its keys.
 //
 // The key F2 starts three file saves without fsync. The test ends the session 30 s after the key, so
 // the files are then 30 s, 5 s and 1 s old. The program finds the marker of its first run at the
 // next start. Then it only prints what it finds in its home. The kernel log shows this line. A close
 // can also keep the memory of the program. The next start then shows the same window. The key F3
-// prints the line with the text from the memory.
+// prints the line with the text from the memory. The key F4 saves the text like an editor does.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -63,21 +64,18 @@ static const char *check(const char *name) {
     return len == SIZE && !memcmp(body, read_back, SIZE) ? "kept" : "damaged";
 }
 
+// Without a text the program has only the file.
 static void report(const char *start, const char *text) {
-    fprintf(stderr, "REPORT start=%s save30=%s", start, check("save30"));
-    fprintf(stderr, " save5=%s save1=%s work=[%s]\n", check("save5"), check("save1"), text);
-}
-
-static int report_files(void) {
-    char text[128] = "";
+    char found[128] = "";
     int file = open("work", O_RDONLY);
     if (file >= 0) {
-        ssize_t len = read(file, text, sizeof(text) - 1);
-        text[len > 0 ? len : 0] = 0;
+        ssize_t len = read(file, found, sizeof(found) - 1);
+        found[len > 0 ? len : 0] = 0;
         close(file);
     }
-    report("new", text);
-    return 3;
+    fprintf(stderr, "REPORT start=%s save30=%s", start, check("save30"));
+    fprintf(stderr, " save5=%s save1=%s", check("save5"), check("save1"));
+    fprintf(stderr, " work=[%s] file=[%s]\n", text ? text : found, found);
 }
 
 // A value in each page makes the memory real.
@@ -94,13 +92,11 @@ static int use_memory(size_t mib) {
 int main(int argc, char **argv) {
     int refuse = argc > 1 && !strcmp(argv[1], "refuse");
     if (!access("started", F_OK))
-        return report_files();
+        return report("new", NULL), 3;
     if (!save("started", "1", 1, 1)) {
         fprintf(stderr, "REPORT no home\n");
         return 3;
     }
-    if (argc > 2 && !strcmp(argv[1], "memory") && !use_memory(strtoul(argv[2], NULL, 10)))
-        return 7;
     for (int number = 1; number < NSIG; number++)
         if (number == SIGTERM || number == SIGINT || number == SIGHUP)
             signal(number, on_signal);
@@ -118,9 +114,10 @@ int main(int argc, char **argv) {
     XFontStruct *font = XLoadQueryFont(display, "9x15bold");
     if (font)
         XSetFont(display, pen, font->fid);
+    size_t memory = argc > 2 && !strcmp(argv[1], "memory") ? strtoul(argv[2], NULL, 10) : 0;
     char text[128] = "";
     size_t len = 0, saved = 0;
-    int draw = 1;
+    int draw = 1, ready = 0;
     struct timespec first = {0}, now;
     for (;;) {
         while (XPending(display)) {
@@ -138,6 +135,8 @@ int main(int argc, char **argv) {
                     clock_gettime(CLOCK_MONOTONIC, &first);
                 else if (key == XK_F3)
                     report("same", text);
+                else if (key == XK_F4 && !save("work", text, len, 0))
+                    return 8;
                 else if (count == 1 && typed[0] >= ' ' && typed[0] < 127 && len + 1 < sizeof(text))
                     text[len++] = typed[0], text[len] = 0;
             }
@@ -166,10 +165,21 @@ int main(int argc, char **argv) {
                 XSetForeground(display, pen, 0x208040);
                 XFillRectangle(display, window, pen, 20 + 40 * i, 100, 32, 32);
             }
+            if (ready) {
+                XSetForeground(display, pen, 0xe0c020);
+                XFillRectangle(display, window, pen, 20, 160, 32, 32);
+            }
             XSetForeground(display, pen, 0);
             XDrawString(display, window, pen, 20, 40, text, (int)len);
             XFlush(display);
             draw = 0;
+            if (!ready) {
+                XSync(display, False);
+                if (memory && !use_memory(memory))
+                    return 7;
+                ready = draw = 1;
+                continue;
+            }
         }
         fd_set files;
         FD_ZERO(&files);

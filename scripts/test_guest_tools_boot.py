@@ -55,6 +55,8 @@ start=$RANDOM$RANDOM
 export WAYLAND_DISPLAY=tools-0
 /mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket tools-0 &
 display=$!
+# The snapshot helper tells this process that the program came back.
+echo "$display" >/tmp/cranos-wl.pid
 for ((i = 0; i < 200; i++)); do
     [[ ! -S $XDG_RUNTIME_DIR/tools-0 ]] || break
     sleep .05
@@ -150,30 +152,37 @@ def without_comment(script):
     return script.replace(longest, b"#".ljust(len(longest)), 1)
 
 
+def dump(image, name, tmp):
+    copy = tmp / "copy"
+    copy.unlink(missing_ok=True)
+    subprocess.run(["debugfs", "-R", f"dump /{name} {copy}", image], check=True, capture_output=True)
+    return copy.read_bytes() if copy.exists() else b""
+
+
 def of_image(image, tmp):
     """The checksums of the tools in an image."""
-    found = {}
-    for name in FILES:
-        copy = tmp / "copy"
-        copy.unlink(missing_ok=True)
-        subprocess.run(["debugfs", "-R", f"dump /{name} {copy}", image], check=True, capture_output=True)
-        if copy.exists() and copy.stat().st_size:
-            found[name] = checksum(copy.read_bytes())
-    return found
+    return {name: checksum(data) for name in FILES if (data := dump(image, name, tmp))}
 
 
 def images(tmp, source):
-    # An installed image has a display program from an earlier build.
     early = tmp / "early"
     early.mkdir()
     server, client = build_compositor(early, ("-O1", "-g")), build_client(tmp)
+    changed = {}
+    # An image of today can have the scripts of this EFI. One more line shows which script runs.
+    for name in ("launch.sh", "session.sh"):
+        (early / name).write_bytes(dump(source, name, tmp) + b"# the script of the image\n")
+        changed[f"/{name}"] = early / name
+    # A small image has no display program. It gets one from another build.
+    if not dump(source, "wl_headless", tmp):
+        changed["/wl_headless"] = server
     report, one, look = tmp / "report.sh", tmp / "one", tmp / "look"
     report.write_text(REPORT)
     subprocess.run(["cc", "-O2", "-static", "-x", "c", "-", "-o", look], input=LOOK, text=True, check=True)
     one.write_text("1\n")
     system, own = tmp / "desktop.img", tmp / "own.img"
     shutil.copyfile(source, system)
-    add_files(system, {"/twins": client, "/look": look, "/wl_headless": server, "/apps/report.sh": report,
+    add_files(system, {"/twins": client, "/look": look, "/apps/report.sh": report, **changed,
                        **libraries(server, ("libwayland-server.so", "libvulkan.so"))})
     shutil.copyfile(system, own)
     add_files(own, {"/etc/cran-own-tools": one})
@@ -210,8 +219,8 @@ class Boot:
         time.sleep(2)
         d.screen(f"report-{index}-{self.log.parent.name}")
         if close:
-            d.press(tag="bar:container")
-            d.press(tag="menu:close-container")
+            reply = d.post("/vm/snapshot/app", {"surface_id": surface, "exit": True})
+            assert reply["ok"], reply
         else:
             d.post("/input", {"type": "key", "code": "q"})
         self.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
@@ -331,8 +340,9 @@ def main():
         image = of_image(system, tmp)
         assert {"x11", "wl_headless", "launch.sh", "session.sh"} <= image.keys(), image
         print("The image has", ", ".join(image), flush=True)
-        for name in image:
-            assert image[name] != tools.sum(name), f"{name} of the image is the one of the EFI"
+        same = [name for name in image if image[name] == tools.sum(name)]
+        # A display program with the same bytes could not show which one runs.
+        assert not {"x11", "wl_headless", "launch.sh", "session.sh"} & set(same), same
         cfg, store, disk = tmp / "LINUX.CFG", tmp / "snapshots.img", tmp / "disk.img"
         cfg.write_text(CATALOG)
         with store.open("wb") as file:

@@ -1,5 +1,6 @@
 //! Parts of the desktop outside the windows: menu bar items, dock and Control Center tiles.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranpose::prelude::*;
@@ -158,6 +159,8 @@ pub struct DockItem {
     pub running: bool,
     /// The open launcher or overflow list keeps its icon pressed.
     pub open: bool,
+    /// The pointer can pull the icon to another place.
+    pub movable: bool,
     pub on_click: Action,
 }
 
@@ -179,6 +182,34 @@ const DOCK_STEP: f32 = metric::DOCK_ICON + metric::DOCK_GAP;
 /// Height of the dock panel: icon, dot and padding.
 pub const DOCK_H: f32 = metric::DOCK_ICON + 16.0;
 
+/// The icon that the pointer pulls. It leaves a gap in the dock and follows the pointer.
+#[derive(Clone)]
+struct PulledIcon {
+    tag: MutableState<Option<String>>,
+    /// Left edge. Only the layer of the icon reads it, so a pointer move composes nothing.
+    left: MutableState<f32>,
+    /// Tags and left edges of the movable icons.
+    places: Rc<RefCell<Vec<(String, f32)>>>,
+}
+
+impl PartialEq for PulledIcon {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.places, &other.places)
+    }
+}
+
+/// Icons with their left edges in the dock.
+fn places(groups: &[Vec<DockItem>]) -> impl Iterator<Item = (&DockItem, f32)> {
+    let mut next = DOCK_PAD;
+    groups.iter().filter(|group| !group.is_empty()).flat_map(move |group| {
+        let left = next;
+        next += DOCK_STEP * group.len() as f32 + SEPARATOR_W;
+        group.iter().enumerate().map(move |(at, item)| (item, left + DOCK_STEP * at as f32))
+    })
+}
+
+const DOCK_PAD: f32 = metric::DOCK_GAP * 0.5 + 1.0;
+
 /// Row of icons on a translucent panel. The wallpaper behind it is smooth, so it needs no blur.
 /// A line separates the groups.
 ///
@@ -186,13 +217,46 @@ pub const DOCK_H: f32 = metric::DOCK_ICON + 16.0;
 #[composable]
 pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
     let p = palette();
-    Row(
+    let pulled = PulledIcon {
+        tag: rememberMutableStateOf(|| None),
+        left: rememberMutableStateOf(|| 0.0),
+        places: remember(|| Rc::new(RefCell::new(Vec::new()))).with(Rc::clone),
+    };
+    *pulled.places.borrow_mut() = places(&groups)
+        .filter(|(item, _)| item.movable)
+        .map(|(item, left)| (item.tag.clone(), left))
+        .collect();
+    Box(
         Modifier::empty()
             .height(DOCK_H)
             .background(p.dock)
             .rounded_corners(radius::DOCK)
-            .border(1.0, p.outline, RoundedCornerShape::uniform(radius::DOCK))
-            .padding_symmetric(metric::DOCK_GAP * 0.5 + 1.0, 0.0),
+            .border(1.0, p.outline, RoundedCornerShape::uniform(radius::DOCK)),
+        BoxSpec::default(),
+        move || {
+            DockRow(groups.clone(), sink.clone(), pulled.clone());
+            let shown = pulled.tag.get().and_then(|tag| groups.iter().flatten().find(|i| i.tag == tag));
+            if let Some(item) = shown {
+                let left = pulled.left;
+                Box(
+                    Modifier::empty()
+                        .size_points(DOCK_STEP, DOCK_H)
+                        .graphics_layer_block(move |layer| layer.translation_x = left.get()),
+                    BoxSpec::default(),
+                    {
+                        let item = item.clone();
+                        move || IconInDock(item.clone())
+                    },
+                );
+            }
+        },
+    );
+}
+
+#[composable]
+fn DockRow(groups: Vec<Vec<DockItem>>, sink: DockSink, pulled: PulledIcon) {
+    Row(
+        Modifier::empty().fill_max_height().padding_symmetric(DOCK_PAD, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             for (index, group) in groups.iter().filter(|g| !g.is_empty()).enumerate() {
@@ -208,10 +272,9 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
                     );
                 }
                 for item in group {
-                    let sink = sink.clone();
-                    let item = item.clone();
+                    let (item, sink, pulled) = (item.clone(), sink.clone(), pulled.clone());
                     cranpose::key(item.tag.clone(), move || {
-                        DockIcon(item.clone(), sink.clone());
+                        DockIcon(item.clone(), sink.clone(), pulled.clone());
                     });
                 }
             }
@@ -221,23 +284,30 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
 
 /// Name and center of the dock icon with this tag. An icon that left the dock has none.
 pub fn dock_label(groups: &[Vec<DockItem>], tag: &str) -> Option<(String, f32)> {
-    let mut x = metric::DOCK_GAP * 0.5 + 1.0;
-    for group in groups.iter().filter(|g| !g.is_empty()) {
-        if let Some(place) = group.iter().position(|item| item.tag == tag) {
-            return Some((group[place].name.clone(), x + DOCK_STEP * (place as f32 + 0.5)));
-        }
-        x += DOCK_STEP * group.len() as f32 + SEPARATOR_W;
-    }
-    None
+    let (item, left) = places(groups).find(|(item, _)| item.tag == tag)?;
+    Some((item.name.clone(), left + DOCK_STEP * 0.5))
 }
 
-/// Reports the secondary button and the pull of an icon. The icon moves below the pointer during
-/// a pull, so the distance counts in the coordinates of the dock.
-async fn dock_press(scope: PointerInputScope, tag: String, sink: DockSink) {
+/// A longer way of the pointer is a pull. `clickable` has the same limit for a click.
+const PULL_START: f32 = 8.0;
+
+struct Press {
+    /// Place of the pointer at the start.
+    x: f32,
+    /// Left edges of this icon and of the first and the last movable icon.
+    left: f32,
+    range: (f32, f32),
+    pulls: bool,
+    /// Last reported number of places.
+    reported: i32,
+}
+
+/// Reports the secondary button and the pull of an icon. The place of the icon changes during a
+/// pull, so the distance counts in the coordinates of the dock.
+async fn dock_press(scope: PointerInputScope, tag: String, sink: DockSink, pulled: PulledIcon) {
     scope
         .await_pointer_event_scope(|events| async move {
-            // Start of the press and the last reported place.
-            let mut press: Option<(f32, Option<i32>)> = None;
+            let mut press: Option<Press> = None;
             loop {
                 let event = events.await_pointer_event().await;
                 let x = event.global_position.x;
@@ -245,18 +315,34 @@ async fn dock_press(scope: PointerInputScope, tag: String, sink: DockSink) {
                     PointerEventKind::Down if event.buttons.contains(PointerButton::Secondary) => {
                         (sink.0)(&tag, DockEvent::Menu);
                     }
-                    PointerEventKind::Down => press = Some((x, None)),
+                    PointerEventKind::Down => {
+                        let places = pulled.places.borrow();
+                        let left = places.iter().find(|place| place.0 == tag).map(|place| place.1);
+                        press = left.zip(places.first().zip(places.last())).map(|(left, (first, last))| {
+                            Press { x, left, range: (first.1, last.1), pulls: false, reported: 0 }
+                        });
+                    }
                     PointerEventKind::Move => {
-                        if let Some((start, last)) = &mut press {
-                            let places = libm::roundf((x - *start) / DOCK_STEP) as i32;
-                            if places != last.unwrap_or(0) {
-                                *last = Some(places);
-                                (sink.0)(&tag, DockEvent::Pull(places));
+                        let Some(press) = &mut press else { continue };
+                        let way = x - press.x;
+                        if !press.pulls {
+                            if way.abs() <= PULL_START {
+                                continue;
                             }
+                            press.pulls = true;
+                            pulled.tag.set(Some(tag.clone()));
+                            (sink.0)(&tag, DockEvent::Hover(false));
+                        }
+                        pulled.left.set((press.left + way).clamp(press.range.0, press.range.1));
+                        let places = libm::roundf(way / DOCK_STEP) as i32;
+                        if places != press.reported {
+                            press.reported = places;
+                            (sink.0)(&tag, DockEvent::Pull(places));
                         }
                     }
                     PointerEventKind::Up | PointerEventKind::Cancel => {
-                        if let Some((_, Some(_))) = press.take() {
+                        if press.take().is_some_and(|press| press.pulls) {
+                            pulled.tag.set(None);
                             let done = event.kind == PointerEventKind::Up;
                             (sink.0)(&tag, DockEvent::Drop { done });
                         }
@@ -269,15 +355,14 @@ async fn dock_press(scope: PointerInputScope, tag: String, sink: DockSink) {
 }
 
 #[composable]
-fn DockIcon(item: DockItem, sink: DockSink) {
+fn DockIcon(item: DockItem, sink: DockSink, pulled: PulledIcon) {
     let p = palette();
     let tag = item.tag.clone();
     let (press, press_tag) = (sink.clone(), tag.clone());
-    let (running, open) = (item.running, item.open);
+    let gap = pulled.tag.get().as_ref() == Some(&tag);
+    let open = item.open && !gap;
     let click = item.on_click.clone();
-    let icon = item.icon.clone();
-    let badge = item.badge.clone();
-    Column(
+    Box(
         Modifier::empty()
             .test_tag(item.tag.clone())
             .content_description(item.name.clone())
@@ -289,20 +374,43 @@ fn DockIcon(item: DockItem, sink: DockSink) {
                     let fill = Rect { x: 1.0, y: 3.0, width: s.width - 2.0, height: s.height - 9.0 };
                     scope.draw_round_rect_at(fill, Brush::solid(p.control_hover), CornerRadii::uniform(radius::PANEL));
                 }
-                if running {
-                    let dot = Point::new(s.width * 0.5, s.height - 5.0);
-                    scope.draw_circle(Brush::solid(p.label), dot, 2.0);
-                }
             })
             .pointer_input(item.tag.clone(), move |scope| {
                 let (sink, tag) = (sink.clone(), tag.clone());
                 hover(scope, move |on| (sink.0)(&tag, DockEvent::Hover(on)))
             })
-            .pointer_input(item.tag.clone(), move |scope| dock_press(scope, press_tag.clone(), press.clone()))
-            .clickable_with_indication(Indication::NONE, move |_| click.run())
+            .pointer_input(item.tag.clone(), move |scope| {
+                dock_press(scope, press_tag.clone(), press.clone(), pulled.clone())
+            })
+            .clickable_with_indication(Indication::NONE, move |_| click.run()),
+        BoxSpec::default(),
+        move || {
+            if !gap {
+                IconInDock(item.clone());
+            }
+        },
+    );
+}
+
+/// Picture of an icon with the dot of a running program.
+#[composable]
+fn IconInDock(item: DockItem) {
+    let ink = palette().label;
+    let running = item.running;
+    Column(
+        Modifier::empty()
+            .width(DOCK_STEP)
+            .fill_max_height()
+            .draw_behind(move |scope| {
+                if running {
+                    let s = scope.size();
+                    let dot = Point::new(s.width * 0.5, s.height - 5.0);
+                    scope.draw_circle(Brush::solid(ink), dot, 2.0);
+                }
+            })
             .padding_each(0.0, 5.0, 0.0, 0.0),
         ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
-        move || AppIconView(icon.clone(), metric::DOCK_ICON, badge.clone()),
+        move || AppIconView(item.icon.clone(), metric::DOCK_ICON, item.badge.clone()),
     );
 }
 

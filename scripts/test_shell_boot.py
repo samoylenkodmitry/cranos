@@ -551,8 +551,8 @@ def exercise_two_guests(client, log_path, capture):
             time.sleep(0.05)
 
     # The guest behind the closed one keeps the window.
-    d.post("/desktop", {"action": "open", "app": "guest"})
     closing = vm_win()["surface_id"]
+    d.post("/desktop", {"action": "open", "app": "guest", "surface_id": closing})
     d.press(tag="window:close", owner="desktop:guest")
     leaves(closing)
     info = vm_win()

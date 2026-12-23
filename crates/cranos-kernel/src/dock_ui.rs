@@ -184,6 +184,7 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
         badge: String::new(),
         running: d.windows[id.index()].open,
         open: false,
+        movable: false,
         on_click: Action::new(move || {
             shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
         }),
@@ -192,7 +193,7 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
 
 fn kept_item(shared: &Shared, d: &DesktopState, program: &Program) -> DockItem {
     match program {
-        Program::Builtin(id) => builtin_item(shared, d, *id),
+        Program::Builtin(id) => DockItem { movable: true, ..builtin_item(shared, d, *id) },
         Program::Linux { index, label, .. } => DockItem {
             tag: format!("dock:{}", program.name()),
             name: label.clone(),
@@ -200,6 +201,7 @@ fn kept_item(shared: &Shared, d: &DesktopState, program: &Program) -> DockItem {
             badge: String::new(),
             running: live_window::is_program_running(*index),
             open: false,
+            movable: true,
             on_click: Action::new(act(shared, program.open())),
         },
     }
@@ -214,6 +216,7 @@ fn guest_item(shared: &Shared, task: &V2DockTask) -> DockItem {
         badge: String::new(),
         running: true,
         open: false,
+        movable: false,
         on_click: Action::new(act(shared, UiAction::FocusV2Window(task.host_id))),
     }
 }
@@ -225,11 +228,11 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
     let _ = rev;
     let shared = handle.0;
     let hovered = cranpose::rememberMutableStateOf(|| None::<String>);
-    let (groups, screen, menu_open) = {
+    let (groups, screen, no_label) = {
         let s = shared.borrow();
         let d = &s.desktop;
-        let menu_open = d.dock_overflow_open || d.dock_menu.is_some();
-        (dock_groups(&shared, &s), Size::new(d.screen_w, d.screen_h), menu_open)
+        let no_label = d.dock_overflow_open || d.dock_menu.is_some() || d.dock_pull.is_some();
+        (dock_groups(&shared, &s), Size::new(d.screen_w, d.screen_h), no_label)
     };
     let (left, width) = place(&groups, screen);
     let top = screen.height - DOCK_AREA_H + (DOCK_AREA_H - parts::DOCK_H) * 0.5;
@@ -259,7 +262,7 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
             Dock(shown.clone(), sink);
         },
     );
-    if !menu_open {
+    if !no_label {
         DockLabel(hovered, groups, left, screen.height - DOCK_AREA_H);
     }
 }
@@ -333,6 +336,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         badge: String::new(),
         running: false,
         open: d.launcher.is_some(),
+        movable: false,
         on_click: Action::new({
             let shared = Rc::clone(shared);
             move || {
@@ -359,6 +363,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             badge: String::from(badge),
             running: true,
             open: false,
+            movable: false,
             on_click: Action::new(act(shared, UiAction::OpenApplication(handle))),
         });
     }
@@ -395,6 +400,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
             badge: format!("+{hidden}"),
             running: false,
             open: d.dock_overflow_open,
+            movable: false,
             on_click: Action::new(move || {
                 let mut s = shared.borrow_mut();
                 let next = !s.desktop.dock_overflow_open;

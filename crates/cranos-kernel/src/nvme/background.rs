@@ -16,6 +16,8 @@ type Reply = Arc<OnceLock<Result<Vec<u8>>>>;
 const PAGE: usize = 4096;
 /// A new request waits this long for the recovery of the controller.
 const WAIT: u64 = 5_000_000_000;
+const COMMAND_LIMIT: u64 = 5_000_000_000;
+const FLUSH_LIMIT: u64 = 3_000_000_000;
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The time of the next look at an idle controller or of the next recovery step.
 static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
@@ -25,15 +27,28 @@ pub(super) fn wake() {
     NEXT_STEP.store(0, Ordering::Release);
 }
 
+fn flush_command(nsid: u32) -> NvmeCmd {
+    let mut cmd = NvmeCmd::ZERO;
+    cmd.nsid = nsid;
+    cmd
+}
+
 #[derive(Default)]
 pub(super) struct Slot {
     command: Option<Command>,
 }
 
+/// The offset and the length cover whole sectors. The length fits into one command.
+pub(super) enum Request<'a> {
+    Read { offset: u64, len: usize },
+    Write { offset: u64, data: &'a [u8], flush: bool },
+    Flush,
+}
+
 #[derive(Clone, Copy)]
 enum Operation {
     Read(usize),
-    Write,
+    Write { flush: bool },
     Flush,
 }
 
@@ -50,35 +65,33 @@ impl NvmeController {
         &mut self,
         nsid: u32,
         sector: usize,
-        offset: usize,
-        data: &[u8],
-        write: bool,
+        request: &Request,
         reply: Reply,
     ) -> Result<()> {
-        let cmd = self.transfer_command(
-            nsid,
-            sector,
-            (offset / sector) as u64,
-            data.len() / sector,
-            write,
-        )?;
-        if write {
-            unsafe {
-                core::ptr::copy_nonoverlapping(data.as_ptr(), cmd.prp1 as *mut u8, data.len())
-            };
-        }
+        let lba = |offset: u64| offset / sector as u64;
+        let (cmd, op, limit) = match *request {
+            Request::Read { offset, len } => {
+                let cmd = self.transfer_command(nsid, sector, lba(offset), len / sector, false)?;
+                (cmd, Operation::Read(len), COMMAND_LIMIT)
+            }
+            Request::Write { offset, data, flush } => {
+                let count = data.len() / sector;
+                let cmd = self.transfer_command(nsid, sector, lba(offset), count, true)?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), cmd.prp1 as *mut u8, data.len())
+                };
+                (cmd, Operation::Write { flush }, COMMAND_LIMIT)
+            }
+            Request::Flush => (flush_command(nsid), Operation::Flush, FLUSH_LIMIT),
+        };
         let now = cpu::now_nanos();
         self.command_started(now);
         self.background.command = Some(Command {
             cid: self.io_q.submit(cmd),
             nsid,
-            op: if write {
-                Operation::Write
-            } else {
-                Operation::Read(data.len())
-            },
+            op,
             reply,
-            deadline: now + 5_000_000_000,
+            deadline: now + limit,
         });
         BUSY.store(true, Ordering::Release);
         Ok(())
@@ -121,18 +134,16 @@ impl NvmeController {
                         unsafe { core::slice::from_raw_parts(self.bounce_phys as *const u8, len) };
                     Ok(bytes.to_vec())
                 }
-                Operation::Write => {
+                Operation::Write { flush: true } => {
                     // The controller finishes a submitted write even if the
                     // application has already stopped and dropped its reply.
-                    let mut flush = NvmeCmd::ZERO;
-                    flush.nsid = command.nsid;
-                    command.cid = self.io_q.submit(flush);
+                    command.cid = self.io_q.submit(flush_command(command.nsid));
                     command.op = Operation::Flush;
-                    command.deadline = now + 3_000_000_000;
+                    command.deadline = now + FLUSH_LIMIT;
                     self.background.command = Some(command);
                     return true;
                 }
-                Operation::Flush => Ok(Vec::new()),
+                Operation::Write { flush: false } | Operation::Flush => Ok(Vec::new()),
             },
         };
         if self.io_q.fault().is_none() {
@@ -189,15 +200,50 @@ pub(crate) fn ready_before_idle() -> bool {
     false
 }
 
-/// The caller supplies page-aligned ranges on a dedicated volume. An async
-/// task may issue at most one command per poll. No poll waits on the device.
+/// Runs one command and returns the data of a read. No poll waits on the device.
 /// A request waits for a short recovery. Each command and each wait has a bound.
+pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result<Vec<u8>> {
+    let mut reply = Reply::default();
+    let mut submitted = false;
+    let mut limit = None;
+    poll_fn(|_| {
+        if !submitted {
+            let (controller, nsid, sector) = locate(disk.index, 0, 0)?;
+            if controller.background.command.is_some() {
+                // The bound of the other command also limits this wait.
+                return Poll::Pending;
+            }
+            if let Err(error) = controller.recover() {
+                let now = cpu::now_nanos();
+                let wait = controller.recovery.health() == Health::Recovering
+                    && now < *limit.get_or_insert(now + WAIT);
+                return if wait { Poll::Pending } else { Poll::Ready(Err(error)) };
+            }
+            disk.check_at(controller.epoch())?;
+            controller.begin_io(nsid, sector, &request, reply.clone())?;
+            if let Request::Write { flush: false, .. } = request {
+                disk.wrote(controller.epoch());
+            }
+            submitted = true;
+        }
+        // The driver drops its part of the reply after the end of the command.
+        match Arc::get_mut(&mut reply).and_then(OnceLock::take) {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// The caller supplies page-aligned ranges on a dedicated volume. A flush follows each write.
+/// An async task may issue at most one command per poll.
 pub(crate) async fn transfer(
     disk: &OpenDisk,
     offset: usize,
     data: &mut [u8],
     write: bool,
 ) -> Result<()> {
+    let mut disk = *disk;
     let (controller, _, sector) = locate(disk.index, offset as u64, data.len() as u64)?;
     if !matches!(sector, 512 | 4096)
         || offset % PAGE != 0
@@ -211,36 +257,14 @@ pub(crate) async fn transfer(
         return Err("invalid NVMe transfer limit");
     }
     for (i, part) in data.chunks_mut(chunk).enumerate() {
-        let reply = Arc::new(OnceLock::new());
-        let mut submitted = false;
-        let mut limit = None;
-        poll_fn(|_| {
-            if !submitted {
-                let (controller, nsid, sector) = locate(disk.index, 0, 0)?;
-                if controller.background.command.is_some() {
-                    // The bound of the other command also limits this wait.
-                    return Poll::Pending;
-                }
-                if let Err(error) = controller.recover() {
-                    let now = cpu::now_nanos();
-                    let wait = controller.recovery.health() == Health::Recovering
-                        && now < *limit.get_or_insert(now + WAIT);
-                    return if wait { Poll::Pending } else { Poll::Ready(Err(error)) };
-                }
-                disk.check_at(controller.epoch())?;
-                controller.begin_io(nsid, sector, offset + i * chunk, part, write, reply.clone())?;
-                submitted = true;
-            }
-            let Some(result) = reply.get() else {
-                return Poll::Pending;
-            };
-            let bytes = result.as_ref().map_err(|e| *e)?;
-            if !write {
-                part.copy_from_slice(bytes);
-            }
-            Poll::Ready(Ok::<_, &'static str>(()))
-        })
-        .await?;
+        let offset = (offset + i * chunk) as u64;
+        if write {
+            let request = Request::Write { offset, data: part, flush: true };
+            command(&mut disk, request).await?;
+        } else {
+            let request = Request::Read { offset, len: part.len() };
+            part.copy_from_slice(&command(&mut disk, request).await?);
+        }
     }
     Ok(())
 }

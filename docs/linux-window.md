@@ -184,6 +184,18 @@ A closed program can come back from its kept memory. The desktop gives it the fi
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 
+## Documents that a program can change
+
+**Open With** gives a program one file. The program can change a text, a document or a picture until its session ends. It can only read programs, disk images, sound and video. The message after the open says which case holds and why. **Settings**, **Applications**, **Open Files** lists each open file with its program. **Make Read-Only** takes the right back at once.
+
+- The program sees a folder with this file and with the files that it makes there. It sees no other file of the real folder. Its new files have hidden names with the start `.cran-save-` in the real folder.
+- A program can write into the file, or make a new file and rename it over the old one. It can also keep a backup file. The [rules](../crates/cranos-runtime/src/document.rs) hold the document under its real name at every moment. The storage service replaces it in one step after the new content is on the disk. The new file gets the owner and the mode of the old one.
+- The first program with a file can change it. Another container can only read it until the first session ends. The message names the first program.
+- An image from an older builder, an older `STORAGE.CPO`, a volume that is read-only and a document that is a link give a file for reading only.
+- A power cut can leave hidden files. The next open of the same document deletes them when the document is there and no other session uses them.
+
+The [boot test](../scripts/test_guest_documents_boot.py) covers a full volume, a power cut in the middle of a save, two programs with one file and a volume that is read-only.
+
 ## Public web access
 
 A catalog row can grant web access to one application. A row without the suffix retains loopback access only. The label has no effect on permissions.

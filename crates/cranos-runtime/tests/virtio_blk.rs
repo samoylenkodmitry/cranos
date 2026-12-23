@@ -992,6 +992,31 @@ fn a_slow_disk_gets_no_more_waits_until_it_is_fast() {
     assert_eq!(run(100 * US), (true, true));
 }
 
+#[test]
+fn a_late_look_at_the_reply_does_not_make_the_disk_slow() {
+    let mut file = GuestDiskFile(vec![5; 8192], false);
+    let channel = ApBlkChannel::new();
+    let mut guest = Guest::new(proxy(&channel, 8192));
+    let mut run = |disk: u64, look: u64| {
+        guest.put(READ, 1, 0, 512);
+        guest.notify();
+        let waits = guest.is_fast();
+        cpu::pass(disk);
+        assert!(channel.service_once(&mut file));
+        cpu::pass(look);
+        assert!(guest.pump(true));
+        waits
+    };
+    // One slow request ends the waits. No CPU waits for the next reply, so a CPU looks at it late.
+    assert!(run(5000 * US, 0));
+    assert!(!run(100 * US, 500 * US));
+    for _ in 0..4 {
+        assert!(run(100 * US, 500 * US), "the late look keeps the waits off");
+    }
+    assert!(run(500 * US, 0));
+    assert!(!run(100 * US, 0));
+}
+
 /// Two real threads. The CPU waits for a very short time, so both sides often end together.
 #[test]
 fn two_cores_lose_no_reply() {

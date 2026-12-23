@@ -5,7 +5,7 @@
 //! device at any time. The desktop core still finishes the request, because a volume must see the
 //! result of each write.
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
 use cranos_runtime::virtio_blk::SHORT_WAIT;
 
@@ -46,6 +46,7 @@ pub struct ApBlkChannel {
     job: SpinMutex<Option<Job>>,
     /// A read of the image ends with an error at this time.
     limit: SpinMutex<Option<u64>>,
+    replied: AtomicU64,
     failed: AtomicBool,
 }
 
@@ -57,6 +58,7 @@ impl ApBlkChannel {
             reply: SpinMutex::new(Vec::new()),
             job: SpinMutex::new(None),
             limit: SpinMutex::new(None),
+            replied: AtomicU64::new(0),
             failed: AtomicBool::new(false),
         }
     }
@@ -91,6 +93,11 @@ impl ApBlkChannel {
     #[inline]
     pub fn has_reply(&self) -> bool {
         self.mailbox.has_reply()
+    }
+
+    /// The time of the last reply of the desktop core.
+    pub fn replied(&self) -> u64 {
+        self.replied.load(Ordering::Relaxed)
     }
 
     /// The volume lost a write of the guest.
@@ -154,6 +161,7 @@ impl ApBlkChannel {
         *self.limit.lock() = None;
         let ok = reply.is_ok();
         *self.reply.lock() = reply.unwrap_or_default();
+        self.replied.store(crate::cpu::now_nanos(), Ordering::Relaxed);
         self.mailbox.complete(ok)
     }
 

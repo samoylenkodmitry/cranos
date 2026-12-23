@@ -249,7 +249,7 @@ impl<'a> BlkDevice<'a> {
                 self.active = Some(active);
                 return;
             }
-            self.pace.end(crate::cpu::now_nanos());
+            self.pace.end(self.backing.channel().map_or(0, ApBlkChannel::replied));
             if !active.dropped {
                 unsafe { self.finish(&active.request, mem, ensure_ram, counters) };
             }

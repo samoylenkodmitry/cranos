@@ -25,9 +25,11 @@ impl Pace {
         self.started = Some(now);
     }
 
-    pub fn end(&mut self, now: u64) {
+    /// `replied`: the disk had the last reply at this time. A guest CPU can take the reply much
+    /// later, when it did not wait. This says nothing about the disk.
+    pub fn end(&mut self, replied: u64) {
         if let Some(started) = self.started.take() {
-            self.slow = now.saturating_sub(started) >= SHORT_WAIT;
+            self.slow = replied.saturating_sub(started) >= SHORT_WAIT;
         }
     }
 

@@ -549,7 +549,7 @@ fn set_layouts(shared: &Shared, layouts: Vec<Layout>) -> impl Fn() + 'static {
     act(shared, UiAction::UpdateConfig(ConfigChange::SetKeyboardLayouts(layouts)))
 }
 
-/// Keyboard layouts. The first one is active after a start.
+/// Keyboard layouts and the one that is active after a start.
 fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
     let layouts = crate::keyboard::layouts();
     let more: Vec<_> = Layout::all().filter(|layout| !layouts.contains(layout)).collect();
@@ -567,11 +567,9 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
     Group(move || {
         let rows = Rows::default();
         let last = list.len() - 1;
+        let first = Layout::first(&list, crate::keyboard::is_found());
         for (index, layout) in list.iter().enumerate() {
-            let detail = match index {
-                0 if last > 0 => "Active after a start",
-                _ => "",
-            };
+            let detail = if last > 0 && index == first { "Active after a start" } else { "" };
             let (sh, list, id) = (Rc::clone(&sh), list.clone(), layout.id());
             rows.row(layout.name(), detail, move || {
                 let moved = |to: usize| {

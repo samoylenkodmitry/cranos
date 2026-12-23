@@ -198,13 +198,13 @@ def main():
             return run
 
         def kept(d):
-            d.state(keyboard_layout="us")
-            assert d.config() == {"chosen": "us,de", "layouts": "us,de", "found": False}, d.config()
-            print("PASS The list stays after a restart", flush=True)
+            d.state(keyboard_layout="de")
+            assert d.config() == {"chosen": "de,us", "layouts": "de,us", "found": False}, d.config()
+            print("PASS The list stays after a restart and starts with its first layout", flush=True)
 
         usb = (*machine_without_ps2(), "-device", "qemu-xhci,id=usb", "-device", "usb-kbd,bus=usb.0")
         probe(tmp, esp, volumes=(linux,), extra_devices=(*usb, *qmp),
-              exercise=step("usb", the_page_of_the_settings, types_with_each_layout, lambda d: d.layouts("us,de")))
+              exercise=step("usb", the_page_of_the_settings, types_with_each_layout, lambda d: d.layouts("de,us")))
         probe(tmp, esp, extra_devices=qmp, exercise=step("ps2", kept, types_with_each_layout))
 
 

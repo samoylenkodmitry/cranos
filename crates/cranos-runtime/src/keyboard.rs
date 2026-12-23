@@ -145,6 +145,13 @@ impl Layout {
         found
     }
 
+    /// Place of the layout that is active after a start. A list of the person starts with its first
+    /// layout. Nobody chose a `found` list, so it starts with its first layout that has Latin letters. A
+    /// person who does not know about the list can type a file name, an address and a password then.
+    pub fn first(list: &[Self], found: bool) -> usize {
+        list.iter().position(|layout| !found || layout.is_latin()).unwrap_or(0)
+    }
+
     /// `de-latin1`, `pl2` and `ruwin_alt-UTF-8` are names of console maps. `de_CH` and `fr-bepo` are
     /// other layouts.
     fn is_console_map(self, name: &str) -> bool {
@@ -288,11 +295,9 @@ impl Keyboard {
         Self { layouts: Vec::new(), active: 0, caps: false, caps_held: false, dead: None, held: [None; 256] }
     }
 
-    /// Starts with a list. A list of the person starts with its first layout. Nobody chose a `found` list,
-    /// so it starts with its first layout that has Latin letters. A person who does not know about the
-    /// list can type a file name, an address and a password then.
+    /// Starts with a list, see [`Layout::first`].
     pub fn start(&mut self, layouts: Vec<Layout>, found: bool) {
-        self.active = layouts.iter().position(|layout| !found || layout.is_latin()).unwrap_or(0);
+        self.active = Layout::first(&layouts, found);
         self.layouts = layouts;
         self.dead = None;
     }

@@ -189,7 +189,7 @@ if [[ ${#AUR[@]} != 0 ]]; then
     if ! python3 -B /mnt/aur.py --work /tmp/aur --config /tmp/pacman-build.conf --cache "$PKGCACHE" \
         "${AUR[@]}" >/tmp/aur-files; then
         FAIL_REASON="$(grep '^AUR: ' "$LOG_FILE" | tail -n 1 | tr -cd '\40-\176' | cut -c1-400)"
-        FAIL_REASON="${FAIL_REASON:-the AUR build failed (see pkgbuilder.log)}"
+        FAIL_REASON="${FAIL_REASON:-$(last_line)}"
         exit 1
     fi
     readarray -t AUR_FILES </tmp/aur-files

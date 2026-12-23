@@ -2,7 +2,8 @@
 """Reset the NVMe controller below a Linux guest with a saved home.
 
 own   The home is a volume on its own disk. The guest writes past its page cache and sends no flush.
-      Then the controller reports a fatal status. The fsync of the guest must fail.
+      Then the controller reports a fatal status and the disk loses its write cache. The fsync of the
+      guest must fail.
 boot  One disk holds the EFI system partition, the guest image and a folder home. The controller
       reports a fatal status while the guest saves files.
 
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).with_name("linux_app")))
 
 import build as linux_build
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_guest_volume import create
 from make_usb_image import build_image
 from test_disk_faults_boot import Machine, Watch
@@ -53,9 +55,10 @@ echo > tried && sync tried || report "no marker"
 %s
 """
 FAULTS = {
-    # The file keeps its place on the disk. The direct write reaches the drive without a flush. The
-    # kernel shows no report of a guest with a lost write. The guest ends early only after an error.
-    "own": """dd if=/dev/zero of=new bs=1M count=1 oflag=direct conv=notrunc,fsync status=none; sleep 7
+    # The journal is quiet after 7 s. The file keeps its place on the disk, so the direct write reaches
+    # the drive without a flush. The kernel shows no report of a guest with a lost write. The guest
+    # ends early only after an error.
+    "own": """sleep 7
 yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc status=none || report "no write"
 sleep 7; sync new && sleep 100; exit 3""",
     "boot": """n=0
@@ -124,8 +127,8 @@ def check_system_partition(image, files):
 
 
 class Test:
-    def __init__(self, client, machine, log):
-        self.client, self.machine, self.log = client, machine, log
+    def __init__(self, client, machine, log, home):
+        self.client, self.machine, self.log, self.home = client, machine, log, home
 
     def get(self, path):
         return json.loads(self.client.get(path, timeout=60)[0])
@@ -158,10 +161,9 @@ class Test:
         self.start()
         return self.finish()
 
-    def stats(self):
+    def written(self):
         devices = self.machine.call("query-blockstats")
-        found = next(d["stats"] for d in devices if d["qdev"] and "disk" in d["qdev"].split("/"))
-        return found["wr_bytes"], found["flush_operations"]
+        return next(d["stats"]["wr_bytes"] for d in devices if d["qdev"] and "disk" in d["qdev"].split("/"))
 
     def break_controller(self):
         disk = self.machine.devices()["disk"]
@@ -181,29 +183,26 @@ class Test:
 
 def own(test):
     test.start()
-    # The guest writes 1 MiB twice. The journal is quiet before the second write.
-    first = test.stats()[0]
-    test.wait("first write", 30, lambda: test.stats()[0] >= first + MIB)
-    time.sleep(3)
-    written, flushes = test.stats()
-    test.wait("second write", 20, lambda: test.stats()[0] >= written + MIB)
+    test.wait("write without a flush", 60, lambda: len(test.home.cache) * SECTOR >= MIB)
     # The program ends its write before the fault. Linux commits the journal 5 s after the write.
     time.sleep(1)
-    now = test.stats()
+    # The disk refuses the flush that QEMU sends when the machine stands still.
+    lost = test.home.cut_power() * SECTOR
     test.break_controller()
-    print(f"  disk: {(now[0] - written) // 1024} KiB written, {now[1] - flushes} flushes", flush=True)
-    assert now[1] == flushes, "the guest sent a flush before the fault"
+    test.home.powered = True
+    print(f"  disk: {lost // 1024} KiB without a flush are lost", flush=True)
+    assert lost >= MIB, "the guest sent a flush before the fault"
     test.recovered()
-    lost = "'Files' failed: Linux home write failed"
-    test.wait("error in the guest", 20, lambda: lost in test.log.read_text(errors="replace"))
+    line = "'Files' failed: Linux home write failed"
+    test.wait("error in the guest", 20, lambda: line in test.log.read_text(errors="replace"))
     test.wait("end of the guest", 20, lambda: not test.get("/vm/window")["active"])
     print("  guest: sync failed", flush=True)
 
 
 def boot(test):
     test.start()
-    first = test.stats()[0]
-    test.wait("saved files", 30, lambda: test.stats()[0] >= first + MIB)
+    first = test.written()
+    test.wait("saved files", 30, lambda: test.written() >= first + MIB)
     test.break_controller()
     test.recovered()
     report = test.finish()
@@ -227,9 +226,10 @@ def run(case, args, tmp):
                 extra_esp_files=[(name, str(path)) for name, path in files.items()])
     endpoint = tmp / "monitor"
     devices = ["-qmp", f"unix:{endpoint},server=on,wait=off"]
-    if case == "own":
+    disk = FaultDisk(tmp / "home.img", tmp / "home") if case == "own" else None
+    if disk:
         image, model, device = tmp / "esp.img", tmp / "data.img", "nvme"
-        devices += ["-drive", f"id=home,if=none,format=raw,file={tmp / 'home.img'}",
+        devices += ["-drive", f"id=home,if=none,format=raw,file={disk.uri}",
                     "-device", "nvme,id=disk,drive=home,serial=HOME"]
     else:
         image, model, device = tmp / "all.img", None, "nvme,id=disk"
@@ -241,7 +241,7 @@ def run(case, args, tmp):
             sock.settimeout(60)
             sock.connect(str(endpoint))
             with sock.makefile("rb") as stream:
-                test = Test(client, Machine(sock, stream), tmp / "serial.log")
+                test = Test(client, Machine(sock, stream), tmp / "serial.log", disk)
                 test.post("/vr/desktop/grant", {})
                 if case == "boot":
                     test.storage("start")

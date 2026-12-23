@@ -37,14 +37,18 @@ fn the_same_file_gives_the_same_picture() {
 fn a_damaged_file_gives_no_picture() {
     let whole = file(48);
     assert_eq!(whole.len(), FILE_BYTES);
-    let mut size = whole.clone();
-    size[8] = 64;
+    let (mut width, mut height) = (whole.clone(), whole.clone());
+    width[8] = 64;
+    height[13] = 1;
     let mut name = whole.clone();
     name[7] = b'2';
     for (what, bytes) in [
         ("an empty file", Vec::new()),
         ("a cut file", whole[..FILE_BYTES - 1].to_vec()),
-        ("another size", size),
+        ("only the start", whole[..16].to_vec()),
+        ("a longer file", [whole.clone(), vec![0]].concat()),
+        ("another width", width),
+        ("another height", height),
         ("another kind of file", name),
         ("a clear picture", file(0)),
         ("a file of zeros", vec![0; FILE_BYTES]),

@@ -73,6 +73,7 @@ pub fn resolution_json(path: Option<&str>, verb: Option<IntentVerb>) -> String {
                     "detail": c.detail,
                     "is_default": c.is_default,
                     "is_user_override": c.is_user_override,
+                    "fits": c.fits,
                 })
             })
             .collect();

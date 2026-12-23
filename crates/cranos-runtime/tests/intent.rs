@@ -1,6 +1,6 @@
 use cranos_runtime::intent::{
-    IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
-    resolve_intent_for_kind, resolve_media, sanitize_open_filename,
+    IntentBinding, IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, MediaType, NativeHandler, describe_binary_preview,
+    resolve_intent, resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
 use cranos_runtime::program_types::{Opens, ProgramTypes};
@@ -247,6 +247,49 @@ fn the_package_of_a_program_decides_what_it_opens() {
     // Source code is plain text for the package.
     let code = open("main.rs");
     assert!(place(&code, "one/alpha") < place(&code, "two/beta"));
+}
+
+#[test]
+fn programs_for_another_type_stand_in_the_second_list() {
+    let catalog = parse_catalog(
+        b"one keys Passwords\n\
+          two sheets Sheets\n\
+          three gamma+web Gamma\n\
+          four tool Tool\n\
+          old audacious Old Player\n\
+          old keys Old Passwords\n\
+          pkgbuilder pkgbuilder+web Package Builder\n",
+    )
+    .unwrap();
+    let programs = [
+        ProgramTypes::new("one", "keys", Some("application/x-keepass2\n")),
+        ProgramTypes::new("two", "sheets", Some("text/csv\napplication/vnd.oasis.opendocument.spreadsheet\n")),
+        ProgramTypes::new("three", "gamma", Some("x-scheme-handler/https\ntext/html\n")),
+        // This package takes a file and names no types.
+        ProgramTypes::new("four", "tool", Some("")),
+    ];
+    let lists = |path: &str, bindings: &[IntentBinding]| {
+        let found = resolve_intent_for_kind(path, false, None, None, bindings, &catalog, &programs);
+        let names = |fits| -> Vec<String> {
+            let of_list = found.candidates.iter().filter(|c| c.fits == fits);
+            of_list.filter(|c| matches!(c.target, IntentTarget::Container { .. })).map(|c| c.label.clone()).collect()
+        };
+        assert!(found.candidates.iter().all(|c| c.fits || matches!(c.target, IntentTarget::Container { .. })));
+        (names(true), names(false))
+    };
+
+    let (fits, others) = lists("page.html", &[]);
+    assert_eq!(fits, ["Gamma"]);
+    assert_eq!(others, ["Passwords", "Sheets", "Tool", "Old Player", "Old Passwords"]);
+    assert_eq!(lists("table.ods", &[]).0, ["Sheets"]);
+    // An image from an older builder has no types. The name of the program gives a guess.
+    assert_eq!(lists("song.flac", &[]).0, ["Old Player", "Gamma"]);
+    assert_eq!(lists("data.unknown", &[]).0, Vec::<String>::new());
+
+    // The choice of the person fits. It cannot be the package builder.
+    let chosen = |key: &str| [IntentBinding { media: MediaType::Html, verb: IntentVerb::View, target: container(key) }];
+    assert_eq!(lists("page.html", &chosen("four/tool")).0, ["Tool", "Gamma"]);
+    assert_eq!(lists("page.html", &chosen("pkgbuilder/pkgbuilder")), (fits, others));
 }
 
 #[test]

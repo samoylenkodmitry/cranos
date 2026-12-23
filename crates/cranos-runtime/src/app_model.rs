@@ -325,6 +325,11 @@ pub fn is_demo_or_combo_program(prog: &str) -> bool {
     matches!(prog, "venuscheck" | "nvencprobe" | "shared" | "calc" | "pkgbuilder")
 }
 
+/// The image that makes other images. It is no program for a person.
+pub fn is_package_builder(entry: &Entry) -> bool {
+    entry.image() == "pkgbuilder" || entry.program() == "pkgbuilder"
+}
+
 pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {
     let prog = entry.program();
     if is_demo_or_combo_program(prog) {
@@ -457,10 +462,7 @@ pub fn synthesize_linux_catalog(
     let mut apps: Vec<AppRecord> = Vec::new();
 
     for entry in entries {
-        if is_demo_or_combo_entry(entry)
-            || entry.image() == "pkgbuilder"
-            || entry.program() == "pkgbuilder"
-        {
+        if is_demo_or_combo_entry(entry) || is_package_builder(entry) {
             continue;
         }
         let prof_id = ids.profile_id(entry);

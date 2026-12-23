@@ -7,6 +7,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use crate::app_model::is_package_builder;
 use crate::linux_app::Entry;
 use crate::program_types::{Opens, ProgramTypes, opens_of};
 use crate::system_config::{container_key, valid_container_key};
@@ -447,6 +448,8 @@ pub struct IntentCandidate {
     pub detail: String,
     pub is_default: bool,
     pub is_user_override: bool,
+    /// The program names this type, or the person chose it. A menu shows the others in a second list.
+    pub fits: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,6 +512,7 @@ pub fn resolve_media(
                 detail: String::from(detail),
                 is_default: false,
                 is_user_override: false,
+                fits: true,
             });
         }
     };
@@ -551,7 +555,7 @@ pub fn resolve_media(
     // 2. Installed Linux containers (skipping dedicated VR headset game entries by default).
     let mut scored_containers: Vec<(u8, IntentCandidate)> = Vec::new();
     for entry in catalog {
-        if entry.vrbus || entry.vr_grant.is_some() || !(entry.allow_grants || media.is_link()) {
+        if entry.vrbus || entry.vr_grant.is_some() || !(entry.allow_grants || media.is_link()) || is_package_builder(entry) {
             continue;
         }
         let score = match opens_of(programs, entry) {
@@ -583,6 +587,7 @@ pub fn resolve_media(
                 detail,
                 is_default: false,
                 is_user_override: false,
+                fits: score >= 2,
             },
         ));
     }
@@ -632,6 +637,7 @@ pub fn resolve_media(
                     detail,
                     is_default: true,
                     is_user_override: true,
+                    fits: true,
                 },
             );
         }
@@ -655,6 +661,7 @@ pub fn resolve_media(
         if cand.target == default {
             cand.is_default = true;
             cand.is_user_override = is_user_override;
+            cand.fits = true;
         }
     }
     // Move default candidate to the top for predictable UI and keyboard focus.
@@ -677,7 +684,7 @@ pub fn resolve_media(
 fn target_available(target: &IntentTarget, catalog: &[Entry]) -> bool {
     match target {
         IntentTarget::Native(_) => true,
-        IntentTarget::Container { key } => catalog.iter().any(|e| container_key(e) == *key),
+        IntentTarget::Container { key } => catalog.iter().any(|e| container_key(e) == *key && !is_package_builder(e)),
     }
 }
 

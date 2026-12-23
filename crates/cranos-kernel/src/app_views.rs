@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{
-    Badge, ButtonKind, ContentBar, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle, PushButton,
-    ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, Switch, TextArea,
-    TextField, ToggleButton, Toolbar, CursorText,
+    Badge, ButtonKind, ContentBar, CursorText, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
+    PushButton, ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, Switch,
+    TextArea, TextField, ToggleButton, Toolbar,
 };
 use cranos_shell::document::{CodeActions, Document, Snippet, code_color};
 use cranos_shell::files::bytes_text;

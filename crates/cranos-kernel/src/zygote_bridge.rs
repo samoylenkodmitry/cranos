@@ -39,6 +39,11 @@ pub fn take_notice() -> Option<String> {
     NOTICE.lock().take()
 }
 
+/// The desktop shows this text once.
+pub(crate) fn set_notice(text: String) {
+    *NOTICE.lock() = Some(text);
+}
+
 /// RAII guard unregistering a shared Zygote host VM when its VM exits.
 pub(crate) struct ZygoteHostGuard {
     binding: Binding,

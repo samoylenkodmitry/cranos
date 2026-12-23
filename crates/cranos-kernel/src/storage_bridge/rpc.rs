@@ -24,6 +24,8 @@ struct Frame {
     // VFS2 has no request ID. After a timeout the worker still owes one
     // SEND for its last RECV. No later RECV may overtake that reply.
     discard_reply: bool,
+    /// The service ended after its last reply. This happens right after an eject.
+    ended: bool,
 }
 
 impl Frame {
@@ -33,6 +35,7 @@ impl Frame {
             op: 0,
             data: None,
             discard_reply: false,
+            ended: false,
         }
     }
 }
@@ -56,9 +59,14 @@ impl RpcMailbox {
         self.state.store(RpcState::Idle as u32, Ordering::Release);
     }
 
+    /// The service has ended. The caller still gets a reply that is here.
     pub(super) fn abort(&self, generation: u64) {
-        let frame = self.frame.lock();
-        if frame.generation == generation {
+        let mut frame = self.frame.lock();
+        if frame.generation != generation {
+            return;
+        }
+        frame.ended = self.state.load(Ordering::Relaxed) == RpcState::ReplyReady as u32;
+        if !frame.ended {
             self.state
                 .store(RpcState::Aborted as u32, Ordering::Release);
         }
@@ -147,7 +155,8 @@ impl RpcMailbox {
             frame.data = None;
             Err(STATUS_EIO)
         };
-        self.state.store(RpcState::Idle as u32, Ordering::Release);
+        let next = if frame.ended { RpcState::Aborted } else { RpcState::Idle };
+        self.state.store(next as u32, Ordering::Release);
         Some(result)
     }
 }

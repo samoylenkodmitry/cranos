@@ -296,6 +296,22 @@ pub struct AppRecord {
     pub library_root: Option<String>,
 }
 
+impl AppRecord {
+    fn unquoted_command(&self) -> &str {
+        self.command.trim().trim_matches('"').trim()
+    }
+
+    /// Settings and Windows launch must agree on host paths, including quoted
+    /// NTFS paths and volume names such as vol0:. A drive letter belongs to the guest.
+    pub fn uses_host_path(&self) -> bool {
+        let path = self.unquoted_command();
+        path.starts_with('/')
+            || path.split_once(':').is_some_and(|(drive, _)| {
+                drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic()
+            })
+    }
+}
+
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -859,25 +875,19 @@ pub fn resolve_windows_placement(
     }
     // A saved backend override can pair a discovered host path with a Windows VM.
     // Check the path before selecting an image or reusing a running guest.
-    let command = app.command.trim();
-    let path = command.trim_matches('"').trim();
-    if path.is_empty() {
+    if app.unquoted_command().is_empty() {
         return Err(format!(
             "Application '{}' has no Windows executable command configured.",
             app.label
         ));
     }
-    let host_volume = path
-        .split_once(':')
-        .is_some_and(|(drive, _)| drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic());
-    if path.starts_with('/') || host_volume {
+    if app.uses_host_path() {
         return Err(format!(
-            "'{}' uses a CranOS host path. Choose {} or an app installed in the Windows image.",
-            app.label,
+            "Use {} for this host app.",
             AppBackend::LinuxWine.label()
         ));
     }
-    let exe_path = String::from(command);
+    let exe_path = String::from(app.command.trim());
     match &app.container_target {
         ContainerTarget::Assigned(pid) => {
             let Some(prof) = profiles.iter().find(|p| p.id == *pid) else {

@@ -430,8 +430,12 @@ fn windows_placement_never_reinterprets_a_host_install_as_a_guest_program() {
     ] {
         app.container_target = target;
         let error = resolve_windows_placement(&app, &profiles).unwrap_err();
-        assert!(error.contains("Linux + Wine"), "{error}");
+        assert_eq!(error, "Use Linux + Wine for this host app.");
     }
+    // An arbitrary catalog label must not push the recovery action out of the toast.
+    app.label = "Viewer ".repeat(40);
+    let warning = resolve_windows_placement(&app, &profiles).unwrap_err();
+    assert_eq!(warning, "Use Linux + Wine for this host app.");
     app.backend = AppBackend::LinuxWine;
     let wine = resolve_wine_app_launch(&app).unwrap();
     assert_eq!(wine.mount.unwrap().host_path, "/ntfs2/Program Files/Viewer");
@@ -466,20 +470,23 @@ fn windows_placement_preserves_guest_commands_for_shared_and_dedicated_apps() {
     for path in [
         r"C:\Program Files\Editor\編集.exe",
         r#""D:\Other Apps\Map.exe""#,
+        "D:/Other Apps/Map.exe",
     ] {
         app.command = String::from(path);
+        assert!(!app.uses_host_path(), "{path}");
         let dedicated = resolve_windows_placement(&app, &profiles).unwrap();
         assert!(!dedicated.shared);
         assert_ne!(dedicated.profile_id, map.profile_id);
         assert_eq!(dedicated.exe_path, path);
     }
-    for path in [
-        " ",
-        "\"\"",
-        "vol0:/Apps/Map.exe",
-        " \"/ntfs0/Apps/Map.exe\" ",
+    for (path, host) in [
+        (" ", false),
+        ("\"\"", false),
+        ("vol0:/Apps/Map.exe", true),
+        (" \"/ntfs0/Apps/Map.exe\" ", true),
     ] {
         app.command = String::from(path);
+        assert_eq!(app.uses_host_path(), host, "{path}");
         assert!(
             resolve_windows_placement(&app, &profiles).is_err(),
             "{path}"

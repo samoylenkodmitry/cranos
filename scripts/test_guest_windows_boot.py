@@ -550,7 +550,8 @@ def shared_guest(d):
     dock.menu(names()["Alarm"])
     dock.choose("item:quit")
     wait_until(lambda: surfaces(d.get("/vm/window")) == {group, twins}, lambda: d.get("/vm/window"))
-    assert windows(d)[host]["focused"] and not common_window()["open"], (windows(d), common_window())
+    wait_windows(d, f"focus of {host} again", lambda ws: ws[host]["focused"])
+    assert not common_window()["open"], common_window()
 
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)

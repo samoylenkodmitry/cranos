@@ -207,6 +207,8 @@ flowchart LR
 - **Brightness**: Control Center has a slider for the brightness of a laptop display. The brightness keys do the same. The [mailbox](../crates/cranos-runtime/src/brightness.rs) in the PCI configuration of an NVIDIA GPU takes the value, as the firmware does it.
   - CranOS uses the mailbox only when the ACPI tables name it and the GPU has it at the same place. It asks the GPU for the first time when a person looks at the slider or presses a key.
   - The slider ends at 5 percent, because the display is black at 0.
+- **Buttons of the computer**: CranOS switches the computer to ACPI mode and takes the power button from the firmware. A press asks for a shutdown in the same panel as the menu. A long press still turns the computer off, because the hardware does that.
+  - The [events](../crates/cranos-runtime/src/acpi_events.rs) of the controller get their meaning from the ACPI tables of the computer. CranOS does nothing for the sleep key and the lid.
 
 ## 9. Crate & Module Map
 

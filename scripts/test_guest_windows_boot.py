@@ -417,8 +417,12 @@ def shared_guest(d):
     # The guest runs without a program at first. The requests below add one each. A click on the icon
     # of a program without a GPU asks for X11, which has no windows of its own here.
     def start(program):
-        reply = d.post("/zygote/spawn", {"group": "pair", "program": program})
+        reply = d.post("/zygote/spawn", {"group": "pair", "program": program, "label": program.title()})
         assert reply["ok"], reply
+
+    def running():
+        return [a["program"] for g in d.get("/zygote/status")["groups"] for a in g["apps"]
+                if a["state"] == "running"]
 
     d.post("/zygote/warm", {"group": "pair", "image": "desktop", "venus": False, "web": False})
     wait_until(lambda: any(g["ready"] for g in d.get("/zygote/status")["groups"]),
@@ -443,14 +447,34 @@ def shared_guest(d):
     dock.choose("item:quit")
     wait_windows(d, "one window", lambda ws: list(ws) == [own])
     assert icon_tags(dock) == ["dock:launcher", right, left], icon_tags(dock)
-    wait_until(lambda: [a["program"] for g in d.get("/zygote/status")["groups"] for a in g["apps"]
-                        if a["state"] == "running"] == ["left"], lambda: d.get("/zygote/status"))
+    wait_until(lambda: running() == ["left"], lambda: d.get("/zygote/status"))
     start("right")
     wait_windows(d, "all windows again", lambda ws: len(ws) == 4)
     assert rows(left) == {own}, windows(d)
-    d.post("/config", {"dock": USUAL})
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": d.get("/vm/window")["surface_id"]})
+
+    # Programs without windows share the common window when no other program has one. Each has its
+    # own icon. The end of one does not end the guest, and the end of the last one does.
+    start("timer")
+    start("backup")
+    wait_until(lambda: sorted(running()) == ["backup", "left", "right", "timer"], running)
+    assert icon_tags(dock) == ["dock:launcher", right, left], icon_tags(dock)
+    for tag in (left, right):
+        dock.menu(tag)
+        dock.choose("item:quit")
+
+    def names():
+        return {c["label"]: c["tag"] for c in dock.icons() if c["tag"].startswith("dock:guest:")}
+
+    wait_until(lambda: list(names()) == ["Timer", "Backup"], names)
+    d.screen("shared-guest-names")
+    dock.menu(names()["Timer"])
+    dock.choose("item:quit")
+    wait_until(lambda: list(names()) == ["Backup"] and running() == ["backup"], names)
+    dock.menu(names()["Backup"])
+    dock.choose("item:quit")
+    wait_until(lambda: not names(), names)
     wait_released(d)
+    d.post("/config", {"dock": USUAL})
     print("PASS two programs in one guest have an own icon each", flush=True)
 
 
@@ -733,6 +757,9 @@ def main():
         for name, arguments in (("left", "own"), ("right", "")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(SHARED.replace("{arguments}", arguments))
+        for name in ("timer", "backup"):
+            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+            script.write_text("#!/bin/bash\nexec sleep 1000\n")
         for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)

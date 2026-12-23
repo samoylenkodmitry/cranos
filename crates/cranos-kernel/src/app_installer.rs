@@ -14,10 +14,15 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::app_model::{
     ContainerProfile, ContainerTarget, install_target, joins_container, matches_linux_install,
+};
+use cranos_runtime::installer::{
+    BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
+    InstallStage, display_disk_path, pack_progress, package_list_has_aur,
+    parse_builder_progress_line, unpack_progress,
 };
 use cranos_runtime::linux_app::{
     InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
@@ -112,6 +117,18 @@ impl Default for InstallOptions {
     }
 }
 
+/// Live progress snapshot of an in-flight (or cancelling / publishing) install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveInstallSnapshot {
+    pub job_id: u64,
+    pub package: String,
+    pub stage: InstallStage,
+    pub item_count: u16,
+    pub elapsed_secs: u64,
+    pub can_cancel: bool,
+    pub description: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallerSnapshot {
     pub query: String,
@@ -128,6 +145,36 @@ pub struct InstallerSnapshot {
     pub auto_clipboard: bool,
     pub installing: Option<String>,
     pub builder_available: bool,
+    pub builder_notice: Option<String>,
+    pub builder_caps: BuilderCapabilities,
+    pub install_block_reason: Option<String>,
+    pub active_install: Option<ActiveInstallSnapshot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BuilderProbeKey {
+    catalog_ptr: usize,
+    catalog_len: usize,
+    storage_ready: bool,
+    guests_stay_in_folder: bool,
+    probe_epoch: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TargetProbeKey {
+    image: String,
+    in_use: bool,
+    storage_ready: bool,
+    catalog_ptr: usize,
+    catalog_len: usize,
+    probe_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TargetProbeResult {
+    has_aur: bool,
+    not_installer_built: bool,
+    missing_target_disk: bool,
 }
 
 struct InstallerState {
@@ -138,7 +185,11 @@ struct InstallerState {
     audio: bool,
     persistent_home: bool,
     auto_clipboard: bool,
-    active: Option<Arc<ActiveInstall>>,
+    lifecycle: InstallLifecycle<Arc<ActiveInstall>>,
+    probe_epoch: u64,
+    builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
+    target_cache: Option<(TargetProbeKey, TargetProbeResult)>,
+    last_ui_tick: (u64, u8, u16, u64),
 }
 
 /// An install from the start of the builder guest to the entry in the catalog.
@@ -151,24 +202,80 @@ struct ActiveInstall {
     replaces: ImageReplacement,
     /// The user wanted the GPU, but the builder has no driver for a new image.
     without_gpu: bool,
+    /// App session ID allocated by `tools::start_entry`, used by Cancel to stop the builder.
+    session_id: u64,
 }
 
 /// The job of the builder guest, or 0. A job number is random and never 0.
 static BUILDER_JOB: AtomicU64 = AtomicU64::new(0);
+/// The app session ID (`tools::start_entry` instance ID) of the running builder guest, or 0.
+static BUILDER_SESSION: AtomicU64 = AtomicU64::new(0);
+/// Packed `(InstallStage, item_count)` updated lock-free from the builder guest's COM1 output.
+static BUILDER_PROGRESS: AtomicU32 = AtomicU32::new(0);
+/// Set if `BuilderRun` drops without `mark_exited()` (cancelled or builder window closed).
+static BUILDER_ABORTED_JOB: AtomicU64 = AtomicU64::new(0);
 
 /// The builder guest holds this value while it runs.
-pub struct BuilderRun(u64);
+pub struct BuilderRun {
+    job_id: u64,
+    exited_naturally: bool,
+}
 
 impl BuilderRun {
     fn new(job_id: u64) -> Self {
+        BUILDER_ABORTED_JOB.store(0, Ordering::Release);
+        BUILDER_PROGRESS.store(pack_progress(InstallStage::Starting, 0), Ordering::Release);
+        BUILDER_SESSION.store(0, Ordering::Release);
         BUILDER_JOB.store(job_id, Ordering::Release);
-        Self(job_id)
+        Self {
+            job_id,
+            exited_naturally: false,
+        }
+    }
+
+    /// Binds the builder guest's allocated session ID so Cancel and COM1 progress target only this guest.
+    pub fn attach_session(&self, session_id: u64) {
+        if BUILDER_JOB.load(Ordering::Acquire) == self.job_id {
+            BUILDER_SESSION.store(session_id, Ordering::Release);
+        }
+    }
+
+    /// Records that the builder guest exited on its own rather than being cancelled/dropped early.
+    pub fn mark_exited(&mut self) {
+        self.exited_naturally = true;
     }
 }
 
 impl Drop for BuilderRun {
     fn drop(&mut self) {
-        let _ = BUILDER_JOB.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire);
+        if !self.exited_naturally {
+            BUILDER_ABORTED_JOB.store(self.job_id, Ordering::Release);
+        }
+        let _ = BUILDER_JOB.compare_exchange(self.job_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        BUILDER_SESSION.store(0, Ordering::Release);
+    }
+}
+
+/// Returns the active builder `job_id` when `session_id` belongs to the package builder guest.
+pub fn builder_job_for_session(session_id: u64) -> u64 {
+    if session_id == 0 {
+        return 0;
+    }
+    let job = BUILDER_JOB.load(Ordering::Acquire);
+    if job != 0 && BUILDER_SESSION.load(Ordering::Acquire) == session_id {
+        job
+    } else {
+        0
+    }
+}
+
+/// Lock-free, allocation-free COM1 progress hook called on newlines from the builder guest only.
+pub fn observe_builder_serial_line(job_id: u64, line: &[u8]) {
+    if job_id == 0 || BUILDER_JOB.load(Ordering::Acquire) != job_id {
+        return;
+    }
+    if let Some((stage, count)) = parse_builder_progress_line(line) {
+        BUILDER_PROGRESS.store(pack_progress(stage, count), Ordering::Release);
     }
 }
 
@@ -180,7 +287,11 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     audio: true,
     persistent_home: true,
     auto_clipboard: false,
-    active: None,
+    lifecycle: InstallLifecycle::new(),
+    probe_epoch: 1,
+    builder_cache: None,
+    target_cache: None,
+    last_ui_tick: (0, 0, 0, 0),
 });
 
 /// Curated daily-driver packages shown before any live search query is typed.
@@ -279,10 +390,209 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Forces a fresh disk and capability probe of `pkgbuilder.img` and target images.
+pub fn rescan_builder() {
+    let mut st = STATE.lock();
+    st.probe_epoch = st.probe_epoch.wrapping_add(1).max(1);
+    st.builder_cache = None;
+    st.target_cache = None;
+}
+
+fn default_autodiscovered_builder_entry() -> Option<cranos_runtime::linux_app::Entry> {
+    cranos_runtime::linux_app::parse(
+        b"pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n",
+    )
+    .ok()?
+    .pop()
+}
+
+fn probe_builder_capabilities_uncached(
+    catalog: &[cranos_runtime::linux_app::Entry],
+    storage_ready: bool,
+    guests_stay_in_folder: bool,
+) -> BuilderCapabilities {
+    let catalog_entry = catalog
+        .iter()
+        .find(|e| e.image() == "pkgbuilder" || e.program() == "pkgbuilder");
+    let (disk, auto_discovered, from_catalog) = match catalog_entry {
+        Some(entry) => (entry.disk(), false, true),
+        None => (String::from("vol0:/cranos/pkgbuilder.img"), true, false),
+    };
+    if GuestDiskFile::open(&disk).is_err() {
+        return BuilderCapabilities {
+            presence: if from_catalog {
+                BuilderPresence::CatalogMissingDisk
+            } else {
+                BuilderPresence::Missing
+            },
+            auto_discovered: false,
+            storage_ready,
+            guests_stay_in_folder,
+            disk_path: from_catalog.then_some(disk),
+            ..BuilderCapabilities::default()
+        };
+    }
+    BuilderCapabilities {
+        presence: BuilderPresence::Ready,
+        auto_discovered,
+        supports_names: ext4::container_image_has_root_file(&disk, BUILDER_NAMES_MARKER),
+        supports_list: ext4::container_image_has_root_file(&disk, BUILDER_LIST_MARKER),
+        supports_aur: ext4::container_image_has_root_file(&disk, BUILDER_AUR_MARKER),
+        supports_venus: ext4::container_image_has_root_file(&disk, "venus"),
+        storage_ready,
+        guests_stay_in_folder,
+        disk_path: Some(disk),
+    }
+}
+
+fn cached_builder_capabilities(
+    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+) -> (BuilderCapabilities, u64) {
+    let storage_ready = crate::storage_bridge::is_service_ready();
+    let guests_stay_in_folder = crate::storage_bridge::guests_stay_in_folder();
+    let probe_epoch = STATE.lock().probe_epoch;
+    let key = BuilderProbeKey {
+        catalog_ptr: Arc::as_ptr(catalog) as *const () as usize,
+        catalog_len: catalog.len(),
+        storage_ready,
+        guests_stay_in_folder,
+        probe_epoch,
+    };
+    if let Some((cached_key, caps)) = STATE.lock().builder_cache.as_ref()
+        && *cached_key == key
+    {
+        return (caps.clone(), probe_epoch);
+    }
+    let caps = probe_builder_capabilities_uncached(catalog, storage_ready, guests_stay_in_folder);
+    STATE.lock().builder_cache = Some((key, caps.clone()));
+    (caps, probe_epoch)
+}
+
+fn cached_target_probe(
+    image: &str,
+    in_use: bool,
+    has_explicit_target: bool,
+    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    probe_epoch: u64,
+) -> TargetProbeResult {
+    if !in_use {
+        return TargetProbeResult::default();
+    }
+    let storage_ready = crate::storage_bridge::is_service_ready();
+    let key = TargetProbeKey {
+        image: String::from(image),
+        in_use,
+        storage_ready,
+        catalog_ptr: Arc::as_ptr(catalog) as *const () as usize,
+        catalog_len: catalog.len(),
+        probe_epoch,
+    };
+    if let Some((cached_key, res)) = STATE.lock().target_cache.as_ref()
+        && *cached_key == key
+    {
+        return *res;
+    }
+    let out_vol = preferred_native_home_vol();
+    let disk = format!("vol0:/cranos/{image}.img");
+    let res = match GuestDiskFile::open(&disk) {
+        Ok(GuestDiskFile::Storage { vol, .. }) if vol == out_vol => {
+            let has_aur = ext4::read_container_root_file(&disk, PACKAGE_LIST)
+                .ok()
+                .flatten()
+                .is_some_and(|list| package_list_has_aur(&list));
+            TargetProbeResult {
+                has_aur,
+                not_installer_built: false,
+                missing_target_disk: false,
+            }
+        }
+        Ok(_) => TargetProbeResult {
+            has_aur: false,
+            not_installer_built: true,
+            missing_target_disk: false,
+        },
+        Err(_) => TargetProbeResult {
+            has_aur: false,
+            not_installer_built: false,
+            // Installer-built images live under storage-service (`/cranos/images/`); before the
+            // storage service starts we cannot distinguish absent from unmounted yet.
+            missing_target_disk: has_explicit_target && storage_ready,
+        },
+    };
+    STATE.lock().target_cache = Some((key, res));
+    res
+}
+
+fn compute_install_block_reason(
+    builder_caps: &BuilderCapabilities,
+    selected: Option<&(String, PackageSource)>,
+    target_container: Option<&str>,
+    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    probe_epoch: u64,
+) -> Option<String> {
+    let (pkg, source) = selected?;
+    let profiles = crate::app_registry::snapshot().0;
+    let target = match target_container {
+        Some(wanted) => match install_target(&profiles, wanted) {
+            Ok(profile) => Some(profile.clone()),
+            Err(reason) => return Some(reason),
+        },
+        None => None,
+    };
+    let image = target
+        .as_ref()
+        .map_or_else(|| package_image(pkg), |t| t.image.clone());
+    let in_use = target.is_some()
+        || plan_install(catalog, &image, None).is_ok_and(|used| !used.programs.is_empty());
+    let probe = cached_target_probe(&image, in_use, target.is_some(), catalog, probe_epoch);
+    if probe.not_installer_built {
+        return Some(format!(
+            "The installer did not build {image}.img. Add the package on a host."
+        ));
+    }
+    if probe.missing_target_disk {
+        return Some(format!("Container image {image}.img was not found on disk."));
+    }
+    builder_caps.block_reason(
+        *source == PackageSource::Aur,
+        in_use,
+        probe.has_aur,
+        !image.starts_with("pkg_"),
+    )
+}
+
 pub fn snapshot() -> InstallerSnapshot {
-    let builder_available = find_pkgbuilder_entry().is_some();
+    let catalog = live_window::catalog();
+    let (builder_caps, probe_epoch) = cached_builder_capabilities(&catalog);
+    let now_ns = crate::cpu::now_nanos();
+    let (selected, target_container) = {
+        let st = STATE.lock();
+        (st.search.selected.clone(), st.target_container.clone())
+    };
+    let install_block_reason = compute_install_block_reason(
+        &builder_caps,
+        selected.as_ref(),
+        target_container.as_deref(),
+        &catalog,
+        probe_epoch,
+    );
     let st = STATE.lock();
     let results = st.search.visible_results(featured_packages);
+    let active_install = st.lifecycle.active().map(|job| {
+        let elapsed_secs = now_ns.saturating_sub(job.started_ns) / 1_000_000_000;
+        let description = job
+            .stage
+            .describe(&job.package, job.item_count, elapsed_secs);
+        ActiveInstallSnapshot {
+            job_id: job.job_id,
+            package: job.package.clone(),
+            stage: job.stage,
+            item_count: job.item_count,
+            elapsed_secs,
+            can_cancel: job.stage.can_cancel(),
+            description,
+        }
+    });
     InstallerSnapshot {
         query: st.search.query.clone(),
         searching: st.search.searching,
@@ -296,8 +606,12 @@ pub fn snapshot() -> InstallerSnapshot {
         audio: st.audio,
         persistent_home: st.persistent_home,
         auto_clipboard: st.auto_clipboard,
-        installing: st.active.as_ref().map(|a| a.opts.package.clone()),
-        builder_available,
+        installing: active_install.as_ref().map(|a| a.package.clone()),
+        builder_available: builder_caps.is_ready(),
+        builder_notice: builder_caps.readiness_notice(),
+        builder_caps,
+        install_block_reason,
+        active_install,
     }
 }
 
@@ -504,16 +818,32 @@ pub fn finish_search(
 }
 
 fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
-    live_window::catalog()
+    if let Some(entry) = live_window::catalog()
         .iter()
         .find(|e| e.image() == "pkgbuilder" || e.program() == "pkgbuilder")
         .cloned()
+    {
+        return Some(entry);
+    }
+    if GuestDiskFile::open("vol0:/cranos/pkgbuilder.img").is_ok() {
+        return default_autodiscovered_builder_entry();
+    }
+    None
 }
 
 /// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
 pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
+    }
+    if let Some(cur) = STATE.lock().lifecycle.active() {
+        if cur.stage == InstallStage::Cancelling {
+            return Err(format!(
+                "Previous install of '{}' is still stopping. Try again in a moment.",
+                cur.package
+            ));
+        }
+        return Err(format!("Already installing '{}'.", cur.package));
     }
     let target = match opts.target_container.as_deref() {
         Some(wanted) => Some(install_target(&crate::app_registry::snapshot().0, wanted)?.clone()),
@@ -541,10 +871,16 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     };
 
     let builder = find_pkgbuilder_entry()
-        .ok_or("LINUX.CFG has no pkgbuilder container. Build pkgbuilder.img on a host first.")?;
+        .ok_or("Package builder (pkgbuilder.img) is not installed on this device.")?;
+    let builder_disk = builder.disk();
+    if GuestDiskFile::open(&builder_disk).is_err() {
+        return Err(format!(
+            "LINUX.CFG lists pkgbuilder, but {} was not found on disk.",
+            display_disk_path(Some(&builder_disk))
+        ));
+    }
     // The line of an AUR package has the source `aur` after the name.
-    let from_aur = |list: &String| list.lines().any(|l| l.split_whitespace().nth(1) == Some("aur"));
-    let aur = opts.source == PackageSource::Aur || packages.as_ref().is_some_and(from_aur);
+    let aur = opts.source == PackageSource::Aur || packages.as_deref().is_some_and(package_list_has_aur);
     // A build script of the AUR is foreign code. The storage service must keep it in its folder.
     if aur && !crate::storage_bridge::guests_stay_in_folder() {
         return Err(String::from("STORAGE.CPO is too old for a package from the AUR. Install a new one."));
@@ -556,12 +892,11 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
         (!image.starts_with("pkg_"), BUILDER_NAMES_MARKER),
         (aur, BUILDER_AUR_MARKER),
     ];
-    let disk = builder.disk();
-    if needed.iter().any(|&(need, file)| need && !ext4::container_image_has_root_file(&disk, file)) {
+    if needed.iter().any(|&(need, file)| need && !ext4::container_image_has_root_file(&builder_disk, file)) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
     // Without a driver in the builder the new image has none, so its entry must not ask for the GPU.
-    let without_gpu = opts.gpu && !in_use && !ext4::container_image_has_root_file(&disk, "venus");
+    let without_gpu = opts.gpu && !in_use && !ext4::container_image_has_root_file(&builder_disk, "venus");
     opts.gpu &= !without_gpu;
 
     let replaces = ImageReplacement::new(&image_path(&out_vol, &image))
@@ -606,6 +941,11 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     if started.starts_with("error:") {
         return Err(format!("Failed to start pkgbuilder container: {started}"));
     }
+    let session_id = if BUILDER_JOB.load(Ordering::Acquire) == job_id {
+        BUILDER_SESSION.load(Ordering::Acquire)
+    } else {
+        0
+    };
 
     let place = target.as_ref().map_or_else(
         || String::from("new isolated container"),
@@ -613,11 +953,66 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     );
     let again = if aur && in_use { " It builds the AUR packages of this container again." } else { "" };
     let msg = format!("Installing '{}' ({}) into {place}...{again}", opts.package, opts.source.label());
+    let package = opts.package.clone();
+    let started_ns = crate::cpu::now_nanos();
+    let active = Arc::new(ActiveInstall {
+        opts,
+        out_vol,
+        image,
+        target,
+        replaces,
+        without_gpu,
+        session_id,
+    });
     let mut st = STATE.lock();
-    st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces, without_gpu }));
+    if let Err(err) = st.lifecycle.begin(job_id, package, started_ns, active) {
+        drop(st);
+        if session_id != 0 {
+            crate::tools::close_guest(session_id, true);
+        }
+        return Err(err);
+    }
     st.search.status = msg.clone();
     st.search.error = None;
     Ok(msg)
+}
+
+/// Requests job-scoped cancellation of the active package install for exact `job_id`.
+///
+/// The image lock stays reserved until the cancelled builder guest exits and cleanup finishes.
+/// Rejected when `job_id` is zero/mismatched or once publication has started (`InstallStage::Publishing`).
+pub fn cancel_install(job_id: u64) -> Result<String, String> {
+    let decision = {
+        let mut st = STATE.lock();
+        let res = st.lifecycle.request_cancel(job_id)?;
+        if let CancelDecision::StopBuilder { ref package, .. } = res {
+            st.search.status = format!("Cancelling install of '{package}'...");
+            st.search.error = None;
+        }
+        res
+    };
+    match decision {
+        CancelDecision::StopBuilder {
+            job_id,
+            package,
+            payload,
+        } => {
+            let session_id = if payload.session_id != 0 {
+                payload.session_id
+            } else if BUILDER_JOB.load(Ordering::Acquire) == job_id {
+                BUILDER_SESSION.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            if session_id != 0 {
+                crate::tools::close_guest(session_id, true);
+            }
+            Ok(format!("Cancelling install of '{package}'..."))
+        }
+        CancelDecision::AlreadyCancelling { package, .. } => {
+            Ok(format!("Already cancelling install of '{package}'..."))
+        }
+    }
 }
 
 fn preferred_native_home_vol() -> String {
@@ -686,35 +1081,87 @@ fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<serd
     Ok(val)
 }
 
-/// Waits for the end of the builder guest. Then it moves the new image into place and adds it to
+/// Returns `true` when an active install's displayed stage, count, or elapsed second changed.
+pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
+    let mut st = STATE.lock();
+    let Some(job_id) = st.lifecycle.active().map(|j| j.job_id) else {
+        st.last_ui_tick = (0, 0, 0, 0);
+        return false;
+    };
+    if BUILDER_JOB.load(Ordering::Acquire) == job_id {
+        let (stage, count) = unpack_progress(BUILDER_PROGRESS.load(Ordering::Acquire));
+        st.lifecycle.update_progress(job_id, stage, count);
+    }
+    let Some(job) = st.lifecycle.active() else {
+        return false;
+    };
+    let elapsed_secs = now_ns.saturating_sub(job.started_ns) / 1_000_000_000;
+    let tick = (job.job_id, job.stage as u8, job.item_count, elapsed_secs);
+    if st.last_ui_tick != tick {
+        st.last_ui_tick = tick;
+        true
+    } else {
+        false
+    }
+}
+
+/// Waits for the end of the builder guest. Then it either discards a cancelled build (skipping
+/// `finish_install` even if a receipt exists) or moves the new image into place and updates
 /// `LINUX.CFG` and the launcher.
 pub fn poll_install_completion() -> Option<String> {
-    let active = STATE.lock().active.clone()?;
-    if active.replaces.id() == BUILDER_JOB.load(Ordering::Acquire) {
-        return None;
-    }
-    let result = finish_install(&active);
-    remove_install_folders(&active.out_vol);
-    let mut st = STATE.lock();
-    st.active = None;
-    let msg = match result {
-        Ok(msg) => {
+    let decision = {
+        let mut st = STATE.lock();
+        let job_id = st.lifecycle.active()?.job_id;
+        let running = BUILDER_JOB.load(Ordering::Acquire) == job_id;
+        if running {
+            let (stage, count) = unpack_progress(BUILDER_PROGRESS.load(Ordering::Acquire));
+            st.lifecycle.update_progress(job_id, stage, count);
+        }
+        let aborted = BUILDER_ABORTED_JOB.load(Ordering::Acquire) == job_id;
+        st.lifecycle.poll_exit(running, aborted)
+    };
+    match decision {
+        ExitDecision::Wait => None,
+        ExitDecision::CleanUpCancelled {
+            job_id,
+            package,
+            payload,
+        } => {
+            remove_install_folders(&payload.out_vol);
+            let msg = format!("Cancelled install of '{package}'");
+            let mut st = STATE.lock();
+            let _ = st.lifecycle.finish_cleanup(job_id);
+            st.target_cache = None;
             st.search.error = None;
             st.search.status = msg.clone();
-            msg
+            Some(msg)
         }
-        Err(error) => {
-            st.search.status = format!("Install failed for '{}'", active.opts.package);
-            let msg = format!("Install failed: {error}");
-            st.search.error = Some(error);
-            msg
+        ExitDecision::Publish { job_id, payload } => {
+            let result = finish_install(&payload);
+            remove_install_folders(&payload.out_vol);
+            let mut st = STATE.lock();
+            let _ = st.lifecycle.finish_cleanup(job_id);
+            st.target_cache = None;
+            let msg = match result {
+                Ok(msg) => {
+                    st.search.error = None;
+                    st.search.status = msg.clone();
+                    msg
+                }
+                Err(error) => {
+                    st.search.status = format!("Install failed for '{}'", payload.opts.package);
+                    let msg = format!("Install failed: {error}");
+                    st.search.error = Some(error);
+                    msg
+                }
+            };
+            Some(msg)
         }
-    };
-    Some(msg)
+    }
 }
 
 fn finish_install(active: &ActiveInstall) -> Result<String, String> {
-    let ActiveInstall { opts, out_vol, image, target, replaces, without_gpu } = active;
+    let ActiveInstall { opts, out_vol, image, target, replaces, without_gpu, session_id: _ } = active;
     let path = format!("{}/{}", images_dir(out_vol), install_folder(replaces.id()));
     let folder = GuestFolder::new(out_vol, path);
     let receipt = read_receipt(&folder, &opts.package, replaces.id())?;
@@ -864,13 +1311,44 @@ fn format_snapshot_json(s: &InstallerSnapshot) -> String {
             })
         })
         .collect();
+    let active_install = s.active_install.as_ref().map(|a| {
+        serde_json::json!({
+            "job_id": a.job_id,
+            "job_id_str": format!("{}", a.job_id),
+            "package": a.package,
+            "stage": a.stage.as_str(),
+            "stage_label": a.stage.label(),
+            "item_count": a.item_count,
+            "elapsed_secs": a.elapsed_secs,
+            "can_cancel": a.can_cancel,
+            "description": a.description,
+        })
+    });
+    let builder_caps = serde_json::json!({
+        "presence": match s.builder_caps.presence {
+            BuilderPresence::Missing => "missing",
+            BuilderPresence::CatalogMissingDisk => "catalog_missing_disk",
+            BuilderPresence::Ready => "ready",
+        },
+        "auto_discovered": s.builder_caps.auto_discovered,
+        "names": s.builder_caps.supports_names,
+        "list": s.builder_caps.supports_list,
+        "aur": s.builder_caps.supports_aur,
+        "venus": s.builder_caps.supports_venus,
+        "disk_path": s.builder_caps.disk_path,
+    });
     serde_json::json!({
         "query": s.query,
         "searching": s.searching,
         "status": s.status,
         "error": s.error,
+        "selected_pkg": s.selected_pkg,
         "installing": s.installing,
+        "active_install": active_install,
         "builder_available": s.builder_available,
+        "builder_notice": s.builder_notice,
+        "builder_capabilities": builder_caps,
+        "install_block_reason": s.install_block_reason,
         "options": {
             "target_container": s.target_container,
             "web": s.web,

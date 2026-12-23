@@ -321,6 +321,11 @@ struct fuse_dirent {
 #define VFS_OP_UTIMENS   16U
 #define VFS_OP_FALLOCATE 17U
 
+/* This bridge can save a document. The desktop asks each running bridge and not the image. */
+#ifndef VFS_STAT_CAN_SAVE
+#define VFS_STAT_CAN_SAVE 1U
+#endif
+
 #define VFS_FLAG_IS_DIR     (1U << 0)
 #define VFS_FLAG_IS_SYMLINK (1U << 1)
 #define VFS_FLAG_WRITABLE   (1U << 2)
@@ -467,7 +472,7 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
         put_le32(g_rpc_page + 0, magic);
         put_le16(g_rpc_page + 4, op);
         put_le16(g_rpc_page + 6, 0);
-        put_le64(g_rpc_page + 8, arg0);
+        put_le64(g_rpc_page + 8, op == VFS_OP_STAT ? VFS_STAT_CAN_SAVE : arg0);
         put_le32(g_rpc_page + 16, arg1);
         put_le32(g_rpc_page + 20, (uint32_t)req_pay_len);
         put_le32(g_rpc_page + 24, aux0);

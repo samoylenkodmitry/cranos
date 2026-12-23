@@ -207,7 +207,8 @@ An image from an older builder gets a link as a small page and a file as before.
 - The program sees a folder with this file and with the files that it makes there. It sees no other file of the real folder. Its new files have hidden names with the start `.cran-save-` in the real folder.
 - A program can write into the file, or make a new file and rename it over the old one. It can also keep a backup file. The [rules](../crates/cranos-runtime/src/document.rs) hold the document under its real name at every moment. The storage service replaces it in one step after the new content is on the disk. The new file gets the owner and the mode of the old one.
 - The first program with a file can change it. Another container can only read it until the first session ends. The message names the first program.
-- An image from an older builder, an older `STORAGE.CPO`, a volume that is read-only and a document that is a link give a file for reading only.
+- An older `STORAGE.CPO`, a volume that is read-only and a document that is a link give a file for reading only.
+- The file bridge in the guest says with each request that it can save a document. A program from kept memory can still have an older bridge. The desktop then takes the right back and tells the person to quit the program and to open the file again.
 - A power cut can leave hidden files. The next open of the same document deletes them when the document is there and no other session uses them.
 
 The [boot test](../scripts/test_guest_documents_boot.py) covers a full volume, a power cut in the middle of a save, two programs with one file and a volume that is read-only.

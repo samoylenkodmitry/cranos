@@ -3,9 +3,12 @@
 
 The name of the document tells the program how to save it: in place, through a new file and a rename,
 or with a backup file. Other documents meet a full volume, a second program, a volume that is
-read-only, an image from an older builder and a power cut in the middle of a save. The disk loses its
+read-only, a guest with an older file bridge and a power cut in the middle of a save. The disk loses its
 write cache at the power cut, so a document counts only when it reached the disk. A second boot opens
 the interrupted document again.
+
+Both images come from an earlier builder. One takes the file bridge of the EFI, the other one keeps its
+own. So the EFI needs the guest tools that only a build on Linux has.
 
 The host needs KVM with nested AMD SVM, debugfs and the Arch Linux packages for the guest image. Pass
 the CranOS guest kernels. With --storage-source the test takes another source for the storage service
@@ -68,18 +71,19 @@ esac
 CATALOG = "docs editor Editor\ndocs second Second\nolder editor Older editor\n"
 
 
-def build_app_image(out, *, writes):
+def build_app_image(out, *, own_tools):
+    """An image from an earlier builder. Its file bridge cannot save a document."""
     with tempfile.TemporaryDirectory(prefix="cranos-documents-", dir=out.parent) as directory:
         temp = Path(directory)
         tree = temp / "tree"
         image = linux_build.Image(tree)
         image.base(temp)
         source = HERE / "linux_app/vfs_ro.c"
-        subprocess.run(["cc", "-O2", source, "-o", temp / "vfs_ro"], check=True)
+        subprocess.run(["cc", "-O2", "-DVFS_STAT_CAN_SAVE=0", source, "-o", temp / "vfs_ro"], check=True)
         image.binary(temp / "vfs_ro", "vfs_ro")
         image.write("etc/cran-vfs-ro-v1", "1\n")
-        if writes:
-            image.write("cran-document-write-v1", "1\n")
+        if own_tools:
+            image.write("etc/cran-own-tools", "1\n")
         for command in ("head", "ls", "mktemp", "mv", "sleep", "sync", "touch", "tr", "wc"):
             image.binary(f"/usr/bin/{command}")
         for name in ("editor", "second"):
@@ -93,8 +97,8 @@ def build_app_image(out, *, writes):
 
 def build_disk(tmp, args, documents):
     """The documents belong to another user than root. Half of them have the mode 0600."""
-    build_app_image(tmp / "docs.img", writes=True)
-    build_app_image(tmp / "older.img", writes=False)
+    build_app_image(tmp / "docs.img", own_tools=False)
+    build_app_image(tmp / "older.img", own_tools=True)
     disk = tmp / "data.img"
     root = tmp / "root"
     build_data_disk(tmp / "docs.img", disk, root, args.app_kernel, args.storage_kernel)
@@ -179,11 +183,14 @@ def first_boot(t, disk):
     t.wait("empty folder", lambda: not t.hidden())
     print("PASS a full volume left the old document, and the next save worked", flush=True)
 
-    text, report = t.save("in-place-old.txt", "older/editor")
-    assert "older" in text and "read-only" in text and not report.startswith("code=0"), (text, report)
+    # The desktop learns from the first request that this guest has an older file bridge.
+    t.open("in-place-old.txt", "older/editor")
+    t.wait("the correction", lambda: any("older CranOS tools" in label for label in t.labels()))
+    t.d.screen("older-tools")
+    assert not t.report("in-place-old.txt").startswith("code=0"), "an older bridge saved the document"
     text, report = t.save("in-place-fixed.txt", folder="/vol1/cranos")
     assert "The volume is read-only." in text and not report.startswith("code=0"), (text, report)
-    print("PASS an old image and a read-only volume give a read-only document", flush=True)
+    print("PASS an older file bridge and a read-only volume give a read-only document", flush=True)
 
     # One program at a time can change a document. The person can end that.
     assert can in t.open("hold.txt")

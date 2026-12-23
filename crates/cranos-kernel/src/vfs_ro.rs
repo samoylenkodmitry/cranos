@@ -58,6 +58,8 @@ struct SessionLease {
     next_grant_id: u64,
     grants: Vec<DynamicGrant>,
     documents: Vec<OpenDocument>,
+    /// The file bridge of this guest came from an earlier CranOS. It cannot save a document.
+    old_bridge: bool,
 }
 
 /// A granted file that the guest can change.
@@ -86,6 +88,9 @@ impl OpenDocument {
 impl SessionLease {
     /// Lets the guest change a granted file, or shows it again when the guest can already do it.
     fn allow_changes(&mut self, grant: u64) {
+        if self.old_bridge {
+            return;
+        }
         if let Some(open) = self.documents.iter_mut().find(|d| d.grant == grant) {
             return open.rules.show_again();
         }
@@ -174,6 +179,7 @@ impl Lease {
             next_grant_id,
             grants,
             documents: Vec::new(),
+            old_bridge: false,
         };
         if change && !other_writer(&guard, id, &session.grants[0].target) {
             session.allow_changes(1);
@@ -267,6 +273,11 @@ pub fn open_files() -> Vec<OpenFile> {
             OpenFile { guest, grant: g.id, name: g.display_name.clone(), path, change: g.writable }
         })
         .collect()
+}
+
+/// Returns `true` when the bridge of this guest cannot save a document.
+pub fn has_old_bridge(guest: Binding) -> bool {
+    GRANTS.lock().iter().any(|s| s.id == guest && s.old_bridge)
 }
 
 /// The person takes back the right to change this file. An open from Files gives it again.
@@ -574,13 +585,13 @@ pub enum VfsRpcDispatch {
 /// poll them without blocking BSP or pinning a pooled AP core.
 pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
-    let Some(snap) = snapshot_session(id) else {
-        return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EACCES));
-    };
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
     if let Some(out) = prepare_document(id, &req, max_pay) {
         return out;
     }
+    let Some(snap) = snapshot_session(id) else {
+        return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EACCES));
+    };
 
     match req {
         Vfs2Request::Rename {
@@ -662,7 +673,7 @@ fn read_on_host(snap: &SessionSnapshot, acc: &ScopedAccess, req: Vfs2Request, ma
 /// The path of a request for one file.
 fn one_path(req: &Vfs2Request) -> &str {
     match req {
-        Vfs2Request::Stat { path }
+        Vfs2Request::Stat { path, .. }
         | Vfs2Request::ReadDir { path, .. }
         | Vfs2Request::Read { path, .. }
         | Vfs2Request::Write { path, .. }
@@ -750,8 +761,19 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
     let op = req.opcode();
     let refuse = |status| Some(VfsRpcDispatch::Immediate(VfsReply::error(op, status)));
     let mut guard = GRANTS.lock();
-    let documents = &mut guard.iter_mut().find(|s| s.id == guest)?.documents;
+    let session = guard.iter_mut().find(|s| s.id == guest)?;
     let first = grant_place(one_path(req));
+    if let Vfs2Request::Stat { can_save: false, .. } = req
+        && session.documents.iter().any(|d| first.is_some_and(|(grant, _)| d.grant == grant))
+    {
+        session.old_bridge = true;
+        while let Some(grant) = session.documents.first().map(|d| d.grant) {
+            session.stop_changes(grant);
+        }
+        crate::documents::tell_old_bridge(guest);
+        return None;
+    }
+    let documents = &mut session.documents;
     let open_at = |place: Option<(u64, &str)>| {
         place.and_then(|(grant, _)| documents.iter().position(|d| d.grant == grant))
     };

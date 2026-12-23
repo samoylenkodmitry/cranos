@@ -23,6 +23,7 @@ use crate::{live_window, storage_bridge, vfs_ro};
 
 /// An image with this file has a file bridge that can write.
 const WRITE_MARKER: &str = "cran-document-write-v1";
+const OLD_BRIDGE: &str = "The program still runs with older CranOS tools. Quit it and open the file again.";
 /// The storage service starts in this time. After it the document opens only for reading.
 const SERVICE_WAIT_NS: u64 = 25_000_000_000;
 
@@ -35,6 +36,14 @@ pub enum Access {
     Wait,
 }
 
+/// The image has a bridge that saves documents, or this kernel brings one. A guest from kept memory
+/// can still have an older bridge. `vfs_ro` sees that at the first request.
+fn bridge_can_save(entry: &Entry) -> bool {
+    let disk = entry.disk();
+    crate::ext4::container_image_has_root_file(&disk, WRITE_MARKER)
+        || !crate::svm::GUEST_TOOLS.is_empty() && crate::ext4::container_image_has_vfs_ro(&disk)
+}
+
 /// Decides if a program can change this file. `vfs_ro` looks again for another guest with the same
 /// file, because the answer can change until the program starts.
 pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, waited: bool) -> Access {
@@ -42,7 +51,10 @@ pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, wai
     let Some((vol, _)) = target.service_path() else {
         return read("This place is read-only for programs.");
     };
-    if !crate::ext4::container_image_has_root_file(&entry.disk(), WRITE_MARKER) {
+    if guest.is_some_and(vfs_ro::has_old_bridge) {
+        return read(OLD_BRIDGE);
+    }
+    if !bridge_can_save(entry) {
         return read("The image of this program is older. Install the program again to change files.");
     }
     if !storage_bridge::is_service_ready() && !waited {
@@ -108,13 +120,15 @@ const PAGE_BYTES: u32 = 32 << 10;
 const MAX_CLEAN: usize = 64;
 
 struct Queue {
+    /// Guests with an older bridge. The person already read that the program can change the file.
+    old: Vec<Binding>,
     waiting: Vec<Waiting>,
     clean: VecDeque<Clean>,
     ticket: Option<RpcTicket>,
 }
 
 static QUEUE: SpinMutex<Queue> =
-    SpinMutex::new(Queue { waiting: Vec::new(), clean: VecDeque::new(), ticket: None });
+    SpinMutex::new(Queue { old: Vec::new(), waiting: Vec::new(), clean: VecDeque::new(), ticket: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Opens the file when the storage service runs.
@@ -124,6 +138,12 @@ pub fn open_later(path: &str, verb: Option<IntentVerb>, target: IntentTarget) ->
     QUEUE.lock().waiting.push(Waiting { path: path.into(), verb, target, until_ns });
     BUSY.store(true, Ordering::Release);
     Ok(())
+}
+
+/// The first message said that the program can change the file. This one corrects it.
+pub fn tell_old_bridge(guest: Binding) {
+    QUEUE.lock().old.push(guest);
+    BUSY.store(true, Ordering::Release);
 }
 
 pub fn has_room() -> bool {
@@ -157,13 +177,20 @@ pub fn poll(shared: &Shared) -> bool {
     let ready = storage_bridge::is_service_ready();
     let now = now_nanos();
     poll_clean();
-    let opened: Vec<Waiting> = {
+    let (old, opened): (Vec<Binding>, Vec<Waiting>) = {
         let mut queue = QUEUE.lock();
+        let old = core::mem::take(&mut queue.old);
         let opened = queue.waiting.extract_if(.., |w| ready || now >= w.until_ns).collect();
         BUSY.store(!queue.waiting.is_empty() || !queue.clean.is_empty(), Ordering::Release);
-        opened
+        (old, opened)
     };
-    let changed = !opened.is_empty();
+    let changed = !opened.is_empty() || !old.is_empty();
+    for guest in old {
+        let mut s = shared.borrow_mut();
+        let text = format!("{} can only read the file. {OLD_BRIDGE}", live_window::trusted_label(guest, 0));
+        s.desktop.show_toast(text, now);
+        s.notify();
+    }
     for w in opened {
         if let Err(reason) = crate::intents::dispatch_after_wait(&w.path, w.verb, w.target, shared) {
             let mut s = shared.borrow_mut();

@@ -11,7 +11,10 @@
  * larger. The title shows the keys, the states from the desktop and the size of the last frame.
  *
  * With the argument "slow" the program opens one window with the title bar of the desktop. It
- * needs 700 ms for each answer to the desktop. The title shows the same numbers. */
+ * needs 700 ms for each answer to the desktop. The title shows the same numbers.
+ *
+ * With the argument "typing" the program opens one window and shows the typed text in its title and
+ * on its output. A shortcut looks like ^c and a dead key like [dead_acute]. Escape clears the text. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -21,6 +24,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-dialog-v1-client-protocol.h"
@@ -50,6 +54,9 @@ static struct twin twins[TWINS] = {
     {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
 static int own_bar, slow, pointer_x, pointer_y;
+static struct xkb_context *typing;
+static struct xkb_state *letters;
+static char text[80];
 
 static struct twin *twin_of(struct wl_surface *surface) {
     for (int i = 0; i < TWINS; i++)
@@ -60,7 +67,9 @@ static struct twin *twin_of(struct wl_surface *surface) {
 
 static void show_counts(struct twin *t) {
     char title[96];
-    if (own_bar || slow)
+    if (typing)
+        snprintf(title, sizeof title, "Typed %s", text);
+    else if (own_bar || slow)
         snprintf(title, sizeof title, "Own keys %d active %d maximized %d size %dx%d", t->keys,
                  t->active, t->maximized, t->width, t->height);
     else
@@ -192,13 +201,46 @@ static void ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
 static const struct xdg_wm_base_listener shell_listener = {.ping = ping};
 
 static void keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size) {
-    (void)d, (void)k, (void)format, (void)size;
+    (void)d, (void)k, (void)format;
+    char *map = typing ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     close(fd);
+    if (map == MAP_FAILED)
+        return;
+    struct xkb_keymap *layouts = xkb_keymap_new_from_string(typing, map, XKB_KEYMAP_FORMAT_TEXT_V1,
+                                                            XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(map, size);
+    if (!layouts)
+        exit(5);
+    xkb_state_unref(letters);
+    letters = xkb_state_new(layouts);
+    xkb_keymap_unref(layouts);
+}
+static void type_key(uint32_t code) {
+    char name[64] = "", letter[8] = "";
+    size_t used = strlen(text);
+    xkb_keysym_get_name(xkb_state_key_get_one_sym(letters, code + 8), name, sizeof name);
+    if (code == KEY_ESC)
+        text[0] = 0;
+    else if (xkb_state_mod_name_is_active(letters, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
+        snprintf(text + used, sizeof text - used, "^%s", name);
+    else if (xkb_state_key_get_utf8(letters, code + 8, letter, sizeof letter) > 0)
+        snprintf(text + used, sizeof text - used, "%s", letter);
+    else if (!strncmp(name, "dead_", 5))
+        snprintf(text + used, sizeof text - used, "[%s]", name);
+    else
+        return;
+    puts(text);
+    fflush(stdout);
+    show_counts(keyboard_twin);
 }
 static void key_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *surface,
                       struct wl_array *keys) {
     (void)d, (void)k, (void)serial, (void)keys;
     keyboard_twin = twin_of(surface);
+    if (typing && !text[0]) {
+        puts("ready");
+        fflush(stdout);
+    }
 }
 static void key_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *surface) {
     (void)d, (void)k, (void)serial, (void)surface;
@@ -209,6 +251,10 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
     (void)d, (void)k, (void)serial, (void)time;
     if (!keyboard_twin || state != WL_KEYBOARD_KEY_STATE_PRESSED)
         return;
+    if (letters) {
+        type_key(code);
+        return;
+    }
     if (code == KEY_Q) {
         top_close(keyboard_twin, keyboard_twin->toplevel);
         return;
@@ -234,7 +280,9 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
 }
 static void modifiers(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t depressed,
                       uint32_t latched, uint32_t locked, uint32_t group) {
-    (void)d, (void)k, (void)serial, (void)depressed, (void)latched, (void)locked, (void)group;
+    (void)d, (void)k, (void)serial;
+    if (letters)
+        xkb_state_update_mask(letters, depressed, latched, locked, 0, 0, group);
 }
 static void repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
     (void)d, (void)k, (void)rate, (void)delay;
@@ -325,6 +373,7 @@ int main(int argc, char **argv) {
     display = wl_display_connect(NULL);
     own_bar = argc > 1 && !strcmp(argv[1], "own");
     slow = argc > 1 && !strcmp(argv[1], "slow");
+    typing = argc > 1 && !strcmp(argv[1], "typing") ? xkb_context_new(XKB_CONTEXT_NO_FLAGS) : NULL;
     if (!display)
         return 1;
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
@@ -334,7 +383,7 @@ int main(int argc, char **argv) {
     xdg_wm_base_add_listener(shell, &shell_listener, NULL);
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &keyboard_listener, NULL);
     wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
-    for (int i = 0; i < (own_bar || slow ? 1 : TWINS); i++)
+    for (int i = 0; i < (own_bar || slow || typing ? 1 : TWINS); i++)
         open_window(&twins[i], NULL);
     while (twins[0].surface || twins[1].surface || twins[2].surface)
         if (wl_display_dispatch(display) < 0)

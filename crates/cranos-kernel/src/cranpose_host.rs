@@ -2511,6 +2511,7 @@ pub fn keycode_to_cranpose_key(key: KeyCode) -> Option<Key> {
         KeyCode::F12 => Key::F12,
         KeyCode::F13 => Key::F13,
         KeyCode::PrintScreen => Key::PrintScreen,
+        KeyCode::Other => return None,
     })
 }
 

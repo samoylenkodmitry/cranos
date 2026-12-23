@@ -44,6 +44,7 @@ pub mod vr_presentation;
 pub mod guest;
 pub mod guest_acpi;
 pub mod guest_eth;
+pub mod guest_keyboard;
 pub mod guest_mem;
 pub mod guest_memory;
 pub mod guest_net;
@@ -60,6 +61,7 @@ pub mod interactive;
 pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_guest;
+pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
 #[cfg(all(

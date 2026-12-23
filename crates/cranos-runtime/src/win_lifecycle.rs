@@ -421,11 +421,26 @@ struct WaitingApp {
     command: Option<(String, Vec<String>, String)>,
 }
 
-/// Unsent Windows launches visible to the shell. The host serializes cancel and
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchStatus {
+    AwaitingResult(RequestId),
+    Started,
+    Failed,
+}
+
+#[derive(Debug)]
+struct SentApp {
+    run: RunId,
+    label: String,
+    status: LaunchStatus,
+}
+
+/// Windows launches visible to the shell. The host serializes cancel and
 /// dispatch with the same lock. A successful transport enqueue ends cancellation.
 #[derive(Debug)]
 pub struct WindowsLaunchInbox {
     waiting: Vec<WaitingApp>,
+    recent: Vec<SentApp>,
     next_run: u64,
     revision: u64,
     changed: bool,
@@ -441,6 +456,7 @@ impl WindowsLaunchInbox {
     pub const fn new() -> Self {
         Self {
             waiting: Vec::new(),
+            recent: Vec::new(),
             next_run: 1,
             revision: 0,
             changed: false,
@@ -489,6 +505,7 @@ impl WindowsLaunchInbox {
 
     /// A stale button from an earlier VM must never refer to a new launch.
     pub fn clear(&mut self) {
+        self.recent.clear();
         if !self.waiting.is_empty() {
             self.waiting.clear();
             self.invalidate();
@@ -518,17 +535,72 @@ impl WindowsLaunchInbox {
         &mut self,
         ctrl: &mut WindowsEnvController,
         send: impl FnOnce(&PendingAppLaunch) -> bool,
-    ) -> Option<(RunId, String)> {
+    ) -> Option<RunId> {
         self.sync(ctrl);
         let launch = ctrl.peek_ready_launch()?;
         let app = self.waiting.first()?;
         if app.run != launch.run_id || !send(launch) {
             return None;
         }
-        ctrl.pop_ready_launch()?;
+        let req = ctrl.pop_ready_launch()?.req_id;
         let sent = self.waiting.remove(0);
         self.revision = self.revision.wrapping_add(1);
-        Some((sent.run, sent.label))
+        // Keep the same bounded history as the shell's window label lookup.
+        if self.recent.len() == 128 {
+            self.recent.remove(0);
+        }
+        self.recent.push(SentApp {
+            run: sent.run,
+            label: sent.label,
+            status: LaunchStatus::AwaitingResult(req),
+        });
+        Some(sent.run)
+    }
+
+    /// Window metadata uses the low 32 bits. A launch result requires both full IDs.
+    pub fn label_for_window(&self, launch_id: u32) -> Option<&str> {
+        self.recent
+            .iter()
+            .rev()
+            .find(|app| app.run.0 as u32 == launch_id && app.status != LaunchStatus::Failed)
+            .map(|app| app.label.as_str())
+    }
+
+    /// A result can complete its request only once, even across a reconnect.
+    pub fn record_result(&mut self, req: RequestId, run: RunId, failed: bool) -> bool {
+        let Some(app) = self
+            .recent
+            .iter_mut()
+            .find(|app| app.run == run && app.status == LaunchStatus::AwaitingResult(req))
+        else {
+            return false;
+        };
+        app.status = if failed {
+            self.revision = self.revision.wrapping_add(1);
+            LaunchStatus::Failed
+        } else {
+            LaunchStatus::Started
+        };
+        true
+    }
+
+    /// Name the app from the host catalog. Guest messages can contain paths or arguments.
+    pub fn take_failure_notice(&mut self) -> Option<String> {
+        let i = self
+            .recent
+            .iter()
+            .position(|app| app.status == LaunchStatus::Failed)?;
+        let app = self.recent.remove(i);
+        let mut chars = app.label.trim().chars().filter(|c| !c.is_control());
+        let mut name: String = chars.by_ref().take(15).collect();
+        if name.is_empty() {
+            name.push_str("Windows app");
+        } else if chars.next().is_some() {
+            name.truncate(name.trim_end().len());
+            name.push('…');
+        }
+        name.push_str(" did not start");
+        Some(name)
     }
 }
 

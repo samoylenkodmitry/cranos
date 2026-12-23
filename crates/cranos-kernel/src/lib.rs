@@ -2420,6 +2420,7 @@ fn kernel_main(
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
+    let mut check_windows_notices = true;
     let mut last_net_rev = net::interfaces_revision();
     let mut last_host_diag = if power::snapshot().is_hypervisor {
         ui.debug_summary()
@@ -6665,6 +6666,7 @@ fn kernel_main(
         let windows_launch_rev = win_agent_host::pending_launch_revision();
         if windows_launch_rev != last_windows_launch_rev {
             last_windows_launch_rev = windows_launch_rev;
+            check_windows_notices = true;
             shared.borrow_mut().notify();
             force_render = true;
         }
@@ -6735,6 +6737,15 @@ fn kernel_main(
         if let Some(msg) = svm_uefi::take_error_toast()
             .or_else(cranpose_services_host::take_toast)
             .or_else(zygote_bridge::take_notice)
+            .or_else(|| {
+                if !check_windows_notices || !shared.borrow().desktop.toast_text.is_empty() {
+                    return None;
+                }
+                // Drain one notice per toast interval. An empty queue sleeps until its next change.
+                let notice = win_agent_host::take_launch_failure_notice();
+                check_windows_notices = notice.is_some();
+                notice
+            })
         {
             let mut s = shared.borrow_mut();
             s.desktop.show_toast(msg, cpu::now_nanos());

@@ -486,7 +486,8 @@ fn cancel_before_boot_and_while_locked_removes_only_the_selected_run() {
         assert_eq!(cmd.run_id, fourth);
         true
     });
-    assert_eq!(sent, Some((fourth, "Editor".into())));
+    assert_eq!(sent, Some(fourth));
+    assert_eq!(inbox.label_for_window(fourth.0 as u32), Some("Editor"));
     assert!(ctrl.queued_launches().is_empty());
     assert!(inbox.pending().next().is_none());
 }
@@ -517,7 +518,8 @@ fn transport_backpressure_preserves_cancel_and_retries_each_run_once() {
         assert_eq!(cmd.exe_path, "editor.exe");
         true
     });
-    assert_eq!(sent, Some((second, "Editor".into())));
+    assert_eq!(sent, Some(second));
+    assert_eq!(inbox.label_for_window(second.0 as u32), Some("Editor"));
     assert_ne!(inbox.revision(), rev);
     let rev = inbox.revision();
     assert!(!inbox.cancel(second));
@@ -553,6 +555,47 @@ fn pending_controls_retire_on_session_change_and_vm_stop_without_reusing_ids() {
     inbox.sync(&mut ctrl);
     assert_eq!(ctrl.queued_launches().len(), 1);
     assert_eq!(ctrl.queued_launches()[0].run_id, fresh);
+}
+
+#[test]
+fn failed_app_notices_are_bounded_and_retire_with_their_session() {
+    let mut ctrl = WindowsEnvController::new(EnvId(7));
+    ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+    assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+    let mut inbox = WindowsLaunchInbox::new();
+    let mut send = |inbox: &mut WindowsLaunchInbox, label: &str| {
+        let run = inbox.enqueue(label.into(), "missing.exe".into(), vec![], String::new());
+        inbox.sync(&mut ctrl);
+        let req = ctrl.queued_launches()[0].req_id;
+        assert_eq!(inbox.dispatch_next(&mut ctrl, |_| true), Some(run));
+        (req, run)
+    };
+    let (req, run) = send(&mut inbox, "Document\nViewer 絵");
+    let rev = inbox.revision();
+    assert!(inbox.record_result(req, run, true));
+    assert_ne!(inbox.revision(), rev);
+    let (req, run) = send(&mut inbox, " ");
+    assert!(inbox.record_result(req, run, true));
+    assert_eq!(
+        inbox.take_failure_notice().as_deref(),
+        Some("DocumentViewer… did not start")
+    );
+    assert_eq!(
+        inbox.take_failure_notice().as_deref(),
+        Some("Windows app did not start")
+    );
+    let (old_req, old_run) = send(&mut inbox, "Old");
+    for _ in 0..128 {
+        send(&mut inbox, "Editor");
+    }
+    assert!(!inbox.record_result(old_req, old_run, true));
+    let (req, run) = send(&mut inbox, "Viewer");
+    assert!(inbox.record_result(req, run, true));
+    let (req, run) = send(&mut inbox, "Editor");
+    inbox.clear();
+    assert_eq!(inbox.take_failure_notice(), None);
+    assert!(!inbox.record_result(req, run, true));
+    assert_eq!(inbox.label_for_window(run.0 as u32), None);
 }
 
 #[test]

@@ -67,6 +67,7 @@ programs() {
   boot scheduler "${efi[@]}" --app dist/schedule.elf --stalled dist/stalled.elf --capture "$tmp/scheduling"
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"
+  boot audio_loss "${efi[@]}" --app dist/stream.elf --capture "$tmp/loss"
   boot wifi_input "${efi[@]}"
   boot persistent_captures "${efi[@]}"
   check python3 scripts/test_fastboot_lazy_scan.py "${efi[@]}"

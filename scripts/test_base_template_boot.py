@@ -221,6 +221,12 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 mp = tree / marker
                 if mp.exists():
                     mp.unlink()
+            xkb_real = tree / "usr/bin/xkbcomp.real"
+            if xkb_real.is_file():
+                shutil.move(str(xkb_real), str(tree / "usr/bin/xkbcomp"))
+            xkb_cache_dir = tree / "etc/xkb-cache"
+            if xkb_cache_dir.is_dir():
+                shutil.rmtree(xkb_cache_dir)
 
             write_xcalc_app(
                 tree, "app_v1_plain", "#d0e040", "540x580+10+60",
@@ -250,8 +256,21 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 'true',
             )
         else:
+            # Wrap xkbcomp.real in test image only so live KVM tests prove Xvfb hit xkbcomp_cache
+            # (0 real calls) and a changed keymap triggers exactly 1 real fallback call.
+            xkb_real = tree / "usr/bin/xkbcomp.real"
+            xkb_orig = tree / "usr/bin/xkbcomp.orig"
+            assert xkb_real.is_file(), "Image.base() must install usr/bin/xkbcomp.real"
+            shutil.move(str(xkb_real), str(xkb_orig))
+            xkb_real.write_text(
+                "#!/usr/bin/bash\nprintf 'REAL\\n' >> /tmp/xkb-real.log\nexec /usr/bin/xkbcomp.orig \"$@\"\n",
+                encoding="utf-8",
+            )
+            xkb_real.chmod(0o755)
             write_xcalc_app(
                 tree, "app_ga1", "#20d060", "540x580+10+60",
+                'xkb_real=0\n'
+                'if [[ -f /tmp/xkb-real.log ]]; then while read -r _; do xkb_real=$((xkb_real+1)); done < /tmp/xkb-real.log; fi\n'
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
@@ -263,6 +282,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '  printf "qt=%s\\n" "$([[ $qt_txt == *file:///host/alpha* ]] && echo 1 || echo 0)"\n'
                 '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
                 '  printf "init_ms=%s\\n" "$(cat /tmp/cranos-init.ms 2>/dev/null || echo -)"\n'
+                '  printf "xkb_real=%d\\n" "$xkb_real"\n'
                 '  printf "done=1\\n"\n'
                 ')\n'
                 'printf "%s\\n" "$body" > "$HOME/report_ga1.txt"',
@@ -279,6 +299,11 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
             write_xcalc_app(
                 tree, "app_gb1", "#2090f0", "540x580+10+60",
                 'printf "written-by-group-b" > /host/beta/b_written.txt\n'
+                'xkb_real_before=0\n'
+                'if [[ -f /tmp/xkb-real.log ]]; then while read -r _; do xkb_real_before=$((xkb_real_before+1)); done < /tmp/xkb-real.log; fi\n'
+                'printf \'xkb_keymap "default" {\\n    xkb_keycodes { include "evdev+aliases(qwerty)" };\\n    xkb_types { include "complete" };\\n    xkb_compatibility { include "complete" };\\n    xkb_symbols { include "pc+de+inet(evdev)" };\\n    xkb_geometry { include "pc(pc105)" };\\n};\\n\' | /usr/bin/xkbcomp -w 1 -R/usr/share/X11/xkb -xkm - /tmp/custom_de.xkm\n'
+                'xkb_real_after=0\n'
+                'if [[ -f /tmp/xkb-real.log ]]; then while read -r _; do xkb_real_after=$((xkb_real_after+1)); done < /tmp/xkb-real.log; fi\n'
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo MISSING)"\n'
@@ -290,6 +315,9 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '  printf "qt=%s\\n" "$([[ $qt_txt == *file:///host/beta* ]] && echo 1 || echo 0)"\n'
                 '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
                 '  printf "init_ms=%s\\n" "$(cat /tmp/cranos-init.ms 2>/dev/null || echo -)"\n'
+                '  printf "xkb_real_before=%d\\n" "$xkb_real_before"\n'
+                '  printf "xkb_real_after=%d\\n" "$xkb_real_after"\n'
+                '  printf "xkb_custom_ok=%s\\n" "$([[ -s /tmp/custom_de.xkm ]] && echo 1 || echo 0)"\n'
                 '  printf "done=1\\n"\n'
                 ')\n'
                 'printf "%s\\n" "$body" > "$HOME/report_gb1.txt"',
@@ -308,6 +336,8 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 'if test -w /host/beta; then\n'
                 '  printf "written-by-ded-beta" > /host/beta/ded_written.txt\n'
                 'fi\n'
+                'xkb_real=0\n'
+                'if [[ -f /tmp/xkb-real.log ]]; then while read -r _; do xkb_real=$((xkb_real+1)); done < /tmp/xkb-real.log; fi\n'
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo ABSENT)"\n'
@@ -316,6 +346,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '  printf "link_beta=%s\\n" "$(test -L "$HOME/Host/beta" && cat "$HOME/Host/beta/b.txt" || echo NONE)"\n'
                 '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
                 '  printf "init_ms=%s\\n" "$(cat /tmp/cranos-init.ms 2>/dev/null || echo -)"\n'
+                '  printf "xkb_real=%d\\n" "$xkb_real"\n'
                 '  printf "done=1\\n"\n'
                 ')\n'
                 'printf "%s\\n" "$body" > "$HOME/report_ded.txt"',
@@ -626,6 +657,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_a["link"] == "alpha-secret-a", rep_a
     assert int(rep_a["gtk"]) >= 1 and int(rep_a["qt"]) >= 1, rep_a
     assert rep_a["init_mode"] == "zygote", rep_a
+    assert rep_a["xkb_real"] == "0", f"expected Xvfb xkbcomp cache hit (0 real calls): {rep_a}"
 
     # Spawn sibling GroupA2 inside live group_a; measure BOTH script report and distinct #20e0e0 pixels.
     t2 = time.monotonic()
@@ -670,6 +702,10 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_b["link"] == "beta-secret-b", rep_b
     assert int(rep_b["gtk"]) >= 1 and int(rep_b["qt"]) >= 1, rep_b
     assert rep_b["init_mode"] == "zygote", rep_b
+    assert rep_b["xkb_real_before"] == "0", f"expected Xvfb xkbcomp cache hit in group_b: {rep_b}"
+    assert rep_b["xkb_real_after"] == "1" and rep_b["xkb_custom_ok"] == "1", (
+        f"expected changed keymap to fall back once to xkbcomp.real: {rep_b}"
+    )
     b_written = vfs(d, "read", "/vol0/beta/b_written.txt")
     assert b_written.get("ok") is True and b_written.get("text") == "written-by-group-b", b_written
     # Zero cross-group home leakage.
@@ -730,6 +766,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_d["group"] == "" and rep_d["alpha"] == "alpha-secret-a" and rep_d["beta"] == "ABSENT", rep_d
     assert rep_d["link_alpha"] == "alpha-secret-a", rep_d
     assert rep_d["init_mode"] == "x11", rep_d
+    assert rep_d["xkb_real"] == "0", f"expected Xvfb xkbcomp cache hit in DedMounted: {rep_d}"
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d})
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)

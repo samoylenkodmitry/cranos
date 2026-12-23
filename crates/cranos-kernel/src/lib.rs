@@ -2419,6 +2419,7 @@ fn kernel_main(
     let mut watchdog_activity_ns = cpu::now_nanos();
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
+    let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
     let mut last_net_rev = net::interfaces_revision();
     let mut last_host_diag = if power::snapshot().is_hypervisor {
         ui.debug_summary()
@@ -6255,6 +6256,16 @@ fn kernel_main(
                     );
                     s.notify();
                 }
+                UiAction::CancelWindowsLaunch(run) => {
+                    let msg = if win_agent_host::cancel_launch(run) {
+                        "Launch cancelled"
+                    } else {
+                        "Launch is no longer pending"
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(String::from(msg), cpu::now_nanos());
+                    s.notify();
+                }
                 UiAction::SetWinRecoveryDesktop(open) => {
                     let now = cpu::now_nanos();
                     let msg = match win_agent_host::set_recovery_desktop(open) {
@@ -6650,6 +6661,12 @@ fn kernel_main(
                 s.notify();
                 force_render = true;
             }
+        }
+        let windows_launch_rev = win_agent_host::pending_launch_revision();
+        if windows_launch_rev != last_windows_launch_rev {
+            last_windows_launch_rev = windows_launch_rev;
+            shared.borrow_mut().notify();
+            force_render = true;
         }
         let cur_wifi_rev = wifi::ui_revision();
         let cur_net_rev = net::interfaces_revision();

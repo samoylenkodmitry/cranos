@@ -413,6 +413,125 @@ pub struct PendingAppLaunch {
     pub working_dir: String,
 }
 
+#[derive(Debug)]
+struct WaitingApp {
+    run: RunId,
+    label: String,
+    // The controller owns the command once it has assigned a request ID.
+    command: Option<(String, Vec<String>, String)>,
+}
+
+/// Unsent Windows launches visible to the shell. The host serializes cancel and
+/// dispatch with the same lock. A successful transport enqueue ends cancellation.
+#[derive(Debug)]
+pub struct WindowsLaunchInbox {
+    waiting: Vec<WaitingApp>,
+    next_run: u64,
+    revision: u64,
+    changed: bool,
+}
+
+impl Default for WindowsLaunchInbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsLaunchInbox {
+    pub const fn new() -> Self {
+        Self {
+            waiting: Vec::new(),
+            next_run: 1,
+            revision: 0,
+            changed: false,
+        }
+    }
+
+    pub fn enqueue(
+        &mut self,
+        label: String,
+        exe_path: String,
+        args: Vec<String>,
+        working_dir: String,
+    ) -> RunId {
+        let run = RunId(self.next_run);
+        self.next_run = self.next_run.wrapping_add(1).max(1);
+        self.waiting.push(WaitingApp {
+            run,
+            label,
+            command: Some((exe_path, args, working_dir)),
+        });
+        self.invalidate();
+        run
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = (RunId, &str)> {
+        self.waiting.iter().map(|app| (app.run, app.label.as_str()))
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn invalidate(&mut self) {
+        self.changed = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn cancel(&mut self, run: RunId) -> bool {
+        let Some(i) = self.waiting.iter().position(|app| app.run == run) else {
+            return false;
+        };
+        self.waiting.remove(i);
+        self.invalidate();
+        true
+    }
+
+    /// A stale button from an earlier VM must never refer to a new launch.
+    pub fn clear(&mut self) {
+        if !self.waiting.is_empty() {
+            self.waiting.clear();
+            self.invalidate();
+        }
+    }
+
+    /// Reap cancellations even during a long boot or while the desktop is locked.
+    pub fn sync(&mut self, ctrl: &mut WindowsEnvController) {
+        if !self.changed {
+            return;
+        }
+        // Both queues preserve insertion order. Skip cancelled entries in one pass.
+        let mut kept = self.waiting.iter().map(|app| app.run).peekable();
+        ctrl.queued_launches
+            .retain(|launch| kept.next_if_eq(&launch.run_id).is_some());
+        for app in &mut self.waiting {
+            if let Some((exe, args, dir)) = app.command.take() {
+                ctrl.enqueue_app_launch(app.run, exe, args, dir);
+            }
+        }
+        self.changed = false;
+    }
+
+    /// Recheck cancellations immediately before sending. A full transport
+    /// keeps the request at the front with its original request ID.
+    pub fn dispatch_next(
+        &mut self,
+        ctrl: &mut WindowsEnvController,
+        send: impl FnOnce(&PendingAppLaunch) -> bool,
+    ) -> Option<(RunId, String)> {
+        self.sync(ctrl);
+        let launch = ctrl.peek_ready_launch()?;
+        let app = self.waiting.first()?;
+        if app.run != launch.run_id || !send(launch) {
+            return None;
+        }
+        ctrl.pop_ready_launch()?;
+        let sent = self.waiting.remove(0);
+        self.revision = self.revision.wrapping_add(1);
+        Some((sent.run, sent.label))
+    }
+}
+
 /// Lifecycle state of a single file-open request (`RequestId`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileRequestState {

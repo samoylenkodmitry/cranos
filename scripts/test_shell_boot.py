@@ -27,6 +27,7 @@ POPOVER_TITLES = {
     "__app_menubar",
     "__context_menu",
     "__dock_overflow",
+    "__windows_launches",
     "__toast",
 }
 

@@ -16,6 +16,7 @@ use cranos_runtime::win_agent_proto::{
 };
 use cranos_runtime::win_lifecycle::{
     AgentGen, EnvId, RunId, SessionGen, WindowContinuityProof, WindowsEnvController,
+    WindowsLaunchInbox,
 };
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, MetaOpV2, MetaResultV2, POINTER_LEAVE,
@@ -903,6 +904,54 @@ fn fresh_helper_restart_reconciles_surviving_app_and_resumes_commit_seq_for_firs
     let latched = table.latch_front(host_id).expect("latched fresh frame");
     assert_eq!(latched.commit_seq, 6);
     assert_eq!(latched.pixels[0], 0x99);
+}
+
+#[test]
+fn cancelling_a_pending_launch_keeps_only_its_sibling_on_the_guest_stream() {
+    let mut bridge = GuestEthBridge::new(GUEST_MAC);
+    let mut srv = LocalTcpServer::new(WIN_AGENT_TCP_PORT);
+    handshake_guest(&mut bridge, &mut srv, 52000, 4000, 1_000);
+    let mut ctrl = WindowsEnvController::new(EnvId(9));
+    let mut inbox = WindowsLaunchInbox::new();
+    let mut launch = |arg: &str| {
+        inbox.enqueue(
+            "Editor".into(),
+            "editor.exe".into(),
+            vec![arg.into()],
+            "C:\\Docs".into(),
+        )
+    };
+    let first = launch("one.txt");
+    let second = launch("two.txt");
+    inbox.sync(&mut ctrl);
+    let req = ctrl.queued_launches()[1].req_id;
+    ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+    assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+    assert!(inbox.cancel(first));
+    while ctrl.peek_ready_launch().is_some() {
+        let sent = inbox.dispatch_next(&mut ctrl, |cmd| {
+            srv.send_normal(&AgentFrame::from(cmd).encode(), 3_000)
+        });
+        assert_eq!(sent, Some((second, "Editor".into())));
+    }
+    assert!(!inbox.cancel(second));
+    bridge.drain_local_tcp(&mut srv);
+    let mut guest = guest_proto::HostFrameDecoder::new();
+    while let Some(eth) = bridge.pop_local_rx() {
+        let (_, _, _, _, _, _, payload) = parse_eth_tcp(&eth);
+        guest.push(&payload);
+    }
+    assert_eq!(
+        guest.pop().unwrap(),
+        Some(guest_proto::HostFrame::LaunchApp {
+            req_id: req.0,
+            run_id: second.0,
+            exe_path: "editor.exe".into(),
+            args: vec!["two.txt".into()],
+            working_dir: "C:\\Docs".into(),
+        })
+    );
+    assert_eq!(guest.pop().unwrap(), None);
 }
 
 #[test]

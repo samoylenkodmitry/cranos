@@ -563,3 +563,19 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
     assert_eq!(full.slots.len(), MAX_SNAPSHOT_STORE_SLOTS - 1);
     assert!(!keys(&full).contains(&"0".to_string()));
 }
+
+#[test]
+fn a_copy_on_the_disk_leaves_the_ram_first() {
+    use cranos_runtime::vm_snapshot::{MemoryNeed::*, memory_of_closed_programs as choose};
+    assert_eq!(choose(&[], 100), Nothing);
+    // The oldest copy on the disk loses nothing.
+    assert_eq!(choose(&[None, Some(7), Some(0), Some(0)], 100), Take(2));
+    // A short wait saves the only copy, also when another program has no place on the disk.
+    assert_eq!(choose(&[Some(100), Some(200)], 100), Wait);
+    assert_eq!(choose(&[None, Some(50)], 100), Wait);
+    // Nothing helps. The oldest program starts new.
+    assert_eq!(choose(&[Some(101), Some(200)], 100), Take(0));
+    assert_eq!(choose(&[None, None], 100), Take(0));
+    // A running guest cannot wait.
+    assert_eq!(choose(&[Some(1)], 0), Take(0));
+}

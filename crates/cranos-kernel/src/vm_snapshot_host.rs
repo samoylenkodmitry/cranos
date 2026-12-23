@@ -32,10 +32,10 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::system_config;
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
+    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
     SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
     cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
-    encode_manifest, sha256_chunk, verify_disk_chunk,
+    encode_manifest, memory_of_closed_programs, sha256_chunk, verify_disk_chunk,
 };
 
 /// Immutable live VM snapshot holding dedicated 2 MiB physical frames mapped read-only into
@@ -519,6 +519,8 @@ fn load_checked(
 
 /// A start of another program waits this long for the disk copy of a closed one.
 const SAVE_WAIT_NS: u64 = 5_000_000_000;
+/// Running guests take this much memory in a few passes of the main loop at most.
+const RESERVE: usize = 128 << 20;
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -534,34 +536,48 @@ pub fn keep(copy: save::Copy) {
     save::start(copy);
 }
 
-/// The way of `snap` to the disk ended. A copy that takes more memory than is free leaves the RAM.
-pub fn saved(snap: &Arc<LiveVmSnapshot>) {
-    if mem::free_guest_ram_bytes() < snap.chunk_frames.len() * PAGE_2M as usize {
-        give_up(snap);
+/// Works on the copies of closed programs. Returns false when it has nothing to do.
+pub fn step() -> bool {
+    // A running guest takes memory when it uses it. It would end without a free block.
+    if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
+        let _ = take_memory(0);
+    }
+    save::step()
+}
+
+/// Frees up to `need` bytes for a guest that starts now. `own` belongs to the starting program and stays.
+pub async fn make_room(own: &str, need: usize) {
+    let _own = get_snapshot(own);
+    let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
+    while mem::free_guest_ram_bytes() < need
+        && take_memory(limit.saturating_sub(crate::cpu::now_nanos()))
+    {
+        cranos_runtime::checkpoint().await;
     }
 }
 
-/// Frees up to `need` bytes for a guest that starts now. Copies of closed programs leave the RAM. A copy
-/// on the disk loses nothing. Another copy gets a short time to reach the disk. `own` belongs to the
-/// starting program and stays.
-pub async fn make_room(own: &str, need: usize) {
-    let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
-    while mem::free_guest_ram_bytes() < need {
-        let copies: Vec<_> = SNAPSHOTS
-            .lock()
-            .iter()
-            .filter(|snap| snap.name.starts_with("app:") && snap.name != own)
-            .cloned()
-            .collect();
-        let saved = copies.iter().find(|snap| save::is_saved(snap.store_key()));
-        let Some(copy) = saved.or(copies.first()) else { return };
-        let wait = save::time_left_ns(copy.store_key());
-        if wait.is_some_and(|ns| crate::cpu::now_nanos() + ns < limit) {
-            cranos_runtime::checkpoint().await;
-        } else {
-            give_up(copy);
-        }
+/// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.
+fn take_memory(patience_ns: u64) -> bool {
+    let list = SNAPSHOTS.lock();
+    // A guest uses the blocks of its copy. The removal of this copy frees nothing.
+    let unused = |snap: &&Arc<LiveVmSnapshot>| {
+        let saving = save::time_left_ns(snap.store_key()).is_some();
+        Arc::strong_count(snap) == 1 + saving as usize
+    };
+    let copies: Vec<_> =
+        list.iter().filter(|snap| snap.name.starts_with("app:")).filter(unused).cloned().collect();
+    drop(list);
+    let left = |snap: &Arc<LiveVmSnapshot>| {
+        let key = snap.store_key();
+        save::time_left_ns(key).map(|ns| ns.max(1)).or(save::is_saved(key).then_some(0))
+    };
+    let left: Vec<_> = copies.iter().map(left).collect();
+    match memory_of_closed_programs(&left, patience_ns) {
+        MemoryNeed::Take(index) => give_up(&copies[index]),
+        MemoryNeed::Wait => {}
+        MemoryNeed::Nothing => return false,
     }
+    true
 }
 
 /// Takes the copy out of the RAM. Tells the person when the program cannot continue.
@@ -574,9 +590,9 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         save::cancel(snap.store_key());
         if let Some(label) = program_label(snap.store_key()) {
-            crate::zygote_bridge::set_notice(format!(
-                "The memory was not enough to keep {label}. It starts new next time."
-            ));
+            let text = format!("The memory was not enough to keep {label}. It starts new next time.");
+            crate::kprintln!("[vm-snapshot] {text}");
+            crate::zygote_bridge::set_notice(text);
         }
     }
 }

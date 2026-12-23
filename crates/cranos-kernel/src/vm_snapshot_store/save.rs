@@ -5,7 +5,7 @@
 //! 2. The chunks go to the free place, then the header with their hashes. Flush.
 //! 3. The new entry goes into the index. Flush.
 //!
-//! No index names the new chunks before step 3. A failure ends the job, and the copy in RAM stays.
+//! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
 //! A cancelled job can leave one command in the drive. The driver ends it before the next command, so an
 //! old write never lands on a newer copy.
 
@@ -54,7 +54,6 @@ pub struct Saving {
 
 struct Job {
     key: String,
-    snap: Arc<LiveVmSnapshot>,
     total_mib: u64,
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
@@ -70,7 +69,6 @@ pub fn start(copy: Copy) {
     cancel_prefetch_for(&copy.key);
     JOBS.lock().push_back(Job {
         key: copy.key.clone(),
-        snap: Arc::clone(&copy.snap),
         total_mib: copy.snap.chunk_frames.len() as u64 * 2,
         work: Box::pin(write(copy)),
     });
@@ -82,11 +80,9 @@ pub fn step() -> bool {
     let Some(mut job) = JOBS.lock().pop_front() else { return false };
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Pending => JOBS.lock().push_front(job),
-        Poll::Ready(result) => {
-            if let Err(error) = &result {
-                crate::kprintln!("[vm-snapshot-store] persist '{}' skipped: {error}", job.key);
-            }
-            vm_snapshot_host::saved(&job.snap);
+        Poll::Ready(Ok(())) => {}
+        Poll::Ready(Err(error)) => {
+            crate::kprintln!("[vm-snapshot-store] persist '{}' skipped: {error}", job.key);
         }
     }
     true

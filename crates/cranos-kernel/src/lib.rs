@@ -2604,7 +2604,7 @@ fn kernel_main(
             let _ = vm_snapshot_store::step_prefetch();
         }
         // The copies of closed programs go to the disk in short steps.
-        let saving = vm_snapshot_store::save::step();
+        let saving = vm_snapshot_host::step();
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {

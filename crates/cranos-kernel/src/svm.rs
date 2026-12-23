@@ -5714,6 +5714,7 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
+    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {
@@ -5743,7 +5744,6 @@ pub async fn run_installed_with_handoff(
             (_, Some(s)) if s.manifest.platform.is_some() => Some((s, true)),
             _ => None,
         };
-    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();

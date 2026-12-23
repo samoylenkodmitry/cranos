@@ -9,7 +9,8 @@ longest pause with GET /desktop/pause. The program checks all its memory after e
 2. Boot again. The program goes on. Cut the power while its memory is on the way to the disk.
 3. Boot again. The program goes on with its whole memory or starts new.
 4. Give CranOS little memory. Close the program and start another one at once. The first one must go on.
-With --store 0 the disk has no place for the memory. Then the test closes the program and starts it.
+With --store 0 the disk has no place for the memory, and CranOS has little memory from the start. The
+copy stays until the second program needs the memory. Then the desktop names the program that starts new.
 
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
@@ -30,6 +31,7 @@ from make_usb_image import build_image
 from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd
 from test_rust_app import Desktop
 from test_task_boot import probe
+from test_uefi_vm_boot import build_ext4_with_files
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = {"first": "First Program", "second": "Second Program"}
@@ -79,7 +81,7 @@ class Session:
         return self.desktop.get("/vm/snapshots")
 
     def report(self, program):
-        reply = self.desktop.post("/storage/vfs", dict(action="read", path=f"/vol0/homes/{program}/report"))
+        reply = self.desktop.post("/storage/vfs", dict(action="read", path=f"/vol1/{program}/report"))
         return dict(re.findall(r"(\w+)=(\w+)", reply.get("text", ""))) if reply["ok"] else {}
 
     def start(self, program):
@@ -124,6 +126,10 @@ class Session:
               f"({running:.1f} ms while it ran)", flush=True)
         assert pause < limit, f"the desktop stood still for {pause:.0f} ms"
 
+    def told(self, program):
+        """Return true when the desktop said that the program starts new."""
+        return f"not enough to keep {PROGRAMS[program]}." in self.text()
+
     def saving(self):
         return self.memory()["saving"]
 
@@ -153,8 +159,19 @@ def first_boot(session, limit, store):
     surface, report = session.start("first")
     session.close("first", surface, limit)
     if not store:
+        time.sleep(3)
         assert not session.saving() and session.memory()["only_in_ram"] == [PROGRAMS["first"]], session.memory()
-        return same(session.start("first")[1], report)
+        surface, again = session.start("first")
+        report = same(again, report)
+        print("PASS the program goes on from the RAM", flush=True)
+        session.close("first", surface, limit)
+        surface, _ = session.start("second")
+        assert session.told("first"), "nobody told the person"
+        assert not session.memory()["only_in_ram"], session.memory()
+        session.close("second", surface, limit)
+        assert session.start("first")[1]["run"] != report["run"]
+        print("PASS the second program got the memory of the first one", flush=True)
+        return None
     copies = session.saving()
     assert copies and copies[0]["label"] == PROGRAMS["first"], f"no copy is on its way: {copies}"
     surface, again = session.start("first")
@@ -192,15 +209,30 @@ def third_boot(session, limit, report):
 def little_memory(session, limit):
     surface, report = session.start("first")
     session.close("first", surface, limit)
+    session.wait_saved(limit)
     print(f"  {session.memory()['free_bytes'] >> 20} MiB are free", flush=True)
-    session.start("second")
+    surface, second = session.start("second")
     memory = session.memory()
     assert not any("first" in copy["name"] for copy in memory["snapshots"]), memory
     print("PASS the second program got its memory", flush=True)
-    surface = session.desktop.get("/vm/window")["surface_id"]
     session.close("second", surface, limit)
-    same(session.start("first")[1], report)
+    session.wait_saved(limit)
+    surface, again = session.start("first")
+    report = same(again, report)
     print("PASS the first program goes on from the disk", flush=True)
+    session.close("first", surface, limit)
+    # The copy of the first program is on its way. It arrives in time, or the desktop names the program.
+    surface, again = session.start("second")
+    same(again, second)
+    told = session.told("first")
+    session.close("second", surface, limit)
+    session.wait_saved(limit)
+    _, again = session.start("first")
+    if told:
+        assert again["run"] != report["run"], (again, report)
+    else:
+        same(again, report)
+    print(f"PASS a start during the copy with little memory. The memory was {'not ' * told}enough", flush=True)
 
 
 def main():
@@ -227,8 +259,11 @@ def main():
                     file.write(b"\1" * (1 << 20))
         build_data_disk(tmp / "programs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel, store)
         shutil.rmtree(tmp / "root")
+        # The homes are on a disk of their own.
+        (tmp / "empty").touch()
+        build_ext4_with_files(tmp / "homes.img", {"cranos_root/empty": tmp / "empty"})
         (tmp / "LINUX.CFG").write_text("".join(
-            f"programs {name}+ram={args.memory + 512}+home=dir:/vol0/homes/{name} {label}\n"
+            f"programs {name}+ram={args.memory + 512}+home=dir:/vol1/{name} {label}\n"
             for name, label in PROGRAMS.items()))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
@@ -236,12 +271,12 @@ def main():
         def boot(name, case, *more, memory=16384):
             print(f"--- {name}", flush=True)
             try:
-                return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=memory, cpus=8,
+                return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", volumes=[tmp / "homes.img"], memory_mib=memory, cpus=8,
                              exercise=lambda port: case(Session(port, tmp / "serial.log", args.capture), *more))
             finally:
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
 
-        report = boot("first", first_boot, args.limit, store)
+        report = boot("first", first_boot, args.limit, store, memory=16384 if store else args.little)
         if store:
             report = boot("second", second_boot, args.limit, report)
             boot("third", third_boot, args.limit, report)

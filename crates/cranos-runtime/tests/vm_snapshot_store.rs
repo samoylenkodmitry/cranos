@@ -241,12 +241,7 @@ mod nvme {
 
 mod vm_snapshot_host {
     use cranos_runtime::{frame_pool::SparseVmId, vm_snapshot::SnapshotManifest};
-    use std::sync::{Arc, Mutex};
-    /// The results of the jobs.
-    pub static SAVED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
-    pub fn saved(snap: &Arc<LiveVmSnapshot>) {
-        SAVED.lock().unwrap().push(super::save::is_saved(&snap.manifest.name));
-    }
+    use std::sync::Arc;
     pub fn program_label(key: &str) -> Option<String> {
         Some(key.to_uppercase())
     }
@@ -306,7 +301,7 @@ fn pass() -> bool {
 fn save(key: &str, fill: u8) -> Result<(), ()> {
     start(key, fill);
     while pass() {}
-    vm_snapshot_host::SAVED.lock().unwrap().pop().unwrap().then_some(()).ok_or(())
+    save::is_saved(key).then_some(()).ok_or(())
 }
 
 /// The first byte of a saved snapshot. The store has checked its SHA-256.
@@ -320,7 +315,6 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     save::abandon();
-    vm_snapshot_host::SAVED.lock().unwrap().clear();
     reset_probe();
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
@@ -410,7 +404,6 @@ fn entries() -> Vec<SnapshotStoreSlot> {
 /// The power fails and comes back. `kept` chooses the writes since the last flush that reached the disk.
 fn power_cut(kept: impl Fn(usize, usize) -> bool) {
     save::abandon();
-    vm_snapshot_host::SAVED.lock().unwrap().clear();
     let mut disk = disk();
     // A write can still reach the disk. A flush without an answer means nothing.
     disk.in_flight.take_if(|command| command.is_none());
@@ -522,24 +515,21 @@ fn a_disk_fault_at_any_step_leaves_no_half_copy() {
             if fault == "store opens again" {
                 reset_probe();
             }
-            // A restart must wait for this copy until its last flush.
-            while pass() {
-                assert!(vm_snapshot_host::SAVED.lock().unwrap().len() == save::busy().is_empty() as usize);
-            }
-            let saved = vm_snapshot_host::SAVED.lock().unwrap().pop();
+            while pass() {}
+            let saved = save::is_saved("new");
             power_cut(|_, _| true);
             check_entries(&format!("{fault} fails at step {step}"));
-            if saved == Some(true) {
+            if saved {
                 assert_eq!(load("new"), Some(3));
             }
             if step == 5 {
                 // The index can be another one now, so the place of the copy is unknown.
-                assert_eq!(saved, Some(false), "{fault}");
+                assert!(!saved, "{fault}");
             }
             save("new", 3).unwrap();
             assert_eq!(load("new"), Some(3));
             if !running {
-                assert_eq!(saved, Some(true));
+                assert!(saved);
                 break;
             }
         }
@@ -636,6 +626,6 @@ fn a_copy_that_can_never_fit_keeps_the_others() {
         home_write_seq: 0,
     });
     while pass() {}
-    assert_eq!(vm_snapshot_host::SAVED.lock().unwrap().pop(), Some(false));
+    assert!(!save::is_saved("big"));
     assert_eq!(entries().len(), 3);
 }

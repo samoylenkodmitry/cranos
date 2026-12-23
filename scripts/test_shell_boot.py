@@ -28,6 +28,7 @@ POPOVER_TITLES = {
     "__context_menu",
     "__dock_overflow",
     "__windows_launches",
+    "__windows_temp_disk",
     "__toast",
 }
 

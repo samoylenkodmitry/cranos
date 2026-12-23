@@ -550,6 +550,17 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     refresh()
 }
 
+/// Returns the host-authored display label for `profile_id` from the cached container catalog, if
+/// present (without triggering a disk rescan).
+pub fn container_label(profile_id: &str) -> Option<String> {
+    let c = CACHE.lock();
+    c.profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .map(|p| p.label.clone())
+        .filter(|lbl| !lbl.trim().is_empty())
+}
+
 /// Returns `true` when `entry` must run in one guest with the other applications of its container.
 pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
     let (profiles, apps, _) = snapshot();
@@ -656,6 +667,19 @@ pub fn launch_app(
                     "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
                 ));
             }
+            let container_label = if placement.shared {
+                profiles
+                    .iter()
+                    .find(|p| p.id == placement.profile_id)
+                    .map(|p| p.label.clone())
+                    .filter(|lbl| !lbl.trim().is_empty())
+                    .unwrap_or_else(|| String::from("Shared Windows"))
+            } else {
+                format!(
+                    "Dedicated {}",
+                    cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows")
+                )
+            };
             crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
                 firmware_path: None,
                 disk_spec: Some(placement.image_path),
@@ -665,6 +689,7 @@ pub fn launch_app(
                 title: Some(format!("Windows 11 — {}", app.label)),
                 agent_mode: true,
                 backing_override: Some(requested_backing),
+                container_label: Some(container_label),
             })?;
             crate::win_agent_host::enqueue_app_launch(
                 app.label.clone(),

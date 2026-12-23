@@ -3,13 +3,16 @@ use cranos_runtime::app_model::{
     is_windows_vm_profile, resolve_windows_placement,
 };
 use cranos_runtime::system_config::LaunchPersistence;
+use cranos_runtime::virtual_nvme::CowRejectReason;
 use cranos_runtime::win_lifecycle::{
     AccessBoundaryLevel, ActiveWindowsBacking, AgentGen, AtomicImportManager, BaseRevision, EnvId,
     EnvPhase, FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
-    SessionGen, StorageLeaseTable, StorageMountError, WindowContinuityProof, WindowsBackingMode,
+    SessionGen, StorageLeaseTable, StorageMountError, TempDiskContainer, TempDiskOverlayId,
+    TempDiskUsage, TempDiskWarningTracker, WindowContinuityProof, WindowsBackingMode,
     WindowsEnvController, WindowsLaunchInbox, WindowsReuseDecision, check_running_windows_reuse,
     classify_uefi_disk_spec, classify_uefi_disk_spec_with_mode, derive_access_boundary,
-    resolve_launcher_action, validate_persistent_overlay,
+    format_temp_disk_fatal_notice, resolve_launcher_action, sanitize_host_label,
+    validate_persistent_overlay,
 };
 use cranos_runtime::win_platform::VirtualHpet;
 
@@ -884,4 +887,164 @@ fn on_vm_stopped_clears_transient_state_and_recovery_desktop_roundtrip_restores_
         ctrl.route_key(30, true, Some(wid)),
         InputRouteResult::DroppedDisabledOrUnowned
     );
+}
+
+#[test]
+fn temp_disk_warning_is_keyed_to_overlay_lifetime_overflow_safe_and_separates_fatal_reasons() {
+    // 1. Overflow-safe 80% threshold with nonzero cap and payload-only remaining upper bound.
+    assert!(!TempDiskUsage { used_pages: 0, cap_pages: 0 }.is_low_space());
+    assert!(!TempDiskUsage { used_pages: 100, cap_pages: 0 }.is_low_space());
+    assert!(!TempDiskUsage { used_pages: 79, cap_pages: 100 }.is_low_space());
+    assert!(TempDiskUsage { used_pages: 80, cap_pages: 100 }.is_low_space());
+    assert!(TempDiskUsage { used_pages: usize::MAX, cap_pages: usize::MAX }.is_low_space());
+    assert!(!TempDiskUsage { used_pages: 0, cap_pages: usize::MAX }.is_low_space());
+
+    // Remaining space upper bound uses remaining payload slots * 4096 ONLY (no 64 B index charge).
+    let near_full = TempDiskUsage {
+        used_pages: 1_032_432,
+        cap_pages: 1_032_444,
+    };
+    assert_eq!(near_full.remaining_payload_bytes_upper_bound(), 12 * 4096);
+    assert_eq!(TempDiskUsage::format_bytes_human(12 * 4096), "48 KiB");
+
+    // 2. Shared container warns once at 80%, lists deduplicated sanitized host app labels,
+    //    preserves dismissal across warm resets (same overlay_id), and keeps Apps usage live.
+    let mut tracker = TempDiskWarningTracker::new();
+    let shared_id = TempDiskOverlayId(10);
+    tracker.begin_overlay(
+        TempDiskContainer {
+            overlay_id: shared_id,
+            container_name: String::from("Shared\nWindows"),
+            shared: true,
+        },
+        1000,
+    );
+    assert!(tracker.active_warning().is_none());
+    let (c0, u0) = tracker.active_usage().expect("active usage before 80%");
+    assert_eq!(c0.container_name, "SharedWindows");
+    assert_eq!(u0.used_pages, 0);
+
+    // Below 80%: no warning banner.
+    tracker.update_usage(
+        shared_id,
+        TempDiskUsage { used_pages: 799, cap_pages: 1000 },
+        ["Notepad", "Character Map", "Notepad"],
+    );
+    assert!(tracker.active_warning().is_none());
+
+    // Crosses 80%: single warning naming the container + shared apps (no paths/guest titles).
+    assert!(tracker.update_usage(
+        shared_id,
+        TempDiskUsage { used_pages: 800, cap_pages: 1000 },
+        ["Notepad", "Character Map", "Notepad", " "],
+    ));
+    let warn = tracker.active_warning().expect("warning at 80%");
+    assert_eq!(warn.overlay_id, shared_id);
+    assert_eq!(warn.title(), "Temporary disk almost full");
+    assert_eq!(
+        warn.summary_line(),
+        "SharedWindows: up to 800 KiB left. Save open work elsewhere."
+    );
+    assert_eq!(warn.scope_line(), "Shared by: Notepad, Character Map");
+
+    // Dismissing hides the banner while Apps usage remains live, and repeated usage updates
+    // on the same overlay_id (including after a warm reset!) MUST keep dismissal intact.
+    assert!(tracker.dismiss(shared_id));
+    assert!(!tracker.dismiss(shared_id));
+    assert!(tracker.active_warning().is_none());
+    assert!(tracker.active_usage().is_some());
+    tracker.update_usage(
+        shared_id,
+        TempDiskUsage { used_pages: 950, cap_pages: 1000 },
+        ["Notepad", "Character Map"],
+    );
+    assert!(
+        tracker.active_warning().is_none(),
+        "dismissal must persist across warm reset and further writes on the same overlay"
+    );
+
+    // 3. Fatal BudgetExceeded replaces any active warning banner and emits exactly ONE notice.
+    let shared_id_2 = TempDiskOverlayId(11);
+    tracker.end_overlay(shared_id);
+    tracker.begin_overlay(
+        TempDiskContainer {
+            overlay_id: shared_id_2,
+            container_name: String::from("Shared Windows"),
+            shared: true,
+        },
+        1000,
+    );
+    tracker.update_usage(
+        shared_id_2,
+        TempDiskUsage { used_pages: 850, cap_pages: 1000 },
+        ["Notepad"],
+    );
+    assert!(
+        tracker.active_warning().is_some(),
+        "fresh overlay on the same profile must warn again"
+    );
+    assert!(tracker.record_fatal_stop(shared_id_2, CowRejectReason::BudgetExceeded));
+    assert!(!tracker.record_fatal_stop(shared_id_2, CowRejectReason::BudgetExceeded));
+    assert!(tracker.active_warning().is_none());
+    assert!(tracker.active_usage().is_none());
+    assert_eq!(
+        tracker.take_fatal_notice().as_deref(),
+        Some("Shared Windows stopped: temporary disk full")
+    );
+    assert_eq!(tracker.take_fatal_notice(), None);
+    assert!(tracker.had_fatal_since(shared_id_2));
+    assert!(!tracker.had_fatal_since(TempDiskOverlayId(shared_id_2.0 + 1)));
+
+    // 4. HostMemoryLow and AllocFailed MUST NOT claim a full disk, and a dedicated container
+    //    tracks its own overlay independently and never suppresses a later disk warning.
+    assert_eq!(
+        format_temp_disk_fatal_notice("Dedicated Editor", CowRejectReason::HostMemoryLow),
+        "Dedicated Editor stopped: low system memory"
+    );
+    assert_eq!(
+        format_temp_disk_fatal_notice("Dedicated Editor", CowRejectReason::AllocFailed),
+        "Dedicated Editor stopped: out of system memory"
+    );
+    let ded_id = TempDiskOverlayId(12);
+    tracker.begin_overlay(
+        TempDiskContainer {
+            overlay_id: ded_id,
+            container_name: String::from("Dedicated Editor"),
+            shared: false,
+        },
+        100,
+    );
+    tracker.update_usage(
+        ded_id,
+        TempDiskUsage { used_pages: 20, cap_pages: 100 },
+        ["Editor"],
+    );
+    assert!(tracker.record_fatal_stop(ded_id, CowRejectReason::HostMemoryLow));
+    assert_eq!(
+        tracker.take_fatal_notice().as_deref(),
+        Some("Dedicated Editor stopped: low system memory")
+    );
+
+    // Later fresh overlay on the same dedicated container still warns normally at 80%.
+    let ded_id_2 = TempDiskOverlayId(13);
+    tracker.begin_overlay(
+        TempDiskContainer {
+            overlay_id: ded_id_2,
+            container_name: String::from("Dedicated Editor"),
+            shared: false,
+        },
+        100,
+    );
+    tracker.update_usage(
+        ded_id_2,
+        TempDiskUsage { used_pages: 80, cap_pages: 100 },
+        ["Editor"],
+    );
+    let w_ded = tracker.active_warning().expect("dedicated overlay warns independently");
+    assert!(!w_ded.shared);
+    assert_eq!(w_ded.scope_line(), "App: Editor");
+
+    // Host label sanitization bounds long labels and strips control chars.
+    assert_eq!(sanitize_host_label("  ", 12, "Windows"), "Windows");
+    assert_eq!(sanitize_host_label("Alpha\tBeta\nGamma", 10, "Windows"), "AlphaBetaG…");
 }

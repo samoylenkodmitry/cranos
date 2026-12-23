@@ -7,6 +7,7 @@
  * isolated per-app mount-namespace + cgroup v2 children in <50 ms without rebooting Linux.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -19,6 +20,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "open_file_stage.h"
 
 #ifndef ZYGOTE_HOST_TEST
 #include <grp.h>
@@ -187,6 +189,23 @@ static size_t encode_event_frame(
         memcpy(buf + ZYGOTE_HEADER_BYTES, msg, mlen);
     }
     return ZYGOTE_HEADER_BYTES + mlen;
+}
+
+static const char *chrome_open_handler_for_program(const char *prog) {
+    return (prog && strcmp(prog, "chrome") == 0) ? "/tmp/cranos-chrome-open.sh" : NULL;
+}
+
+static int stage_zygote_open_file(
+    const char *raw,
+    const char *grants_dir,
+    const char *tmp_dir,
+    int drop_privs,
+    char *out_path,
+    size_t out_sz
+) {
+    return cranos_stage_open_file_path(
+        raw, grants_dir, tmp_dir, drop_privs, "cranos_zygote", out_path, out_sz
+    );
 }
 
 #ifndef ZYGOTE_HOST_TEST
@@ -457,6 +476,9 @@ static void start_warm_display_stack(void) {
                 snprintf(ctl_fd_str, sizeof(ctl_fd_str), "3");
             }
             if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
+            /* Keep global inbox polling off on shared wl_headless until program + profile match;
+             * individual chrome spawns still get CRANOS_OPEN_HANDLER in handle_spawn(). */
+            unsetenv("CRANOS_OPEN_HANDLER");
             char *argv[] = {
                 "/mnt/wl_headless",
                 "--width", "1280",
@@ -634,8 +656,24 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
 
         /* Private per-app mount namespace so each container sees only its home & mounts. */
         if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-            (!saved_home && mount(home_dir, "/tmp/home", NULL, MS_BIND, NULL) != 0) ||
-            setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+            (!saved_home && mount(home_dir, "/tmp/home", NULL, MS_BIND, NULL) != 0)) {
+            int e = errno ? errno : EPERM;
+            ssize_t wr = write(err_pipe[1], &e, sizeof(e));
+            (void)wr;
+            _exit(126);
+        }
+        char staged_open[512];
+        staged_open[0] = '\0';
+        if (req->open_file[0] != '\0') {
+            if (stage_zygote_open_file(req->open_file, "/grants", "/tmp", 1,
+                                       staged_open, sizeof(staged_open)) < 0) {
+                int e = errno ? errno : EIO;
+                ssize_t wr = write(err_pipe[1], &e, sizeof(e));
+                (void)wr;
+                _exit(126);
+            }
+        }
+        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
             int e = errno ? errno : EPERM;
             ssize_t wr = write(err_pipe[1], &e, sizeof(e));
             (void)wr;
@@ -649,10 +687,16 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         char launch_id_str[32];
         snprintf(launch_id_str, sizeof(launch_id_str), "%u", req->app_id);
         setenv("CRANOS_LAUNCH_ID", launch_id_str, 1);
-        if (req->open_file[0] != '\0') {
-            setenv("CRANOS_OPEN_FILE", req->open_file, 1);
+        if (staged_open[0] != '\0') {
+            setenv("CRANOS_OPEN_FILE", staged_open, 1);
         } else {
             unsetenv("CRANOS_OPEN_FILE");
+        }
+        const char *open_h = chrome_open_handler_for_program(req->program);
+        if (open_h) {
+            setenv("CRANOS_OPEN_HANDLER", open_h, 1);
+        } else {
+            unsetenv("CRANOS_OPEN_HANDLER");
         }
         if (req->wine_exe[0] != '\0') {
             setenv("CRANOS_WINE_EXE", req->wine_exe, 1);
@@ -700,8 +744,8 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
             (void)wr;
             _exit(126);
         }
-        if (req->open_file[0] != '\0' && strcmp(req->program, "wine") != 0) {
-            char *argv[] = { "/usr/bin/bash", app_script, (char *)req->open_file, NULL };
+        if (staged_open[0] != '\0' && strcmp(req->program, "wine") != 0) {
+            char *argv[] = { "/usr/bin/bash", app_script, staged_open, NULL };
             execv(argv[0], argv);
         } else {
             char *argv[] = { "/usr/bin/bash", app_script, NULL };

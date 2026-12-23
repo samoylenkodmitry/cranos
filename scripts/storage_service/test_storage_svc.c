@@ -18,7 +18,21 @@ static ssize_t read_text(const char *path, const char *name, void *value, size_t
 #define fsetxattr write_text
 #define fremovexattr remove_text
 #define getxattr read_text
+/* The test has no ext4 of its own, so it tells the blocks of a file and the pages of it in memory. */
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <unistd.h>
+static int tell_blocks(int fd, unsigned long request, void *map);
+static long tell_pages(int fd, ...);
+static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data);
+#define ioctl tell_blocks
+#define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
+#define mount note_mount
 #include "storage_svc.c"
+#undef mount
+#undef syscall
+#undef ioctl
 #undef fchown
 #undef fsetxattr
 #undef fremovexattr
@@ -387,6 +401,181 @@ static void test_marks(void) {
     printf("PASS a change of the home removes the mark of a saved program\n");
 }
 
+static struct { struct fiemap_extent list[100]; uint32_t count; uint64_t pages; int flags, remounts; } told;
+static int tell_blocks(int fd, unsigned long request, void *map) {
+    if (request == FS_IOC_GETFLAGS) {
+        *(int *)map = told.flags;
+        return 0;
+    }
+    struct fiemap *out = map;
+    assert(fd >= 0 && request == FS_IOC_FIEMAP && out->fm_flags == FIEMAP_FLAG_SYNC);
+    for (uint32_t i = 0; i < told.count && out->fm_mapped_extents < out->fm_extent_count; i++) {
+        const struct fiemap_extent *e = &told.list[i];
+        if (e->fe_logical + e->fe_length > out->fm_start && e->fe_logical < out->fm_start + out->fm_length)
+            out->fm_extents[out->fm_mapped_extents++] = *e;
+    }
+    return 0;
+}
+static long tell_pages(int fd, ...) {
+    va_list args;
+    va_start(args, fd);
+    uint64_t *range = va_arg(args, uint64_t *), *pages = va_arg(args, uint64_t *);
+    va_end(args);
+    assert(fd >= 0 && range[0] == 0 && range[1] == 0);
+    pages[0] = told.pages;
+    return 0;
+}
+static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data) {
+    assert(!from && !fs && !data && strcmp(to, "parts/vol0") == 0);
+    assert((flags & (MS_REMOUNT | MS_RDONLY)) == (MS_REMOUNT | MS_RDONLY));
+    told.remounts++;
+    return 0;
+}
+
+#define IMAGE "/vol0/cranos/homes/one.img"
+#define KIB4 4096ULL
+static int claims(uint32_t step, const char *path, uint64_t bytes, const uint64_t *used, size_t used_len) {
+    size_t len = strlen(path);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_CLAIM_FILE);
+    wr_u64(buf + 8, bytes);
+    wr_u32(buf + 16, step);
+    wr_u32(buf + 20, (uint32_t)(len + used_len));
+    wr_u32(buf + 24, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, path, len);
+    if (used_len) memcpy(buf + VFS_HEADER_BYTES + len, used, used_len);
+    handle_rpc(buf);
+    return (int16_t)rd_u16(buf + 6);
+}
+static int claims_image(void) { return claims(CLAIM_TAKE, IMAGE, 3 * KIB4, NULL, 0); }
+
+/* Every request that reads, changes or moves the file `path`. */
+static void refuses(const char *path, uint32_t base) {
+    const uint16_t ops[] = {OP_READ, OP_CREATE, OP_TRUNCATE, OP_CHMOD};
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) assert(send(ops[i], base, path, NULL, 0, 0600) == -EBUSY);
+    assert(send(OP_WRITE, base, path, "x", 1, 0) == -EBUSY);
+    assert(send(OP_FALLOCATE, base, path, "\10\0\0\0\0\0\0\0", 8, 0) == -EBUSY);
+}
+
+static void test_claims(void) {
+    const uint64_t blocks[] = {2 * KIB4, 2 * KIB4, 10 * KIB4, KIB4};
+    struct stat before, after;
+    char text[3 * KIB4 + 1];
+    memset(text, 'a', sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+    g_part_count = 1;
+    g_parts[0].rw = g_parts[0].stamped = 1;
+    strcpy(g_parts[0].fs, "ext4");
+    assert(host(OP_STAT, "/vol0/cranos/homes") == 0);
+    put("parts" IMAGE, text);
+    put("parts/vol0/cranos/homes/two.img", "two");
+    assert(stat("parts" IMAGE, &before) == 0);
+
+    /* Two parts lie beside each other. The desktop gets them as one part. */
+    told.count = 3;
+    for (uint64_t i = 0; i < 3; i++)
+        told.list[i] = (struct fiemap_extent){.fe_logical = i * KIB4, .fe_physical = (i < 2 ? 2 + i : 10) * KIB4,
+                                              .fe_length = KIB4, .fe_flags = i == 2 ? FIEMAP_EXTENT_LAST : 0};
+    assert(claims_image() == 0 && rd_u32(buf + 20) == sizeof(blocks) && g_claim_count == 1);
+    assert(memcmp(buf + VFS_HEADER_BYTES, blocks, sizeof(blocks)) == 0 && claims_image() == 0 && g_claim_count == 1);
+    assert(claims(CLAIM_TAKE, IMAGE, 2 * KIB4, NULL, 0) == 0 && rd_u32(buf + 20) == 16 && g_claim_count == 1);
+
+    /* The file under its own name, under a second name and through a link. A guest has a folder above. */
+    assert(link("parts" IMAGE, "parts/vol0/second.img") == 0 && symlink("cranos/homes/one.img", "parts/vol0/way.img") == 0);
+    refuses(IMAGE, 0);
+    refuses(IMAGE, strlen("/vol0"));
+    refuses("/vol0/second.img", 0);
+    refuses("/vol0/second.img", strlen("/vol0"));
+    refuses("/vol0/way.img", 0);
+    assert(host(OP_UNLINK, IMAGE) == -EBUSY && host(OP_UTIMENS, IMAGE) == -EBUSY);
+    assert(host(OP_UNLINK, "/vol0/second.img") == -EBUSY && host(OP_UTIMENS, "/vol0/second.img") == -EBUSY);
+    assert(renames(IMAGE, 0, "/vol0/new.img", 0) == -EBUSY);
+    assert(renames("/vol0/cranos/homes/two.img", 0, IMAGE, 0) == -EBUSY);
+    assert(send(OP_RENAME, 0, "/vol0/homes/app2", IMAGE, strlen(IMAGE), RENAME_EXCHANGE) == -EBUSY);
+    assert(renames("/vol0/cranos/homes", 0, "/vol0/cranos/old", 0) == -EBUSY);
+    assert(renames("/vol0/cranos", 0, "/vol0/old", 0) == -EBUSY);
+    assert(send(OP_RENAME, 0, "/vol0/homes", "/vol0/cranos", 12, RENAME_EXCHANGE) == -EBUSY);
+
+    /* Everything beside the file works as before. */
+    assert(host(OP_STAT, IMAGE) == 0 && rd_u64(buf + 8) == 3 * KIB4 && host(OP_READDIR, "/vol0/cranos/homes") == 0);
+    assert(host(OP_FSYNC, IMAGE) == 0 && host(OP_MKDIR, "/vol0/cranos/homes") == -EEXIST);
+    assert(host(OP_UNLINK, "/vol0/way.img") == 0 && host(OP_READ, "/vol0/cranos/homes/two.img") == 0 && reply_is("two"));
+    assert(writes("/vol0/cranos/homes/two.img", 0, 0) == 0);
+    assert(renames("/vol0/cranos/homes/two.img", 0, "/vol0/cranos/homes/one", 0) == 0);
+    assert(renames("/vol0/homes/app2", 0, "/vol0/homes/app4", 0) == 0 && renames("/vol0/homes/app4", 0, "/vol0/homes/app2", 0) == 0);
+    assert(stat("parts" IMAGE, &after) == 0 && holds("parts/vol0/cranos/homes/one", "xwo"));
+    assert(before.st_ino == after.st_ino && before.st_mode == after.st_mode && before.st_size == after.st_size);
+    assert(before.st_mtime == after.st_mtime);
+
+    /* A refused request changes nothing, so the program of this home can still continue. */
+    assert(link("parts" IMAGE, "parts" HOME "/image") == 0);
+    closes(50);
+    refuses(HOME "/image", 0);
+    refuses(HOME "/image", BASE);
+    assert(asks(50) && unlink("parts" HOME "/image") == 0);
+
+    /* The release ends the protection. */
+    assert(claims(0, IMAGE, 0, NULL, 0) == 0 && g_claim_count == 0);
+    assert(host(OP_READ, IMAGE) == 0 && writes("/vol0/second.img", 0, 0) == 0);
+
+    /* Files with moving blocks or with none. */
+    struct fiemap_extent good = told.list[1];
+    const uint32_t flags[] = {FIEMAP_EXTENT_UNWRITTEN, FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_DELALLOC,
+                              FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_UNKNOWN};
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        told.list[1].fe_flags = flags[i];
+        assert(claims_image() == -EINVAL);
+    }
+    told.list[1] = good;
+    told.list[1].fe_logical++;
+    assert(claims_image() == -EINVAL);
+    told.list[1] = good;
+    told.count = 2;
+    assert(claims_image() == -EINVAL);
+    told.count = 3;
+    assert(claims(CLAIM_TAKE, IMAGE, 4 * KIB4, NULL, 0) == -EINVAL && claims(CLAIM_TAKE, IMAGE, 0, NULL, 0) == -EINVAL);
+    assert(claims(CLAIM_TAKE, "/vol0/cranos", KIB4, NULL, 0) == -EINVAL);
+    assert(claims(CLAIM_TAKE, "/vol0/none", KIB4, NULL, 0) == -ENOENT);
+    told.flags = FS_JOURNAL_DATA_FL;
+    assert(claims_image() == -EINVAL);
+    told.flags = FS_EXTENT_FL;
+    told.pages = 1;
+    assert(claims_image() == -EBUSY);
+    told.pages = 0;
+    g_parts[0].rw = 0;
+    assert(claims_image() == -EROFS);
+    g_parts[0].rw = 1;
+    strcpy(g_parts[0].fs, "btrfs");
+    assert(claims_image() == -EROFS);
+    strcpy(g_parts[0].fs, "ext4");
+    assert(g_claim_count == 0);
+
+    /* A file in many parts needs more than one call. */
+    uint64_t many = sizeof(told.list) / sizeof(told.list[0]);
+    assert(truncate("parts" IMAGE, (off_t)(many * KIB4)) == 0);
+    for (uint64_t i = 0; i < many; i++)
+        told.list[i] = (struct fiemap_extent){.fe_logical = i * KIB4, .fe_physical = 2 * i * KIB4, .fe_length = KIB4};
+    told.count = (uint32_t)many;
+    assert(claims(CLAIM_TAKE, IMAGE, many * KIB4, NULL, 0) == 0 && rd_u32(buf + 20) == many * 16);
+    for (uint64_t i = 0; i < many; i++) assert(rd_u64(buf + VFS_HEADER_BYTES + 16 * i) == 2 * i * KIB4);
+
+    /* After a start of the service the desktop tells the blocks in use. Only the same ones are right. */
+    const uint64_t used[] = {0, KIB4, 2 * KIB4, KIB4}, wrong[] = {0, KIB4, 3 * KIB4, KIB4};
+    g_claim_count = 0;
+    assert(claims(CLAIM_TAKE, IMAGE, 2 * KIB4, used, sizeof(used)) == 0 && g_claim_count == 1 && told.remounts == 0);
+    assert(claims(CLAIM_TAKE, IMAGE, 2 * KIB4, wrong, sizeof(wrong)) == -EIO && told.remounts == 1 && !g_parts[0].rw);
+    g_parts[0].rw = 1;
+    assert(claims(CLAIM_TAKE, IMAGE, KIB4, used, sizeof(used)) == -EIO && told.remounts == 2);
+    g_parts[0].rw = 1;
+    assert(claims(CLAIM_TAKE, "/vol0/none", KIB4, used, 16) == -EIO && told.remounts == 3);
+    assert(send(OP_CLAIM_FILE, 0, "", "x", 1, CLAIM_TAKE) < 0);
+    g_part_count = 0;
+    g_marks.count = 0;
+    refuses(IMAGE, 0);
+    printf("PASS a file of the desktop keeps its blocks\n");
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -474,6 +663,7 @@ int main(void) {
     assert(send(OP_RENAME, BASE, HOME "/g", NULL, 0, 0) < 0 && guest(99, HOME "/g") == -ENOSYS);
 
     test_marks();
+    test_claims();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */
     strcpy(g_parts[0].vol, "vol0");
@@ -481,7 +671,7 @@ int main(void) {
     strcpy(g_parts[1].vol, "vol1");
     strcpy(g_parts[1].mp, "parts/missing");
     g_part_count = 2;
-    assert(host(OP_SYNC_UNMOUNT, "") < 0 && reply_is("vol1, vol0") && g_part_count == 0);
+    assert(host(OP_SYNC_UNMOUNT, "") < 0 && reply_is("vol1, vol0") && g_part_count == 0 && g_claim_count == 0);
     assert(host(OP_SYNC_UNMOUNT, "") == 0 && reply_is(""));
     char few[6];
     g_part_count = 2;

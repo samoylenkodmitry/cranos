@@ -18,15 +18,16 @@ use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
 };
 use cranos_runtime::storage_service::{
-    FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
+    CLAIMED_WRITE, FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
 use cranos_runtime::vfs_bridge::{
-    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR, OP_READ,
-    OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_TRUNCATE, OP_UNLINK,
-    OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
+    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CLAIM_FILE, OP_CREATE, OP_FSYNC, OP_MKDIR,
+    OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_TRUNCATE,
+    OP_UNLINK, OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
     unpack_readdir_page,
 };
 
+use crate::file_claim::Opening;
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
 
@@ -40,7 +41,7 @@ pub(crate) const HC_STORAGE_SVC_RECV: u64 = 0xC4A0_0016;
 /// `storage-service` submission of the completed `VFS2` reply frame.
 pub(crate) const HC_STORAGE_SVC_SEND: u64 = 0xC4A0_0017;
 
-static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
+pub(crate) static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
 static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 /// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
@@ -48,6 +49,8 @@ const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
+/// A service with this feature protects the files of [`crate::file_claim`].
+const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static NEW_ENTRIES_TAKE_OWNER: AtomicBool = AtomicBool::new(false);
 static MARKS_HOMES: AtomicBool = AtomicBool::new(false);
@@ -227,7 +230,12 @@ impl StoragePartBlkChannel {
         let (index, offset) = LEASES
             .lock()
             .bounds_check_io(generation, slot, offset, len, op != PART_OP_READ)
-            .map_err(|_| false)?;
+            .map_err(|error| {
+                if error == CLAIMED_WRITE {
+                    crate::kprintln!("[storage] fault: {error}. Partition {slot} is read-only now.");
+                }
+                false
+            })?;
         let Some(&disk) = disks.iter().find(|disk| disk.index == index) else {
             // Only NVMe disks accept writes.
             return Err(match op {
@@ -253,6 +261,8 @@ pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChann
 
 static RPC_BROKER: SpinMutex<StorageRpcBroker> = SpinMutex::new(StorageRpcBroker::new());
 static RPC: RpcMailbox = RpcMailbox::new();
+/// The volumes of a service that still gets the open claims. Lock this before `RPC_BROKER`.
+static OPENING: SpinMutex<Option<Opening>> = SpinMutex::new(None);
 
 fn wake_service_vcpu0() {
     if SERVICE_POLLING.load(Ordering::SeqCst) {
@@ -398,7 +408,7 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
 
 /// Releases all partition leases and aborts any waiting RPC when `storage-service` exits.
 pub(crate) fn end_service_session(generation: u64) {
-    SERVICE_READY.store(false, Ordering::Release);
+    close_volumes();
     SERVICE_STOPPING.store(false, Ordering::Release);
     SERVICE_POLLING.store(false, Ordering::SeqCst);
     set_service_wake_target(None, None);
@@ -446,22 +456,12 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
     let Ok(text) = core::str::from_utf8(report) else {
         return u64::MAX;
     };
-    let mut confirmed = 0u64;
-    let mut guard = LEASES.lock();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((vol, mode)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let actual_rw = mode == "rw";
-        if guard.confirm_mounted(generation, vol, actual_rw) {
-            confirmed += 1;
-        }
-    }
-    drop(guard);
+    let volumes: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.trim().split_once(':'))
+        .map(|(vol, mode)| (String::from(vol), mode == "rw"))
+        .collect();
+    let confirmed = volumes.len() as u64;
     let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
     if !confined {
         crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
@@ -475,9 +475,34 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
     }
     MARKS_HOMES.store(marks, Ordering::Release);
     CAN_REPLACE.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
-    SERVICE_READY.store(true, Ordering::Release);
-    crate::smp::wake_bsp();
+    let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
+    let mut opening = OPENING.lock();
+    let now = crate::cpu::now_nanos();
+    *opening = Some(Opening::new(&mut RPC_BROKER.lock(), generation, protects, volumes, now));
+    drop(opening);
+    open_volumes();
     confirmed
+}
+
+/// Opens the volumes of a new service after its answers to the open claims.
+fn open_volumes() {
+    let mut opening = OPENING.lock();
+    if opening.as_mut().is_some_and(|new| new.poll(&mut RPC_BROKER.lock()))
+        && let Some(new) = opening.take()
+    {
+        new.finish();
+        SERVICE_READY.store(true, Ordering::Release);
+        crate::smp::wake_bsp();
+    }
+}
+
+/// Closes all volumes for requests.
+fn close_volumes() {
+    let mut opening = OPENING.lock();
+    SERVICE_READY.store(false, Ordering::Release);
+    if let Some(new) = opening.take() {
+        new.cancel(&mut RPC_BROKER.lock());
+    }
 }
 
 /// Handles `HC_STORAGE_SVC_RECV`: passes the pending `VFS2` request frame to `deliver` and returns
@@ -528,7 +553,7 @@ pub(crate) fn note_page_fault(fault: PageFault) {
 /// session, because it polls each guest that is not ready.
 pub(crate) fn service_stopped() {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    SERVICE_READY.store(false, Ordering::Release);
+    close_volumes();
     RPC.abort(generation);
     RPC_BROKER.lock().abort_generation(generation);
 }
@@ -555,11 +580,28 @@ pub(crate) fn handle_send(reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool 
     accepted
 }
 
-const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
+pub(crate) const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
 
 fn pump_rpc_broker() {
     while STORAGE_PART_BLK_CHANNEL.service_once() {}
     let need_wake = RPC_BROKER.lock().advance(crate::cpu::now_nanos(), &RPC);
+    if need_wake {
+        wake_service_vcpu0();
+    }
+    open_volumes();
+}
+
+/// Sends a request to one start of the service, also before its volumes open. Nobody waits for the
+/// answer.
+pub(crate) fn leave_message(generation: u64, op: u16, request: VfsMessage) {
+    let now = crate::cpu::now_nanos();
+    let need_wake = {
+        let mut broker = RPC_BROKER.lock();
+        if let Ok(ticket) = broker.enqueue(generation, op, request, now.saturating_add(VFS2_RPC_TIMEOUT_NS)) {
+            broker.leave(ticket);
+        }
+        broker.advance(now, &RPC)
+    };
     if need_wake {
         wake_service_vcpu0();
     }
@@ -637,7 +679,8 @@ pub fn leave_rpc(ticket: RpcTicket) {
 
 /// Sends the next request when nobody waits for one.
 pub fn pump_left_rpcs() {
-    if RPC_BROKER.lock().has_pending() {
+    let opens = OPENING.lock().is_some();
+    if opens || RPC_BROKER.lock().has_pending() {
         pump_rpc_broker();
     }
 }
@@ -860,7 +903,7 @@ pub async fn ensure_service_ready() -> Result<(), String> {
     }
     let deadline_ns = crate::cpu::now_nanos().saturating_add(25_000_000_000);
     loop {
-        while STORAGE_PART_BLK_CHANNEL.service_once() {}
+        pump_rpc_broker();
         if is_service_ready() {
             return Ok(());
         }

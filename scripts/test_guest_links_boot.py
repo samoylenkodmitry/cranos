@@ -41,7 +41,7 @@ ADDRESSES = {
     "8": "mailto:someone@post.example",
 }
 LATE = "5"
-NOTE = "/vol0/home/s/note.txt"
+NOTE = "vol0:/home/s/note.txt"
 WINDOWS = """#!/bin/bash
 set -euo pipefail
 export WAYLAND_DISPLAY=links-0

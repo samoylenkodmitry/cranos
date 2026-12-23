@@ -152,18 +152,21 @@ class Person:
             steps.fault(f"the desktop did not answer for {slowest:.1f} s during a package search")
         steps.picture("results")
         self.select(package)
-        if into:
+        target = into or "New container"
+        shown = d.control(tag="installer:target")["label"]
+        if target.lower() not in shown.lower():
+            if not into:
+                steps.fault(f"the container of the install before stays the choice for {package}: {shown}")
             d.press(tag="installer:target")
             rows = wait_for("containers", lambda: [c for c in d.controls(clickable=True)
                                                    if c["tag"].startswith("choice:")], 10)
             steps.note(f"containers: {[c['label'] for c in rows]}")
-            found = [c for c in rows if into.lower() in c["label"].lower()]
-            assert found, f"no container {into} in the list"
+            found = [c for c in rows if target.lower() in c["label"].lower()]
+            assert found, f"no container {target} in the list"
             d.click(d.center(found[0]))
-        elif not self.args.gpu:
-            # The emulator has no graphics card for a guest.
-            if d.control(tag="installer:option:gpu")["toggled"]:
-                d.press(tag="installer:option:gpu")
+        # The emulator has no graphics card for a guest. A container that exists keeps its own choice.
+        if not into and not self.args.gpu and d.control(tag="installer:option:gpu")["toggled"]:
+            d.press(tag="installer:option:gpu")
         steps.picture("choices")
         began = time.monotonic()
         self.said = []
@@ -690,7 +693,7 @@ def boot(case, args):
         build_image(str(args.efi), str(esp), None, token=token, no_vnc=True, extra_esp_files=extra,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         kept = {}
-        if case == "day" and args.keep and (args.keep / "kept.json").exists():
+        if case != "first" and args.keep and (args.keep / "kept.json").exists():
             kept = json.loads((args.keep / "kept.json").read_text())
             token = kept["token"]
             for file in (disk, esp):
@@ -734,7 +737,8 @@ def main():
                         help="desktop.img from linux_app/build.py --audio, for the hanging program")
     parser.add_argument("--case", choices=("first", "install", "day"), action="append",
                         help="the default is first and day. The case install keeps the disks for later days")
-    parser.add_argument("--keep", type=Path, help="folder with the disks of the case install")
+    parser.add_argument("--keep", type=Path,
+                        help="folder with the disks of the case install. A second install adds the missing programs")
     parser.add_argument("--browser", default="firefox")
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")

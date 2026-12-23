@@ -665,7 +665,7 @@ pub fn is_package_image(image: &str) -> bool {
 /// Returns what a new build of `image` must keep for the existing entries. The installer calls it
 /// before a build replaces the installed file. `added` is the entry of an application that joins an
 /// existing container. An error means that the new image could not serve an entry, or that the
-/// catalog cannot take a new one.
+/// catalog has no room for a new container.
 pub fn plan_install(entries: &[Entry], image: &str, added: Option<&Entry>) -> Result<ImageUse, String> {
     if !identifier(image) {
         return Err(format!("The image name '{image}' is too long"));
@@ -692,7 +692,9 @@ pub fn plan_install(entries: &[Entry], image: &str, added: Option<&Entry>) -> Re
         used.audio |= entry.audio;
         used.venus |= entry.render == Some(Backend::Venus);
     }
-    if (used.programs.is_empty() || added.is_some()) && entries.len() >= MAX_ENTRIES {
+    // The program of a new package is not known yet. It can have an entry from an earlier install, or
+    // be no application. The installer checks the catalog again before it moves the image.
+    if used.programs.is_empty() && entries.len() >= MAX_ENTRIES {
         return Err(String::from("LINUX.CFG has no room for another container"));
     }
     Ok(used)
@@ -1063,7 +1065,15 @@ mod tests {
         let entries = parse(full.as_bytes()).unwrap();
         assert!(plan_install(&entries, "pkg_new", None).is_err());
         assert!(plan_install(&entries, "pkg_0", None).is_ok());
-        assert!(plan_install(&entries, "pkg_0", Some(&entries[0])).is_err());
+
+        // A repeated install finds its entry. A new application does not fit and must stop before the move.
+        assert!(plan_install(&entries, "pkg_0", Some(&entries[0])).is_ok());
+        let mut next = entries.clone();
+        assert_eq!(register_install(&mut next, entries[0].clone()), InstalledEntry::Kept("App 0".into()));
+        assert!(format_catalog(&next).is_ok());
+        let new = parse(b"pkg_0 other Other").unwrap().remove(0);
+        assert_eq!(register_install(&mut next, new), InstalledEntry::Added("Other".into()));
+        assert!(format_catalog(&next).is_err());
     }
 
     #[test]

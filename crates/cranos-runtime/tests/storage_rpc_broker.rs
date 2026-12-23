@@ -6,7 +6,7 @@ use cranos_runtime::storage_rpc::{
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{PickDecision, PoolScheduler, VcpuKey, YieldOutcome};
-use cranos_runtime::vfs_bridge::{OP_READ, OP_STAT, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
+use cranos_runtime::vfs_bridge::{OP_HOME_MARK, OP_READ, OP_STAT, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
 
 #[derive(Default)]
 struct MockMailboxState {
@@ -463,6 +463,25 @@ fn an_eject_that_waits_behind_a_slow_write_never_reaches_the_service() {
     let Eject::Pending(text) = eject_result(reply.clone(), true, false) else { panic!() };
     assert!(text.contains("No disk is ejected"));
     assert_eq!(eject_result(reply, true, true), Eject::Pending(EJECT_STILL_SAVES));
+}
+
+/// A program asks for its saved memory only after every change before it. So a file that somebody saved
+/// before the start always wins.
+#[test]
+fn a_question_waits_for_the_slow_change_before_it() {
+    let mailbox = MockMailbox::new(1);
+    let mut broker = StorageRpcBroker::new();
+    let ops = || mailbox.0.borrow().submitted_ops.clone();
+    let change = broker.enqueue(1, OP_WRITE, msg(b"x"), 100).unwrap();
+    let question = broker.enqueue(1, OP_HOME_MARK, msg(b"?"), 100).unwrap();
+    broker.advance(0, &mailbox);
+    broker.advance(50, &mailbox);
+    assert_eq!(ops(), [(1, OP_WRITE)]);
+    assert!(mailbox.deliver_reply(OP_WRITE, b""));
+    broker.advance(51, &mailbox);
+    assert_eq!(ops(), [(1, OP_WRITE), (1, OP_HOME_MARK)]);
+    assert!(broker.take_completed(change).is_some_and(|reply| reply.is_ok()));
+    assert!(broker.take_completed(question).is_none());
 }
 
 /// The reply of an unclaimed request goes away in each of the four ways in which a request ends.

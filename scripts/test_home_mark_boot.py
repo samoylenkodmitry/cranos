@@ -129,7 +129,7 @@ def marks(test):
         text = test.expect("the desktop writes a file", "one", False, test.toast)
         test.check(f"[home-mark] {CHANGED}" in text, "the log has no message")
         test.expect("no change", "one", True)
-        test.use(1)
+        test.use(1, saved=False)
         test.expect("another program replaces a file", "one", False)
         test.restart_storage()
         test.expect("the storage service stops and starts", "one", True)

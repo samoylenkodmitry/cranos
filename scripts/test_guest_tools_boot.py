@@ -212,8 +212,9 @@ class Boot:
     def saved(self, name):
         return name in [s["name"] for s in self.d.get("/vm/snapshots")["snapshots"]]
 
-    def report(self, index, close=False):
-        """Start the program, ask it once more with a key, and return its lines."""
+    def report(self, index, close=False, kept=False):
+        """Start the program, ask it once more with a key, and return its lines. A program from its
+        kept memory has the lines from before the restart too."""
         d, before, began = self.d, len(self.text()), time.monotonic()
         surface = start_entry(d, index)
         [host] = self.wait("the window", lambda: [w["host_id"] for w in windows(d).values()], 90)
@@ -232,10 +233,11 @@ class Boot:
         self.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
         if close:
             return None
-        text = self.wait("the report", lambda: (t := self.text()[before:]).count("REPORT") >= 2 and t, 30)
+        want = ["start", "key", "key"] if kept else ["start", "key"]
+        text = self.wait("the report", lambda: (t := self.text()[before:]).count("REPORT") >= len(want) and t, 30)
         lines = [dict(pair.split("=", 1) for pair in line.split()) for line in re.findall(r"REPORT (.*)", text)]
-        assert [line["when"] for line in lines] == ["start", "key"], lines
-        assert lines[0]["start"] == lines[1]["start"], lines
+        assert [line["when"] for line in lines] == want, lines
+        assert len({line["start"] for line in lines}) == 1, lines
         assert all(line["mnt"] == "readonly" and line["place"] == "/mnt/usr/bin/bash" for line in lines), lines
         return lines, text
 
@@ -291,10 +293,10 @@ def second(boot, tools, image, old):
     d = boot.d
     assert boot.saved("base:desktop") or "slot(s)" in boot.text(), d.get("/vm/snapshots")
     before = len(boot.text())
-    lines, text = boot.report(0)
+    lines, text = boot.report(0, kept=True)
     assert "forked 'app:desktop/report'" in text, text[-3000:]
-    # The first line comes from the time before the restart.
-    expect(lines[1], {name: old.sum(name) for name in image})
+    # The last line comes from the time after the restart.
+    expect(lines[-1], {name: old.sum(name) for name in image})
     print("PASS a program from kept memory kept its tools", flush=True)
 
     surface = start_entry(d, 1)

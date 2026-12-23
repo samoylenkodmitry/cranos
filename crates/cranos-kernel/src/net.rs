@@ -20,6 +20,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::process::is_device_range;
+
 use crate::cpu;
 use crate::fb;
 use crate::kprintln;
@@ -649,7 +651,7 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     let mut mmio = 0u64;
     for reg in [0x18u8, 0x14, 0x10, 0x20] {
         let cand = read_mmio_bar(d.bus, d.dev, d.func, reg);
-        if cand != 0 && cand < (512u64 << 30) {
+        if is_device_range(cand, 16 * 1024) {
             mmio = cand;
             break;
         }
@@ -836,7 +838,7 @@ fn e1000_read_eeprom(mmio: u64, addr: u8) -> Option<u16> {
 
 fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     let mmio = read_mmio_bar(d.bus, d.dev, d.func, 0x10);
-    if mmio == 0 || mmio >= (512u64 << 30) {
+    if !is_device_range(mmio, 128 * 1024) {
         return None;
     }
     let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);

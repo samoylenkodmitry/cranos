@@ -1,6 +1,7 @@
 #!/bin/bash
 # kvm-boot-tests.sh devices|programs: run the boot tests that need the speed of KVM.
 # Each test runs, also after a failure. The summary lists the time and the result of each one.
+# Exit code 77 of a test means that this machine cannot run it.
 set -uo pipefail
 tmp=${RUNNER_TEMP:-$(mktemp -d)}
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
@@ -9,15 +10,21 @@ driver=("${efi[@]}" --driver dist/driver-probe.elf)
 kernel=target/x86_64-cranos/release/cranos-kernel
 failed=0
 
-# A runner has the device, but its user has no right to open it. A skipped list looks like a pass.
-test -w /dev/kvm || sudo chmod a+rw /dev/kvm
+# A runner has the device, but its user has no right to open it.
+test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
 test -r /dev/kvm && test -w /dev/kvm || { echo "KVM is not available"; exit 1; }
+{ qemu-system-x86_64 --version | head -1; echo "Accelerator: KVM on $(uname -r), $(nproc) CPUs"; } | tee -a "$summary"
 
 check() {
-  local start=$SECONDS result=pass
+  local start=$SECONDS result=pass code=0
   echo "::group::$*"
-  timeout 900 "$@" || { result="FAIL ($?)"; failed=1; }
+  timeout 900 "$@" || code=$?
   echo "::endgroup::"
+  case $code in
+    0) ;;
+    77) result=SKIP ;;
+    *) result="FAIL ($code)"; failed=1 ;;
+  esac
   echo "$result, $((SECONDS - start)) s: ${*##*/}" | tee -a "$summary"
 }
 boot() { local name=$1; shift; check python3 "scripts/test_${name}_boot.py" "$@"; }
@@ -38,17 +45,18 @@ devices() {
 }
 
 toolchain() {
-  # check_toolchain runs its Cargo example offline on a fresh runner.
-  rustup toolchain install nightly --profile minimal --component rust-src
-  cargo +nightly fetch --locked
+  boot native_linker "${efi[@]}" --linker dist/cranos-ld.elf
   local volume=$tmp/toolchain.img worker=$tmp/toolchain.elf pin
-  pin=$(python3 scripts/pack_toolchain.py "$volume") || { failed=1; return; }
+  # check_toolchain runs its Cargo example offline on a fresh runner.
+  rustup toolchain install nightly --profile minimal --component rust-src \
+    && cargo +nightly fetch --locked \
+    && pin=$(python3 scripts/pack_toolchain.py "$volume") \
+    || { echo "FAIL: the toolchain volume" | tee -a "$summary"; failed=1; return; }
   check python3 scripts/check_toolchain.py "$volume" "$pin" "$worker"
   boot toolchain "${efi[@]}" --volume "$volume" --pin "$pin" --worker "$worker"
   boot native_offline "${efi[@]}" --volume "$volume" --pin "$pin" --scan-only
   boot native_driver "${efi[@]}" --volume "$volume" --pin "$pin" --scan-only
   boot autonomous_drivers "${efi[@]}" --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
-  boot native_linker "${efi[@]}" --linker dist/cranos-ld.elf
 }
 
 programs() {

@@ -95,3 +95,17 @@ fn animation_is_a_request_on_one_adaptive_frame() {
     assert!(window_size(animation_reply(4096, 160)).is_none());
     assert!(window_size(animation_reply(320, 0)).is_none());
 }
+
+#[test]
+fn a_device_can_sit_above_512_gib_but_never_in_the_sandbox() {
+    use cranos_runtime::process::{BASE, is_device_range};
+    const GIB: u64 = 1 << 30;
+    for phys in [0xFEBC_0000, BASE - 4096, BASE + GIB, 1008 * GIB, 0x3800_0000_0000, (1 << 47) - 4096] {
+        assert!(is_device_range(phys, 4096), "{phys:#x}");
+    }
+    for phys in [0, BASE - 4095, BASE, BASE + GIB - 1, (1 << 47) - 4095, 1 << 47, u64::MAX] {
+        assert!(!is_device_range(phys, 4096), "{phys:#x}");
+    }
+    assert!(!is_device_range(BASE - 4096, 2 * GIB));
+    assert!(!is_device_range(0xFEBC_0000, 0));
+}

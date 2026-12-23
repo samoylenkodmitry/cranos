@@ -37,6 +37,16 @@ def test_desktop_discovery_and_exec_parsing():
     ]
     assert_raises(ValueError, arch_pkg.parse_desktop_exec, "/usr/bin/app\nrm -rf /")
     assert_raises(ValueError, arch_pkg.parse_desktop_exec, "%U %F")
+    target = arch_pkg.TARGET
+    for command, argv in (
+        ("mpv --idle -- %U", ["mpv", "--idle", "--", target]),
+        ("app --file=%f --icon %i %U", ["app", "--file=" + target, "--icon"]),
+        ("app 100%%f %f", ["app", "100%f", target]),
+        ("app --new", ["app", "--new"]),
+    ):
+        assert arch_pkg.parse_desktop_exec(command, keep_target=True) == argv, command
+    assert_raises(ValueError, arch_pkg.parse_desktop_exec, "%U app", keep_target=True)
+    assert arch_pkg.parse_mime_types("Text/HTML; image/png;;image/png;bad;a/b c;../x/y;") == ["text/html", "image/png"]
 
     with tempfile.TemporaryDirectory() as tmp:
         fake_root = Path(tmp)
@@ -55,7 +65,8 @@ def test_desktop_discovery_and_exec_parsing():
             "Type=Application\n"
             "Name[ru]=Калькулятор\n"
             "Name=Scientific   Calculator\n"
-            "Exec=galculator %u\n"
+            "Exec=galculator %u --expr\n"
+            "MimeType=text/x-sum;text/plain;\n"
             "[Desktop Action New]\n"
             "Name=WrongSection\n"
             "Exec=/usr/bin/wrong\n",
@@ -72,8 +83,25 @@ def test_desktop_discovery_and_exec_parsing():
             ],
             root=fake_root,
         )
-        assert found == ("Scientific Calculator", ["galculator"]), found
-        assert arch_pkg.resolve_executable(found[1], root=fake_root) == ["/usr/bin/galculator"]
+        argv = ["galculator", arch_pkg.TARGET, "--expr"]
+        assert found == ("Scientific Calculator", argv, ["text/x-sum", "text/plain"]), found
+        assert arch_pkg.resolve_executable(found.argv, root=fake_root) == ["/usr/bin/galculator", *argv[1:]]
+
+        # Office packages have a hidden entry for each kind of document.
+        (apps / "04-sheet.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Sheet\nExec=galculator --sheet %U\nNoDisplay=true\n"
+            "MimeType=application/x-sheet;text/plain;\n",
+            encoding="utf-8",
+        )
+        (apps / "05-other.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Other\nExec=other %U\nMimeType=image/png;\n",
+            encoding="utf-8",
+        )
+        found = arch_pkg.discover_desktop_app(
+            [f"/usr/share/applications/{name}.desktop" for name in ("03-gui", "04-sheet", "05-other", "06-lost")],
+            root=fake_root,
+        )
+        assert found.types == ["text/x-sum", "text/plain", "application/x-sheet"], found
 
 
 def test_path_and_symlink_isolation():
@@ -365,7 +393,7 @@ def test_audio_shared_group_and_terminal_wrapper():
             root=root,
             terminal_argv=["/usr/bin/xterm", "-e"],
         )
-        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger"]), wrapped
+        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger", arch_pkg.TARGET], []), wrapped
 
     # 2. Shared member specs parse cleanly and reject malformed/reserved specs.
     assert arch_pkg.parse_shared_member("browser=/usr/bin/firefox --new-window") == (
@@ -585,8 +613,36 @@ def test_finalize_runtime_caches_builds_the_mime_cache_from_every_package():
             raise AssertionError(f"accepted a broken MIME cache from {broken!r}")
 
 
+def test_start_script_puts_the_file_at_its_place():
+    target = arch_pkg.TARGET
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        document = root / "it's $(a) \"file\".txt"
+        document.write_text("x")
+        link = "https://example.org/?a=1&b=$(c)"
+        show = ["/bin/sh", "-c", 'printf "<%s>" "$@"', "show"]
+
+        def run(argv, **env):
+            script = arch_pkg.render_app_script([*show, *argv])
+            return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin", **env},
+                                  text=True, capture_output=True, check=True).stdout
+
+        opened = {"CRANOS_OPEN_FILE": str(document)}
+        for argv, plain, with_file, with_link in (
+            (["--new", target, "--end"], "<--new><--end>", f"<--new><{document}><--end>", f"<--new><{link}><--end>"),
+            (["--file=" + target], "<>", f"<--file={document}>", f"<--file={link}>"),
+            # A program without a field code gets a file at the end, as before. It gets no link.
+            (["--old"], "<--old>", f"<--old><{document}>", "<--old>"),
+        ):
+            assert run(argv) == plain, argv
+            assert run(argv, **opened) == with_file, argv
+            assert run(argv, CRANOS_OPEN_URL=link) == with_link, argv
+            assert run(argv, CRANOS_OPEN_FILE=str(root / "lost")) == plain, argv
+
+
 def test_every_package_of_a_container_starts_its_own_application():
     desktop = {"shop": "Shop", "editor": "Editor", "words": None}
+    opens = {"shop": [], "editor": [arch_pkg.TARGET]}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "usr/bin").mkdir(parents=True)
@@ -595,12 +651,15 @@ def test_every_package_of_a_container_starts_its_own_application():
         saved = arch_pkg.collect_package_files, arch_pkg.discover_desktop_app
         arch_pkg.collect_package_files = lambda names, **_: (names, names)
         arch_pkg.discover_desktop_app = lambda files, **_: (
-            desktop[files[0]] and (desktop[files[0]], [f"/usr/bin/{files[0]}"]))
+            desktop[files[0]] and arch_pkg.DesktopApp(
+                desktop[files[0]], [f"/usr/bin/{files[0]}", *opens[files[0]]], ["text/plain"]))
         run = lambda listed: arch_pkg.package_members(listed, sysroot=root, terminal_argv=None, x11=False)
         try:
             members, packages, label = run({
                 "shop": ("official", "old-name"), "words": ("official", ""), "editor": ("aur", "")})
-            assert members == [("old-name", ["/usr/bin/shop"], False), ("editor", ["/usr/bin/editor"], False)]
+            # The desktop entry of the shop takes no file.
+            assert members == [("old-name", ["/usr/bin/shop"], False, None),
+                               ("editor", ["/usr/bin/editor", arch_pkg.TARGET], False, ["text/plain"])], members
             assert packages == {"shop": ("official", "old-name"), "words": ("official", ""),
                                 "editor": ("aur", "editor")}, packages
             assert label == "Editor"
@@ -615,6 +674,35 @@ def test_every_package_of_a_container_starts_its_own_application():
                 raise AssertionError(f"accepted {listed}")
         finally:
             arch_pkg.collect_package_files, arch_pkg.discover_desktop_app = saved
+
+
+def test_a_click_on_a_link_goes_to_the_desktop():
+    import build as linux_build
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tree, prebuilt = Path(tmp) / "tree", Path(tmp) / "prebuilt"
+        (tree / "usr/bin").mkdir(parents=True)
+        prebuilt.mkdir()
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+        img.binary = lambda src, dst: img.put(src, dst)
+        (tree / "usr/bin/xdg-open").write_text("package")
+        # An older builder has no helper. The script of the package stays.
+        img.open_links(Path(tmp))
+        assert (tree / "usr/bin/xdg-open").read_text() == "package"
+        assert not (tree / "etc/xdg").exists()
+
+        (prebuilt / "xdg_open").write_text("helper")
+        img.open_links(Path(tmp))
+        assert (tree / "usr/bin/xdg-open").read_text() == "helper"
+        assert (tree / "usr/bin/xdg-open.package").read_text() == "package"
+        listed = (tree / "etc/xdg/mimeapps.list").read_text()
+        entry = arch_pkg.parse_desktop_entry(
+            (tree / "usr/share/applications/cranos-open.desktop").read_text(), allow_hidden=True)
+        for kind in ("http", "https", "mailto"):
+            assert f"x-scheme-handler/{kind}=cranos-open.desktop\n" in listed
+            assert f"x-scheme-handler/{kind}" in arch_pkg.parse_mime_types(entry["MimeType"])
+        # The entry must not become an application of the container.
+        assert arch_pkg.discover_desktop_app(["/usr/share/applications/cranos-open.desktop"], root=tree) is None
 
 
 def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
@@ -647,11 +735,17 @@ def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_p, dst)
 
+            def fake_put(src, dest=None):
+                dst = tree_dir / str(dest or src).lstrip("/")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.touch()
+
             img.binary = fake_binary
-            img.put = lambda *_a, **_kw: None
+            img.put = fake_put
             img.directory = lambda *_a, **_kw: None
             img.write = lambda name, data: written.__setitem__(name, data)
             img.base(build_dir)
+            assert all(os.access(tree_dir / name, os.X_OK) for name in ("session.sh", "open_again.sh"))
             return [dest for _, dest in recorded if dest is not None], written
 
         # 1. Older prebuilt dir without cranos_init succeeds and omits etc/cran-init-v1.
@@ -900,7 +994,9 @@ def main():
     test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
     test_an_image_shows_all_window_buttons_until_the_user_chooses()
     test_finalize_runtime_caches_builds_the_mime_cache_from_every_package()
+    test_start_script_puts_the_file_at_its_place()
     test_every_package_of_a_container_starts_its_own_application()
+    test_a_click_on_a_link_goes_to_the_desktop()
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback()
     test_an_image_names_a_display_server_that_restores_each_window_once()

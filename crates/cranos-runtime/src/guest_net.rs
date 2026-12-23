@@ -273,6 +273,11 @@ fn flow_ttl(proto: u8, closing: bool, udp_ttl: u64) -> u64 {
 }
 
 impl Router {
+    /// Returns `true` when the guest has the network permission. A headset alone does not give it.
+    pub fn has_web(&self) -> bool {
+        self.web
+    }
+
     pub fn new(link: Link, seed: u16, extra: Option<Ports>) -> Self {
         Self::for_slot(link, seed, extra, 0).unwrap()
     }

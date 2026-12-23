@@ -3,6 +3,7 @@
 use crate::clipboard::ClipboardPolicy;
 use crate::guest_memory::MAX_GUEST_RAM_MIB;
 use crate::guest_net::{Ports, VrPeerGrant};
+use crate::guest_request::Link;
 use crate::render::Backend;
 use crate::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use alloc::{format, string::String, vec::Vec};
@@ -198,6 +199,7 @@ impl Entry {
         self.script_with_open_file(None)
     }
 
+    /// `open_rel_path` is the first file of the program. It can also be a link.
     pub fn script_with_open_file(&self, open_rel_path: Option<&str>) -> String {
         let grant = if self.web {
             "export CRANOS_WEB=1\n"
@@ -294,6 +296,9 @@ impl Entry {
                 format!("export CRANOS_OPEN_FILE='{path}'\n")
             }
             Some(rel) if is_safe_open_rel(rel) => format!("export CRANOS_OPEN_FILE=/work/{rel}\n"),
+            Some(text) if Link::parse(text).is_ok_and(|link| link.address == text) => {
+                format!("export CRANOS_OPEN_URL='{text}'\n")
+            }
             _ => String::new(),
         };
         format!(

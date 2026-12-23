@@ -1,8 +1,11 @@
 //! Controls that every window shares: buttons, switches, segments, sliders, rows and groups.
 
+use std::ops::Range;
 use std::rc::Rc;
 
+use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
+use cranpose_ui::text::{AnnotatedString, SpanStyle, TextLayoutOptions, prepare_text_layout};
 
 use crate::icons::{Symbol, SymbolView};
 use crate::shell::text_width;
@@ -227,18 +230,20 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
     );
 }
 
-/// Text field with one line. The owner of the keyboard keeps the text.
+/// Text field with one line. The owner of the keyboard keeps the text. It gives the text cursor to the
+/// field that gets the keys.
 #[composable]
 pub fn TextField(
     tag: String,
     symbol: Option<Symbol>,
     value: String,
     placeholder: String,
-    focused: bool,
+    cursor: Option<TextEdit>,
     modifier: Modifier,
     on_focus: impl Fn() + 'static,
 ) {
     let p = palette();
+    let focused = cursor.is_some();
     let edge = if focused { p.accent } else { p.outline };
     let width = if focused { 2.0 } else { 1.0 };
     Button(
@@ -262,12 +267,14 @@ pub fn TextField(
                         Spacer(Modifier::empty().width(space::XS + 2.0));
                     }
                     let empty = value.is_empty();
-                    if !empty && focused {
-                        FieldEnd(value.clone());
+                    if let Some(cursor) = cursor
+                        && !empty
+                    {
+                        FieldText(value.clone(), cursor, size::BODY);
                     } else if !empty {
                         Label(value.clone(), text(p.label, size::BODY), Modifier::empty());
                     }
-                    if focused {
+                    if focused && empty {
                         Box(
                             Modifier::empty().size_points(1.5, 16.0).background(p.accent),
                             BoxSpec::default(),
@@ -283,16 +290,48 @@ pub fn TextField(
     );
 }
 
-/// Last characters of a value that is wider than its field, so the caret stays in view.
+/// A text with its selected part and its cursor. The cursor is a thin line behind the text, so the letters
+/// keep their places. `one_line` keeps the text in one line.
 #[composable]
-fn FieldEnd(value: String) {
+pub fn CursorText(value: String, selected: Range<usize>, cursor: Option<usize>, one_line: bool, modifier: Modifier, style: TextStyle) {
+    let accent = palette().accent;
+    let mark = SpanStyle { background: Some(accent.with_alpha(0.4)), ..SpanStyle::default() };
+    let shown = AnnotatedString::builder()
+        .append(&value[..selected.start])
+        .push_style(mark)
+        .append(&value[selected.clone()])
+        .pop()
+        .append(&value[selected.end..])
+        .to_annotated_string();
+    let (plain, look) = (shown.clone(), style.clone());
+    let modifier = modifier.draw_behind(move |scope| {
+        let Some(cursor) = cursor else {
+            return;
+        };
+        let room = (!one_line).then_some(scope.size().width);
+        let place = prepare_text_layout(&plain, &look, TextLayoutOptions::default(), room).layout.cursor_rect(cursor);
+        scope.draw_rect_at(Rect { width: 1.5, ..place }, Brush::solid(accent));
+    });
+    let (overflow, lines) = if one_line { (TextOverflow::Ellipsis, 1) } else { (TextOverflow::Clip, usize::MAX) };
+    BasicText(shown, modifier, style, overflow, !one_line, lines, 1);
+}
+
+/// A line with its cursor. The start of a line that is wider than the field goes out of view, so that the
+/// cursor stays in view.
+#[composable]
+pub(crate) fn FieldText(value: String, edit: TextEdit, size: f32) {
     BoxWithConstraints(Modifier::empty(), move |field| {
         let room = field.max_width().0 - space::S;
-        let mut shown = value.as_str();
-        while !shown.is_empty() && text_width(shown, size::BODY) > room {
-            shown = &shown[shown.char_indices().nth(1 + shown.chars().count() / 16).map_or(shown.len(), |(at, _)| at)..];
+        let edit = edit.within(&value);
+        let mut before = &value[..edit.cursor()];
+        while !before.is_empty() && text_width(before, size) > room {
+            let next = before.char_indices().nth(1 + before.chars().count() / 16);
+            before = &before[next.map_or(before.len(), |(at, _)| at)..];
         }
-        Label(shown.into(), text(palette().label, size::BODY), Modifier::empty());
+        let (from, selected) = (edit.cursor() - before.len(), edit.selection());
+        let selected = selected.start.max(from) - from..selected.end - from;
+        let style = text(palette().label, size);
+        CursorText(value[from..].into(), selected, Some(before.len()), true, Modifier::empty(), style);
     });
 }
 
@@ -521,8 +560,16 @@ pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() +
 
 /// Field for a longer text. It grows with its lines.
 #[composable]
-pub fn TextArea(tag: String, value: String, placeholder: String, focused: bool, modifier: Modifier, on_focus: impl Fn() + 'static) {
+pub fn TextArea(
+    tag: String,
+    value: String,
+    placeholder: String,
+    cursor: Option<TextEdit>,
+    modifier: Modifier,
+    on_focus: impl Fn() + 'static,
+) {
     let p = palette();
+    let focused = cursor.is_some();
     let edge = if focused { p.accent } else { p.outline };
     Button(
         tagged(modifier, &tag)
@@ -533,13 +580,15 @@ pub fn TextArea(tag: String, value: String, placeholder: String, focused: bool, 
         ButtonSpec::default(),
         move || on_focus(),
         move || {
-            let shown = match (value.is_empty(), focused) {
-                (true, _) => placeholder.clone(),
-                (false, true) => format!("{value}|"),
-                (false, false) => value.clone(),
-            };
             let ink = if value.is_empty() { p.label_tertiary } else { p.label };
-            Text(shown, Modifier::empty().fill_max_width(), text(ink, size::BODY));
+            let (wide, style) = (Modifier::empty().fill_max_width(), text(ink, size::BODY));
+            if let Some(edit) = cursor.filter(|_| !value.is_empty()) {
+                let edit = edit.within(&value);
+                CursorText(value.clone(), edit.selection(), Some(edit.cursor()), false, wide, style);
+                return;
+            }
+            let shown = if value.is_empty() { placeholder.clone() } else { value.clone() };
+            Text(shown, wide, style);
         },
     );
 }

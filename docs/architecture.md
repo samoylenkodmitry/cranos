@@ -201,6 +201,9 @@ flowchart LR
   - The storage service writes and unmounts the volumes after the last guest has ended and the memory of each closed program is on the disk. The panel names these programs. **Restart Anyway** then drops only these copies. The panel also shows a slow disk.
   - `POST /reboot` and `POST /poweroff` do the same for a remote caller. The answer has the names in `waiting_for`. `GET /reboot` returns the state. The body `{"cancel":true}` stops the request. The computer keeps running when a program stays open for 75 seconds. The body `{"force":true}` does not wait for programs.
   - Shut Down uses the ACPI state S5. The [boot test](../scripts/test_shell_boot.py) proves it in QEMU.
+- **Battery**: The menu bar and Control Center show the battery of a laptop. CranOS warns at 10 and at 5 percent. The [reader](../crates/cranos-runtime/src/battery.rs) finds the registers by their names in the ACPI tables. It only reads them.
+  - CranOS knows the names of Clevo laptops. A computer without these names shows no battery.
+  - The [boot test](../scripts/test_battery_boot.py) gives QEMU an ACPI table with a battery in memory.
 
 ## 9. Crate & Module Map
 

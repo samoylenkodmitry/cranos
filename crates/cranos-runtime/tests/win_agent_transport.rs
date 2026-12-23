@@ -15,7 +15,7 @@ use cranos_runtime::win_agent_proto::{
     MAX_CONTROL_PAYLOAD, MSG_HELLO, StreamError, decode_frame_to_rgba8, encode_rle_bgra,
 };
 use cranos_runtime::win_lifecycle::{
-    AgentGen, EnvId, RunId, SessionGen, WindowContinuityProof, WindowsEnvController,
+    AgentGen, EnvId, RequestId, RunId, SessionGen, WindowContinuityProof, WindowsEnvController,
     WindowsLaunchInbox,
 };
 use cranos_runtime::window_protocol_v2::{
@@ -932,7 +932,8 @@ fn cancelling_a_pending_launch_keeps_only_its_sibling_on_the_guest_stream() {
         let sent = inbox.dispatch_next(&mut ctrl, |cmd| {
             srv.send_normal(&AgentFrame::from(cmd).encode(), 3_000)
         });
-        assert_eq!(sent, Some((second, "Editor".into())));
+        assert_eq!(sent, Some(second));
+        assert_eq!(inbox.label_for_window(second.0 as u32), Some("Editor"));
     }
     assert!(!inbox.cancel(second));
     bridge.drain_local_tcp(&mut srv);
@@ -952,6 +953,60 @@ fn cancelling_a_pending_launch_keeps_only_its_sibling_on_the_guest_stream() {
         })
     );
     assert_eq!(guest.pop().unwrap(), None);
+}
+
+#[test]
+fn guest_failure_names_only_the_matching_host_app_once() {
+    let mut ctrl = WindowsEnvController::new(EnvId(9));
+    ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+    assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+    let mut inbox = WindowsLaunchInbox::new();
+    let editor = inbox.enqueue("Editor".into(), "edit.exe".into(), vec![], String::new());
+    let viewer = inbox.enqueue(
+        "Viewer".into(),
+        "missing.exe".into(),
+        vec!["private.txt".into()],
+        String::new(),
+    );
+    inbox.sync(&mut ctrl);
+    let a = ctrl.queued_launches()[0].req_id.0;
+    let b = ctrl.queued_launches()[1].req_id.0;
+    assert!(!inbox.record_result(RequestId(b), viewer, true));
+    assert_eq!(inbox.dispatch_next(&mut ctrl, |_| true), Some(editor));
+    assert_eq!(inbox.dispatch_next(&mut ctrl, |_| true), Some(viewer));
+
+    let mut decoder = AgentStreamDecoder::new_host();
+    decoder.push_bytes(&AGENT_STREAM_MAGIC).unwrap();
+    let mut deliver = |bytes: Vec<u8>| {
+        decoder.push_bytes(&bytes).unwrap();
+        let Some(AgentFrame::LaunchResult {
+            req_id,
+            run_id,
+            outcome,
+        }) = decoder.pop_frame().unwrap()
+        else {
+            panic!("expected a launch result")
+        };
+        inbox.record_result(
+            RequestId(req_id),
+            RunId(run_id),
+            matches!(outcome, LaunchOutcome::Failed { .. }),
+        )
+    };
+    let fail = |req, run| guest_proto::encode_launch_failed(req, run, 2, "C:\\Docs\\private.txt");
+    assert!(!deliver(fail(a, viewer.0)));
+    assert!(!deliver(fail(b, viewer.0 + (1 << 32))));
+    assert!(deliver(fail(b, viewer.0)));
+    assert!(!deliver(fail(b, viewer.0)));
+    assert!(deliver(guest_proto::encode_launch_started(a, editor.0, 99)));
+    assert!(!deliver(fail(a, editor.0)));
+    assert_eq!(inbox.label_for_window(editor.0 as u32), Some("Editor"));
+    assert_eq!(inbox.label_for_window(viewer.0 as u32), None);
+    assert_eq!(
+        inbox.take_failure_notice().as_deref(),
+        Some("Viewer did not start")
+    );
+    assert_eq!(inbox.take_failure_notice(), None);
 }
 
 #[test]

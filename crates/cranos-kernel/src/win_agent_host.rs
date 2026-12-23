@@ -43,7 +43,6 @@ struct WinAgentCommandQueue {
     recovery_desktop_req: Option<bool>,
     recovery_ui_rev: u64,
     launches: WindowsLaunchInbox,
-    launch_labels: Vec<(u32, String)>,
 }
 
 static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQueue {
@@ -52,7 +51,6 @@ static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQu
     recovery_desktop_req: None,
     recovery_ui_rev: 0,
     launches: WindowsLaunchInbox::new(),
-    launch_labels: Vec::new(),
 });
 
 /// Snapshot of Windows multi-window agent runtime health exposed via `GET /vm/uefi/status`.
@@ -137,6 +135,10 @@ pub fn cancel_launch(run: RunId) -> bool {
     QUEUE.lock().launches.cancel(run)
 }
 
+pub fn take_launch_failure_notice() -> Option<String> {
+    QUEUE.lock().launches.take_failure_notice()
+}
+
 /// Requests opening (`open = true`) or leaving (`open = false`) the explicit Recovery Desktop
 /// view while keeping the Windows VM, open windows, and unsaved state alive.
 pub fn set_recovery_desktop(open: bool) -> Result<(), String> {
@@ -185,11 +187,7 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
     if q.active_binding != Some(binding) {
         return None;
     }
-    q.launch_labels
-        .iter()
-        .rev()
-        .find(|(id, _)| *id == launch_id)
-        .map(|(_, lbl)| lbl.clone())
+    q.launches.label_for_window(launch_id).map(String::from)
 }
 
 /// Clears global queue & Recovery Desktop state when the departing Windows VM binding exits.
@@ -209,7 +207,6 @@ pub fn clear_global_state_for_binding(binding: Option<Binding>) {
         q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
     }
     q.launches.clear();
-    q.launch_labels.clear();
 }
 
 /// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
@@ -540,13 +537,9 @@ impl WinAgentHost {
                     self.tcp
                         .send_normal(&AgentFrame::from(launch).encode(), now_ns)
                 });
-                let Some((run, label)) = sent else { break };
-                let launch_id = run.0 as u32;
-                q.launch_labels.retain(|(id, _)| *id != launch_id);
-                if q.launch_labels.len() >= 128 {
-                    q.launch_labels.remove(0);
+                if sent.is_none() {
+                    break;
                 }
-                q.launch_labels.push((launch_id, label));
                 self.launches_sent = self.launches_sent.saturating_add(1);
             }
 
@@ -905,25 +898,35 @@ impl WinAgentHost {
                 req_id,
                 run_id,
                 outcome,
-            } => match outcome {
-                LaunchOutcome::Started { pid } => {
-                    self.launches_succeeded = self.launches_succeeded.saturating_add(1);
-                    kprintln!("[win-agent] launch req={req_id} run={run_id} started pid={pid}");
+            } => {
+                let failed = matches!(outcome, LaunchOutcome::Failed { .. });
+                if !QUEUE
+                    .lock()
+                    .launches
+                    .record_result(RequestId(req_id), RunId(run_id), failed)
+                {
+                    return;
                 }
-                LaunchOutcome::Adopted { existing_run_id } => {
-                    self.launches_succeeded = self.launches_succeeded.saturating_add(1);
-                    kprintln!(
-                        "[win-agent] launch req={req_id} run={run_id} adopted into run={existing_run_id}"
-                    );
+                match outcome {
+                    LaunchOutcome::Started { pid } => {
+                        self.launches_succeeded = self.launches_succeeded.saturating_add(1);
+                        kprintln!("[win-agent] launch req={req_id} run={run_id} started pid={pid}");
+                    }
+                    LaunchOutcome::Adopted { existing_run_id } => {
+                        self.launches_succeeded = self.launches_succeeded.saturating_add(1);
+                        kprintln!(
+                            "[win-agent] launch req={req_id} run={run_id} adopted into run={existing_run_id}"
+                        );
+                    }
+                    LaunchOutcome::Failed { code, message } => {
+                        self.launches_failed = self.launches_failed.saturating_add(1);
+                        self.last_launch_error = format!("code={code}: {message}");
+                        kprintln!(
+                            "[win-agent] launch req={req_id} run={run_id} failed code={code}: {message}"
+                        );
+                    }
                 }
-                LaunchOutcome::Failed { code, message } => {
-                    self.launches_failed = self.launches_failed.saturating_add(1);
-                    self.last_launch_error = format!("code={code}: {message}");
-                    kprintln!(
-                        "[win-agent] launch req={req_id} run={run_id} failed code={code}: {message}"
-                    );
-                }
-            },
+            }
             AgentFrame::RunExited { run_id, exit_code } => {
                 kprintln!("[win-agent] run={run_id} exited code={exit_code}");
             }

@@ -126,7 +126,10 @@ pub fn Panel(shared: &Shared, d: &DesktopState) {
         height: PANEL_HEIGHT.min(d.screen_h - TOP_BAR_H - DOCK_AREA_H - 2.0 * GAP),
     };
     let notices: Vec<NoticeText> = d.notices.list.recent().map(|n| text_of(shared, n)).collect();
-    let clear = Action::new(change(shared, |d| d.notices.list.clear()));
+    let clear = Action::new(change(shared, |d| {
+        d.notices.list.clear();
+        d.notices.open = true;
+    }));
     Popover("__notices", place, move || NoticePanel(notices.clone(), clear.clone()));
 }
 

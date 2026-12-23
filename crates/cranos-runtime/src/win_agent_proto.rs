@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::win_lifecycle::WindowContinuityProof;
+use crate::win_lifecycle::{PendingAppLaunch, WindowContinuityProof};
 use crate::window_protocol_v2::WindowMetaV2;
 
 /// Fixed 8-byte stream magic sent first by the guest agent (`"CRNW2\0\x01\0"`).
@@ -301,6 +301,18 @@ fn push_proof(out: &mut Vec<u8>, p: WindowContinuityProof) {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&p.process_create_time_100ns.to_le_bytes());
     out.extend_from_slice(&p.win_token_prop.to_le_bytes());
+}
+
+impl From<&PendingAppLaunch> for AgentFrame {
+    fn from(launch: &PendingAppLaunch) -> Self {
+        Self::LaunchApp {
+            req_id: launch.req_id.0,
+            run_id: launch.run_id.0,
+            exe_path: launch.exe_path.clone(),
+            args: launch.args.clone(),
+            working_dir: launch.working_dir.clone(),
+        }
+    }
 }
 
 impl AgentFrame {

@@ -7,7 +7,7 @@ use cranos_runtime::win_lifecycle::{
     AccessBoundaryLevel, ActiveWindowsBacking, AgentGen, AtomicImportManager, BaseRevision, EnvId,
     EnvPhase, FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
     SessionGen, StorageLeaseTable, StorageMountError, WindowContinuityProof, WindowsBackingMode,
-    WindowsEnvController, WindowsReuseDecision, check_running_windows_reuse,
+    WindowsEnvController, WindowsLaunchInbox, WindowsReuseDecision, check_running_windows_reuse,
     classify_uefi_disk_spec, classify_uefi_disk_spec_with_mode, derive_access_boundary,
     resolve_launcher_action, validate_persistent_overlay,
 };
@@ -443,6 +443,116 @@ fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_ap
     // Active whole-disk desktop MUST NOT be substituted for a managed Windows app or vice versa.
     assert!(check_running_windows_reuse(Some(&whole_disk_0), &win11).is_err());
     assert!(check_running_windows_reuse(Some(&win11), &whole_disk_0).is_err());
+}
+
+fn request_editor(inbox: &mut WindowsLaunchInbox) -> RunId {
+    inbox.enqueue("Editor".into(), "editor.exe".into(), vec![], String::new())
+}
+
+#[test]
+fn cancel_before_boot_and_while_locked_removes_only_the_selected_run() {
+    let mut ctrl = WindowsEnvController::new(EnvId(7));
+    let mut inbox = WindowsLaunchInbox::new();
+    let first = request_editor(&mut inbox);
+    let second = request_editor(&mut inbox);
+    assert_ne!(first, second);
+    assert!(inbox.cancel(first));
+    inbox.sync(&mut ctrl);
+    assert_eq!(ctrl.queued_launches().len(), 1);
+    assert_eq!(ctrl.queued_launches()[0].run_id, second);
+
+    let session = SessionGen(20);
+    ctrl.on_agent_connected(session, AgentGen(1));
+    ctrl.on_session_locked();
+    let third = request_editor(&mut inbox);
+    let fourth = request_editor(&mut inbox);
+    inbox.sync(&mut ctrl);
+    assert!(inbox.cancel(third));
+    assert!(!inbox.cancel(third));
+    assert!(
+        inbox
+            .dispatch_next(&mut ctrl, |_| panic!("locked"))
+            .is_none()
+    );
+    assert_eq!(
+        inbox.pending().collect::<Vec<_>>(),
+        [(second, "Editor"), (fourth, "Editor")]
+    );
+    assert_eq!(ctrl.queued_launches().len(), 2);
+    assert!(ctrl.on_desktop_ready(session, AgentGen(1), true));
+    // Cancel after the host's regular poll, just before it asks the transport to send.
+    assert!(inbox.cancel(second));
+    let sent = inbox.dispatch_next(&mut ctrl, |cmd| {
+        assert_eq!(cmd.run_id, fourth);
+        true
+    });
+    assert_eq!(sent, Some((fourth, "Editor".into())));
+    assert!(ctrl.queued_launches().is_empty());
+    assert!(inbox.pending().next().is_none());
+}
+
+#[test]
+fn transport_backpressure_preserves_cancel_and_retries_each_run_once() {
+    let mut ctrl = WindowsEnvController::new(EnvId(7));
+    let mut inbox = WindowsLaunchInbox::new();
+    let session = SessionGen(20);
+    ctrl.on_agent_connected(session, AgentGen(1));
+    assert!(ctrl.on_desktop_ready(session, AgentGen(1), true));
+    let first = request_editor(&mut inbox);
+    let second = request_editor(&mut inbox);
+    let rev = inbox.revision();
+    assert!(inbox.dispatch_next(&mut ctrl, |_| false).is_none());
+    assert_eq!(inbox.revision(), rev);
+    let req = ctrl.queued_launches()[1].req_id;
+    assert!(inbox.cancel(first));
+    assert_ne!(inbox.revision(), rev);
+    let rev = inbox.revision();
+    assert!(inbox.dispatch_next(&mut ctrl, |_| false).is_none());
+    ctrl.on_agent_disconnected();
+    ctrl.on_agent_reconnected(session, AgentGen(2), &[], &[]);
+    assert!(ctrl.on_desktop_ready(session, AgentGen(2), true));
+    let sent = inbox.dispatch_next(&mut ctrl, |cmd| {
+        assert_eq!(cmd.req_id, req);
+        assert_eq!(cmd.run_id, second);
+        assert_eq!(cmd.exe_path, "editor.exe");
+        true
+    });
+    assert_eq!(sent, Some((second, "Editor".into())));
+    assert_ne!(inbox.revision(), rev);
+    let rev = inbox.revision();
+    assert!(!inbox.cancel(second));
+    assert_eq!(inbox.revision(), rev);
+    assert!(
+        inbox
+            .dispatch_next(&mut ctrl, |_| panic!("duplicate"))
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_controls_retire_on_session_change_and_vm_stop_without_reusing_ids() {
+    let mut ctrl = WindowsEnvController::new(EnvId(7));
+    let mut inbox = WindowsLaunchInbox::new();
+    ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+    let old_user = request_editor(&mut inbox);
+    inbox.sync(&mut ctrl);
+    ctrl.on_agent_disconnected();
+    inbox.clear();
+    ctrl.on_agent_reconnected(SessionGen(2), AgentGen(2), &[], &[]);
+    assert!(inbox.pending().next().is_none());
+    assert!(ctrl.queued_launches().is_empty());
+    let old_vm = request_editor(&mut inbox);
+    inbox.sync(&mut ctrl);
+    let rev = inbox.revision();
+    ctrl.on_vm_stopped();
+    inbox.clear();
+    assert_ne!(inbox.revision(), rev);
+    let fresh = request_editor(&mut inbox);
+    assert!(!inbox.cancel(old_user));
+    assert!(!inbox.cancel(old_vm));
+    inbox.sync(&mut ctrl);
+    assert_eq!(ctrl.queued_launches().len(), 1);
+    assert_eq!(ctrl.queued_launches()[0].run_id, fresh);
 }
 
 #[test]

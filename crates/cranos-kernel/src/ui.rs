@@ -211,6 +211,7 @@ pub enum UiAction {
     PlayAudioTestChime,
     LaunchAppRecord(String),
     RefreshApps,
+    CancelWindowsLaunch(cranos_runtime::win_lifecycle::RunId),
     SetWinRecoveryDesktop(bool),
     WarmBaseContainer(String),
     TriggerScreenshot,
@@ -4303,6 +4304,12 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
+                    if !power_menu_open && !container_menu_open && open_tray_id.is_none()
+                        && !clipboard_open && open_menubar_menu.is_none()
+                    {
+                        WindowsLaunchView(ws_w, Rc::clone(&s_ws));
+                    }
+
                     // Auto-fading non-intrusive toast pill (top-right Overlay window surface)
                     if !toast_ws.is_empty() && !power_menu_open {
                         let tw = toast_ws.clone();
@@ -4833,6 +4840,72 @@ fn format_shortcut_hint(sc: cranpose::menu_host::KeyShortcut) -> String {
     }
     s.push_str(&format!("{:?}", sc.key));
     s
+}
+
+#[composable(no_skip)]
+fn WindowsLaunchView(ws_w: f32, shared: Rc<RefCell<UiShared>>) {
+    let pending = crate::win_agent_host::pending_launches();
+    if pending.is_empty() {
+        return;
+    }
+    let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let height = 46.0 + 38.0 * pending.len().min(4) as f32;
+    let cfg = WindowConfig::borderless("__windows_launches", 320.0, height)
+        .with_position((ws_w - 338.0).max(12.0), TOP_BAR_H + 62.0)
+        .with_transparent(true)
+        .with_shadow(false)
+        .with_level(WindowLevel::Overlay)
+        .with_focus(WindowFocus::Never);
+    Column(
+        Modifier::empty()
+            .window(cfg)
+            .width(320.0)
+            .background(Color::from_rgb_u8(18, 28, 46).with_alpha(0.96))
+            .rounded_corners(12.0)
+            .border(
+                1.0,
+                Color::from_rgb_u8(255, 255, 255).with_alpha(0.20),
+                RoundedCornerShape::uniform(12.0),
+            )
+            .vertical_scroll(scroll, false)
+            .padding_symmetric(12.0, 10.0),
+        ColumnSpec::default(),
+        move || {
+            Text(
+                String::from("Waiting for Windows"),
+                Modifier::empty().height(24.0),
+                de_txt(Color::from_rgb_u8(129, 215, 247), 12.0),
+            );
+            for &(run, ref label) in &pending {
+                key(run.0, || {
+                    let name = truncate_label(label, 22);
+                    let actions = Rc::clone(&shared);
+                    Row(
+                        Modifier::empty().fill_max_width().height(38.0),
+                        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            Text(
+                                name.clone(),
+                                Modifier::empty().weight(1.0),
+                                de_txt(Color::from_rgb_u8(238, 244, 252), 12.0),
+                            );
+                            let actions = Rc::clone(&actions);
+                            DeBtn(
+                                String::from("Cancel"),
+                                Color::from_rgb_u8(38, 52, 76),
+                                Color::from_rgb_u8(238, 244, 252),
+                                move || {
+                                    let mut s = actions.borrow_mut();
+                                    s.actions.push(UiAction::CancelWindowsLaunch(run));
+                                    s.notify();
+                                },
+                            );
+                        },
+                    );
+                });
+            }
+        },
+    );
 }
 
 #[composable]

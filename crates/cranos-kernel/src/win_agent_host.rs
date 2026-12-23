@@ -24,7 +24,7 @@ use cranos_runtime::win_agent_proto::{
 };
 use cranos_runtime::win_lifecycle::{
     AgentGen, EnvId, EnvPhase, InputOwner, InputRouteResult, RequestId, RunId, SessionGen,
-    WindowContinuityProof, WindowsEnvController,
+    WindowContinuityProof, WindowsEnvController, WindowsLaunchInbox,
 };
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentV2,
@@ -36,32 +36,22 @@ use crate::{kprintln, live_window};
 
 const HEARTBEAT_INTERVAL_NS: u64 = 5_000_000_000;
 
-#[derive(Clone, Debug)]
-struct QueuedLaunchReq {
-    run_id: u64,
-    exe_path: String,
-    args: Vec<String>,
-    working_dir: String,
-}
-
 #[derive(Default)]
 struct WinAgentCommandQueue {
-    next_run_id: u64,
     active_binding: Option<Binding>,
     recovery_desktop_active: bool,
     recovery_desktop_req: Option<bool>,
     recovery_ui_rev: u64,
-    launches: Vec<QueuedLaunchReq>,
+    launches: WindowsLaunchInbox,
     launch_labels: Vec<(u32, String)>,
 }
 
 static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQueue {
-    next_run_id: 1,
     active_binding: None,
     recovery_desktop_active: false,
     recovery_desktop_req: None,
     recovery_ui_rev: 0,
-    launches: Vec::new(),
+    launches: WindowsLaunchInbox::new(),
     launch_labels: Vec::new(),
 });
 
@@ -116,35 +106,35 @@ pub fn enqueue_app_launch(
             ));
         }
     }
-    let mut q = QUEUE.lock();
-    let run_id = q.next_run_id.max(1);
-    q.next_run_id = run_id.wrapping_add(1).max(1);
-    let launch_id = (run_id & 0xFFFF_FFFF) as u32;
     let display_label = if label.trim().is_empty() {
-        exe_path
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(&exe_path)
-            .strip_suffix(".exe")
-            .unwrap_or(&exe_path)
-            .into()
+        let file = exe_path.rsplit(['\\', '/']).next().unwrap_or(&exe_path);
+        file.strip_suffix(".exe").unwrap_or(file).into()
     } else {
         label
     };
-    q.launch_labels.retain(|(id, _)| *id != launch_id);
-    if q.launch_labels.len() >= 128 {
-        q.launch_labels.remove(0);
-    }
-    q.launch_labels.push((launch_id, display_label.clone()));
-    q.launches.push(QueuedLaunchReq {
-        run_id,
-        exe_path,
-        args,
-        working_dir,
-    });
-    drop(q);
+    let run_id = QUEUE
+        .lock()
+        .launches
+        .enqueue(display_label, exe_path, args, working_dir);
     crate::smp::wake_bsp();
-    Ok(run_id)
+    Ok(run_id.0)
+}
+
+pub fn pending_launch_revision() -> u64 {
+    QUEUE.lock().launches.revision()
+}
+
+pub fn pending_launches() -> Vec<(RunId, String)> {
+    QUEUE
+        .lock()
+        .launches
+        .pending()
+        .map(|(run, label)| (run, String::from(label)))
+        .collect()
+}
+
+pub fn cancel_launch(run: RunId) -> bool {
+    QUEUE.lock().launches.cancel(run)
 }
 
 /// Requests opening (`open = true`) or leaving (`open = false`) the explicit Recovery Desktop
@@ -420,19 +410,15 @@ impl WinAgentHost {
         }
         let was_agent_owner = matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_));
 
-        // 1. Drain global command queue (app launches + recovery desktop toggles).
-        let (pending_launches, recovery_req) = {
+        // 1. Apply launch changes even when the guest has not connected yet.
+        let recovery_req = {
             let mut q = QUEUE.lock();
             if q.active_binding.is_none() {
                 q.active_binding = binding;
             }
-            (core::mem::take(&mut q.launches), q.recovery_desktop_req.take())
+            q.launches.sync(&mut self.ctrl);
+            q.recovery_desktop_req.take()
         };
-        for req in pending_launches {
-            let _ = self
-                .ctrl
-                .enqueue_app_launch(RunId(req.run_id), req.exe_path, req.args, req.working_dir);
-        }
         if let Some(open) = recovery_req {
             if open {
                 let agent_releases = self.ctrl.open_recovery_desktop();
@@ -548,21 +534,20 @@ impl WinAgentHost {
         }
 
         if self.tcp.is_connected() && matches!(self.ctrl.phase(), EnvPhase::Ready { .. }) {
-            while let Some(launch) = self.ctrl.peek_ready_launch() {
-                let encoded = AgentFrame::LaunchApp {
-                    req_id: launch.req_id.0,
-                    run_id: launch.run_id.0,
-                    exe_path: launch.exe_path.clone(),
-                    args: launch.args.clone(),
-                    working_dir: launch.working_dir.clone(),
+            while self.ctrl.peek_ready_launch().is_some() {
+                let mut q = QUEUE.lock();
+                let sent = q.launches.dispatch_next(&mut self.ctrl, |launch| {
+                    self.tcp
+                        .send_normal(&AgentFrame::from(launch).encode(), now_ns)
+                });
+                let Some((run, label)) = sent else { break };
+                let launch_id = run.0 as u32;
+                q.launch_labels.retain(|(id, _)| *id != launch_id);
+                if q.launch_labels.len() >= 128 {
+                    q.launch_labels.remove(0);
                 }
-                .encode();
-                if self.tcp.send_normal(&encoded, now_ns) {
-                    let _ = self.ctrl.pop_ready_launch();
-                    self.launches_sent = self.launches_sent.saturating_add(1);
-                } else {
-                    break;
-                }
+                q.launch_labels.push((launch_id, label));
+                self.launches_sent = self.launches_sent.saturating_add(1);
             }
 
             if let Some(b) = binding {
@@ -720,6 +705,10 @@ impl WinAgentHost {
                 };
                 self.agent_gen_counter = self.agent_gen_counter.saturating_add(1);
                 let agen = AgentGen(self.agent_gen_counter);
+                if self.ever_connected && self.active_session_gen != Some(sgen) {
+                    // Match the controller's queue retirement on a user change.
+                    QUEUE.lock().launches.clear();
+                }
                 self.active_session_gen = Some(sgen);
                 self.active_agent_gen = Some(agen);
 

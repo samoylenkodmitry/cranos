@@ -2,7 +2,7 @@
 //! state and scheduling. Cranpose only holds a snapshot for the current frame.
 use crate::applications::Entry;
 use crate::app_window::{AppWindow, first_place};
-use crate::desktop_apps::DeChip;
+use cranos_shell::controls::ToggleButton;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -266,41 +266,29 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
     change(name, cmd)
 }
 
+/// Buttons that open the tasks. A task with a window has the accent color.
 #[composable(no_skip)]
-pub fn TaskLauncher(accent: Color, revision: u64) {
+pub fn TaskLauncher(revision: u64) {
     let _ = revision;
-    let tasks: Vec<_> = registry()
-        .tasks()
-        .iter()
-        .map(|t| {
-            (
-                t.name().to_owned(),
-                t.surface().is_some(),
-                t.status().handle,
-            )
-        })
-        .collect();
-    if !tasks.is_empty() {
-        for chunk in tasks.chunks(3) {
-            let row = chunk.to_vec();
-            Row(
-                Modifier::empty().fill_max_width(),
-                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                move || {
-                    for (name, visible, handle) in &row {
-                        let target = *handle;
-                        let label = if name.len() > 16 {
-                            format!("{}…", &name[..15])
-                        } else {
-                            name.clone()
-                        };
-                        DeChip(label, *visible, accent, move || {
-                            let _ = crate::applications::open(target);
-                        });
-                    }
-                },
-            );
-        }
+    let tasks: Vec<_> =
+        registry().tasks().iter().map(|t| (t.name().to_owned(), t.surface().is_some(), t.status().handle)).collect();
+    for row in tasks.chunks(3).map(<[_]>::to_vec) {
+        Row(
+            Modifier::empty().fill_max_width(),
+            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+            move || {
+                for (name, visible, handle) in &row {
+                    let handle = *handle;
+                    let label = match name.char_indices().nth(15) {
+                        Some((cut, _)) if name.chars().count() > 16 => format!("{}…", &name[..cut]),
+                        _ => name.clone(),
+                    };
+                    ToggleButton(format!("task:{handle}"), label, *visible, move || {
+                        let _ = crate::applications::open(handle);
+                    });
+                }
+            },
+        );
     }
 }
 

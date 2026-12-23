@@ -5,6 +5,7 @@ use std::rc::Rc;
 use cranpose::prelude::*;
 
 use crate::icons::{Symbol, SymbolView};
+use crate::shell::text_width;
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
 /// Callback that a value such as a dock item keeps. A clone shares it.
@@ -260,7 +261,9 @@ pub fn TextField(
                         Spacer(Modifier::empty().width(space::XS + 2.0));
                     }
                     let empty = value.is_empty();
-                    if !empty {
+                    if !empty && focused {
+                        FieldEnd(value.clone());
+                    } else if !empty {
                         Label(value.clone(), text(p.label, size::BODY), Modifier::empty());
                     }
                     if focused {
@@ -277,6 +280,19 @@ pub fn TextField(
             );
         },
     );
+}
+
+/// Last characters of a value that is wider than its field, so the caret stays in view.
+#[composable]
+fn FieldEnd(value: String) {
+    BoxWithConstraints(Modifier::empty(), move |field| {
+        let room = field.max_width().0 - space::S;
+        let mut shown = value.as_str();
+        while !shown.is_empty() && text_width(shown, size::BODY) > room {
+            shown = &shown[shown.char_indices().nth(1 + shown.chars().count() / 16).map_or(shown.len(), |(at, _)| at)..];
+        }
+        Label(shown.into(), text(palette().label, size::BODY), Modifier::empty());
+    });
 }
 
 /// Name of a page at the top of its content.
@@ -415,9 +431,165 @@ pub fn Sidebar(width: f32, content: impl Fn() + 'static) {
                 let edge = Rect { x: s.width - 1.0, y: 0.0, width: 1.0, height: s.height };
                 scope.draw_rect_at(edge, Brush::solid(p.separator));
             })
+            .vertical_scroll(remember(|| ScrollState::new(0.0)).with(|s| *s), false)
             .padding_symmetric(space::S, space::S),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(1.0)),
         move || content(),
+    );
+}
+
+/// Row of controls below the title bar.
+#[composable]
+pub fn Toolbar(content: impl Fn() + 'static) {
+    Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), {
+        let content = Rc::new(content);
+        move || {
+            let content = Rc::clone(&content);
+            Row(
+                Modifier::empty()
+                    .fill_max_width()
+                    .height(metric::TOOLBAR_H)
+                    .background(palette().window)
+                    .padding_symmetric(space::M, 0.0),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || content(),
+            );
+            Separator(0.0);
+        }
+    });
+}
+
+/// Short message at the bottom of a window.
+#[composable]
+pub fn StatusBar(message: String) {
+    Separator(0.0);
+    Row(
+        Modifier::empty()
+            .fill_max_width()
+            .height(metric::ROW_H)
+            .background(palette().window)
+            .padding_symmetric(space::M, 0.0),
+        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+        move || Label(message.clone(), text(palette().label_secondary, size::CAPTION), Modifier::empty()),
+    );
+}
+
+/// Bar above a document or a result, with the actions on it.
+#[composable]
+pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
+    let trailing = Rc::new(trailing);
+    Row(
+        Modifier::empty().fill_max_width().padding_symmetric(space::M, space::S),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            Label(title.clone(), strong(palette().label, size::BODY), Modifier::empty().weight(1.0));
+            trailing();
+        },
+    );
+}
+
+/// Button that keeps its state. The accent color says that it is on.
+#[composable]
+pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() + 'static) {
+    let p = palette();
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .semantics(move |c| c.toggled = Some(on.into()))
+            .height(metric::CONTROL_H)
+            .background(if on { p.accent } else { p.control })
+            .rounded_corners(radius::CONTROL)
+            .padding_symmetric(space::M, 0.0),
+        ButtonSpec::default(),
+        move || on_toggle(),
+        move || {
+            let label = label.clone();
+            Row(
+                Modifier::empty().fill_max_height(),
+                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Text(label.clone(), Modifier::empty(), text(if on { p.on_accent } else { p.label }, size::BODY));
+                },
+            );
+        },
+    );
+}
+
+/// Field for a longer text. It grows with its lines.
+#[composable]
+pub fn TextArea(tag: String, value: String, placeholder: String, focused: bool, modifier: Modifier, on_focus: impl Fn() + 'static) {
+    let p = palette();
+    let edge = if focused { p.accent } else { p.outline };
+    Button(
+        tagged(modifier, &tag)
+            .background(p.field)
+            .rounded_corners(radius::ROW)
+            .border(if focused { 2.0 } else { 1.0 }, edge, RoundedCornerShape::uniform(radius::ROW))
+            .padding_symmetric(space::M, 6.0),
+        ButtonSpec::default(),
+        move || on_focus(),
+        move || {
+            let shown = match (value.is_empty(), focused) {
+                (true, _) => placeholder.clone(),
+                (false, true) => format!("{value}|"),
+                (false, false) => value.clone(),
+            };
+            let ink = if value.is_empty() { p.label_tertiary } else { p.label };
+            Text(shown, Modifier::empty().fill_max_width(), text(ink, size::BODY));
+        },
+    );
+}
+
+/// Row of a list that opens something: a name, a place and a short text.
+#[composable]
+pub fn ResultRow(tag: String, title: String, place: String, detail: String, odd: bool, on_click: impl Fn() + 'static) {
+    let p = palette();
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .fill_max_width()
+            .background(if odd { p.group } else { Color::TRANSPARENT })
+            .rounded_corners(radius::CONTROL)
+            .padding_symmetric(space::M, space::S),
+        ButtonSpec::default(),
+        move || on_click(),
+        move || {
+            let (title, place, detail) = (title.clone(), place.clone(), detail.clone());
+            Column(
+                Modifier::empty().fill_max_width(),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                move || {
+                    Label(title.clone(), strong(p.label, size::BODY), Modifier::empty());
+                    if !detail.is_empty() {
+                        Text(detail.clone(), Modifier::empty(), text(p.label, size::CAPTION));
+                    }
+                    Label(place.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
+                },
+            );
+        },
+    );
+}
+
+/// Message in the middle of an empty window.
+#[composable]
+pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl Fn() + 'static) {
+    let p = palette();
+    let trailing = Rc::new(trailing);
+    Column(
+        Modifier::empty().fill_max_width().padding(space::XL * 2.0),
+        ColumnSpec::default()
+            .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
+            .vertical_arrangement(LinearArrangement::spaced_by(space::M)),
+        move || {
+            SymbolView(symbol, 44.0, p.label_tertiary);
+            Text(title.clone(), Modifier::empty(), strong(p.label, size::HEADING));
+            if !detail.is_empty() {
+                Text(detail.clone(), Modifier::empty(), text(p.label_secondary, size::BODY));
+            }
+            trailing();
+        },
     );
 }
 

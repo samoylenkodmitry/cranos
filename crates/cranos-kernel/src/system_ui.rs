@@ -10,7 +10,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_demo_or_combo_entry,
@@ -28,18 +28,20 @@ use cranos_runtime::system_config::{
 };
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::controls::{
-    Action, Badge, ButtonKind, Group, GroupRow, IconButton, Note, PageTitle, PopUpButton, PushButton, SectionTitle,
+    Badge, ButtonKind, Group, GroupRow, IconButton, Note, PageTitle, PushButton, SectionTitle,
     Segments, Separator, Sidebar, SidebarRow, Slider, Switch, TextField,
 };
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol};
-use cranos_shell::menu::Command;
 use cranos_shell::theme::{metric, palette, size, space, strong, text};
 use cranpose::prelude::*;
 
 use crate::app_installer::{InstallerSnapshot, PackageSource};
 use crate::desktop::{ALL_APPS, AppId, InputTarget};
+use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
+use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
+use crate::ui_kit::{PopUp, Shared, act, choice, edit};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -105,7 +107,7 @@ pub fn select_tab(s: &mut UiShared, tab: SystemTab) {
     }
     match tab {
         SystemTab::Storage => s.actions.push(UiAction::RefreshStorage),
-        SystemTab::Apps => s.actions.push(UiAction::RefreshApps),
+        SystemTab::Apps => s.actions.push(UiAction::RefreshApps(false)),
         SystemTab::Displays => s.actions.push(UiAction::RefreshDisplays),
         SystemTab::Triage if s.triage_report.is_empty() => s.actions.push(UiAction::RefreshTriage),
         _ => {}
@@ -138,28 +140,6 @@ pub struct SystemViewProps {
     pub hotkey_recording_id: Option<String>,
 }
 
-type Shared = Rc<RefCell<UiShared>>;
-
-/// Callback that hands one action to the desktop.
-fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {
-    let shared = Rc::clone(shared);
-    move || {
-        let mut s = shared.borrow_mut();
-        s.actions.push(action.clone());
-        s.notify();
-    }
-}
-
-/// Callback that changes the state of the page.
-fn edit(shared: &Shared, change: impl Fn(&mut UiShared) + 'static) -> impl Fn() + 'static {
-    let shared = Rc::clone(shared);
-    move || {
-        let mut s = shared.borrow_mut();
-        change(&mut s);
-        s.notify();
-    }
-}
-
 /// Callback that changes the container in the editor.
 fn draft(shared: &Shared, change: impl Fn(&mut ContainerEditorDraft) + 'static) -> impl Fn() + 'static {
     edit(shared, move |s| {
@@ -167,44 +147,6 @@ fn draft(shared: &Shared, change: impl Fn(&mut ContainerEditorDraft) + 'static) 
             change(draft);
         }
     })
-}
-
-/// One line of a pop-up menu: its label, whether it is the present value, and its effect.
-struct Choice {
-    label: String,
-    on: bool,
-    pick: Action,
-}
-
-fn choice(label: impl Into<String>, on: bool, pick: impl Fn() + 'static) -> Choice {
-    Choice { label: label.into(), on, pick: Action::new(pick) }
-}
-
-/// Pop-up button. The desktop draws its menu, so the menu can leave the window.
-fn PopUp(shared: &Shared, tag: &str, name: &str, choices: Vec<Choice>) {
-    let value = choices.iter().find(|c| c.on).map_or_else(|| String::from("Choose"), |c| c.label.clone());
-    let shared = Rc::clone(shared);
-    PopUpButton(tag.into(), name.into(), value, move || {
-        let at = crate::fb::cursor_snapshot();
-        let items = choices
-            .iter()
-            .enumerate()
-            .map(|(index, c)| {
-                let (pick, shared) = (c.pick.clone(), Rc::clone(&shared));
-                Command::new(c.label.clone(), move || {
-                    shared.borrow_mut().desktop.close_popovers();
-                    pick.run();
-                })
-                .tag(format!("choice:{index}"))
-                .checked(c.on)
-                .into()
-            })
-            .collect();
-        let mut s = shared.borrow_mut();
-        s.desktop.close_popovers();
-        s.desktop.choices = Some(crate::desktop::ChoiceMenu { x: at.x as f32, y: at.y as f32, items });
-        s.notify();
-    });
 }
 
 /// Rows of one group with a line between them.
@@ -419,7 +361,7 @@ fn other_backend(app: &AppRecord, profiles: &[ContainerProfile]) -> AppRecord {
 fn apps_page(props: &SystemViewProps, shared: &Shared) {
     let (profiles, apps, windows_ready) = crate::app_registry::snapshot();
     let sh = Rc::clone(shared);
-    title(SystemTab::Apps, move || button(&sh, "apps:rescan", "Rescan", ButtonKind::Normal, UiAction::RefreshApps));
+    title(SystemTab::Apps, move || button(&sh, "apps:rescan", "Rescan", ButtonKind::Normal, UiAction::RefreshApps(true)));
 
     let (linux, mut windows): (Vec<_>, Vec<_>) = apps
         .iter()
@@ -616,21 +558,29 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             }
         });
         if let (Some(free), Some(total)) = (st.esp_free_mib, st.esp_total_mib) {
-            rows.value("Boot volume", format!("{} free of {}", gigabytes(free as u64), gigabytes(total as u64)));
+            rows.value("Boot Volume", format!("{} free of {}", gigabytes(free as u64), gigabytes(total as u64)));
         }
         for w in &st.writable_volumes {
-            let name = if w.label.is_empty() { w.mount.clone() } else { w.label.clone() };
+            let name = if w.label.is_empty() { volume_name("data").into() } else { w.label.clone() };
             let free = format!("{} free of {}", gigabytes(w.free_bytes >> 20), gigabytes(w.total_bytes >> 20));
-            rows.row(name, format!("{}, disk {} partition {}, FAT32", w.mount, w.disk_idx, w.part_num), move || hint(&free));
+            rows.row(name, format!("Disk {}, partition {}", w.disk_idx + 1, w.part_num), move || hint(&free));
         }
-        for p in &service.partitions {
+        // The row above has the boot volume in use.
+        let shown = |p: &&LivePartitionStatus| !(p.vol == "esp0" && st.esp_free_mib.is_some());
+        for p in service.partitions.iter().filter(shown) {
             let (color, state) = match (p.rw, p.owner.as_ref()) {
                 (true, "storage_service") => (palette().green, "Read and write"),
                 (true, _) => (palette().orange, "Read and write"),
                 (false, _) => (palette().gray, "Read only"),
             };
-            let detail = format!("{}, {}, owner {}", p.fs, gigabytes(p.mib as u64), p.owner);
-            rows.row(format!("/{}", p.vol), detail, move || Badge(state.into(), color));
+            let place = format!("disk {}, partition {}", p.disk + 1, p.part);
+            let detail = if p.esp { place } else { format!("{place}, {}", p.fs) };
+            // The sidebar of Files numbers the volumes in the same way.
+            let kind = volume_name(&p.vol);
+            let alone = service.partitions.iter().filter(|other| volume_name(&other.vol) == kind).count() == 1;
+            let number = p.vol.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<usize>().ok().filter(|_| !alone);
+            let name = number.map_or_else(|| kind.into(), |number| format!("{kind} {}", number + 1));
+            rows.row(name, format!("{}, {detail}", gigabytes(p.mib as u64)), move || Badge(state.into(), color));
         }
     });
 
@@ -657,7 +607,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
     Group(move || {
         let rows = Rows::default();
         if st.volumes.is_empty() {
-            rows.note("No home volume was found on a partition or in vol0:/cranos/homes.");
+            rows.note("No home volume was found. The page of a container can also save the files in a folder.");
         }
         for v in &st.volumes {
             let owners = if v.bound_apps.is_empty() { "not in use".into() } else { v.bound_apps.join(", ") };
@@ -763,7 +713,10 @@ fn image_rows(store: &Rc<StorageSnapshot>, shared: &Shared) {
     Group(move || {
         let rows = Rows::default();
         if st.discovered_images.is_empty() {
-            rows.note("No image was found in vol0:/cranos.");
+            let sh = Rc::clone(&sh);
+            rows.row("No image was found", "The App Installer makes an image for a new app.", move || {
+                button(&sh, "storage:installer", "Open App Installer", ButtonKind::Normal, UiAction::OpenAppInstaller);
+            });
         }
         for image in &st.discovered_images {
             let warm = crate::vm_snapshot_host::has_base_snapshot(&image.image);
@@ -963,7 +916,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
             let mut choices = vec![choice("Temporary", dr.home.is_none() && dr.home_dir.is_none(), set(None, None))];
             let partitions = crate::storage_bridge::snapshot_status().partitions;
             let fits = |p: &&_| {
-                let p: &crate::storage_bridge::LivePartitionStatus = p;
+                let p: &LivePartitionStatus = p;
                 !p.esp && p.mib >= 2048 && matches!(p.fs.as_ref(), "ext4" | "ntfs3" | "btrfs" | "xfs")
             };
             for p in partitions.iter().filter(fits).take(3) {

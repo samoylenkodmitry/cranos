@@ -159,9 +159,7 @@ pub fn dispatch_open(
             if res.media == MediaType::Directory {
                 let entries = desktop::list_any_dir(p)?;
                 let mut s = shared.borrow_mut();
-                s.files.current_path = String::from(p);
-                s.files.entries = entries;
-                s.files.status = format!("{} item(s)", s.files.entries.len());
+                s.files.enter(String::from(p), entries);
                 s.desktop.open_or_focus(AppId::Files);
                 s.notify();
                 format!("opened directory {p} in Files")
@@ -181,7 +179,8 @@ pub fn dispatch_open(
                 let mut s = shared.borrow_mut();
                 s.files.preview_path = String::from(p);
                 s.files.preview_text = preview;
-                s.files.status = format!("{} ({})", res.media.mime(), res.media.category());
+                s.files.reading = true;
+                s.files.status = String::from(res.media.mime());
                 if let Some(st) = s.files_preview_scroll {
                     st.scroll_to(0.0);
                 }

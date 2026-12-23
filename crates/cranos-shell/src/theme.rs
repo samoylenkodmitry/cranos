@@ -1,9 +1,11 @@
 //! Every color, radius, distance, type size and duration of the desktop.
 
 use core::sync::atomic::{AtomicU8, Ordering};
+use std::boxed::Box;
+use std::sync::RwLock;
 
 use cranpose::prelude::*;
-use cranpose::text::{FontWeight, SpanStyle, TextUnit};
+use cranpose::text::{FontFamily, FontWeight, SpanStyle, TextUnit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -190,11 +192,34 @@ static LIGHT: Palette = Palette {
     light_idle: rgb(200, 200, 205),
 };
 
+/// Both palettes with the accent color of the user.
+static CUSTOM: RwLock<Option<&'static [Palette; 2]>> = RwLock::new(None);
+
 /// The palette of the current appearance.
 pub fn palette() -> &'static Palette {
-    match appearance() {
-        Appearance::Dark => &DARK,
-        Appearance::Light => &LIGHT,
+    let custom = CUSTOM.read().ok().and_then(|custom| *custom);
+    match (custom, appearance()) {
+        (Some(pair), look) => &pair[look as usize],
+        (None, Appearance::Dark) => &DARK,
+        (None, Appearance::Light) => &LIGHT,
+    }
+}
+
+/// Selects the accent color. The caller recomposes the desktop after it.
+///
+/// A change keeps the old palettes in memory, because views hold references to them. They take
+/// about 1 KiB.
+pub fn set_accent((r, g, b): (u8, u8, u8)) {
+    let accent = rgb(r, g, b);
+    if palette().accent == accent {
+        return;
+    }
+    // White text needs a fill that is darker than the middle of the perceived brightness.
+    let bright = 0.299 * accent.0 + 0.587 * accent.1 + 0.114 * accent.2 > 0.62;
+    let on_accent = if bright { rgb(24, 24, 27) } else { WHITE };
+    let pair = [DARK, LIGHT].map(|look| Palette { accent, on_accent, ..look });
+    if let Ok(mut custom) = CUSTOM.write() {
+        *custom = Some(Box::leak(Box::new(pair)));
     }
 }
 
@@ -264,6 +289,13 @@ pub fn text(color: Color, size: f32) -> TextStyle {
 /// Semibold weight for titles and the name of the active app.
 pub fn strong(color: Color, size: f32) -> TextStyle {
     styled(color, size, FontWeight::SEMI_BOLD)
+}
+
+/// Fixed pitch for code and for the terminal.
+pub fn code(color: Color, size: f32) -> TextStyle {
+    let mut style = styled(color, size, FontWeight::NORMAL);
+    style.span_style.font_family = Some(FontFamily::Named("JetBrains Mono NL".into()));
+    style
 }
 
 fn styled(color: Color, size: f32, weight: FontWeight) -> TextStyle {

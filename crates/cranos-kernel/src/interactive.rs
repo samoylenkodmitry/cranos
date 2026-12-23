@@ -4,7 +4,6 @@ use crate::applications::Entry;
 use crate::{
     app_window::{AppWindow, first_place},
     build_service, cpu,
-    desktop_apps::DeChip,
     elf_loader, sandbox,
     tools::json_escape,
 };
@@ -12,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
 use cranos_runtime::lifecycle::{Command, Lifecycle};
 use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, Rollback, SLOTS};
-use cranos_shell::controls::{Action, ButtonKind, PushButton};
+use cranos_shell::controls::{Action, ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::{palette, radius, size, space, text};
 use cranpose::{BasicTextField, TextFieldState, prelude::*, rememberWindowStateAt};
 use std::rc::Rc;
@@ -645,18 +644,13 @@ fn bind_window(surface: u64, window: WindowState) {
 }
 
 #[composable(no_skip)]
-pub fn Launcher(accent: Color, revision: u64) {
+pub fn Launcher(revision: u64) {
     let _ = revision;
     for item in entries() {
         let handle = item.status.handle;
-        DeChip(
-            item.name,
-            item.status.surface.is_some(),
-            accent,
-            move || {
-                let _ = crate::applications::open(handle);
-            },
-        );
+        ToggleButton(format!("app:open:{handle}"), item.name, item.status.surface.is_some(), move || {
+            let _ = crate::applications::open(handle);
+        });
     }
 }
 

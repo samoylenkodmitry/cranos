@@ -29,7 +29,6 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
-mod desktop_md;
 mod elf_loader;
 mod elf_store;
 pub mod embedded_apps;
@@ -37,6 +36,7 @@ mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
+mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
@@ -117,6 +117,8 @@ mod toolchain;
 mod tools;
 mod shell_ui;
 mod ui;
+mod ui_kit;
+mod app_views;
 mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
@@ -1111,14 +1113,19 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
-/// True when the built-in window in front reads `key` for its text field. Cranpose would move its
-/// own focus with an arrow key. It would press the control of the last click with Enter or Space.
+/// True when the built-in window in front reads `key` for its text field or for the list of Files.
+/// Cranpose would move its own focus with an arrow key. It would press the control of the last
+/// click with Enter or Space.
 /// A control that shows the ring of the keyboard focus still gets its keys.
 fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
     let input = s.desktop.active_input;
     let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
-    input != desktop::InputTarget::None
-        && (key != KeyCode::Tab || input == desktop::InputTarget::EditorBody)
+    let reads = match key {
+        KeyCode::Tab => input == desktop::InputTarget::EditorBody,
+        KeyCode::Up | KeyCode::Down | KeyCode::Enter if s.desktop.is_focused(desktop::AppId::Files) => true,
+        _ => input != desktop::InputTarget::None,
+    };
+    reads
         && !s.desktop.has_popover()
         && !cranpose_ui::keyboard_focus_visible()
         && s.desktop.focused().is_some_and(in_front)
@@ -1664,7 +1671,7 @@ fn apply_tool_completions(
                     s.notify();
                 }
                 cranos_runtime::tool_completion::ToolUiEffect::AccentRgbChanged([r, g, b]) => {
-                    s.accent_rgb = (r, g, b);
+                    cranos_shell::theme::set_accent((r, g, b));
                     s.notify();
                     *force_render = true;
                 }
@@ -2313,6 +2320,7 @@ fn kernel_main(
     let ui_fonts = [
         cranos_shell::FONTS[0],
         cranos_shell::FONTS[1],
+        cranos_shell::FONTS[2],
         cranpose_render_common::text_fonts::DEFAULT_FONT_BYTES,
     ];
     let mut ui = CranposeHost::new(
@@ -2556,7 +2564,7 @@ fn kernel_main(
             defer_zims = false;
             let list = zim::discover(false);
             let mut s = shared.borrow_mut();
-            s.kiwix.status = format!("{} archive(s) found", list.len());
+            s.kiwix.status = format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
             s.kiwix.catalog = list;
             s.notify();
         }
@@ -3135,20 +3143,12 @@ fn kernel_main(
                             }
                             "tile" => {
                                 let mut s = shared.borrow_mut();
-                                let ws = s.desktop.active_ws as usize;
-                                s.desktop.layout = desktop::LayoutMode::Tiled;
-                                s.desktop.ws_layouts[ws] = desktop::LayoutMode::Tiled;
-                                s.desktop.snap_preview = None;
-                                s.desktop.close_popovers();
+                                s.desktop.set_layout(desktop::LayoutMode::Tiled);
                                 s.notify();
                             }
                             "float" => {
                                 let mut s = shared.borrow_mut();
-                                let ws = s.desktop.active_ws as usize;
-                                s.desktop.layout = desktop::LayoutMode::Floating;
-                                s.desktop.ws_layouts[ws] = desktop::LayoutMode::Floating;
-                                s.desktop.snap_preview = None;
-                                s.desktop.close_popovers();
+                                s.desktop.set_layout(desktop::LayoutMode::Floating);
                                 s.notify();
                             }
                             "snap" => {
@@ -4632,6 +4632,11 @@ fn kernel_main(
                         KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
                             shared.borrow_mut().actions.push(UiAction::StopGeneration);
                         }
+                        KeyCode::Char('f' | 'F') if ctrl && shared.borrow().desktop.is_focused(desktop::AppId::Files) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.active_input = desktop::InputTarget::FilesSearch;
+                            s.notify();
+                        }
                         KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
                             if active_input == desktop::InputTarget::TerminalCmd {
                                 shared.borrow_mut().actions.push(UiAction::TerminalExec(String::from("clear")));
@@ -4645,6 +4650,7 @@ fn kernel_main(
                                 s.editor.move_up();
                                 s.caret_visible = true;
                                 s.notify();
+                            } else if files_ui::arrow(&shared, false) {
                             } else {
                                 shared.borrow_mut().scroll_by(-90.0);
                             }
@@ -4655,6 +4661,7 @@ fn kernel_main(
                                 s.editor.move_down();
                                 s.caret_visible = true;
                                 s.notify();
+                            } else if files_ui::arrow(&shared, true) {
                             } else {
                                 shared.borrow_mut().scroll_by(90.0);
                             }
@@ -4802,8 +4809,16 @@ fn kernel_main(
                             desktop::InputTarget::InstallerQuery => {
                                 shared.borrow_mut().actions.push(UiAction::InstallerSearch);
                             }
-                            desktop::InputTarget::None => {}
+                            desktop::InputTarget::None => {
+                                let mut s = shared.borrow_mut();
+                                if s.desktop.is_focused(desktop::AppId::Files)
+                                    && let Some(open) = s.files.open_selected()
+                                {
+                                    s.actions.push(open);
+                                }
+                            }
                         },
+                        KeyCode::Escape if files_ui::leave(&shared) => {}
                         KeyCode::Escape => {
                             let mut s = shared.borrow_mut();
                             if s.desktop.active_input == desktop::InputTarget::WifiPassphrase {
@@ -5306,7 +5321,7 @@ fn kernel_main(
                 UiAction::InstallerSearch => {
                     let q = shared.borrow().installer_query.clone();
                     let note = match app_installer::search_packages(&q) {
-                        Ok(hits) => format!("Found {} Arch/AUR package(s)", hits.len()),
+                        Ok(hits) => format!("Found {}", ui_kit::counted(hits.len(), "package", "packages")),
                         Err(e) => format!("Search error: {e}"),
                     };
                     let mut s = shared.borrow_mut();
@@ -5835,7 +5850,7 @@ fn kernel_main(
                     defer_zims = false;
                     let list = zim::discover(true);
                     let mut s = shared.borrow_mut();
-                    s.kiwix.status = format!("{} archive(s) found", list.len());
+                    s.kiwix.status = format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
                     s.kiwix.catalog = list;
                     s.notify();
                 }
@@ -5853,8 +5868,8 @@ fn kernel_main(
                             Ok((hits, used, us)) => {
                                 let mut s = shared.borrow_mut();
                                 s.kiwix.status = format!(
-                                    "{} hit(s) in {}.{} ms ({})",
-                                    hits.len(),
+                                    "{} in {}.{} ms ({})",
+                                    ui_kit::counted(hits.len(), "match", "matches"),
                                     us / 1000,
                                     (us % 1000) / 100,
                                     used
@@ -5917,10 +5932,7 @@ fn kernel_main(
                 UiAction::FilesNavigate(path) => match desktop::list_any_dir(&path) {
                     Ok(ents) => {
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("{} item(s)", ents.len());
-                        s.files.current_path = path;
-                        s.files.entries = ents;
-                        s.files.page = 0;
+                        s.files.enter(path, ents);
                         s.scroll_app_to_top(desktop::AppId::Files);
                         s.notify();
                     }
@@ -5933,16 +5945,11 @@ fn kernel_main(
                 UiAction::FilesToggleHidden => {
                     let mut s = shared.borrow_mut();
                     s.files.show_hidden = !s.files.show_hidden;
-                    s.files.page = 0;
                     s.scroll_app_to_top(desktop::AppId::Files);
                     s.notify();
                 }
-                UiAction::FilesSetPage(page) => {
-                    let mut s = shared.borrow_mut();
-                    s.files.page = page;
-                    s.scroll_app_to_top(desktop::AppId::Files);
-                    s.notify();
-                }
+                UiAction::FilesStep(step) => files_ui::step(&ui::UiHandle(Rc::clone(&shared)), step),
+                UiAction::FilesSelect(path) => files_ui::select(&path, &shared),
                 UiAction::FilesUp => {
                     let parent = desktop::parent_dir(&shared.borrow().files.current_path);
                     shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));
@@ -6013,13 +6020,8 @@ fn kernel_main(
                 UiAction::FilesBuildIndex(path) => match search_index::build_index(&path, 4000, 64) {
                     Ok(st) => {
                         let mut s = shared.borrow_mut();
-                        s.files.index_summary = format!(
-                            "{} docs ({} KiB, {} ms)",
-                            st.docs,
-                            st.bytes / 1024,
-                            st.elapsed_ms
-                        );
-                        s.files.status = format!("Indexed {}", st.root);
+                        s.files.status =
+                            format!("Indexed {} files of {} in {} ms", st.docs, st.root, st.elapsed_ms);
                         s.notify();
                     }
                     Err(e) => {
@@ -6033,14 +6035,22 @@ fn kernel_main(
                         let s = shared.borrow();
                         (s.files.search_query.clone(), s.files.search_mode.clone())
                     };
-                    if !q.trim().is_empty() {
+                    if q.trim().is_empty() {
+                        let mut s = shared.borrow_mut();
+                        s.files.search = None;
+                        s.notify();
+                    } else if search_index::stats().is_none() {
+                        let mut s = shared.borrow_mut();
+                        s.files.search = Some(files_ui::FilesSearch::NoIndex);
+                        s.files.reading = false;
+                        s.notify();
+                    } else {
                         match search_index::query(&q, &m, 20) {
                             Ok((hits, us)) => {
                                 let mut s = shared.borrow_mut();
-                                s.files.status = format!("{} hit(s) in {} us", hits.len(), us);
-                                s.files.search_hits = hits;
-                                s.files.preview_text.clear();
-                                s.files.preview_path.clear();
+                                s.files.status = format!("Searched in {us} us");
+                                s.files.search = Some(files_ui::FilesSearch::Hits(hits.into()));
+                                s.files.reading = false;
                                 s.notify();
                             }
                             Err(e) => {
@@ -6259,7 +6269,7 @@ fn kernel_main(
                             Ok((res, note)) => {
                                 let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
                                 let mut s = shared.borrow_mut();
-                                s.web.status = format!("{} hit(s) in {} ms ({})", res.len(), ms, note);
+                                s.web.status = format!("{} in {ms} ms ({note})", ui_kit::counted(res.len(), "result", "results"));
                                 s.web.results = res;
                                 s.web.page_text.clear();
                                 s.scroll_app_to_top(desktop::AppId::Web);
@@ -6356,13 +6366,13 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::RefreshApps => {
+                UiAction::RefreshApps(tell) => {
                     let (_, apps, _) = app_registry::refresh();
                     let mut s = shared.borrow_mut();
-                    s.desktop.show_toast(
-                        format!("Discovered {} application(s)", apps.len()),
-                        cpu::now_nanos(),
-                    );
+                    if tell {
+                        let found = format!("Found {}", ui_kit::counted(apps.len(), "program", "programs"));
+                        s.desktop.show_toast(found, cpu::now_nanos());
+                    }
                     s.notify();
                 }
                 UiAction::CancelWindowsLaunch(run) => {

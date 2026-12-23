@@ -6,6 +6,9 @@ use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
 use cranos_shell::controls::*;
+use cranos_shell::document::{CodeActions, Document};
+use cranos_shell::files::{Browser, BrowserView, Item, Pick, Place, Preview};
+use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
 use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
@@ -97,7 +100,120 @@ fn Backdrop() {
     );
 }
 
+/// The Files window with a selected file.
+#[composable]
+fn FilesWindow(width: f32) {
+    Backdrop();
+    let place = |name: &str, symbol, selected| Place {
+        tag: name.into(), name: name.into(), symbol, selected, open: Action::new(none),
+    };
+    let item = |name: &str, kind, kind_name, bytes, selected| Item { name: name.into(), kind, kind_name, bytes, selected };
+    let items = vec![
+        item("Documents", FileKind::Folder, "Folder", None, false),
+        item("Pictures", FileKind::Folder, "Folder", None, false),
+        item("kernel.rs", FileKind::Code, "Code", Some(48_211), false),
+        item("Notes about the boot order.md", FileKind::Text, "Text", Some(6_420), true),
+        item("screenshot-2026-12-23.png", FileKind::Image, "Image", Some(1_284_000), false),
+        item("talk.mkv", FileKind::Video, "Video", Some(734_003_200), false),
+        item("song.flac", FileKind::Audio, "Audio", Some(31_400_000), false),
+        item("manual.pdf", FileKind::Document, "Document", Some(2_400_000), false),
+        item("wikipedia.zim", FileKind::Book, "Knowledge", Some(98_000_000_000), false),
+        item("model.gguf", FileKind::Model, "Model", Some(5_100_000_000), false),
+        item("desktop.img", FileKind::Disk, "Binary", Some(4_294_967_296), false),
+        item("index.html", FileKind::Web, "Web", Some(1_200), false),
+        item("worker.elf", FileKind::Program, "Binary", Some(912_000), false),
+        item("data.bin", FileKind::Other, "Binary", Some(12), false),
+    ];
+    let state = Browser {
+        places: vec![
+            ("Favorites", vec![place("Home", Symbol::Home, true), place("Memory", Symbol::Chip, false)]),
+            ("Locations", vec![place("Linux Disk", Symbol::Drive, false), place("Windows Disk", Symbol::Drive, false), place("Boot Volume", Symbol::Bolt, false)]),
+        ],
+        title: "Home".into(),
+        back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
+        query: String::new(), typing: false, focus_query: Action::new(none),
+        more: Action::new(none),
+        items: items.into(), pick: Pick::new(|_| {}),
+        preview: Some(Preview {
+            name: "Notes about the boot order.md".into(), kind: FileKind::Text, detail: "Text, 6 KB".into(),
+            text: "# Boot order\n\nThe loader reads the kernel from the boot volume.\nThe kernel then starts the other cores.".into(),
+            app: "Files Preview".into(), open: Action::new(none), other_apps: Action::new(none),
+        }),
+        reading: false, stop_reading: Action::new(none), search: None, stop_search: Action::new(none),
+        path: ["Linux Disk", "home"].map(|name| (name.into(), Action::new(none))).into(),
+        status: "14 items".into(),
+    };
+    crate::place(140.0, 70.0, move || {
+        let state = state.clone();
+        Window("Files".into(), true, width, 620.0, move || {
+            BrowserView(state.clone(), width, rememberLazyListState(), remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
+        });
+    });
+}
+
 /// The launcher with its grid, or with the matches of a search.
+const ARTICLE: &str = "# Turing machine\n\nA **Turing machine** is a model of a computer. It reads and \
+writes symbols on a tape by a table of rules.\n\n## Parts\n\n- **Tape:** cells with one symbol each\n\
+- **Head:** reads a cell and moves by one\n1. Read the symbol\n2. Write, move and change the state\n\n\
+> The machine stops when no rule fits.\n\n| State | Read | Write |\n|---|---|---|\n| A | 0 | 1 |\n| B | 1 | 0 |\n\n\
+```asm\nstep:\nmov rax, [rdi]\nadd rax, 1\nret ; result in rax\n```\n";
+
+#[composable]
+fn Reader() {
+    Backdrop();
+    place(30.0, 40.0, || {
+        Window("Library".into(), true, 640.0, 720.0, || {
+            Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), || {
+                Toolbar(|| {
+                    IconButton("a".into(), "Back".into(), Symbol::Left, false, true, none);
+                    let field = Modifier::empty().weight(1.0);
+                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), false, field, none);
+                    Segments("c".into(), vec!["Best".into(), "Text".into(), "Title".into()], 0, |_| {});
+                    PushButton("d".into(), "Search".into(), ButtonKind::Primary, true, none);
+                });
+                ContentBar("Turing machine".into(), || {
+                    PushButton("e".into(), "Show Results".into(), ButtonKind::Normal, true, none);
+                });
+                Separator(0.0);
+                Column(
+                    Modifier::empty().fill_max_width().weight(1.0).background(palette().content).padding(space::L),
+                    ColumnSpec::default(),
+                    || {
+                        let actions = CodeActions { run: Rc::new(|_| {}), open: Rc::new(|_| {}) };
+                        Document(ARTICLE.into(), size::BODY + 1.0, actions);
+                    },
+                );
+                StatusBar("12 results in 4 ms".into());
+            });
+        });
+    });
+    place(700.0, 40.0, || {
+        Window("Controls".into(), false, 540.0, 720.0, || {
+            Column(
+                Modifier::empty().fill_max_size().padding(space::L),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::M)),
+                || {
+                    Row(Modifier::empty(), RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)), || {
+                        ToggleButton("f".into(), "Think".into(), true, none);
+                        ToggleButton("g".into(), "Tools".into(), false, none);
+                    });
+                    let field = || Modifier::empty().fill_max_width();
+                    let long = "https://example.org/a/long/address/that/does/not/fit/into/the/field/of/this/window/at/all";
+                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), true, field(), none);
+                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), false, field(), none);
+                    TextArea("j".into(), "First line of a message\nand the second line".into(), "Message".into(), true, field(), none);
+                    TextArea("k".into(), String::new(), "Message".into(), false, field(), none);
+                    ResultRow("l".into(), "Turing machine".into(), "wikipedia_en, A/Turing".into(), String::new(), false, none);
+                    ResultRow("m".into(), "Alan Turing".into(), "wikipedia_en, A/Alan".into(), "A mathematician.".into(), true, none);
+                    EmptyState(Symbol::Search, "Offline Library".into(), "Choose an archive and type some words.".into(), || {
+                        PushButton("n".into(), "Scan Disks".into(), ButtonKind::Primary, true, none);
+                    });
+                },
+            );
+        });
+    });
+}
+
 #[composable]
 fn Launch(query: &'static str) {
     Backdrop();
@@ -319,6 +435,15 @@ fn main() {
         theme::set_appearance(look);
         save(folder.join(format!("icons-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
+        });
+        save(folder.join(format!("files-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(1000.0));
+        });
+        save(folder.join(format!("files-narrow-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0));
+        });
+        save(folder.join(format!("reader-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Reader);
         });
         save(folder.join(format!("launcher-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch(""));

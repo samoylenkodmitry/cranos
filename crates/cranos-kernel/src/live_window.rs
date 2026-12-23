@@ -2,7 +2,10 @@
 //! consumes pixels. Dropping the producer retires its input and pending frame.
 use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
 use crate::app_window::on_double_press;
-use crate::desktop_apps::{DeBtn, DeCheckbox, DeTagBtn, de_txt};
+use crate::app_views::{Container, ContainersState, ContainersView, Session};
+use crate::ui_kit::Shared;
+use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
+use cranos_shell::theme::space;
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
@@ -3440,10 +3443,7 @@ pub fn subtitle() -> String {
 pub fn GuestView(
     revision: u64,
     scroll: ScrollState,
-    start: impl Fn(Option<usize>, bool) + Clone + 'static,
-    resume: impl Fn(u64, u64) + Clone + 'static,
-    toggle_boot: impl Fn(String, bool) + Clone + 'static,
-    configure: impl Fn(Option<usize>) + Clone + 'static,
+    shared: Shared,
 ) {
     let _ = revision;
     let (mut view, running, from, stale_raw) = {
@@ -3482,55 +3482,29 @@ pub fn GuestView(
                 // Show an active-only window/session strip ONLY when 2+ windows or sessions are
                 // actually running — never list unlaunched installed apps inside container chrome.
                 if show_active_strip {
-                    let sessions_bar = active_sessions.clone();
+                    let sessions = active_sessions.clone();
                     Row(
                         Modifier::empty()
                             .fill_max_width()
                             .height(ACTIVE_STRIP_H)
-                            .background(Color::from_rgb_u8(16, 24, 40).with_alpha(0.78))
-                            .padding_symmetric(8.0, 3.0),
+                            .background(palette().window)
+                            .padding_symmetric(space::S, 0.0),
                         RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
-                            let sbar = sessions_bar.clone();
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                move || {
-                                    for (surf_id, lbl, is_cur) in &sbar {
-                                        let sid = *surf_id;
-                                        let active = *is_cur;
-                                        DeBtn(
-                                            lbl.clone(),
-                                            if active {
-                                                Color::from_rgb_u8(22, 62, 86)
-                                            } else {
-                                                Color::from_rgb_u8(24, 34, 52)
-                                            },
-                                            if active {
-                                                Color::from_rgb_u8(125, 211, 252)
-                                            } else {
-                                                Color::from_rgb_u8(216, 228, 246)
-                                            },
-                                            move || {
-                                                select(from, sid);
-                                            },
-                                        );
-                                    }
-                                },
-                            );
+                            for (surface, name, active) in &sessions {
+                                let surface = *surface;
+                                ToggleButton(format!("guest:session:{surface}"), name.clone(), *active, move || {
+                                    select(from, surface);
+                                });
+                            }
+                            Spacer(Modifier::empty().weight(1.0));
                             if active_wins >= 2 {
-                                DeBtn(
-                                    format!("Next Window ({active_wins})"),
-                                    Color::from_rgb_u8(26, 36, 56),
-                                    Color::from_rgb_u8(190, 210, 238),
-                                    move || {
-                                        send_container_ctl(id, 0, true);
-                                    },
-                                );
+                                let next = format!("Next Window ({active_wins})");
+                                PushButton("guest:next".into(), next, ButtonKind::Normal, true, move || {
+                                    send_container_ctl(id, 0, true);
+                                });
                             }
                         },
                     );
@@ -3564,194 +3538,36 @@ pub fn GuestView(
         );
         return;
     }
-    let ink = Color::from_rgb_u8(219, 236, 253);
     let busy = view.is_some();
-    Column(
-        Modifier::empty()
-            .fill_max_size()
-            .vertical_scroll(scroll, false)
-            .padding(24.0),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(12.)),
-        move || {
-            let entries = catalog();
-            let title = if busy {
-                "Starting Linux"
-            } else if entries.is_empty() {
-                "Linux sketch pad"
-            } else {
-                "Linux applications"
-            };
-            let cfg_hdr = configure.clone();
-            Row(
-                Modifier::empty().fill_max_width(),
-                RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                move || {
-                    Text(title.to_owned(), Modifier::empty(), de_txt(ink, 20.));
-                    if !busy {
-                        let ch = cfg_hdr.clone();
-                        DeBtn(
-                            String::from("Manage & Add Containers"),
-                            Color::from_rgb_u8(28, 42, 66),
-                            Color::from_rgb_u8(56, 189, 248),
-                            move || ch(None),
-                        );
-                    }
-                },
-            );
-            let help = if busy {
-                "The application will appear here. Close the window to cancel."
-            } else if entries.is_empty() {
-                "No Linux containers configured yet. Click Manage & Add Containers to add apps from /cranos/*.img, or start the sketch pad."
-            } else {
-                "Saved homes persist files after close; click Configure to bind host folders, GPU, RAM, or vCPUs."
-            };
-            Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
-            let uefi_err = crate::svm_uefi::last_error();
-            if !uefi_err.is_empty() && !busy {
-                Text(
-                    format!("Windows 11 / UEFI notice: {uefi_err}"),
-                    Modifier::empty(),
-                    de_txt(Color::from_rgb_u8(251, 191, 36), 12.5),
-                );
+    let entries = catalog();
+    let sessions = running
+        .iter()
+        .map(|&(index, surface, saved)| Session { index, surface, saved, from })
+        .collect();
+    let free = running.len() < crate::tools::APP_SLOTS;
+    let containers = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| free && !cranos_runtime::app_model::is_demo_or_combo_entry(entry))
+        .map(|(index, entry)| {
+            let saved = entry.has_persistent_home();
+            let key = container_key(entry);
+            Container {
+                index,
+                name: entry.label.clone(),
+                at_start: crate::system_config::boot_on_start(&BootApp::Container(key.clone())),
+                key,
+                saved,
+                prefer_temporary: saved && crate::system_config::default_temporary(entry),
+                // A running session owns the saved home, also for the other GPU modes of the same
+                // installation. The list offers a fresh session until its writer closes.
+                home_taken: saved
+                    && running
+                        .iter()
+                        .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(&entries, app, index)),
             }
-            if !busy {
-                for &(index, surface, saved) in &running {
-                    let select = resume.clone();
-                    let run_lbl = entries
-                        .get(index)
-                        .map_or("Linux", |e| e.label.as_str());
-                    DeTagBtn(
-                        format!("guest:resume:{surface}"),
-                        format!("Resume {}  #{}  {}", run_lbl, surface, if saved { "Saved" } else { "Temporary" }),
-                        Color::from_rgb_u8(24, 103, 86),
-                        ink,
-                        move || select(from, surface),
-                    );
-                }
-                if running.len() >= crate::tools::APP_SLOTS { return; }
-                for (index, entry) in entries.iter().enumerate() {
-                    if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
-                        continue;
-                    }
-                    let launch = start.clone();
-                    let saved = entry.has_persistent_home();
-                    let label = entry.label.clone();
-                    let boot_key = container_key(entry);
-                    let boot_checked =
-                        crate::system_config::boot_on_start(&BootApp::Container(boot_key.clone()));
-                    let boot_cb = toggle_boot.clone();
-                    let cfg_cb = configure.clone();
-                    let boot_accent = Color::from_rgb_u8(56, 189, 248);
-                    // Resume already owns the saved home (including sibling GPU modes of the same
-                    // installation). Only offer a fresh session until its writer has closed.
-                    if saved
-                        && running
-                            .iter()
-                            .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(&entries, app, index))
-                    {
-                        Row(
-                            Modifier::empty(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            move || {
-                                let open = launch.clone();
-                                DeTagBtn(
-                                    format!("guest:temporary:{index}"),
-                                    format!("{label}    Temporary"),
-                                    Color::from_rgb_u8(67, 78, 98),
-                                    ink,
-                                    move || open(Some(index), true),
-                                );
-                                let tb = boot_cb.clone();
-                                let bk = boot_key.clone();
-                                DeCheckbox(
-                                    String::from("Boot on start"),
-                                    boot_checked,
-                                    boot_accent,
-                                    move || tb(bk.clone(), !boot_checked),
-                                );
-                                let cc = cfg_cb.clone();
-                                DeBtn(
-                                    String::from("Configure"),
-                                    Color::from_rgb_u8(28, 42, 66),
-                                    boot_accent,
-                                    move || cc(Some(index)),
-                                );
-                            },
-                        );
-                        continue;
-                    }
-                    let prefer_temp = saved && crate::system_config::default_temporary(entry);
-                    Row(
-                        Modifier::empty(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(10.))
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            let open = launch.clone();
-                            let primary_label = if saved {
-                                if prefer_temp {
-                                    format!("{label}    Temporary")
-                                } else {
-                                    format!("{label}    Saved")
-                                }
-                            } else {
-                                label.clone()
-                            };
-                            DeTagBtn(
-                                format!(
-                                    "guest:{}:{index}",
-                                    if saved && !prefer_temp { "saved" } else { "temporary" }
-                                ),
-                                primary_label,
-                                Color::from_rgb_u8(33, 88, 149),
-                                ink,
-                                move || open(Some(index), if saved { prefer_temp } else { false }),
-                            );
-                            if saved {
-                                let alt = launch.clone();
-                                DeTagBtn(
-                                    format!(
-                                        "guest:{}:{index}",
-                                        if prefer_temp { "saved" } else { "temporary" }
-                                    ),
-                                    if prefer_temp { "Saved".into() } else { "Temporary".into() },
-                                    Color::from_rgb_u8(67, 78, 98),
-                                    ink,
-                                    move || alt(Some(index), !prefer_temp),
-                                );
-                            }
-                            let tb = boot_cb.clone();
-                            let bk = boot_key.clone();
-                            DeCheckbox(
-                                String::from("Boot on start"),
-                                boot_checked,
-                                boot_accent,
-                                move || tb(bk.clone(), !boot_checked),
-                            );
-                            let cc = cfg_cb.clone();
-                            DeBtn(
-                                String::from("Configure"),
-                                Color::from_rgb_u8(28, 42, 66),
-                                boot_accent,
-                                move || cc(Some(index)),
-                            );
-                        },
-                    );
-                }
-                if entries.is_empty() {
-                    let sketch = start.clone();
-                    DeBtn(
-                        "Start Linux".into(),
-                        Color::from_rgb_u8(33, 88, 149),
-                        ink,
-                        move || sketch(None, true),
-                    );
-                }
-            }
-        },
-    );
+        })
+        .collect();
+    let names = entries.iter().map(|entry| entry.label.clone()).collect();
+    ContainersView(ContainersState { busy, free, names, sessions, containers }, scroll, shared);
 }

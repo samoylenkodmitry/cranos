@@ -48,7 +48,8 @@ def exercise(port, capture):
         wait(lambda: PAGES[name] in labels(), f"no page {name}: {labels()}")
 
     def seen(tag):
-        return next(((c["x"], c["y"]) for c in d.controls(tag=tag) if c["reachable"]), None)
+        # The edge of the window takes a click on a control that shows only a few pixels.
+        return next(((c["x"], c["y"]) for c in d.controls(tag=tag) if c["reachable"] and c["h"] >= 16), None)
 
     def press(tag):
         """Scroll the page to the control, also upwards, and click it."""
@@ -81,6 +82,8 @@ def exercise(port, capture):
 
     # Escape closes a pop-up menu without a change. A row of the menu changes the container.
     page("storage")
+    technical = [text for text in labels() if any(word in text for word in ("owner", "vol0:", "host_ro"))]
+    assert not technical, technical
     press("container:edit:0")
     memory = config()["catalog"][0]["memory_mib"]
     press("container:memory")

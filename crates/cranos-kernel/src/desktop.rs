@@ -10,7 +10,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ext4::FsDirEntry;
-use crate::search_index::IndexHit;
 use crate::web::SearchResult;
 use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
@@ -144,22 +143,6 @@ impl AppId {
         }
     }
 
-    pub const fn accent_rgb(self) -> (u8, u8, u8) {
-        match self {
-            Self::Chat => (56, 189, 248),     // sky cyan
-            Self::Kiwix => (52, 211, 153),    // emerald
-            Self::Files => (251, 191, 36),    // amber
-            Self::Editor => (244, 114, 182),  // coral pink
-            Self::Web => (129, 140, 248),     // indigo
-            Self::Models => (192, 132, 252),  // violet
-            Self::Triage => (251, 113, 133),  // rose
-            Self::Terminal => (45, 212, 191), // teal
-            Self::Guest => (88, 208, 181),
-            Self::ComposeApp => (96, 165, 250), // bright azure
-            Self::CranVr => (56, 189, 248),     // VR cyan
-        }
-    }
-
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "chat" | "ai" => Some(Self::Chat),
@@ -181,11 +164,11 @@ impl AppId {
         match self {
             Self::Chat => InputTarget::ChatDraft,
             Self::Kiwix => InputTarget::KiwixQuery,
-            Self::Files => InputTarget::FilesSearch,
             Self::Editor => InputTarget::EditorBody,
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
-            Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
+            // The list of Files has the keyboard. Ctrl+F or a click starts a search.
+            Self::Files | Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
                 InputTarget::None
             }
         }
@@ -783,11 +766,16 @@ impl DesktopState {
     }
 
     pub fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
+        self.set_layout(match self.layout {
             LayoutMode::Floating => LayoutMode::Tiled,
             LayoutMode::Tiled => LayoutMode::Floating,
-        };
-        self.ws_layouts[self.active_ws as usize] = self.layout;
+        });
+    }
+
+    /// Each window takes the place given by the layout.
+    pub fn set_layout(&mut self, layout: LayoutMode) {
+        self.layout = layout;
+        self.ws_layouts[self.active_ws as usize] = layout;
         self.layout_rev = self.layout_rev.wrapping_add(1);
         self.snap_preview = None;
         self.close_popovers();
@@ -1148,44 +1136,6 @@ impl EditorUiState {
     pub fn move_down(&mut self) {
         if self.cursor_line + 1 < self.lines.len() {
             self.cursor_line += 1;
-        }
-    }
-}
-
-/// Interactive state for the native File Explorer & RAM BM25/trigram search window.
-#[derive(Clone)]
-pub struct FilesUiState {
-    pub current_path: String,
-    pub entries: Vec<FsDirEntry>,
-    pub show_hidden: bool,
-    pub page: usize,
-    pub selected_path: String,
-    pub intent_resolution: Option<cranos_runtime::intent::IntentResolution>,
-    pub preview_path: String,
-    pub preview_text: String,
-    pub search_query: String,
-    pub search_mode: String, // "bm25" or "substr"
-    pub search_hits: Vec<IndexHit>,
-    pub index_summary: String,
-    pub status: String,
-}
-
-impl Default for FilesUiState {
-    fn default() -> Self {
-        Self {
-            current_path: String::from("vol0:/"),
-            entries: Vec::new(),
-            show_hidden: false,
-            page: 0,
-            selected_path: String::new(),
-            intent_resolution: None,
-            preview_path: String::new(),
-            preview_text: String::new(),
-            search_query: String::new(),
-            search_mode: String::from("bm25"),
-            search_hits: Vec::new(),
-            index_summary: String::from("No RAM index built yet"),
-            status: String::from("Click a volume chip to browse storage."),
         }
     }
 }

@@ -1,6 +1,6 @@
 # Linux applications on the CranOS desktop
 
-The **Guest** button opens a list of installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
+The launcher opens the window **Containers**. It lists the installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
 
 ## Installed Linux applications
 
@@ -129,7 +129,7 @@ The existing home identifiers and other grants stay unchanged.
 
 ## Running applications together
 
-The **Apps** button in the Guest title bar opens the session list. A blue button starts an isolated guest. A green button resumes a running session. Both guests keep running while you switch. The desktop displays one session at a time. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
+The Containers window also lists the running sessions. **Open Temporary** and **Open Saved** start an isolated guest. **Show** resumes a running session. Both guests keep running while you switch. The desktop displays one session at a time. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
 
 The image builder can also install a group of trusted programs. The group shares one guest account. Its home remains temporary unless the installer assigns a volume to the group. The programs can see each other's files and input. The group has a single network policy. The builder requires an explicit `--share-web` grant for group web access. Individual grants stay with the individual entries. A group with Steam can also use `--share-steam-ports` to grant every member access to ports 27015 through 27050. A web grant alone leaves those ports closed. The default group uses Xfwm4 for window management. Alt+Tab switches between programs inside the group. Closing one client leaves the other running. The CranOS close control ends the entire session.
 
@@ -204,7 +204,7 @@ The [Windows guest guide](windows.md) covers Wine and Steam. The current guest u
 
 ## Compiler fixture
 
-The launcher offers **Start Linux** when the catalog has no entries. This button compiles the [sketch pad](../scripts/linux_sketch.rs) inside the builder VM. The same workspace slot accepts a compiler job or an interactive job. Each accepted job invalidates the previous transient ELF selection.
+The Containers window offers **Start Linux** when the catalog has no entries. This button compiles the [sketch pad](../scripts/linux_sketch.rs) inside the builder VM. The same workspace slot accepts a compiler job or an interactive job. Each accepted job invalidates the previous transient ELF selection.
 
 The mouse paints tiles. The bottom row selects the color. Keys 1 through 8 select the same colors. The arrow keys move the cursor. Space paints the selected tile. Escape exits the sketch pad. Closing the Guest window cancels the whole job. Both actions discard the drawing. Minimizing the window keeps the VM alive.
 

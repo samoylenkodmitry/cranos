@@ -5,7 +5,9 @@
 
 pub mod chrome;
 pub mod controls;
+pub mod document;
 pub mod edge;
+pub mod files;
 pub mod icons;
 pub mod launcher;
 pub mod menu;
@@ -13,8 +15,9 @@ pub mod shell;
 pub mod theme;
 pub mod wallpaper;
 
-/// Text faces of the desktop, regular and semibold.
-pub static FONTS: [&[u8]; 2] = [
+/// Text faces of the desktop: regular, semibold and the face for code.
+pub static FONTS: [&[u8]; 3] = [
     include_bytes!("../fonts/Inter-Regular.ttf"),
     include_bytes!("../fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../fonts/JetBrainsMonoNL-Regular.ttf"),
 ];

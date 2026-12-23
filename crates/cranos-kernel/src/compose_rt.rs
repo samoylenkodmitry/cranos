@@ -27,7 +27,8 @@ use crate::cranscript::{
     self, ScriptClosure, ScriptHost, ScriptProgram, Val, exec_program_hosted,
     invoke_closure_hosted, parse_program,
 };
-use crate::desktop_apps::{DeBtn, DeChip, de_txt};
+use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
+use cranos_shell::theme::{self, palette, radius, size, space, text};
 
 const APP_DIR_PREFIX: &str = "/ram/apps/";
 const APP_EXT: &str = ".cp.cs";
@@ -1855,7 +1856,7 @@ impl ScriptHost for ComposeHost {
                             sz = fv;
                         }
                     }
-                    (m, st.unwrap_or_else(|| de_txt(col, sz)))
+                    (m, st.unwrap_or_else(|| theme::text(col, sz)))
                 };
                 let nk = self.arena.borrow_mut().next_node_key();
                 cranpose::key(nk, move || {
@@ -1919,7 +1920,7 @@ impl ScriptHost for ComposeHost {
                             if let Some(ref cl) = c_cl {
                                 h.invoke_content_closure(cl.clone());
                             } else if let Some(ref s) = lbl {
-                                Text(s.clone(), Modifier::empty(), de_txt(Color::from_rgb_u8(248, 250, 252), 13.0));
+                                Text(s.clone(), Modifier::empty(), text(palette().label, size::BODY));
                             }
                         },
                     );
@@ -1952,7 +1953,7 @@ impl ScriptHost for ComposeHost {
                 let style = args
                     .get(2)
                     .and_then(|v| self.arena.borrow().get_style(v))
-                    .unwrap_or_else(|| de_txt(Color::from_rgb_u8(241, 245, 249), 13.0));
+                    .unwrap_or_else(|| theme::text(palette().label, size::BODY));
                 let nk = self.arena.borrow_mut().next_node_key();
                 cranpose::key(nk, move || {
                     BasicTextField(ts.clone(), modifier.clone(), style.clone());
@@ -2172,7 +2173,7 @@ impl ScriptHost for ComposeHost {
                                 || {},
                             );
                             if let Some(ref s) = lbl {
-                                Text(s.clone(), Modifier::empty(), de_txt(Color::from_rgb_u8(226, 232, 240), 13.0));
+                                Text(s.clone(), Modifier::empty(), text(palette().label, size::BODY));
                             }
                         },
                     );
@@ -2270,7 +2271,7 @@ impl ScriptHost for ComposeHost {
 
 /// Renders the Cranpose Apps desktop window containing a switcher strip and live script tree.
 #[composable]
-pub fn ComposeAppsView(accent: Color, host_rev: u64) {
+pub fn ComposeAppsView(host_rev: u64) {
     let _ = host_rev;
     let store = remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
     let rev_state = rememberMutableStateOf(|| 0u64);
@@ -2308,8 +2309,8 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
             horizontal_alignment: HorizontalAlignment::Start,
         },
         move || {
-            crate::tasks::TaskLauncher(accent, crate::tasks::view_revision());
-            crate::interactive::Launcher(accent, crate::interactive::revision());
+            crate::tasks::TaskLauncher(crate::tasks::view_revision());
+            crate::interactive::Launcher(crate::interactive::revision());
             let tabs_row = tabs.clone();
             let active_row = active_name.clone();
             let store_reset = Rc::clone(&store);
@@ -2332,7 +2333,7 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
                             for app_name in t2.iter().take(10) {
                                 let is_cur = *app_name == a2;
                                 let target = app_name.clone();
-                                DeChip(app_name.clone(), is_cur, accent, move || {
+                                ToggleButton(format!("compose:{app_name}"), app_name.clone(), is_cur, move || {
                                     let _ = select_app(&target);
                                     rev_state.set(rev_state.get().wrapping_add(1));
                                 });
@@ -2340,16 +2341,11 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
                         },
                     );
                     let sr = Rc::clone(&store_reset);
-                    DeBtn(
-                        String::from("Reset State"),
-                        Color::from_rgb_u8(30, 41, 59),
-                        Color::from_rgb_u8(226, 232, 240),
-                        move || {
-                            sr.borrow_mut().revision = 0;
-                            rev_state.set(rev_state.get().wrapping_add(1));
-                            NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                        },
-                    );
+                    PushButton("compose:reset".into(), "Reset State".into(), ButtonKind::Normal, true, move || {
+                        sr.borrow_mut().revision = 0;
+                        rev_state.set(rev_state.get().wrapping_add(1));
+                        NEEDS_RECOMPOSE.store(true, Ordering::Release);
+                    });
                 },
             );
 
@@ -2393,16 +2389,16 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
                         Box(
                             Modifier::empty()
                                 .fill_max_width()
-                                .background(color_rgba(127, 29, 29, 0.92))
-                                .rounded_corners(8.0)
-                                .border(1.0, Color::from_rgb_u8(248, 113, 113), RoundedCornerShape::uniform(8.0))
-                                .padding(10.0),
+                                .background(palette().panel)
+                                .rounded_corners(radius::ROW)
+                                .border(1.0, palette().red, RoundedCornerShape::uniform(radius::ROW))
+                                .padding(space::M),
                             BoxSpec::default(),
                             move || {
                                 Text(
-                                    format!("ComposeApp error: {err}"),
+                                    format!("The program failed: {err}"),
                                     Modifier::empty(),
-                                    de_txt(Color::from_rgb_u8(254, 226, 226), 12.5),
+                                    text(palette().red, size::BODY),
                                 );
                             },
                         );

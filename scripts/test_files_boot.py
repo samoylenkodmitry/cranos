@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Use the Files window with the pointer and the keyboard: places, history, preview and search."""
+import argparse
+import json
+from pathlib import Path
+import tempfile
+import time
+from urllib.parse import quote
+
+from cranos_ctl import CranosClient
+from make_usb_image import build_image
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+NOTE = "The quick brown walrus reads the boot order.\n"
+
+
+def exercise(port, capture):
+    client = CranosClient("127.0.0.1", port)
+    d = Desktop(client, capture)
+
+    def shown():
+        return {c["tag"]: c for c in d.controls() if c["tag"].startswith("files:")}
+
+    def names():
+        return sorted(tag.split(":", 2)[2] for tag in shown() if tag.startswith("files:item:"))
+
+    def folders():
+        rows = [c for tag, c in shown().items() if tag.startswith("files:path:")]
+        return [c["label"] for c in sorted(rows, key=lambda c: c["x"])]
+
+    def wait(check, message, timeout=20):
+        end = time.monotonic() + timeout
+        while not (value := check()):
+            assert time.monotonic() < end, (message, folders(), names())
+            time.sleep(0.1)
+        return value
+
+    def open_row(name):
+        point = d.center(d.control(tag=f"files:item:{name}", clickable=True))
+        for _ in range(2):
+            d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1]))
+
+    def key(code):
+        d.post("/input", dict(type="key", code=code))
+
+    # The boot volume, two folders down, then back and forward through the history.
+    d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=940, h=560))
+    d.press(tag="files:place:esp0")
+    wait(lambda: "EFI" in names(), "no boot volume")
+    d.screen("files-root")
+    open_row("EFI")
+    wait(lambda: folders() == ["Boot Volume", "EFI"], "the folder does not open")
+    root = [name for name in names()]
+    d.press(tag="files:back")
+    wait(lambda: folders() == ["Boot Volume"], "back does not leave the folder")
+    d.press(tag="files:forward")
+    wait(lambda: folders() == ["Boot Volume", "EFI"] and names() == root, "forward does not return")
+    d.press(tag="files:up")
+    wait(lambda: folders() == ["Boot Volume"], "up does not reach the disk")
+    print("PASS A double click opens a folder, and the history goes both ways", flush=True)
+
+    # One click selects a file and shows its text. The arrow keys move the selection.
+    open_row("EFI")
+    wait(lambda: folders() == ["Boot Volume", "EFI"], "the folder does not open")
+    open_row(next(name for name in names() if name.lower() == "cranos"))
+    wait(lambda: "NOTE.TXT" in names(), "the folder of CranOS does not open")
+    place = folders()
+    path = "/esp0/" + "/".join(place[1:]) + "/NOTE.TXT"
+    d.press(tag="files:item:NOTE.TXT")
+    wait(lambda: "files:open" in shown() and any("walrus" in c["label"] for c in d.controls()), "no preview")
+    d.screen("files-preview")
+    rows = {tag: c["selected"] for tag, c in shown().items() if tag.startswith("files:item:")}
+    assert [tag for tag, selected in rows.items() if selected] == ["files:item:NOTE.TXT"], rows
+    key("Up")
+    wait(lambda: not shown()["files:item:NOTE.TXT"]["selected"], "the Up key does not move the selection")
+    key("Down")
+    wait(lambda: shown()["files:item:NOTE.TXT"]["selected"], "the Down key does not return")
+    assert d.get("/desktop")["focused"].lower() == "files", d.get("/desktop")
+    key("Enter")
+    wait(lambda: "files:list" in shown() and "files:item:NOTE.TXT" not in shown(), "the file does not fill the window")
+    d.screen("files-reader")
+    key("Escape")
+    wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not bring the list back")
+    print("PASS A file opens with the keyboard and closes with Escape", flush=True)
+
+    # The app for a kind of file is a choice of the user, and the standard app returns.
+    def default():
+        return d.get("/intents?path=" + quote(path, safe=""))["default"]
+
+    before = default()
+    d.press(tag="files:open-with")
+    d.screen("files-open-with")
+    rows = [c for c in d.controls(clickable=True) if c["tag"].startswith("files:always:")]
+    d.click(d.center(next(c for c in rows if c["label"] == "Code Studio")))
+    wait(lambda: default() == "native:editor", "the choice changed nothing")
+    d.press(tag="files:open-with")
+    d.press(tag="files:default")
+    wait(lambda: default() == before, "the standard app does not return")
+    print("PASS Open With stores a default app and takes it back", flush=True)
+
+    # Without an index the search offers to build one. Then it finds the text of the file.
+    assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
+    d.post("/input", dict(type="key", code="f", ctrl=True))
+    wait(lambda: d.get("/desktop")["active_input"] == "files_search", "Ctrl+F does not start a search")
+    d.post("/input", dict(type="text", text="walrus"))
+    key("Enter")
+    d.press(tag="files:index")
+    wait(lambda: "files:hit:0" in shown(), "no match", timeout=60)
+    d.screen("files-search")
+    d.press(tag="files:hit:0")
+    wait(lambda: "files:hit:0" not in shown(), "the match does not open")
+    key("Escape")
+    wait(lambda: "files:hit:0" in shown(), "Escape does not return to the matches")
+    key("Escape")
+    wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not return to the folder")
+    print("PASS The search builds its index and opens a match", flush=True)
+
+    # Hidden files stay hidden until the menu shows them.
+    d.press(tag="files:more")
+    d.screen("files-menu")
+    d.press(tag="files:hidden")
+    d.press(tag="files:place:ram")
+    wait(lambda: folders() == ["Memory"], "no memory disk")
+    d.press(tag="files:back")
+    wait(lambda: folders() == place, "back does not leave the memory disk")
+    print("PASS Places, menu and history work together", flush=True)
+
+    # The tiled layout puts the windows side by side. The floating layout puts them back.
+    def span(title):
+        found = [c for c in d.controls() if c["window"].startswith(title)]
+        return min(c["x"] for c in found), max(c["x"] + c["w"] for c in found)
+
+    def apart():
+        files, chat = span("Files"), span("AI Chat")
+        return files[1] <= chat[0] or chat[1] <= files[0]
+
+    d.post("/desktop", dict(action="open", app="chat"))
+    wait(lambda: any(c["window"].startswith("AI Chat") for c in d.controls()), "no chat window")
+    before = span("Files"), span("AI Chat")
+    assert not apart(), before
+    d.post("/desktop", dict(action="tile"))
+    wait(apart, "the windows still overlap")
+    d.screen("files-tiled")
+    d.post("/desktop", dict(action="float"))
+    wait(lambda: (span("Files"), span("AI Chat")) == before, "the windows do not return")
+    print("PASS The layout moves the windows", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--efi", type=Path, required=True)
+    parser.add_argument("--capture", type=Path)
+    args = parser.parse_args()
+    if args.capture:
+        args.capture.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        note = tmp / "NOTE.TXT"
+        note.write_text(NOTE)
+        for name, vga in (("wide", "std"), ("narrow", "cirrus")):
+            folder = tmp / name
+            folder.mkdir()
+            # Each run changes its disk.
+            build_image(str(args.efi), str(folder / "esp.img"), None, extra_esp_files=[("NOTE.TXT", str(note))],
+                        net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+            capture = args.capture / name if args.capture else None
+            if capture:
+                capture.mkdir(exist_ok=True)
+            probe(folder, folder / "esp.img", vga=vga, exercise=lambda port: exercise(port, capture))
+
+
+if __name__ == "__main__":
+    main()

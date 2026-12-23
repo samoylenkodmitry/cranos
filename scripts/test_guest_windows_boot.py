@@ -480,6 +480,7 @@ def shared_guest(d):
     group = d.get("/vm/window")["surface_id"]
     twins = start_entry(d, 0)
     wait_windows(d, "three own windows", lambda ws: len(ws) == 3)
+    d.screen("own-windows-over-common")
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
     dock.menu(names()["Alarm"])

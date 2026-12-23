@@ -104,6 +104,7 @@ fn AccentDot(accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
             .content_description(title(accent.as_str()))
             .semantics(move |c| c.selected = Some(selected))
             .size_points(DOT + 6.0, DOT + 6.0)
+            .rounded_corners(radius::PILL)
             .draw_behind(move |scope| {
                 let center = Point::new(DOT * 0.5 + 3.0, DOT * 0.5 + 3.0);
                 scope.draw_circle(Brush::solid(p.outline), center, DOT * 0.5 + 0.75);

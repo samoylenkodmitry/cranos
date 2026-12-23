@@ -15,6 +15,7 @@ use cranos_runtime::file_ops::rules::{self, Access, Hiberfile, Partition};
 use cranos_runtime::file_ops::{self as ops, Ask, Change, Claim, Done, Fault, Place, Progress, Request, Storage, Survey, Volume};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
+use cranos_runtime::time_zone::DateTime;
 use cranos_runtime::app_model::DEFAULT_WIN11_IMAGE_PATH;
 use cranos_runtime::vfs_bridge::{STATUS_EROFS, STATUS_OK};
 
@@ -406,9 +407,9 @@ fn known(vol: &str) -> Option<Survey> {
     WORK.lock().known.iter().find(|known| known.vol == vol)?.survey.clone().ok()
 }
 
-/// Time for the Trash.
+/// Local time for the Trash, as other Linux desktops write it.
 pub fn date() -> String {
-    let now = crate::power::rtc_utc();
+    let now = crate::local_time::now().unwrap_or_else(|| DateTime::from_unix(0));
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", now.year, now.month, now.day, now.hour, now.minute, now.second)
 }
 

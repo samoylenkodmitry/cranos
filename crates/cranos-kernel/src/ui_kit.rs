@@ -59,6 +59,7 @@ fn pointer() -> (f32, f32) {
 }
 
 /// One line of a pop-up menu: its label, whether it is the present value, and its effect.
+#[derive(Clone)]
 pub struct Choice {
     label: String,
     pub on: bool,
@@ -69,26 +70,29 @@ pub fn choice(label: impl Into<String>, on: bool, pick: impl Fn() + 'static) -> 
     Choice { label: label.into(), on, pick: Action::new(pick) }
 }
 
+/// Opens a menu of choices at the pointer.
+pub fn open_choices(shared: &Shared, choices: Vec<Choice>) {
+    let items = choices
+        .into_iter()
+        .enumerate()
+        .map(|(index, c)| {
+            let (pick, shared) = (c.pick, Rc::clone(shared));
+            Command::new(c.label, move || {
+                shared.borrow_mut().desktop.close_popovers();
+                pick.run();
+            })
+            .tag(format!("choice:{index}"))
+            .checked(c.on)
+            .into()
+        })
+        .collect();
+    open_menu(shared, items);
+}
+
 /// Pop-up button with its menu.
 #[allow(non_snake_case)]
 pub fn PopUp(shared: &Shared, tag: &str, name: &str, choices: Vec<Choice>) {
     let value = choices.iter().find(|c| c.on).map_or_else(|| String::from("Choose"), |c| c.label.clone());
     let shared = Rc::clone(shared);
-    PopUpButton(tag.into(), name.into(), value, move || {
-        let items = choices
-            .iter()
-            .enumerate()
-            .map(|(index, c)| {
-                let (pick, shared) = (c.pick.clone(), Rc::clone(&shared));
-                Command::new(c.label.clone(), move || {
-                    shared.borrow_mut().desktop.close_popovers();
-                    pick.run();
-                })
-                .tag(format!("choice:{index}"))
-                .checked(c.on)
-                .into()
-            })
-            .collect();
-        open_menu(&shared, items);
-    });
+    PopUpButton(tag.into(), name.into(), value, move || open_choices(&shared, choices.clone()));
 }

@@ -448,7 +448,7 @@ fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, sh
         .collect();
     let hidden = state.entries.len() - items.len();
     let status = if state.status.is_empty() {
-        let count = if items.len() == 1 { String::from("1 item") } else { format!("{} items", items.len()) };
+        let count = ui_kit::counted(items.len(), "item", "items");
         if hidden > 0 { format!("{count}, {hidden} hidden") } else { count }
     } else {
         state.status.clone()

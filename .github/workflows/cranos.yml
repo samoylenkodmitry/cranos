@@ -360,6 +360,8 @@ jobs:
           xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-window"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_place_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-place"
           (cd "$RUNNER_TEMP" && xvfb-run -a -s "-screen 0 320x200x24" ./x11-place)
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_keyboard_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-keyboard"
+          xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-keyboard"
           cc -Wall -Wextra -Werror "${drm_cflags[@]}" scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/net_retry_test.c -o "$RUNNER_TEMP/net-retry-test"

@@ -7,7 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::net::{self, NetTcpStream};
+use crate::net::{self, AsyncTcpStream};
 use crate::openai::{JsonVal, json_escape_strict, parse_json};
 use crate::tls;
 
@@ -191,20 +191,20 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn http_plain_exchange(
+async fn http_plain_exchange_async(
     ip: [u8; 4],
     port: u16,
     req: &[u8],
     max_bytes: usize,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
-    let mut stream = NetTcpStream::connect(ip, port, timeout_ms)?;
-    stream.write_all(req)?;
+    let mut stream = AsyncTcpStream::connect(ip, port, timeout_ms).await?;
+    stream.write_all_async(req).await?;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     let deadline = crate::cpu::now_nanos() + timeout_ms.saturating_mul(2) * 1_000_000;
     while out.len() < max_bytes && crate::cpu::now_nanos() < deadline {
-        match stream.read(&mut buf, timeout_ms) {
+        match stream.read_async(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
                 let take = n.min(max_bytes - out.len());
@@ -221,22 +221,27 @@ fn http_plain_exchange(
     Ok(out)
 }
 
-/// Performs an HTTP/1.1 GET over plain TCP or verified TLS 1.3, following up to 4 redirects.
-pub fn fetch_url(url: &str, max_bytes: usize, timeout_ms: u64) -> Result<HttpResponse, String> {
+/// Performs a non-blocking HTTP/1.1 GET over plain TCP or verified TLS 1.3, following up to 4 redirects.
+pub async fn fetch_url_async(
+    url: &str,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<HttpResponse, String> {
     let max_raw = max_bytes.clamp(1024, 512 * 1024);
     let mut current = String::from(url.trim());
     for _hop in 0..=4 {
         let pu = parse_url(&current)?;
-        let ip = net::dns_resolve(&pu.host)
+        let ip = net::dns_resolve_async(&pu.host)
+            .await
             .map_err(|e| format!("DNS resolve failed for {}: {}", pu.host, e))?;
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.17 (+https://github.com/samoylenkodmitry/cranos)\r\nAccept: text/html,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             pu.path, pu.host
         );
         let raw = if pu.https {
-            tls::https_exchange(ip, &pu.host, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms)?
+            tls::https_exchange_async(ip, &pu.host, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
         } else {
-            http_plain_exchange(ip, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms)?
+            http_plain_exchange_async(ip, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
         };
         let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             return Err(format!("malformed HTTP response from {}", current));
@@ -298,6 +303,12 @@ pub fn fetch_url(url: &str, max_bytes: usize, timeout_ms: u64) -> Result<HttpRes
         });
     }
     Err(String::from("too many HTTP redirects"))
+}
+
+/// Performs an HTTP/1.1 GET over plain TCP or verified TLS 1.3, following up to 4 redirects.
+#[cfg(feature = "desktop-demo")]
+pub fn fetch_url(url: &str, max_bytes: usize, timeout_ms: u64) -> Result<HttpResponse, String> {
+    net::block_on_net(fetch_url_async(url, max_bytes, timeout_ms))
 }
 
 /// Percent-encodes a query component per RFC 3986.
@@ -632,9 +643,9 @@ fn parse_ddg_url(href: &str) -> String {
     String::from(href)
 }
 
-fn search_ddg(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
-    let resp = fetch_url(&url, 180 * 1024, 6000)?;
+    let resp = fetch_url_async(&url, 180 * 1024, 6000).await?;
     let html = String::from_utf8_lossy(&resp.body);
     let lower = html.to_ascii_lowercase();
     if resp.status == 202
@@ -696,13 +707,13 @@ fn search_ddg(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     Ok(out)
 }
 
-fn search_wikipedia(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     let url = format!(
         "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit={}&format=json&utf8=1",
         url_encode(query),
         limit.clamp(1, 10)
     );
-    let resp = fetch_url(&url, 96 * 1024, 6000)?;
+    let resp = fetch_url_async(&url, 96 * 1024, 6000).await?;
     if resp.status != 200 {
         return Err(format!("Wikipedia HTTP {}", resp.status));
     }
@@ -730,13 +741,13 @@ fn search_wikipedia(query: &str, limit: usize) -> Result<Vec<SearchResult>, Stri
     Ok(out)
 }
 
-fn search_github_repos(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+async fn search_github_repos_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     let url = format!(
         "https://api.github.com/search/repositories?q={}&per_page={}",
         url_encode(query),
         limit.clamp(1, 10)
     );
-    let resp = fetch_url(&url, 128 * 1024, 6000)?;
+    let resp = fetch_url_async(&url, 128 * 1024, 6000).await?;
     if resp.status != 200 {
         return Err(format!("GitHub API HTTP {}", resp.status));
     }
@@ -764,13 +775,17 @@ fn search_github_repos(query: &str, limit: usize) -> Result<Vec<SearchResult>, S
     Ok(out)
 }
 
-fn search_searxng(base: &str, query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+async fn search_searxng_async(
+    base: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchResult>, String> {
     let url = format!(
         "{}/search?q={}&format=json",
         base.trim_end_matches('/'),
         url_encode(query)
     );
-    let resp = fetch_url(&url, 160 * 1024, 6000)?;
+    let resp = fetch_url_async(&url, 160 * 1024, 6000).await?;
     if resp.status != 200 {
         return Err(format!("SearXNG HTTP {}", resp.status));
     }
@@ -797,41 +812,41 @@ fn search_searxng(base: &str, query: &str, limit: usize) -> Result<Vec<SearchRes
     Ok(out)
 }
 
-/// Runs a live bare-metal web search over verified TLS 1.3 (or configured LAN SearXNG).
+/// Runs a non-blocking live bare-metal web search over verified TLS 1.3 (or configured LAN SearXNG).
 /// `engine` accepts `"auto"`, `"searxng"`, `"ddg"`, `"wikipedia"`, or `"github"`.
-pub fn web_search(
-    query: &str,
+pub async fn web_search_async(
+    query: String,
     limit: usize,
-    engine: Option<&str>,
+    engine: Option<String>,
 ) -> Result<(Vec<SearchResult>, String), String> {
     let q = query.trim();
     if q.is_empty() {
         return Err(String::from("empty search query"));
     }
     let lim = limit.clamp(1, 10);
-    match engine.unwrap_or("auto").to_ascii_lowercase().as_str() {
+    match engine.as_deref().unwrap_or("auto").to_ascii_lowercase().as_str() {
         "searxng" => {
             let base = searxng_url().ok_or_else(|| String::from("no SearXNG URL configured"))?;
-            let r = search_searxng(&base, q, lim)?;
+            let r = search_searxng_async(&base, q, lim).await?;
             Ok((r, String::from("searxng")))
         }
-        "ddg" | "duckduckgo" => Ok((search_ddg(q, lim)?, String::from("ddg"))),
-        "wiki" | "wikipedia" => Ok((search_wikipedia(q, lim)?, String::from("wikipedia"))),
-        "gh" | "github" => Ok((search_github_repos(q, lim)?, String::from("github"))),
+        "ddg" | "duckduckgo" => Ok((search_ddg_async(q, lim).await?, String::from("ddg"))),
+        "wiki" | "wikipedia" => Ok((search_wikipedia_async(q, lim).await?, String::from("wikipedia"))),
+        "gh" | "github" => Ok((search_github_repos_async(q, lim).await?, String::from("github"))),
         _ => {
             if let Some(base) = searxng_url()
-                && let Ok(r) = search_searxng(&base, q, lim)
+                && let Ok(r) = search_searxng_async(&base, q, lim).await
                 && !r.is_empty()
             {
                 return Ok((r, String::from("searxng")));
             }
             let mut note = String::new();
-            match search_ddg(q, lim) {
+            match search_ddg_async(q, lim).await {
                 Ok(r) if !r.is_empty() => return Ok((r, String::from("ddg"))),
                 Ok(_) => note.push_str("ddg=0; "),
                 Err(e) => note.push_str(&format!("ddg={}; ", e)),
             }
-            match search_wikipedia(q, lim) {
+            match search_wikipedia_async(q, lim).await {
                 Ok(r) => Ok((r, format!("{}wikipedia", note))),
                 Err(e) => Err(format!("{}wikipedia={}", note, e)),
             }
@@ -839,10 +854,26 @@ pub fn web_search(
     }
 }
 
-/// Fetches `url` and extracts clean Markdown (for HTML) or bounded UTF-8 text.
-pub fn web_fetch_markdown(url: &str, max_chars: usize) -> Result<(u16, String, String), String> {
+/// Runs a live bare-metal web search synchronously for non-interactive callers.
+pub fn web_search(
+    query: &str,
+    limit: usize,
+    engine: Option<&str>,
+) -> Result<(Vec<SearchResult>, String), String> {
+    net::block_on_net(web_search_async(
+        String::from(query),
+        limit,
+        engine.map(String::from),
+    ))
+}
+
+/// Fetches `url` non-blockingly and extracts clean Markdown (for HTML) or bounded UTF-8 text.
+pub async fn web_fetch_markdown_async(
+    url: String,
+    max_chars: usize,
+) -> Result<(u16, String, String), String> {
     let lim = max_chars.clamp(256, 32_768);
-    let resp = fetch_url(url, (lim * 8).clamp(32 * 1024, 384 * 1024), 7000)?;
+    let resp = fetch_url_async(&url, (lim * 8).clamp(32 * 1024, 384 * 1024), 7000).await?;
     let raw_text = String::from_utf8_lossy(&resp.body);
     let is_html = resp.content_type.to_ascii_lowercase().contains("html")
         || raw_text.trim_start().starts_with("<!")
@@ -853,6 +884,11 @@ pub fn web_fetch_markdown(url: &str, max_chars: usize) -> Result<(u16, String, S
         raw_text.chars().take(lim).collect()
     };
     Ok((resp.status, resp.final_url, body))
+}
+
+/// Fetches `url` synchronously and extracts clean Markdown (for HTML) or bounded UTF-8 text.
+pub fn web_fetch_markdown(url: &str, max_chars: usize) -> Result<(u16, String, String), String> {
+    net::block_on_net(web_fetch_markdown_async(String::from(url), max_chars))
 }
 
 /// Formats search results concisely for LLM tool output.

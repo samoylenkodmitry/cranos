@@ -3,13 +3,40 @@
 #include <assert.h>
 #define STORAGE_ROOT "parts"
 #define main service_main
+#include <fcntl.h>
+#include <sys/types.h>
+/* The test does not run as root, so it notes the new owner of an entry. */
+static int note_owner(int dir, const char *name, uid_t uid, gid_t gid, int flags);
+#define fchownat note_owner
 #include "storage_svc.c"
+#undef fchownat
 #undef main
 
 #define HOME "/vol0/homes/app"
 #define BASE ((uint32_t)strlen(HOME))
 
 static uint8_t buf[VFS_BUF_BYTES];
+
+static struct { int calls, error; ino_t entry; uid_t uid; gid_t gid; } owned;
+static int note_owner(int dir, const char *name, uid_t uid, gid_t gid, int flags) {
+    struct stat st;
+    assert(flags == AT_SYMLINK_NOFOLLOW && fstatat(dir, name, &st, flags) == 0);
+    owned.calls++;
+    owned.entry = st.st_ino;
+    owned.uid = uid;
+    owned.gid = gid;
+    errno = owned.error;
+    return owned.error ? -1 : 0;
+}
+
+/* True when the last request gave `path` the owner of `folder`, and nothing else. */
+static int took_owner(const char *path, const char *folder) {
+    struct stat entry, from;
+    assert(lstat(path, &entry) == 0 && stat(folder, &from) == 0);
+    int ok = owned.calls == 1 && owned.entry == entry.st_ino && owned.uid == from.st_uid && owned.gid == from.st_gid;
+    owned.calls = 0;
+    return ok;
+}
 
 static int send(uint16_t op, uint32_t base, const char *path, const void *data, size_t len, uint32_t arg1) {
     size_t plen = strlen(path);
@@ -76,6 +103,18 @@ int main(void) {
     assert(send(OP_FALLOCATE, BASE, HOME "/a/f", "\10\0\0\0\0\0\0\0", 8, 0) == 0);
     assert(renames(HOME "/a/f", BASE, HOME "/g", BASE) == 0 && guest(OP_TRUNCATE, HOME "/g") == 0);
     assert(guest(OP_READ, HOME "/g") == 0 && reply_is(""));
+
+    /* A new entry gets the owner of its folder. An existing file keeps its own. */
+    owned.calls = 0;
+    assert(guest(OP_CREATE, HOME "/a/mine") == 0 && took_owner("parts" HOME "/a/mine", "parts" HOME "/a"));
+    assert(guest(OP_MKDIR, HOME "/a/dir") == 0 && took_owner("parts" HOME "/a/dir", "parts" HOME "/a"));
+    assert(guest_with(OP_SYMLINK, HOME "/a/link", "mine") == 0 && took_owner("parts" HOME "/a/link", "parts" HOME "/a"));
+    assert(host(OP_CREATE, "/vol0/top") == 0 && took_owner("parts/vol0/top", "parts/vol0"));
+    assert(guest(OP_CREATE, HOME "/a/mine") == 0 && host(OP_CREATE, "/vol0/top") == 0 && owned.calls == 0);
+    assert(guest(OP_MKDIR, HOME "/a/dir") < 0 && guest(OP_CREATE, HOME "/none/f") < 0 && owned.calls == 0);
+    owned.error = EPERM; /* FAT keeps no owner. The file is there all the same. */
+    assert(guest(OP_CREATE, HOME "/a/fat") == 0 && access("parts" HOME "/a/fat", F_OK) == 0);
+    owned.error = 0;
 
     /* Links work through the kernel of the guest: it reads the link and sends the real path. */
     assert(guest_with(OP_SYMLINK, HOME "/in", "a") == 0 && guest(OP_READLINK, HOME "/in") == 0);

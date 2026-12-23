@@ -723,6 +723,7 @@ dependencies = [
  "digest 0.10.7",
  "ed25519-dalek 2.2.0",
  "embedded-io 0.7.1",
+ "embedded-io-async",
  "embedded-tls",
  "getrandom 0.4.4",
  "libm",

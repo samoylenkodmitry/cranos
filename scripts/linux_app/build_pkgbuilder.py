@@ -156,6 +156,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
             "basename", "sh", "rmdir", "touch", "xargs", "date", "id", "whoami",
             "glib-compile-schemas", "gdk-pixbuf-query-loaders", "update-mime-database", "unshare",
+            # Draws the pictures of the programs for the dock.
+            "rsvg-convert",
         ):
             p = Path("/usr/bin") / prog
             if p.is_file():
@@ -209,7 +211,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         lib64_link = tree / "usr/lib64"
         if not lib64_link.exists() and not lib64_link.is_symlink():
             lib64_link.symlink_to("lib")
-        for script in ("arch_pkg.py", "aur.py", "image_packages.py", "build.py", "fonts.conf", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
+        for script in ("arch_pkg.py", "aur.py", "image_packages.py", "program_icon.py", "build.py", "fonts.conf",
+                       "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
             src = HERE / script
             if src.is_file():
                 img.put(src, script)

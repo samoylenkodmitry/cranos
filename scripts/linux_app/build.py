@@ -222,8 +222,7 @@ class Image:
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
         for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
             self.put(font)
-        self.write("etc/fonts/fonts.conf",
-                   "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
+        self.put(HERE / "fonts.conf", "etc/fonts/fonts.conf")
 
     def _install_xkbcomp(self, build, host_bin_dir: Path = Path("/usr/bin")):
         real_xkbcomp = resolve_real_xkbcomp(host_bin_dir)

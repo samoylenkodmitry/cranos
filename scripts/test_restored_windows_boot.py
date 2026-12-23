@@ -31,38 +31,42 @@ def titles(d):
     return Counter(w["title"] for w in windows(d).values())
 
 
-def snapshot(d, session, close):
-    """Save the program. The desktop sends this request too when a person closes a program."""
-    reply = d.post("/vm/snapshot/app", {"surface_id": session, "exit": close})
-    assert reply["ok"], reply
-
-
 def press(d, code):
     d.post("/input", {"type": "key", "code": code})
 
 
-def comes_back(d, entry, count, prepare=lambda: None):
+def comes_back(d, entry, count, prepare=None):
     session = start_entry(d, entry)
-    wait_windows(d, "the windows", lambda ws: len(ws) == (1 if entry else count))
-    prepare()
+    if prepare:
+        wait_windows(d, "the first window", lambda ws: len(ws) == 1)
+        press(d, prepare)
     wait_windows(d, "all windows", lambda ws: len(ws) == count)
+    # The counted key shows later that the program did not start fresh.
+    fresh = titles(d)
+    press(d, "a")
+    wait_windows(d, "a key", lambda ws: titles(d) != fresh)
+    time.sleep(1)
     before, ids = titles(d), set(windows(d))
-    snapshot(d, session, False)
+    reply = d.post("/vm/snapshot/app", {"surface_id": session, "exit": False})
+    assert reply["ok"], reply
     # The program stops for the copy and goes on. No event tells the end of this.
     time.sleep(3)
     assert set(windows(d)) == ids, ("a copy of an open program", titles(d))
     for _ in range(2):
-        snapshot(d, session, True)
+        d.client.delete("/vm/snapshots")
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
         wait_windows(d, "the end", lambda ws: not ws)
-        wait_released(d)
+        end = time.monotonic() + 20
+        while not d.get("/vm/snapshots")["snapshots"]:
+            assert time.monotonic() < end, "the close saves no memory"
+            time.sleep(0.1)
         session = start_entry(d, entry)
         wait_windows(d, "the windows from the saved memory", lambda ws: len(ws) >= count)
-        # A second window for the same program would come with the second signal.
+        # A second window for the same one would come with the second signal.
         time.sleep(3)
         assert titles(d) == before, ("windows after the restore", before, titles(d))
-    # The windows work. The first press goes to the window with the focus.
     press(d, "a")
-    wait_windows(d, "a key", lambda ws: titles(d) != before and len(ws) == count)
+    wait_windows(d, "a key after the restore", lambda ws: titles(d) != before and len(ws) == count)
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
     wait_windows(d, "the end", lambda ws: not ws)
     wait_released(d)
@@ -101,7 +105,7 @@ def main():
             d = Desktop(CranosClient("127.0.0.1", port), args.capture)
             comes_back(d, 0, 3)
             print("PASS three windows stay three after a copy and two restores", flush=True)
-            comes_back(d, 1, 2, lambda: press(d, "d"))
+            comes_back(d, 1, 2, "d")
             print("PASS a window and its dialog come back once", flush=True)
 
         probe(tmp, esp, model_disk=disk, exercise=run)

@@ -300,7 +300,9 @@ if [[ -n $vfs_base ]]; then
     home_owned=(/tmp/home/Host /tmp/home/{.config,config}{,/gtk-3.0})
     mkdir -p "${home_owned[@]}"
     if [[ ${CRANOS_VFS_RO:-0} == 1 && -d /cranos ]]; then
-        ln -sfn /cranos /tmp/home/Host/CranOS
+        if [[ ! -e /tmp/home/Host/CranOS && ! -L /tmp/home/Host/CranOS ]]; then
+            ln -s /cranos /tmp/home/Host/CranOS
+        fi
         host_bookmarks+=("file:///cranos CranOS Host")
     fi
     if [[ -n ${CRANOS_MOUNTS:-} ]]; then
@@ -309,7 +311,9 @@ if [[ -n $vfs_base ]]; then
             [[ -n $spec ]] || continue
             alias="${spec%%:*}"
             [[ -d "/host/$alias" ]] || continue
-            ln -sfn "/host/$alias" "/tmp/home/Host/$alias"
+            if [[ ! -e "/tmp/home/Host/$alias" && ! -L "/tmp/home/Host/$alias" ]]; then
+                ln -s "/host/$alias" "/tmp/home/Host/$alias"
+            fi
             host_bookmarks+=("file:///host/$alias Host: $alias")
         done
     fi

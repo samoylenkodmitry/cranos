@@ -1282,7 +1282,46 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
         },
     );
     let state = &props.installer;
-    if !state.status.is_empty() {
+    if let Some(notice) = &state.builder_notice {
+        let (notice, sh) = (notice.clone(), Rc::clone(shared));
+        Group(move || {
+            let rows = Rows::default();
+            rows.note(notice.clone());
+            let sh2 = Rc::clone(&sh);
+            rows.row("Package builder", "Unavailable on this device", move || {
+                PushButton(
+                    "installer:rescan".into(),
+                    "Rescan".into(),
+                    ButtonKind::Normal,
+                    true,
+                    act(&sh2, UiAction::InstallerRescan),
+                );
+            });
+        });
+    }
+    if let Some(active) = &state.active_install {
+        let (active, sh) = (active.clone(), Rc::clone(shared));
+        Group(move || {
+            let rows = Rows::default();
+            let cancel_label = match active.stage {
+                cranos_runtime::installer::InstallStage::Publishing => "Finishing",
+                cranos_runtime::installer::InstallStage::Cancelling => "Cancelling",
+                _ => "Cancel",
+            };
+            let job_id = active.job_id;
+            let can_cancel = active.can_cancel;
+            let sh2 = Rc::clone(&sh);
+            rows.row("Installing", &active.description, move || {
+                PushButton(
+                    "installer:cancel".into(),
+                    cancel_label.into(),
+                    ButtonKind::Normal,
+                    can_cancel,
+                    act(&sh2, UiAction::InstallerCancel(job_id)),
+                );
+            });
+        });
+    } else if !state.status.is_empty() {
         Note(state.status.clone(), palette().label);
     }
     if let Some(error) = &state.error {
@@ -1385,14 +1424,28 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
                 rows.switch(&format!("installer:option:{key}"), name, detail, on, act(&sh, UiAction::InstallerToggleOption(key)));
             }
         }
-        let (sh2, busy, joins) = (Rc::clone(&sh), state.installing.is_some(), joined.is_some());
+        if let Some(reason) = &state.install_block_reason {
+            rows.note(reason.clone());
+        }
+        let (sh2, busy, joins, blocked) = (
+            Rc::clone(&sh),
+            state.installing.is_some(),
+            joined.is_some(),
+            state.install_block_reason.is_some(),
+        );
         rows.row("", "", move || {
             let label = match (busy, joins) {
                 (true, _) => "Installing",
                 (false, true) => "Install Into Container",
                 (false, false) => "Install",
             };
-            PushButton("installer:install".into(), label.into(), ButtonKind::Primary, !busy, act(&sh2, UiAction::InstallerInstall));
+            PushButton(
+                "installer:install".into(),
+                label.into(),
+                ButtonKind::Primary,
+                !busy && !blocked,
+                act(&sh2, UiAction::InstallerInstall),
+            );
         });
     });
 }

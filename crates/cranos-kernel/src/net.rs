@@ -1098,6 +1098,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppInstallCancel {
+        conn_idx: usize,
+        payload: String,
+    },
     DisplaySetMode {
         conn_idx: usize,
         payload: String,
@@ -3108,6 +3112,16 @@ impl NetStack {
         } else if method == "GET" && path_base == "/apps/install/status" {
             let body = crate::app_installer::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/install/rescan" {
+            crate::app_installer::rescan_builder();
+            let body = crate::app_installer::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/install/cancel" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "POST" && path_base == "/apps/install" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::AppInstall {

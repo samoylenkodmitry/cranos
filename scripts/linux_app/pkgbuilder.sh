@@ -182,8 +182,12 @@ AUR=()
 while read -r name source _; do
     if [[ $source == aur ]]; then AUR+=("$name"); else OFFICIAL+=("$name"); fi
 done <"$PACKAGES"
+if [[ ${#OFFICIAL[@]} != 0 ]]; then
+    serial_log "downloading ${#OFFICIAL[@]} official package(s)..."
+fi
 run_pacman -Sy --needed "${OFFICIAL[@]}"
 if [[ ${#AUR[@]} != 0 ]]; then
+    serial_log "building ${#AUR[@]} AUR package(s)..."
     # A build needs the headers that the image leaves out.
     sed '/^NoExtract/s, usr/include/\*,,' "$PACMAN_CONF" >/tmp/pacman-build.conf
     if ! python3 -B /mnt/aur.py --work /tmp/aur --config /tmp/pacman-build.conf --cache "$PKGCACHE" \

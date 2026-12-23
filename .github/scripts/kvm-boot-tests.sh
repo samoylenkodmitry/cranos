@@ -34,6 +34,7 @@ timed() { TMPDIR=/dev/shm boot "$@"; }
 desktop() {
   boot settings "${efi[@]}" --capture "$tmp/settings"
   boot local_time "${efi[@]}" --capture "$tmp/local-time"
+  boot installer_readiness "${efi[@]}"
 }
 
 devices() {

@@ -146,6 +146,8 @@ pub enum UiAction {
     ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
     /// See [`crate::session_end::quit`].
     QuitGuest(u64),
+    /// Quits a guest and starts this entry of the catalog fresh.
+    RelaunchGuest(u64, usize),
     SelectGuest(u64, u64),
     WinMinimize(AppId),
     WinMaximize(AppId),

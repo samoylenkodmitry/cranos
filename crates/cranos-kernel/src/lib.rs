@@ -5825,6 +5825,7 @@ fn kernel_main(
                     s.actions.push(next);
                     s.notify();
                 }
+                UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close(id);

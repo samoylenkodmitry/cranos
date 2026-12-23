@@ -745,7 +745,12 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
     if let Some(app) = info.app_index {
         let edit = act(shared, UiAction::OpenContainerEditor(Some(app)));
         items.push(Command::new("Folders and Settings…", edit).tag("menu:container-settings").into());
-        let relaunch = act(shared, UiAction::StartGuest(Some(app), !info.saved));
+        let relaunch = if info.saved {
+            UiAction::RelaunchGuest(surface, app)
+        } else {
+            UiAction::StartGuest(Some(app), true)
+        };
+        let relaunch = act(shared, relaunch);
         items.push(Command::new("Relaunch App", relaunch).tag("menu:relaunch").into());
     }
     if crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled() {

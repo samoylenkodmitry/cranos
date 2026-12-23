@@ -5549,7 +5549,7 @@ pub async fn run_installed_with_handoff(
             let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await;
         }
     }
-    let container_key = cranos_runtime::system_config::container_key(target);
+    let app_key = crate::session_end::memory_name(target);
     let mut home_folder = None;
     let mut home_number = None;
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
@@ -5565,8 +5565,7 @@ pub async fn run_installed_with_handoff(
         };
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
-        let slot = cranos_runtime::vm_snapshot::app_slot(&container_key, Some(&folder.path));
-        home_number = Some(crate::home_mark::start(&slot, &folder, &target.label).await);
+        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5681,11 +5680,7 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
-    let app_key = cranos_runtime::vm_snapshot::app_slot(
-        &container_key,
-        home_folder.as_ref().map(|folder| folder.path.as_str()),
-    );
-    let _copy = crate::session_end::CopyOf::new(id.surface, &app_key);
+    let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
     let mut opened_blk_ro = if direct_gpu_hw.is_none() {
         crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
     } else {

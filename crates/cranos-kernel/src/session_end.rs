@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
     Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
 };
@@ -23,8 +24,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
-/// The programs that a person quits, with the numbers of their surfaces.
-static QUITS: SpinMutex<Vec<(u64, SessionEnd)>> = SpinMutex::new(Vec::new());
+static QUITS: SpinMutex<Vec<Quit>> = SpinMutex::new(Vec::new());
 /// The surfaces of the programs that start fresh the next time.
 static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
@@ -70,27 +70,66 @@ pub fn panels() -> Vec<(u64, View)> {
     let now = now_nanos();
     let session = STATE.lock().view(now).map(|view| (SESSION, view));
     let quits = QUITS.lock();
-    let quits = quits.iter().filter_map(|(id, end)| Some((*id, end.view(now)?)));
+    let quits = quits.iter().filter_map(|quit| Some((quit.surface, quit.end.view(now)?)));
     session.into_iter().chain(quits).collect()
 }
 
-/// Ends one program in the ordinary way. It can show a question and stay. CranOS deletes the copy of
-/// its memory, so the next start is fresh.
-pub fn quit(guest: Binding) {
-    let id = guest.surface;
+/// A program that a person quits.
+struct Quit {
+    surface: u64,
+    end: SessionEnd,
+    /// The entry of the catalog that starts after the end.
+    relaunch: Option<usize>,
+}
+
+/// Ends one program in the ordinary way. It can show a question and stay. CranOS deletes its kept
+/// memory, so the next start is fresh.
+pub fn quit(surface: u64) {
+    end_program(surface, None);
+}
+
+/// Quits a program. Then it starts again. See [`start_fresh`].
+pub fn relaunch(surface: u64, app: usize) {
+    end_program(surface, Some(app));
+}
+
+fn end_program(surface: u64, relaunch: Option<usize>) {
     // The end of the session already asks each program.
     if is_active() {
         return;
     }
     let mut quits = QUITS.lock();
-    if quits.iter().any(|(quit, _)| *quit == id) {
+    if let Some(quit) = quits.iter_mut().find(|quit| quit.surface == surface) {
+        quit.relaunch = relaunch;
         return;
     }
     let mut end = SessionEnd::new();
     if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
-        quits.push((id, end));
-        FRESH.lock().push(id);
+        quits.push(Quit { surface, end, relaunch });
+        FRESH.lock().push(surface);
     }
+}
+
+/// Starts a program that does not run without its kept memory. Returns the answer of
+/// [`tools::start_guest`].
+pub fn start_fresh(app: usize) -> String {
+    if let Some(entry) = live_window::catalog().get(app) {
+        forget_memory(&memory_name(entry));
+    }
+    tools::start_guest(Some(app), false)
+}
+
+/// The name of the kept memory of a program.
+pub fn memory_name(entry: &Entry) -> String {
+    use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
+    let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
+    let home = home.and_then(|path| path.service_path()).map(|(volume, path)| format!("/{volume}{path}"));
+    app_slot(&container_key(entry), home.as_deref())
+}
+
+fn forget_memory(name: &str) {
+    let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
+    let _ = crate::vm_snapshot_store::delete_slot(name);
 }
 
 pub fn poll_quits() {
@@ -98,24 +137,32 @@ pub fn poll_quits() {
         return;
     }
     let running = programs();
-    let mut steps = Vec::new();
-    QUITS.lock().retain_mut(|(id, end)| {
-        let mut program: Vec<Program> = running.iter().filter(|p| p.id == *id).cloned().collect();
+    let (mut steps, mut starts) = (Vec::new(), Vec::new());
+    QUITS.lock().retain_mut(|quit| {
+        let mut program: Vec<Program> = running.iter().filter(|p| p.id == quit.surface).cloned().collect();
         for program in &mut program {
             if let Way::Snapshot { kept } = &mut program.way {
                 *kept = false;
             }
         }
-        let mut next = end.update(now_nanos(), program, Disks::Clean);
+        let mut next = quit.end.update(now_nanos(), program, Disks::Clean);
         let ended = next.contains(&Step::Finish(Goal::Quit));
         next.retain(|step| *step != Step::Finish(Goal::Quit));
         steps.extend(next);
-        if !ended && !end.is_active() {
-            stays(*id);
+        if ended {
+            starts.extend(quit.relaunch);
+        } else if !quit.end.is_active() {
+            stays(quit.surface);
         }
-        !ended && end.is_active()
+        !ended && quit.end.is_active()
     });
     run(steps);
+    for app in starts {
+        let answer = start_fresh(app);
+        if let Some(why) = answer.strip_prefix("error:") {
+            zygote_bridge::set_notice(why.trim().into());
+        }
+    }
 }
 
 /// The program goes on, so a later close can keep its memory again.
@@ -123,19 +170,19 @@ fn stays(id: u64) {
     FRESH.lock().retain(|fresh| *fresh != id);
 }
 
-/// Deletes the copy of a program at its end when the person has quit it.
-pub struct CopyOf {
+/// Deletes the kept memory of a program at its end when the person has quit it.
+pub struct KeptMemory {
     surface: u64,
-    slot: String,
+    name: String,
 }
 
-impl CopyOf {
-    pub fn new(surface: u64, slot: &str) -> Self {
-        Self { surface, slot: slot.into() }
+impl KeptMemory {
+    pub fn new(surface: u64, name: &str) -> Self {
+        Self { surface, name: name.into() }
     }
 }
 
-impl Drop for CopyOf {
+impl Drop for KeptMemory {
     fn drop(&mut self) {
         let mut fresh = FRESH.lock();
         let count = fresh.len();
@@ -144,8 +191,7 @@ impl Drop for CopyOf {
             return;
         }
         drop(fresh);
-        let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{}", self.slot));
-        let _ = crate::vm_snapshot_store::delete_slot(&self.slot);
+        forget_memory(&self.name);
     }
 }
 
@@ -157,8 +203,8 @@ pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
     }
     state.request(goal, origin, now)?;
     ACTIVE.store(true, Ordering::Release);
-    for (id, _) in core::mem::take(&mut *QUITS.lock()) {
-        stays(id);
+    for quit in core::mem::take(&mut *QUITS.lock()) {
+        stays(quit.surface);
     }
     crate::kprintln!("[session] {} for {origin:?}", goal.verb());
     Ok(())
@@ -167,7 +213,7 @@ pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
 /// `panel`: a number from [`panels`].
 pub fn cancel(panel: u64) {
     if panel != SESSION {
-        QUITS.lock().retain(|(id, _)| *id != panel);
+        QUITS.lock().retain(|quit| quit.surface != panel);
         stays(panel);
         return;
     }
@@ -179,8 +225,8 @@ pub fn cancel(panel: u64) {
 pub fn anyway(panel: u64) {
     if panel == SESSION {
         STATE.lock().anyway(now_nanos());
-    } else if let Some((_, end)) = QUITS.lock().iter_mut().find(|(id, _)| *id == panel) {
-        end.anyway(now_nanos());
+    } else if let Some(quit) = QUITS.lock().iter_mut().find(|quit| quit.surface == panel) {
+        quit.end.anyway(now_nanos());
     }
 }
 

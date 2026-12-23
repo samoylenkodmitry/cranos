@@ -492,7 +492,7 @@ fn force_quit_needs_a_click() {
     hangs.begin(Goal::Quit, Origin::Person);
     hangs.wait(10, 1);
     assert!(hangs.view().lines[0].contains("does not answer"));
-    hangs.end.anyway();
+    hangs.end.anyway(hangs.now);
     assert_eq!(hangs.wait(1, 1), [Step::Stop(1)]);
 }
 

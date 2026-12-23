@@ -3363,7 +3363,7 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
                 crate::zygote_bridge::set_notice(alloc::format!("{label} still saves its files."));
             }
             Step::Quit => {
-                crate::session_end::quit(id);
+                crate::session_end::quit(id.surface);
                 stay.push(id.surface);
             }
             Step::Wait => {}
@@ -3408,7 +3408,7 @@ fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
         // A build, or a program without any work yet.
         crate::tools::close_guest(id.instance, app);
     } else if !closes(id) {
-        crate::session_end::quit(id);
+        crate::session_end::quit(surface);
         return false;
     }
     true

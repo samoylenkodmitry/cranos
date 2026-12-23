@@ -3382,6 +3382,7 @@ fn start_guest_inner(
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
+    stop_template_work();
     if temporary {
         target.home = None;
         target.home_dir = None;

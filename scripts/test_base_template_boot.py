@@ -125,11 +125,22 @@ def compile_v1_snap_wait(out_bin: Path, tmp: Path) -> None:
         "    (void)wait_socket; (void)run_wait_socket;\n",
         1,
     )
+    src_v1 = src_v1.replace(
+        '    if (access("/mnt/cranos_init", X_OK) == 0 && access("/mnt/etc/cran-init-v1", F_OK) == 0) {\n'
+        '        execl("/mnt/cranos_init", "/mnt/cranos_init", prog, (char *)NULL);\n'
+        '        perror("cranos_snap_wait base exec /mnt/cranos_init");\n'
+        '    }\n',
+        "",
+        1,
+    )
     assert "launch_mounts" not in src_v1 and "launch_share_group" not in src_v1, (
         "failed to strip v2 cookie fields for legacy v1 control"
     )
     assert "cran-wait-socket-v1" not in src_v1 and "--wait-socket" not in src_v1, (
         "failed to strip --wait-socket for legacy v1 control"
+    )
+    assert 'access("/mnt/cranos_init"' not in src_v1, (
+        "failed to strip cranos_init exec for legacy v1 control"
     )
     c_path = tmp / "cranos_snap_wait_v1.c"
     c_path.write_text(src_v1, encoding="utf-8")
@@ -206,9 +217,10 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
             v1_bin = temp / "cranos_snap_wait_v1"
             compile_v1_snap_wait(v1_bin, temp)
             img.put(v1_bin, "cranos_snap_wait", overwrite=True)
-            wait_marker = tree / "etc/cran-wait-socket-v1"
-            if wait_marker.exists():
-                wait_marker.unlink()
+            for marker in ("etc/cran-wait-socket-v1", "etc/cran-init-v1", "cranos_init"):
+                mp = tree / marker
+                if mp.exists():
+                    mp.unlink()
 
             write_xcalc_app(
                 tree, "app_v1_plain", "#d0e040", "540x580+10+60",
@@ -216,16 +228,22 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
             )
             write_xcalc_app(
                 tree, "app_v1_mount", "#f0a020", "540x580+10+60",
-                '{\n'
+                'body=$(\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
-                '} > "$HOME/report_v1m.txt"',
+                '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_v1m.txt"',
             )
             write_xcalc_app(
                 tree, "app_v1_group", "#2090f0", "540x580+10+60",
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
-                '} > "$HOME/report_v1g.txt"',
+                '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_v1g.txt"',
             )
             write_xcalc_app(
                 tree, "app_v1_group2", "#2090f0", "540x580+560+60",
@@ -234,7 +252,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
         else:
             write_xcalc_app(
                 tree, "app_ga1", "#20d060", "540x580+10+60",
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
                 '  printf "beta=%s\\n" "$(test -e /host/beta && echo PRESENT || echo ABSENT)"\n'
@@ -243,19 +261,25 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '  qt_txt=$(cat "$HOME/.config/QtProject.conf" 2>/dev/null || true)\n'
                 '  printf "gtk=%s\\n" "$([[ $gtk_txt == *file:///host/alpha* ]] && echo 1 || echo 0)"\n'
                 '  printf "qt=%s\\n" "$([[ $qt_txt == *file:///host/alpha* ]] && echo 1 || echo 0)"\n'
-                '} > "$HOME/report_ga1.txt"',
+                '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
+                '  printf "init_ms=%s\\n" "$(cat /tmp/cranos-init.ms 2>/dev/null || echo -)"\n'
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_ga1.txt"',
             )
             write_xcalc_app(
                 tree, "app_ga2", "#20e0e0", "540x580+560+60",
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
-                '} > "$HOME/report_ga2.txt"',
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_ga2.txt"',
             )
             write_xcalc_app(
                 tree, "app_gb1", "#2090f0", "540x580+10+60",
                 'printf "written-by-group-b" > /host/beta/b_written.txt\n'
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo MISSING)"\n'
                 '  printf "alpha=%s\\n" "$(test -e /host/alpha && echo PRESENT || echo ABSENT)"\n'
@@ -264,34 +288,47 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '  qt_txt=$(cat "$HOME/.config/QtProject.conf" 2>/dev/null || true)\n'
                 '  printf "gtk=%s\\n" "$([[ $gtk_txt == *file:///host/beta* ]] && echo 1 || echo 0)"\n'
                 '  printf "qt=%s\\n" "$([[ $qt_txt == *file:///host/beta* ]] && echo 1 || echo 0)"\n'
-                '} > "$HOME/report_gb1.txt"',
+                '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
+                '  printf "init_ms=%s\\n" "$(cat /tmp/cranos-init.ms 2>/dev/null || echo -)"\n'
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_gb1.txt"',
             )
             write_xcalc_app(
                 tree, "app_gb2", "#2090f0", "540x580+560+60",
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo MISSING)"\n'
-                '} > "$HOME/report_gb2.txt"',
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_gb2.txt"',
             )
             write_xcalc_app(
                 tree, "app_ded", "#f0a020", "540x580+10+60",
                 'if test -w /host/beta; then\n'
                 '  printf "written-by-ded-beta" > /host/beta/ded_written.txt\n'
                 'fi\n'
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo ABSENT)"\n'
                 '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo ABSENT)"\n'
                 '  printf "link_alpha=%s\\n" "$(test -L "$HOME/Host/alpha" && cat "$HOME/Host/alpha/a.txt" || echo NONE)"\n'
                 '  printf "link_beta=%s\\n" "$(test -L "$HOME/Host/beta" && cat "$HOME/Host/beta/b.txt" || echo NONE)"\n'
-                '} > "$HOME/report_ded.txt"',
+                '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
+                '  printf "init_ms=%s\\n" "$(cat /tmp/cranos-init.ms 2>/dev/null || echo -)"\n'
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_ded.txt"',
             )
             write_xcalc_app(
                 tree, "app_gc1", "#e040c0", "540x580+10+60",
-                '{\n'
+                'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
-                '} > "$HOME/report_gc1.txt"',
+                '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
+                '  printf "done=1\\n"\n'
+                ')\n'
+                'printf "%s\\n" "$body" > "$HOME/report_gc1.txt"',
             )
             write_xcalc_app(
                 tree, "app_gc2", "#e040c0", "540x580+560+60",
@@ -472,7 +509,9 @@ def wait_vfs_report(d: Desktop, path: str, timeout_s: float = 10.0) -> dict[str,
         res = vfs(d, "read", path)
         last = res
         if res.get("ok") is True and res.get("text"):
-            return parse_kv(res["text"])
+            kv = parse_kv(res["text"])
+            if kv.get("done") == "1":
+                return kv
         time.sleep(0.05)
     raise AssertionError(f"report {path} never appeared: {last}")
 
@@ -556,6 +595,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep = wait_vfs_report(d, "/vol0/homes/ga/report_ga1.txt")
     assert rep["group"] == "group_a" and rep["alpha"] == "alpha-secret-a" and rep["beta"] == "ABSENT", rep
+    assert rep["init_mode"] == "shell", rep
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta = log.read_text(errors="replace")[off:]
@@ -585,6 +625,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_a["beta"] == "ABSENT", rep_a
     assert rep_a["link"] == "alpha-secret-a", rep_a
     assert int(rep_a["gtk"]) >= 1 and int(rep_a["qt"]) >= 1, rep_a
+    assert rep_a["init_mode"] == "zygote", rep_a
 
     # Spawn sibling GroupA2 inside live group_a; measure BOTH script report and distinct #20e0e0 pixels.
     t2 = time.monotonic()
@@ -628,6 +669,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_b["alpha"] == "ABSENT", rep_b
     assert rep_b["link"] == "beta-secret-b", rep_b
     assert int(rep_b["gtk"]) >= 1 and int(rep_b["qt"]) >= 1, rep_b
+    assert rep_b["init_mode"] == "zygote", rep_b
     b_written = vfs(d, "read", "/vol0/beta/b_written.txt")
     assert b_written.get("ok") is True and b_written.get("text") == "written-by-group-b", b_written
     # Zero cross-group home leakage.
@@ -643,9 +685,9 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert not any(n.startswith("app:") for n in snaps_after_b), f"zygote must not save app snap: {snaps_after_b}"
     print(
         f"PASS [3/6] two shared groups from ONE base:btst: "
-        f"group_a(fork={fork_a_us}us pres={ga_pres_ms:.1f}ms vis={ga_vis_ms:.1f}ms "
+        f"group_a(fork={fork_a_us}us init={rep_a['init_mode']}:{rep_a['init_ms']}ms pres={ga_pres_ms:.1f}ms vis={ga_vis_ms:.1f}ms "
         f"sib_rep={ga2_rep_ms:.1f}ms sib_vis={ga2_vis_ms:.1f}ms) "
-        f"group_b(fork={fork_b_us}us pres={gb_pres_ms:.1f}ms vis={gb_vis_ms:.1f}ms)",
+        f"group_b(fork={fork_b_us}us init={rep_b['init_mode']}:{rep_b['init_ms']}ms pres={gb_pres_ms:.1f}ms vis={gb_vis_ms:.1f}ms)",
         flush=True,
     )
 
@@ -661,6 +703,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_d0 = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_d0["alpha"] == "ABSENT" and rep_d0["beta"] == "ABSENT", rep_d0
+    assert rep_d0["init_mode"] == "shell", rep_d0
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d0})
     wait_app_released(d, baseline, drop_snapshots=False)
     wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
@@ -686,6 +729,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     rep_d = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_d["group"] == "" and rep_d["alpha"] == "alpha-secret-a" and rep_d["beta"] == "ABSENT", rep_d
     assert rep_d["link_alpha"] == "alpha-secret-a", rep_d
+    assert rep_d["init_mode"] == "x11", rep_d
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d})
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
@@ -711,6 +755,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     rep_db = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_db["group"] == "" and rep_db["alpha"] == "ABSENT" and rep_db["beta"] == "beta-secret-b", rep_db
     assert rep_db["link_beta"] == "beta-secret-b", rep_db
+    assert rep_db["init_mode"] == "x11", rep_db
     ded_w = vfs(d, "read", "/vol0/beta/ded_written.txt")
     assert ded_w.get("ok") is True and ded_w.get("text") == "written-by-ded-beta", ded_w
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_db})
@@ -734,13 +779,16 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_d2 = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_d2["alpha"] == "ABSENT" and rep_d2["beta"] == "ABSENT", rep_d2
+    assert rep_d2["init_mode"] == "shell", rep_d2
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d2})
     wait_app_released(d, baseline, drop_snapshots=False)
     wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     print(
         f"PASS [4/6] dedicated in-place mount edits (index 4) from base:btst: "
-        f"nomount1={d0_vis_ms:.1f}ms alpha(fork={fork_d_us}us vis={ded_vis_ms:.1f}ms) "
-        f"beta_rw(fork={fork_db_us}us vis={db_vis_ms:.1f}ms) nomount2={d2_vis_ms:.1f}ms max_rtt={rtt_d:.1f}ms",
+        f"nomount1={d0_vis_ms:.1f}ms({rep_d0['init_mode']}) "
+        f"alpha(fork={fork_d_us}us init={rep_d['init_mode']}:{rep_d['init_ms']}ms vis={ded_vis_ms:.1f}ms) "
+        f"beta_rw(fork={fork_db_us}us init={rep_db['init_mode']}:{rep_db['init_ms']}ms vis={db_vis_ms:.1f}ms) "
+        f"nomount2={d2_vis_ms:.1f}ms({rep_d2['init_mode']}) max_rtt={rtt_d:.1f}ms",
         flush=True,
     )
 
@@ -775,6 +823,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_c = wait_vfs_report(d, "/vol0/homes/gc/report_gc1.txt")
     assert rep_c["group"] == "group_c" and rep_c["alpha"] == "alpha-secret-a", rep_c
+    assert rep_c["init_mode"] == "zygote", rep_c
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_c})
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_c_us, delta_c = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
@@ -809,7 +858,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1m = wait_vfs_report(d, "/vol0/homes/v1m/report_v1m.txt")
-    assert rep_v1m["alpha"] == "alpha-secret-a", rep_v1m
+    assert rep_v1m["alpha"] == "alpha-secret-a" and rep_v1m["init_mode"] == "shell", rep_v1m
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1m})
     wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1m = log.read_text(errors="replace")[off:]
@@ -824,7 +873,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1g = wait_vfs_report(d, "/vol0/homes/v1g/report_v1g.txt")
-    assert rep_v1g["group"] == "gv1", rep_v1g
+    assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell", rep_v1g
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1g})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta_v1g = log.read_text(errors="replace")[off:]
@@ -841,7 +890,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert 0 < worst_tick_us < 2_000_000, f"invalid or stalled max_tick_us={worst_tick_us}"
     assert ga_vis_ms < cold_vis_ms, f"expected v2 base restore faster than cold ({ga_vis_ms:.1f}ms vs {cold_vis_ms:.1f}ms)"
     print(
-        f"BASE_TEMPLATE_BOOT_PASS warm_base_ms={warm_base_ms:.1f} cold_vis_ms={cold_vis_ms:.1f} "
+        f"BASE_TEMPLATE_BOOT_PASS native_init=zygote+x11 warm_base_ms={warm_base_ms:.1f} cold_vis_ms={cold_vis_ms:.1f} "
         f"ga_vis_ms={ga_vis_ms:.1f} gb_vis_ms={gb_vis_ms:.1f} ded_vis_ms={ded_vis_ms:.1f} "
         f"gc_retry_vis_ms={gc_vis_ms:.1f} fork_us=[{fork_a_us},{fork_b_us},{fork_d_us},{fork_c_us}] "
         f"worst_tick_us={worst_tick_us}",

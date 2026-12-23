@@ -9,6 +9,8 @@ use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::process::is_device_range;
+
 use crate::cpu;
 use crate::idt;
 use crate::kprintln;
@@ -191,13 +193,15 @@ pub fn map_mmio_uc(phys: u64, size: u64) -> Result<(), &'static str> {
     if pml4 == 0 {
         return Err("ring0 not initialized");
     }
-    if phys == 0 || phys.saturating_add(size) > (512u64 << 30) {
-        return Err("address outside 512 GiB identity map");
-    }
     if size == 0 || size > (64 << 20) {
         return Err("MMIO map size must be 1..=64 MiB");
     }
-    cpu::set_identity_range_cache_attr(pml4, phys, size, cpu::PAT_UC_BITS);
+    if !is_device_range(phys, size) {
+        return Err("no device address");
+    }
+    if !cpu::set_identity_range_cache_attr(pml4, phys, size, cpu::PAT_UC_BITS) {
+        return Err("no memory for the page tables");
+    }
     Ok(())
 }
 
@@ -224,7 +228,7 @@ pub fn init(pml4_phys: u64) {
             let mut mapped = false;
             // Only auto-map dedicated MMIO BAR0 (NVIDIA 0x10DE / AMD 0x1002); skip legacy
             // VGA BAR0s that alias the PAT-WC GOP linear framebuffer (e.g. QEMU 1234:1111).
-            if bar0 != 0 && bar0 < (512u64 << 30) && matches!(d.vendor, 0x10DE | 0x1002) {
+            if matches!(d.vendor, 0x10DE | 0x1002) {
                 let map_sz: u64 = if d.vendor == 0x10DE {
                     16 * 1024 * 1024
                 } else {

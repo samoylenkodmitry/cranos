@@ -138,6 +138,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         (SystemTab::Appearance, "dark light mode theme accent color wallpaper"),
         (SystemTab::Apps, "linux windows programs steam"),
         (SystemTab::Storage, "containers disk share folder"),
+        (SystemTab::Keyboard, "layout language input german french spanish polish russian ukrainian"),
         (SystemTab::Shortcuts, "keyboard hotkey keys"),
         (SystemTab::Audio, "audio volume speaker microphone"),
         (SystemTab::Network, "wifi wlan ethernet internet address"),

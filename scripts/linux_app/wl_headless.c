@@ -38,6 +38,7 @@
 #include "cranos_wm_v2.h"
 #include "frame_probe.h"
 #include "desktop_mirror.h"
+#include "keyboard_event.h"
 #include "clipboard_wire.h"
 #include "wl_startup.h"
 #include "wl_timing.h"
@@ -369,6 +370,7 @@ struct server_state {
     struct xkb_state *xkb_state;
     int keymap_fd;
     uint32_t keymap_size;
+    char layouts[12]; // xkb names of the groups in the keymap.
     uint32_t mods_depressed;
     uint32_t mods_latched;
     uint32_t mods_locked;
@@ -2012,9 +2014,7 @@ static void send_pointer_leave(struct server_state *srv, struct surface_state *t
     }
 }
 
-static void sync_host_surface_meta(struct server_state *srv, int start_move) {
-    if (!srv || !srv->hypercall || srv->wm_v2)
-        return;
+static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
     int active_wins = 0;
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
@@ -2024,12 +2024,22 @@ static void sync_host_surface_meta(struct server_state *srv, int start_move) {
     if (active_wins < 1)
         active_wins = 1;
     int csd = srv->focused_surface ? srv->focused_surface->csd_mode : 0;
-    if (!start_move && csd == srv->last_meta_csd && active_wins == srv->last_meta_wins)
+    if (!request && csd == srv->last_meta_csd && active_wins == srv->last_meta_wins)
         return;
     srv->last_meta_csd = csd;
     srv->last_meta_wins = active_wins;
-    uint64_t flags = (csd ? SURFACE_META_CSD : 0ULL) | (start_move ? SURFACE_META_START_MOVE : 0ULL);
-    (void)cranos_vmmcall(HC_SURFACE_META, flags, (uint64_t)active_wins, 0);
+    (void)cranos_vmmcall(HC_SURFACE_META, (csd ? SURFACE_META_CSD : 0ULL) | request, (uint64_t)active_wins, 0);
+}
+
+static void sync_host_surface_meta(struct server_state *srv, int start_move) {
+    if (srv && srv->hypercall && !srv->wm_v2)
+        send_host_surface_meta(srv, start_move ? SURFACE_META_START_MOVE : 0);
+}
+
+// Say that this guest takes the keyboard layouts of the desktop. An older desktop ignores the flag.
+static void offer_layouts(struct server_state *srv) {
+    if (srv->hypercall && srv->xkb_state)
+        send_host_surface_meta(srv, SURFACE_META_LAYOUTS);
 }
 
 static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
@@ -2133,6 +2143,99 @@ static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t
     }
 }
 
+// Compile a keymap with one group for each layout. The old keymap stays when this fails.
+static int load_keymap(struct server_state *srv, const char *layouts) {
+    struct xkb_rule_names names = {
+        .rules = "evdev",
+        .model = "pc105",
+        .layout = layouts,
+        .variant = "",
+        .options = "",
+    };
+    struct xkb_keymap *keymap = xkb_keymap_new_from_names(srv->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
+    char *text = keymap ? xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
+    size_t size = text ? strlen(text) + 1 : 0;
+    int fd = state && text ? memfd_create("cranos-xkb-keymap", MFD_CLOEXEC) : -1;
+    if (fd < 0 || write(fd, text, size) != (ssize_t)size) {
+        if (fd >= 0)
+            close(fd);
+        free(text);
+        xkb_state_unref(state);
+        xkb_keymap_unref(keymap);
+        return -1;
+    }
+    free(text);
+    for (uint32_t key = 0; key < 248; ++key) {
+        if (srv->pressed_keys[key])
+            xkb_state_update_key(state, key + 8, XKB_KEY_DOWN);
+    }
+    xkb_state_unref(srv->xkb_state);
+    xkb_keymap_unref(srv->xkb_keymap);
+    if (srv->keymap_fd >= 0)
+        close(srv->keymap_fd);
+    srv->xkb_state = state;
+    srv->xkb_keymap = keymap;
+    srv->keymap_fd = fd;
+    srv->keymap_size = (uint32_t)size;
+    snprintf(srv->layouts, sizeof(srv->layouts), "%s", layouts);
+    return 0;
+}
+
+static int read_modifiers(struct server_state *srv) {
+    uint32_t dep = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED);
+    uint32_t lat = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LATCHED);
+    uint32_t loc = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LOCKED);
+    uint32_t grp = xkb_state_serialize_layout(srv->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    if (dep == srv->mods_depressed && lat == srv->mods_latched && loc == srv->mods_locked && grp == srv->mods_group)
+        return 0;
+    srv->mods_depressed = dep;
+    srv->mods_latched = lat;
+    srv->mods_locked = loc;
+    srv->mods_group = grp;
+    return 1;
+}
+
+static void send_modifiers(struct server_state *srv) {
+    if (!srv->focused_surface || !srv->focused_surface->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(srv->focused_surface->resource);
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->keyboards, link) {
+        if (wl_resource_get_client(sr->res) == client)
+            wl_keyboard_send_modifiers(sr->res, ++srv->serial, srv->mods_depressed, srv->mods_latched,
+                                       srv->mods_locked, srv->mods_group);
+    }
+}
+
+// Take the layouts and the lock keys of the desktop.
+static void set_keyboard(struct server_state *srv, uint32_t a, uint32_t b) {
+    struct keyboard_event event;
+    if (!srv->xkb_state || !read_keyboard_event(a, b, &event))
+        return;
+    if (strcmp(event.layouts, srv->layouts)) {
+        if (load_keymap(srv, event.layouts) != 0) {
+            fprintf(stderr, "wl_headless: no keymap for %s\n", event.layouts);
+            return;
+        }
+        struct seat_resource *sr;
+        wl_list_for_each(sr, &srv->keyboards, link)
+            wl_keyboard_send_keymap(sr->res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, srv->keymap_fd, srv->keymap_size);
+    }
+    // The desktop has no Num Lock. Its number block gives digits.
+    const char *locks[] = {XKB_MOD_NAME_NUM, event.caps_lock ? XKB_MOD_NAME_CAPS : NULL};
+    uint32_t locked = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        xkb_mod_index_t mod = locks[i] ? xkb_keymap_mod_get_index(srv->xkb_keymap, locks[i]) : XKB_MOD_INVALID;
+        if (mod < 32)
+            locked |= 1u << mod;
+    }
+    xkb_state_update_mask(srv->xkb_state, xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED),
+                          0, locked, 0, 0, event.active);
+    if (read_modifiers(srv))
+        send_modifiers(srv);
+}
+
 static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t state, uint32_t t) {
     if (key >= 248)
         return;
@@ -2141,18 +2244,7 @@ static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t 
     int mods_changed = 0;
     if (srv->xkb_state) {
         xkb_state_update_key(srv->xkb_state, key + 8, state ? XKB_KEY_DOWN : XKB_KEY_UP);
-        uint32_t dep = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED);
-        uint32_t lat = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LATCHED);
-        uint32_t loc = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LOCKED);
-        uint32_t grp = xkb_state_serialize_layout(srv->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
-        if (dep != srv->mods_depressed || lat != srv->mods_latched ||
-            loc != srv->mods_locked || grp != srv->mods_group) {
-            srv->mods_depressed = dep;
-            srv->mods_latched = lat;
-            srv->mods_locked = loc;
-            srv->mods_group = grp;
-            mods_changed = 1;
-        }
+        mods_changed = read_modifiers(srv);
     }
 
     if (!srv->focused_surface || !srv->focused_surface->resource)
@@ -2161,16 +2253,12 @@ static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t 
     uint32_t ser = ++srv->serial;
     struct seat_resource *sr;
     wl_list_for_each(sr, &srv->keyboards, link) {
-        if (wl_resource_get_client(sr->res) != client)
-            continue;
-        wl_keyboard_send_key(sr->res, ser, t, key,
-                             state ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
-        if (mods_changed) {
-            wl_keyboard_send_modifiers(sr->res, ++srv->serial,
-                                       srv->mods_depressed, srv->mods_latched,
-                                       srv->mods_locked, srv->mods_group);
-        }
+        if (wl_resource_get_client(sr->res) == client)
+            wl_keyboard_send_key(sr->res, ser, t, key,
+                                 state ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
     }
+    if (mods_changed)
+        send_modifiers(srv);
 }
 
 static int switch_window_key(struct server_state *srv, uint32_t key, uint32_t down, uint32_t t) {
@@ -2291,6 +2379,9 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
     case 3:
         if (!switch_window_key(srv, a, !!b, t))
             dispatch_key_event(srv, a, !!b, t);
+        break;
+    case CRANOS_EV_KEYBOARD:
+        set_keyboard(srv, a, b);
         break;
     case 4: {
         if (a < 4 || a > 7 || b == 0 || b > 32)
@@ -2552,6 +2643,11 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
     uint32_t kind = (uint32_t)(packed >> 48);
     uint32_t a = (uint32_t)((packed >> 24) & 0xffffffU);
     uint32_t b = (uint32_t)(packed & 0xffffffU);
+    if (kind == CRANOS_EV_KEYBOARD) {
+        // The layouts belong to all windows of the guest.
+        set_keyboard(srv, a, b);
+        return;
+    }
     struct surface_state *target = find_surface_by_local_win_id(srv, (uint32_t)local_win_id);
     if (!target)
         return;
@@ -5449,43 +5545,6 @@ static int init_format_table(struct server_state *srv) {
     return 0;
 }
 
-static int init_xkb_keymap(struct server_state *srv) {
-    srv->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!srv->xkb_ctx)
-        return -1;
-    struct xkb_rule_names names = {
-        .rules = "evdev",
-        .model = "pc105",
-        .layout = "us",
-        .variant = "",
-        .options = "",
-    };
-    srv->xkb_keymap = xkb_keymap_new_from_names(srv->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (!srv->xkb_keymap)
-        return -1;
-    srv->xkb_state = xkb_state_new(srv->xkb_keymap);
-    if (!srv->xkb_state)
-        return -1;
-    char *str = xkb_keymap_get_as_string(srv->xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    if (!str)
-        return -1;
-    size_t len = strlen(str) + 1;
-    int fd = memfd_create("cranos-xkb-keymap", MFD_CLOEXEC);
-    if (fd < 0) {
-        free(str);
-        return -1;
-    }
-    if (write(fd, str, len) != (ssize_t)len) {
-        close(fd);
-        free(str);
-        return -1;
-    }
-    free(str);
-    srv->keymap_fd = fd;
-    srv->keymap_size = (uint32_t)len;
-    return 0;
-}
-
 static void configure_desktop(struct server_state *srv) {
     // A VR guest can start a launcher before its companion window.
     // Window selection also applies before connection and with pacing off.
@@ -5551,6 +5610,8 @@ static void present_cached_canvas(struct server_state *srv) {
 
 static int on_instant_present(int sig, void *data) {
     (void)sig;
+    // The desktop may have other layouts than at the time of the snapshot.
+    offer_layouts(data);
     present_cached_canvas((struct server_state *)data);
     return 0;
 }
@@ -5957,9 +6018,11 @@ int main(int argc, char **argv) {
         perror("wl_headless: format_table");
         return 1;
     }
-    if (init_xkb_keymap(&srv) != 0) {
+    srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (srv.xkb_ctx && load_keymap(&srv, "us") == 0)
+        offer_layouts(&srv);
+    else
         fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
-    }
 
     srv.display = wl_display_create();
     if (!srv.display)

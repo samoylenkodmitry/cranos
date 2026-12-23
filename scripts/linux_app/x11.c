@@ -2,6 +2,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/XKBlib.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
 #include <fcntl.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 #include "frame_probe.h"
 #include "desktop_mirror.h"
+#include "keyboard_event.h"
 
 // The empty part of the display. It does not count as the first frame of an application.
 #define BACKGROUND 0x1e1e20u
@@ -338,7 +340,7 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
     if (top_csd != *last_csd || active_wins != *last_wins) {
         *last_csd = top_csd;
         *last_wins = active_wins;
-        (void)call(HC_SURFACE_META, top_csd ? SURFACE_META_CSD : 0ULL, (uint64_t)active_wins, 0);
+        (void)call(HC_SURFACE_META, (top_csd ? SURFACE_META_CSD : 0ULL) | SURFACE_META_LAYOUTS, (uint64_t)active_wins, 0);
     }
 }
 #endif
@@ -468,6 +470,42 @@ static XImage *read_display(Display *d, Window root, Pixmap copy, GC gc, unsigne
     return XGetImage(d, copy, 0, 0, w, h, AllPlanes, ZPixmap);
 }
 
+// Load a keymap with one group for each layout into the X server.
+static int load_keymap(Display *d, const char *layouts) {
+    char symbols[64] = "pc";
+    size_t used = strlen(symbols);
+    for (unsigned group = 0; layouts[group * 3]; ++group) {
+        used += (size_t)snprintf(symbols + used, sizeof(symbols) - used, "+%.2s:%u", layouts + group * 3, group + 1);
+        if (!layouts[group * 3 + 2])
+            break;
+    }
+    XSync(d, False);
+    // The display name comes from the session and holds no other text than ":0".
+    FILE *xkbcomp = popen("xkbcomp -w 0 - \"$DISPLAY\" >/dev/null 2>&1", "w");
+    if (!xkbcomp)
+        return -1;
+    fprintf(xkbcomp, "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" };"
+            " xkb_compat { include \"complete\" }; xkb_symbols { include \"%s+inet(evdev)\" }; };\n", symbols);
+    return pclose(xkbcomp) == 0 ? 0 : -1;
+}
+
+// Take the layouts and the lock keys of the desktop. The old keymap stays when the new one fails.
+static void set_keyboard(Display *d, uint32_t a, uint32_t b, char loaded[12]) {
+    struct keyboard_event event;
+    if (!read_keyboard_event(a, b, &event))
+        return;
+    if (strcmp(event.layouts, loaded)) {
+        if (load_keymap(d, event.layouts) != 0) {
+            fprintf(stderr, "x11: no keymap for %s\n", event.layouts);
+            return;
+        }
+        memcpy(loaded, event.layouts, sizeof(event.layouts));
+    }
+    XkbLockGroup(d, XkbUseCoreKbd, event.active);
+    // The desktop has no Num Lock. Its number block gives digits.
+    XkbLockModifiers(d, XkbUseCoreKbd, LockMask | Mod2Mask, (event.caps_lock ? LockMask : 0) | Mod2Mask);
+}
+
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
@@ -499,6 +537,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     if (!last || (!native && !rgba))
         return 4;
     unsigned char keys[256] = {0};
+    char layouts[12] = "us";
     int pressed = 0;
     int damage_event, damage_error;
     Damage damage = XDamageQueryExtension(d, &damage_event, &damage_error)
@@ -528,6 +567,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             g_force_present = 0;
             forced = 1;
             dirty = 1;
+            // A new session of the desktop learns the windows and the layouts at the next tick.
+            last_meta_csd = -1;
+            meta_ticks = 0;
         }
 #endif
         // Keep polling input when the display is idle. A periodic refresh
@@ -645,6 +687,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 3:
                 if (a < 248)
                     XTestFakeKeyEvent(d, a + 8, keys[a + 8] = !!b, 0);
+                break;
+            case CRANOS_EV_KEYBOARD:
+                set_keyboard(d, a, b, layouts);
                 break;
             case 4:
                 if (a >= 4 && a <= 7 && b <= 32) {

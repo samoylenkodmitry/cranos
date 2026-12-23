@@ -43,7 +43,7 @@ static Status query_tree(Display *d, Window root, Window *r, Window *p, Window *
     if (scans != 0) {
         int only_stable = scans == 2 || scans == 4;
         assert(reported_windows == (only_stable ? 1u : 2u));
-        assert(reported_flags == (only_stable ? SURFACE_META_CSD : 0));
+        assert(reported_flags == (SURFACE_META_LAYOUTS | (only_stable ? SURFACE_META_CSD : 0)));
     }
     if (!victim)
         victim = window(100);

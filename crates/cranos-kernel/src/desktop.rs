@@ -373,6 +373,7 @@ pub struct DesktopState {
     pub toast_until_ns: u64,
     pub active_input: InputTarget,
     pub clock_text: String,
+    pub keyboard: crate::input::KeyboardStatus,
     pub gpu: crate::gpu_status::GpuStatus,
     pub layout_rev: u64,
     next_open_gen: u64,
@@ -457,6 +458,7 @@ impl DesktopState {
             toast_until_ns: 0,
             active_input: InputTarget::None,
             clock_text: String::from("--:--"),
+            keyboard: crate::input::keyboard_status(),
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
             next_open_gen: 1,
@@ -1404,7 +1406,7 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         .display_text(wifi_live.as_live_status())
         .unwrap_or_default();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"launcher_query\":\"{}\",\"power_menu\":{},\"clipboard_open\":{},\"clock\":\"{}\",\"calendar\":\"{}\",\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"launcher_query\":\"{}\",\"power_menu\":{},\"clipboard_open\":{},\"clock\":\"{}\",\"calendar\":\"{}\",\"keyboard_layout\":\"{}\",\"caps_lock\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
@@ -1419,6 +1421,8 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         d.clipboard_open,
         crate::tools::json_escape(&d.clock_text),
         d.calendar.map_or_else(String::new, |page| page.title()),
+        d.keyboard.layout.id(),
+        d.keyboard.caps_lock,
         ctx_json,
         d.gpu.label()
     );

@@ -83,6 +83,11 @@ def exercise(port, capture):
     d.press(tag="container:edit:0")
     d.press(tag="container:memory")
     d.press(tag=choices[-1]["tag"])
+    # The folders come from the volumes of this computer.
+    d.press(tag="mount:add")
+    folder = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:") and c["label"] == "/esp"], "no folder")
+    d.click(d.center(folder[0]))
+    d.control(tag="mount:mode:0")
     d.press(tag="container:label")
     d.post("/input", dict(type="text", text=" Two"))
     d.screen("settings-container")
@@ -90,6 +95,7 @@ def exercise(port, capture):
     saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Notes Two"), None),
                  lambda: ("not saved", config()["catalog"], d.get("/desktop"), labels()))
     assert saved["memory_mib"] != memory, saved
+    assert saved["mounts"] == [{"alias": "esp", "host_path": "/esp", "mode": "ro"}], saved
     assert "container:edit:0" in [c["tag"] for c in d.controls()], "the list does not come back"
     print("PASS The container editor cancels and saves a draft", flush=True)
 

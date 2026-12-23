@@ -247,13 +247,15 @@ def exercise_container_choice(port: int):
     wait(lambda: d.controls(tag="installer:install"), "the question stays")
     assert target() is None and not status()["options"]["asks_target"], status()
 
-    # This computer has no storage service, so the start of the install ends with an error.
+    # The install waits for the storage service without a second click. This computer has no files of the
+    # service, so the wait ends with a reason, and the choice of the container ends with it.
     ask()
     press_in_settings(d, "installer:into")
-    message = wait(lambda: [c["label"] for c in d.controls(window="__toast") if c["label"] not in ("", "CranOS")],
-                   "the second click did not start the install")
-    assert not status()["options"]["asks_target"] and status()["installing"] is None, status()
-    print(f"PASS container choice: new for the AUR, question, both answers. Start: {message}", flush=True)
+    error = wait(lambda: status()["error"], lambda: ("the install gives no result", status()))
+    assert error == "Cannot install 'keepassxc-git': the storage service did not start.", error
+    assert status()["installing"] is None and not status()["options"]["asks_target"], status()
+    assert target() is None, "the choice stays after a failed install"
+    print("PASS container choice: new for the AUR, question, both answers, end of the wait for the service", flush=True)
 
 
 def main():

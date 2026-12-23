@@ -406,7 +406,7 @@ def exercise_narrow(client, log_path, capture):
         and not any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
         "overflow click raised a native window and closed overflow popover",
     )
-    front = next(c["owner"] for c in d.controls(clickable=True) if c["window"])
+    front = next(c["owner"] for c in d.controls(clickable=True) if c["owner"] != "shell")
     assert front == f"app:{one['surface']}", (front, one)
     print(f"PASS {width}x{height} narrow display dock overflow popover reachable and raises obscured native process", flush=True)
     for item in running:

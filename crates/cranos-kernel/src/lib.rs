@@ -59,6 +59,7 @@ mod iso9660;
 mod kvm;
 mod llm_session;
 mod mem;
+mod memory_check;
 mod net;
 mod net_tasks;
 mod npt;
@@ -5329,6 +5330,10 @@ fn kernel_main(
                     s.scroll_app_to_top(desktop::AppId::Triage);
                     s.notify();
                 }
+                UiAction::CheckMemory => {
+                    memory_check::again();
+                    shared.borrow_mut().notify();
+                }
                 UiAction::RefreshStorage => {
                     let storage = system_config::discover_storage_snapshot();
                     let mut s = shared.borrow_mut();
@@ -7136,6 +7141,8 @@ fn kernel_main(
             && !svm_uefi::is_running()
             && !nvme::background::ready_before_idle()
         {
+            memory_check::turn();
+            memory_check::tell(&shared);
             smp::idle_wait_tick();
         }
     }

@@ -1,0 +1,258 @@
+//! A check of the memory that nobody uses. [`check`] writes patterns into a free block and reads them
+//! back. [`Round`] goes over the memory of the computer one time.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use cranos_boot_info::bad_memory::{BadPages, PAGE};
+
+/// The largest block of one job. A guest gets its memory in the same blocks.
+pub const BLOCK: u64 = 2 << 20;
+/// A block with less memory is too small. The memory controller could answer from its queue of writes.
+pub const MIN_BLOCK: u64 = 64 << 10;
+/// The work between two looks at the stop signal.
+pub const STEP: u64 = 16 << 10;
+/// Each bit has both values two times.
+const PASSES: u32 = 4;
+/// The passes after a wrong word. They tell a bad page from a single wrong read.
+const MORE_PASSES: u32 = 32;
+/// The core loses a block when a program needs the core or the memory. After this many tries the
+/// round goes on without the block.
+const TRIES: u8 = 8;
+
+const PAGES: usize = (BLOCK / PAGE) as usize;
+
+/// The memory under test. A write goes past the cache of the processor. A read after [`Self::settle`]
+/// takes its answer from the memory module.
+pub trait Memory {
+    fn write(&mut self, address: u64, value: u64);
+    fn settle(&mut self);
+    fn read(&mut self, address: u64) -> u64;
+}
+
+/// The value of the word at `address` in this pass. The third pass gives each address its own value,
+/// so it also finds two addresses that reach the same word.
+fn pattern(address: u64, pass: u32) -> u64 {
+    let value = if pass & 2 == 0 { 0x5555_aaaa_5555_aaaa } else { address.wrapping_mul(0x9e37_79b9_7f4a_7c15) };
+    if pass & 1 == 0 { value } else { !value }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wrong {
+    pub address: u64,
+    pub wrote: u64,
+    pub read: u64,
+}
+
+/// What a check found in one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    start: u64,
+    /// The number of passes with a wrong word, for each page.
+    passes: [u8; PAGES],
+    pub first: Option<Wrong>,
+}
+
+impl Found {
+    fn pages(&self, wrong: impl Fn(u8) -> bool) -> impl Iterator<Item = u64> {
+        let start = self.start;
+        self.passes
+            .into_iter()
+            .enumerate()
+            .filter(move |&(_, passes)| wrong(passes))
+            .map(move |(index, _)| start + index as u64 * PAGE)
+    }
+
+    /// The pages that failed in two or more passes.
+    pub fn bad(&self) -> impl Iterator<Item = u64> {
+        self.pages(|passes| passes > 1)
+    }
+
+    /// The pages with one wrong pass. A device that writes into free memory has the same effect, so
+    /// they are out of use only until the next start.
+    pub fn doubtful(&self) -> impl Iterator<Item = u64> {
+        self.pages(|passes| passes == 1)
+    }
+}
+
+/// Checks the pages from `start` to `end`, at most one [`BLOCK`]. `go_on` runs before each [`STEP`].
+/// With its first `false` the check ends and gives no result. It does not touch the memory after that.
+pub fn check(memory: &mut impl Memory, start: u64, end: u64, mut go_on: impl FnMut() -> bool) -> Option<Found> {
+    debug_assert!(start.is_multiple_of(PAGE) && end.is_multiple_of(PAGE) && end - start <= BLOCK);
+    let mut found = Found { start, passes: [0; PAGES], first: None };
+    let steps = || (start..end).step_by(STEP as usize).map(|from| (from, end.min(from + STEP)));
+    let words = |(from, to): (u64, u64)| (from..to).step_by(8);
+    let mut pass = 0;
+    while pass < PASSES || (found.first.is_some() && pass < PASSES + MORE_PASSES) {
+        for step in steps() {
+            if !go_on() {
+                return None;
+            }
+            for address in words(step) {
+                memory.write(address, pattern(address, pass));
+            }
+        }
+        memory.settle();
+        for step in steps() {
+            if !go_on() {
+                return None;
+            }
+            for page in (step.0..step.1).step_by(PAGE as usize) {
+                let mut wrong = false;
+                for address in words((page, step.1.min(page + PAGE))) {
+                    let (wrote, read) = (pattern(address, pass), memory.read(address));
+                    if read != wrote {
+                        wrong = true;
+                        found.first.get_or_insert(Wrong { address, wrote, read });
+                    }
+                }
+                found.passes[((page - start) / PAGE) as usize] += u8::from(wrong);
+            }
+        }
+        pass += 1;
+    }
+    Some(found)
+}
+
+/// Memory with one owner. `guests` tells the memory of the guests and models from the memory of the
+/// desktop. Its next block comes from the upper end, so the round starts there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub start: u64,
+    pub end: u64,
+    pub guests: bool,
+}
+
+/// One round over the free memory of the computer.
+#[derive(Clone, Debug, Default)]
+pub struct Round {
+    areas: Vec<Area>,
+    area: usize,
+    /// The part of the present area that the round has left behind.
+    behind: u64,
+    tries: u8,
+    checked: u64,
+}
+
+impl Round {
+    pub fn new(areas: Vec<Area>) -> Self {
+        Self { areas, ..Self::default() }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.areas.iter().map(|area| area.end - area.start).sum()
+    }
+
+    pub fn checked(&self) -> u64 {
+        self.checked
+    }
+
+    /// The addresses of the next block. Its memory can be in use.
+    pub fn next(&self) -> Option<(u64, u64)> {
+        let area = self.areas.get(self.area)?;
+        Some(if area.guests {
+            let end = area.end - self.behind;
+            (area.start.max((end - 1) / BLOCK * BLOCK), end)
+        } else {
+            let start = area.start + self.behind;
+            (start, area.end.min((start / BLOCK + 1) * BLOCK))
+        })
+    }
+
+    /// The round goes on after the block. `part` was free and is checked now.
+    pub fn done(&mut self, part: Option<(u64, u64)>) {
+        let Some((start, end)) = self.next() else { return };
+        let area = self.areas[self.area];
+        self.tries = 0;
+        self.checked += part.map_or(0, |(from, to)| to - from);
+        self.behind = match part {
+            // The rest of the block can hold more free memory.
+            Some((_, to)) if !area.guests => to - area.start,
+            _ => self.behind + end - start,
+        };
+        if self.behind >= area.end - area.start {
+            self.area += 1;
+            self.behind = 0;
+        }
+    }
+
+    /// The check of the block had to stop.
+    pub fn stopped(&mut self) {
+        self.tries += 1;
+        if self.tries >= TRIES {
+            self.done(None);
+        }
+    }
+}
+
+/// The page Diagnostics and the interface for other computers show this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub checked: u64,
+    pub total: u64,
+    pub runs: bool,
+    /// The addresses of the bad pages, the first ones in the order of the list.
+    pub bad: Vec<u64>,
+    pub bad_pages: u32,
+}
+
+/// The number of addresses in a [`Report`].
+const SHOWN: usize = 8;
+
+/// The notice at the first find. A program could have used the memory before.
+pub const NOTICE: &str = "Part of the memory of this computer is faulty. CranOS does not use this part. \
+Files saved while this memory was in use can be damaged. Test the memory modules.";
+
+fn gib(bytes: u64) -> String {
+    let tenths = (bytes >> 20) * 10 / 1024;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+impl Report {
+    pub fn new(round: &Round, runs: bool, bad: &BadPages) -> Self {
+        let addresses = bad.ranges().iter().flat_map(|range| (range.start()..range.end()).step_by(PAGE as usize));
+        Self {
+            checked: round.checked(),
+            total: round.total(),
+            runs,
+            bad: addresses.take(SHOWN).collect(),
+            bad_pages: bad.pages(),
+        }
+    }
+
+    /// One line for a person.
+    pub fn line(&self) -> String {
+        let pages = match self.bad_pages {
+            0 => String::from("no bad page"),
+            1 => String::from("1 bad page"),
+            many => format!("{many} bad pages"),
+        };
+        format!("Memory: checked {} of {} GiB, {pages}", gib(self.checked), gib(self.total))
+    }
+
+    /// The addresses for the memory test of another system, or nothing.
+    pub fn addresses(&self) -> String {
+        let mut text = String::new();
+        for address in &self.bad {
+            text.push_str(if text.is_empty() { "Address " } else { ", " });
+            text.push_str(&format!("{address:#x}"));
+        }
+        if self.bad_pages as usize > self.bad.len() {
+            text.push_str(" and more");
+        }
+        text
+    }
+
+    pub fn json(&self) -> String {
+        let bad: Vec<String> = self.bad.iter().map(|address| format!("\"{address:#x}\"")).collect();
+        format!(
+            "{{\"state\":\"{}\",\"checked_mib\":{},\"total_mib\":{},\"bad_pages\":{},\"bad\":[{}]}}",
+            if self.runs { "runs" } else { "done" },
+            self.checked >> 20,
+            self.total >> 20,
+            self.bad_pages,
+            bad.join(",")
+        )
+    }
+}

@@ -87,3 +87,62 @@ fn auto_guest_resources_scales_ram_and_vcpus_without_manual_knobs() {
     let single = auto_guest_resources(4usize << 30, 1, false, 0, 4);
     assert_eq!(single.vcpus, 1);
 }
+
+const BASE: u64 = 0x1_0000_0000;
+
+fn at(frame: usize) -> u64 {
+    BASE + (frame * FRAME_2M) as u64
+}
+
+#[test]
+fn nobody_gets_a_bad_frame_and_guests_use_both_sides_of_it() {
+    let mut pool = FramePool::new(BASE, 10 * FRAME_2M);
+    assert!(pool.retire_frame(at(7) + 0x1748, 0));
+    pool.place_models();
+    assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (0, 7 * FRAME_2M));
+    assert_eq!((pool.used_bytes(), pool.free_frames_above(0)), (0, 9));
+    assert!(!pool.has_free_frame(at(7), 0) && !pool.retire_frame(at(7), 0));
+
+    let vm = SparseVmId(1);
+    let frames: Vec<u64> = std::iter::from_fn(|| pool.alloc_sparse_frame(vm, FRAME_2M)).collect();
+    assert_eq!(frames, [9, 8, 6, 5, 4, 3, 2, 1].map(at));
+    assert_eq!(pool.release_all_sparse(vm), 8);
+    assert!(!pool.free_sparse_frame(vm, at(7)));
+
+    // Two frames on one side and seven on the other are no run of eight.
+    assert!(pool.reserve_contiguous(0, 8 * FRAME_2M).is_err());
+    let lease = pool.reserve_contiguous(0, 3 * FRAME_2M).unwrap();
+    assert_eq!(lease.offset(), 4 * FRAME_2M);
+}
+
+#[test]
+fn a_model_takes_the_larger_side_and_guests_take_the_other_side_first() {
+    let mut pool = FramePool::new(BASE, 10 * FRAME_2M);
+    assert!(pool.retire_frame(at(2), 0));
+    // The frame came out of use while a model could be there. The place changes with the next model.
+    assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (0, 2 * FRAME_2M));
+    pool.place_models();
+    assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (3 * FRAME_2M, 7 * FRAME_2M));
+
+    let model = 4 * FRAME_2M;
+    assert_eq!(pool.free_frames_above(model), 5);
+    assert!(!pool.has_free_frame(at(3), model) && !pool.retire_frame(at(6), model));
+    assert!(pool.has_free_frame(at(7), model) && pool.has_free_frame(at(0), model));
+    let vm = SparseVmId(1);
+    let frames: Vec<u64> = std::iter::from_fn(|| pool.alloc_sparse_frame(vm, model)).collect();
+    assert_eq!(frames, [1, 0, 9, 8, 7].map(at));
+    assert_eq!(pool.model_limit_bytes(), model);
+    pool.release_all_sparse(vm);
+    // The frames 0 and 9 are no neighbors.
+    assert_eq!(pool.reserve_contiguous(model, 3 * FRAME_2M).unwrap().offset(), 7 * FRAME_2M);
+}
+
+#[test]
+fn a_frame_in_use_does_not_become_bad() {
+    let mut pool = FramePool::new(BASE, 4 * FRAME_2M);
+    let frame = pool.alloc_sparse_frame(SparseVmId(1), FRAME_2M).unwrap();
+    assert!(!pool.retire_frame(frame, FRAME_2M) && !pool.retire_frame(at(0), FRAME_2M));
+    assert!(!pool.retire_frame(BASE - 1, 0) && !pool.retire_frame(at(4), 0));
+    assert!(pool.free_sparse_frame(SparseVmId(1), frame));
+    assert!(pool.retire_frame(frame, FRAME_2M));
+}

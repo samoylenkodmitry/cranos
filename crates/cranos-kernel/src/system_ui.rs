@@ -133,6 +133,7 @@ pub struct SystemViewProps {
     pub installer_query: String,
     pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: String,
+    pub memory: cranos_runtime::memory_check::Report,
     pub has_model: bool,
     pub sys: SystemSummary,
     pub power_label: String,
@@ -1641,6 +1642,19 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
             button(&sh, "diagnostics:ask", "Ask the AI Model", ButtonKind::Normal, UiAction::DiagnoseTriageWithLlm);
         }
         button(&sh, "diagnostics:refresh", "Check Again", ButtonKind::Normal, UiAction::RefreshTriage);
+    });
+    let (memory, sh) = (props.memory.clone(), Rc::clone(shared));
+    Group(move || {
+        let detail = match memory.addresses() {
+            none if none.is_empty() => String::from("CranOS checks the free memory once after each start."),
+            addresses => format!("CranOS does not use the bad memory. Test the memory modules. {addresses}"),
+        };
+        let (runs, sh) = (memory.runs, Rc::clone(&sh));
+        Rows::default().row(memory.line(), detail, move || {
+            if !runs {
+                button(&sh, "diagnostics:memory", "Check Again", ButtonKind::Normal, UiAction::CheckMemory);
+            }
+        });
     });
     let report = props.report.clone();
     Group(move || {

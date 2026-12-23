@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Start CranOS on a computer that loses a bit in two words of its memory.
+
+QEMU keeps the memory of the computer in a file. A process outside clears the bit again and again, so
+CranOS holds no part of the test. The second start must not write into the two pages."""
+import argparse
+import hashlib
+import mmap
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from cranos_ctl import CranosClient
+from make_usb_image import build_image
+from test_rust_app import Desktop
+from test_settings_boot import wait
+from test_task_boot import probe
+
+PAGE = 4096
+MEMORY_MIB = 3072
+# With 2816 MiB or more, the q35 machine puts 2 GiB below the hole for its devices. The rest starts
+# at 4 GiB.
+LOW = 2 << 30
+BIT = 37
+# One word in the memory of the desktop, one in the memory of the guests.
+WORDS = [0x5012_3748, 0x1_2453_3E08]
+
+SPOIL = """
+import mmap, sys
+with open(sys.argv[1], "r+b") as file:
+    ram = mmap.mmap(file.fileno(), 0)
+places = [int(place) for place in sys.argv[3:]]
+mask = 0xff ^ int(sys.argv[2])
+while True:
+    for place in places:
+        ram[place] &= mask
+"""
+
+
+def place(address):
+    return address if address < LOW else address - (4 << 30) + LOW
+
+
+def address(place):
+    return place if place < LOW else place - LOW + (4 << 30)
+
+
+def qemu_memory(ram):
+    return ("-object", f"memory-backend-file,id=ram,size={MEMORY_MIB}M,mem-path={ram},share=on",
+            "-machine", "memory-backend=ram")
+
+
+class Computer(Desktop):
+    def check(self):
+        return self.get("/health")["memory_check"]
+
+    def checked(self):
+        """Wait for the end of the round. The desktop works all the time."""
+        wait(lambda: self.check()["checked_mib"] > 0, "the check did not start", 60)
+        turn = 0
+        while self.check()["state"] == "runs":
+            # Each picture takes new memory and gives it back, so it takes blocks from the check.
+            self.client.get("/screen.bmp", timeout=45)
+            turn += 1
+            assert turn < 2000, self.check()
+        return self.check()
+
+
+def list_file(path, modules, pages):
+    """The file of the loader. It has at most 64 ranges and 4096 pages."""
+    ranges = []
+    for page in sorted(set(pages)):
+        if ranges and ranges[-1][0] + ranges[-1][1] == page:
+            ranges[-1][1] += 1
+        else:
+            ranges.append([page, 1])
+    assert len(ranges) <= 64 and sum(count for _, count in ranges) <= 4096, len(ranges)
+    raw = b"CRNMEM01" + modules + struct.pack("<Q", len(ranges))
+    raw += b"".join(struct.pack("<QQ", *entry) for entry in ranges)
+    path.write_bytes(raw + hashlib.sha256(raw).digest())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--efi", required=True, type=Path)
+    parser.add_argument("--capture", type=Path)
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="cranos-bad-memory-") as folder:
+        tmp = Path(folder)
+        shared = Path("/dev/shm")
+        with tempfile.NamedTemporaryFile(dir=shared if shared.is_dir() else tmp, prefix="cranos-ram-") as ram:
+            ram.truncate(MEMORY_MIB << 20)
+            run(args, tmp, ram)
+
+
+def run(args, tmp, ram):
+    pages = [word // PAGE * PAGE for word in WORDS]
+    names = [f"{page:#x}" for page in pages]
+    image = tmp / "esp.img"
+    build_image(str(args.efi), str(image), None, self_test=False)
+    state = {}
+
+    def log():
+        return (tmp / "serial.log").read_text(errors="replace")
+
+    def boot(exercise, image=image):
+        def body(port):
+            exercise(Computer(CranosClient("127.0.0.1", port), args.capture))
+        probe(tmp, image, exercise=body, memory_mib=MEMORY_MIB, extra_devices=qemu_memory(ram.name))
+
+    def finds(d):
+        # The desktop draws its first frames before the check begins.
+        assert d.check()["checked_mib"] == 0, d.check()
+        noticed = threading.Event()
+
+        def look():
+            while not noticed.is_set() and d.check()["state"] == "runs":
+                if any("memory of this computer is faulty" in c["label"] for c in d.controls()):
+                    d.screen("bad-memory-notice")
+                    noticed.set()
+
+        watch = threading.Thread(target=look)
+        watch.start()
+        result = d.checked()
+        watch.join()
+        print("first start", result, flush=True)
+        assert result["bad"] == names and result["bad_pages"] == 2, result
+        assert result["checked_mib"] > result["total_mib"] * 0.8, result
+        text = log()
+        for word in WORDS:
+            wrote, read = re.search(rf"wrong word at {word:#x}: wrote (\w+), read (\w+)", text).groups()
+            assert int(read, 16) == int(wrote, 16) & ~(1 << BIT) != int(wrote, 16), (wrote, read)
+        assert text.count("is bad, out of use now") == 2, text[-3000:]
+        assert noticed.is_set(), "no notice"
+        d.post("/desktop", dict(action="open", app="triage"))
+        d.press(tag="settings:triage")
+        d.control(tag="diagnostics:memory")
+        d.screen("bad-memory-page")
+        d.press(tag="diagnostics:memory")
+        wait(lambda: d.check()["checked_mib"] < result["checked_mib"], "no new round")
+        again = d.checked()
+        assert again["bad"] == names and again["checked_mib"] > result["total_mib"] * 0.8, again
+        state.update(total=result["total_mib"], file=d.client.get("/esp/read?path=/esp/CRANMEM.DAT")[0])
+
+    spoiler = subprocess.Popen([sys.executable, "-c", SPOIL, ram.name, str(1 << BIT % 8),
+                                *(str(place(word) + BIT // 8) for word in WORDS)])
+    try:
+        boot(finds)
+        assert spoiler.poll() is None
+    finally:
+        spoiler.kill()
+        spoiler.wait()
+    print("PASS the check finds both words and tells the person", flush=True)
+
+    # The bit works again, so only CranOS can change the two pages now.
+    view = mmap.mmap(ram.fileno(), 0)
+    mark = bytes(range(256)) * (PAGE // 256)
+    for page in pages:
+        view[place(page):place(page) + PAGE] = mark
+
+    def avoids(d):
+        result = d.checked()
+        print("second start", result, flush=True)
+        assert "2 bad pages on the list, 2 held by the loader, 0 taken out now" in log(), log()[-3000:]
+        assert result["bad"] == names and result["bad_pages"] == 2, result
+        # One bad page does not cut the memory of the guests in two.
+        assert state["total"] - 8 <= result["total_mib"] <= state["total"], (result, state["total"])
+        assert result["checked_mib"] > result["total_mib"] * 0.8, result
+
+    boot(avoids)
+    for page in pages:
+        assert view[place(page):place(page) + PAGE] == mark, f"something wrote into {page:#x}"
+    print("PASS the second start leaves both pages alone", flush=True)
+
+    # A list with pages that the firmware, the loader and the kernel use. Their texts tell the pages.
+    used = set()
+    for text in (b"[cranos-boot] FATAL GOP", b"[CRANOS_READY]"):
+        at = view.find(text)
+        assert at >= 0, text
+        for _ in range(30):
+            first = address(at) // PAGE
+            used.update(range(first, first + 8))
+            at = view.find(text, at + 1)
+            if at < 0:
+                break
+    lists = {"used": tmp / "used.dat", "damaged": tmp / "damaged.dat", "long": tmp / "long.dat"}
+    list_file(lists["used"], state["file"][8:16], used)
+    lists["damaged"].write_bytes(state["file"][:-1] + bytes([state["file"][-1] ^ 1]))
+    lists["long"].write_bytes(state["file"] * 400)
+
+    def starts(name):
+        def body(d):
+            wait(lambda: d.check()["checked_mib"] > 0, "the check did not start", 60)
+            text = log()
+            if name == "used":
+                found = re.search(r"(\d+) bad pages on the list, (\d+) held by the loader", text)
+                listed, held = map(int, found.groups())
+                print("pages in use", found.group(), flush=True)
+                assert listed == len(used) and 0 < held < listed, (listed, held)
+            else:
+                assert "the list of bad pages is damaged or belongs to other modules" in text, text[-3000:]
+                assert d.check()["bad_pages"] == 0, d.check()
+        return body
+
+    for name, path in lists.items():
+        other = tmp / f"{name}.img"
+        build_image(str(args.efi), str(other), None, self_test=False, extra_esp_files=[("CRANMEM.DAT", str(path))])
+        boot(starts(name), other)
+        print(f"PASS CranOS starts with a list of this kind: {name}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

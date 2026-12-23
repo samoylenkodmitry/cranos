@@ -317,8 +317,8 @@ mod svm_mmio {
         }
 
         pub fn restore(&mut self, state: &VirtioDevSnapshot, ram: &[u64], sent: u16) {
-            let bytes: Vec<u8> = ram.iter().flat_map(|word| word.to_ne_bytes()).collect();
-            unsafe { assert!(self.mem.write_bytes(0, &bytes)) };
+            self.ram.copy_from_slice(ram);
+            self.mem = GuestMemTable::linear(self.ram.as_mut_ptr() as u64, self.ram.len() * 8);
             self.device.restore(state);
             self.sent = sent;
         }

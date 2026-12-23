@@ -77,7 +77,8 @@ def install(client, package, timeout):
         time.sleep(2)
     print(f"{package}: {state['status']} ({state['error']}) in {time.monotonic() - started:.0f}s", flush=True)
     listing = post("/storage/vfs", {"action": "readdir", "path": "/vol0/cranos/images"})
-    images = {e["name"]: e["size"] for e in listing["entries"]}
+    # The folder of the job must be gone too.
+    images = {e["name"]: e["size"] for e in listing["entries"] if e["name"] not in (".", "..")}
     return state, images
 
 

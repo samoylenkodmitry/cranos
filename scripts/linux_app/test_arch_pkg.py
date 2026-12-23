@@ -67,8 +67,10 @@ def test_desktop_discovery_and_exec_parsing():
             "Name=Scientific   Calculator\n"
             "Exec=galculator %u --expr\n"
             "MimeType=text/x-sum;text/plain;\n"
+            "Icon=org.example.sum\n"
             "[Desktop Action New]\n"
             "Name=WrongSection\n"
+            "Icon=wrong\n"
             "Exec=/usr/bin/wrong\n",
             encoding="utf-8",
         )
@@ -84,7 +86,8 @@ def test_desktop_discovery_and_exec_parsing():
             root=fake_root,
         )
         argv = ["galculator", arch_pkg.TARGET, "--expr"]
-        assert found == ("Scientific Calculator", argv, ["text/x-sum", "text/plain"]), found
+        types = ["text/x-sum", "text/plain"]
+        assert found == ("Scientific Calculator", argv, types, "org.example.sum"), found
         assert arch_pkg.resolve_executable(found.argv, root=fake_root) == ["/usr/bin/galculator", *argv[1:]]
 
         # Office packages have a hidden entry for each kind of document.
@@ -393,7 +396,7 @@ def test_audio_shared_group_and_terminal_wrapper():
             root=root,
             terminal_argv=["/usr/bin/xterm", "-e"],
         )
-        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger", arch_pkg.TARGET], []), wrapped
+        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger", arch_pkg.TARGET], [], ""), wrapped
 
     # 2. Shared member specs parse cleanly and reject malformed/reserved specs.
     assert arch_pkg.parse_shared_member("browser=/usr/bin/firefox --new-window") == (
@@ -652,14 +655,15 @@ def test_every_package_of_a_container_starts_its_own_application():
         arch_pkg.collect_package_files = lambda names, **_: (names, names)
         arch_pkg.discover_desktop_app = lambda files, **_: (
             desktop[files[0]] and arch_pkg.DesktopApp(
-                desktop[files[0]], [f"/usr/bin/{files[0]}", *opens[files[0]]], ["text/plain"]))
+                desktop[files[0]], [f"/usr/bin/{files[0]}", *opens[files[0]]], ["text/plain"], f"{files[0]}-icon"))
         run = lambda listed: arch_pkg.package_members(listed, sysroot=root, terminal_argv=None, x11=False)
         try:
             members, packages, label = run({
                 "shop": ("official", "old-name"), "words": ("official", ""), "editor": ("aur", "")})
             # The desktop entry of the shop takes no file.
-            assert members == [("old-name", ["/usr/bin/shop"], False, None),
-                               ("editor", ["/usr/bin/editor", arch_pkg.TARGET], False, ["text/plain"])], members
+            editor = ["/usr/bin/editor", arch_pkg.TARGET]
+            assert members == [("old-name", ["/usr/bin/shop"], False, None, "shop-icon"),
+                               ("editor", editor, False, ["text/plain"], "editor-icon")], members
             assert packages == {"shop": ("official", "old-name"), "words": ("official", ""),
                                 "editor": ("aur", "editor")}, packages
             assert label == "Editor"
@@ -918,6 +922,49 @@ def test_an_image_names_a_display_server_that_restores_each_window_once():
     assert marker in (HERE / "wl_headless.c").read_bytes()
 
 
+def test_each_general_font_name_gives_a_font_of_its_kind():
+    # A hyphen without a backslash starts the size of the font.
+    names = {r"sans\-serif": "DejaVu Sans", "sans": "DejaVu Sans", r"system\-ui": "DejaVu Sans",
+             "Some Unknown Font": "DejaVu Sans", "serif": "DejaVu Serif",
+             "monospace": "DejaVu Sans Mono", "mono": "DejaVu Sans Mono"}
+    if shutil.which("fc-match") is None or shutil.which("fc-list") is None:
+        print("SKIP test_each_general_font_name: fc-match is missing")
+        return
+    listed = subprocess.run(["fc-list", ":style=Book", "file", "family"], check=True, capture_output=True, text=True)
+    files = {family: path for path, _, family in (line.partition(": ") for line in listed.stdout.splitlines())}
+    if not set(names.values()) <= files.keys():
+        print("SKIP test_each_general_font_name: the DejaVu fonts are missing")
+        return
+    rules = (HERE / "fonts.conf").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name in ("fonts", "links", "defaults"):
+            (root / name).mkdir()
+        for family in set(names.values()):
+            shutil.copy(files[family], root / "fonts")
+
+        def matches(text):
+            for path, own in (("/usr/share/fonts", "fonts"), ("/etc/fonts/conf.d", "links"),
+                              ("/usr/share/fontconfig/conf.default", "defaults"), ("/tmp/fonts", "cache")):
+                text = text.replace(f">{path}<", f">{root / own}<")
+            (root / "fonts.conf").write_text(text, encoding="utf-8")
+            env = dict(os.environ, FONTCONFIG_FILE=str(root / "fonts.conf"), XDG_DATA_HOME=str(root / "none"))
+            return {name: subprocess.run(["fc-match", "-f", "%{family}", name], env=env, check=True,
+                                         capture_output=True, text=True).stdout for name in names}
+
+        assert matches(rules) == names
+        # The file of older images gives the same font for each name.
+        old = "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>"
+        assert len(set(matches(old).values())) == 1
+        # A rule of a package comes before the rules of the image.
+        for folder in ("links", "defaults"):
+            rule = root / folder / "60-own.conf"
+            rule.write_text("<fontconfig><alias><family>sans-serif</family><prefer><family>DejaVu Serif</family>"
+                            "</prefer></alias></fontconfig>")
+            assert matches(rules)[r"sans\-serif"] == "DejaVu Serif", folder
+            rule.unlink()
+
+
 PACKAGE_ROOT = """
 import sys
 from pathlib import Path
@@ -985,6 +1032,7 @@ def main():
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback()
     test_an_image_names_a_display_server_that_restores_each_window_once()
+    test_each_general_font_name_gives_a_font_of_its_kind()
     print("PASS test_arch_pkg")
 
 

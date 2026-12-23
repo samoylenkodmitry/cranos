@@ -41,9 +41,7 @@ def exercise(port, capture, phase):
         pitch = (width * 3 + 3) & ~3
         row = height - 1 - y if height > 0 else y
         start = off + row * pitch + x * 3
-        # The shadow of the window in front takes a few levels from a full color.
-        strip = data[start:start + 60]
-        assert all(abs(got - want) <= 8 for got, want in zip(strip, bgr * 20)), (label, x, strip[:3])
+        assert data[start:start + 36] == bgr * 12, (label, x, data[start:start + 36].hex())
 
     def color(label, bgr, item):
         check_pixels(d.screen(label), label, bgr, item, 160)
@@ -85,8 +83,9 @@ def exercise(port, capture, phase):
         other = app("open", second)
         presented(other)
         data = d.screen("busy")
-        # Use a strip unique to each window. Their titles and center overlap.
-        check_pixels(data, "owner", bytes.fromhex("00ff00"), run, 16)
+        # Use a strip unique to each window. Their titles and center overlap. The shadow of
+        # the window in front starts 36 pixels to its left, at column 14 of the owner.
+        check_pixels(data, "owner", bytes.fromhex("00ff00"), run, 2)
         check_pixels(data, "busy", bytes.fromhex("ff0000"), other, 220)
         app("stop", other)
         time.sleep(1.4)

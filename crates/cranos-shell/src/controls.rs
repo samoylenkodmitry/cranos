@@ -403,11 +403,11 @@ pub fn GroupRow(title: String, detail: String, trailing: impl Fn() + 'static) {
 
 /// Column of places or sections at the left edge of a window.
 #[composable]
-pub fn Sidebar(content: impl Fn() + 'static) {
+pub fn Sidebar(width: f32, content: impl Fn() + 'static) {
     let p = palette();
     Column(
         Modifier::empty()
-            .width(metric::SIDEBAR_W)
+            .width(width)
             .fill_max_height()
             .background(p.sidebar)
             .draw_behind(move |scope| {

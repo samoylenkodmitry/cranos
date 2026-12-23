@@ -3281,6 +3281,9 @@ fn kernel_main(
                                 let mut s = shared.borrow_mut();
                                 s.desktop.open_or_focus(desktop::AppId::Triage);
                                 s.system_tab = tab;
+                                if tab == system_ui::SystemTab::Triage && s.triage_report.is_empty() {
+                                    s.actions.push(ui::UiAction::RefreshTriage);
+                                }
                                 if tab == system_ui::SystemTab::Displays {
                                     s.display_outputs = disp_out;
                                     s.virtual_displays = virt_disp;

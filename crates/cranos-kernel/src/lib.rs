@@ -37,6 +37,7 @@ mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
+mod file_claim;
 mod files_ui;
 mod forensics;
 mod gdt;

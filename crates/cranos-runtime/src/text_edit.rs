@@ -9,8 +9,8 @@ use core::ops::Range;
 /// What a field accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rules {
-    /// The text can have more than one line.
-    pub lines: bool,
+    /// Largest number of lines. A field has one, an editor has more.
+    pub lines: usize,
     /// Largest length in bytes.
     pub max: usize,
     /// The screen hides the text, so nobody can copy it.
@@ -41,6 +41,8 @@ pub enum Reply {
     Used,
     /// The text changed.
     Changed,
+    /// The new text did not fit. The field took the part that had room, perhaps nothing.
+    Full,
     /// The clipboard gets this text. The text of the field is the same.
     Copy(String),
     /// The clipboard gets this text, and the field lost it.
@@ -54,6 +56,8 @@ pub enum Reply {
 pub struct TextEdit {
     cursor: usize,
     mark: usize,
+    /// Length of the text after the last key.
+    len: usize,
     /// Characters before the cursor in its line, while Up and Down cross shorter lines.
     column: Option<usize>,
 }
@@ -67,13 +71,22 @@ impl TextEdit {
     /// The cursor stands at a byte, or at the start of the character there.
     pub fn at(text: &str, byte: usize) -> Self {
         let cursor = start_of_character(text, byte);
-        Self { cursor, mark: cursor, column: None }
+        Self { cursor, mark: cursor, len: text.len(), column: None }
     }
 
-    /// The same places. When the text changed somewhere else and has no such places, the cursor goes to its end.
+    /// The same places, or the end of a text that changed somewhere else.
     pub fn within(self, text: &str) -> Self {
-        let fits = |at| at <= text.len() && text.is_char_boundary(at);
-        if fits(self.cursor) && fits(self.mark) { self } else { Self::at_end(text) }
+        let same = self.len == text.len() && text.is_char_boundary(self.cursor) && text.is_char_boundary(self.mark);
+        if same { self } else { Self::at_end(text) }
+    }
+
+    /// Dots in the place of the characters, and the same cursor between them.
+    pub fn hidden(self, text: &str) -> (String, Self) {
+        const DOT: char = '\u{2022}';
+        let dots = |end| text[..end].chars().count() * DOT.len_utf8();
+        let own = self.within(text);
+        let hidden = Self { cursor: dots(own.cursor), mark: dots(own.mark), len: dots(text.len()), column: None };
+        (text.chars().map(|_| DOT).collect(), hidden)
     }
 
     pub fn cursor(&self) -> usize {
@@ -92,7 +105,7 @@ impl TextEdit {
         match key {
             EditKey::Char(c) if ctrl => return self.shortcut(text, c.to_ascii_lowercase(), rules),
             EditKey::Char(c) => return self.insert(text, c.encode_utf8(&mut [0; 4]), rules),
-            EditKey::Enter if rules.lines && !ctrl => return self.insert(text, "\n", rules),
+            EditKey::Enter if rules.lines > 1 && !ctrl => return self.insert(text, "\n", rules),
             EditKey::Enter => return Reply::Ignored,
             EditKey::Backspace | EditKey::Delete => {
                 let mut range = self.selection();
@@ -107,7 +120,7 @@ impl TextEdit {
                 self.replace(text, range, "");
                 return Reply::Changed;
             }
-            EditKey::Up | EditKey::Down if !rules.lines => return Reply::Ignored,
+            EditKey::Up | EditKey::Down if rules.lines < 2 => return Reply::Ignored,
             _ => {}
         }
         let selected = self.selection();
@@ -150,11 +163,12 @@ impl TextEdit {
     pub fn paste(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
         *self = self.within(text);
         self.column = None;
-        let new = if rules.lines { new } else { new.trim_end_matches(['\r', '\n']) };
+        let page = rules.lines > 1;
+        let new = if page { new } else { new.trim_end_matches(['\r', '\n']) };
         let mut clean = String::new();
         for c in new.replace("\r\n", "\n").chars() {
             match c {
-                '\n' if rules.lines => clean.push(c),
+                '\n' if page => clean.push(c),
                 '\n' | '\r' | '\t' => clean.push(' '),
                 c if c.is_control() => {}
                 c => clean.push(c),
@@ -188,18 +202,27 @@ impl TextEdit {
     fn insert(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
         let range = self.selection();
         let room = rules.max.saturating_sub(text.len() - range.len());
-        let new = &new[..start_of_character(new, room)];
-        if new.is_empty() {
-            return Reply::Used;
+        let mut part = &new[..start_of_character(new, room)];
+        let ends = |text: &str| text.matches('\n').count();
+        let more = rules.lines.saturating_sub(1 + ends(text) - ends(&text[range.clone()]));
+        if let Some((end, _)) = part.match_indices('\n').nth(more) {
+            part = &part[..end];
         }
-        self.replace(text, range, new);
-        Reply::Changed
+        if !part.is_empty() {
+            self.replace(text, range, part);
+        }
+        match (part.len() == new.len(), new.is_empty()) {
+            (false, _) => Reply::Full,
+            (true, true) => Reply::Used,
+            (true, false) => Reply::Changed,
+        }
     }
 
     fn replace(&mut self, text: &mut String, range: Range<usize>, new: &str) {
         self.cursor = range.start + new.len();
         self.mark = self.cursor;
         text.replace_range(range, new);
+        self.len = text.len();
     }
 }
 

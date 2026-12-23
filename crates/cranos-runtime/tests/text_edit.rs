@@ -1,7 +1,7 @@
 use cranos_runtime::text_edit::{EditKey::*, *};
 
-const LINE: Rules = Rules { lines: false, max: 512, secret: false };
-const PAGE: Rules = Rules { lines: true, ..LINE };
+const LINE: Rules = Rules { lines: 1, max: 512, secret: false };
+const PAGE: Rules = Rules { lines: 5, ..LINE };
 
 /// The text with `|` at the cursor and `[` `]` around the selection.
 fn show(text: &str, edit: TextEdit) -> String {
@@ -119,13 +119,21 @@ fn the_clipboard_gets_and_gives_the_selected_text() {
 #[test]
 fn a_full_field_takes_the_part_that_has_room() {
     let mut field = Field::new("abcd", Rules { max: 6, ..LINE });
-    assert_eq!(field.edit.paste(&mut field.text, "яя", field.rules), Reply::Changed);
+    assert_eq!(field.edit.paste(&mut field.text, "яя", field.rules), Reply::Full);
     assert_eq!(field.text, "abcdя");
-    assert_eq!(field.press(Char('x'), false, false), Reply::Used);
+    assert_eq!(field.press(Char('x'), false, false), Reply::Full);
     // The selected text makes room.
     field.shift(&[Home]);
-    assert_eq!(field.edit.paste(&mut field.text, "1234567", field.rules), Reply::Changed);
+    assert_eq!(field.edit.paste(&mut field.text, "1234567", field.rules), Reply::Full);
     assert_eq!(show(&field.text, field.edit), "123456|");
+    // An editor has a largest number of lines too.
+    let mut page = Field::new("1\n2", Rules { lines: 3, ..PAGE });
+    assert_eq!(page.edit.paste(&mut page.text, "\n3\n4", page.rules), Reply::Full);
+    assert_eq!(show(&page.text, page.edit), "1\n2\n3|");
+    assert_eq!(page.press(Enter, false, false), Reply::Full);
+    page.shift(&[Up]);
+    assert_eq!(page.press(Enter, false, false), Reply::Changed);
+    assert_eq!(show(&page.text, page.edit), "1\n2\n|");
 }
 
 #[test]
@@ -154,8 +162,21 @@ fn a_text_that_changed_elsewhere_keeps_the_cursor_inside() {
     field.shift(&[Home]);
     field.text = "я".into();
     assert_eq!(show(&field.text, field.edit.within(&field.text)), "я|");
-    assert_eq!(field.keys(&[Char('!')]), "я!|");
+    // A longer text from a list, too.
+    field = Field::new("a", LINE);
+    field.text = "a longer one".into();
+    assert_eq!(show(&field.text, field.edit.within(&field.text)), "a longer one|");
+    assert_eq!(field.keys(&[Char('!')]), "a longer one!|");
     assert_eq!(TextEdit::at("яя", 3).cursor(), 2);
     field.text.clear();
     assert_eq!(field.press(Backspace, false, false), Reply::Used);
+}
+
+#[test]
+fn a_password_shows_dots_with_the_same_cursor() {
+    let mut field = Field::new("päss", Rules { secret: true, ..LINE });
+    field.keys(&[Left]);
+    field.shift(&[Left, Left]);
+    let (dots, edit) = field.edit.hidden(&field.text);
+    assert_eq!(show(&dots, edit), "\u{2022}[|\u{2022}\u{2022}]\u{2022}");
 }

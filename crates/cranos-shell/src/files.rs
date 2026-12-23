@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
 use crate::controls::{Action, ButtonKind, ContentBar, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
@@ -74,7 +75,7 @@ pub struct Browser {
     pub forward: Option<Action>,
     pub up: Option<Action>,
     pub query: String,
-    pub typing: bool,
+    pub cursor: Option<TextEdit>,
     pub focus_query: Action,
     /// Menu with the actions of the folder.
     pub more: Action,
@@ -221,7 +222,7 @@ fn Tools(state: Browser, query_w: f32) {
         Some(Symbol::Search),
         state.query.clone(),
         "Search".into(),
-        state.typing,
+        state.cursor,
         Modifier::empty().width(query_w),
         move || focus.run(),
     );

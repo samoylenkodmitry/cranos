@@ -37,6 +37,7 @@ pub mod virtual_nvme;
 pub mod virtual_pci;
 pub mod virtual_xhci;
 pub mod vram_layout;
+pub mod volume_path;
 pub mod vr_bus;
 pub mod vr_presentation;
 pub mod guest;

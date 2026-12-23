@@ -215,8 +215,9 @@ fn join_path(dir: &str, name: &str) -> String {
 pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexStats, String> {
     let t0 = cpu::now_nanos();
     let root_norm = if root.trim().is_empty() { "/" } else { root.trim() };
-    let is_ntfs = root_norm.starts_with("/ntfs");
-    let is_other = ["/esp", "/data", "/ram", "/exfat", "/iso"].iter().any(|volume| root_norm.starts_with(volume));
+    let volume = cranos_runtime::volume_path::volume_kind(root_norm);
+    let is_ntfs = volume == Some("ntfs");
+    let is_other = volume.is_some() && !is_ntfs;
     let max_docs = max_files.clamp(1, 32_000);
     let max_bytes = max_mb.clamp(1, 512) * 1024 * 1024;
 

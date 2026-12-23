@@ -9,6 +9,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::volume_path::volume_kind;
+
 use crate::ext4::FsDirEntry;
 use crate::web::SearchResult;
 use crate::zim::{ZimArchiveInfo, ZimSearchHit};
@@ -1262,7 +1264,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: sz as u64,
             })
             .collect()
-    } else if p.starts_with("/ntfs") {
+    } else if volume_kind(p) == Some("ntfs") {
         let list = crate::ntfs::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|e| FsDirEntry {
@@ -1272,7 +1274,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: e.size,
             })
             .collect()
-    } else if p.starts_with("/data") {
+    } else if volume_kind(p) == Some("data") {
         let list = crate::fat32::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|(name, is_dir, sz)| FsDirEntry {
@@ -1282,7 +1284,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: sz as u64,
             })
             .collect()
-    } else if p.starts_with("/exfat") {
+    } else if volume_kind(p) == Some("exfat") {
         let list = crate::exfat::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|e| FsDirEntry {
@@ -1292,7 +1294,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: e.size,
             })
             .collect()
-    } else if p.starts_with("/iso") {
+    } else if volume_kind(p) == Some("iso") {
         let list = crate::iso9660::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|e| FsDirEntry {
@@ -1302,7 +1304,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: e.size,
             })
             .collect()
-    } else if p.starts_with("/esp") {
+    } else if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))
@@ -1330,9 +1332,7 @@ pub fn parent_dir(path: &str) -> String {
     if trimmed.is_empty() || trimmed == "/ram" || trimmed == "/esp0" || trimmed == "/data" {
         return String::from(path);
     }
-    if (trimmed.starts_with("/data") || trimmed.starts_with("/esp"))
-        && trimmed.matches('/').count() <= 1
-    {
+    if matches!(volume_kind(trimmed), Some("data" | "esp")) && trimmed.matches('/').count() <= 1 {
         return alloc::format!("{}/", trimmed);
     }
     if let Some((vol, rel)) = trimmed.split_once(':') {
@@ -1345,7 +1345,7 @@ pub fn parent_dir(path: &str) -> String {
             Some(i) => alloc::format!("{}:{}", vol, &r[..i]),
         };
     }
-    if trimmed.starts_with("/ntfs") && trimmed.matches('/').count() <= 1 {
+    if volume_kind(trimmed) == Some("ntfs") && trimmed.matches('/').count() <= 1 {
         return alloc::format!("{}/", trimmed);
     }
     match trimmed.rfind('/') {
@@ -1363,16 +1363,16 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
         return crate::cranscript::ram_read(p)
             .ok_or_else(|| String::from("file not found in /ram"));
     }
-    if p.starts_with("/ntfs") {
+    if volume_kind(p) == Some("ntfs") {
         return crate::ntfs::read_text_file(p, 1, 160, 12_000).map_err(String::from);
     }
-    if p.starts_with("/data") {
+    if volume_kind(p) == Some("data") {
         let bytes = crate::fat32::read_file(p, 12_000).map_err(String::from)?;
         return core::str::from_utf8(&bytes)
             .map(String::from)
             .map_err(|_| String::from("binary file on CranOS storage"));
     }
-    if p.starts_with("/esp") {
+    if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))
@@ -1406,24 +1406,24 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let take = raw.len().min(max_bytes);
         return Ok((raw[..take].to_vec(), total));
     }
-    if p.starts_with("/ntfs") {
+    if volume_kind(p) == Some("ntfs") {
         if max_bytes <= 4 * 1024 * 1024 {
             return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);
         }
         return crate::ntfs::read_file_all(p, max_bytes).map_err(String::from);
     }
-    if p.starts_with("/data") {
+    if volume_kind(p) == Some("data") {
         let bytes = crate::fat32::read_file(p, max_bytes).map_err(String::from)?;
         let total = bytes.len() as u64;
         return Ok((bytes, total));
     }
-    if p.starts_with("/exfat") {
+    if volume_kind(p) == Some("exfat") {
         return crate::exfat::read_file_range(p, 0, max_bytes).map_err(String::from);
     }
-    if p.starts_with("/iso") {
+    if volume_kind(p) == Some("iso") {
         return crate::iso9660::read_file_range(p, 0, max_bytes).map_err(String::from);
     }
-    if p.starts_with("/esp") {
+    if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))

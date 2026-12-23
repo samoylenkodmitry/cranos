@@ -10,10 +10,11 @@ must have everything. A program that never ends must stop the restart, and Cance
 A close keeps the memory of a program for its next start. The cases close-memory and close-mount use
 a program with much memory and a program with a mounted folder. CranOS can lack the memory copy for
 both of them. The case close-changed changes a file of the closed program on the desktop. The program
-must show the new file after its next start and must not write its old text over it.
+must show the new file after its next start and must not write its old text over it. The cases
+files and browser only check the home: files that lose their name while they are open, and Chrome.
 
---expect-loss turns the result of every case around except close. Use it on a CranOS that ends the
-programs without a request.
+--expect-loss turns the result of every case around except close, files and browser. Use it on
+a CranOS that ends the programs without a request.
 The host needs KVM with nested AMD SVM and the libX11 headers. The image comes from
 scripts/linux_app/build.py on a machine with Chrome.
 """
@@ -26,7 +27,7 @@ import sys
 import tempfile
 import time
 
-from day_steps import NO_ANSWER, Page, Picture, Steps, connect, wait_for
+from day_steps import NO_ANSWER, Page, Picture, Steps, connect, folder_support, wait_for
 from linux_guest import start_entry, surfaces
 from make_guest_volume import create
 from make_usb_image import build_image
@@ -41,6 +42,7 @@ PROGRAMS = {
     "refuses": ("", "Refuses"),
     "heavy": ("+ram=8192", "Much Memory"),
     "mounted": ("+mount=docs=/vol0/docs:ro", "Mounted"),
+    "files": ("", "Open Files"),
 }
 WORK = "It's 5 o'clock: \"A+B\" ~50% (done)?!"
 CHANGED = "Changed on the desktop after the close"
@@ -55,20 +57,43 @@ def edit_image(tmp, source, memory):
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "test_unsaved.c", "-lX11",
                     "-o", tmp / "unsaved"], check=True)
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "test_home_files.c", "-o", tmp / "home_files"],
+                   check=True)
     subprocess.run(["cc", "-static", "-Os", "-Wall", "-Wextra", "-Werror", HERE / "test_home_origin.c",
                     "-o", tmp / "origin"], check=True)
     shutil.copyfile(HERE / "work_day_page.html", tmp / "storage.html")
+    shutil.copyfile(shutil.which("df"), tmp / "df")
     subprocess.run(["debugfs", "-R", f"dump /apps/chrome.sh {tmp / 'launcher'}", image], check=True,
                    capture_output=True)
     assert "chrome" in (tmp / "launcher").read_text(), "the image has no Chrome"
-    (tmp / "browser.sh").write_text("/mnt/origin &\nexport CRANOS_OPEN_URL=http://127.0.0.1:8123/\n"
-                                    "exec /usr/bin/bash /mnt/chrome.sh\n")
+    # CranOS keeps the empty window of an ended program. End the display too, so the log has the reason.
+    (tmp / "browser.sh").write_text("""\
+/mnt/origin &
+export CRANOS_OPEN_URL=http://127.0.0.1:8123/
+/usr/bin/bash /mnt/chrome.sh &
+script=$!
+while [[ -d /proc/$script ]]; do
+    for one in /proc/[0-9]*; do
+        read -r name <"$one/comm" && [[ $name == chrome ]] || continue
+        cat "$one/maps" >/tmp/maps.new && [[ -s /tmp/maps.new ]] && cp /tmp/maps.new /tmp/maps
+        break
+    done 2>/dev/null
+    sleep 1
+done
+wait $script
+echo "REPORT Chrome ended with status $?"
+/mnt/df -k "$HOME" /tmp
+while read -r line; do [[ $line != *"$HOME"* ]] || echo "$line"; done </tmp/maps
+kill "$(cat /tmp/cranos-x11.pid)"
+""")
     (tmp / "unsaved.sh").write_text("exec /mnt/unsaved\n")
     (tmp / "refuses.sh").write_text("exec /mnt/unsaved refuse\n")
     (tmp / "heavy.sh").write_text(f"exec /mnt/unsaved memory {memory}\n")
     (tmp / "mounted.sh").write_text("exec /mnt/unsaved\n")
-    commands = ["rm /apps/chrome.sh"]
-    for name, path, mode in (("unsaved", "/unsaved", "0755"), ("origin", "/origin", "0755"),
+    (tmp / "files.sh").write_text("exec /mnt/home_files\n")
+    commands = ["rm /apps/chrome.sh", *folder_support(tmp)]
+    for name, path, mode in (("unsaved", "/unsaved", "0755"), ("origin", "/origin", "0755"), ("df", "/df", "0755"),
+                             ("home_files", "/home_files", "0755"), ("files.sh", "/apps/files.sh", "0644"),
                              ("storage.html", "/storage.html", "0644"), ("launcher", "/chrome.sh", "0644"),
                              ("browser.sh", "/apps/chrome.sh", "0644"), ("unsaved.sh", "/apps/unsaved.sh", "0644"),
                              ("refuses.sh", "/apps/refuses.sh", "0644"), ("heavy.sh", "/apps/heavy.sh", "0644"),
@@ -76,6 +101,8 @@ def edit_image(tmp, source, memory):
         commands += [f"write {name} {path}", f"sif {path} mode 010{mode}"]
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input="\n".join(commands) + "\n",
                    text=True, check=True, stdout=subprocess.DEVNULL)
+    # The hole at the end takes no blocks. It leaves room for the folder homes on the data disk.
+    subprocess.run(["truncate", "-s", "+4G", image], check=True)
     return image
 
 
@@ -110,10 +137,10 @@ class Session:
 
     def show(self, surface):
         d = self.desktop
-        d.post("/desktop", dict(action="open", app="guest", x=264, y=72, w=1120, h=735))
         if d.get("/vm/window").get("surface_id") != surface:
-            d.press(tag=f"guest:session:{surface}")
+            d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
         wait_for("session in front", lambda: d.get("/vm/window")["surface_id"] == surface)
+        d.post("/desktop", dict(action="open", app="guest", surface_id=surface, x=264, y=72, w=1120, h=735))
 
     def view(self):
         found = self.desktop.controls(tag="guest:view")
@@ -182,8 +209,10 @@ class Session:
         sizes = {e["name"]: e["size"] for e in found if e["name"].startswith("save")}
         steps.note(f"files on the disk between the two starts: {sizes}")
 
-    def again(self, program, steps):
-        """Start the program again. It is a new one or it goes on with its old memory. Return its report."""
+    def again(self, program, steps, use=None):
+        """Start the program again. It is a new one or it goes on with its old memory. Return its report.
+
+        A program with its old memory runs `use` between its report and its end."""
         at = len(self.text())
         surface = start_entry(self.desktop, self.programs.index(program), saved=True)
 
@@ -201,8 +230,12 @@ class Session:
 
         wait_for("program after the second start", back, 120)
         if not line():
+            steps.picture("again-unsaved")
             self.desktop.post("/input", dict(type="key", code="F3"))
-        text = wait_for("report of the program", line, 20)[1]
+            if use:
+                use()
+            self.desktop.post("/input", dict(type="key", code="F5"))
+        text = wait_for("report of the program", line, 60)[1]
         steps.note(text)
         report = dict(re.findall(r"(\w+)=(\w+)", text.partition(" work=")[0]))
         report["work"], report["file"] = re.search(r" work=\[(.*)\] file=\[(.*)\]", text).groups()
@@ -294,20 +327,48 @@ def changed_case(session, steps):
     assert vfs("read", path)["text"] == WORK
     vfs("write", path, text=CHANGED)
     assert vfs("read", path)["text"] == CHANGED
-    report, lost = session.again("unsaved", steps), []
+
+    def save():
+        """A person sees a program that is open. The next save is an ordinary step."""
+        session.desktop.post("/input", dict(type="key", code="F4"))
+        time.sleep(10)
+
+    report, lost = session.again("unsaved", steps, save), []
     if report["file"] != CHANGED:
         lost.append(f"the program reads the old file: {report['file']}")
     if report["work"] != CHANGED:
         lost.append(f"the program shows its old text: {report['work']}")
-    if report["start"] == "same":
-        # A person sees a program that is open. The next save is an ordinary step.
-        session.desktop.post("/input", dict(type="key", code="F4"))
-        time.sleep(40)
     after = vfs("read", path)["text"]
     steps.note(f"the file on the disk at the end: {after}")
     if after != CHANGED:
         lost.append(f"the change on the desktop: {after}")
     return lost
+
+
+def files_case(session, steps):
+    """A program keeps the content of an open file that lost its name or that another file replaced."""
+    at = len(session.text())
+    start_entry(session.desktop, 0, saved=True)
+    text = wait_for("report of the program", lambda: (r := session.text()[at:]).count("REPORT mapped-growth=") and r, 120)
+    results = re.findall(r"REPORT ([a-z-]+)=([^\n]*)", text)
+    for name, result in results:
+        steps.note(f"{name}: {result}")
+    assert results[0] == ("plain", "ok"), results
+    return [f"{name}: {result}" for name, result in results if result != "ok"]
+
+
+def browser_case(session, steps):
+    """Chrome maps files of its profile. It must live with its home for a minute."""
+    surface, at = session.start("chrome"), len(session.text())
+    session.page.wait("test page in Chrome", seconds=120)
+    began = time.monotonic()
+    while time.monotonic() - began < 60:
+        ended = re.search(r"REPORT (Chrome ended[^\n]*)", session.text()[at:])
+        assert not ended and surface in session.sessions(), \
+            f"{time.monotonic() - began:.0f} s after its first page: {ended and ended[1]}"
+        time.sleep(1)
+    session.page.wait("test page after a minute")
+    return []
 
 
 def refuse_case(session, steps):
@@ -345,6 +406,8 @@ CASES = {
     "close-changed": (changed_case, ["unsaved"], True),
     "close-memory": (close_one, ["heavy"], True),
     "close-mount": (close_one, ["mounted"], True),
+    "files": (files_case, ["files"], False),
+    "browser": (browser_case, ["chrome"], False),
     "restart": (restart_case, ["unsaved", "chrome"], True),
     "refuse": (refuse_case, ["refuses"], True),
 }
@@ -370,7 +433,7 @@ def run(home, way, args):
         build_data_disk(image, tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
         volumes, homes = [], {}
         for program in programs:
-            if home == "volume":
+            if (args.browser_home or home if program == "chrome" else home) == "volume":
                 volumes.append(tmp / f"{program}.img")
                 homes[program] = create(volumes[-1], 512)
             else:
@@ -406,6 +469,10 @@ def run(home, way, args):
                          memory_mib=24576 if way == "close-memory" else 12288, cpus=8, allow_reboot=True, exercise=exercise)
         finally:
             shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
+            if way == "browser":
+                # Chrome writes a report of a crash into its profile.
+                subprocess.run(["debugfs", "-R", f'rdump "/homes/chrome/profile/Crash Reports" {args.capture}',
+                                f"{tmp / 'data.img'}?offset={1 << 20}"], capture_output=True)
 
 
 def main():
@@ -414,10 +481,11 @@ def main():
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--home", choices=("folder", "volume"), action="append",
                         help="a folder on a disk of CranOS, or an own volume. The default is both")
+    parser.add_argument("--browser-home", choices=("folder", "volume"), help="another home for Chrome only")
     parser.add_argument("--case", choices=tuple(CASES), action="append", help="the default is every case")
     parser.add_argument("--memory", type=int, default=6144, help="MiB that the program of close-memory uses")
     parser.add_argument("--expect-loss", action="store_true",
-                        help="pass only when each case except close loses something")
+                        help="pass only when each case except close, files and browser loses something")
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)

@@ -7,7 +7,9 @@
 // the files are then 30 s, 5 s and 1 s old. The program finds the marker of its first run at the
 // next start. Then it only prints what it finds in its home. The kernel log shows this line. A close
 // can also keep the memory of the program. The next start then shows the same window. The key F3
-// prints the line with the text from the memory. The key F4 saves the text like an editor does.
+// prints the line with the text from the memory. The key F4 saves the text like an editor does. The
+// key F5 ends the display of the session. CranOS logs the output of a session with an error only, and a
+// session goes on without its program.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -89,6 +91,15 @@ static int use_memory(size_t mib) {
     return 1;
 }
 
+static int end_session(void) {
+    int bridge = 0;
+    FILE *file = fopen("/tmp/cranos-x11.pid", "r");
+    if (!file || fscanf(file, "%d", &bridge) != 1 || bridge < 2)
+        return 9;
+    fclose(file);
+    return kill(bridge, SIGTERM) ? 9 : 3;
+}
+
 int main(int argc, char **argv) {
     int refuse = argc > 1 && !strcmp(argv[1], "refuse");
     if (!access("started", F_OK))
@@ -135,6 +146,8 @@ int main(int argc, char **argv) {
                     clock_gettime(CLOCK_MONOTONIC, &first);
                 else if (key == XK_F3)
                     report("same", text);
+                else if (key == XK_F5)
+                    return end_session();
                 else if (key == XK_F4 && !save("work", text, len, 0))
                     return 8;
                 else if (count == 1 && typed[0] >= ' ' && typed[0] < 127 && len + 1 < sizeof(text))

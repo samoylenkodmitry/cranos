@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from audio_capture import RATE, level, tail
-from day_steps import NO_ANSWER, NotRun, Page, Steps, connect, wait_for
+from day_steps import NO_ANSWER, NotRun, Page, Steps, connect, folder_support, wait_for
 from linux_guest import surfaces
 from make_usb_image import build_image
 from test_disk_faults_boot import Monitor
@@ -223,10 +223,15 @@ class Person:
         self.steps.picture(entry["label"])
         return surface
 
+    def front(self, surface=None):
+        """Show the window of the Linux programs with one session. The default is the last one."""
+        now = self.d.get("/vm/window")["surface_id"]
+        surface = surface or now
+        self.d.post("/desktop", dict(action="open" if surface == now else "focus", app="guest", surface_id=surface))
+        wait_for("session in front", lambda: self.d.get("/vm/window")["surface_id"] == surface, 10)
+
     def end(self, surface, seconds=30):
-        self.d.post("/desktop", dict(action="open", app="guest"))
-        if self.d.get("/vm/window").get("surface_id") != surface:
-            self.d.press(tag=f"guest:session:{surface}")
+        self.front(surface)
         self.d.press(tag="window:close", owner="desktop:guest")
         at = time.monotonic()
         wait_for("end of the program", lambda: surface not in self.sessions(), seconds)
@@ -367,7 +372,7 @@ def day(p, record):
     with steps("copy from CranOS to the browser", needs=page):
         steps.ready()
         d.post("/clipboard", {"text": "From CranOS: 100% & more"})
-        d.post("/desktop", dict(action="open", app="guest"))
+        p.front()
         steps.picture("before the paste")
         d.press(tag="guest:paste")
         steps.note("one click on Paste Clip in the title bar allows it")
@@ -386,7 +391,7 @@ def day(p, record):
         p.key("v", ctrl=True)
         p.page.wait("pasted text", lambda s: "Copied in the browser: 1 + 1 = 2!" in s["text"], 15)
         p.end(d.get("/vm/window")["surface_id"])
-        d.post("/desktop", dict(action="open", app="guest"))
+        p.front()
         p.page.wait("first browser", lambda s: s["copied"], 30)
     with steps("sign in", needs=page):
         steps.ready()
@@ -441,7 +446,7 @@ def day(p, record):
         assert found and found[1] == NOTE.strip(), found and found[1]
     with steps("sound of the browser during file saves", needs=page):
         steps.ready()
-        d.post("/desktop", dict(action="open", app="guest"))
+        p.front()
         d.post("/audio", {"volume_pct": 100, "muted": False})
         before = d.get("/audio")
         p.page.click("tone")
@@ -599,7 +604,8 @@ def test_image(tmp, source):
     (tmp / "mounted.sh").write_text(
         'echo "REPORT mount=[$(cat /host/docs/note.txt 2>&1)]" >&2\nexec /mnt/test_unsaved\n')
     (tmp / "crash.sh").write_text("/mnt/test_tone 480 left crash 12 &\nexec /mnt/test_unsaved\n")
-    commands = [f"write {name} /{name}\nsif /{name} mode 0100755" for name in ("test_unsaved", "test_tone")]
+    commands = folder_support(tmp)
+    commands += [f"write {name} /{name}\nsif /{name} mode 0100755" for name in ("test_unsaved", "test_tone")]
     commands += ["sif /test_tone mode 0104755", "sif /test_tone uid 0"]
     commands += [f"write {name}.sh /apps/{name}.sh\nsif /apps/{name}.sh mode 0100755"
                  for name in ("refuses", "crash", "mounted")]

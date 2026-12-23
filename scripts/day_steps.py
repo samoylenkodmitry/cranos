@@ -5,7 +5,9 @@ and the end of the kernel log. The module also reads work_day_page.html from the
 """
 from http.client import HTTPException
 import json
+from pathlib import Path
 import struct
+import subprocess
 import time
 import traceback
 import zlib
@@ -14,6 +16,16 @@ from cranos_ctl import CranosClient
 from test_rust_app import Desktop
 
 NO_ANSWER = (OSError, HTTPException, ValueError)
+
+
+def folder_support(tmp):
+    """Return the debugfs commands that give an image the program for homes and mounts in folders."""
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).parent / "linux_app/vfs_ro.c",
+                    "-o", tmp / "vfs_ro"], check=True)
+    (tmp / "one").write_text("1\n")
+    return ["rm /vfs_ro", "write vfs_ro /vfs_ro", "sif /vfs_ro mode 0100755",
+            "rm /etc/cran-vfs-ro-v1", "write one /etc/cran-vfs-ro-v1",
+            "rm /etc/cran-vfs-daemon-v1", "write one /etc/cran-vfs-daemon-v1"]
 
 
 class NotRun(Exception):

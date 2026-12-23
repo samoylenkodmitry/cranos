@@ -983,6 +983,14 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/esp/docs/WIFI.KEY",
         "/esp/docs/WIFI.BAK",
         "WIFI.BAK",
+        "/esp/EFI/cranos/token",
+        "/esp0/EFI/CRANOS/TOKEN",
+        "esp0:/EFI/cranos/token",
+        "/EFI/cranos/token/",
+        "EFI/cranos/token.",
+        "/EFI/cranos/TOKEN.BAK",
+        "/EFI/cranos/sub/../token",
+        "/vfat1/EFI/cranos/token",
     ] {
         assert!(
             is_restricted_secret_path(blocked_all),
@@ -1018,6 +1026,11 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/esp/docs/WIFI.TXT",
         "/esp/WIFI.TXT",
         "/esp/EFI/cranos/sub/WIFI.TXT",
+        "token",
+        "/vol0/home/s/project/token",
+        "/esp/cranos/token",
+        "/esp/EFI/cranos/sub/token",
+        "/esp/EFI/cranos/tokens",
     ] {
         assert!(
             !is_restricted_secret_path(allowed),

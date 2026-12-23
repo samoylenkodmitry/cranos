@@ -952,6 +952,8 @@ fn a_start_reads_its_memory_in_short_steps() {
 #[test]
 fn a_start_takes_over_the_preparation_after_the_boot() {
     let _lock = boot();
+    // The preparation begins with the newest program.
+    save_large("three", 3, 1).unwrap();
     save_large("one", 1, 20).unwrap();
     save_large("two", 2, 1).unwrap();
     restart();
@@ -960,7 +962,6 @@ fn a_start_takes_over_the_preparation_after_the_boot() {
     for _ in 0..4 {
         let _ = step_prefetch();
     }
-    // The preparation begins with the newest program.
     assert_eq!(cached(), [("two".into(), 2)]);
     let mut start = begin_start("one");
     assert!(start.pass().is_none());
@@ -983,8 +984,10 @@ fn a_copy_never_takes_the_place_of_a_starting_program() {
         if let Some(memory) = start.pass() {
             break memory;
         }
-        disk().now += 1_000_000;
-        assert!(save::step());
+        // The copy would overtake the start if it did not wait.
+        for _ in 0..200 {
+            assert!(pass());
+        }
     };
     assert_eq!(memory, Some(1));
     drop(start);

@@ -86,10 +86,12 @@ def type_everything(typist):
     typist.expect("")
     typist.layouts("us,ru", "ru", caps=True)
     typist.tap(A)
+    typist.expect("Ф")
+    # Xlib reads a waiting key with the newest list, so the list changes after the letter.
     typist.layouts("de,us", "de")
     typist.tap(ALT_GR, Q)
     typist.tap(KEYPAD_7)
-    typist.expect("Ф", "Ф@", "Ф@7")
+    typist.expect("Ф@", "Ф@7")
 
 
 def main():

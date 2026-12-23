@@ -26,6 +26,28 @@ BANK = 17 * PAGE
 SCALE = 4
 
 
+def wait_for_result(d, app, run, phase, i, color):
+    end = time.monotonic() + 30
+    while True:
+        # A stopped run cannot present a frame. Query its run ID before
+        # transferring a desktop bitmap, including on a repaint retry.
+        metrics = app("metrics", run)
+        if not metrics["presented"]:
+            assert time.monotonic() < end, (phase, i, metrics)
+            time.sleep(0.015)
+            continue
+        bmp = d.screen(f"{phase}-{i}", scale=SCALE, settle=0)
+        off, _, width, height = struct.unpack_from("<IIii", bmp, 10)
+        pitch = (width * 3 + 3) & ~3
+        x, y = (205 + i * 50) // SCALE, (208 + i * 50) // SCALE
+        pos = off + (height - 1 - y if height > 0 else y) * pitch + x * 3
+        if bmp[pos:pos + 60] == color * 20:
+            break
+        assert bmp[pos:pos + 60] != IO_ERROR * 20, (phase, i, "private file I/O error", metrics)
+        assert time.monotonic() < end, (phase, i, bmp[pos:pos + 3], color)
+        time.sleep(0.015)
+
+
 def check(port, capture, phase, expected):
     d = Desktop(CranosClient("127.0.0.1", port), capture)
 
@@ -43,25 +65,7 @@ def check(port, capture, phase, expected):
     for i, (item, color) in enumerate(zip(items, expected)):
         run = app("open", item)
         assert run["surface"]
-        end = time.monotonic() + 30
-        while True:
-            # A stopped run cannot present a frame. Query its run ID before
-            # transferring a desktop bitmap, including on a repaint retry.
-            metrics = app("metrics", run)
-            if not metrics["presented"]:
-                assert time.monotonic() < end, (phase, i, metrics)
-                time.sleep(0.015)
-                continue
-            bmp = d.screen(f"{phase}-{i}", scale=SCALE, settle=0)
-            off, _, width, height = struct.unpack_from("<IIii", bmp, 10)
-            pitch = (width * 3 + 3) & ~3
-            x, y = (205 + i * 50) // SCALE, (208 + i * 50) // SCALE
-            pos = off + (height - 1 - y if height > 0 else y) * pitch + x * 3
-            if bmp[pos:pos + 60] == color * 20:
-                break
-            assert bmp[pos:pos + 60] != IO_ERROR * 20, (phase, i, "private file I/O error", metrics)
-            assert time.monotonic() < end, (phase, i, bmp[pos:pos + 3], color)
-            time.sleep(0.015)
+        wait_for_result(d, app, run, phase, i, color)
         assert not app("stop", run)["run"]
     print("PASS", phase, [c.hex() for c in expected], flush=True)
 

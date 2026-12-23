@@ -13,7 +13,7 @@ from cranos_ctl import CranosClient
 from make_data_volume import create
 from make_usb_image import build_image
 from test_rust_app import Desktop
-from test_storage_boot import check, RESTORED
+from test_storage_boot import NEW, RESTORED, SCALE, check, wait_for_result
 from test_task_boot import probe
 
 KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
@@ -33,17 +33,18 @@ RETIRED = (255, 0, 255)
 def button(bmp, rgb):
     off, _, w, height = struct.unpack_from("<IIii", bmp, 10)
     pitch = (w * 3 + 3) & ~3
-    # Any 16-pixel run above the text, inside a rounded corner, is clickable.
-    needle = bytes(reversed(rgb)) * 16
+    # Look for 16 desktop pixels of solid color. Each BMP sample averages a
+    # SCALE by SCALE block. The input API still takes desktop coordinates.
+    needle = bytes(reversed(rgb)) * (16 // SCALE)
     # Only the exposed part of the receiver counts. The owner also paints
     # green when it reads its own file on the second boot.
     receiver = rgb in (DENIED, DELIVERED, RETIRED)
     left, top, right, bottom = (360, 200, 400, 320) if receiver else (0, 0, 900, 550)
-    for y in range(top, min(bottom, abs(height))):
+    for y in range(top // SCALE, min(bottom // SCALE, abs(height))):
         start = off + (height - 1 - y if height > 0 else y) * pitch
-        x = bmp.find(needle, start + left * 3, start + min(right, w) * 3)
+        x = bmp.find(needle, start + left // SCALE * 3, start + min(right // SCALE, w) * 3)
         if x >= 0 and (x - start) % 3 == 0:
-            return ((x - start) // 3 + 8, y + 3)
+            return ((x - start) // 3 * SCALE + 8, y * SCALE + 3)
 
 
 class Session:
@@ -81,11 +82,16 @@ class Session:
         self.d.post("/input", dict(type="mouse", action="move", x=4, y=4))
         end = time.monotonic() + timeout
         while True:
-            bmp = self.d.screen(label)
+            bmp = self.d.screen(label, scale=SCALE)
             point = button(bmp, color)
             if point:
                 return point
-            assert time.monotonic() < end, (label, color)
+            if time.monotonic() >= end:
+                # Keep the dialog's status text legible if a control never appears.
+                self.d.screen(label + "-timeout", settle=0)
+                controls = {"Files": FILES, "Close": CLOSE, "Switch": SWITCH, "Copy": COPY}
+                visible = [name for name, rgb in controls.items() if button(bmp, rgb)]
+                raise AssertionError((label, color, "visible controls", visible))
 
     def click(self, color, label):
         self.d.click(self.find(color, label))
@@ -104,6 +110,11 @@ class Session:
 def exercise(port, capture, phase):
     s = Session(port, capture)
     owner = s.open(0)
+    # A failed private write also presents a frame. Check the reply before
+    # opening File access, where an empty directory has no Back up button.
+    # Restore starts with the selection-only reader on a blank disk.
+    if phase != "restore":
+        wait_for_result(s.d, s.app, owner, phase, 0, NEW if phase == "backup" else RESTORED)
     if phase in ("backup", "restore"):
         s.transfer(phase == "restore")
         s.app("stop", owner)

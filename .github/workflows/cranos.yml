@@ -303,6 +303,14 @@ jobs:
             --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
           python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
           python3 scripts/test_intents_boot.py --efi dist/cranos.efi
+      - name: Keep the test dialog on a shared storage timeout
+        if: failure() && matrix.suite == 'storage'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shared-storage-timeout-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared/*-timeout.bmp
+          if-no-files-found: ignore
+          retention-days: 1
       # These five boots use their own temporary disks and the same checked EFI.
       - name: Check EFI compatibility and rejected updates
         if: matrix.suite == 'workers'

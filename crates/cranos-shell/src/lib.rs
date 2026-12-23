@@ -12,6 +12,7 @@ pub mod edge;
 pub mod files;
 pub mod icons;
 pub mod launcher;
+pub mod link;
 pub mod menu;
 pub mod picture;
 pub mod shell;

@@ -1,0 +1,454 @@
+//! RFC 4330 SNTPv4 wire codec, network-time clock state, and non-blocking sync scheduler.
+//!
+//! Hardware RTC stays untouched in UTC; once synced, [`NetworkClock`] projects current Unix time
+//! from the monotonic counter (`cpu::now_nanos`) using the latest validated SNTP sample.
+
+use alloc::string::String;
+
+/// Standard UDP port for SNTP / NTP servers.
+pub const DEFAULT_PORT: u16 = 123;
+
+/// Fixed length of a minimal RFC 4330 SNTPv4 packet in bytes.
+pub const PACKET_LEN: usize = 48;
+
+/// Seconds between the NTP epoch (1900-01-01T00:00:00Z) and the Unix epoch (1970-01-01T00:00:00Z).
+pub const NTP_UNIX_EPOCH_DELTA: u64 = 2_208_988_800;
+
+/// Earliest Unix timestamp accepted from a network time server (2020-01-01T00:00:00Z).
+pub const MIN_PLAUSIBLE_UNIX_SECS: i64 = 1_577_836_800;
+
+/// Latest Unix timestamp accepted from a network time server (2100-01-01T00:00:00Z).
+pub const MAX_PLAUSIBLE_UNIX_SECS: i64 = 4_102_444_800;
+
+/// Maximum round-trip latency accepted for a single SNTP sample (5 seconds).
+pub const MAX_RTT_NS: u64 = 5_000_000_000;
+
+/// Slow repeat interval after a successful sync (1 hour).
+pub const RESYNC_INTERVAL_NS: u64 = 3_600 * 1_000_000_000;
+
+/// Default public SNTP servers used when neither `net.cfg` nor DHCP Option 42 overrides them.
+pub const DEFAULT_SERVERS: [&str; 3] = ["time.cloudflare.com", "pool.ntp.org", "time.google.com"];
+
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+const FAILURE_BACKOFF_NS: [u64; 4] = [
+    15 * 1_000_000_000,
+    60 * 1_000_000_000,
+    300 * 1_000_000_000,
+    1_800 * 1_000_000_000,
+];
+
+/// Validated SNTP sample anchored to the local monotonic clock at packet arrival (`mono_ns`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SntpSample {
+    /// Estimated Unix time in nanoseconds at `mono_ns`.
+    pub unix_ns: i64,
+    /// Local monotonic clock timestamp in nanoseconds when the reply arrived.
+    pub mono_ns: u64,
+    /// Estimated network round-trip delay in nanoseconds (excluding server processing time).
+    pub delay_ns: u64,
+    /// Server stratum (`1..=15`).
+    pub stratum: u8,
+}
+
+impl SntpSample {
+    /// Whole Unix seconds at the instant this sample was taken.
+    pub const fn unix_secs(self) -> i64 {
+        self.unix_ns.div_euclid(1_000_000_000)
+    }
+}
+
+/// Reason an incoming SNTP reply datagram was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SntpError {
+    InvalidOriginateNonce,
+    PacketTooShort,
+    ClockReversed,
+    Unsynchronized,
+    UnsupportedVersion,
+    UnexpectedMode,
+    KissOfDeath,
+    InvalidStratum,
+    OriginateMismatch,
+    ZeroTransmitTimestamp,
+    ExcessiveDelay,
+    ImplausibleTime,
+}
+
+/// Optional `ntp=` configuration override parsed from `/EFI/cranos/net.cfg`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NtpTarget {
+    Disabled,
+    Ip([u8; 4], u16),
+    Host(String, u16),
+}
+
+/// Builds a 48-byte RFC 4330 SNTPv4 client request packet (LI=0, VN=4, Mode=3).
+///
+/// The 64-bit `(orig_secs, orig_frac)` nonce is written into the Transmit Timestamp field
+/// (bytes 40..48); RFC 4330 requires the server to echo it verbatim in the reply's Originate
+/// Timestamp field (bytes 24..32).
+pub fn build_request(orig_secs: u32, orig_frac: u32) -> [u8; PACKET_LEN] {
+    let mut pkt = [0u8; PACKET_LEN];
+    pkt[0] = (4 << 3) | 3; // LI = 0, VN = 4, Mode = 3 (client)
+    pkt[40..44].copy_from_slice(&orig_secs.to_be_bytes());
+    pkt[44..48].copy_from_slice(&orig_frac.to_be_bytes());
+    pkt
+}
+
+/// Converts an NTP 64-bit timestamp (era 0: 1970..2036, era 1: 2036..2106) into Unix nanoseconds.
+pub fn ntp_to_unix_ns(secs: u32, frac: u32) -> i128 {
+    let secs_u64 = secs as u64;
+    let unix_secs = if secs_u64 >= NTP_UNIX_EPOCH_DELTA {
+        secs_u64 - NTP_UNIX_EPOCH_DELTA
+    } else {
+        secs_u64 + (1u64 << 32) - NTP_UNIX_EPOCH_DELTA
+    };
+    let frac_ns = ((frac as u128) * 1_000_000_000u128) >> 32;
+    (unix_secs as i128) * NANOS_PER_SEC + (frac_ns as i128)
+}
+
+/// Converts Unix seconds and sub-second nanoseconds into a 64-bit NTP timestamp (era 0 or era 1).
+pub fn unix_to_ntp(unix_secs: u64, subsec_nanos: u32) -> (u32, u32) {
+    let ntp_secs = unix_secs.wrapping_add(NTP_UNIX_EPOCH_DELTA) as u32;
+    let clamped_ns = (subsec_nanos as u128).min(999_999_999);
+    let frac = ((clamped_ns << 32) / 1_000_000_000u128) as u32;
+    (ntp_secs, frac)
+}
+
+/// Validates an RFC 4330 SNTP reply packet and computes the synced Unix timestamp at `mono_t4_ns`.
+///
+/// The math uses monotonic deltas (`mono_t4_ns - mono_t1_ns`) and the server's `T2`/`T3`
+/// timestamps so synchronization remains exact even when the hardware RTC is completely wrong.
+pub fn parse_reply(
+    pkt: &[u8],
+    expected_orig_secs: u32,
+    expected_orig_frac: u32,
+    mono_t1_ns: u64,
+    mono_t4_ns: u64,
+) -> Result<SntpSample, SntpError> {
+    if expected_orig_secs == 0 && expected_orig_frac == 0 {
+        return Err(SntpError::InvalidOriginateNonce);
+    }
+    if pkt.len() < PACKET_LEN {
+        return Err(SntpError::PacketTooShort);
+    }
+    if mono_t4_ns < mono_t1_ns {
+        return Err(SntpError::ClockReversed);
+    }
+
+    let first = pkt[0];
+    let li = first >> 6;
+    let vn = (first >> 3) & 0x07;
+    let mode = first & 0x07;
+    if li == 3 {
+        return Err(SntpError::Unsynchronized);
+    }
+    if !(3..=4).contains(&vn) {
+        return Err(SntpError::UnsupportedVersion);
+    }
+    if mode != 4 {
+        return Err(SntpError::UnexpectedMode);
+    }
+
+    let stratum = pkt[1];
+    if stratum == 0 {
+        return Err(SntpError::KissOfDeath);
+    }
+    if stratum > 15 {
+        return Err(SntpError::InvalidStratum);
+    }
+
+    let orig_secs = u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]);
+    let orig_frac = u32::from_be_bytes([pkt[28], pkt[29], pkt[30], pkt[31]]);
+    if orig_secs != expected_orig_secs || orig_frac != expected_orig_frac {
+        return Err(SntpError::OriginateMismatch);
+    }
+
+    let t2_secs = u32::from_be_bytes([pkt[32], pkt[33], pkt[34], pkt[35]]);
+    let t2_frac = u32::from_be_bytes([pkt[36], pkt[37], pkt[38], pkt[39]]);
+    let t3_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
+    let t3_frac = u32::from_be_bytes([pkt[44], pkt[45], pkt[46], pkt[47]]);
+    if t3_secs == 0 && t3_frac == 0 {
+        return Err(SntpError::ZeroTransmitTimestamp);
+    }
+
+    let raw_rtt_ns = mono_t4_ns - mono_t1_ns;
+    if raw_rtt_ns > MAX_RTT_NS {
+        return Err(SntpError::ExcessiveDelay);
+    }
+
+    let t3_unix_ns = ntp_to_unix_ns(t3_secs, t3_frac);
+    let server_proc_ns = if t2_secs != 0 || t2_frac != 0 {
+        let t2_unix_ns = ntp_to_unix_ns(t2_secs, t2_frac);
+        if t3_unix_ns >= t2_unix_ns && (t3_unix_ns - t2_unix_ns) <= raw_rtt_ns as i128 {
+            (t3_unix_ns - t2_unix_ns) as u64
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let delay_ns = raw_rtt_ns.saturating_sub(server_proc_ns);
+    let synced_unix_ns = t3_unix_ns + ((delay_ns / 2) as i128);
+    let unix_secs = synced_unix_ns.div_euclid(NANOS_PER_SEC);
+    if !(MIN_PLAUSIBLE_UNIX_SECS as i128..=MAX_PLAUSIBLE_UNIX_SECS as i128).contains(&unix_secs) {
+        return Err(SntpError::ImplausibleTime);
+    }
+
+    Ok(SntpSample {
+        unix_ns: synced_unix_ns as i64,
+        mono_ns: mono_t4_ns,
+        delay_ns,
+        stratum,
+    })
+}
+
+fn parse_strict_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split('.');
+    for slot in &mut out {
+        let seg = parts.next()?;
+        if seg.is_empty() || seg.len() > 3 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = seg.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+fn valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let mut any_non_digit = false;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        for &b in bytes {
+            if !(b.is_ascii_alphanumeric() || b == b'-') {
+                return false;
+            }
+            if !b.is_ascii_digit() {
+                any_non_digit = true;
+            }
+        }
+    }
+    any_non_digit
+}
+
+/// Returns `true` when `ip` is a routable unicast IPv4 address suitable for an NTP server.
+pub const fn is_valid_unicast_ipv4(ip: [u8; 4]) -> bool {
+    ip[0] != 0 && ip[0] != 127 && ip[0] < 224
+}
+
+/// Parses an NTP server endpoint (`off`, `<ipv4>[:port]`, or `<hostname>[:port]`).
+pub fn parse_ntp_endpoint(spec: &str) -> Result<NtpTarget, &'static str> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty NTP server");
+    }
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed == "0"
+    {
+        return Ok(NtpTarget::Disabled);
+    }
+
+    let (host, port) = match trimmed.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return Err("invalid NTP endpoint port");
+            }
+            let parsed = p.parse::<u16>().map_err(|_| "invalid NTP port")?;
+            if parsed == 0 {
+                return Err("NTP port cannot be zero");
+            }
+            (h, parsed)
+        }
+        None => (trimmed, DEFAULT_PORT),
+    };
+
+    if host.is_empty() {
+        return Err("missing NTP host");
+    }
+    if let Some(ip) = parse_strict_ipv4(host) {
+        if !is_valid_unicast_ipv4(ip) {
+            return Err("invalid NTP IPv4 address");
+        }
+        return Ok(NtpTarget::Ip(ip, port));
+    }
+    if valid_hostname(host) {
+        return Ok(NtpTarget::Host(String::from(host), port));
+    }
+    Err("invalid NTP server host")
+}
+
+/// Extracts the optional `ntp=...` override from `/EFI/cranos/net.cfg`.
+pub fn parse_net_cfg_ntp(cfg_text: &str) -> Option<Result<NtpTarget, &'static str>> {
+    let mut found = None;
+    for part in cfg_text.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if let Some((k, v)) = part.split_once('=')
+            && k.eq_ignore_ascii_case("ntp")
+        {
+            found = Some(parse_ntp_endpoint(v));
+        }
+    }
+    found
+}
+
+/// Monotonic-projected Unix clock backed by validated SNTP samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkClock {
+    sample: Option<SntpSample>,
+    syncs: u32,
+    server: String,
+}
+
+impl Default for NetworkClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetworkClock {
+    /// Creates an unsynced network clock.
+    pub const fn new() -> Self {
+        Self {
+            sample: None,
+            syncs: 0,
+            server: String::new(),
+        }
+    }
+
+    /// Applies a validated SNTP sample from `server`.
+    pub fn apply_sample(&mut self, sample: SntpSample, server: String) {
+        self.sample = Some(sample);
+        self.syncs = self.syncs.saturating_add(1);
+        self.server = server;
+    }
+
+    /// Returns the projected Unix timestamp in seconds at `now_mono_ns`, or `None` if unsynced.
+    pub fn unix_secs(&self, now_mono_ns: u64) -> Option<i64> {
+        let sample = self.sample?;
+        let elapsed_ns = now_mono_ns.saturating_sub(sample.mono_ns) as i128;
+        let now_ns = (sample.unix_ns as i128) + elapsed_ns;
+        Some(now_ns.div_euclid(NANOS_PER_SEC) as i64)
+    }
+
+    /// Returns the most recently accepted sample, if any.
+    pub const fn sample(&self) -> Option<SntpSample> {
+        self.sample
+    }
+
+    /// Number of successful SNTP synchronizations completed since boot.
+    pub const fn sync_count(&self) -> u32 {
+        self.syncs
+    }
+
+    /// Last server that provided a valid SNTP sample.
+    pub fn server(&self) -> Option<&str> {
+        self.sample.is_some().then_some(self.server.as_str())
+    }
+}
+
+/// Non-blocking SNTP sync scheduler: one sync as soon as the network comes up, then a slow repeat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SntpSchedule {
+    in_flight: bool,
+    synced_once: bool,
+    was_online: bool,
+    last_iface_rev: u64,
+    consecutive_failures: u32,
+    next_due_ns: Option<u64>,
+    resync_interval_ns: u64,
+}
+
+impl Default for SntpSchedule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SntpSchedule {
+    /// Creates a scheduler with the default 1-hour slow repeat interval.
+    pub const fn new() -> Self {
+        Self::with_resync_interval(RESYNC_INTERVAL_NS)
+    }
+
+    /// Creates a scheduler with an explicit repeat interval after successful sync.
+    pub const fn with_resync_interval(resync_interval_ns: u64) -> Self {
+        Self {
+            in_flight: false,
+            synced_once: false,
+            was_online: false,
+            last_iface_rev: 0,
+            consecutive_failures: 0,
+            next_due_ns: None,
+            resync_interval_ns,
+        }
+    }
+
+    /// Returns `true` when the desktop loop should launch a non-blocking SNTP sync now.
+    pub fn should_start(
+        &mut self,
+        now_mono_ns: u64,
+        online: bool,
+        airgap: bool,
+        disabled: bool,
+        iface_rev: u64,
+    ) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if airgap || disabled || !online {
+            self.was_online = false;
+            return false;
+        }
+        let just_came_online = !self.was_online;
+        let iface_changed = self.last_iface_rev != 0 && self.last_iface_rev != iface_rev;
+        self.was_online = true;
+        if !self.synced_once && (just_came_online || iface_changed) {
+            self.next_due_ns = None;
+            self.consecutive_failures = 0;
+        }
+        self.last_iface_rev = iface_rev;
+        match self.next_due_ns {
+            None => true,
+            Some(due) => now_mono_ns >= due,
+        }
+    }
+
+    /// Records that a sync attempt has been launched for `iface_rev`.
+    pub fn mark_started(&mut self, iface_rev: u64) {
+        self.in_flight = true;
+        self.last_iface_rev = iface_rev;
+    }
+
+    /// Records a successful sync and schedules the next slow repeat.
+    pub fn mark_succeeded(&mut self, now_mono_ns: u64) {
+        self.in_flight = false;
+        self.synced_once = true;
+        self.consecutive_failures = 0;
+        self.next_due_ns = Some(now_mono_ns.saturating_add(self.resync_interval_ns));
+    }
+
+    /// Records a failed sync and schedules an exponential backoff retry.
+    pub fn mark_failed(&mut self, now_mono_ns: u64) {
+        self.in_flight = false;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let idx = (self.consecutive_failures as usize)
+            .saturating_sub(1)
+            .min(FAILURE_BACKOFF_NS.len() - 1);
+        self.next_due_ns = Some(now_mono_ns.saturating_add(FAILURE_BACKOFF_NS[idx]));
+    }
+}

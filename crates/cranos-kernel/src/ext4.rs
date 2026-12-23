@@ -10,6 +10,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
+
 use crate::block;
 use crate::kprintln;
 
@@ -1379,6 +1381,21 @@ impl OpenFile {
     }
 }
 
+/// Returns the disk, the first byte of the partition and the path of a file without links, like
+/// `/cranos/snapshots.img`.
+pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
+    let (vol, rel) = resolve_vol_and_path(path)?;
+    let names = vol.resolve_path_depth(&rel, 0)?.1;
+    Ok((vol.disk_idx, vol.part_byte_start, format!("/{}", names.join("/"))))
+}
+
+/// Returns true when no change of the file system waits in its journal.
+pub fn is_settled(disk_idx: usize, part_byte_start: u64) -> Result<bool, &'static str> {
+    let mut superblock = [0u8; 1024];
+    block::read_bytes(disk_idx, part_byte_start + 1024, &mut superblock)?;
+    Ok(cranos_runtime::storage_service::ext4_is_settled(&superblock))
+}
+
 /// Returns ext4 volume indices backed by writable bare-metal NVMe disks.
 pub fn nvme_vol_indices() -> Vec<usize> {
     let n_nvme = crate::nvme::disk_count();
@@ -1401,6 +1418,8 @@ pub struct DiscoveredContainerImage {
     pub has_vfs_ro: bool,
     pub has_venus_core: bool,
     pub has_vr_audio: bool,
+    /// What the packages say about the files of the programs. Empty for an image from an older builder.
+    pub program_types: Vec<ProgramTypes>,
 }
 
 fn valid_ident(s: &str) -> bool {
@@ -1574,17 +1593,29 @@ fn inspect_container_image(
     let root = nested_list_dir(&mut file, &sb, ROOT_INO)?;
     let apps_ino = root.iter().find(|(n, _)| n == "apps").map(|(_, i)| *i);
     let etc_ino = root.iter().find(|(n, _)| n == "etc").map(|(_, i)| *i);
+    let names_types = root.iter().any(|(n, _)| n == "cran-open-v1");
 
     let mut programs: Vec<String> = Vec::new();
+    let mut program_types: Vec<ProgramTypes> = Vec::new();
     if let Some(aino) = apps_ino
         && let Some(entries) = nested_list_dir(&mut file, &sb, aino)
     {
-        for (name, _) in entries {
+        for (name, _) in &entries {
             if let Some(stem) = name.strip_suffix(".sh")
                 && valid_ident(stem)
                 && !programs.iter().any(|p| p == stem)
             {
                 programs.push(String::from(stem));
+                if names_types {
+                    let text = entries
+                        .iter()
+                        .find(|(n, _)| n.strip_suffix(".open") == Some(stem))
+                        .and_then(|(_, ino)| nested_read_inode(&mut file, &sb, *ino))
+                        .filter(|inode| inode.is_regular() && inode.size as usize <= MAX_TYPES_BYTES)
+                        .and_then(|inode| nested_read_bytes(&mut file, &sb, &inode))
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    program_types.push(ProgramTypes::new(&image, stem, text.as_deref()));
+                }
             }
         }
     }
@@ -1624,6 +1655,7 @@ fn inspect_container_image(
         has_vfs_ro,
         has_venus_core,
         has_vr_audio,
+        program_types,
     })
 }
 

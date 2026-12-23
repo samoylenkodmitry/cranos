@@ -5509,13 +5509,21 @@ pub async fn run_installed_with_handoff(
     let needs_storage_image =
         !disk_path_check.is_empty() && crate::ext4::OpenFile::open(&disk_path_check).is_err();
     let needs_storage_rw = target.home_dir.is_some()
-        || needs_storage_image
         || target
             .mounts
             .iter()
             .any(|m| m.mode == cranos_runtime::vfs_bridge::MountMode::ReadWrite);
-    if needs_storage_rw {
-        crate::storage_bridge::ensure_service_ready().await?;
+    if needs_storage_rw || needs_storage_image {
+        let storage_ready = crate::storage_bridge::ensure_service_ready().await;
+        if needs_storage_image {
+            crate::svm_mmio::GuestDiskFile::open_checked(
+                &disk_path_check,
+                storage_ready.as_ref().err().map(String::as_str),
+            )?;
+        }
+        if needs_storage_rw {
+            storage_ready?;
+        }
     }
     for m in &target.mounts {
         if m.mode == cranos_runtime::vfs_bridge::MountMode::ReadWrite
@@ -5635,7 +5643,7 @@ pub async fn run_installed_with_handoff(
         (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(*rel),
         _ => None,
     };
-    let script = target.script_with_open_file(open_path_arg);
+    let script = crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
     let mut ws_files: Vec<(&str, &[u8])> = Vec::with_capacity(2);
     ws_files.push((".cmd.sh", script.as_bytes()));
     let disk_mib = if let Some(OpenHandoff::CopiedFile(rel, bytes)) = handoff {

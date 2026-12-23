@@ -13,6 +13,7 @@ use core::cell::RefCell;
 
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
+use cranos_shell::calendar;
 use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
 };
@@ -389,21 +390,14 @@ fn BarStatus(shared: &Shared) {
     let run = Rc::new(act(shared, UiAction::SwitchWorkspace(1 - ws)));
     status("bar:workspace", "Desktop", Symbol::Desktop, None, format!("{}", ws + 1), false, run);
 
-    let toggle = Rc::new({
-        let shared = Rc::clone(shared);
-        move || {
-            let mut s = shared.borrow_mut();
-            let next = !s.desktop.power_menu_open;
-            s.desktop.close_popovers();
-            s.desktop.power_menu_open = next;
-            s.notify();
-        }
-    });
     let open = s.desktop.power_menu_open;
-    let run: Rc<dyn Fn()> = Rc::clone(&toggle) as Rc<dyn Fn()>;
+    let run = Rc::new(change(shared, move |d| d.power_menu_open = !open));
     status("bar:control", "Control Center", Symbol::Controls, None, String::new(), open, run);
-    let clock = s.desktop.clock_text.clone();
-    BarText("bar:clock".into(), clock, false, false, false, move || toggle());
+    let open = s.desktop.calendar.is_some();
+    let show = change(shared, move |d| {
+        d.calendar = crate::local_time::now().filter(|_| !open).map(|now| now.month());
+    });
+    BarText("bar:clock".into(), s.desktop.clock_text.clone(), false, open, false, show);
 }
 
 /// Icon that an application put into the menu bar.
@@ -494,6 +488,20 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     }
     if d.power_menu_open {
         ControlCenter(&shared, &s);
+    }
+    if let (Some(page), Some(now)) = (d.calendar, crate::local_time::now()) {
+        let shared = Rc::clone(&shared);
+        let place = Rect {
+            x: screen.width - calendar::WIDTH - GAP,
+            y: TOP_BAR_H + GAP,
+            width: calendar::WIDTH,
+            height: calendar::HEIGHT,
+        };
+        Popover("__calendar", place, move || {
+            let turn = Rc::clone(&shared);
+            let turn = move |to| change(&turn, move |d| d.calendar = Some(to))();
+            calendar::Calendar(now, crate::local_time::zone_text(), page, turn, open_settings(&shared, SystemTab::General));
+        });
     }
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);

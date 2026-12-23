@@ -26,7 +26,7 @@ use cranpose_services::{
 use cranpose_ui::ImageBitmap;
 
 use crate::sync::SpinMutex;
-use crate::{clipboard, fat32, fb, power, vr_captures};
+use crate::{clipboard, fat32, fb, vr_captures};
 
 const PREFS_ESP_PATH: &str = "/esp/CRANPREF.JSN";
 const MAX_PREFS_BYTES: usize = 64 * 1024;
@@ -292,10 +292,9 @@ pub fn copy_image_to_clipboard(source: &str, image: &ImageBitmap) -> Result<(), 
     Ok(())
 }
 
-/// Formats a UTC timestamped filename using CranOS's hardware RTC.
+/// Name of a capture with the local date and time.
 pub fn default_capture_filename(prefix: &str, ext: &str) -> String {
-    let dt = power::rtc_utc();
-    if dt.year >= 2000 {
+    if let Some(dt) = crate::local_time::now() {
         format!(
             "{prefix} {:04}-{:02}-{:02} at {:02}.{:02}.{:02}.{ext}",
             dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second

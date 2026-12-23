@@ -41,7 +41,7 @@ ADDRESSES = {
     "8": "mailto:someone@post.example",
 }
 LATE = "5"
-NOTE = "vol0:/home/me/note.txt"
+NOTE = "vol0:/cranos/note.txt"
 WINDOWS = """#!/bin/bash
 set -euo pipefail
 export WAYLAND_DISPLAY=links-0
@@ -371,7 +371,7 @@ def main():
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(new), str(disk), str(tmp / "root"), kernel=str(args.kernel),
                             others={"cranos/older.img": old, "cranos/vmlinuz-cranos-app": args.app_kernel,
-                                    "home/me/note.txt": note})
+                                    "cranos/note.txt": note})
         exercise = old_desktop if args.old_desktop else current
         try:
             probe(tmp, esp, model_disk=disk, memory_mib=8192, cpus=4,

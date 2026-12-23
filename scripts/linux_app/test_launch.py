@@ -2592,9 +2592,11 @@ class XkbcompCacheTests(unittest.TestCase):
             meta_path = cache_dir / "default.meta"
 
             cached_xkm = b"XKM_CACHED_PAYLOAD_" + (b"0123456789abcdef" * 800)  # ~12.8 KiB
-            spec_path.write_text(DEFAULT_XKB_SPEC, encoding="utf-8")
+            spec_bytes = DEFAULT_XKB_SPEC.encode("utf-8")
+            valid_meta = f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x} {len(spec_bytes)} {fnv1a64(spec_bytes):016x}\n"
+            spec_path.write_bytes(spec_bytes)
             xkm_path.write_bytes(cached_xkm)
-            meta_path.write_text(f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x}\n", encoding="utf-8")
+            meta_path.write_text(valid_meta, encoding="utf-8")
 
             real_log = root / "real_calls.log"
             real_stdin_dump = root / "real_stdin.bin"
@@ -2682,34 +2684,39 @@ class XkbcompCacheTests(unittest.TestCase):
                 self.assertEqual(len(real_log.read_text().splitlines()), 1)
                 self.assertEqual(real_stdin_dump.read_bytes(), long_stdin)
 
-            # 4. Truncated cache, bit-flipped cache, and corrupt meta NEVER report success from bad cache.
-            for kind, mutate in (
-                ("truncated_xkm", lambda: xkm_path.write_bytes(cached_xkm[:-1])),
-                ("corrupt_xkm", lambda: xkm_path.write_bytes(bytes([cached_xkm[0] ^ 1]) + cached_xkm[1:])),
-                ("corrupt_meta", lambda: meta_path.write_text("not-valid\n", encoding="utf-8")),
+            # 4. Truncated cache, bit-flipped cache, mixed spec/meta, and legacy 2-field/corrupt meta
+            #    NEVER report success from mismatched or corrupted cache.
+            for kind, req_bytes, mutate in (
+                ("truncated_xkm", spec_bytes, lambda: xkm_path.write_bytes(cached_xkm[:-1])),
+                ("corrupt_xkm", spec_bytes, lambda: xkm_path.write_bytes(bytes([cached_xkm[0] ^ 1]) + cached_xkm[1:])),
+                ("mixed_spec_mismatch", changed, lambda: spec_path.write_bytes(changed)),
+                ("legacy_2field_meta", spec_bytes, lambda: meta_path.write_text(f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x}\n", encoding="utf-8")),
+                ("corrupt_meta", spec_bytes, lambda: meta_path.write_text("not-valid\n", encoding="utf-8")),
             ):
                 with self.subTest(bad_cache=kind):
+                    spec_path.write_bytes(spec_bytes)
                     xkm_path.write_bytes(cached_xkm)
-                    meta_path.write_text(f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x}\n", encoding="utf-8")
+                    meta_path.write_text(valid_meta, encoding="utf-8")
                     mutate()
                     real_log.unlink(missing_ok=True)
                     out_bad = root / f"bad-{kind}.xkm"
                     # When real compiler fails, wrapper must NOT report success.
-                    r_fail = run_wrap([*std_args, str(out_bad)], DEFAULT_XKB_SPEC.encode("utf-8"), {"REAL_RC": "5"})
+                    r_fail = run_wrap([*std_args, str(out_bad)], req_bytes, {"REAL_RC": "5"})
                     self.assertEqual(r_fail.returncode, 5)
                     self.assertEqual(len(real_log.read_text().splitlines()), 1)
-                    self.assertEqual(real_stdin_dump.read_bytes(), DEFAULT_XKB_SPEC.encode("utf-8"))
+                    self.assertEqual(real_stdin_dump.read_bytes(), req_bytes)
                     self.assertFalse(out_bad.exists())
                     # When real compiler succeeds, transparent fallback produces real output.
                     real_log.unlink(missing_ok=True)
-                    r_ok = run_wrap([*std_args, str(out_bad)], DEFAULT_XKB_SPEC.encode("utf-8"))
+                    r_ok = run_wrap([*std_args, str(out_bad)], req_bytes)
                     self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
                     self.assertEqual(len(real_log.read_text().splitlines()), 1)
                     self.assertTrue(out_bad.read_bytes().startswith(b"REAL:"))
 
             # Restore clean cache.
+            spec_path.write_bytes(spec_bytes)
             xkm_path.write_bytes(cached_xkm)
-            meta_path.write_text(f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x}\n", encoding="utf-8")
+            meta_path.write_text(valid_meta, encoding="utf-8")
 
             # 5. Failed write (missing parent dir and RLIMIT_FSIZE=10) must NEVER report success or leave partial xkm.
             real_log.unlink(missing_ok=True)
@@ -2786,8 +2793,12 @@ class XkbcompCacheTests(unittest.TestCase):
             self.assertGreater(len(xkm_bytes), 1000)
             spec_p = root / "default.spec"
             meta_p = root / "default.meta"
-            spec_p.write_text(DEFAULT_XKB_SPEC, encoding="utf-8")
-            meta_p.write_text(f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x}\n", encoding="utf-8")
+            spec_b = DEFAULT_XKB_SPEC.encode("utf-8")
+            spec_p.write_bytes(spec_b)
+            meta_p.write_text(
+                f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x} {len(spec_b)} {fnv1a64(spec_b):016x}\n",
+                encoding="utf-8",
+            )
 
             env = {
                 "PATH": "/usr/bin:/bin",
@@ -2806,17 +2817,39 @@ class XkbcompCacheTests(unittest.TestCase):
             )
             self.assertEqual(out_hit.read_bytes(), xkm_bytes)
 
-            # Real Xvfb handshake + changed keymap (pc+de+inet(evdev)) compiled via wrapper fallback.
-            disp = 96
-            for stale in (Path(f"/tmp/.X{disp}-lock"), Path(f"/tmp/.X11-unix/X{disp}")):
-                stale.unlink(missing_ok=True)
+            # Real Xvfb handshake via -displayfd (parallel-safe, never touches other displays)
+            # + changed keymap (pc+de+inet(evdev)) compiled via wrapper fallback.
+            import select
+
+            r_fd, w_fd = os.pipe()
+            os.set_inheritable(w_fd, True)
             proc = subprocess.Popen(
-                [xvfb, f":{disp}", "-screen", "0", "1120x700x24", "-nolisten", "tcp", "-noreset", "-extension", "GLX"],
+                [
+                    xvfb, "-displayfd", str(w_fd),
+                    "-screen", "0", "1120x700x24", "-nolisten", "tcp", "-noreset", "-extension", "GLX",
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                pass_fds=(w_fd,),
                 start_new_session=True,
             )
+            os.close(w_fd)
             try:
+                buf = b""
+                deadline = time.monotonic() + 8.0
+                try:
+                    while b"\n" not in buf:
+                        rem = deadline - time.monotonic()
+                        self.assertGreater(rem, 0, "Xvfb -displayfd timed out")
+                        ready, _, _ = select.select([r_fd], [], [], rem)
+                        self.assertTrue(ready, "Xvfb -displayfd timed out")
+                        chunk = os.read(r_fd, 64)
+                        self.assertTrue(chunk, "Xvfb exited before reporting display number")
+                        buf += chunk
+                finally:
+                    os.close(r_fd)
+                disp = int(buf.decode("ascii").strip())
+
                 deadline = time.monotonic() + 8.0
                 handshake_ok = False
                 while time.monotonic() < deadline:
@@ -2850,10 +2883,12 @@ class XkbcompCacheTests(unittest.TestCase):
                     check=True,
                 )
             finally:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5)
-                for stale in (Path(f"/tmp/.X{disp}-lock"), Path(f"/tmp/.X11-unix/X{disp}")):
-                    stale.unlink(missing_ok=True)
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=3)
 
 
 if __name__ == "__main__":

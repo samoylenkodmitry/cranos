@@ -141,18 +141,31 @@ static int read_entire_file(const char *path, uint8_t *buf, size_t max_bytes, si
     return 0;
 }
 
-static int parse_xkm_meta(const char *path, size_t *out_size, uint64_t *out_hash) {
-    uint8_t raw[128];
+static int parse_xkm_meta(
+    const char *path,
+    size_t *out_xkm_size,
+    uint64_t *out_xkm_hash,
+    size_t *out_spec_size,
+    uint64_t *out_spec_hash
+) {
+    uint8_t raw[160];
     size_t len = 0;
     if (read_entire_file(path, raw, sizeof(raw) - 1, &len) != 0) return -1;
     raw[len] = '\0';
-    unsigned long long sz = 0;
-    unsigned long long h = 0;
+    unsigned long long xkm_sz = 0, xkm_h = 0, spec_sz = 0, spec_h = 0;
     char trailing = '\0';
-    if (sscanf((const char *)raw, "%llu %llx %c", &sz, &h, &trailing) != 2) return -1;
-    if (sz == 0 || sz > MAX_CACHE_XKM_BYTES) return -1;
-    *out_size = (size_t)sz;
-    *out_hash = (uint64_t)h;
+    if (sscanf((const char *)raw, "%llu %llx %llu %llx %c",
+               &xkm_sz, &xkm_h, &spec_sz, &spec_h, &trailing) != 4) {
+        return -1;
+    }
+    if (xkm_sz == 0 || xkm_sz > MAX_CACHE_XKM_BYTES ||
+        spec_sz == 0 || spec_sz > MAX_CACHE_SPEC_BYTES) {
+        return -1;
+    }
+    *out_xkm_size = (size_t)xkm_sz;
+    *out_xkm_hash = (uint64_t)xkm_h;
+    *out_spec_size = (size_t)spec_sz;
+    *out_spec_hash = (uint64_t)spec_h;
     return 0;
 }
 
@@ -264,8 +277,13 @@ static int run_xkbcomp_cache(const struct xkb_cache_cfg *cfg, int argc, char **a
     size_t spec_len = 0;
     size_t expected_xkm_size = 0;
     uint64_t expected_xkm_hash = 0;
+    size_t expected_spec_size = 0;
+    uint64_t expected_spec_hash = 0;
     if (read_entire_file(cfg->spec_path, spec_buf, sizeof(spec_buf), &spec_len) != 0 ||
-        parse_xkm_meta(cfg->meta_path, &expected_xkm_size, &expected_xkm_hash) != 0) {
+        parse_xkm_meta(cfg->meta_path, &expected_xkm_size, &expected_xkm_hash,
+                       &expected_spec_size, &expected_spec_hash) != 0 ||
+        spec_len != expected_spec_size ||
+        fnv1a64(spec_buf, spec_len) != expected_spec_hash) {
         execv(cfg->real_bin, argv);
         perror("xkbcomp_cache: exec real xkbcomp");
         return 127;

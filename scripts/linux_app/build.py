@@ -258,9 +258,13 @@ class Image:
         xkm_bytes = xkm_out.read_bytes()
         if not xkm_bytes:
             raise RuntimeError("real xkbcomp produced empty default.xkm")
+        spec_bytes = DEFAULT_XKB_SPEC.encode("utf-8")
         self.write("etc/xkb-cache/default.spec", DEFAULT_XKB_SPEC)
         self.put(xkm_out, "etc/xkb-cache/default.xkm", overwrite=True)
-        self.write("etc/xkb-cache/default.meta", f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x}\n")
+        self.write(
+            "etc/xkb-cache/default.meta",
+            f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x} {len(spec_bytes)} {fnv1a64(spec_bytes):016x}\n",
+        )
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects

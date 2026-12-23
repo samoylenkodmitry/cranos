@@ -376,7 +376,7 @@ jobs:
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager makepkg
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager makepkg
           read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
           read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
@@ -393,6 +393,8 @@ jobs:
           xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-window"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_place_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-place"
           (cd "$RUNNER_TEMP" && xvfb-run -a -s "-screen 0 320x200x24" ./x11-place)
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_keyboard_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-keyboard"
+          xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-keyboard"
           cc -Wall -Wextra -Werror "${drm_cflags[@]}" scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/net_retry_test.c -o "$RUNNER_TEMP/net-retry-test"
@@ -411,9 +413,10 @@ jobs:
           "$RUNNER_TEMP/wl-startup-test"
           cc -Wall -Wextra -Werror -O2 scripts/venus_test/wl_late_test.c -lwayland-server -o "$RUNNER_TEMP/wl-late-test"
           "$RUNNER_TEMP/wl-late-test"
+          python3 scripts/test_guest_keyboard.py
           bash -n scripts/venus_test/queue_launch.sh
           cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
-          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_app_installer.py scripts/test_linux_homes.py scripts/test_pooled_vfs_boot.py scripts/test_base_template_boot.py scripts/test_linux_start_errors.py scripts/linux_guest.py scripts/test_guest_windows_boot.py scripts/desktop_shots.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py scripts/test_driver_service_boot.py scripts/test_igb_nic_boot.py scripts/test_virtio_blk_boot.py scripts/test_virtio_gpu_boot.py scripts/test_iommu_boot.py scripts/test_native_driver_boot.py scripts/test_dev_loop_boot.py scripts/test_autonomous_drivers_boot.py
+          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_app_installer.py scripts/test_linux_homes.py scripts/test_pooled_vfs_boot.py scripts/test_base_template_boot.py scripts/test_linux_start_errors.py scripts/linux_guest.py scripts/test_guest_windows_boot.py scripts/test_guest_links_boot.py scripts/test_guest_keyboard_boot.py scripts/desktop_shots.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py scripts/test_driver_service_boot.py scripts/test_igb_nic_boot.py scripts/test_virtio_blk_boot.py scripts/test_virtio_gpu_boot.py scripts/test_iommu_boot.py scripts/test_native_driver_boot.py scripts/test_dev_loop_boot.py scripts/test_autonomous_drivers_boot.py
           python3 scripts/test_autonomous_drivers_boot.py --self-test
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/mem/large.rs -o "$RUNNER_TEMP/heap-pages"
           "$RUNNER_TEMP/heap-pages"
@@ -450,6 +453,11 @@ jobs:
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"
           "$RUNNER_TEMP/test-clipboard-wire"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/xdg_open.c -o "$RUNNER_TEMP/xdg-open"
+          for test in test_open_inbox test_xdg_open; do
+            cc -O2 -Wall -Wextra -Werror "scripts/linux_app/$test.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
           python3 -m py_compile scripts/test_cranvr_displays_boot.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"

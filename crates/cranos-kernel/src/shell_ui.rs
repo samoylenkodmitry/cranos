@@ -55,7 +55,7 @@ pub fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {
 }
 
 /// Callback that closes the open menu and changes the desktop state.
-fn change(shared: &Shared, run: impl Fn(&mut DesktopState) + 'static) -> impl Fn() + 'static {
+pub fn change(shared: &Shared, run: impl Fn(&mut DesktopState) + 'static) -> impl Fn() + 'static {
     let shared = Rc::clone(shared);
     move || {
         let mut s = shared.borrow_mut();
@@ -394,6 +394,20 @@ fn BarStatus(shared: &Shared) {
         status("bar:network", "Network", symbol, None, String::new(), false, run);
     }
 
+    // The keyboards of CranOS have no light for Caps Lock, so the item shows it.
+    let keyboard = s.desktop.keyboard;
+    let mut words = Vec::new();
+    if keyboard.can_switch {
+        words.push(keyboard.layout.short());
+    }
+    if keyboard.caps_lock {
+        words.push("Caps");
+    }
+    if !words.is_empty() {
+        let name = format!("Keyboard layout: {}", keyboard.layout.name());
+        status("bar:keyboard", &name, Symbol::Keyboard, None, words.join(" "), false, Rc::new(crate::input::next_layout));
+    }
+
     let ws = s.desktop.active_ws;
     let run = Rc::new(act(shared, UiAction::SwitchWorkspace(1 - ws)));
     status("bar:workspace", "Desktop", Symbol::Desktop, None, format!("{}", ws + 1), false, run);
@@ -519,6 +533,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     }
     if d.restart_dialog {
         RestartDialog(&shared, screen);
+    }
+    if let Some(question) = &d.link_question {
+        crate::links::QuestionPanel(&shared, question, screen);
     }
     if !d.has_popover() || d.launcher.is_some() {
         Notifications(&shared, &s);

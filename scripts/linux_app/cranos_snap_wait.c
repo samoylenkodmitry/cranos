@@ -413,7 +413,7 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
         _exit(1);
     setenv("HOME", "/tmp/home", 1);
     setenv("XDG_RUNTIME_DIR", "/tmp/run", 1);
-    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    /* The handler takes the display variables from the display process of the session. */
     execl(handler, handler, arg, (char *)NULL);
     _exit(0);
 }

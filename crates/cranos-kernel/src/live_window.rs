@@ -6,19 +6,21 @@ use crate::app_views::{Container, ContainersState, ContainersView, Session};
 use crate::ui_kit::Shared;
 use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::space;
-use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
-    purge_v2_session_windows, release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
+    purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
+use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
+use cranos_runtime::guest_request::{Link, link_page};
+use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
+use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
@@ -210,6 +212,35 @@ pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
+    Link(String),
+}
+
+/// The last click or key of the person in a guest. The window can close before the guest answers,
+/// so this keeps the number of its program.
+#[derive(Clone, Copy)]
+pub struct PersonInput {
+    pub at_ns: u64,
+    pub launch_id: u32,
+}
+
+/// Returns the last click or key of the person in this guest.
+pub fn last_person_input(id: Binding) -> Option<PersonInput> {
+    windows().find(id)?.person_input
+}
+
+/// Names a program of a running guest. The name comes from the desktop. The guest cannot change it.
+pub fn trusted_label(id: Binding, launch_id: u32) -> String {
+    let session = {
+        let slot = windows();
+        slot.items.iter().find(|w| w.channel.id == id).and_then(|w| match w.app {
+            Some(app) => catalog().get(app).map(|e| e.label.clone()),
+            None => w.shared_title.clone(),
+        })
+    };
+    crate::zygote_bridge::app_label_for_launch(id, launch_id)
+        .or_else(|| crate::win_agent_host::app_label_for_launch(id, launch_id))
+        .or(session)
+        .unwrap_or_else(|| String::from("A program"))
 }
 
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
@@ -221,10 +252,71 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     if (caps & 1) != 0 {
         w.live_grants_supported = true;
     }
-    w.open_inbox.front().map(|item| match item {
+    w.links_supported = (caps & 2) != 0;
+    if w.kept_open.as_ref().is_some_and(|open| !open.is_awake()) {
+        return None;
+    }
+    let item = w.open_inbox.front_mut()?;
+    if !w.links_supported
+        && let OpenInboxItem::Link(address) = item
+    {
+        // An older guest takes no links. Its browser can open a page with the link.
+        let page = link_page(&Link::parse(address).ok()?);
+        *item = OpenInboxItem::Copied { name: "link.html".into(), bytes: page.into_bytes() };
+    }
+    let found = match item {
         OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
+        OpenInboxItem::DirectPath(_) if caps & 1 == 0 => return None,
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
-    })
+        OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
+    };
+    w.kept_open = None;
+    Some(found)
+}
+
+/// Gives an item to a program that comes back from its kept memory. The item waits in the inbox until
+/// the guest runs again. `path` is the place of a granted file in the guest.
+pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &str) {
+    use crate::svm::OpenHandoff;
+    let name = String::from(path.rsplit('/').next().unwrap_or(path));
+    let (open, item) = match handoff {
+        OpenHandoff::LiveGrant { .. } => (KeptOpen::file(&name), OpenInboxItem::DirectPath(path.into())),
+        OpenHandoff::Link(address) => (KeptOpen::address(), OpenInboxItem::Link(address.clone())),
+        OpenHandoff::CopiedFile(_, bytes) => {
+            (KeptOpen::file(&name), OpenInboxItem::Copied { name, bytes: bytes.clone() })
+        }
+    };
+    if let Some(w) = windows().find(id) {
+        w.kept_open = Some(open);
+        w.open_inbox.push_back(item);
+    }
+}
+
+/// The program starts again without its kept memory. The new start gets the item itself.
+pub fn forget_kept_open(id: Binding) {
+    if let Some(w) = windows().find(id)
+        && w.kept_open.take().is_some()
+    {
+        w.open_inbox.clear();
+    }
+}
+
+/// The snapshot helper of a guest asks for work. After a restore it does this when the program and
+/// its display run again.
+pub fn note_snapshot_poll(id: Binding) {
+    if let Some(open) = windows().find(id).and_then(|w| w.kept_open.as_mut()) {
+        open.wake(cpu::now_nanos());
+    }
+}
+
+/// Takes the item back from a program that did not ask for it. Returns the text for the person.
+pub fn take_lost_open(now_ns: u64) -> Option<String> {
+    let mut slot = windows();
+    let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
+    let open = w.kept_open.take()?;
+    w.open_inbox.clear();
+    let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
+    Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
 
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
@@ -236,9 +328,13 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
         w.open_inbox.pop_front();
         return Some((Vec::new(), true));
     }
-    let OpenInboxItem::Copied { bytes, .. } = w.open_inbox.front()? else {
-        w.open_inbox.pop_front();
-        return Some((Vec::new(), true));
+    let bytes = match w.open_inbox.front()? {
+        OpenInboxItem::Copied { bytes, .. } => bytes.as_slice(),
+        OpenInboxItem::Link(address) => address.as_bytes(),
+        OpenInboxItem::DirectPath(_) => {
+            w.open_inbox.pop_front();
+            return Some((Vec::new(), true));
+        }
     };
     let total = bytes.len();
     if offset >= total {
@@ -254,13 +350,17 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
     Some((chunk, done))
 }
 
-fn push_inbox_item(app_index: usize, require_live_grants: bool, item: OpenInboxItem) -> Result<Binding, OpenInboxItem> {
+fn push_inbox_item(
+    app_index: usize,
+    fits: impl Fn(&Window) -> bool,
+    item: OpenInboxItem,
+) -> Result<Binding, OpenInboxItem> {
     let binding = {
         let mut slot = windows();
         let Some(pos) = slot.items.iter().rposition(|w| {
             w.app == Some(app_index)
                 && w.inbox_supported
-                && (!require_live_grants || w.live_grants_supported)
+                && fits(w)
                 && w.open_inbox.len() < 4
         }) else {
             return Err(item);
@@ -314,7 +414,7 @@ pub fn deliver_open_grant_to_running(
     }
     .ok_or_else(|| String::from("no running live-grant container"))?;
     let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
-    match push_inbox_item(app_index, true, OpenInboxItem::DirectPath(grant_path.clone())) {
+    match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),
     }
@@ -333,7 +433,7 @@ pub fn deliver_open_file_to_running(
     }
     match push_inbox_item(
         app_index,
-        false,
+        |_| true,
         OpenInboxItem::Copied {
             name: String::from(name),
             bytes,
@@ -341,8 +441,14 @@ pub fn deliver_open_file_to_running(
     ) {
         Ok(b) => Ok(b),
         Err(OpenInboxItem::Copied { bytes, .. }) => Err(bytes),
-        Err(OpenInboxItem::DirectPath(_)) => Err(Vec::new()),
+        Err(_) => Err(Vec::new()),
     }
+}
+
+/// Gives an address to a program that already runs. Returns `false` when its guest takes no links
+/// or still has older items to open.
+pub fn deliver_link_to_running(app_index: usize, address: &str) -> bool {
+    push_inbox_item(app_index, |w| w.links_supported, OpenInboxItem::Link(String::from(address))).is_ok()
 }
 
 struct Windows {
@@ -371,7 +477,7 @@ struct Window {
     opening: bool,
     origin: Option<(u32, u32)>,
     focused: bool,
-    modifiers: [bool; 3],
+    keys: GuestKeyboard,
     idle_until: u64,
     active_until: u64,
     seq: u64,
@@ -401,11 +507,14 @@ struct Window {
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
+    kept_open: Option<KeptOpen>,
+    links_supported: bool,
+    person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
     /// Requests of the programs for the dock or for a new size, the newest last.
     pending_v2_state: Vec<MetaResultV2>,
-    v2_modifiers: [bool; 3],
+    v2_keys: GuestKeyboard,
 }
 
 #[derive(Clone)]
@@ -560,6 +669,8 @@ static GRAB_DISMISS_GATE_VR_TARGETED: SpinMutex<GrabDismissGate> =
 /// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
 pub const SURFACE_META_CSD: u64 = 1 << 0;
 pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
+/// The guest knows the event `KEYBOARD`. It sends this at its start and after its saved memory returns.
+pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -771,6 +882,8 @@ pub fn focus_v2_window(host_id: HostWindowId) -> bool {
     }
     slot.menu = false;
     let ok = slot.items.last_mut().is_some_and(|w| {
+        let layouts = w.v2_keys.focus(&crate::input::layouts());
+        w.push_v2_keys(host_id, layouts);
         w.v2.push_event(
             host_id,
             FOCUS,
@@ -798,6 +911,12 @@ pub fn push_v2_event_by_host_id(
     let mut slot = windows();
     for w in &mut slot.items {
         if w.v2.by_host_id(host_id).is_some() {
+            if kind == BUTTON && b != 0 {
+                w.note_person(Some(host_id));
+            }
+            if (kind, a) == (FOCUS, 0) {
+                w.v2_keys.blur();
+            }
             let ok = w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
             drop(slot);
             if ok {
@@ -1004,6 +1123,21 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     }
     set_v2_focus(Some(eff));
     Some(eff)
+}
+
+/// Brings the last used window of a program to the front. The program got a file or an address, and
+/// the person wants to see it. Does nothing for a program without a window of its own.
+pub fn raise_program(label: &str) {
+    let last = V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .rev()
+        .find(|w| matches!(w.kind, WindowKind::Normal) && w.app_label == label)
+        .map(|w| w.host_id);
+    if let Some(host_id) = last {
+        let _ = activate_v2_dock_task(host_id);
+    }
 }
 
 /// Puts `host_id` with its owners and their windows back on the desktop.
@@ -1443,66 +1577,29 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
     }
 }
 
-/// Delivers a targeted key-up to a specific v2 [`HostWindowId`] on blur.
-pub fn release_v2_evdev_key(host_id: HostWindowId, code: u32) {
-    let mut slot = windows();
-    let Some(w) = slot
-        .items
-        .iter_mut()
-        .find(|w| w.v2.by_host_id(host_id).is_some())
-    else {
-        return;
-    };
-    for code in release_chord(code, &mut w.v2_modifiers) {
-        let _ = w.v2.push_event(host_id, KEY, code, 0, SCALE_1X_MILLI, 0);
-    }
-    drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+/// Sends the release of a key to a specific v2 [`HostWindowId`]. The number is from [`GuestKey::id`].
+pub fn release_v2_key(host_id: HostWindowId, key: u32) -> bool {
+    v2_key(host_id, false, |keys| keys.release(key))
 }
 
-/// Routes a physical/host keyboard event directly to v2 window `host_id`.
-pub fn keyboard_v2(host_id: HostWindowId, ev: InputEvent) -> bool {
-    let (key, down, mut mods) = match ev {
-        InputEvent::KeyDown {
-            key,
-            shift,
-            ctrl,
-            alt,
-        } => (key, true, [shift, ctrl, alt]),
-        InputEvent::KeyUp { key } => (key, false, [false; 3]),
-        _ => return false,
-    };
-    let Some(code) = keycode_to_linux_evdev(key) else {
+/// Routes the press of a key directly to v2 window `host_id`.
+pub fn press_v2_key(host_id: HostWindowId, key: &GuestKey) -> bool {
+    v2_key(host_id, true, |keys| keys.press(key))
+}
+
+fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+    let mut slot = windows();
+    let Some(w) = slot.items.iter_mut().find(|w| w.v2.by_host_id(host_id).is_some()) else {
         return false;
     };
-    if let KeyCode::Char(c) = key
-        && "!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"~|ZXCVBNM<>?".contains(c)
-    {
-        mods[0] = down;
+    if pressed {
+        w.note_person(Some(host_id));
     }
-    let mut slot = windows();
-    for w in &mut slot.items {
-        if w.v2.by_host_id(host_id).is_some() {
-            if !down {
-                let _ = w.v2.push_event(host_id, KEY, code, 0, SCALE_1X_MILLI, 0);
-            }
-            for (i, modifier) in [42u32, 29, 56].into_iter().enumerate() {
-                if mods[i] != w.v2_modifiers[i] {
-                    let _ = w
-                        .v2
-                        .push_event(host_id, KEY, modifier, mods[i] as u32, SCALE_1X_MILLI, 0);
-                }
-            }
-            w.v2_modifiers = mods;
-            if down {
-                let _ = w.v2.push_event(host_id, KEY, code, 1, SCALE_1X_MILLI, 0);
-            }
-            drop(slot);
-            crate::gpu_bridge::wake_smp_client_vcpu();
-            return true;
-        }
-    }
-    false
+    let events = change(&mut w.v2_keys);
+    w.push_v2_keys(host_id, events);
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    true
 }
 
 /// Routes a pointer event from Cranpose directly to v2 window `host_id`.
@@ -1663,7 +1760,7 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
         {
             let mut slot = windows();
             if let Some(pos) = slot.items.iter().position(|w| w.channel.id == rb) {
-                slot.items[pos].v2_modifiers = [false; 3];
+                slot.items[pos].v2_keys.blur();
                 let last = slot.items.len().saturating_sub(1);
                 if pos != last {
                     slot.blur();
@@ -2194,6 +2291,13 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
         if (flags & SURFACE_META_START_MOVE) != 0 {
             w.pending_move_drag = true;
         }
+        if (flags & SURFACE_META_LAYOUTS) != 0 {
+            w.keys.share();
+            w.v2_keys.share();
+            if w.focused {
+                w.show_layouts(cpu::now_nanos());
+            }
+        }
     }
 }
 
@@ -2279,16 +2383,40 @@ impl Window {
         self.app.is_some() || self.shared_title.is_some()
     }
 
+    /// Remembers a click or a key of the person. `window` is the host window that got it.
+    fn note_person(&mut self, window: Option<HostWindowId>) {
+        let launch_id = window.and_then(|w| self.v2.by_host_id(w)).map_or(0, |w| w.launch_id);
+        self.person_input = Some(PersonInput { at_ns: cpu::now_nanos(), launch_id });
+    }
+
     fn focus(&mut self, focused: bool, now: u64) {
         if self.focused == focused { return; }
         self.focused = focused;
-        self.modifiers = [false; 3];
-        if !focused {
+        if focused {
+            self.show_layouts(now);
+        } else {
+            self.keys.blur();
             self.pressed_buttons = 0;
         }
         let id = self.channel.id;
         if id.instance != 0 {
             self.channel.push(id, FOCUS, focused as u32, 0, now);
+        }
+    }
+
+    /// Sends the keyboard layouts before the focus and the keys.
+    fn show_layouts(&mut self, now: u64) {
+        let id = self.channel.id;
+        if id.instance != 0
+            && let Some((kind, a, b)) = self.keys.focus(&crate::input::layouts())
+        {
+            self.channel.push(id, kind, a, b, now);
+        }
+    }
+
+    fn push_v2_keys(&mut self, host_id: HostWindowId, events: impl IntoIterator<Item = Event>) {
+        for (kind, a, b) in events {
+            let _ = self.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, 0);
         }
     }
 }
@@ -2646,6 +2774,8 @@ impl Lease {
                 cranos_runtime::clipboard::ClipboardPolicy::Manual,
             )
         };
+        // Windows and other systems with an own start have their own layout setting.
+        let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
         slots.items.push(Window {
             saved,
             app,
@@ -2658,7 +2788,7 @@ impl Lease {
             opening: true,
             origin,
             focused: false,
-            modifiers: [false; 3],
+            keys: GuestKeyboard::new(layouts),
             idle_until: 0,
             active_until: 0,
             seq: 0,
@@ -2688,10 +2818,13 @@ impl Lease {
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
+            kept_open: None,
+            links_supported: false,
+            person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
-            v2_modifiers: [false; 3],
+            v2_keys: GuestKeyboard::new(layouts),
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -2977,165 +3110,43 @@ pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: b
     crate::gpu_bridge::wake_smp_client_vcpu();
 }
 
-pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
-    if !focused(d) {
-        return false;
-    }
-    let (key, down, mut mods) = match ev {
-        InputEvent::KeyDown { key, shift, ctrl, alt } => (key, true, [shift, ctrl, alt]),
-        InputEvent::KeyUp { key } => (key, false, [false; 3]),
-        _ => return false,
-    };
-    let code = match key {
-        KeyCode::Escape => 1,
-        KeyCode::Enter => 28,
-        KeyCode::Backspace => 14,
-        KeyCode::Tab => 15,
-        KeyCode::Left => 105,
-        KeyCode::Right => 106,
-        KeyCode::Up => 103,
-        KeyCode::Down => 108,
-        KeyCode::Delete => 111,
-        KeyCode::Home => 102,
-        KeyCode::End => 107,
-        KeyCode::PageUp => 104,
-        KeyCode::PageDown => 109,
-        KeyCode::F1 => 59,
-        KeyCode::F2 => 60,
-        KeyCode::F3 => 61,
-        KeyCode::F4 => 62,
-        KeyCode::F5 => 63,
-        KeyCode::F6 => 64,
-        KeyCode::F7 => 65,
-        KeyCode::F8 => 66,
-        KeyCode::F9 => 67,
-        KeyCode::F10 => 68,
-        KeyCode::F11 => 87,
-        KeyCode::F12 => 88,
-        KeyCode::F13 => 183,
-        KeyCode::PrintScreen => 99,
-        KeyCode::Char(' ') => 57,
-        KeyCode::Char(c) => {
-            // Text injection supplies the character, including punctuation.
-            // Physical keyboards also supply explicit modifier bits.
-            let c = c.to_ascii_lowercase();
-            let mut code = None;
-            for (plain, shifted, base) in [
-                ("1234567890-=", "!@#$%^&*()_+", 2),
-                ("qwertyuiop[]", "QWERTYUIOP{}", 16),
-                ("asdfghjkl;'`", "ASDFGHJKL:\"~", 30),
-                ("\\", "|", 43),
-                ("zxcvbnm,./", "ZXCVBNM<>?", 44),
-            ] {
-                if let Some(i) = plain.find(c) {
-                    code = Some(base + i as u32);
-                    break;
-                }
-                if let Some(i) = shifted.find(c) {
-                    mods[0] = down;
-                    code = Some(base + i as u32);
-                    break;
-                }
-            }
-            let Some(code) = code else { return false };
-            code
-        }
-    };
+/// Sends the press of a key to the guest in front.
+pub fn press_guest_key(d: &DesktopState, key: &GuestKey) -> bool {
+    focused(d) && guest_key(true, |keys| keys.press(key))
+}
+
+/// Sends the release of a key to the guest in front. The number is from [`GuestKey::id`].
+pub fn release_guest_key(key: u32) -> bool {
+    guest_key(false, |keys| keys.release(key))
+}
+
+fn guest_key(pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let mut slot = windows();
-    if slot.menu { return false; }
-    let Some(w) = slot.items.last_mut() else {
+    if slot.menu {
+        return false;
+    }
+    // CRNW input requires an explicit /remote/input command.
+    let Some(w) = slot.items.last_mut().filter(|w| w.channel.id.instance != 0) else {
         return false;
     };
-    if w.channel.id.instance == 0 {
-        // CRNW input requires an explicit /remote/input command.
-        return false;
+    if pressed {
+        w.note_person(None);
     }
-    let id = w.channel.id;
-    let now = cpu::now_nanos();
-    // Keep each modifier chord balanced even for remote taps with no
-    // separate modifier transitions. Blur releases all keys in the guest.
-    if !down {
-        w.channel.push(id, KEY, code, 0, now);
-    }
-    for (i, modifier) in [42, 29, 56].into_iter().enumerate() {
-        if mods[i] != w.modifiers[i] {
-            w.channel.push(id, KEY, modifier, mods[i] as u32, now);
-        }
-    }
-    w.modifiers = mods;
-    if down {
-        w.channel.push(id, KEY, code, 1, now);
+    let (id, now) = (w.channel.id, cpu::now_nanos());
+    for (kind, a, b) in change(&mut w.keys) {
+        w.channel.push(id, kind, a, b, now);
     }
     drop(slot);
     crate::gpu_bridge::wake_smp_client_vcpu();
     true
 }
 
-/// Maps a [`KeyCode`] to its Linux evdev key code for recipient tracking and blur release.
-pub fn keycode_to_linux_evdev(key: KeyCode) -> Option<u32> {
-    match key {
-        KeyCode::Escape => Some(1),
-        KeyCode::Enter => Some(28),
-        KeyCode::Backspace => Some(14),
-        KeyCode::Tab => Some(15),
-        KeyCode::Left => Some(105),
-        KeyCode::Right => Some(106),
-        KeyCode::Up => Some(103),
-        KeyCode::Down => Some(108),
-        KeyCode::Delete => Some(111),
-        KeyCode::Home => Some(102),
-        KeyCode::End => Some(107),
-        KeyCode::PageUp => Some(104),
-        KeyCode::PageDown => Some(109),
-        KeyCode::F1 => Some(59),
-        KeyCode::F2 => Some(60),
-        KeyCode::F3 => Some(61),
-        KeyCode::F4 => Some(62),
-        KeyCode::F5 => Some(63),
-        KeyCode::F6 => Some(64),
-        KeyCode::F7 => Some(65),
-        KeyCode::F8 => Some(66),
-        KeyCode::F9 => Some(67),
-        KeyCode::F10 => Some(68),
-        KeyCode::F11 => Some(87),
-        KeyCode::F12 => Some(88),
-        KeyCode::F13 => Some(183),
-        KeyCode::PrintScreen => Some(99),
-        KeyCode::Char(' ') => Some(57),
-        KeyCode::Char(c) => {
-            let c = c.to_ascii_lowercase();
-            for (plain, shifted, base) in [
-                ("1234567890-=", "!@#$%^&*()_+", 2),
-                ("qwertyuiop[]", "QWERTYUIOP{}", 16),
-                ("asdfghjkl;'`", "ASDFGHJKL:\"~", 30),
-                ("\\", "|", 43),
-                ("zxcvbnm,./", "ZXCVBNM<>?", 44),
-            ] {
-                if let Some(i) = plain.find(c).or_else(|| shifted.find(c)) {
-                    return Some(base + i as u32);
-                }
-            }
-            None
-        }
-    }
-}
-
-/// Sends a targeted key-up for a specific Linux evdev key code to the active guest on blur.
-pub fn release_guest_evdev_key(code: u32) {
-    let mut slot = windows();
-    let Some(w) = slot.items.last_mut() else {
-        return;
-    };
-    if w.channel.id.instance == 0 {
-        return;
-    }
-    let id = w.channel.id;
-    let now = cpu::now_nanos();
-    for code in release_chord(code, &mut w.modifiers) {
-        w.channel.push(id, KEY, code, 0, now);
-    }
-    drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+/// An open guest takes its keys in this way.
+pub fn has_guest(layouts: GuestLayouts) -> bool {
+    windows().items.iter().any(|w| {
+        let shown = w.front.is_some() || !w.v2.windows().is_empty();
+        shown && w.channel.id.instance != 0 && w.keys.kind() == layouts
+    })
 }
 
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
@@ -3226,6 +3237,9 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
             }
         }
     } else if let Some((btn_code, pressed)) = button {
+        if pressed != 0 {
+            w.note_person(None);
+        }
         w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);

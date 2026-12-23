@@ -132,6 +132,59 @@ static void emit_test_line(const char *line) {
     fflush(stdout);
 }
 
+/* The desktop writes the time zone into the reserved bytes of a v2 page. An older desktop leaves
+ * zeros there. Zone::guest_block in cranos-runtime builds the same layout. */
+struct cranos_snap_zone {
+    char     mark[8];   /* "CRNZONE1" */
+    char     name[64];  /* empty for UTC */
+    uint32_t file_len;
+    uint8_t  file[372];
+};
+_Static_assert(sizeof(struct cranos_snap_zone) == SNAPSHOT_COOKIE_RESERVED_LEN, "zone must fit the page");
+
+/* A name becomes a path below /etc/zoneinfo, so it has only the characters of zone names. */
+static int zone_name_is_safe(const char *name) {
+    const char *end = memchr(name, 0, sizeof ((struct cranos_snap_zone *)0)->name);
+    if (!end || end == name || name[0] == '/' || end[-1] == '/' || strstr(name, "//"))
+        return 0;
+    for (const char *c = name; c < end; c++)
+        if (!isalnum((unsigned char)*c) && !strchr("/_+-", *c))
+            return 0;
+    return 1;
+}
+
+/* Gives the zone of the desktop to the programs that start from now on. A running program keeps
+ * the zone of its start. */
+static void apply_zone(const struct cranos_snap_cookie *c) {
+    const struct cranos_snap_zone *zone = (const void *)((const char *)c + 1600);
+    char path[96], *slash;
+    if (c->version < 2U || memcmp(zone->mark, "CRNZONE1", sizeof zone->mark) != 0)
+        return;
+    if (!zone->name[0]) {
+        unsetenv("TZ");
+        unsetenv("TZDIR");
+        return;
+    }
+    if (!zone_name_is_safe(zone->name) || zone->file_len < 44 || zone->file_len > sizeof zone->file ||
+        memcmp(zone->file, "TZif", 4) != 0)
+        return;
+    snprintf(path, sizeof path, "/etc/zoneinfo/%s", zone->name);
+    (void)mkdir("/etc", 0755);
+    for (slash = strchr(path + 5, '/'); slash; slash = strchr(slash + 1, '/')) {
+        *slash = 0;
+        (void)mkdir(path, 0755);
+        *slash = '/';
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return;
+    ssize_t n = write(fd, zone->file, zone->file_len);
+    if (close(fd) == 0 && n == (ssize_t)zone->file_len) {
+        setenv("TZDIR", "/etc/zoneinfo", 1);
+        setenv("TZ", zone->name, 1);
+    }
+}
+
 static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
@@ -158,6 +211,7 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
             close(mfd);
         }
     }
+    apply_zone(c);
     char gen_buf[32];
     snprintf(gen_buf, sizeof(gen_buf), "%llu", (unsigned long long)c->restore_gen);
     setenv("CRANOS_RESTORE_GEN", gen_buf, 1);

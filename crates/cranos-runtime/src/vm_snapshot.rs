@@ -5,6 +5,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+use crate::time_zone::Zone;
+
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
@@ -22,6 +24,8 @@ pub const SNAPSHOT_COOKIE_BYTES_V2: usize = 2048;
 pub const SNAPSHOT_COOKIE_SHORT_BYTES: usize = 64;
 pub const SNAPSHOT_COOKIE_STR_BYTES: usize = 384;
 pub const SNAPSHOT_COOKIE_MOUNTS_BYTES: usize = 512;
+/// Offset of the time zone in the v2 layout. Old pages have zeros there.
+pub const SNAPSHOT_COOKIE_ZONE: usize = 1600;
 pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 /// Hypercall invoked by a live app supervisor to poll whether the host requested a
 /// clean suspend-to-snapshot (e.g. hibernate-on-close or periodic checkpoint).
@@ -361,6 +365,8 @@ pub struct SnapshotCookie {
     pub launch_mounts: String,
     /// Optional shared container group name matching `CRANOS_SHARE_GROUP` (v2).
     pub launch_share_group: String,
+    /// Time zone of the desktop. A guest helper that does not know the field ignores it (v2).
+    pub zone: Option<Zone>,
 }
 
 impl Default for SnapshotCookie {
@@ -377,6 +383,7 @@ impl Default for SnapshotCookie {
             open_file: String::new(),
             launch_mounts: String::new(),
             launch_share_group: String::new(),
+            zone: None,
         }
     }
 }
@@ -506,6 +513,13 @@ impl SnapshotCookie {
             &self.launch_share_group,
             "snapshot cookie launch_share_group exceeds 63 bytes",
         )?;
+        if let Some(zone) = self.zone {
+            let block = zone.guest_block();
+            out[SNAPSHOT_COOKIE_ZONE..]
+                .get_mut(..block.len())
+                .ok_or("snapshot cookie zone is too long")?
+                .copy_from_slice(&block);
+        }
         Ok(out)
     }
 
@@ -552,7 +566,9 @@ impl SnapshotCookie {
         } else {
             (String::new(), String::new())
         };
+        let zone = bytes.get(SNAPSHOT_COOKIE_ZONE..).filter(|_| version == SNAPSHOT_COOKIE_VERSION_V2);
         Ok(Self {
+            zone: zone.and_then(Zone::from_guest_block),
             flags,
             restore_gen,
             epoch_secs,

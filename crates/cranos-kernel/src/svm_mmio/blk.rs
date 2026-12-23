@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 
 use super::GuestDiskFile;
 use super::device::{
-    MAX_QUEUE_SIZE, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring,
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring,
 };
-use crate::blk_channel::{ApBlkChannel, Reply, Request};
+use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
 use crate::guest_volume::Volume;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
@@ -18,9 +18,12 @@ const VIRTIO_DEV_BLK: u32 = 2;
 const VIRTIO_BLK_F_SEG_MAX: u32 = 1 << 2;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
-/// A request can hold this number of pieces of memory. The queue also needs a descriptor for the
-/// header and one for the status. Linux puts one piece into a request without this number.
-const SEG_MAX: u32 = MAX_QUEUE_SIZE as u32 - 2;
+/// A request can hold this number of pieces of memory. Linux puts one piece into a request without
+/// this number. A full request also needs a descriptor for the header and one for the status.
+const SEG_MAX: u32 = 62;
+/// The guest can put four full requests into the queue. With one the disk waits after each request
+/// until the guest sends the next one.
+const QUEUE_SIZE: u16 = 256;
 
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
 pub enum BlkBacking<'a> {
@@ -99,14 +102,14 @@ impl<'a> BlkBacking<'a> {
                     n => done += n,
                 }
             }
-            Ok(data)
+            Ok(data.into())
         };
         let ok = match (self, request) {
             (Self::Slice(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec());
+                return Ok(disk[offset as usize..][..len].to_vec().into());
             }
             (Self::RamRw(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec());
+                return Ok(disk[offset as usize..][..len].to_vec().into());
             }
             (Self::RamRw(disk), Request::Write(offset, data)) => {
                 disk[offset as usize..][..data.len()].copy_from_slice(&data);
@@ -125,7 +128,7 @@ impl<'a> BlkBacking<'a> {
             (_, Request::Flush) => true,
             _ => false,
         };
-        ok.then(Vec::new).ok_or(())
+        ok.then(Bytes::default).ok_or(())
     }
 }
 
@@ -160,8 +163,10 @@ impl<'a> BlkDevice<'a> {
         // Linux sends no flush to a disk without this feature. An fsync would then end before the
         // data leaves the write cache of the drive.
         let feature = if backing.is_writable() { VIRTIO_BLK_F_FLUSH } else { VIRTIO_BLK_F_RO };
+        let mut dev = VirtioMmioDev::new(VIRTIO_DEV_BLK, feature | VIRTIO_BLK_F_SEG_MAX, 1);
+        dev.queue_size = QUEUE_SIZE;
         Self {
-            dev: VirtioMmioDev::new(VIRTIO_DEV_BLK, feature | VIRTIO_BLK_F_SEG_MAX, 1),
+            dev,
             backing,
             id: [id.as_bytes(), &[0]].concat(),
             active: None,
@@ -230,7 +235,7 @@ impl<'a> BlkDevice<'a> {
         ensure_ram: &mut impl FnMut(u64, usize),
         counters: &mut Counters,
     ) {
-        for _ in 0..MAX_QUEUE_SIZE {
+        for _ in 0..QUEUE_SIZE {
             let mut active = match self.active.take() {
                 Some(active) => active,
                 None if !start || !self.unread => return,
@@ -261,7 +266,7 @@ impl<'a> BlkDevice<'a> {
         let head = unsafe { queue.pop_avail(mem) }?;
         let mut chain = Vec::new();
         let mut index = head;
-        while chain.len() < MAX_QUEUE_SIZE as usize {
+        while chain.len() < QUEUE_SIZE as usize {
             let Some((addr, len, flags, next)) = (unsafe { queue.read_desc(mem, index) }) else {
                 break;
             };
@@ -338,7 +343,12 @@ impl<'a> BlkDevice<'a> {
             }
             let (len, ok) = match (step, reply) {
                 (Step::Read { len, .. }, Ok(data)) => {
-                    (len, data.len() == len && unsafe { put(&active.request, &data, mem, ensure_ram) })
+                    let ok = data.len() == len
+                        && unsafe { put(&active.request, &data, mem, ensure_ram) };
+                    if let BlkBacking::ApProxy { channel, .. } = &self.backing {
+                        channel.give_back(data);
+                    }
+                    (len, ok)
                 }
                 (Step::Write { len, .. }, reply) => (len, reply.is_ok()),
                 (_, reply) => (0, reply.is_ok()),

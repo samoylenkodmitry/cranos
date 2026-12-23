@@ -170,8 +170,9 @@ mod svm_mmio {
             if self.1 {
                 return Err("the controller is in recovery");
             }
-            let len = dst.len().min(700);
-            dst[..len].copy_from_slice(&self.0[at as usize..][..len]);
+            let rest = self.0.get(at as usize..).unwrap_or(&[]);
+            let len = dst.len().min(700).min(rest.len());
+            dst[..len].copy_from_slice(&rest[..len]);
             Ok(len)
         }
     }
@@ -182,7 +183,6 @@ mod svm_mmio {
     const HEADERS: u64 = 0x4000;
     const STATUS: u64 = 0x5000;
     pub const DATA: u64 = 0x10_0000;
-    const QUEUE: u16 = 64;
 
     pub struct Guest<'a> {
         device: BlkDevice<'a>,
@@ -190,10 +190,16 @@ mod svm_mmio {
         mem: GuestMemTable,
         ram: Box<[u64]>,
         sent: u16,
+        queue: u16,
     }
 
     impl<'a> Guest<'a> {
         pub fn new(backing: BlkBacking<'a>) -> Self {
+            Self::with_queue(backing, u16::MAX)
+        }
+
+        /// The driver uses at most this number of descriptors.
+        pub fn with_queue(backing: BlkBacking<'a>, queue: u16) -> Self {
             let mut ram: Box<[u64]> = vec![0; 16 * MIB / 8].into();
             let mut guest = Self {
                 device: BlkDevice::new(backing, "disk"),
@@ -201,7 +207,9 @@ mod svm_mmio {
                 mem: GuestMemTable::linear(ram.as_mut_ptr() as u64, ram.len() * 8),
                 ram,
                 sent: 0,
+                queue,
             };
+            guest.queue = queue.min(guest.read32(0x034) as u16);
             guest.open_queue();
             guest
         }
@@ -218,7 +226,7 @@ mod svm_mmio {
             }
             self.sent = 0;
             for (off, val) in [
-                (0x038, QUEUE as u32),
+                (0x038, self.queue as u32),
                 (0x080, TABLE as u32),
                 (0x090, AVAILABLE as u32),
                 (0x0A0, USED as u32),
@@ -235,7 +243,7 @@ mod svm_mmio {
 
         /// Puts a request into the queue. It can hold one part of data at `DATA + at`.
         pub fn put(&mut self, kind: u32, sector: u64, at: u64, len: usize) -> u16 {
-            let head = self.sent % (QUEUE / 4) * 4;
+            let head = self.sent % (self.queue / 4) * 4;
             self.put_parts(head, kind, sector, &[(at, len)][..usize::from(len > 0)])
         }
 
@@ -256,7 +264,7 @@ mod svm_mmio {
                     assert!(self.mem.write_u16(entry + 12, flags | more));
                     assert!(self.mem.write_u16(entry + 14, head + i as u16 + 1));
                 }
-                let slot = AVAILABLE + 4 + (number % QUEUE) as u64 * 2;
+                let slot = AVAILABLE + 4 + (number % self.queue) as u64 * 2;
                 assert!(self.mem.write_u16(slot, head));
                 self.sent += 1;
                 assert!(self.mem.write_u16(AVAILABLE + 2, self.sent));
@@ -650,8 +658,8 @@ fn a_request_holds_many_pieces_of_memory() {
     let mut guest = Guest::new(proxy(&channel, MIB));
     let pieces = guest.read32(0x10C) as usize;
     assert_ne!(guest.read32(0x010) & 1 << 2, 0);
-    // The header and the status also need a descriptor.
-    assert_eq!(pieces + 2, guest.read32(0x034) as usize);
+    // The header and the status also need a descriptor. The queue holds four of these requests.
+    assert_eq!((pieces + 2) * 4, guest.read32(0x034) as usize);
     assert_eq!(guest.read32(0x100) as usize, MIB / SECTOR);
 
     // The pages lie apart and in reverse order.
@@ -691,6 +699,86 @@ fn a_guest_from_an_old_snapshot_keeps_its_features() {
     state.feat_lo &= !(1 << 2);
     guest.restore(&state, &ram, sent);
     assert_eq!((guest.read32(0x010), guest.read32(0x10C)), (1 << 9, 0));
+}
+
+#[test]
+fn a_guest_from_an_old_snapshot_keeps_its_queue() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    for size in [64, 256] {
+        let mut old = Guest::with_queue(proxy(&channel, MIB), size);
+        // Four requests are open in the snapshot. Their places pass the end of the ring.
+        for _ in 0..size - 2 {
+            old.put(READ, 0, 0, 512);
+            old.notify();
+            work(&channel, &mut volume, &mut old);
+        }
+        assert_eq!(old.answers(), size - 2);
+        let open: Vec<_> = (0..4).map(|i| old.put(READ, i + 1, i * 4096, 512)).collect();
+        let (state, ram, sent) = old.snapshot();
+        assert_eq!(state.queues[0].num, size);
+
+        let mut guest = Guest::with_queue(proxy(&channel, MIB), size);
+        guest.restore(&state, &ram, sent);
+        guest.pump(true);
+        work(&channel, &mut volume, &mut guest);
+        assert_eq!(guest.answers(), size + 2, "a queue of {size}");
+        for (i, request) in open.into_iter().enumerate() {
+            assert_eq!(guest.status(request), 0);
+            assert_eq!(guest.data(i as u64 * 4096, 512), drive.lock().unwrap().data[(i + 1) * 512..][..512]);
+        }
+        // The old driver knows its own size only. The next one starts with the new size.
+        assert_eq!((guest.snapshot().0.queues[0].num, guest.read32(0x034)), (size, 256));
+    }
+}
+
+/// The guest sends one notification for all requests in its queue.
+#[test]
+fn one_notification_runs_a_full_queue() {
+    let (image, channel) = (vec![7; MIB], ApBlkChannel::new());
+    let mut file = GuestDiskFile(image.clone(), false);
+    for backing in [BlkBacking::Slice(&image), proxy(&channel, MIB)] {
+        let mut guest = Guest::new(backing);
+        for number in 0..85 {
+            guest.put_parts(number * 3, READ, number as u64, &[(number as u64 * 512, 512)]);
+        }
+        guest.notify();
+        while channel.service_once(&mut file) {
+            guest.pump(true);
+        }
+        assert_eq!(guest.answers(), 85);
+        assert_eq!(guest.data(0, 85 * 512), [7; 85 * 512]);
+    }
+}
+
+/// The reads of an image use one buffer again and again.
+#[test]
+fn a_read_gives_only_its_own_bytes() {
+    let channel = ApBlkChannel::new();
+    let mut large = GuestDiskFile(vec![0xAA; 8192], false);
+    let run = |guest: &mut Guest, file: &mut GuestDiskFile, len: usize| {
+        guest.set_data(0, &[0xEE; 8192]);
+        let request = guest.put(READ, 0, 0, len);
+        guest.notify();
+        assert!(channel.service_once(file) && guest.pump(true));
+        (guest.status(request), guest.answer(guest.answers() - 1).1, guest.data(0, 8192))
+    };
+    for _ in 0..2 {
+        channel.reset();
+        let image = BlkBacking::ApProxy { len: 8192, channel: &channel, waits: false };
+        let mut guest = Guest::new(image);
+        assert_eq!(run(&mut guest, &mut large, 8192), (0, 8193, vec![0xAA; 8192]));
+        // A file without data, then a file that ends after 1000 bytes.
+        for len in [0, 1000] {
+            let mut short = GuestDiskFile(vec![0xBB; len], false);
+            assert_eq!(run(&mut guest, &mut short, 4096), (1, 1, vec![0xEE; 8192]));
+            assert_eq!(run(&mut guest, &mut large, 8192).0, 0);
+        }
+        // A small read after a large one.
+        let mut other = GuestDiskFile(vec![0xBB; 8192], false);
+        let expected = [vec![0xBB; 512], vec![0xEE; 7680]].concat();
+        assert_eq!(run(&mut guest, &mut other, 512), (0, 513, expected));
+    }
 }
 
 const US: u64 = 1000;

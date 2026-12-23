@@ -25,7 +25,7 @@ use cranos_runtime::vfs_bridge::{
     unpack_readdir_page,
 };
 
-use crate::blk_channel::{ApBlkChannel, Reply, Request};
+use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
 
@@ -137,7 +137,7 @@ impl StoragePartBlkChannel {
                 };
                 let (opened, result) = job.poll()?;
                 *disk = Some(opened);
-                Some(result.map_err(|_| ()))
+                Some(result.map(Bytes::from).map_err(|_| ()))
             });
         }
         ended
@@ -161,10 +161,11 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
         return Err(match request {
             Request::Read(..) => {
                 let mut data = vec![0; len];
-                crate::block::read_bytes(index, offset, &mut data).map(|_| data).map_err(|_| ())
+                let result = crate::block::read_bytes(index, offset, &mut data);
+                result.map(|_| data.into()).map_err(|_| ())
             }
             Request::Write(..) => Err(()),
-            Request::Flush => Ok(Vec::new()),
+            Request::Flush => Ok(Bytes::default()),
         });
     };
     Ok(match request {

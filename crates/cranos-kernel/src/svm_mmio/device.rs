@@ -6,6 +6,7 @@ use cranos_runtime::vm_snapshot::{VirtioDevSnapshot, VirtioQueueSnapshot};
 
 const VIRTIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_VENDOR_CRAN: u32 = 0x4352_414E;
+/// The size of a queue, unless the device sets another one.
 pub(super) const MAX_QUEUE_SIZE: u16 = 64;
 /// The guest writes here after it put a request into the queue.
 pub(super) const QUEUE_NOTIFY: u32 = 0x050;
@@ -81,6 +82,8 @@ pub(super) struct VirtioMmioDev {
     pub(super) device_id: u32,
     pub(super) feat_lo: u32,
     pub(super) queue_count: usize,
+    /// The guest can choose a smaller queue at its start.
+    pub(super) queue_size: u16,
     pub(super) dev_feat_sel: u32,
     pub(super) drv_feat_sel: u32,
     pub(super) drv_feat: [u32; 2],
@@ -97,6 +100,7 @@ impl VirtioMmioDev {
             device_id,
             feat_lo,
             queue_count: queue_count.min(3),
+            queue_size: MAX_QUEUE_SIZE,
             dev_feat_sel: 0,
             drv_feat_sel: 0,
             drv_feat: [0; 2],
@@ -129,7 +133,7 @@ impl VirtioMmioDev {
                 1 => 1, // VIRTIO_F_VERSION_1
                 _ => 0,
             },
-            0x034 => if self.selected_queue().is_some() { MAX_QUEUE_SIZE as u32 } else { 0 },
+            0x034 => if self.selected_queue().is_some() { self.queue_size as u32 } else { 0 },
             0x044 => self.selected_queue().map_or(0, |q| u32::from(q.ready)),
             0x060 => self.irq_status,
             0x070 => self.status,
@@ -154,8 +158,9 @@ impl VirtioMmioDev {
             0x024 => self.drv_feat_sel = val,
             0x030 => self.queue_sel = val,
             0x038 => {
+                let size = self.queue_size;
                 if let Some(q) = self.selected_queue_mut() {
-                    q.num = (val as u16).min(MAX_QUEUE_SIZE);
+                    q.num = (val as u16).min(size);
                 }
             }
             0x044 => {

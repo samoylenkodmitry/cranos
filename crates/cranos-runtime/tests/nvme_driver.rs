@@ -853,7 +853,7 @@ fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
         assert_eq!(result, Err("the NVMe controller is in recovery"));
         assert!((4_900..5_100).contains(&waited), "{waited} ms");
         wait_until(Health::Ready, 26_000);
-        assert_eq!(finish(read()).1, Ok(vec![2; 512]));
+        assert_eq!(finish(read()).1, Ok(vec![2; 512].into()));
     }
 }
 
@@ -937,7 +937,7 @@ fn a_read_of_the_guest_image_waits_for_a_short_recovery() {
             assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
         }
         let (reply, waited, longest) = read_image(&channel);
-        assert_eq!(reply, Ok(vec![2; 512]));
+        assert_eq!(reply, Ok(vec![2; 512].into()));
         assert!(waited < 200 && longest < 30, "{waited} ms, {longest} ms");
         assert_eq!(device().events, [Event::ResetStarted, Event::ResetDone]);
     }
@@ -959,7 +959,7 @@ fn a_read_of_the_guest_image_has_a_bound() {
     assert_eq!(reply, Err(()));
     assert!((5_000..5_100).contains(&waited) && longest <= 2, "{waited} ms, {longest} ms");
     wait_until(Health::Ready, 26_000);
-    assert_eq!(read_image(&channel).0, Ok(vec![2; 512]));
+    assert_eq!(read_image(&channel).0, Ok(vec![2; 512].into()));
 }
 
 #[test]
@@ -980,7 +980,7 @@ fn a_closed_guest_leaves_no_read_of_its_image() {
         device().now += MS;
         device().tick();
     }
-    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512])));
+    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512].into())));
     // The drive got only the read of the new guest.
     assert_eq!(device().commands, [2]);
 }

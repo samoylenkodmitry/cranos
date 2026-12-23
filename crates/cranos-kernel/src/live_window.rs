@@ -278,26 +278,38 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
 /// the guest runs again. `path` is the place of a granted file in the guest.
 pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &str) {
     use crate::svm::OpenHandoff;
-    let name = String::from(path.rsplit('/').next().unwrap_or(path));
-    let (open, item) = match handoff {
-        OpenHandoff::LiveGrant(_) => (KeptOpen::file(&name), OpenInboxItem::DirectPath(path.into())),
-        OpenHandoff::Link(address) => (KeptOpen::address(), OpenInboxItem::Link(address.clone())),
+    let item = match handoff {
+        OpenHandoff::LiveGrant(_) => OpenInboxItem::DirectPath(path.into()),
+        OpenHandoff::Link(address) => OpenInboxItem::Link(address.clone()),
         OpenHandoff::CopiedFile(_, bytes) => {
-            (KeptOpen::file(&name), OpenInboxItem::Copied { name, bytes: bytes.clone() })
+            OpenInboxItem::Copied { name: file_name(path).into(), bytes: bytes.clone() }
         }
     };
     if let Some(w) = windows().find(id) {
-        w.kept_open = Some(open);
-        w.open_inbox.push_back(item);
+        w.kept_open = Some(kept_open_of(&item));
+        w.open_inbox.push_front(item);
     }
 }
 
-/// The program starts again without its kept memory. The new start gets the item itself.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn kept_open_of(item: &OpenInboxItem) -> KeptOpen {
+    match item {
+        OpenInboxItem::Copied { name, .. } => KeptOpen::file(name),
+        OpenInboxItem::DirectPath(path) => KeptOpen::file(file_name(path)),
+        OpenInboxItem::Link(_) => KeptOpen::address(),
+    }
+}
+
+/// The program starts again without its kept memory. The new start gets the item itself. Later items
+/// wait for the new guest.
 pub fn forget_kept_open(id: Binding) {
     if let Some(w) = windows().find(id)
         && w.kept_open.take().is_some()
     {
-        w.open_inbox.clear();
+        w.open_inbox.pop_front();
     }
 }
 
@@ -309,12 +321,18 @@ pub fn note_snapshot_poll(id: Binding) {
     }
 }
 
-/// Takes the item back from a program that did not ask for it. Returns the text for the person.
+/// Takes the item back from a program that did not ask for it. Returns the text for the person. The
+/// next item gets the same time, so the person reads about each file.
 pub fn take_lost_open(now_ns: u64) -> Option<String> {
     let mut slot = windows();
     let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
     let open = w.kept_open.take()?;
-    w.open_inbox.clear();
+    w.open_inbox.pop_front();
+    w.kept_open = w.open_inbox.front().map(|item| {
+        let mut next = kept_open_of(item);
+        next.wake(now_ns);
+        next
+    });
     let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
     Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }

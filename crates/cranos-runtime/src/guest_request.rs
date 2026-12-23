@@ -134,6 +134,7 @@ impl Link {
         }
         let (scheme, rest) = text.split_once(':').ok_or("the address has no scheme")?;
         let scheme = scheme.to_ascii_lowercase();
+        let receivers;
         let (media, place) = match scheme.as_str() {
             "http" | "https" => {
                 let after = rest.strip_prefix("//").ok_or("the address has no host")?;
@@ -149,17 +150,8 @@ impl Link {
                 (MediaType::WebLink, host)
             }
             "mailto" => {
-                let (to, query) = rest.split_once('?').unwrap_or((rest, ""));
-                // Some mail programs attach a file that the address names.
-                let attaches = query.split('&').any(|part| {
-                    let key = part.split('=').next().unwrap_or_default();
-                    let key = key.to_ascii_lowercase();
-                    key.contains('%') || key.starts_with("attach")
-                });
-                if attaches {
-                    return Err("an address cannot attach a file");
-                }
-                (MediaType::MailLink, to)
+                receivers = mail_receivers(rest)?;
+                (MediaType::MailLink, receivers.as_str())
             }
             _ => return Err("only web and mail addresses can open in another program"),
         };
@@ -181,6 +173,63 @@ impl Link {
         }
         Ok(Self { media, address, place })
     }
+}
+
+/// Replaces `%` with two digits by the letter of this code. Codes outside of printable ASCII stay.
+fn plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let code = rest.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        let (letter, len) = match code {
+            Some(code) if (0x21..0x7f).contains(&code) => (code as char, 3),
+            _ => ('%', 1),
+        };
+        out.push(letter);
+        rest = &rest[at + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Returns the first receiver of a mail and the number of the others. A mail address can name more
+/// receivers behind the question mark, also as a copy that nobody else sees.
+fn mail_receivers(rest: &str) -> Result<String, &'static str> {
+    let (to, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // Behind a line break some mail programs read one more line of the head of the mail.
+    let breaks = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        text.contains("%0a") || text.contains("%0d")
+    };
+    let mut wrong = breaks(to);
+    let mut lists = Vec::from([to]);
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let key = key.to_ascii_lowercase();
+        // Some mail programs attach a file that the address names.
+        if key.contains('%') || key.starts_with("attach") {
+            return Err("an address cannot attach a file");
+        }
+        wrong |= key != "body" && breaks(value);
+        if matches!(key.as_str(), "to" | "cc" | "bcc") {
+            lists.push(value);
+        }
+    }
+    if wrong {
+        return Err("only the text of a mail can have more than one line");
+    }
+    let names: Vec<String> = lists
+        .into_iter()
+        .map(plain_text)
+        .flat_map(|list| list.split([',', ';']).map(String::from).collect::<Vec<_>>())
+        .filter(|name| !name.is_empty())
+        .collect();
+    Ok(match names.as_slice() {
+        [] => String::from("a mail without a receiver"),
+        [one] => one.clone(),
+        [first, others @ ..] => format!("{first} and {} more", others.len()),
+    })
 }
 
 /// Lets `burst` requests pass at once and then one in each `every_ns`.
@@ -217,6 +266,41 @@ pub fn must_ask(sender_has_network: bool, receiver_has_network: bool, allowed: b
     !sender_has_network && receiver_has_network && !allowed
 }
 
+/// The question about a link does not take an answer in this time.
+pub const ANSWER_WAIT_NS: u64 = 1_000_000_000;
+
+/// Protects the question about a link from a click that the person made for something else. The
+/// question comes right after a click in a window of the sender. This window can invite the person to
+/// click again at the place of the answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnswerGate {
+    shown_ns: Option<u64>,
+    open_ns: Option<u64>,
+}
+
+impl AnswerGate {
+    /// The desktop calls this in each turn after it drew the question. Returns `true` in the turn in
+    /// which the answers become free.
+    pub fn turn(&mut self, now_ns: u64) -> bool {
+        let shown = *self.shown_ns.get_or_insert(now_ns);
+        if self.open_ns.is_some() || now_ns.saturating_sub(shown) < ANSWER_WAIT_NS {
+            return false;
+        }
+        self.open_ns = Some(now_ns);
+        true
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open_ns.is_some()
+    }
+
+    /// `pressed_ns` is the time at which the person pressed the button of the pointer. A press from
+    /// before counts for nothing, also when its release comes later.
+    pub fn takes(&self, pressed_ns: u64) -> bool {
+        self.open_ns.is_some_and(|open| pressed_ns >= open)
+    }
+}
+
 /// A page for an image from an older builder. Its browser takes files and no links.
 pub fn link_page(link: &Link) -> String {
     let address = link.address.replace('&', "&amp;");
@@ -226,6 +310,9 @@ pub fn link_page(link: &Link) -> String {
     )
 }
 
+/// A link waits while the person uses a menu or a dialog of the desktop. After this time it ends. It
+/// would surprise the person.
+pub const LINK_WAIT_NS: u64 = 30_000_000_000;
 /// Links that wait for the desktop at the same time, from all guests.
 const MAX_WAITING_LINKS: usize = 4;
 /// Guests that the desk remembers. More guests cannot run at the same time.
@@ -239,6 +326,7 @@ pub struct LinkRequest {
     /// The number of the program in a guest with several programs. 0 is the program of the session.
     pub launch_id: u32,
     pub link: Link,
+    at_ns: u64,
 }
 
 struct Sender {
@@ -285,6 +373,7 @@ impl LinkDesk {
         let Ok(link) = Link::parse(address) else {
             return ANSWER_NOT_ALLOWED;
         };
+        self.forget_old(now_ns);
         let full = self.waiting.len() >= MAX_WAITING_LINKS;
         let sender = self.sender(id);
         let fresh = last_input_ns.is_some_and(|at| {
@@ -296,11 +385,16 @@ impl LinkDesk {
         if full || !sender.limit.allow(now_ns) {
             return ANSWER_TOO_MANY;
         }
-        self.waiting.push_back(LinkRequest { sender: id, launch_id, link });
+        self.waiting.push_back(LinkRequest { sender: id, launch_id, link, at_ns: now_ns });
         ANSWER_TAKEN
     }
 
-    pub fn take(&mut self) -> Option<LinkRequest> {
+    fn forget_old(&mut self, now_ns: u64) {
+        self.waiting.retain(|request| now_ns.saturating_sub(request.at_ns) < LINK_WAIT_NS);
+    }
+
+    pub fn take(&mut self, now_ns: u64) -> Option<LinkRequest> {
+        self.forget_old(now_ns);
         self.waiting.pop_front()
     }
 

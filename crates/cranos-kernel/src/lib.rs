@@ -331,6 +331,9 @@ fn route_host_input<H: InteractiveHost>(
                 let _ = host.pointer_move(lx, ly);
                 *pointer_dirty = false;
             }
+            if pressed {
+                links::note_press();
+            }
             let dirty = host.pointer_button(btn, pressed);
             RoutedInput::Consumed(dirty)
         }

@@ -382,7 +382,7 @@ fn Link() {
                         address: format!("https://www.example.org/search?q=first+words&page=2{}", "&data=0123456789".repeat(more)),
                     };
                     let nothing = || Action::new(none);
-                    LinkQuestion(ask, LinkAnswers { cancel: nothing(), open: nothing(), allow: nothing() });
+                    LinkQuestion(ask, LinkAnswers { ready: true, cancel: nothing(), open: nothing(), allow: nothing() });
                 },
             );
         });

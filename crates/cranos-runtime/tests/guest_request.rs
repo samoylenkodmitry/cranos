@@ -64,12 +64,25 @@ fn only_a_clear_address_passes() {
     let mail = Link::parse("mailto:a@example.org?subject=Hello%20you&body=x").unwrap();
     assert_eq!((mail.media, mail.place.as_str()), (MediaType::MailLink, "a@example.org"));
 
+    // The person reads about each receiver, also about a hidden copy.
+    for (text, shown) in [
+        ("mailto:a@good.example?bcc=b@other.example", "a@good.example and 1 more"),
+        ("mailto:?To=a@good.example", "a@good.example"),
+        ("mailto:a@x.example,b@x.example;c@x.example?cc=d@x.example%2Ce@x.example&body=two%0Alines", "a@x.example and 4 more"),
+        ("mailto:a%40x.example?cc=", "a@x.example"),
+        ("mailto:%d0%b0@x.example", "%d0%b0@x.example"),
+        ("mailto:?subject=x", "a mail without a receiver"),
+    ] {
+        assert_eq!(place(text).unwrap(), shown, "{text}");
+    }
+
     for bad in [
         "", "example.org", "file:///etc/passwd", "javascript:alert(1)", "ssh://host", "cranos:x",
         "https:example.org", "https://", "https:///path", "https://:80/", "https://user@/",
         "https://bank.example\\@evil.example/", "https://a b/", "https://a\n/", "https://a\u{1b}[2J/",
         "https://\u{43f}\u{440}\u{438}\u{43c}\u{435}\u{440}/",
         "mailto:a@b?attach=/etc/passwd", "mailto:a@b?subject=x&Attachment=/x", "mailto:a@b?%61ttach=/x",
+        "mailto:a@b?subject=x%0D%0ABcc:%20c@d", "mailto:a@b%0abcc:c@d", "mailto:a@b?cc=x%0a",
     ] {
         assert!(Link::parse(bad).is_err(), "{bad:?}");
     }
@@ -123,7 +136,7 @@ fn guest(instance: u64) -> Binding {
 fn a_program_cannot_open_links_without_end() {
     let send = |desk: &mut LinkDesk, now: u64| {
         let answer = desk.receive(guest(1), 0, "https://example.org/", Some(now), now);
-        assert_eq!(desk.take().is_some(), answer == ANSWER_TAKEN);
+        assert_eq!(desk.take(now).is_some(), answer == ANSWER_TAKEN);
         answer
     };
     let mut desk = LinkDesk::new();
@@ -134,7 +147,7 @@ fn a_program_cannot_open_links_without_end() {
     assert_eq!(send(&mut desk, START + S), ANSWER_TOO_MANY);
     // Another guest has its own limit.
     assert_eq!(desk.receive(guest(2), 0, "https://example.org/", Some(START), START), ANSWER_TAKEN);
-    desk.take();
+    desk.take(START);
     // A refused request costs nothing. After a pause the first three pass again.
     assert!((0..3).all(|_| send(&mut desk, START + 60 * S) == ANSWER_TAKEN));
     assert_eq!(send(&mut desk, START + 60 * S), ANSWER_TOO_MANY);
@@ -159,7 +172,7 @@ fn a_link_needs_a_click_or_a_key_in_the_sender() {
     assert_eq!(send(Some(START - PERSON_NS), START), ANSWER_TAKEN);
     // The clock of another core can be a little ahead.
     assert_eq!(send(Some(START + 5), START), ANSWER_TAKEN);
-    let request = desk.take().unwrap();
+    let request = desk.take(START).unwrap();
     assert_eq!((request.sender, request.launch_id), (guest(1), 4));
     assert_eq!(request.link.address, "mailto:a@b.c");
 }
@@ -172,11 +185,11 @@ fn a_question_is_asked_once_for_a_click() {
         assert_eq!(desk.receive(guest(1), 0, link, Some(START), START), ANSWER_TAKEN);
     }
     assert_eq!(desk.receive(guest(2), 0, link, Some(START), START), ANSWER_TAKEN);
-    assert_eq!(desk.take().unwrap().sender, guest(1));
+    assert_eq!(desk.take(START).unwrap().sender, guest(1));
     desk.asked(guest(1), START + S);
     // The second link of the first program is gone. The link of the other program waits.
-    assert_eq!(desk.take().unwrap().sender, guest(2));
-    assert!(desk.take().is_none());
+    assert_eq!(desk.take(START).unwrap().sender, guest(2));
+    assert!(desk.take(START).is_none());
     // The click before the question allows no new question.
     assert_eq!(desk.receive(guest(1), 0, link, Some(START), START + 2 * S), ANSWER_NOT_ALLOWED);
     assert_eq!(desk.receive(guest(1), 0, link, Some(START + 3 * S), START + 3 * S), ANSWER_TAKEN);
@@ -193,4 +206,36 @@ fn an_answer_for_the_session_counts_for_one_sender_and_one_program() {
     assert!(!desk.is_allowed(guest(1), &other));
     // The next session of the same program has a new number.
     assert!(!desk.is_allowed(guest(2), &web));
+}
+
+#[test]
+fn a_link_does_not_wait_for_long() {
+    let mut desk = LinkDesk::new();
+    let link = "https://example.org/";
+    assert_eq!(desk.receive(guest(1), 0, link, Some(START), START), ANSWER_TAKEN);
+    assert!(desk.take(START + LINK_WAIT_NS - 1).is_some());
+    for n in 1..=4 {
+        assert_eq!(desk.receive(guest(n), 0, link, Some(START), START), ANSWER_TAKEN);
+    }
+    let later = START + LINK_WAIT_NS;
+    // The old links take no place from a new one.
+    assert_eq!(desk.receive(guest(5), 0, link, Some(later), later), ANSWER_TAKEN);
+    assert_eq!(desk.take(later).unwrap().sender, guest(5));
+    assert!(desk.take(later).is_none());
+}
+
+#[test]
+fn a_new_question_takes_no_answer_from_an_earlier_click() {
+    let mut gate = AnswerGate::default();
+    // The desktop drew the question late. The time starts after the first picture.
+    assert!(!gate.turn(START) && !gate.is_open());
+    assert!(!gate.turn(START + ANSWER_WAIT_NS - 1) && !gate.is_open());
+    assert!(!gate.takes(START + ANSWER_WAIT_NS - 1));
+    let free = START + ANSWER_WAIT_NS + 7;
+    assert!(gate.turn(free) && gate.is_open());
+    // The desktop draws the buttons again once.
+    assert!(!gate.turn(free + 1) && gate.is_open());
+    // This press began before the buttons were free. Its release can come later.
+    assert!(!gate.takes(free - 1));
+    assert!(gate.takes(free));
 }

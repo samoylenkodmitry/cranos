@@ -100,6 +100,32 @@ where
         st.completed.drain(..).collect()
     }
 
+    /// Removes any queued (unstarted) job and any unconsumed completed frame for `key` (e.g., on
+    /// window unmap). If a worker is already executing a capture for `key`, `in_flight` stays set
+    /// until that worker exits so callers never launch a concurrent capture for the same key.
+    pub fn remove_key(&self, key: K) {
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        let before = st.pending.len();
+        st.pending.retain(|job| job.key != key);
+        if st.pending.len() != before {
+            st.in_flight.remove(&key);
+        }
+        st.completed.retain(|(k, _, _)| *k != key);
+    }
+
+    /// Drops all queued (unstarted) jobs and all unconsumed completed frames (e.g., on session
+    /// lock or disconnect). Actively-executing workers remain tracked in `in_flight` until they
+    /// finish; callers discard their stale results via connection/lock epoch checks.
+    pub fn clear_completed(&self) {
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        while let Some(job) = st.pending.pop_front() {
+            st.in_flight.remove(&job.key);
+        }
+        st.completed.clear();
+    }
+
     /// Signals shutdown and joins all workers (non-blocking drop helper when callers unblock
     /// any test barriers before dropping).
     pub fn shutdown(mut self) {
@@ -152,10 +178,16 @@ where
         let mut st = lock.lock().unwrap();
         st.in_flight.remove(&job.key);
         if let Some(res) = result {
-            if st.completed.len() >= MAX_PENDING_JOBS {
-                st.completed.pop_front();
+            // Latest-only per key: supersede an older unconsumed frame in place so stale frames
+            // stay strictly bounded to at most one per window without starving sibling windows.
+            if let Some(slot) = st.completed.iter_mut().find(|(k, _, _)| *k == job.key) {
+                *slot = (job.key, job.seq, res);
+            } else {
+                if st.completed.len() >= MAX_PENDING_JOBS {
+                    st.completed.pop_front();
+                }
+                st.completed.push_back((job.key, job.seq, res));
             }
-            st.completed.push_back((job.key, job.seq, res));
         }
     }
 }

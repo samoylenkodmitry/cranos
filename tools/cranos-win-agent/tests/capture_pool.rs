@@ -1,14 +1,18 @@
+use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
     AgentCliOptions, DEFAULT_AGENT_ADDR, DEFAULT_EVENT_BATCH_LIMIT, EV_BUTTON, EV_FOCUS, EV_KEY,
-    EV_MOTION, FrameEncoding, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, QueuedWinEvent,
-    WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, WinEventQueue,
-    append_bounded_log, downsample_bgra_box2x2, encode_rle_bgra, fnv1a_64, is_modifier_evdev_key,
-    map_motion_to_window_offset, parse_cli_args, select_wire_frame, should_refocus_before_key,
-    translate_wheel_event,
+    EV_MOTION, FrameEncoding, GuestSessionState, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD,
+    MSG_SESSION_STATE, MSG_WIN_FRAME, MSG_WIN_META, OutboundTxQueue, QueuedWinEvent,
+    WIN_FRAME_HEADER_BYTES, WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL,
+    WIN32_MOUSEEVENTF_WHEEL, WinEventQueue, WindowContinuityProof, WindowMetaV2,
+    append_bounded_log, downsample_bgra_box2x2, encode_changed_frame, encode_rle_bgra,
+    encode_session_state, encode_win_frame, encode_win_frame_header, encode_win_meta, fnv1a_64,
+    hash_bgra_frame, is_modifier_evdev_key, map_motion_to_window_offset, parse_cli_args,
+    select_wire_frame, should_refocus_before_key, translate_wheel_event,
 };
 
 #[test]
@@ -522,4 +526,427 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
     assert!(!q.is_empty()); // Ctrl UP still queued when session locks
     assert_eq!(q.take_all_modifier_releases(), vec![29]);
     assert!(q.is_empty());
+}
+
+struct ChunkedWriter {
+    chunk_limit: usize,
+    would_block_after: usize,
+    writes_this_burst: usize,
+    out: Vec<u8>,
+}
+
+impl ChunkedWriter {
+    fn new(chunk_limit: usize, would_block_after: usize) -> Self {
+        Self {
+            chunk_limit: chunk_limit.max(1),
+            would_block_after,
+            writes_this_burst: 0,
+            out: Vec::new(),
+        }
+    }
+
+    fn reset_burst(&mut self) {
+        self.writes_this_burst = 0;
+    }
+}
+
+impl Write for ChunkedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.writes_this_burst >= self.would_block_after {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        self.writes_this_burst += 1;
+        let n = buf.len().min(self.chunk_limit);
+        self.out.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn parse_agent_wire_frames(bytes: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        assert!(off + 8 <= bytes.len(), "truncated wire header at {off}");
+        let msg_type = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        let len = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
+        off += 8;
+        assert!(off + len <= bytes.len(), "truncated wire payload at {off}");
+        out.push((msg_type, bytes[off..off + len].to_vec()));
+        off += len;
+    }
+    out
+}
+
+#[test]
+fn capture_pool_latest_only_bounds_memory_preserves_siblings_and_cleans_on_remove_and_clear() {
+    // 1. Single worker pool makes ordering deterministic: submit window A twice before draining,
+    //    interleaved with sibling window B — A's stale frame must be superseded in place while
+    //    preserving A -> B FIFO order and keeping total pending entries bounded to 1 per window.
+    let pool: CapturePool<u64, u32> = CapturePool::new(1);
+    let win_a = 0xA001u64;
+    let win_b = 0xB002u64;
+
+    assert!(pool.try_submit(win_a, 1, || Some(10)));
+    while pool.is_in_flight(win_a) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pool.try_submit(win_b, 1, || Some(20)));
+    while pool.is_in_flight(win_b) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pool.try_submit(win_a, 2, || Some(11)));
+    while pool.is_in_flight(win_a) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Draining returns exactly one frame per window (A updated in place to seq=2/val=11, then B).
+    assert_eq!(pool.drain_completed(), vec![(win_a, 2, 11), (win_b, 1, 20)]);
+
+    // 2. Unmap (`remove_key`) drops both queued unstarted work and unconsumed completed frames
+    //    for the removed window without touching sibling windows or leaking `in_flight`.
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let g_c = Arc::clone(&gate);
+    let s_c = Arc::clone(&started);
+    let win_c = 0xC003u64;
+    assert!(pool.try_submit(win_a, 3, || Some(12)));
+    while pool.is_in_flight(win_a) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pool.try_submit(win_b, 2, move || {
+        {
+            let (l, cv) = &*s_c;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (l, cv) = &*g_c;
+        let mut go = l.lock().unwrap();
+        while !*go {
+            go = cv.wait(go).unwrap();
+        }
+        Some(21)
+    }));
+    {
+        let (l, cv) = &*started;
+        let mut st = l.lock().unwrap();
+        while !*st {
+            st = cv.wait(st).unwrap();
+        }
+    }
+    // Queue win_c behind blocked win_b, then unmap win_a (completed) and win_c (pending):
+    assert!(pool.try_submit(win_c, 1, || Some(30)));
+    assert!(pool.is_in_flight(win_c));
+    pool.remove_key(win_a);
+    pool.remove_key(win_c);
+    assert!(!pool.is_in_flight(win_c), "queued removed key must not leak in_flight");
+    assert!(pool.is_in_flight(win_b), "executing sibling remains tracked");
+
+    // 3. Session lock / disconnect (`clear_completed`) clears queued pending & completed frames
+    //    while letting an executing worker finish cleanly so callers can drop it by epoch.
+    assert!(pool.try_submit(win_c, 2, || Some(31)));
+    pool.clear_completed();
+    assert!(!pool.is_in_flight(win_c));
+    assert!(pool.drain_completed().is_empty());
+
+    // Release blocked worker (win_b) and verify it finishes cleanly without deadlock.
+    {
+        let (l, cv) = &*gate;
+        *l.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    while pool.is_in_flight(win_b) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(pool.drain_completed(), vec![(win_b, 2, 21)]);
+    pool.shutdown();
+}
+
+#[test]
+fn outbound_tx_queue_streams_zero_copy_prioritizes_control_and_handles_lock_unmap_and_cap() {
+    // 1. Exact byte-for-byte parity between `encode_win_frame_header` + payload via OutboundTxQueue
+    //    and `encode_win_frame`, even under 13-byte partial TCP writes and WouldBlock pauses.
+    let payload_a1 = vec![0xAAu8; 64];
+    let hdr_a1 = encode_win_frame_header(1, 0x1111, 1, 16, 16, FrameEncoding::RleBgra, payload_a1.len());
+    let expected_a1 = encode_win_frame(1, 0x1111, 1, 16, 16, FrameEncoding::RleBgra, &payload_a1);
+    assert_eq!(&expected_a1[..WIN_FRAME_HEADER_BYTES], &hdr_a1);
+
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, hdr_a1, payload_a1.clone()));
+    let mut w = ChunkedWriter::new(13, 2);
+    while !q.is_empty() {
+        w.reset_burst();
+        q.flush_nonblocking(&mut w, 1024).unwrap();
+    }
+    assert_eq!(w.out, expected_a1);
+    assert_eq!(q.queued_frame_bytes(), 0);
+
+    // 2. Latest-only per window preserves sibling FIFO fairness and bounds stale frame memory.
+    let mut q = OutboundTxQueue::new();
+    let hdr_w1_old = encode_win_frame_header(1, 0x10, 1, 16, 16, FrameEncoding::RleBgra, 30);
+    let hdr_w2 = encode_win_frame_header(2, 0x20, 1, 16, 16, FrameEncoding::RleBgra, 40);
+    let hdr_w1_new = encode_win_frame_header(1, 0x10, 2, 16, 16, FrameEncoding::RleBgra, 20);
+    assert!(q.enqueue_win_frame(1, hdr_w1_old, vec![1u8; 30]));
+    assert!(q.enqueue_win_frame(2, hdr_w2, vec![2u8; 40]));
+    assert!(q.enqueue_win_frame(1, hdr_w1_new, vec![9u8; 20]));
+    // Only 2 frames queued (W1 replaced in place ahead of W2; stale W1 frame dropped).
+    assert_eq!(q.queued_frame_bytes(), (WIN_FRAME_HEADER_BYTES + 20) + (WIN_FRAME_HEADER_BYTES + 40));
+
+    let mut w = ChunkedWriter::new(1024, 16);
+    q.flush_nonblocking(&mut w, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&w.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_WIN_FRAME);
+    assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(parsed[0].1[16..24].try_into().unwrap()), 2); // commit_seq 2!
+    assert_eq!(parsed[1].0, MSG_WIN_FRAME);
+    assert_eq!(u32::from_le_bytes(parsed[1].1[0..4].try_into().unwrap()), 2);
+
+    // 3. Global byte cap rejects oversized additions cleanly without evicting or corrupting
+    //    existing queued frames, so caller retains old `last_frame_hash` and retries on idle.
+    let cap = 2 * (WIN_FRAME_HEADER_BYTES + 32);
+    let mut q = OutboundTxQueue::with_max_frame_bytes(cap);
+    let h1 = encode_win_frame_header(1, 1, 1, 8, 8, FrameEncoding::RawBgra, 32);
+    let h2 = encode_win_frame_header(2, 2, 1, 8, 8, FrameEncoding::RawBgra, 32);
+    let h3 = encode_win_frame_header(3, 3, 1, 8, 8, FrameEncoding::RawBgra, 32);
+    assert!(q.enqueue_win_frame(1, h1, vec![1; 32]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2; 32]));
+    assert!(!q.enqueue_win_frame(3, h3, vec![3; 32]));
+    assert_eq!(q.queued_frame_bytes(), cap);
+    // Once W1 flushes, W3 is accepted and delivered cleanly (preserving last changed frame).
+    let mut w = ChunkedWriter::new(WIN_FRAME_HEADER_BYTES + 32, 1);
+    q.flush_nonblocking(&mut w, WIN_FRAME_HEADER_BYTES + 32).unwrap();
+    assert!(q.enqueue_win_frame(3, h3, vec![3; 32]));
+    w.reset_burst();
+    w.would_block_after = 16;
+    q.flush_nonblocking(&mut w, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&w.out);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(u32::from_le_bytes(parsed[2].1[0..4].try_into().unwrap()), 3);
+
+    // 4. Unmap during a pending + in-flight frame: already-started in-flight frame finishes intact,
+    //    unsent queued frame for unmapped window is dropped, sibling frame stays queued, and
+    //    `META_OP_UNMAP` control frame takes priority ahead of sibling pixel frames!
+    let mut q = OutboundTxQueue::new();
+    let h1 = encode_win_frame_header(1, 1, 1, 8, 8, FrameEncoding::RawBgra, 40);
+    let h2 = encode_win_frame_header(2, 2, 1, 8, 8, FrameEncoding::RawBgra, 40);
+    let h3 = encode_win_frame_header(3, 3, 1, 8, 8, FrameEncoding::RawBgra, 40);
+    assert!(q.enqueue_win_frame(1, h1, vec![1; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2; 40]));
+    assert!(q.enqueue_win_frame(3, h3, vec![3; 40]));
+    let mut w = ChunkedWriter::new(20, 1);
+    // Start streaming W1 (only first 20 bytes written; W1 is now in_flight, W2 & W3 queued).
+    assert_eq!(q.flush_nonblocking(&mut w, 1024).unwrap(), 20);
+    // Unmap W2 while W1 is mid-flight and W2/W3 are queued:
+    assert_eq!(q.drop_window_frames(2), 1);
+    assert!(!q.has_queued_frame_for(2));
+    assert!(q.has_queued_frame_for(3));
+    let unmap_meta = WindowMetaV2 {
+        op: 3, // META_OP_UNMAP
+        local_win_id: 2,
+        parent_local_id: 0,
+        launch_id: 1,
+        kind: 0,
+        modal_scope: 0,
+        flags: 0,
+        host_token: 2,
+        title: [0u8; 64],
+        app_id: [0u8; 48],
+    };
+    q.push_control(encode_win_meta(&unmap_meta, WindowContinuityProof::default()));
+    w.would_block_after = 64;
+    w.reset_burst();
+    q.flush_nonblocking(&mut w, 16384).unwrap();
+    let parsed = parse_agent_wire_frames(&w.out);
+    assert_eq!(parsed.len(), 3);
+    // Frame 0: intact W1 (finished wire boundary cleanly); Frame 1: UNMAP control; Frame 2: W3!
+    assert_eq!(parsed[0].0, MSG_WIN_FRAME);
+    assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 1);
+    assert_eq!(parsed[1].0, MSG_WIN_META);
+    assert_eq!(parsed[2].0, MSG_WIN_FRAME);
+    assert_eq!(u32::from_le_bytes(parsed[2].1[0..4].try_into().unwrap()), 3);
+
+    // 5. Session lock during pending + in-flight frames: already-started in-flight finishes its
+    //    frame boundary, ALL queued unsent pixel frames are dropped immediately, and
+    //    `SessionState(Locked)` goes out next with zero trailing pixel frames!
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1, vec![1; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2; 40]));
+    let mut w = ChunkedWriter::new(15, 1);
+    assert_eq!(q.flush_nonblocking(&mut w, 1024).unwrap(), 15);
+    assert_eq!(q.clear_frames(), 1);
+    assert_eq!(q.queued_frame_bytes(), 0);
+    q.push_control(encode_session_state(GuestSessionState::Locked, 1, 99));
+    w.would_block_after = 64;
+    w.reset_burst();
+    q.flush_nonblocking(&mut w, 16384).unwrap();
+    let parsed = parse_agent_wire_frames(&w.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_WIN_FRAME); // already-started W1 completed cleanly
+    assert_eq!(parsed[1].0, MSG_SESSION_STATE); // Locked arrived next; W2 dropped!
+
+    // 6. Disconnect mid-frame propagates WriteZero/BrokenPipe cleanly, leaving caller to bump
+    //    `capture_epoch`, clear CapturePool, and drop the dead connection's OutboundTxQueue.
+    struct ClosingWriter {
+        remaining: usize,
+    }
+    impl Write for ClosingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0); // peer closed
+            }
+            let n = buf.len().min(self.remaining);
+            self.remaining -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1, vec![1; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2; 40]));
+    let mut cw = ClosingWriter { remaining: 24 };
+    let err = q.flush_nonblocking(&mut cw, 4096).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn outbound_tx_queue_zero_progress_would_block_keeps_unsent_frame_cancelable_and_capped() {
+    let frame_sz = WIN_FRAME_HEADER_BYTES + 40;
+    let h1_v1 = encode_win_frame_header(1, 0x10, 1, 8, 8, FrameEncoding::RawBgra, 40);
+    let h1_v2 = encode_win_frame_header(1, 0x10, 2, 8, 8, FrameEncoding::RawBgra, 40);
+    let h2 = encode_win_frame_header(2, 0x20, 1, 8, 8, FrameEncoding::RawBgra, 40);
+
+    // 1. First write immediately returns WouldBlock (0 bytes written): W1 must stay in `frames`
+    //    with its byte accounting intact, still count against the cap, allow in-place replacement,
+    //    and let a newly pushed control frame jump ahead of it!
+    let mut q = OutboundTxQueue::with_max_frame_bytes(frame_sz);
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    let mut blocked = ChunkedWriter::new(64, 0); // blocks on the very first write call
+    assert_eq!(q.flush_nonblocking(&mut blocked, 4096).unwrap(), 0);
+    assert!(blocked.out.is_empty());
+    assert!(q.has_queued_frame_for(1));
+    assert_eq!(q.queued_frame_bytes(), frame_sz);
+    // Cap still enforced (W1 did not escape byte accounting on WouldBlock):
+    assert!(!q.enqueue_win_frame(2, h2, vec![2u8; 40]));
+    // In-place replacement of W1 still works (v1 -> v2, commit_seq 2):
+    assert!(q.enqueue_win_frame(1, h1_v2, vec![9u8; 40]));
+    // Newly pushed control frame jumps strictly AHEAD of wholly-unsent W1:
+    q.push_control(encode_session_state(GuestSessionState::DesktopReadyUnlocked, 1, 7));
+    blocked.would_block_after = 64;
+    q.flush_nonblocking(&mut blocked, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&blocked.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_SESSION_STATE);
+    assert_eq!(parsed[1].0, MSG_WIN_FRAME);
+    assert_eq!(u64::from_le_bytes(parsed[1].1[16..24].try_into().unwrap()), 2);
+
+    // 2. Unmap after immediate zero-progress WouldBlock drops the wholly-unsent frame cleanly.
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2u8; 40]));
+    let mut blocked = ChunkedWriter::new(64, 0);
+    assert_eq!(q.flush_nonblocking(&mut blocked, 4096).unwrap(), 0);
+    assert_eq!(q.drop_window_frames(1), 1);
+    assert!(!q.has_queued_frame_for(1));
+    assert_eq!(q.queued_frame_bytes(), frame_sz);
+    blocked.would_block_after = 64;
+    q.flush_nonblocking(&mut blocked, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&blocked.out);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 2);
+
+    // 3. Session lock after immediate zero-progress WouldBlock drops ALL unsent frames cleanly.
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    let mut blocked = ChunkedWriter::new(64, 0);
+    assert_eq!(q.flush_nonblocking(&mut blocked, 4096).unwrap(), 0);
+    assert_eq!(q.clear_frames(), 1);
+    assert_eq!(q.queued_frame_bytes(), 0);
+    q.push_control(encode_session_state(GuestSessionState::Locked, 1, 7));
+    blocked.would_block_after = 64;
+    q.flush_nonblocking(&mut blocked, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&blocked.out);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].0, MSG_SESSION_STATE);
+
+    // 4. Contrast: once even 1 byte is accepted on the wire, that frame IS in_flight and MUST
+    //    finish intact even if clear_frames() and Locked control arrive immediately afterwards.
+    let mut q = OutboundTxQueue::new();
+    assert!(q.enqueue_win_frame(1, h1_v1, vec![1u8; 40]));
+    assert!(q.enqueue_win_frame(2, h2, vec![2u8; 40]));
+    let mut one_byte = ChunkedWriter::new(1, 1);
+    assert_eq!(q.flush_nonblocking(&mut one_byte, 4096).unwrap(), 1);
+    assert_eq!(q.clear_frames(), 1); // drops W2 only; W1 has 1 byte already on wire
+    q.push_control(encode_session_state(GuestSessionState::Locked, 1, 7));
+    one_byte.chunk_limit = 1024;
+    one_byte.would_block_after = 64;
+    one_byte.reset_burst();
+    q.flush_nonblocking(&mut one_byte, 4096).unwrap();
+    let parsed = parse_agent_wire_frames(&one_byte.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_WIN_FRAME);
+    assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 1);
+    assert_eq!(parsed[1].0, MSG_SESSION_STATE);
+}
+
+#[test]
+fn fast_pixel_hash_detects_single_byte_changes_equal_area_resizes_and_rle_early_bailout() {
+    let mut buf = vec![0x20u8; 64 * 16 * 4 + 3];
+    let h0 = hash_bgra_frame(64, 16, &buf);
+    buf[0] ^= 1;
+    assert_ne!(hash_bgra_frame(64, 16, &buf), h0);
+    buf[0] ^= 1;
+    let mid = buf.len() / 2;
+    buf[mid] ^= 0x80;
+    assert_ne!(hash_bgra_frame(64, 16, &buf), h0);
+    buf[mid] ^= 0x80;
+    *buf.last_mut().unwrap() ^= 1;
+    assert_ne!(hash_bgra_frame(64, 16, &buf), h0);
+    *buf.last_mut().unwrap() ^= 1;
+    assert_eq!(hash_bgra_frame(64, 16, &buf), h0);
+    assert_ne!(hash_bgra_frame(64, 16, &buf[..buf.len() - 1]), h0);
+
+    // Equal-area resize with identical solid BGRA bytes (2x4 -> 4x2) MUST NOT be skipped by
+    // either `hash_bgra_frame` or `encode_changed_frame`!
+    let solid_8px = [0x33u8, 0x44, 0x55, 0xFF].repeat(8);
+    assert_ne!(
+        hash_bgra_frame(2, 4, &solid_8px),
+        hash_bgra_frame(4, 2, &solid_8px)
+    );
+    let f_2x4 = encode_changed_frame(2, 4, &solid_8px, None).expect("initial 2x4 frame");
+    assert_eq!((f_2x4.raw_width, f_2x4.raw_height, f_2x4.wire_width, f_2x4.wire_height), (2, 4, 2, 4));
+    // Unchanged 2x4 skips with None:
+    assert_eq!(encode_changed_frame(2, 4, &solid_8px, Some(f_2x4.signature())), None);
+    // Equal-area 4x2 with IDENTICAL bytes produces a new frame with updated signature:
+    let f_4x2 = encode_changed_frame(4, 2, &solid_8px, Some(f_2x4.signature()))
+        .expect("equal-area 4x2 resize must emit new frame");
+    assert_eq!((f_4x2.raw_width, f_4x2.raw_height, f_4x2.wire_width, f_4x2.wire_height), (4, 2, 4, 2));
+    assert_ne!(f_4x2.signature(), f_2x4.signature());
+    // Unchanged 4x2 skips cleanly:
+    assert_eq!(encode_changed_frame(4, 2, &solid_8px, Some(f_4x2.signature())), None);
+
+    // Compressible frame selects RleBgra identical to `encode_rle_bgra`.
+    let solid = [0x11u8, 0x22, 0x33, 0xFF].repeat(64 * 32);
+    let (w, h, enc, data) = select_wire_frame(64, 32, &solid).unwrap();
+    assert_eq!((w, h, enc), (64, 32, FrameEncoding::RleBgra));
+    assert_eq!(data, encode_rle_bgra(&solid));
+
+    // Incompressible alternating frame triggers bounded early bailout and falls back to RawBgra.
+    let mut noisy = Vec::with_capacity(64 * 32 * 4);
+    for i in 0u32..(64 * 32) {
+        noisy.extend_from_slice(&[(i & 0xFF) as u8, ((i * 7) & 0xFF) as u8, ((i * 13) & 0xFF) as u8, 0xFF]);
+    }
+    let (nw, nh, nenc, ndata) = select_wire_frame(64, 32, &noisy).unwrap();
+    assert_eq!((nw, nh, nenc), (64, 32, FrameEncoding::RawBgra));
+    assert_eq!(ndata, noisy);
 }

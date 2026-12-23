@@ -293,14 +293,19 @@ def current(run):
 
     # The person takes another program for web pages. Its image comes from an older builder.
     d.post("/intents/default", {"media": "x-scheme-handler/https", "verb": "view", "target": "container:older/webview"})
-    # It gets a page with the address as a copied file. It takes no second file while it runs.
-    for key in ("2", "3"):
+    # It gets a page with the address as a copied file. It takes no second file while it runs, and it
+    # has no saved home. So the second link starts it a second time.
+    for number, key in enumerate(("2", "3"), 1):
         run.focus(sender)
         run.key(key)
         d.press(tag="link:open", timeout=30)
-        old = run.shows("Older reader", 1)
-    run.quiet("a second link for the older image")
+        old = run.shows("Older reader", number)
+    assert len({w["session_surface"] for w in old.values()}) == 2, old
     d.screen("older-image")
+    print("PASS an older image got a page for each link", flush=True)
+    run.focus(max(old))
+    run.key("q")
+    old = run.shows("Older reader", 1)
 
     # A file goes to a program that runs. The program has no network and no question.
     for number in (1, 2):
@@ -323,8 +328,8 @@ def current(run):
     files = [(again, Path(name).name) for again, _, name in got if name.endswith("note.txt")]
     # Letters got three of them in one session. The older program got one in its fresh start.
     assert sorted(files) == [("0", "note.txt")] * 2 + [("1", "note.txt")] * 2, got
-    pages = [name for _, _, name in got if name.endswith(".html")]
-    assert len(pages) == 1 and ADDRESSES["2"] in log.split(pages[0])[1], got
+    pages = re.findall(r"file=\S*\.html\r?\n.*?TEXT (.*)", log)
+    assert len(pages) == 2 and all(any(ADDRESSES[key] in page for page in pages) for key in "23"), (got, pages)
     sent = dict(re.findall(r"SENT (\d) code (\d+)", log))
     assert sent == {"1": "0", "2": "0", "3": "0", "4": "0", "5": "4", "6": "4", "7": "4", "8": "0"}, sent
     assert run.clipboard() == before, run.clipboard()

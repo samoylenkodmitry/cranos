@@ -1556,22 +1556,57 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(f"ROOT={root / 'cranos'}", res.stdout)
 
+    def prepare_home(self, root: Path, alias: str | None) -> set[str]:
+        start = LAUNCH_SH.index("    host_bookmarks=()")
+        block = LAUNCH_SH[start:LAUNCH_SH.index("\nfi\n", start)]
+        text = block.replace("/tmp/home", f"{root}/home").replace("/host/", f"{root}/host/")
+        script = 'set -euo pipefail\nchown() { shift; printf "%s\\n" "$@"; }\n' + text
+        env = {"PATH": "/usr/bin:/bin"}
+        if alias:
+            (root / "host" / alias).mkdir(parents=True, exist_ok=True)
+            env["CRANOS_MOUNTS"] = f"{alias}:ro"
+        done = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True)
+        return set(done.stdout.splitlines())
+
     def test_the_application_owns_the_config_folders_of_its_home(self) -> None:
-        launch = (HERE / "launch.sh").read_text(encoding="utf-8")
-        start = launch.index("    host_bookmarks=()")
-        block = launch[start:launch.index("\nfi\n", start)]
         for alias in (None, "docs"):
             with self.subTest(mount=alias), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                (root / "host/docs").mkdir(parents=True)
-                text = block.replace("/tmp/home", f"{td}/home").replace("/host/", f"{td}/host/")
-                script = 'set -euo pipefail\nchown() { shift; printf "%s\\n" "$@"; }\n' + text
-                env = {"PATH": "/usr/bin:/bin", **({"CRANOS_MOUNTS": f"{alias}:ro"} if alias else {})}
-                done = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True)
+                owned = self.prepare_home(root, alias)
                 made = {str(p) for p in (root / "home").rglob("*") if not p.is_symlink()}
                 self.assertIn(f"{td}/home/config", made)
-                self.assertEqual(set(done.stdout.split()), made)
+                self.assertEqual(owned, made)
                 self.assertEqual((root / "home/Host/docs").is_symlink(), bool(alias))
+
+    def test_mounted_home_keeps_saved_file_dialog_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            self.prepare_home(root, "docs")
+            saved = {
+                home / ".config/gtk-3.0/bookmarks": b"file:///tmp/home/work Work\n",
+                home / "config/gtk-3.0/bookmarks": b"",
+                home / ".config/QtProject.conf": b"[Other]\nmode=dark\n",
+                home / "config/QtProject.conf": b"[FileDialog]\nshortcuts=file:///tmp/home/work\n",
+            }
+            for path, content in saved.items():
+                self.assertIn(f"file://{home}/Host".encode(), path.read_bytes())
+                self.assertIn(f"file://{root}/host/docs".encode(), path.read_bytes())
+                path.write_bytes(content)
+            for alias in ("docs", "photos"):
+                self.prepare_home(root, alias)
+                self.assertEqual((home / "Host" / alias).resolve(), (root / "host" / alias).resolve())
+                for path, content in saved.items():
+                    self.assertEqual(path.read_bytes(), content, path)
+
+            missing = home / "config/QtProject.conf"
+            missing.unlink()
+            owned = self.prepare_home(root, "photos")
+            self.assertIn(str(missing), owned)
+            self.assertIn(f"file://{root}/host/photos", missing.read_text())
+            for path, content in saved.items():
+                if path != missing:
+                    self.assertEqual(path.read_bytes(), content, path)
 
     def test_open_file_staging_accepts_leading_underscore_and_chrome_encodes_file_url(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")

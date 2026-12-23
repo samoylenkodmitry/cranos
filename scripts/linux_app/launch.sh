@@ -276,8 +276,7 @@ if [[ -n $vfs_base ]]; then
             fi
         done
     fi
-    # Surface every mounted host directory cleanly inside ~/Host/<alias> and both GTK-3 and Qt
-    # file-chooser sidebars so apps like KeePassXC, Firefox, and Chrome immediately see host files.
+    # Keep current mounts accessible through ~/Host even after the user edits the sidebars.
     host_bookmarks=()
     # The application writes its settings here. An older launcher left these folders to root in a
     # saved home, so give them to the application at each start.
@@ -298,19 +297,24 @@ if [[ -n $vfs_base ]]; then
         done
     fi
     if [[ ${#host_bookmarks[@]} -gt 0 ]]; then
-        printf '%s\n' "${host_bookmarks[@]}" > /tmp/home/.config/gtk-3.0/bookmarks
-        printf '%s\n' "${host_bookmarks[@]}" > /tmp/home/config/gtk-3.0/bookmarks
         qt_urls="file:///tmp/home, file:///tmp/home/Host"
         for bm in "${host_bookmarks[@]}"; do
             qt_urls="$qt_urls, ${bm%% *}"
         done
-        cat > /tmp/home/config/QtProject.conf <<QTCFG
-[FileDialog]
-shortcuts=$qt_urls
-sidebarUrls=$qt_urls
-QTCFG
-        cp /tmp/home/config/QtProject.conf /tmp/home/.config/QtProject.conf 2>/dev/null || true
-        home_owned+=(/tmp/home/{.config,config}/{gtk-3.0/bookmarks,QtProject.conf})
+        # Seed each missing file separately. A saved home can have different settings in
+        # the two config folders. An empty bookmarks file is also a user preference.
+        for config_dir in /tmp/home/{.config,config}; do
+            gtk_file="$config_dir/gtk-3.0/bookmarks"
+            qt_file="$config_dir/QtProject.conf"
+            if [[ ! -e $gtk_file && ! -L $gtk_file ]]; then
+                printf '%s\n' "file:///tmp/home/Host Host" "${host_bookmarks[@]}" > "$gtk_file"
+                home_owned+=("$gtk_file")
+            fi
+            if [[ ! -e $qt_file && ! -L $qt_file ]]; then
+                printf '[FileDialog]\nshortcuts=%s\nsidebarUrls=%s\n' "$qt_urls" "$qt_urls" > "$qt_file"
+                home_owned+=("$qt_file")
+            fi
+        done
     fi
     chown 1000:1000 "${home_owned[@]}" 2>/dev/null || true
 fi

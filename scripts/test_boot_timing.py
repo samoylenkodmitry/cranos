@@ -38,7 +38,44 @@ def launcher_pixels(bmp):
     return b"".join(rows)
 
 
-def check(port, log, cpus=None):
+def _wait_tight_uptime_edge(
+    d: Desktop,
+    min_uptime: int,
+    deadline: float,
+    max_bracket_s: float = 0.05,
+) -> tuple[int, float, float]:
+    """Wait for a single-second guest `uptime_s` transition >= `min_uptime` whose host
+    bracketing window `[last_old_req, first_new_resp]` is at most `max_bracket_s`."""
+    t_prev_req = time.monotonic()
+    s_prev = int(d.get("/health")["uptime_s"])
+    while time.monotonic() < deadline:
+        time.sleep(0.01)
+        t_req = time.monotonic()
+        s = int(d.get("/health")["uptime_s"])
+        t_resp = time.monotonic()
+        if s > s_prev:
+            if s == s_prev + 1 and s >= min_uptime and (t_resp - t_prev_req) <= max_bracket_s:
+                return s, t_prev_req, t_resp
+            s_prev = s
+            t_prev_req = t_req
+        else:
+            t_prev_req = t_req
+    raise AssertionError(f"guest uptime_s did not produce a tight edge >= {min_uptime} (last={s_prev})")
+
+
+def check_clock_rate(d: Desktop) -> float:
+    """Measure two tightly bracketed guest `uptime_s` edges against host monotonic time."""
+    u_start, lo1, hi1 = _wait_tight_uptime_edge(d, 0, time.monotonic() + 5.0)
+    u_end, lo2, hi2 = _wait_tight_uptime_edge(d, u_start + 2, hi1 + 6.0)
+    host_dt = ((lo2 + hi2) - (lo1 + hi1)) / 2.0
+    ratio = (u_end - u_start) / host_dt
+    assert 0.94 <= ratio <= 1.06, (
+        f"guest clock drift out of bounds: guest={u_end - u_start}s host={host_dt:.3f}s ratio={ratio:.4f}"
+    )
+    return ratio
+
+
+def check(port, log, cpus=None, check_wall_clock=False):
     d = Desktop(CranosClient("127.0.0.1", port), None)
     initial = launcher_pixels(d.screen("desktop"))
     text = log.read_text(errors="replace")
@@ -55,7 +92,7 @@ def check(port, log, cpus=None):
     assert 1 <= physical <= logical, barrier.group()
     assert mask == (1 << physical) - 1, barrier.group()
     boot = record(text, "BOOT_US")
-    assert boot["clock"] in ("pit", "crystal", "base_mhz"), boot
+    assert boot["clock"] in ("pit", "crystal", "base_mhz", "hypervisor", "amd_p0"), boot
     assert int(boot["loader"]) > 0 and int(boot["hz"]) > 0
     times = [int(boot[key]) for key in PHASES]
     assert sorted(times) == times and times[-1] > 0, boot
@@ -96,6 +133,8 @@ def check(port, log, cpus=None):
     sample["processor_start"] = int(boot["smp"]) - int(boot["memory"])
     sample.update({k: int(v) for k, v in reply.items()})
     sample["open_to_frame"] = m["open_to_frame_ns"] // 1000
+    if check_wall_clock:
+        sample["clock_ratio_ppm"] = round(check_clock_rate(d) * 1_000_000)
     return sample
 
 
@@ -124,7 +163,7 @@ def main():
                         extra_esp_files=[("APPS.TXT", str(manifest)), ("PACE.ELF", str(args.app))],
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
             samples.append(probe(tmp, image, cpus=cpus, virtual_clock=cpus == 1,
-                                 exercise=lambda port: check(port, tmp / "serial.log", cpus)))
+                                 exercise=lambda port: check(port, tmp / "serial.log", cpus, check_wall_clock=kvm)))
     clock = "KVM" if kvm else ("TCG virtual clock" if cpus == 1 else "TCG")
     print(f"PASS fresh QEMU boots={len(samples)} ({clock}, cpus={cpus}), times in microseconds")
     for key in samples[0]:

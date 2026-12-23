@@ -2,6 +2,7 @@
 """Leave the computer alone until its display turns off. The programs go on.
 
 A key that turns the display on reaches no program. A close and a start work behind the black picture.
+A full screen program keeps the display on.
 It needs the same tools as test_guest_windows_boot.py."""
 import time
 
@@ -53,6 +54,21 @@ def exercise(client, log_path, capture):
     assert titles() == before and is_dark(), (before, titles())
     print("PASS a memory copy and a start work while the display is off", flush=True)
 
+    key("a")
+    wait("the picture again", lambda: not is_dark())
+    start_entry(d, 1)
+    host = wait_windows(d, "the window for a film", lambda ws: [i for i, w in ws.items() if "Own" in w["title"]])[0]
+    key("f")
+    wait_windows(d, "full screen", lambda ws: ws[host]["fullscreen"])
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        assert not is_dark(), "the display turned off during a full screen program"
+        time.sleep(1)
+    key("Escape")
+    wait_windows(d, "the small window", lambda ws: not ws[host]["fullscreen"])
+    wait("the dark display after the film", is_dark, timeout=240)
+    print("PASS a full screen program keeps the display on", flush=True)
+
 
 if __name__ == "__main__":
-    run(__doc__, [("twins", "Three")], exercise, settings=settings("idle.display_min=1\n"))
+    run(__doc__, [("twins", "Three"), ("own-bar", "Film")], exercise, settings=settings("idle.display_min=1\n"))

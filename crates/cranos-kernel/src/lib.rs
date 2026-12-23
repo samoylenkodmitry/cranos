@@ -7013,8 +7013,9 @@ fn kernel_main(
 
         let checks_password = lock_screen::work();
         let when = system_config::idle();
-        // A person with a headset does not use the keyboard.
-        if idle.poll(cpu::now_nanos(), when, hda::is_playing() || vr_host::is_busy()) && when.lock {
+        // A person with a film or a headset does not use the keyboard.
+        let watches = hda::is_playing() || vr_host::is_busy() || live_window::has_fullscreen_v2_window();
+        if idle.poll(cpu::now_nanos(), when, watches) && when.lock {
             lock_screen::lock();
         }
         if core::mem::replace(&mut dark, idle.is_dark()) != dark {

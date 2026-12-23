@@ -230,15 +230,13 @@ pub fn current_text() -> Option<String> {
         .and_then(|e| e.primary_text().map(String::from))
 }
 
-/// Explicitly approves the current host clipboard entry for delivery into `binding`.
-pub fn approve_container(binding: Binding) -> Result<(u64, String), &'static str> {
+/// Approves the current host clipboard entry for delivery into `binding`. `shown` is the entry
+/// on the screen at the click. Another current entry needs a new click.
+pub fn approve_container(binding: Binding, shown: Option<u64>) -> Result<(u64, String), &'static str> {
     let mut st = CLIPBOARD.lock();
     let host_gen = st.history.current_generation();
-    if host_gen == 0 {
-        return Err("Clipboard is empty");
-    }
     let slot = st.slot_mut(binding).ok_or("Container is not running")?;
-    slot.gate.approve(host_gen);
+    slot.gate.approve(shown.unwrap_or(host_gen), host_gen)?;
     slot.cached_gen = 0;
     slot.cached_wire.clear();
     let label = slot.label.clone();

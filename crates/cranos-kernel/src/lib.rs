@@ -4844,9 +4844,9 @@ fn kernel_main(
                         start_prompt(&shared, &mut session, text, false, false, max_tok);
                     }
                 }
-                UiAction::ApproveClipboard(binding) => {
+                UiAction::ApproveClipboard(binding, shown) => {
                     let now = cpu::now_nanos();
-                    let msg = match clipboard::approve_container(binding) {
+                    let msg = match clipboard::approve_container(binding, Some(shown)) {
                         Ok((g, label)) => format!("Clipboard #{g} sent to {label}"),
                         Err(e) => format!("Clipboard: {e}"),
                     };

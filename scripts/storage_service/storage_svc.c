@@ -483,6 +483,9 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
                     dev_path, fs, mp, strerror(errno));
             continue;
         }
+        /* Linux mounts an ext4 volume with the feature "read-only" without an error. */
+        struct statvfs volume;
+        if (actual_rw && statvfs(mp, &volume) == 0 && (volume.f_flag & ST_RDONLY)) actual_rw = 0;
         struct mounted_part *p = &g_parts[g_part_count++];
         snprintf(p->vol, sizeof(p->vol), "%s", vol);
         snprintf(p->fs, sizeof(p->fs), "%s", fs);

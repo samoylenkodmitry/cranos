@@ -235,6 +235,14 @@ impl NvmeController {
         }
     }
 
+    pub(super) fn is_recovering(&self) -> bool {
+        match self.recovery.health() {
+            // The next look at the controller starts the recovery.
+            Health::Ready => self.io_q.fault().is_some(),
+            health => health == Health::Recovering,
+        }
+    }
+
     /// The time of the next useful call to `recover`.
     pub(super) fn next_step(&self, now: u64) -> u64 {
         if self.recovery.is_ready() {

@@ -23,8 +23,8 @@ use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
-    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
-    WindowMetaV2, WindowSurfaceTableV2,
+    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -606,6 +606,9 @@ struct V2HostWindow {
     rect: WinRect,
     saved_rect: Option<WinRect>,
     maximized: bool,
+    fullscreen: bool,
+    pre_fullscreen_rect: Option<WinRect>,
+    pre_fullscreen_maximized: bool,
     /// In the dock only. The window keeps its place and takes no new picture.
     minimized: bool,
     bitmap: Option<ImageBitmap>,
@@ -623,7 +626,16 @@ impl V2HostWindow {
 
     /// Height of the title bar that the desktop draws.
     fn bar(&self) -> f32 {
-        if self.csd || self.is_overlay() { 0.0 } else { TITLE_BAR_H + 1.0 }
+        if self.csd || self.is_overlay() || self.fullscreen { 0.0 } else { TITLE_BAR_H + 1.0 }
+    }
+
+    /// Screen-space top-left origin of this window. Full-screen windows start at `(0, 0)` over the menu bar.
+    fn screen_pos(&self) -> (f32, f32) {
+        if self.fullscreen {
+            (0.0, 0.0)
+        } else {
+            (self.rect.x, TOP_BAR_H + self.rect.y)
+        }
     }
 
     /// Smallest size of the window. The three lights and a short title fit into the title bar.
@@ -801,7 +813,9 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
         MetaResultV2::StartMove(host_id) => {
             w.pending_v2_move = Some(host_id);
         }
-        MetaResultV2::Minimize(_) | MetaResultV2::SetMaximized { .. } => {
+        MetaResultV2::Minimize(_)
+        | MetaResultV2::SetMaximized { .. }
+        | MetaResultV2::SetFullscreen { .. } => {
             // A program that repeats a request adds nothing to the list.
             w.pending_v2_state.retain(|r| *r != res);
             w.pending_v2_state.push(res);
@@ -828,7 +842,8 @@ pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
         | MetaResultV2::StartResize { .. }
         | MetaResultV2::AckedConfigure { .. }
         | MetaResultV2::Minimize(_)
-        | MetaResultV2::SetMaximized { .. } => 0,
+        | MetaResultV2::SetMaximized { .. }
+        | MetaResultV2::SetFullscreen { .. } => 0,
         MetaResultV2::Rejected => u64::MAX,
     }
 }
@@ -1068,13 +1083,24 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
 }
 
 /// Does what the programs asked with the buttons of their own title bars.
-fn apply_v2_state_requests(work_w: f32, work_h: f32) -> bool {
+fn apply_v2_state_requests(s: &mut UiShared) -> bool {
+    let work_w = s.desktop.workspace_w();
+    let work_h = s.desktop.workspace_h();
+    let screen_w = s.desktop.screen_w;
+    let screen_h = s.desktop.screen_h;
     let requests: Vec<MetaResultV2> =
         windows().items.iter_mut().flat_map(|w| core::mem::take(&mut w.pending_v2_state)).collect();
+    let mut changed = false;
     for request in &requests {
         match *request {
-            MetaResultV2::Minimize(host_id) => minimize_v2_windows(Some(host_id)),
+            MetaResultV2::Minimize(host_id) => {
+                minimize_v2_windows(Some(host_id));
+                changed = true;
+            }
             MetaResultV2::SetMaximized { host_id, on } => {
+                if is_v2_window_fullscreen(host_id) {
+                    changed |= set_v2_window_fullscreen(host_id, false, screen_w, screen_h);
+                }
                 let differs = V2_HOST_WINDOWS
                     .lock()
                     .windows
@@ -1082,12 +1108,21 @@ fn apply_v2_state_requests(work_w: f32, work_h: f32) -> bool {
                     .any(|w| w.host_id == host_id && w.maximized != on);
                 if differs {
                     toggle_v2_window_maximize(host_id, work_w, work_h);
+                    changed = true;
+                }
+            }
+            MetaResultV2::SetFullscreen { host_id, on } => {
+                if set_v2_window_fullscreen(host_id, on, screen_w, screen_h) {
+                    if on {
+                        s.desktop.close_popovers();
+                    }
+                    changed = true;
                 }
             }
             _ => {}
         }
     }
-    !requests.is_empty()
+    changed
 }
 
 fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
@@ -1227,11 +1262,18 @@ fn restore_v2_windows_locked(st: &mut V2HostWindowsState, host_id: HostWindowId)
 /// the focus. `None` moves all guest windows.
 pub fn minimize_v2_windows(only: Option<HostWindowId>) {
     let _ = dismiss_grabbing_v2_popups(None);
-    let lost_focus = {
+    let (lost_focus, exited_fs) = {
         let mut st = V2_HOST_WINDOWS.lock();
         let gone = only.map(|host| window_group(&v2_window_entries_locked(&st), host));
+        let mut exited = Vec::new();
         for w in &mut st.windows {
             if gone.as_ref().is_none_or(|gone| gone.contains(&w.host_id)) {
+                if w.fullscreen {
+                    restore_window_from_fullscreen(w);
+                    let (bw, bh) = w.body();
+                    w.last_sent_resize = (bw, bh);
+                    exited.push((w.host_id, bw, bh, v2_state_flags(w, false)));
+                }
                 w.minimized = true;
                 // The next frame draws a new surface when the window comes back.
                 w.window_state = None;
@@ -1240,8 +1282,14 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
         let focused = st.focused;
         st.pending_raise = None;
         st.layout_rev = st.layout_rev.wrapping_add(1);
-        st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id))
+        (
+            st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id)),
+            exited,
+        )
     };
+    for (hid, bw, bh, flags) in exited_fs {
+        let _ = push_v2_event_by_host_id(hid, RESIZE, bw, bh, flags);
+    }
     if lost_focus {
         set_v2_focus(None);
     }
@@ -1351,6 +1399,9 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
 pub fn sync_v2_window_moved(host_id: HostWindowId, sx: f32, sy: f32) {
     let mut st = V2_HOST_WINDOWS.lock();
     if let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) {
+        if w.fullscreen {
+            return;
+        }
         w.rect.x = sx;
         w.rect.y = (sy - TOP_BAR_H).max(0.0);
     }
@@ -1364,6 +1415,9 @@ pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bo
         let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
             return false;
         };
+        if w.fullscreen {
+            return false;
+        }
         let least = w.least();
         w.rect.w = w_px.max(least.0);
         w.rect.h = h_px.max(least.1);
@@ -1373,11 +1427,145 @@ pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bo
             return false;
         }
         w.last_sent_resize = (bw, bh);
-        let flags = if is_focused { STATE_ACTIVATED } else { 0 }
-            | if w.maximized { STATE_MAXIMIZED } else { 0 };
-        (bw, bh, flags)
+        (bw, bh, v2_state_flags(w, is_focused))
     };
     push_v2_event_by_host_id(host_id, RESIZE, target_body.0, target_body.1, target_body.2);
+    true
+}
+
+fn v2_state_flags(w: &V2HostWindow, focused: bool) -> u64 {
+    (if focused { STATE_ACTIVATED } else { 0 })
+        | (if w.maximized { STATE_MAXIMIZED } else { 0 })
+        | (if w.fullscreen { STATE_FULLSCREEN } else { 0 })
+}
+
+fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
+    w.fullscreen = false;
+    w.maximized = w.pre_fullscreen_maximized;
+    w.pre_fullscreen_maximized = false;
+    if let Some(prev) = w.pre_fullscreen_rect.take() {
+        w.rect = prev;
+    }
+}
+
+/// Returns `true` while any visible, non-minimized v2 guest window is in full screen.
+#[allow(dead_code)] // Power management uses this to keep the display on during full-screen playback.
+pub fn has_fullscreen_v2_window() -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.fullscreen && !w.is_hidden(rec_binding))
+}
+
+/// Returns `true` when the currently focused visible v2 guest window is in full screen.
+pub fn has_focused_fullscreen_v2_window() -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    let st = V2_HOST_WINDOWS.lock();
+    let Some(foc) = st.focused else {
+        return false;
+    };
+    st.windows
+        .iter()
+        .any(|w| w.host_id == foc && w.fullscreen && !w.is_hidden(rec_binding))
+}
+
+/// Returns `true` if `host_id` is currently a visible full-screen v2 window.
+pub fn is_v2_window_fullscreen(host_id: HostWindowId) -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.host_id == host_id && w.fullscreen && !w.is_hidden(rec_binding))
+}
+
+/// Exits full screen on `host_id` (e.g. when the user presses Escape), restoring its previous bounds.
+pub fn exit_v2_fullscreen(host_id: HostWindowId) -> bool {
+    set_v2_window_fullscreen(host_id, false, 0.0, 0.0)
+}
+
+/// Enters or exits full screen on a single normal v2 window over the menu bar and dock.
+pub fn set_v2_window_fullscreen(
+    host_id: HostWindowId,
+    on: bool,
+    screen_w: f32,
+    screen_h: f32,
+) -> bool {
+    let mut resizes: Vec<(HostWindowId, u32, u32, u64)> = Vec::new();
+    let mut focus_change: Option<(Option<HostWindowId>, HostWindowId)> = None;
+    {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let Some(pos) = st.windows.iter().position(|w| w.host_id == host_id) else {
+            return false;
+        };
+        if on {
+            if st.windows[pos].kind != WindowKind::Normal || st.windows[pos].minimized {
+                return false;
+            }
+            let entries = v2_window_entries_locked(&st);
+            if resolve_blocking_modal(&entries, host_id) != host_id {
+                return false;
+            }
+            // Keep at most one v2 window in full screen at a time.
+            for w in &mut st.windows {
+                if w.host_id != host_id && w.fullscreen {
+                    restore_window_from_fullscreen(w);
+                    let (bw, bh) = w.body();
+                    w.last_sent_resize = (bw, bh);
+                    resizes.push((w.host_id, bw, bh, v2_state_flags(w, false)));
+                }
+            }
+            let prev_focused = st.focused;
+            let mut target = st.windows.remove(pos);
+            if !target.fullscreen {
+                target.pre_fullscreen_rect = Some(target.rect);
+                target.pre_fullscreen_maximized = target.maximized;
+                target.fullscreen = true;
+                target.maximized = false;
+            }
+            target.rect = WinRect {
+                x: 0.0,
+                y: 0.0,
+                w: screen_w.max(MIN_WIN_W),
+                h: screen_h.max(MIN_WIN_H),
+            };
+            let (bw, bh) = target.body();
+            target.last_sent_resize = (bw, bh);
+            let flags = v2_state_flags(&target, true);
+            st.windows.push(target);
+            st.focused = Some(host_id);
+            st.pending_raise = Some(host_id);
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+            if prev_focused != Some(host_id) {
+                focus_change = Some((prev_focused, host_id));
+            }
+            resizes.push((host_id, bw, bh, flags));
+        } else {
+            if !st.windows[pos].fullscreen {
+                return false;
+            }
+            let is_focused = st.focused == Some(host_id);
+            let w = &mut st.windows[pos];
+            restore_window_from_fullscreen(w);
+            let (bw, bh) = w.body();
+            w.last_sent_resize = (bw, bh);
+            resizes.push((host_id, bw, bh, v2_state_flags(w, is_focused)));
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+        }
+    }
+    if let Some((prev_foc, new_foc)) = focus_change {
+        if let Some(old_id) = prev_foc
+            && old_id != new_foc
+        {
+            let _ = push_v2_event_by_host_id(old_id, FOCUS, 0, 0, 0);
+        }
+        let _ = focus_v2_window(new_foc);
+    }
+    for (hid, bw, bh, flags) in resizes {
+        let _ = push_v2_event_by_host_id(hid, RESIZE, bw, bh, flags);
+    }
     true
 }
 
@@ -1396,6 +1584,9 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
             let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
                 return;
             };
+            if w.fullscreen {
+                restore_window_from_fullscreen(w);
+            }
             if w.maximized {
                 w.maximized = false;
                 if let Some(prev) = w.saved_rect.take() {
@@ -1415,9 +1606,7 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
             }
             let (bw, bh) = w.body();
             w.last_sent_resize = (bw, bh);
-            let flags = if is_focused { STATE_ACTIVATED } else { 0 }
-                | if w.maximized { STATE_MAXIMIZED } else { 0 };
-            (bw, bh, flags)
+            (bw, bh, v2_state_flags(w, is_focused))
         };
         st.layout_rev = st.layout_rev.wrapping_add(1);
         res
@@ -1635,6 +1824,12 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
         } else {
             st.focused = None;
         }
+        let touched_fs = st.windows.iter().any(|w| {
+            w.fullscreen && (Some(w.host_id) == old || Some(w.host_id) == st.focused)
+        });
+        if touched_fs {
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+        }
         (old, st.focused)
     };
     if let Some(old_id) = prev
@@ -1689,11 +1884,7 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
             .iter()
             .find(|w| w.host_id == host_id)
             .map(|w| {
-                let chrome = if w.csd || !matches!(w.kind, WindowKind::Normal | WindowKind::Dialog) {
-                    0.0
-                } else {
-                    TITLE_BAR_H + 1.0
-                };
+                let chrome = w.bar();
                 (
                     w.rect.w.max(1.0),
                     (w.rect.h - chrome).max(1.0),
@@ -2004,6 +2195,9 @@ fn sync_v2_windows(
                     rect: WinRect { x: 64.0 + step * 38.0, y: 20.0 + step * 30.0, w: 0.0, h: 0.0 },
                     saved_rect: None,
                     maximized: false,
+                    fullscreen: false,
+                    pre_fullscreen_rect: None,
+                    pre_fullscreen_maximized: false,
                     minimized,
                     bitmap: None,
                     bitmap_seq: 0,
@@ -2061,7 +2255,7 @@ fn sync_v2_windows(
                     frame.geom_w,
                     frame.geom_h,
                     cropped,
-                    hw.csd,
+                    hw.csd || hw.fullscreen,
                     can_fb,
                     sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
                 ));
@@ -2105,11 +2299,11 @@ fn sync_v2_windows(
         let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
     }
 
+    changed |= apply_v2_state_requests(s);
     if let Some((_, ws)) = take_v2_pending_raise() {
         let _ = ui.raise_window_by_state(ws);
         changed = true;
     }
-    changed |= apply_v2_state_requests(s.desktop.workspace_w(), s.desktop.workspace_h());
 
     for (hid, seq, gw, gh, pixels, csd, can_fb, chosen) in frames_to_build {
         let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
@@ -2148,7 +2342,7 @@ fn sync_v2_windows(
                 hw.bitmap_seq = seq;
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
-                if (first || chosen) && !hw.maximized {
+                if (first || chosen) && !hw.maximized && !hw.fullscreen {
                     let before = (hw.rect.w, hw.rect.h);
                     if first && !hw.is_overlay() {
                         hw.place(owner, (gw, gh), work_w, work_h);
@@ -2219,23 +2413,25 @@ fn V2GuestWindowFrame(
     } else {
         format!("Window #{}", win.local_win_id)
     };
-    let win_state = rememberWindowStateAt(win.rect.x, TOP_BAR_H + win.rect.y, win.rect.w, win.rect.h);
+    let (pos_x, pos_y) = win.screen_pos();
+    let win_state = rememberWindowStateAt(pos_x, pos_y, win.rect.w, win.rect.h);
     bind_v2_window_state(hid, win_state);
     let applied_rev = cranpose::rememberMutableStateOf(|| layout_rev);
     if applied_rev.get_non_reactive() != layout_rev {
         applied_rev.set(layout_rev);
-        win_state.set_position(Some(Point::new(win.rect.x, TOP_BAR_H + win.rect.y)));
+        win_state.set_position(Some(Point::new(pos_x, pos_y)));
         win_state.set_size(Size::new(win.rect.w, win.rect.h));
     }
 
     let maximized = win.maximized;
-    let can_resize = !is_overlay && win.resizable && !maximized;
+    let fullscreen = win.fullscreen;
+    let can_resize = !is_overlay && win.resizable && !maximized && !fullscreen;
     let least = win.least();
     let sh_res = Rc::clone(&shared);
     let setup = WindowSetup::new(move |config| {
         let sh_res = Rc::clone(&sh_res);
         let config = config
-            .with_shadow(!is_overlay && !maximized)
+            .with_shadow(!is_overlay && !maximized && !fullscreen)
             .with_resizable(can_resize)
             .with_min_size(least.0, least.1)
             .on_moved(move |sx, sy| {
@@ -2274,7 +2470,7 @@ fn V2GuestWindowFrame(
             sh_min.borrow_mut().notify();
         })
     });
-    let bar = (!win.csd && !is_overlay).then(|| {
+    let bar = (!win.csd && !is_overlay && !fullscreen).then(|| {
         let mut drag = Modifier::empty();
         if !maximized {
             drag = drag.window_drag_area(|| {}, || {});
@@ -2299,7 +2495,7 @@ fn V2GuestWindowFrame(
     });
     let bitmap = win.bitmap.clone();
     let body = Action::new(move || {
-        if is_overlay {
+        if is_overlay || fullscreen {
             GuestPicture(hid, bitmap.clone());
             return;
         }
@@ -3656,6 +3852,7 @@ pub fn status_json() -> String {
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,
                     "maximized": w.maximized,
+                    "fullscreen": w.fullscreen,
                 })
                 .to_string()
             })

@@ -25,8 +25,9 @@
 #define CRANOS_META_OP_START_RESIZE  5U
 #define CRANOS_META_OP_ACK_CONFIGURE 6U
 /* The buttons of a title bar that the program draws. An older desktop rejects both. */
-#define CRANOS_META_OP_MINIMIZE      7U
-#define CRANOS_META_OP_SET_MAXIMIZED 8U /* configure_serial: 1 fills the desktop, 0 returns */
+#define CRANOS_META_OP_MINIMIZE       7U
+#define CRANOS_META_OP_SET_MAXIMIZED  8U /* configure_serial: 1 fills the desktop, 0 returns */
+#define CRANOS_META_OP_SET_FULLSCREEN 9U /* configure_serial: 1 covers screen, 0 returns */
 
 /* CranosWindowMetaV2.kind */
 #define CRANOS_WIN_KIND_NORMAL       0U
@@ -62,6 +63,7 @@
 #define CRANOS_STATE_ACTIVATED       (1ULL << 0)
 #define CRANOS_STATE_MAXIMIZED       (1ULL << 1)
 #define CRANOS_STATE_RESIZING        (1ULL << 2)
+#define CRANOS_STATE_FULLSCREEN      (1ULL << 3)
 
 /* A RESIZE event has a request number above its state flags. Each picture of the window names the
  * newest request that the program had acknowledged with this picture. An answer to a request also

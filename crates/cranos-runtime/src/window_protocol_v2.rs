@@ -33,6 +33,7 @@ pub const SCALE_1X_MILLI: u64 = 1000;
 pub const STATE_ACTIVATED: u64 = 1 << 0;
 pub const STATE_MAXIMIZED: u64 = 1 << 1;
 pub const STATE_RESIZING: u64 = 1 << 2;
+pub const STATE_FULLSCREEN: u64 = 1 << 3;
 /// A RESIZE event has a request number above its state flags. [`PresentV2::request`] returns it.
 /// The guest also returns its first number at once, above the serial of an `AckConfigure`.
 pub const REQUEST_SHIFT: u32 = 32;
@@ -74,6 +75,8 @@ pub enum MetaOpV2 {
     Minimize = 7,
     /// `configure_serial` is 1 to fill the desktop and 0 to return to the size before.
     SetMaximized = 8,
+    /// `configure_serial` is 1 to cover the entire screen (including menu bar and dock) and 0 to return.
+    SetFullscreen = 9,
 }
 
 impl MetaOpV2 {
@@ -87,6 +90,7 @@ impl MetaOpV2 {
             6 => Some(Self::AckConfigure),
             7 => Some(Self::Minimize),
             8 => Some(Self::SetMaximized),
+            9 => Some(Self::SetFullscreen),
             _ => None,
         }
     }
@@ -621,7 +625,7 @@ impl WindowSizes {
     /// last request again, and the program would go back to it.
     fn correct(&mut self) -> Option<(u32, u32)> {
         let size = self.chosen?;
-        let asked = self.sent != (0, 0) && self.flags & STATE_MAXIMIZED == 0;
+        let asked = self.sent != (0, 0) && self.flags & (STATE_MAXIMIZED | STATE_FULLSCREEN) == 0;
         (asked && core::mem::replace(&mut self.sent, size) != size).then_some(size)
     }
 }
@@ -687,6 +691,10 @@ pub enum MetaResultV2 {
     },
     Minimize(HostWindowId),
     SetMaximized {
+        host_id: HostWindowId,
+        on: bool,
+    },
+    SetFullscreen {
         host_id: HostWindowId,
         on: bool,
     },
@@ -936,7 +944,7 @@ impl WindowSurfaceTableV2 {
                     serial: meta.configure_serial,
                 }
             }
-            MetaOpV2::Minimize | MetaOpV2::SetMaximized => {
+            MetaOpV2::Minimize | MetaOpV2::SetMaximized | MetaOpV2::SetFullscreen => {
                 // A dialog goes to the dock with the window that it blocks. It keeps its size.
                 let fits = |kind| match op {
                     MetaOpV2::Minimize => is_v2_focus_eligible(kind),
@@ -951,7 +959,11 @@ impl WindowSurfaceTableV2 {
                 };
                 match op {
                     MetaOpV2::Minimize => MetaResultV2::Minimize(win.host_id),
-                    _ => MetaResultV2::SetMaximized {
+                    MetaOpV2::SetMaximized => MetaResultV2::SetMaximized {
+                        host_id: win.host_id,
+                        on: meta.configure_serial != 0,
+                    },
+                    _ => MetaResultV2::SetFullscreen {
                         host_id: win.host_id,
                         on: meta.configure_serial != 0,
                     },

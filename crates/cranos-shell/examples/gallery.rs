@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
 use cranos_shell::controls::*;
+use cranos_shell::document::{CodeActions, Document};
 use cranos_shell::files::{Browser, BrowserView, Item, Pick, Place, Preview};
 use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
@@ -151,6 +152,68 @@ fn FilesWindow() {
 }
 
 /// The launcher with its grid, or with the matches of a search.
+const ARTICLE: &str = "# Turing machine\n\nA **Turing machine** is a model of a computer. It reads and \
+writes symbols on a tape by a table of rules.\n\n## Parts\n\n- **Tape:** cells with one symbol each\n\
+- **Head:** reads a cell and moves by one\n1. Read the symbol\n2. Write, move and change the state\n\n\
+> The machine stops when no rule fits.\n\n| State | Read | Write |\n|---|---|---|\n| A | 0 | 1 |\n| B | 1 | 0 |\n\n\
+```asm\nstep:\nmov rax, [rdi]\nadd rax, 1\nret ; result in rax\n```\n";
+
+#[composable]
+fn Reader() {
+    Backdrop();
+    place(30.0, 40.0, || {
+        Window("Library".into(), true, 640.0, 720.0, || {
+            Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), || {
+                Toolbar(|| {
+                    IconButton("a".into(), "Back".into(), Symbol::Left, false, true, none);
+                    let field = Modifier::empty().weight(1.0);
+                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), false, field, none);
+                    Segments("c".into(), vec!["Best".into(), "Text".into(), "Title".into()], 0, |_| {});
+                    PushButton("d".into(), "Search".into(), ButtonKind::Primary, true, none);
+                });
+                ContentBar("Turing machine".into(), || {
+                    PushButton("e".into(), "Show Results".into(), ButtonKind::Normal, true, none);
+                });
+                Separator(0.0);
+                Column(
+                    Modifier::empty().fill_max_width().weight(1.0).background(palette().content).padding(space::L),
+                    ColumnSpec::default(),
+                    || {
+                        let actions = CodeActions { run: Rc::new(|_| {}), open: Rc::new(|_| {}) };
+                        Document(ARTICLE.into(), size::BODY + 1.0, actions);
+                    },
+                );
+                StatusBar("12 results in 4 ms".into());
+            });
+        });
+    });
+    place(700.0, 40.0, || {
+        Window("Controls".into(), false, 540.0, 720.0, || {
+            Column(
+                Modifier::empty().fill_max_size().padding(space::L),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::M)),
+                || {
+                    Row(Modifier::empty(), RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)), || {
+                        ToggleButton("f".into(), "Think".into(), true, none);
+                        ToggleButton("g".into(), "Tools".into(), false, none);
+                    });
+                    let field = || Modifier::empty().fill_max_width();
+                    let long = "https://example.org/a/long/address/that/does/not/fit/into/the/field/of/this/window/at/all";
+                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), true, field(), none);
+                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), false, field(), none);
+                    TextArea("j".into(), "First line of a message\nand the second line".into(), "Message".into(), true, field(), none);
+                    TextArea("k".into(), String::new(), "Message".into(), false, field(), none);
+                    ResultRow("l".into(), "Turing machine".into(), "wikipedia_en, A/Turing".into(), String::new(), false, none);
+                    ResultRow("m".into(), "Alan Turing".into(), "wikipedia_en, A/Alan".into(), "A mathematician.".into(), true, none);
+                    EmptyState(Symbol::Search, "Offline Library".into(), "Choose an archive and type some words.".into(), || {
+                        PushButton("n".into(), "Scan Disks".into(), ButtonKind::Primary, true, none);
+                    });
+                },
+            );
+        });
+    });
+}
+
 #[composable]
 fn Launch(query: &'static str) {
     Backdrop();
@@ -375,6 +438,9 @@ fn main() {
         });
         save(folder.join(format!("files-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), FilesWindow);
+        });
+        save(folder.join(format!("reader-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Reader);
         });
         save(folder.join(format!("launcher-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch(""));

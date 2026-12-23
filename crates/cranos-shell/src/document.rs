@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use cranpose::prelude::*;
+use cranpose::text::AnnotatedString;
 
 use crate::controls::{ButtonKind, PushButton, Separator};
 use crate::theme::{code, palette, radius, size, space, strong, text};
@@ -388,15 +389,15 @@ fn draw(block: &Block, base: f32, actions: &CodeActions) {
                 move || {
                     let mark = if marker == "*" { "\u{2022}" } else { &marker };
                     Text(mark.to_owned(), Modifier::empty(), text(p.label_secondary, base));
-                    let (lead, body) = (lead.clone(), body.clone());
-                    Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || {
-                        if let Some(lead) = &lead {
-                            Text(lead.clone(), Modifier::empty(), strong(p.label, base));
-                        }
+                    let mut line = AnnotatedString::builder();
+                    if let Some(lead) = &lead {
+                        line = line.push_style(strong(p.label, base).span_style).append(lead).pop();
                         if !body.is_empty() {
-                            Text(body.clone(), Modifier::empty(), text(p.label, base));
+                            line = line.append(" ");
                         }
-                    });
+                    }
+                    let line = line.append(&body).to_annotated_string();
+                    Text(line, Modifier::empty().weight(1.0), text(p.label, base));
                 },
             );
         }

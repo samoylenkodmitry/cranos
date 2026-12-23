@@ -147,7 +147,7 @@ pub fn bytes_text(bytes: u64) -> String {
 pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, preview_scroll: ScrollState) {
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let places = state.places.clone();
-        Sidebar(move || {
+        Sidebar(metric::SIDEBAR_W, move || {
             for (header, places) in &places {
                 if places.is_empty() {
                     continue;
@@ -161,7 +161,7 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
         });
         let state = state.clone();
         Column(Modifier::empty().weight(1.0).fill_max_height(), ColumnSpec::default(), move || {
-            Toolbar(state.clone());
+            Toolbar(state.clone(), if width < WIDE { 150.0 } else { 200.0 });
             Separator(0.0);
             let body = state.clone();
             Row(Modifier::empty().fill_max_width().weight(1.0), RowSpec::default(), move || {
@@ -188,7 +188,7 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
 }
 
 #[composable]
-fn Toolbar(state: Browser) {
+fn Toolbar(state: Browser, query_w: f32) {
     Row(
         Modifier::empty().fill_max_width().height(metric::TOOLBAR_H).background(palette().window).padding_symmetric(space::M, 0.0),
         RowSpec::default()
@@ -220,7 +220,7 @@ fn Toolbar(state: Browser) {
                 state.query.clone(),
                 "Search".into(),
                 state.typing,
-                Modifier::empty().width(200.0),
+                Modifier::empty().width(query_w),
                 move || focus.run(),
             );
         },

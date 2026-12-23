@@ -2078,10 +2078,31 @@ fn kernel_main(
 
     acpi::register_rsdp(boot_info.acpi_rsdp_addr);
     forensics::init(boot_info);
-    smp::init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
+    let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
-    trace.mark("smp");
+    trace.mark("smp_init");
     fb::diag_strip(4, 0x0038_BDF8, 6);
+
+    ps2::init();
+    trace.mark("ps2");
+    i2c_hid::init(boot_info.pml4_phys_addr);
+    trace.mark("i2c");
+    let (devices, pci_buses) = pci::discover(roots);
+    trace.mark("pci");
+    let nvme_disks = nvme::init(boot_info.pml4_phys_addr, devices);
+    trace.mark("nvme");
+    ring0::init(boot_info.pml4_phys_addr);
+    let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
+    hw_watchdog::init(boot_info.watchdog_secs, trial_watchdog_secs, is_trial_boot);
+    let esp_vols = fat32::init();
+    // Read one byte beyond the expected value. An invalid or truncated
+    // diagnostic request must not start benchmarks on an ordinary boot.
+    let diagnostics = esp_vols > 0
+        && matches!(fat32::read_file("/esp/EFI/cranos/SELFTEST", 3).as_deref(), Ok(b"1\n"));
+    trace.mark("esp");
+
+    smp::finish_init(pending_smp, boot_info.pml4_phys_addr);
+    trace.mark("smp");
 
     let worker_mask = AtomicU64::new(0);
     let t0 = cpu::now_nanos();
@@ -2100,23 +2121,6 @@ fn kernel_main(
     );
 
     trace.mark("barriers");
-    ps2::init();
-    trace.mark("ps2");
-    i2c_hid::init(boot_info.pml4_phys_addr);
-    trace.mark("i2c");
-    let (devices, pci_buses) = pci::discover(roots);
-    trace.mark("pci");
-    let nvme_disks = nvme::init(boot_info.pml4_phys_addr, devices);
-    trace.mark("nvme");
-    ring0::init(boot_info.pml4_phys_addr);
-    let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
-    hw_watchdog::init(boot_info.watchdog_secs, trial_watchdog_secs, is_trial_boot);
-    let esp_vols = fat32::init();
-    // Read one byte beyond the expected value. An invalid or truncated
-    // diagnostic request must not start benchmarks on an ordinary boot.
-    let diagnostics = esp_vols > 0
-        && matches!(fat32::read_file("/esp/EFI/cranos/SELFTEST", 3).as_deref(), Ok(b"1\n"));
-    trace.mark("esp");
     sandbox::init(boot_info.pml4_phys_addr, diagnostics);
     trace.mark("sandbox");
     if esp_vols > 0 {

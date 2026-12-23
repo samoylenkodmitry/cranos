@@ -104,11 +104,61 @@ def compile_v1_snap_wait(out_bin: Path, tmp: Path) -> None:
         '             "-", "-",',
         1,
     )
+    src_v1 = src_v1.replace(
+        '/* Image.base() writes etc/cran-wait-socket-v1 only when this marker is present in the binary. */\n'
+        '__attribute__((used)) static const char WAIT_SOCKET_MARKER[] = "cran-wait-socket-v1";',
+        "",
+        1,
+    )
+    src_v1 = src_v1.replace(
+        '        } else if (strcmp(argv[cmd_idx], "--wait-socket") == 0) {\n'
+        '            wait_socket = 1;\n'
+        '            cmd_idx++;\n'
+        '            break;\n',
+        "",
+        1,
+    )
+    src_v1 = src_v1.replace(
+        "    if (wait_socket) {\n"
+        "        return run_wait_socket(argc, argv, cmd_idx);\n"
+        "    }\n",
+        "    (void)wait_socket; (void)run_wait_socket;\n",
+        1,
+    )
     assert "launch_mounts" not in src_v1 and "launch_share_group" not in src_v1, (
         "failed to strip v2 cookie fields for legacy v1 control"
     )
+    assert "cran-wait-socket-v1" not in src_v1 and "--wait-socket" not in src_v1, (
+        "failed to strip --wait-socket for legacy v1 control"
+    )
     c_path = tmp / "cranos_snap_wait_v1.c"
     c_path.write_text(src_v1, encoding="utf-8")
+    subprocess.run(
+        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)],
+        check=True,
+    )
+
+
+def compile_legacy_vfs_ro(out_bin: Path, tmp: Path) -> None:
+    """Compile a legacy `vfs_ro` lacking `--daemon` to verify marker-gated fallback."""
+    src = (SCRIPTS / "linux_app/vfs_ro.c").read_text(encoding="utf-8")
+    src_old = src.replace(
+        '/* Image.vfs_ro() writes etc/cran-vfs-daemon-v1 only when this marker is present in the binary. */\n'
+        '__attribute__((used)) static const char VFS_DAEMON_MARKER[] = "cran-vfs-daemon-v1";',
+        "",
+        1,
+    )
+    src_old = src_old.replace(
+        '        } else if (strcmp(argv[i], "--daemon") == 0) {\n'
+        '            daemon_mode = 1;\n',
+        "",
+        1,
+    )
+    assert "cran-vfs-daemon-v1" not in src_old and 'strcmp(argv[i], "--daemon")' not in src_old, (
+        "failed to strip --daemon for legacy vfs_ro control"
+    )
+    c_path = tmp / "vfs_ro_legacy.c"
+    c_path.write_text(src_old, encoding="utf-8")
     subprocess.run(
         ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)],
         check=True,
@@ -137,20 +187,28 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
         img.calculator()
 
         vfs_bin = temp / "vfs_ro"
-        subprocess.run(
-            [
-                "cc", "-O2", "-Wall", "-Wextra", "-Werror",
-                str(SCRIPTS / "linux_app/vfs_ro.c"), "-o", str(vfs_bin),
-            ],
-            check=True,
-        )
+        if legacy_v1:
+            compile_legacy_vfs_ro(vfs_bin, temp)
+        else:
+            subprocess.run(
+                [
+                    "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(SCRIPTS / "linux_app/vfs_ro.c"), "-o", str(vfs_bin),
+                ],
+                check=True,
+            )
         img.binary(vfs_bin, "vfs_ro")
         img.write("etc/cran-vfs-ro-v1", "1\n")
+        if not legacy_v1:
+            img.write("etc/cran-vfs-daemon-v1", "1\n")
 
         if legacy_v1:
             v1_bin = temp / "cranos_snap_wait_v1"
             compile_v1_snap_wait(v1_bin, temp)
             img.put(v1_bin, "cranos_snap_wait", overwrite=True)
+            wait_marker = tree / "etc/cran-wait-socket-v1"
+            if wait_marker.exists():
+                wait_marker.unlink()
 
             write_xcalc_app(
                 tree, "app_v1_plain", "#d0e040", "540x580+10+60",
@@ -419,8 +477,9 @@ def wait_vfs_report(d: Desktop, path: str, timeout_s: float = 10.0) -> dict[str,
     raise AssertionError(f"report {path} never appeared: {last}")
 
 
-def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> None:
+def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> float:
     off = len(log.read_text(errors="replace"))
+    t0 = time.monotonic()
     rep = d.post("/vm/warm_base", {"image": image})
     assert rep.get("ok") is True, rep
     marker = f"[warm-pool] base:{image} warm template ready"
@@ -430,10 +489,10 @@ def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> Non
         if marker in text:
             snaps = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
             assert f"base:{image}" in snaps, f"base:{image} missing from /vm/snapshots: {snaps}"
-            return
+            return (time.monotonic() - t0) * 1000.0
         if f"[warm-pool] base:{image} capture skipped" in text:
             raise AssertionError(f"base:{image} warm capture failed:\n{text}")
-        time.sleep(0.1)
+        time.sleep(0.05)
     raise AssertionError(f"base:{image} did not become ready:\n{log.read_text(errors='replace')[off:]}")
 
 
@@ -509,8 +568,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
 
     # 2. Warm base:btst (v2 cookie).
-    warm_base(d, log, "btst")
-    print("PASS [2/6] base:btst (v2) warm template captured", flush=True)
+    warm_base_ms = warm_base(d, log, "btst")
+    print(f"PASS [2/6] base:btst (v2) warm template captured in {warm_base_ms:.1f}ms", flush=True)
 
     # 3a. Group A from base:btst (+ warm sibling GroupA2 inside live group_a).
     off = len(log.read_text(errors="replace"))
@@ -551,6 +610,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_a_us, delta_a = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert zygote_ready_marker("group_a", "btst") in delta_a, delta_a
+    assert "Wrong magic value 0x00000000" not in delta_a, f"unexpected unbound virtio-mmio probe:\n{delta_a}"
     snaps_after_a = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_a), f"zygote must not save app snap: {snaps_after_a}"
 
@@ -578,6 +638,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_b_us, delta_b = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert zygote_ready_marker("group_b", "btst") in delta_b, delta_b
+    assert "Wrong magic value 0x00000000" not in delta_b, f"unexpected unbound virtio-mmio probe:\n{delta_b}"
     snaps_after_b = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_b), f"zygote must not save app snap: {snaps_after_b}"
     print(
@@ -627,7 +688,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_d["link_alpha"] == "alpha-secret-a", rep_d
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_d_us, _ = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    assert "Wrong magic value 0x00000000" not in delta_d, f"unexpected unbound virtio-mmio probe:\n{delta_d}"
     snaps_d1 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert "app:btst/app_ded" not in snaps_d1, f"mounted launch must drop/skip app snap: {snaps_d1}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
@@ -779,7 +841,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert 0 < worst_tick_us < 2_000_000, f"invalid or stalled max_tick_us={worst_tick_us}"
     assert ga_vis_ms < cold_vis_ms, f"expected v2 base restore faster than cold ({ga_vis_ms:.1f}ms vs {cold_vis_ms:.1f}ms)"
     print(
-        f"BASE_TEMPLATE_BOOT_PASS cold_vis_ms={cold_vis_ms:.1f} "
+        f"BASE_TEMPLATE_BOOT_PASS warm_base_ms={warm_base_ms:.1f} cold_vis_ms={cold_vis_ms:.1f} "
         f"ga_vis_ms={ga_vis_ms:.1f} gb_vis_ms={gb_vis_ms:.1f} ded_vis_ms={ded_vis_ms:.1f} "
         f"gc_retry_vis_ms={gc_vis_ms:.1f} fork_us=[{fork_a_us},{fork_b_us},{fork_d_us},{fork_c_us}] "
         f"worst_tick_us={worst_tick_us}",

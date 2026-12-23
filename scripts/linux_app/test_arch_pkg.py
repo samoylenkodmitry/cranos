@@ -570,28 +570,47 @@ def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
             p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             p.chmod(0o755)
 
-        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
-        recorded: list[tuple[Path, str | None]] = []
+        def run_base(prebuilt_dir: Path, tree_dir: Path):
+            img = linux_build.Image(tree_dir, prebuilt_dir=prebuilt_dir)
+            recorded: list[tuple[Path, str | None]] = []
+            written: dict[str, str] = {}
 
-        def fake_binary(src, dest=None):
-            src_p = Path(src)
-            recorded.append((src_p, dest))
-            if dest in ("x11", "cranos_snap_wait", "cranos_zygote"):
-                dst = tree / dest
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_p, dst)
+            def fake_binary(src, dest=None):
+                src_p = Path(src)
+                recorded.append((src_p, dest))
+                if dest in ("x11", "cranos_snap_wait", "cranos_init", "cranos_zygote"):
+                    dst = tree_dir / dest
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_p, dst)
 
-        img.binary = fake_binary
-        img.put = lambda *_a, **_kw: None
-        img.directory = lambda *_a, **_kw: None
-        img.write = lambda *_a, **_kw: None
-        img.base(build_dir)
+            img.binary = fake_binary
+            img.put = lambda *_a, **_kw: None
+            img.directory = lambda *_a, **_kw: None
+            img.write = lambda name, data: written.__setitem__(name, data)
+            img.base(build_dir)
+            return [dest for _, dest in recorded if dest is not None], written
 
-        dests = [dest for _, dest in recorded if dest is not None]
+        # 1. Older prebuilt dir without cranos_init succeeds and omits etc/cran-init-v1.
+        dests, written = run_base(prebuilt, tree)
         for helper in ("x11", "cranos_snap_wait", "cranos_zygote"):
             assert helper in dests, f"missing {helper} in Image.base destinations: {dests}"
             out_file = tree / helper
             assert out_file.is_file() and os.access(out_file, os.X_OK), f"{out_file} must be executable"
+        assert "cranos_init" not in dests and "etc/cran-init-v1" not in written, (dests, written)
+
+        # 2. Prebuilt cranos_init without marker omits etc/cran-init-v1; with marker writes it.
+        init_bin = prebuilt / "cranos_init"
+        init_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        init_bin.chmod(0o755)
+        tree_nomarker = root / "tree_nomarker"
+        dests2, written2 = run_base(prebuilt, tree_nomarker)
+        assert "cranos_init" in dests2 and "etc/cran-init-v1" not in written2, (dests2, written2)
+
+        init_bin.write_text("#!/bin/sh\n# cran-init-v1\nexit 0\n", encoding="utf-8")
+        tree_marked = root / "tree_marked"
+        dests3, written3 = run_base(prebuilt, tree_marked)
+        assert "cranos_init" in dests3 and written3.get("etc/cran-init-v1") == "1\n", (dests3, written3)
+        assert os.access(tree_marked / "cranos_init", os.X_OK)
 
 
 PACKAGE_ROOT = """

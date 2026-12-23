@@ -84,6 +84,10 @@ pub struct ScreenControl {
 /// Left, top, right and bottom edge of the part of a surface where a node can show.
 type ClipBounds = (f32, f32, f32, f32);
 
+/// Runs before the first press of the pointer goes to its target. The level belongs to the
+/// window under the pointer. The desktop has none. The last value is the vertical position.
+pub type PressCallback = Box<dyn FnMut(Option<WindowLevel>, PointerButton, f32)>;
+
 /// The window that shows a control.
 struct ControlWindow {
     root: RootId,
@@ -465,7 +469,7 @@ pub struct WindowRouter {
     removed_damage: Vec<PixelRect>,
     z_dirty: bool,
     cascade_idx: u32,
-    on_primary_press: Option<Box<dyn FnMut(PointerButton, f32)>>,
+    on_press: Option<PressCallback>,
 }
 
 impl WindowRouter {
@@ -492,7 +496,7 @@ impl WindowRouter {
             removed_damage: Vec::new(),
             z_dirty: false,
             cascade_idx: 0,
-            on_primary_press: None,
+            on_press: None,
         }
     }
 
@@ -501,8 +505,8 @@ impl WindowRouter {
         self.work_area_bottom = bottom.max(0.0);
     }
 
-    pub fn set_on_primary_press(&mut self, callback: impl FnMut(PointerButton, f32) + 'static) {
-        self.on_primary_press = Some(Box::new(callback));
+    pub fn set_on_press(&mut self, callback: PressCallback) {
+        self.on_press = Some(callback);
     }
 
     pub fn in_scope<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -951,10 +955,14 @@ impl WindowRouter {
                                 .in_scope(|| shell.set_active_root(RootId::Primary));
                             self.z_dirty = true;
                         }
-                        if let Some(ref mut cb) = self.on_primary_press {
-                            cb(button, self.cursor_y);
-                        }
                     }
+                }
+                let level = match target {
+                    RootId::Window(id) => self.window_index(id).map(|i| self.windows[i].level),
+                    RootId::Primary => None,
+                };
+                if let Some(on_press) = &mut self.on_press {
+                    on_press(level, button, self.cursor_y);
                 }
             }
             if first_press
@@ -1564,8 +1572,8 @@ impl CranposeHost {
         self.router.set_work_area(top, bottom);
     }
 
-    pub fn set_on_primary_press(&mut self, callback: impl FnMut(PointerButton, f32) + 'static) {
-        self.router.set_on_primary_press(callback);
+    pub fn set_on_press(&mut self, callback: PressCallback) {
+        self.router.set_on_press(callback);
     }
 
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {

@@ -2311,18 +2311,23 @@ fn kernel_main(
     ui.set_work_area(desktop::TOP_BAR_H, desktop::DOCK_AREA_H);
     {
         let s_press = Rc::clone(&shared);
-        ui.set_on_primary_press(move |button, screen_y| {
-            if button == PointerButton::Primary
-                && screen_y >= desktop::TOP_BAR_H
-                && screen_y < logical_h - desktop::DOCK_AREA_H
-            {
-                let mut s = s_press.borrow_mut();
-                if s.desktop.has_popover() {
-                    s.desktop.close_popovers();
-                    s.notify();
+        ui.set_on_press(Box::new(move |level, button, screen_y| {
+            // An open panel keeps the keyboard. It closes before the press goes to another
+            // window, so the next key goes to this window too.
+            let outside = match level {
+                Some(level) => level == cranpose::WindowLevel::Normal,
+                None => {
+                    button == PointerButton::Primary
+                        && screen_y >= desktop::TOP_BAR_H
+                        && screen_y < logical_h - desktop::DOCK_AREA_H
                 }
+            };
+            let mut s = s_press.borrow_mut();
+            if outside && s.desktop.has_popover() {
+                s.desktop.close_popovers();
+                s.notify();
             }
-        });
+        }));
     }
     #[cfg(feature = "desktop-demo")]
     let mut demo_ui: Option<demo_host::DemoSession> = None;
@@ -4184,9 +4189,22 @@ fn kernel_main(
                 continue;
             }
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
+                let asked = shared.borrow().desktop.restart_dialog;
                 if key == KeyCode::Delete && ctrl && alt {
-                    shared.borrow_mut().actions.push(UiAction::Reboot);
+                    // The second time restarts, so a computer without a pointer can do it.
+                    let action = if asked { UiAction::Reboot } else { UiAction::AskRestart };
+                    shared.borrow_mut().actions.push(action);
                     input_triggered_render = true;
+                    continue;
+                }
+                if asked {
+                    // Only Escape has a meaning here. No other key reaches a program.
+                    if key == KeyCode::Escape {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.close_popovers();
+                        s.notify();
+                        input_triggered_render = true;
+                    }
                     continue;
                 }
                 let recording_hk = shared.borrow().hotkey_recording_id.clone();
@@ -6410,6 +6428,12 @@ fn kernel_main(
                             s.notify();
                         }
                     }
+                }
+                UiAction::AskRestart => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close_popovers();
+                    s.desktop.restart_dialog = true;
+                    s.notify();
                 }
                 UiAction::Reboot => {
                     kprintln!("[cranos] Clean teardown and reboot...");

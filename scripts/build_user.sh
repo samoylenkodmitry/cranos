@@ -20,9 +20,11 @@ cp "$ROOT/target/x86_64-unknown-cranos/release/schedule" "$ROOT/dist/schedule.el
 cp "$ROOT/target/x86_64-unknown-cranos/release/input" "$ROOT/dist/input.elf"
 cp "$ROOT/target/x86_64-unknown-cranos/release/cadence" "$ROOT/dist/cadence.elf"
 cp "$ROOT/target/x86_64-unknown-cranos/release/selected" "$ROOT/dist/selected.elf"
-# Build hosted Ring-3 headless worker, native static linker, and Ring-3 driver probe against the dedicated hosted user target spec.
+# The hosted tools use different RUSTFLAGS. Omit the desktop dependencies here so
+# Cargo does not compile the renderer a second time for these headless binaries.
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-user/app.ld --cfg getrandom_backend=\"custom\"" \
-    cargo "+$TOOLCHAIN" build -p cranos-user --bin worker --bin driver_probe -p cranos-hosted --bin cranos_ld --release \
+    cargo "+$TOOLCHAIN" build --no-default-features \
+    -p cranos-user --bin worker --bin driver_probe -p cranos-hosted --bin cranos_ld --release \
     --target "$ROOT/x86_64-unknown-cranos.json" \
     -Z json-target-spec -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
     --manifest-path "$ROOT/Cargo.toml"

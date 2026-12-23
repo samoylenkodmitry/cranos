@@ -310,7 +310,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, updates, storage, workers]
+        suite: [desktop, updates, storage, workers, devices, programs]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -375,57 +375,9 @@ jobs:
           python3 -B scripts/build_macro_worker.py --fetch \
             --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
           python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
-      - name: Check native input, scheduling, frame delivery and process audio with KVM
-        if: matrix.suite == 'workers'
-        run: |
-          if test -r /dev/kvm && test -w /dev/kvm; then
-            python3 scripts/test_network_boot.py --efi dist/cranos.efi
-            python3 scripts/test_launch_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
-              --clock dist/cadence.elf --capture "$RUNNER_TEMP/launch"
-            python3 scripts/test_io_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
-              --store dist/private.elf --capture "$RUNNER_TEMP/delayed"
-            python3 scripts/test_disk_faults_boot.py --efi dist/cranos.efi --app dist/private.elf \
-              --capture "$RUNNER_TEMP/disk-faults"
-            python3 scripts/test_nvme_namespace_boot.py --efi dist/cranos.efi --app dist/private.elf
-            python3 scripts/test_frame_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
-              --stalled dist/stalled.elf --store dist/private.elf --capture "$RUNNER_TEMP/frames"
-            python3 scripts/test_input_boot.py --efi dist/cranos.efi --app dist/input.elf \
-              --capture "$RUNNER_TEMP/input"
-            python3 scripts/test_scheduler_boot.py --efi dist/cranos.efi --app dist/schedule.elf \
-              --stalled dist/stalled.elf --capture "$RUNNER_TEMP/scheduling"
-            python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf
-            python3 scripts/test_driver_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
-            python3 scripts/test_driver_service_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf --iommu both
-            python3 scripts/test_igb_nic_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf --iommu both
-            python3 scripts/test_virtio_blk_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf --iommu both
-            python3 scripts/test_virtio_gpu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf --iommu both
-            python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel --ten-gen-only
-            python3 scripts/test_dev_loop_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
-            # check_toolchain runs its Cargo example offline on a fresh runner.
-            rustup toolchain install nightly --profile minimal --component rust-src
-            cargo +nightly fetch --locked
-            volume="$RUNNER_TEMP/toolchain.img"
-            worker="$RUNNER_TEMP/toolchain.elf"
-            pin=$(python3 scripts/pack_toolchain.py "$volume")
-            python3 scripts/check_toolchain.py "$volume" "$pin" "$worker"
-            python3 scripts/test_toolchain_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --worker "$worker"
-            python3 scripts/test_native_offline_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --scan-only
-            python3 scripts/test_native_driver_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --scan-only
-            python3 scripts/test_autonomous_drivers_boot.py --efi dist/cranos.efi --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
-            python3 scripts/test_native_linker_boot.py --efi dist/cranos.efi --linker dist/cranos-ld.elf
-            python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
-              --capture "$RUNNER_TEMP/audio"
-            python3 scripts/test_audio_boot.py --efi dist/cranos.efi --stream --app dist/stream.elf \
-              --capture "$RUNNER_TEMP/streams"
-            python3 scripts/test_wifi_input_boot.py --efi dist/cranos.efi
-            python3 scripts/test_persistent_captures_boot.py --efi dist/cranos.efi
-            python3 scripts/test_fastboot_lazy_scan.py --efi dist/cranos.efi
-            python3 scripts/test_cranvr_displays_boot.py --efi dist/cranos.efi
-            python3 scripts/test_candidate_guest_boot.py --efi dist/cranos.efi --kernel-elf target/x86_64-cranos/release/cranos-kernel
-          else
-            python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
-              --cancel-rounds 10 --skip-timing
-            python3 scripts/test_driver_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf \
-              --fault-rounds 10 --skip-timing
-            echo "The timing and input boot tests run with KVM" >> "$GITHUB_STEP_SUMMARY"
-          fi
+      - name: Check devices, drivers and the toolchain with KVM
+        if: matrix.suite == 'devices'
+        run: bash .github/scripts/kvm-boot-tests.sh devices toolchain
+      - name: Check native programs, input, scheduling and audio with KVM
+        if: matrix.suite == 'programs'
+        run: bash .github/scripts/kvm-boot-tests.sh programs

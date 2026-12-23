@@ -794,18 +794,23 @@ fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id:
 /// Global System Menu Bar, resolving installed application identity via `(binding, launch_id)`
 /// rather than the window's document title.
 pub fn v2_focused_label() -> Option<(HostWindowId, String, Binding)> {
+    let hid = V2_HOST_WINDOWS.lock().focused?;
+    let (label, binding) = v2_app_label(hid)?;
+    Some((hid, label, binding))
+}
+
+/// Application name and session of a guest window, focused or not.
+pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let (hid, binding, launch_id, app_id) = {
+    let (binding, launch_id, app_id) = {
         let st = V2_HOST_WINDOWS.lock();
-        let hid = st.focused?;
         let w = st.windows.iter().find(|w| w.host_id == hid)?;
         if rec_binding == Some(w.binding) {
             return None;
         }
-        (hid, w.binding, w.launch_id, w.app_id.clone())
+        (w.binding, w.launch_id, w.app_id.clone())
     };
-    let lbl = resolve_v2_window_app_label(binding, launch_id, &app_id);
-    Some((hid, lbl, binding))
+    Some((resolve_v2_window_app_label(binding, launch_id, &app_id), binding))
 }
 
 /// Returns live screen-space descriptors of all mapped Normal/Dialog v2 windows for CranVR.
@@ -1919,6 +1924,7 @@ fn V2GuestWindowFrame(
         toggle_v2_window_maximize(hid, w, h);
         sh_max.borrow_mut().notify();
     });
+    let active = shared.borrow().desktop.shows_active(win_state, focused);
     let bar = (!win.csd && !is_overlay).then(|| {
         let mut drag = Modifier::empty();
         if !maximized {
@@ -1928,7 +1934,7 @@ fn V2GuestWindowFrame(
         Bar {
             title: display_title.clone(),
             detail: String::new(),
-            active: focused && shared.borrow().desktop.in_front(win_state),
+            active,
             maximized,
             actions: LightActions {
                 close: Some(Action::new(move || {

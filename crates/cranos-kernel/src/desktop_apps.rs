@@ -492,7 +492,7 @@ pub fn WindowFrame(
             }
         }))
     };
-    let active = focused && shared.borrow().desktop.in_front(win_state);
+    let active = shared.borrow().desktop.shows_active(win_state, focused);
     let bar = (!is_csd).then(|| Bar {
         title: String::from(id.name()),
         detail: subtitle,

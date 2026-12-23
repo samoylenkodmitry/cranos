@@ -1826,15 +1826,22 @@ fn sync_temp_disk_tracker(
         used_pages: disk.cow_pages(),
         cap_pages: disk.cow_cap_pages(),
     };
-    let apps = if agent_mode {
+    let collect_labels = agent_mode
+        && usage.is_low_space()
+        && TEMP_DISK_TRACKER
+            .lock()
+            .needs_affected_apps(overlay_id, usage);
+    if collect_labels {
         let active_ids = crate::live_window::v2_launch_ids_for_binding(binding);
-        crate::win_agent_host::app_labels_for_binding(binding, &active_ids)
+        let apps = crate::win_agent_host::app_labels_for_binding(binding, &active_ids);
+        TEMP_DISK_TRACKER
+            .lock()
+            .update_usage(overlay_id, usage, apps);
     } else {
-        Vec::new()
-    };
-    TEMP_DISK_TRACKER
-        .lock()
-        .update_usage(overlay_id, usage, apps);
+        TEMP_DISK_TRACKER
+            .lock()
+            .update_usage_pages_only(overlay_id, usage);
+    }
 }
 
 fn record_fatal_cow_stop(

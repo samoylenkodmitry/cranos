@@ -1795,15 +1795,37 @@ impl TempDiskWarningTracker {
         self.bump_rev();
     }
 
-    /// Updates live occupancy and host-authored app labels bound strictly to `overlay_id`.
-    /// Returns `true` if the visible warning state, affected apps, or 16 MiB UI bucket changed.
-    pub fn update_usage<I, S>(
+    /// Returns `true` only when the low-space banner for `overlay_id` is live and undismissed,
+    /// so callers can skip collecting and cloning host app labels on the hot path below 80% or
+    /// after dismissal.
+    pub fn needs_affected_apps(&self, overlay_id: TempDiskOverlayId, usage: TempDiskUsage) -> bool {
+        usage.is_low_space()
+            && self.active_overlay.as_ref().map(|c| c.overlay_id) == Some(overlay_id)
+            && self.dismissed_overlay != Some(overlay_id)
+            && self.fatal_overlay != Some(overlay_id)
+    }
+
+    /// Updates live occupancy for `overlay_id` without collecting or allocating app labels.
+    /// Intended for the hot path below 80% or after the banner has been dismissed.
+    pub fn update_usage_pages_only(
         &mut self,
         overlay_id: TempDiskOverlayId,
         usage: TempDiskUsage,
-        affected_apps: I,
+    ) -> bool {
+        self.update_usage_with(overlay_id, usage, || core::iter::empty::<&str>())
+    }
+
+    /// Updates live occupancy and, only while the low-space banner is active and undismissed,
+    /// invokes `collect_apps` to refresh host-authored app labels bound strictly to `overlay_id`.
+    /// Returns `true` if the visible warning state, affected apps, or UI reporting bucket changed.
+    pub fn update_usage_with<F, I, S>(
+        &mut self,
+        overlay_id: TempDiskOverlayId,
+        usage: TempDiskUsage,
+        collect_apps: F,
     ) -> bool
     where
+        F: FnOnce() -> I,
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
@@ -1812,23 +1834,33 @@ impl TempDiskWarningTracker {
         {
             return false;
         }
-        let mut clean_apps: Vec<String> = Vec::new();
-        for raw in affected_apps {
-            let clean = sanitize_host_label(raw.as_ref(), 18, "");
-            if !clean.is_empty() && !clean_apps.iter().any(|existing| existing == &clean) {
-                clean_apps.push(clean);
-                if clean_apps.len() == 16 {
-                    break;
+        let banner_visible = usage.is_low_space() && self.dismissed_overlay != Some(overlay_id);
+        let apps_changed = if banner_visible {
+            let mut clean_apps: Vec<String> = Vec::new();
+            for raw in collect_apps() {
+                let clean = sanitize_host_label(raw.as_ref(), 18, "");
+                if !clean.is_empty() && !clean_apps.iter().any(|existing| existing == &clean) {
+                    clean_apps.push(clean);
+                    if clean_apps.len() == 16 {
+                        break;
+                    }
                 }
             }
-        }
+            if self.affected_apps != clean_apps {
+                self.affected_apps = clean_apps;
+                true
+            } else {
+                false
+            }
+        } else if !self.affected_apps.is_empty() {
+            self.affected_apps.clear();
+            true
+        } else {
+            false
+        };
         let prev_low = self.usage.is_low_space();
         let prev_cap = self.usage.cap_pages;
-        let apps_changed = self.affected_apps != clean_apps;
         self.usage = usage;
-        if apps_changed {
-            self.affected_apps = clean_apps;
-        }
         let newly_warned = if usage.is_low_space() && self.warned_overlay != Some(overlay_id) {
             self.warned_overlay = Some(overlay_id);
             true
@@ -1858,6 +1890,21 @@ impl TempDiskWarningTracker {
         }
     }
 
+    /// Updates live occupancy and host-authored app labels bound strictly to `overlay_id`.
+    /// Returns `true` if the visible warning state, affected apps, or 16 MiB UI bucket changed.
+    pub fn update_usage<I, S>(
+        &mut self,
+        overlay_id: TempDiskOverlayId,
+        usage: TempDiskUsage,
+        affected_apps: I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.update_usage_with(overlay_id, usage, || affected_apps)
+    }
+
     /// Dismisses the active low-space banner for `overlay_id` until a fresh overlay starts.
     pub fn dismiss(&mut self, overlay_id: TempDiskOverlayId) -> bool {
         if self.active_overlay.as_ref().map(|c| c.overlay_id) != Some(overlay_id)
@@ -1868,6 +1915,7 @@ impl TempDiskWarningTracker {
             return false;
         }
         self.dismissed_overlay = Some(overlay_id);
+        self.affected_apps.clear();
         self.bump_rev();
         true
     }
@@ -1899,30 +1947,27 @@ impl TempDiskWarningTracker {
         Some((c.clone(), self.usage))
     }
 
-    /// Records a fatal overlay stop, replacing any active banner and emitting at most one notice
-    /// per overlay lifetime.
+    /// Records a fatal stop for the currently active `overlay_id`, replacing any active banner
+    /// and emitting at most one notice per overlay lifetime. Stale calls for non-active overlays
+    /// are ignored so they cannot overwrite a newer overlay's state or pending notice.
     pub fn record_fatal_stop(
         &mut self,
         overlay_id: TempDiskOverlayId,
         reason: CowRejectReason,
     ) -> bool {
-        if self.fatal_overlay == Some(overlay_id) {
+        let Some(active) = self.active_overlay.as_ref() else {
+            return false;
+        };
+        if active.overlay_id != overlay_id || self.fatal_overlay == Some(overlay_id) {
             return false;
         }
-        let container_name = self
-            .active_overlay
-            .as_ref()
-            .filter(|c| c.overlay_id == overlay_id)
-            .map(|c| c.container_name.as_str())
-            .unwrap_or("Windows");
-        self.fatal_notice = Some(format_temp_disk_fatal_notice(container_name, reason));
+        let container_name = active.container_name.clone();
+        self.fatal_notice = Some(format_temp_disk_fatal_notice(&container_name, reason));
         self.fatal_overlay = Some(overlay_id);
-        if self.active_overlay.as_ref().map(|c| c.overlay_id) == Some(overlay_id) {
-            self.active_overlay = None;
-            self.usage = TempDiskUsage::default();
-            self.affected_apps.clear();
-            self.last_reported_mib_bucket = 0;
-        }
+        self.active_overlay = None;
+        self.usage = TempDiskUsage::default();
+        self.affected_apps.clear();
+        self.last_reported_mib_bucket = 0;
         self.bump_rev();
         true
     }

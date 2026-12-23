@@ -924,20 +924,25 @@ fn temp_disk_warning_is_keyed_to_overlay_lifetime_overflow_safe_and_separates_fa
     assert_eq!(c0.container_name, "SharedWindows");
     assert_eq!(u0.used_pages, 0);
 
-    // Below 80%: no warning banner.
-    tracker.update_usage(
-        shared_id,
-        TempDiskUsage { used_pages: 799, cap_pages: 1000 },
-        ["Notepad", "Character Map", "Notepad"],
-    );
+    // Below 80%: no warning banner, and lazy label collection is skipped on the hot path.
+    let mut label_calls = 0usize;
+    let below_80 = TempDiskUsage { used_pages: 799, cap_pages: 1000 };
+    assert!(!tracker.needs_affected_apps(shared_id, below_80));
+    tracker.update_usage_with(shared_id, below_80, || {
+        label_calls += 1;
+        ["Notepad", "Character Map", "Notepad"]
+    });
+    assert_eq!(label_calls, 0, "below 80% must skip label collection");
     assert!(tracker.active_warning().is_none());
 
     // Crosses 80%: single warning naming the container + shared apps (no paths/guest titles).
-    assert!(tracker.update_usage(
-        shared_id,
-        TempDiskUsage { used_pages: 800, cap_pages: 1000 },
-        ["Notepad", "Character Map", "Notepad", " "],
-    ));
+    let at_80 = TempDiskUsage { used_pages: 800, cap_pages: 1000 };
+    assert!(tracker.needs_affected_apps(shared_id, at_80));
+    assert!(tracker.update_usage_with(shared_id, at_80, || {
+        label_calls += 1;
+        ["Notepad", "Character Map", "Notepad", " "]
+    }));
+    assert_eq!(label_calls, 1, "low-space undismissed banner must collect labels");
     let warn = tracker.active_warning().expect("warning at 80%");
     assert_eq!(warn.overlay_id, shared_id);
     assert_eq!(warn.title(), "Temporary disk almost full");
@@ -948,20 +953,25 @@ fn temp_disk_warning_is_keyed_to_overlay_lifetime_overflow_safe_and_separates_fa
     assert_eq!(warn.scope_line(), "Shared by: Notepad, Character Map");
 
     // Dismissing hides the banner while Apps usage remains live, and repeated usage updates
-    // on the same overlay_id (including after a warm reset!) MUST keep dismissal intact.
+    // on the same overlay_id (including after a warm reset!) MUST keep dismissal intact and
+    // skip label collection on the hot path.
     assert!(tracker.dismiss(shared_id));
     assert!(!tracker.dismiss(shared_id));
     assert!(tracker.active_warning().is_none());
     assert!(tracker.active_usage().is_some());
-    tracker.update_usage(
-        shared_id,
-        TempDiskUsage { used_pages: 950, cap_pages: 1000 },
-        ["Notepad", "Character Map"],
-    );
+    let at_95 = TempDiskUsage { used_pages: 950, cap_pages: 1000 };
+    assert!(!tracker.needs_affected_apps(shared_id, at_95));
+    tracker.update_usage_with(shared_id, at_95, || {
+        label_calls += 1;
+        ["Notepad", "Character Map"]
+    });
+    assert_eq!(label_calls, 1, "post-dismissal updates must skip label collection");
     assert!(
         tracker.active_warning().is_none(),
         "dismissal must persist across warm reset and further writes on the same overlay"
     );
+    let (_, u95) = tracker.active_usage().expect("page counters still stay current after dismiss");
+    assert_eq!(u95.used_pages, 950);
 
     // 3. Fatal BudgetExceeded replaces any active warning banner and emits exactly ONE notice.
     let shared_id_2 = TempDiskOverlayId(11);
@@ -985,6 +995,8 @@ fn temp_disk_warning_is_keyed_to_overlay_lifetime_overflow_safe_and_separates_fa
     );
     assert!(tracker.record_fatal_stop(shared_id_2, CowRejectReason::BudgetExceeded));
     assert!(!tracker.record_fatal_stop(shared_id_2, CowRejectReason::BudgetExceeded));
+    // Stale fatal stop for a previous overlay must be ignored and MUST NOT replace the current notice.
+    assert!(!tracker.record_fatal_stop(shared_id, CowRejectReason::HostMemoryLow));
     assert!(tracker.active_warning().is_none());
     assert!(tracker.active_usage().is_none());
     assert_eq!(
@@ -1043,6 +1055,10 @@ fn temp_disk_warning_is_keyed_to_overlay_lifetime_overflow_safe_and_separates_fa
     let w_ded = tracker.active_warning().expect("dedicated overlay warns independently");
     assert!(!w_ded.shared);
     assert_eq!(w_ded.scope_line(), "App: Editor");
+    // A stale fatal stop for an older overlay must neither dismiss the live overlay nor emit a notice.
+    assert!(!tracker.record_fatal_stop(ded_id, CowRejectReason::BudgetExceeded));
+    assert!(tracker.active_warning().is_some());
+    assert!(tracker.take_fatal_notice().is_none());
 
     // Host label sanitization bounds long labels and strips control chars.
     assert_eq!(sanitize_host_label("  ", 12, "Windows"), "Windows");

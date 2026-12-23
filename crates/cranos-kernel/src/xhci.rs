@@ -25,6 +25,9 @@ use crate::kprintln;
 use crate::mem;
 use crate::pci::{self, pci_read32, pci_write32};
 
+mod trb;
+use trb::Trb;
+
 const INTEL_XHCI_USB2PR: u8 = 0xD0;
 const INTEL_XHCI_USB2PRM: u8 = 0xD4;
 const INTEL_XHCI_USB3_PSSEN: u8 = 0xD8;
@@ -89,22 +92,6 @@ fn find_all_xhci_pci(devices: &[pci::Device]) -> (Vec<PciXhci>, bool) {
         });
     }
     (found, has_intel_ehci)
-}
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct Trb {
-    param: u64,
-    status: u32,
-    control: u32,
-}
-
-impl Trb {
-    const ZERO: Self = Self {
-        param: 0,
-        status: 0,
-        control: 0,
-    };
 }
 
 #[repr(C, align(64))]
@@ -891,11 +878,9 @@ impl XhciController {
 
     fn pop_event(&mut self) -> Option<Trb> {
         let ptr = unsafe { (self.evt_ring_phys as *const Trb).add(self.evt_deq) };
-        let trb = unsafe { ptr.read_volatile() };
-        let cyc = (trb.control & 1) != 0;
-        if cyc != self.evt_cycle {
-            return None;
-        }
+        let trb = Trb::read_event(self.evt_cycle, |word| unsafe {
+            ptr.cast::<u32>().add(word).read_volatile()
+        })?;
         self.evt_deq += 1;
         if self.evt_deq == EVENT_RING_LEN {
             self.evt_deq = 0;

@@ -158,7 +158,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
-          allow_reboot=False, fast_forward_idle=True):
+          allow_reboot=False, fast_forward_idle=True, split_irqchip=False):
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
@@ -188,8 +188,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         accel.extend(["-icount", f"shift=0,sleep={sleep}"])
     esp_limit = f",throttling.bps-read={int(esp_read_bps)}" if esp_read_bps else ""
     esp_ro = ",readonly=on" if esp_readonly else ""
+    machine = "q35,kernel-irqchip=split" if split_irqchip and "-enable-kvm" in accel else "q35"
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", str(memory_mib), "-smp", str(cpus),
+        "qemu-system-x86_64", "-machine", machine, *accel, "-m", str(memory_mib), "-smp", str(cpus),
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}{esp_ro}",

@@ -36,7 +36,7 @@ const MAX_LIVE_TABLE_PAGES: usize = 4096;
 struct NptPage([u64; 512]);
 
 #[inline]
-unsafe fn zero_page_2m(hpa: u64) {
+pub(crate) unsafe fn zero_page_2m(hpa: u64) {
     #[cfg(not(test))]
     unsafe {
         crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
@@ -134,6 +134,29 @@ impl DemandRamBitmap {
             }
         }
         true
+    }
+
+    /// Returns `true` when any 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` has its bit set.
+    /// Out-of-RAM GPAs return `false`.
+    #[inline]
+    pub fn any_in_range_mapped(&self, gpa: u64, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(start_off) = self.ram.gpa_to_offset(gpa, len) else {
+            return false;
+        };
+        let first = start_off >> 21;
+        let last = (start_off + len - 1) >> 21;
+        for chunk in first..=last {
+            if chunk < self.chunk_count {
+                let word = self.bits[chunk >> 6].load(Ordering::Acquire);
+                if (word & (1u64 << (chunk & 63))) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -371,6 +394,11 @@ impl NptTable {
         self.demand.clone()
     }
 
+    /// Returns the lock-free CoW read-only snapshot bitmap if this NPT is a CoW snapshot fork.
+    pub fn cow_bitmap(&self) -> Option<Arc<DemandRamBitmap>> {
+        self.cow_shared.clone()
+    }
+
     /// Number of 2 MiB guest RAM chunks lazily zeroed and mapped after boot.
     pub fn demand_fault_count(&self) -> u64 {
         self.demand_faults
@@ -386,9 +414,25 @@ impl NptTable {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
             return false;
         };
+        let chunk_idx = off >> 21;
         self.cow_shared
             .as_ref()
-            .is_some_and(|bm| bm.is_chunk_mapped(off >> 21))
+            .is_some_and(|bm| chunk_idx < bm.chunk_count && bm.is_chunk_mapped(chunk_idx))
+    }
+
+    /// Returns the immutable source snapshot HPA for a CoW chunk so an SMP vCPU can allocate
+    /// and copy the 2 MiB private frame outside `NptTable`'s lock.
+    pub fn cow_source_hpa(&self, gpa: u64) -> Option<u64> {
+        let off = self.ram.gpa_to_offset(gpa, 1)?;
+        let chunk_idx = off >> 21;
+        if !self
+            .cow_shared
+            .as_ref()
+            .is_some_and(|bm| chunk_idx < bm.chunk_count && bm.is_chunk_mapped(chunk_idx))
+        {
+            return None;
+        }
+        self.mem_table.chunk_hpa(chunk_idx)
     }
 
     /// Returns all currently mapped `(chunk_idx, gpa, hpa)` 2 MiB guest RAM chunks.
@@ -423,13 +467,13 @@ impl NptTable {
         self.ram.total_bytes() as usize
     }
 
-    /// Breaks Copy-on-Write for the 2 MiB chunk containing `gpa`: allocates a private 2 MiB frame
-    /// via `alloc_frame`, copies the immutable snapshot bytes, updates `GuestMemTable` + the 2 MiB
-    /// NPT leaf to writable, clears the CoW bit, fences, and calls `flush_tlb` (Flush-by-ASID).
-    pub fn fault_cow_write_with(
+    /// Installs an already-copied private 2 MiB frame `dst_hpa` for the CoW chunk containing
+    /// `gpa`. Returns `Ok(true)` when this caller won the CoW transition, or `Ok(false)` when
+    /// another vCPU already upgraded or reclaimed the chunk (caller must free `dst_hpa`).
+    pub fn commit_cow_frame(
         &mut self,
         gpa: u64,
-        alloc_frame: impl FnOnce() -> Option<u64>,
+        dst_hpa: u64,
         mut flush_tlb: impl FnMut(),
     ) -> Result<bool, String> {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
@@ -439,14 +483,41 @@ impl NptTable {
         if !self
             .cow_shared
             .as_ref()
-            .is_some_and(|bm| bm.is_chunk_mapped(chunk_idx))
+            .is_some_and(|bm| chunk_idx < bm.chunk_count && bm.is_chunk_mapped(chunk_idx))
         {
             return Ok(false);
         }
-        let src_hpa = self
-            .mem_table
-            .chunk_hpa(chunk_idx)
-            .ok_or_else(|| String::from("missing immutable snapshot HPA for CoW chunk"))?;
+        if !dst_hpa.is_multiple_of(PAGE_2M) {
+            return Err(format!("CoW private frame {dst_hpa:#x} is not 2 MiB aligned"));
+        }
+        let chunk_gpa = gpa & !(PAGE_2M - 1);
+        let rw_entry = (dst_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+        let mut pool = Vec::new();
+        self.install_2m_leaf(chunk_gpa, rw_entry, &mut pool)?;
+        self.mem_table.set_chunk_hpa(chunk_idx, dst_hpa);
+        // Publish copied bytes, GuestMemTable HPA, and writable leaf before clearing CoW bit.
+        fence(Ordering::SeqCst);
+        if let Some(ref cbm) = self.cow_shared {
+            cbm.clear_chunk_mapped(chunk_idx);
+        }
+        fence(Ordering::SeqCst);
+        flush_tlb();
+        self.cow_faults = self.cow_faults.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Breaks Copy-on-Write for the 2 MiB chunk containing `gpa`: allocates a private 2 MiB frame
+    /// via `alloc_frame`, copies the immutable snapshot bytes, updates `GuestMemTable` + the 2 MiB
+    /// NPT leaf to writable, clears the CoW bit, fences, and calls `flush_tlb` (Flush-by-ASID).
+    pub fn fault_cow_write_with(
+        &mut self,
+        gpa: u64,
+        alloc_frame: impl FnOnce() -> Option<u64>,
+        flush_tlb: impl FnMut(),
+    ) -> Result<bool, String> {
+        let Some(src_hpa) = self.cow_source_hpa(gpa) else {
+            return Ok(false);
+        };
         let dst_hpa = alloc_frame()
             .ok_or_else(|| String::from("out of physical 2 MiB frames for CoW write fault"))?;
         if !dst_hpa.is_multiple_of(PAGE_2M) {
@@ -459,18 +530,7 @@ impl NptTable {
                 PAGE_2M as usize,
             );
         }
-        self.mem_table.set_chunk_hpa(chunk_idx, dst_hpa);
-        let chunk_gpa = gpa & !(PAGE_2M - 1);
-        let rw_entry = (dst_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-        let mut pool = Vec::new();
-        self.install_2m_leaf(chunk_gpa, rw_entry, &mut pool)?;
-        if let Some(ref cbm) = self.cow_shared {
-            cbm.clear_chunk_mapped(chunk_idx);
-        }
-        fence(Ordering::SeqCst);
-        flush_tlb();
-        self.cow_faults = self.cow_faults.saturating_add(1);
-        Ok(true)
+        self.commit_cow_frame(gpa, dst_hpa, flush_tlb)
     }
 
     /// Reclaims one 2 MiB demand-paged guest RAM chunk (e.g. reported free by `virtio-balloon`):
@@ -505,10 +565,13 @@ impl NptTable {
         if let Some(ref bitmap) = self.demand {
             bitmap.clear_chunk_mapped(chunk_idx);
         }
+        // Order demand clear before CoW clear so lock-free readers checking CoW then demand
+        // never observe `(cow=0, demand=1)` across a concurrent balloon reclaim.
+        fence(Ordering::SeqCst);
         let was_cow = self
             .cow_shared
             .as_ref()
-            .is_some_and(|cbm| cbm.is_chunk_mapped(chunk_idx));
+            .is_some_and(|cbm| chunk_idx < cbm.chunk_count && cbm.is_chunk_mapped(chunk_idx));
         if was_cow && let Some(ref cbm) = self.cow_shared {
             cbm.clear_chunk_mapped(chunk_idx);
         }
@@ -521,6 +584,38 @@ impl NptTable {
         flush_tlb();
         // Never recycle an immutable shared snapshot frame into FramePool on balloon reclaim!
         (!was_cow && hpa != 0).then_some(hpa)
+    }
+
+    /// Installs an already-zeroed private sparse 2 MiB frame `chunk_hpa` for the unmapped
+    /// demand-RAM chunk containing `gpa`. Returns `Ok(true)` if installed, or `Ok(false)` if
+    /// another vCPU already populated the chunk (caller must free `chunk_hpa`).
+    pub fn commit_demand_frame(&mut self, gpa: u64, chunk_hpa: u64) -> Result<bool, String> {
+        let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
+            return Ok(false);
+        };
+        let chunk_idx = off >> 21;
+        match self.demand.as_ref() {
+            None => return Ok(false),
+            Some(bitmap) if bitmap.is_chunk_mapped(chunk_idx) => return Ok(false),
+            Some(_) => {}
+        }
+        if !self.mem_table.is_sparse() {
+            return Err(String::from("commit_demand_frame requires sparse GuestMemTable"));
+        }
+        if !chunk_hpa.is_multiple_of(PAGE_2M) {
+            return Err(format!("sparse guest frame {chunk_hpa:#x} is not 2 MiB aligned"));
+        }
+        let chunk_gpa = gpa & !(PAGE_2M - 1);
+        let entry = (chunk_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+        let mut pool = Vec::new();
+        self.install_2m_leaf(chunk_gpa, entry, &mut pool)?;
+        self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
+        fence(Ordering::SeqCst);
+        if let Some(ref bitmap) = self.demand {
+            bitmap.mark_chunk_mapped(chunk_idx);
+        }
+        self.demand_faults = self.demand_faults.saturating_add(1);
+        Ok(true)
     }
 
     /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`, calling `alloc_frame`

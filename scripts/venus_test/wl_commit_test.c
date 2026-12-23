@@ -566,7 +566,7 @@ static void check_v2_late_key_release(struct surface_state *first, struct surfac
     assert(!srv.focused_surface);
 }
 
-static void check_v2_button_release(struct surface_state *s) {
+static void check_v2_button_release(struct surface_state *s, struct surface_state *other) {
     struct seat_resource pointer = {.res = wl_resource_create(client, &wl_pointer_interface, 1, 0)};
     assert(pointer.res);
     wl_list_insert(&srv.pointers, &pointer.link);
@@ -597,6 +597,19 @@ static void check_v2_button_release(struct surface_state *s) {
     wl_client_flush(client);
     uint32_t extra;
     assert(recv(wire, &extra, sizeof(extra), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+
+    // A delayed release must not end the next window's drag or move its pointer.
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), other->local_win_id, other->host_token, 1000, 0);
+    wm_v2_dispatch_event(&srv, button | 1, other->local_win_id, other->host_token, 1000, 0);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, button, s->local_win_id, s->host_token, 1000, 0);
+    wl_client_flush(client);
+    assert(srv.pointer_surface == other && srv.pressed_buttons == 1);
+    assert(recv(wire, &extra, sizeof(extra), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    wm_v2_dispatch_event(&srv, button, other->local_win_id, other->host_token, 1000, 0);
+    assert(!srv.pressed_buttons);
+    wm_v2_dispatch_event(&srv, focus, other->local_win_id, other->host_token, 1000, 0);
+    drain_wire();
     wl_list_remove(&pointer.link);
     wl_resource_destroy(pointer.res);
 }
@@ -622,7 +635,7 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     assert(wm_v2_ensure_mapped(owner));
     assert(wm_v2_ensure_mapped(sibling));
     check_v2_late_key_release(owner, sibling);
-    check_v2_button_release(owner);
+    check_v2_button_release(owner, sibling);
 
     // Link modal to owner via xdg_toplevel.set_parent + xdg_dialog_v1.set_modal before map.
     toplevel_set_parent(client, modal->xdg_toplevel, owner->xdg_toplevel);

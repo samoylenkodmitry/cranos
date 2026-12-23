@@ -196,16 +196,18 @@ class Links:
         self.wait(f"the end of {program}", lambda: not self.of(program))
         self.wait(f"kept memory of {program}", lambda: self.kept(name))
 
-    def leave(self, program, host):
-        """End a program with the key Q. Return the lines that it wrote."""
-        start = len(self.text())
-        self.focus(host)
-        self.key("q")
-        self.wait(f"the end of {program}", lambda: not self.of(program))
-        return start
+    def leave(self, program):
+        """End each window of a program with the key Q."""
+        # The first program of a session ends the other ones.
+        while shown := self.of(program):
+            host = max(shown)
+            self.focus(host)
+            self.key("q")
+            self.wait(f"the end of a window of {program}", lambda: host not in self.of(program))
+            time.sleep(1)
 
 
-def kept_memory(run, letters, old):
+def kept_memory(run, letters):
     """A closed program comes back from its kept memory and has to open a file."""
     d = run.d
     run.keep("Letters", "desktop/letters", list(letters)[0])
@@ -216,6 +218,8 @@ def kept_memory(run, letters, old):
     print("PASS a program from kept memory opened a file", flush=True)
 
     # The older image has no handler for one more file. The person must read that.
+    run.open_file("older/webview")
+    old = run.shows("Older reader", 1)
     run.keep("Older reader", "older/webview", list(old)[0])
     run.open_file("older/webview")
     old = run.shows("Older reader", 1)
@@ -304,9 +308,7 @@ def current(run):
     assert len({w["session_surface"] for w in old.values()}) == 2, old
     d.screen("older-image")
     print("PASS an older image got a page for each link", flush=True)
-    run.focus(max(old))
-    run.key("q")
-    old = run.shows("Older reader", 1)
+    run.leave("Older reader")
 
     # A file goes to a program that runs. The program has no network and no question.
     for number in (1, 2):
@@ -314,16 +316,10 @@ def current(run):
         letters = run.shows("Letters", number)
     assert len({w["session_surface"] for w in letters.values()}) == 1, letters
     print("PASS a running program got a second file", flush=True)
-    kept_memory(run, letters, old)
+    kept_memory(run, letters)
 
     for program in ("Letters", "Older reader", "Reader", "Sender"):
-        # The first program of a session ends the other ones.
-        while shown := run.of(program):
-            host = max(shown)
-            run.focus(host)
-            run.key("q")
-            run.wait(f"the end of a window of {program}", lambda: host not in run.of(program))
-            time.sleep(1)
+        run.leave(program)
     run.wait("the output of the sender", lambda: "SENT 8 code" in run.text(), 30)
     log = run.text()
     got = re.findall(r"GOT again=(\d) link=(\S*) file=(\S*)", log)
@@ -351,7 +347,7 @@ def old_desktop(run):
     run.key("2")
     run.quiet("a desktop without links", 3)
     assert run.clipboard() == before, run.clipboard()
-    run.leave("Sender", sender)
+    run.leave("Sender")
     run.wait("the output of the sender", lambda: "SENT 2 code 4" in run.text(), 30)
     assert "this desktop cannot open links" in run.text(), run.text()[-3000:]
     print("PASS an old desktop refused the link and kept the guest", flush=True)

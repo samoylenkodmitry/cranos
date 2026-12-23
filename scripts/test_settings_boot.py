@@ -48,7 +48,8 @@ def exercise(port, capture):
         wait(lambda: PAGES[name] in labels(), f"no page {name}: {labels()}")
 
     def seen(tag):
-        return next(((c["x"], c["y"]) for c in d.controls(tag=tag) if c["reachable"]), None)
+        # The edge of the window takes a click on a control that shows only a few pixels.
+        return next(((c["x"], c["y"]) for c in d.controls(tag=tag) if c["reachable"] and c["h"] >= 16), None)
 
     def press(tag):
         """Scroll the page to the control, also upwards, and click it."""

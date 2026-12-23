@@ -1247,3 +1247,48 @@ fn transactional_resize_alloc_failure_preserves_old_backing_and_repaints_on_retr
     assert_eq!(pool.live_bytes(), fp_new.pitch_size);
     assert_eq!(pool.pending_retire_count(), 0);
 }
+
+#[test]
+fn a_shadow_layer_changes_its_strength_without_an_upload() {
+    let mut scene = CompositorScene::new(320, 200);
+    let (shadow, window) = (HostWindowId(1 << 62), HostWindowId(7));
+    for (id, rect, translucent, opacity) in [
+        (shadow, PixelRect::new(20, 20, 140, 120), true, 78),
+        (window, PixelRect::new(40, 40, 100, 80), false, 255),
+    ] {
+        assert!(scene.map_window(WindowMapSpec {
+            id,
+            run_id: RunId(id.0),
+            menu_owner: None,
+            provider: WindowProvider::Native { node_id: id.0 },
+            title: String::new(),
+            dst_x: rect.x as i32,
+            dst_y: rect.y as i32,
+            width: rect.width,
+            height: rect.height,
+            translucent,
+            opacity,
+            backdrop_blur_radius: 0,
+        }));
+    }
+    // Each of the three slots draws the first picture once.
+    for _ in 0..SWAPCHAIN_SLOTS {
+        if let Some((sub, layers)) = scene.begin_frame() {
+            for layer in layers.iter().filter(|l| l.needs_upload) {
+                assert!(scene.mark_layer_uploaded(layer.window_id, layer.backing_gen, layer.content_rev));
+            }
+            assert!(scene.mark_queued(sub));
+            let _ = scene.on_gpu_fence_complete(sub.gpu_fence);
+            assert!(scene.commit_present(sub, true));
+        }
+    }
+    assert!(!scene.set_opacity(shadow, 78));
+    assert!(scene.set_opacity(shadow, 142));
+    let (sub, layers) = scene.begin_frame().unwrap();
+    assert_eq!(sub.damage, PixelRect::new(20, 20, 140, 120));
+    assert!(layers.iter().all(|l| !l.needs_upload));
+    assert_eq!(layers.iter().map(|l| (l.window_id, l.opacity)).collect::<Vec<_>>(), [
+        (shadow, 142),
+        (window, 255)
+    ]);
+}

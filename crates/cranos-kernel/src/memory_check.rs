@@ -303,7 +303,7 @@ pub fn again() {
 }
 
 pub fn report() -> Report {
-    PROGRESS.lock().as_ref().map(Progress::report).unwrap_or_default()
+    PROGRESS.lock().as_ref().map_or_else(|| Report { runs: true, ..Report::default() }, Progress::report)
 }
 
 /// Shows the notice at the first find and new numbers on an open Diagnostics page.

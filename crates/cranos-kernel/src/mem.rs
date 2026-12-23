@@ -338,12 +338,18 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
 
     // Keep low 2 MiB untouched for legacy/AP trampoline/ACPI tables.
     const MIN_HEAP_ADDR: u64 = 2 * 1024 * 1024;
+    const SMALL: usize = 64 * 1024;
+    // A small piece between two bad pages joins its neighbors below.
+    let least = if regions.iter().any(|r| r.note == bad_memory::NOTE) { 0 } else { SMALL };
     for r in regions {
         if r.kind != MemoryKind::Usable {
             continue;
         }
-        let start = r.start.max(MIN_HEAP_ADDR);
-        inner.add_region(start as usize, r.start.saturating_add(r.len) as usize);
+        let start = r.start.max(MIN_HEAP_ADDR) as usize;
+        let end = r.start.saturating_add(r.len) as usize;
+        if end > start + least {
+            inner.add_region(start, end);
+        }
     }
 
     let mut held = HELD.lock();
@@ -364,7 +370,7 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
     // Small pieces are not worth a region.
     let mut kept = 0;
     for i in 0..inner.region_count {
-        if inner.regions[i].end - inner.regions[i].cur > 64 * 1024 {
+        if inner.regions[i].end - inner.regions[i].cur >= SMALL {
             inner.regions.swap(kept, i);
             kept += 1;
         }

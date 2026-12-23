@@ -72,6 +72,10 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         ], check=True)
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "xkbcomp_cache.c", "-o", prebuilt / "xkbcomp_cache",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
             HERE / "cranos_zygote.c", "-ldl", "-o", prebuilt / "cranos_zygote",
         ], check=True)
         subprocess.run([

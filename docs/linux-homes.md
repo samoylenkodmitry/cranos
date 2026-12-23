@@ -1,12 +1,12 @@
 # Linux application homes
 
-A trusted catalog entry can grant one writable block volume to an installed guest. The launcher shows **Saved** and **Temporary** for that entry. A saved launch mounts the volume under a root-only directory. The guest sees its files at `/tmp/home`. A temporary launch receives a fresh directory without the disk. An entry without a grant keeps its original temporary behavior.
+A trusted catalog entry can grant one writable block volume to an installed guest. The Containers window shows **Open Saved** and **Open Temporary** for that entry. A saved launch mounts the volume under a root-only directory. The guest sees its files at `/tmp/home`. A temporary launch receives a fresh directory without the disk. An entry without a grant keeps its original temporary behavior.
 
 The guest reads UTC from the host before it mounts a saved home. This works without a web grant. Linux uses the host TSC rate for elapsed time. Each cooperative Linux guest programs channel zero of its own interval timer. CranOS measures the deadline in host TSC cycles. A device interrupt can wake an idle guest before the timer expires. A timer interrupt remains pending until the guest can accept it. The scheduler combines missed periodic ticks into one interrupt after a pause. This lets applications commit delayed writes while the desktop receives no input.
 
 A group shares one guest account. The group needs its own volume. The individual launch entries keep their own grants. Every group member can read and change the shared home. The launcher rejects a missing or ambiguous volume.
 
-The [dual GPU build](windows.md#one-image-with-two-gpu-modes) accepts one `--home "steam=$STEAM_ID"` binding. The builder adds the same volume ID to both Steam entries. A saved launch in either mode reserves the volume. The other entry then offers only **Temporary**. Closing the saved session releases the volume for either mode. A different program or image needs a separate volume ID.
+The [dual GPU build](windows.md#one-image-with-two-gpu-modes) accepts one `--home "steam=$STEAM_ID"` binding. The builder adds the same volume ID to both Steam entries. A saved launch in either mode reserves the volume. The other entry then offers only **Open Temporary**. Closing the saved session releases the volume for either mode. A different program or image needs a separate volume ID.
 
 Closing the CranOS window cancels the VM. A saved home retains writes already committed to disk. A process can lose buffered changes on cancellation or power loss. Exit the application inside Linux before closing its guest when the latest changes matter. The system disk and the temporary compiler workspace never become part of the home.
 

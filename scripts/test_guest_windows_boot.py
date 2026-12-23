@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
-from linux_guest import start_entry, wait_released
+from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
 from test_dock_boot import USUAL, Dock
 from test_dock_boot import wait as wait_until
@@ -470,12 +470,27 @@ def shared_guest(d):
     dock.menu(names()["Timer"])
     dock.choose("item:quit")
     wait_until(lambda: list(names()) == ["Backup"] and running() == ["backup"], names)
-    dock.menu(names()["Backup"])
-    dock.choose("item:quit")
-    wait_until(lambda: not names(), names)
+    print("PASS two programs in one guest have an own icon each", flush=True)
+
+    # A person closes both guests of the common window. Backup ignores the request to end, so its
+    # guest needs four seconds. It stays away, also when the other guest has ended.
+    group = d.get("/vm/window")["surface_id"]
+    start_entry(d, 5)
+    wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
+    for left, name in ((["Alarm"], "Backup"), ([], "Alarm")):
+        dock.menu(names()[name])
+        dock.choose("item:quit")
+        wait_until(lambda: list(names()) == left, names)
+    seen, end = [], time.monotonic() + 20
+    while sessions := surfaces(d.get("/vm/window")):
+        seen += [sessions] if sessions not in seen else []
+        guest = next(w for w in d.get("/desktop")["windows"] if w["app"] == "guest")
+        assert not guest["open"] and not names(), (sessions, guest, names())
+        assert time.monotonic() < end, sessions
+    assert seen[-1] == {group}, f"the guest of Backup {group} did not end last: {seen}"
     wait_released(d)
     d.post("/config", {"dock": USUAL})
-    print("PASS two programs in one guest have an own icon each", flush=True)
+    print("PASS two closed guests stay away until their end", flush=True)
 
 
 def exercise(client, log_path, capture):
@@ -757,9 +772,9 @@ def main():
         for name, arguments in (("left", "own"), ("right", "")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(SHARED.replace("{arguments}", arguments))
-        for name in ("timer", "backup"):
+        for name, trap in (("timer", ""), ("alarm", ""), ("backup", "trap '' TERM\n")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text("#!/bin/bash\nexec sleep 1000\n")
+            script.write_text(f"#!/bin/bash\n{trap}exec sleep 1000\n")
         for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)
@@ -774,7 +789,8 @@ def main():
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n"
-                       "desktop left+share=pair Left\ndesktop right+share=pair Right\n")
+                       "desktop left+share=pair Left\ndesktop right+share=pair Right\n"
+                       "desktop alarm Alarm\n")
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))

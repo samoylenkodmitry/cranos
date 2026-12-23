@@ -376,6 +376,8 @@ struct Window {
     size: (u32, u32),
     viewport: (u32, u32),
     opening: bool,
+    /// A person closed the guest. It is behind all others until its end, or until it is brought back.
+    leaves: bool,
     origin: Option<(u32, u32)>,
     focused: bool,
     modifiers: [bool; 3],
@@ -891,7 +893,6 @@ pub struct CommonGuest {
 /// person closes it. It can need seconds for its end.
 pub fn common_guests() -> Vec<CommonGuest> {
     let recovery = crate::win_agent_host::recovery_desktop_binding();
-    let ending = ending_surfaces();
     let catalog = catalog();
     let guests: Vec<_> = {
         let slot = windows();
@@ -899,7 +900,7 @@ pub fn common_guests() -> Vec<CommonGuest> {
         slot.items
             .iter()
             .filter(|w| w.v2.windows().is_empty() || recovery == Some(w.channel.id))
-            .filter(|w| !ending.contains(&w.channel.id.surface))
+            .filter(|w| !w.leaves)
             .map(|w| CommonGuest {
                 binding: w.channel.id,
                 launch: None,
@@ -2408,6 +2409,17 @@ impl Windows {
             w.focus(false, cpu::now_nanos());
         }
     }
+
+    /// Shows this guest in the common window, also after a close.
+    fn bring_to_front(&mut self, at: usize) {
+        self.blur();
+        let mut next = self.items.remove(at);
+        next.leaves = false;
+        next.opening = true;
+        next.drawn = 0;
+        self.items.push(next);
+        self.menu = false;
+    }
 }
 
 /// A zero target toggles the session picker. A stale action cannot switch
@@ -2426,12 +2438,7 @@ pub fn select(from: u64, to: u64) -> bool {
         }
     } else {
         let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == to) else { return false };
-        slots.blur();
-        let mut next = slots.items.remove(i);
-        next.opening = true;
-        next.drawn = 0;
-        slots.items.push(next);
-        slots.menu = false;
+        slots.bring_to_front(i);
     }
     true
 }
@@ -2440,18 +2447,14 @@ pub fn has_apps() -> bool {
     windows().items.last().is_some_and(Window::is_app_window)
 }
 
-/// Brings an existing live guest surface (e.g. a shared Zygote group host) to the foreground.
+/// Brings an existing live guest surface (e.g. a shared Zygote group host) to the foreground, also
+/// one that a person closed.
 pub fn focus_surface(target_surface: u64) -> bool {
     let mut slots = windows();
     let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == target_surface) else {
         return false;
     };
-    slots.blur();
-    let mut next = slots.items.remove(i);
-    next.opening = true;
-    next.drawn = 0;
-    slots.items.push(next);
-    slots.menu = false;
+    slots.bring_to_front(i);
     true
 }
 
@@ -2514,14 +2517,11 @@ pub fn focus_live_surface(binding: Binding) -> bool {
     };
     let last = slot.items.len() - 1;
     if i != last {
-        slot.blur();
-        let mut next = slot.items.remove(i);
-        next.opening = true;
-        next.drawn = 0;
-        slot.items.push(next);
+        slot.bring_to_front(i);
     } else {
         let was_menu = slot.menu;
         if let Some(w) = slot.items.last_mut() {
+            w.leaves = false;
             w.opening = true;
             if was_menu {
                 w.drawn = 0;
@@ -2761,6 +2761,7 @@ impl Lease {
             size: (0, 0),
             viewport: (0, 0),
             opening: true,
+            leaves: false,
             origin,
             focused: false,
             modifiers: [false; 3],
@@ -2837,7 +2838,8 @@ impl Drop for Lease {
         let mut slots = windows();
         let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else { return };
         slots.items.remove(i);
-        if i == slots.items.len() {
+        // A guest that a person closed does not come back when the last other one ends.
+        if i == slots.items.len() && !slots.items.last().is_some_and(|next| next.leaves) {
             slots.menu = false;
             if let Some(next) = slots.items.last_mut() { next.opening = true; }
         }
@@ -2874,9 +2876,13 @@ fn close_after(id: Binding, app: bool, wait_ns: u64) {
 /// Force-closes any guest that did not end by its deadline: an app without its
 /// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
+    let cannot_save = crate::home_mark::poll(now_ns);
     let mut expired = Vec::new();
     {
         let mut q = PENDING_CLOSES.lock();
+        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
+            entry.3 = now_ns;
+        }
         let mut i = 0;
         while i < q.len() {
             let (surface, instance, app, deadline) = q[i];
@@ -2910,19 +2916,13 @@ pub fn close(surface: u64) {
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
-            && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
-                || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
+            && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000);
+            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
         } else {
             crate::tools::close_guest(id.instance, app);
         }
     }
-}
-
-/// Guests that a person closed and that have not ended.
-fn ending_surfaces() -> Vec<u64> {
-    PENDING_CLOSES.lock().iter().map(|pending| pending.0).collect()
 }
 
 /// Closes a guest and shows the next one in the common window of the guests. Returns `false` when
@@ -2930,21 +2930,25 @@ fn ending_surfaces() -> Vec<u64> {
 /// first.
 pub fn close_and_show_next(surface: u64) -> bool {
     close(surface);
-    let mut ending = ending_surfaces();
-    ending.push(surface);
     let mut slot = windows();
-    if slot.menu || slot.items.last().is_some_and(|w| w.channel.id.surface != surface) {
+    let Some(at) = slot.items.iter().position(|w| w.channel.id.surface == surface) else {
+        return slot.menu || slot.items.iter().any(|w| !w.leaves);
+    };
+    let shown = at + 1 == slot.items.len() && !slot.menu;
+    if shown {
+        slot.blur();
+    }
+    let mut closed = slot.items.remove(at);
+    closed.leaves = true;
+    slot.items.insert(0, closed);
+    if !shown {
         return true;
     }
-    let Some(next) = slot.items.iter().rposition(|w| !ending.contains(&w.channel.id.surface)) else {
+    let Some(next) = slot.items.last_mut().filter(|w| !w.leaves) else {
         return false;
     };
-    slot.blur();
-    let mut next = slot.items.remove(next);
     next.opening = true;
     next.drawn = 0;
-    slot.items.push(next);
-    slot.menu = false;
     true
 }
 
@@ -3412,6 +3416,9 @@ pub fn sync(
     w.last_tick = now;
     let mut changed = w.opening || closed.is_some() || recovery_changed;
     let d = &mut s.desktop;
+    if closed.is_some() && w.leaves && !menu {
+        d.close(AppId::Guest);
+    }
     if w.opening {
         if !fg_uses_v2 {
             d.open_or_focus(AppId::Guest);

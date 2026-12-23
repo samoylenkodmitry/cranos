@@ -4,7 +4,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
@@ -34,10 +34,21 @@ struct GroupSlot {
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static GROUPS: SpinMutex<Vec<GroupSlot>> = SpinMutex::new(Vec::new());
 static NOTICE: SpinMutex<Option<String>> = SpinMutex::new(None);
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once after a program started or ended in a group. The dock shows each of them.
+pub fn take_change() -> bool {
+    CHANGED.swap(false, Ordering::Relaxed)
+}
 
 /// Returns and clears the message about an application that did not start in its group.
 pub fn take_notice() -> Option<String> {
     NOTICE.lock().take()
+}
+
+/// The desktop shows this text once.
+pub(crate) fn set_notice(text: String) {
+    *NOTICE.lock() = Some(text);
 }
 
 /// RAII guard unregistering a shared Zygote host VM when its VM exits.
@@ -186,6 +197,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     }
     let _ = slot.table.apply_event(&event);
     drop(guard);
+    CHANGED.store(true, Ordering::Relaxed);
     match event {
         ZygoteEvent::Spawned {
             app_id,

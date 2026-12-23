@@ -152,22 +152,8 @@ jobs:
         if: steps.apps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
         run: |
           git diff --exit-code -- Cargo.lock
-          python3 - "$RUNNER_TEMP/offline-target" <<'PY'
-          from pathlib import Path
-          import shutil
-          import sys
-          import tomllib
-
-          target = Path(sys.argv[1])
-          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-          local = {p["name"] for p in packages if "source" not in p}
-          local.discard("web-time")
-          for build in (target / "release/build", target / "x86_64-unknown-cranos/release/build"):
-              for name in sorted(local):
-                  entry = build / name
-                  if entry.is_dir():
-                      shutil.rmtree(entry)
-          PY
+          python3 .github/scripts/trim-cache.py "$RUNNER_TEMP/offline-target/release/build" \
+            "$RUNNER_TEMP/offline-target/x86_64-unknown-cranos/release/build"
       - name: Keep offline build dependencies
         if: steps.apps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -269,19 +255,7 @@ jobs:
         if: steps.deps.outputs.cache-hit != 'true'
         run: |
           git diff --exit-code -- Cargo.lock
-          python3 - <<'PY'
-          from pathlib import Path
-          import tomllib
-
-          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-          local = {p["name"] for p in packages if "source" not in p}
-          local.discard("web-time")
-          for build in (Path("target/release/build"), Path("target/x86_64-cranos/release/build")):
-              for name in sorted(local):
-                  entry = build / name
-                  if entry.is_dir():
-                      entry.rename(build.parent / ("local-" + name))
-          PY
+          python3 .github/scripts/trim-cache.py target/release/build target/x86_64-cranos/release/build
 
   host:
     runs-on: ubuntu-latest
@@ -290,18 +264,44 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-pc-windows-gnu
+      - name: Install the latest nightly for the host tests
+        id: toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-pc-windows-gnu
+          echo "compiler=$(rustc +nightly -vV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml
       - run: cargo +nightly test --locked --manifest-path tools/cranos-win-agent/Cargo.toml
       - run: cargo +nightly check --locked --target x86_64-pc-windows-gnu --all-targets --manifest-path tools/cranos-win-agent/Cargo.toml
-      # Main keeps the workspace optimization level. Release builds use a separate job.
+      - name: Reuse the host test dependencies from main
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: host-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.compiler }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**') }}
+          path: ${{ runner.temp }}/host-tests/debug/build
       - name: Test the host crates
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/host-tests
+          CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
+          CARGO_BUILD_FINGERPRINT: content
+          CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
         run: |
+          crates=(cranos-runtime cranos-window cranos-shell cranos-boot-info)
+          args=()
+          for crate in "${crates[@]}"; do
+            args+=(-p "$crate")
+          done
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            export CARGO_PROFILE_TEST_OPT_LEVEL=0
+            if [[ "$CACHE_HIT" == true ]]; then
+              # Keep the dependency profile from main. Only the local crates need a build.
+              for crate in "${crates[@]}"; do
+                args+=(--config "profile.test.package.$crate.opt-level=0")
+              done
+            else
+              export CARGO_PROFILE_TEST_OPT_LEVEL=0
+            fi
           fi
-          cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info
+          cargo +nightly test --locked "${args[@]}"
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
         run: |
@@ -455,6 +455,17 @@ jobs:
           python3 scripts/linux_app/test_pkgbuilder.py
           python3 scripts/linux_app/test_aur.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
+      - name: Keep workspace crates out of the host dependency cache
+        if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          git diff --exit-code -- Cargo.lock
+          python3 .github/scripts/trim-cache.py "$RUNNER_TEMP/host-tests/debug/build"
+      - name: Save host test dependencies for subsequent runs
+        if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/host-tests/debug/build
 
   boot:
     needs: [plan, kernel, offline-sources]

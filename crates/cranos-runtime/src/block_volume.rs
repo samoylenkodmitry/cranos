@@ -248,16 +248,6 @@ impl ExtentMap {
 
     /// Translates guest byte range `[offset, offset + len)` (sector-aligned within `[0, self.len)`)
     /// into one or more `(phys_byte_start, chunk_len)` slices inside verified physical extents.
-    pub fn physical_bounds(&self) -> Option<(u64, u64)> {
-        let mut min_start = u64::MAX;
-        let mut max_end = 0u64;
-        for ext in &self.extents {
-            min_start = min_start.min(ext.phys_start);
-            max_end = max_end.max(ext.phys_start.saturating_add(ext.len));
-        }
-        (min_start < max_end).then_some((min_start, max_end - min_start))
-    }
-
     pub fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
         let mut rel = translate(self.len, offset, len)?;
         if len == 0 {

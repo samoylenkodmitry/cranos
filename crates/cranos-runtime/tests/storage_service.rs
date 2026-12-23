@@ -1,6 +1,8 @@
+use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::storage_service::{
-    FsKind, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE,
-    StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe,
+    CLAIMED_WRITE, FileMap, FsKind, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
+    STORAGE_PART_MMIO_STRIDE, StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled,
+    parts_from_bytes, parts_to_bytes,
 };
 
 fn make_part(vol: &str, disk: usize, start: u64, len: u64, fs: FsKind, is_esp: bool) -> PartitionDesc {
@@ -129,4 +131,176 @@ fn enforces_single_owner_exclusivity_bounds_and_clean_handback() {
         .snapshot()
         .iter()
         .any(|(d, o)| d.vol_name == "vol0" && *o == PartitionOwner::LegacyCranvol));
+}
+
+const GIB: u64 = 1 << 30;
+
+fn extents(parts: &[(u64, u64)]) -> Vec<PhysicalExtent> {
+    let mut log_start = 0;
+    parts
+        .iter()
+        .map(|&(phys_start, len)| {
+            log_start += len;
+            PhysicalExtent { log_start: log_start - len, phys_start, len }
+        })
+        .collect()
+}
+
+/// One ext4 partition with the store and a home in a file.
+fn shared_partition() -> (StorageLeaseTable, u64) {
+    let mut table = StorageLeaseTable::new();
+    assert!(table.register_partition(make_part("vol0", 0, GIB, 10 * GIB, FsKind::Ext4, false)));
+    assert!(table.register_partition(make_part("vol1", 0, 20 * GIB, GIB, FsKind::Ext4, false)));
+    // The parts of the store are not in the order of the disk.
+    let store = extents(&[(3 * GIB, 8192), (2 * GIB, 4096), (2 * GIB + 4096, 4096)]);
+    let id = table.claim_file(0, "/vol0/cranos/snapshots.img", store).unwrap();
+    (table, id)
+}
+
+#[test]
+fn the_service_gets_a_partition_with_a_claimed_file() {
+    let (mut table, id) = shared_partition();
+    let (generation, slots) = table.claim_partitions_for_service();
+    let serials: Vec<_> = slots.iter().map(|slot| slot.serial.as_str()).collect();
+    assert_eq!(serials, ["p0:vol0:ext4:rc", "p1:vol1:ext4:rw"]);
+    assert!(slots[0].rw);
+    let files = table.files_of_service();
+    assert_eq!(files.len(), 1);
+    assert_eq!((files[0].0.as_str(), files[0].1), ("/vol0/cranos/snapshots.img", 16384));
+    // The service counts from the start of the partition.
+    let expected: Vec<u8> = [2 * GIB, 8192, GIB, 4096, GIB + 4096, 4096].iter().flat_map(|n| n.to_le_bytes()).collect();
+    assert_eq!(files[0].2, expected);
+
+    // Another program can still use the partition without the service.
+    assert!(table.confirm_mounted(generation, "vol0", true));
+    assert_eq!(table.release_file(id).as_deref(), Some("/vol0/cranos/snapshots.img"));
+    assert_eq!(table.release_file(id), None);
+    assert!(table.files_of_service().is_empty());
+    let (_, slots) = table.claim_partitions_for_service();
+    assert!(slots.iter().all(|slot| slot.serial.ends_with(":rw")));
+}
+
+#[test]
+fn a_write_of_the_service_into_a_claimed_file_ends_its_writes() {
+    let write = |table: &mut StorageLeaseTable, generation, slot, at: u64, len| {
+        table.bounds_check_io(generation, slot, at - GIB, len, true)
+    };
+    // The last byte before a part, the first one and the last one of it, and a write around it.
+    for (at, len, refused) in [
+        (2 * GIB - 4096, 4096, false),
+        (2 * GIB - 4096, 8192, true),
+        (2 * GIB, 512, true),
+        (2 * GIB + 8192 - 512, 512, true),
+        (2 * GIB + 8192, 4096, false),
+        (3 * GIB - 4096, 4096, false),
+        (3 * GIB - 4096, 65536, true),
+        (3 * GIB + 8191, 1, true),
+        (3 * GIB + 8192, 4096, false),
+        (GIB, 4096, false),
+        (2 * GIB - 4096, 2 << 30, true),
+    ] {
+        let (mut table, _) = shared_partition();
+        let (generation, _) = table.claim_partitions_for_service();
+        // The repair of the journal writes before the end of the mount.
+        for mounted in [false, true] {
+            if mounted {
+                assert!(table.confirm_mounted(generation, "vol0", true));
+                assert!(table.confirm_mounted(generation, "vol1", true));
+            }
+            assert_eq!(table.bounds_check_io(generation, 0, at - GIB, len, false), Ok((0, at)));
+            let expected = if refused { Err(CLAIMED_WRITE) } else { Ok((0, at)) };
+            let first = write(&mut table, generation, 0, at, len);
+            if mounted && refused {
+                assert!(first.is_err());
+            } else {
+                assert_eq!(first, expected, "{at} {len}");
+            }
+        }
+        // After a fault the whole volume is read-only. The other volume is not.
+        assert_eq!(write(&mut table, generation, 0, GIB, 4096).is_err(), refused);
+        assert_eq!(table.bounds_check_io(generation, 1, 0, 4096, true), Ok((0, 20 * GIB)));
+        assert_eq!(table.bounds_check_io(generation, 0, at - GIB, len, false), Ok((0, at)));
+    }
+}
+
+#[test]
+fn two_claims_never_share_a_block() {
+    let (mut table, id) = shared_partition();
+    let used = Err("the file is already in use");
+    let unclear = Err("the file has no clear place on the disk");
+    for parts in [vec![(3 * GIB + 4096, 4096)], vec![(5 * GIB, 4096), (2 * GIB, 65536)], vec![(GIB, 5 * GIB)]] {
+        assert_eq!(table.claim_file(0, "/vol0/two.img", extents(&parts)), used);
+    }
+    assert_eq!(table.claim_file(0, "/vol0/cranos/snapshots.img", extents(&[(6 * GIB, 4096)])), used);
+    assert_eq!(table.claim_file(0, "/vol0/two.img", Vec::new()), unclear);
+    assert_eq!(table.claim_file(0, "/vol0/two.img", extents(&[(6 * GIB, 8192), (6 * GIB + 4096, 8192)])), unclear);
+    // The same place on another disk is another place.
+    assert!(table.claim_file(1, "/vol9/two.img", extents(&[(3 * GIB, 4096)])).is_ok());
+    assert!(table.claim_file(0, "/vol0/two.img", extents(&[(3 * GIB + 8192, 4096)])).is_ok());
+    assert!(table.release_file(id).is_some());
+    assert!(table.claim_file(0, "/vol0/three.img", extents(&[(3 * GIB, 8192)])).is_ok());
+
+    // A home on a raw partition, in both orders.
+    assert!(table.claim_legacy_range(0, 20 * GIB, GIB).is_ok());
+    assert_eq!(table.claim_file(0, "/vol1/four.img", extents(&[(20 * GIB, 4096)])), used);
+}
+
+#[test]
+fn the_owner_of_the_partition_tells_the_blocks() {
+    let (mut table, _) = shared_partition();
+    let map = |table: &StorageLeaseTable| table.file_map(0, GIB).map(|(part, map)| (part.vol_name, map));
+    let is = |map| Some((String::from("vol0"), map));
+    assert_eq!(map(&table), is(FileMap::Host));
+    assert_eq!(table.file_map(0, GIB + 4096), None);
+    assert_eq!(table.file_map(1, GIB), None);
+    let (first, _) = table.claim_partitions_for_service();
+    assert_eq!(map(&table), is(FileMap::Later));
+    assert!(table.confirm_mounted(first, "vol0", true));
+    assert_eq!(map(&table), is(FileMap::Service(first)));
+    table.begin_unmount(first);
+    assert_eq!(map(&table), is(FileMap::Later));
+    table.release_service_generation(first);
+    assert_eq!(map(&table), is(FileMap::Host));
+    let (second, _) = table.claim_partitions_for_service();
+    assert!(second != first && table.confirm_mounted(second, "vol0", false));
+    assert_eq!(map(&table), is(FileMap::ReadOnly));
+}
+
+#[test]
+fn the_reply_of_the_service_must_fit_the_partition() {
+    let part = make_part("vol0", 0, GIB, GIB, FsKind::Ext4, false);
+    let bytes = |parts: &[u64]| parts.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+    let good = bytes(&[8192, 4096, 65536, 8192]);
+    let found = parts_from_bytes(&part, 12288, &good).unwrap();
+    assert_eq!(found, extents(&[(GIB + 8192, 4096), (GIB + 65536, 8192)]));
+    assert_eq!(parts_to_bytes(&part, &found), good);
+    assert!(parts_from_bytes(&part, 4096, &bytes(&[GIB - 4096, 4096])).is_some());
+    for (size, reply) in [
+        (8192, good.clone()),
+        (16384, good.clone()),
+        (12288, good[..31].to_vec()),
+        (0, Vec::new()),
+        (4096, bytes(&[GIB, 4096])),
+        (8192, bytes(&[GIB - 4096, 8192])),
+        (4096, bytes(&[512, 4096])),
+        (512, bytes(&[4096, 512])),
+        (4096, bytes(&[4096, 4096, 8192, 0])),
+        (4096, bytes(&[u64::MAX - 4095, 4096])),
+        (4096 * 4097, bytes(&(0..4097).flat_map(|i| [i * 8192, 4096]).collect::<Vec<_>>())),
+    ] {
+        assert_eq!(parts_from_bytes(&part, size, &reply), None, "{size}");
+    }
+}
+
+#[test]
+fn an_unmounted_ext4_has_no_change_in_its_journal() {
+    let mut settled = [0u8; 1024];
+    settled[0x3A] = 1;
+    assert!(ext4_is_settled(&settled));
+    // Not unmounted, a journal with changes, files without a name, a list of such files.
+    for (at, value) in [(0x3A, 0), (0x60, 4), (0xEA, 1), (0x66, 1)] {
+        let mut other = settled;
+        other[at] = value;
+        assert!(!ext4_is_settled(&other), "{at:#x}");
+    }
 }

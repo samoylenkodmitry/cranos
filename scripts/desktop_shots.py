@@ -21,7 +21,7 @@ desktop calc Calculator
 
 
 def measure(d, capture, name):
-    """Count frames and root compositions at rest, in a pointer sweep and in a window drag."""
+    """Count frames, compositions and redrawn pixels at rest and in common actions."""
     def counters():
         return d.get("/gpu/compositor")
 
@@ -34,7 +34,9 @@ def measure(d, capture, name):
         spent = after["ui_total_us"] - before["ui_total_us"]
         return dict(seconds=round(time.monotonic() - started, 1), frames=frames,
                     compositions=after["ui_compositions"] - before["ui_compositions"],
-                    mean_us=round(spent / frames) if frames else 0)
+                    mean_us=round(spent / frames) if frames else 0,
+                    mean_px=round((after["cpu_redrawn_px"] - before["cpu_redrawn_px"]) / frames)
+                    if frames else 0)
 
     def move(x, y, action="move"):
         d.post("/input", dict(type="mouse", action=action, x=round(x), y=round(y)))
@@ -51,6 +53,7 @@ def measure(d, capture, name):
     def sweep():
         for step in range(60):
             move(left + (right - left) * step / 59, y)
+            time.sleep(0.03)
 
     result["dock_sweep"] = run(sweep)
     move(600, 400)
@@ -63,9 +66,32 @@ def measure(d, capture, name):
         move(*grip, "down")
         for step in range(60):
             move(grip[0] - 3 * step, grip[1] + 2 * step)
+            time.sleep(0.03)
         move(grip[0] - 180, grip[1] + 120, "up")
 
     result["window_drag"] = run(drag)
+    # Open a menu over the windows and sweep the pointer over its rows.
+    d.post("/desktop", dict(action="context_menu", x=700, y=240))
+    time.sleep(0.5)
+    rows = [c for c in d.controls(clickable=True) if c["window"] == "__context_menu"]
+
+    def menu():
+        for _ in range(6):
+            for row in rows:
+                move(*d.center(row))
+                time.sleep(0.03)
+
+    result["menu_sweep"] = run(menu)
+    d.post("/desktop", dict(action="workspace", id=1))
+
+    def menu_toggle():
+        for _ in range(10):
+            d.post("/desktop", dict(action="context_menu", x=700, y=240))
+            time.sleep(0.1)
+            d.post("/desktop", dict(action="workspace", id=1))
+            time.sleep(0.1)
+
+    result["menu_toggle"] = run(menu_toggle)
 
     def launcher():
         for _ in range(10):

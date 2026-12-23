@@ -2141,6 +2141,7 @@ impl CranposeHost {
         ) {
             d = expanded;
         }
+        crate::gpu_compositor::count_cpu_redrawn_px(u64::from(d.width) * u64::from(d.height));
 
         hw_fb.hide_cursor();
         hw_fb.composite_rgba_rect(

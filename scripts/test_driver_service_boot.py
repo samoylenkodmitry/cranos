@@ -126,6 +126,18 @@ def find_edu_bdf() -> tuple[int, int, int, str]:
     return 0, PCI_EDU_SLOT, 0, f"00:{PCI_EDU_SLOT:02x}.0"
 
 
+def check_ftdi_echo(client, server: UsbSerialEchoServer, text: str, instance_id: int | None = None):
+    # Count each request separately so a timeout shows which side received the bytes.
+    before = server.bytes_echoed
+    reply = service_call_and_wait(client, "svc-ftdi", f"echo:{text}", expect_ok=False)
+    host_rx = server.bytes_echoed - before
+    expected = len(text.encode()) + 1  # The driver appends a newline.
+    assert reply["ok"] and host_rx == expected, f"{text}: {host_rx=} {expected=} {reply=}"
+    assert reply["payload"] == f"USB_ECHO_OK bytes={expected} text={text}", reply
+    if instance_id is not None:
+        assert reply["instance_id"] == instance_id, reply
+
+
 def exercise_boot1(port: int, label: str, echo_server: UsbSerialEchoServer):
     client = CranosClient("127.0.0.1", port)
     st0 = get_json(client, "/drivers")
@@ -374,19 +386,15 @@ def exercise_boot1(port: int, label: str, echo_server: UsbSerialEchoServer):
     conflict_usb_res = wait_driver_job(client, conflict_usb["id"])
     assert not conflict_usb_res["passed"] and "already claimed by active driver service 'svc-ftdi'" in (conflict_usb_res.get("error") or ""), conflict_usb_res
 
-    e1 = service_call_and_wait(client, "svc-ftdi", "echo:DAEMON-MSG-1")
-    assert "USB_ECHO_OK bytes=13 text=DAEMON-MSG-1" in e1["payload"] and e1["instance_id"] == ftdi_inst, e1
-    e2 = service_call_and_wait(client, "svc-ftdi", "echo:DAEMON-MSG-22")
-    assert "USB_ECHO_OK bytes=14 text=DAEMON-MSG-22" in e2["payload"] and e2["instance_id"] == ftdi_inst, e2
-    assert echo_server.bytes_echoed >= 27, echo_server.bytes_echoed
+    check_ftdi_echo(client, echo_server, "DAEMON-MSG-1", ftdi_inst)
+    check_ftdi_echo(client, echo_server, "DAEMON-MSG-22", ftdi_inst)
 
     # Crash FTDI daemon -> xHCI quiesce + grant revocation + auto-restart -> live echo #3 works!
     ftdi_crash = service_call_and_wait(client, "svc-ftdi", "crash", expect_ok=False)
     assert not ftdi_crash["ok"], ftdi_crash
     ftdi_restarted = wait_service_state(client, "svc-ftdi", state="running", min_instance_id=ftdi_inst + 1)
     assert ftdi_restarted["restarts"] == 1 and ftdi_restarted["last_leaked_bytes"] == 0, ftdi_restarted
-    e3 = service_call_and_wait(client, "svc-ftdi", "echo:AFTER-CRASH")
-    assert "USB_ECHO_OK bytes=12 text=AFTER-CRASH" in e3["payload"] and e3["instance_id"] == ftdi_restarted["instance_id"], e3
+    check_ftdi_echo(client, echo_server, "AFTER-CRASH", ftdi_restarted["instance_id"])
     print(
         f"PASS [{label}] svc-ftdi persistent USB Serial daemon (exclusivity + 3 live echoes + #UD auto-restart)",
         flush=True,
@@ -520,10 +528,7 @@ def exercise_boot2(port: int, label: str, echo_server: UsbSerialEchoServer):
     r_sim = service_call_and_wait(client, "svc-sim", "xor:00001337")
     assert "SIM_XOR_OK" in r_sim["payload"], r_sim
 
-    before_bytes = echo_server.bytes_echoed
-    r_ftdi = service_call_and_wait(client, "svc-ftdi", "echo:BOOT2-LIVE-DAEMON")
-    assert "USB_ECHO_OK bytes=18 text=BOOT2-LIVE-DAEMON" in r_ftdi["payload"], r_ftdi
-    assert echo_server.bytes_echoed >= before_bytes + 18, (before_bytes, echo_server.bytes_echoed)
+    check_ftdi_echo(client, echo_server, "BOOT2-LIVE-DAEMON")
 
     r_edu = service_call_and_wait(client, "svc-edu", "dma:a7")
     assert "PCI_DMA_OK" in r_edu["payload"] and "seed=0xa7 bytes=64 irqs=2" in r_edu["payload"], r_edu

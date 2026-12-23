@@ -212,6 +212,7 @@ pub enum UiAction {
     LaunchAppRecord(String),
     RefreshApps,
     CancelWindowsLaunch(cranos_runtime::win_lifecycle::RunId),
+    DismissWindowsTempDiskWarning(cranos_runtime::win_lifecycle::TempDiskOverlayId),
     SetWinRecoveryDesktop(bool),
     WarmBaseContainer(String),
     TriggerScreenshot,
@@ -4308,13 +4309,16 @@ pub fn CranosApp(handle: UiHandle) {
                         && !clipboard_open && open_menubar_menu.is_none()
                     {
                         WindowsLaunchView(ws_w, Rc::clone(&s_ws));
+                        WindowsTempDiskBanner(ws_w, Rc::clone(&s_ws));
                     }
 
                     // Auto-fading non-intrusive toast pill (top-right Overlay window surface)
                     if !toast_ws.is_empty() && !power_menu_open {
                         let tw = toast_ws.clone();
-                        let toast_cfg = WindowConfig::borderless("__toast", 292.0, 40.0)
-                            .with_position((ws_w - 310.0).max(16.0), TOP_BAR_H + 12.0)
+                        let toast_w = if tw.len() > 36 { 388.0 } else { 292.0 };
+                        let toast_h = if tw.len() > 54 { 56.0 } else { 40.0 };
+                        let toast_cfg = WindowConfig::borderless("__toast", toast_w, toast_h)
+                            .with_position((ws_w - (toast_w + 18.0)).max(16.0), TOP_BAR_H + 12.0)
                             .with_transparent(true)
                             .with_shadow(false)
                             .with_level(WindowLevel::Overlay)
@@ -4322,7 +4326,7 @@ pub fn CranosApp(handle: UiHandle) {
                         Box(
                             Modifier::empty()
                                 .window(toast_cfg)
-                                .width(292.0)
+                                .width(toast_w)
                                 .background(Color::from_rgb_u8(18, 28, 46).with_alpha(0.76))
                                 .rounded_corners(12.0)
                                 .border(
@@ -4904,6 +4908,82 @@ fn WindowsLaunchView(ws_w: f32, shared: Rc<RefCell<UiShared>>) {
                     );
                 });
             }
+        },
+    );
+}
+
+#[composable(no_skip)]
+fn WindowsTempDiskBanner(ws_w: f32, shared: Rc<RefCell<UiShared>>) {
+    let Some(warn) = crate::svm_uefi::active_temp_disk_warning() else {
+        return;
+    };
+    let pending_len = crate::win_agent_host::pending_launches().len();
+    let y_offset = if pending_len == 0 {
+        TOP_BAR_H + 74.0
+    } else {
+        TOP_BAR_H + 74.0 + (46.0 + 38.0 * pending_len.min(4) as f32) + 10.0
+    };
+    let overlay_id = warn.overlay_id;
+    let title = String::from(warn.title());
+    let summary = warn.summary_line();
+    let scope = warn.scope_line();
+    let cfg = WindowConfig::borderless("__windows_temp_disk", 368.0, 124.0)
+        .with_position((ws_w - 386.0).max(12.0), y_offset)
+        .with_transparent(true)
+        .with_shadow(false)
+        .with_level(WindowLevel::Overlay)
+        .with_focus(WindowFocus::Never);
+    Column(
+        Modifier::empty()
+            .window(cfg)
+            .width(368.0)
+            .background(Color::from_rgb_u8(28, 24, 18).with_alpha(0.96))
+            .rounded_corners(12.0)
+            .border(
+                1.0,
+                Color::from_rgb_u8(245, 179, 66).with_alpha(0.55),
+                RoundedCornerShape::uniform(12.0),
+            )
+            .padding_symmetric(12.0, 10.0),
+        ColumnSpec::default(),
+        move || {
+            let s_dismiss = Rc::clone(&shared);
+            let title_c = title.clone();
+            Row(
+                Modifier::empty().fill_max_width().height(28.0),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Text(
+                        title_c.clone(),
+                        Modifier::empty().weight(1.0),
+                        de_txt(Color::from_rgb_u8(248, 196, 86), 12.5),
+                    );
+                    let actions = Rc::clone(&s_dismiss);
+                    DeBtn(
+                        String::from("Dismiss"),
+                        Color::from_rgb_u8(54, 42, 24),
+                        Color::from_rgb_u8(248, 224, 176),
+                        move || {
+                            let mut s = actions.borrow_mut();
+                            s.actions
+                                .push(UiAction::DismissWindowsTempDiskWarning(overlay_id));
+                            s.notify();
+                        },
+                    );
+                },
+            );
+            Text(
+                summary.clone(),
+                Modifier::empty().fill_max_width().padding(2.0),
+                de_txt(Color::from_rgb_u8(242, 244, 248), 11.5),
+            );
+            Text(
+                scope.clone(),
+                Modifier::empty().fill_max_width().padding(2.0),
+                de_txt(Color::from_rgb_u8(186, 198, 218), 11.0),
+            );
         },
     );
 }

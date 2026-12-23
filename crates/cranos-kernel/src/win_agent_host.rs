@@ -190,6 +190,30 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
     q.launches.label_for_window(launch_id).map(String::from)
 }
 
+/// Collects deduplicated host-authored application labels for active windows and pending launches
+/// bound strictly to `binding` (never falling back to raw guest window titles or paths).
+pub fn app_labels_for_binding(binding: Binding, active_launch_ids: &[u32]) -> Vec<String> {
+    let q = QUEUE.lock();
+    if q.active_binding != Some(binding) {
+        return Vec::new();
+    }
+    let mut labels = Vec::new();
+    for &launch_id in active_launch_ids {
+        if launch_id != 0
+            && let Some(lbl) = q.launches.label_for_window(launch_id)
+            && !labels.iter().any(|existing| existing == lbl)
+        {
+            labels.push(String::from(lbl));
+        }
+    }
+    for (_, lbl) in q.launches.pending() {
+        if !labels.iter().any(|existing| existing == lbl) {
+            labels.push(String::from(lbl));
+        }
+    }
+    labels
+}
+
 /// Clears global queue & Recovery Desktop state when the departing Windows VM binding exits.
 pub fn clear_global_state_for_binding(binding: Option<Binding>) {
     let mut q = QUEUE.lock();

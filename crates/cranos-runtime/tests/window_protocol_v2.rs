@@ -6,8 +6,8 @@ use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
     MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2,
     PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
-    PresentV2, REQUEST_SHIFT, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED, WM_V2_VERSION, WindowMetaV2,
-    WindowSurfaceTableV2,
+    PresentV2, REQUEST_SHIFT, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN, STATE_MAXIMIZED,
+    WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2,
 };
 
 fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
@@ -550,19 +550,23 @@ fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
     };
     let minimize = MetaOpV2::Minimize as u32;
     let maximize = MetaOpV2::SetMaximized as u32;
+    let fullscreen = MetaOpV2::SetFullscreen as u32;
     assert_eq!(ask(minimize, 1, window_token, 0), MetaResultV2::Minimize(window));
     // The desktop moves the window that this dialog blocks along with the dialog.
     assert_eq!(ask(minimize, 2, dialog_token, 0), MetaResultV2::Minimize(dialog));
     for on in [true, false] {
         let answer = MetaResultV2::SetMaximized { host_id: window, on };
         assert_eq!(ask(maximize, 1, window_token, u64::from(on)), answer);
+        let fs_answer = MetaResultV2::SetFullscreen { host_id: window, on };
+        assert_eq!(ask(fullscreen, 1, window_token, u64::from(on)), fs_answer);
     }
 
     // A dialog keeps its size.
     assert_eq!(ask(maximize, 2, dialog_token, 1), MetaResultV2::Rejected);
+    assert_eq!(ask(fullscreen, 2, dialog_token, 1), MetaResultV2::Rejected);
 
     // A menu has no title bar. A token of another window and an unknown window name nothing.
-    for op in [minimize, maximize] {
+    for op in [minimize, maximize, fullscreen] {
         for (local, token) in [(3, menu_token), (1, dialog_token), (9, window_token)] {
             assert_eq!(ask(op, local, token, 1), MetaResultV2::Rejected, "{op} {local}");
         }
@@ -570,7 +574,7 @@ fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
 
     // A newer guest may send an operation that this desktop does not know. The guest keeps its
     // windows and its next message works.
-    let unknown = MetaOpV2::SetMaximized as u32 + 1;
+    let unknown = MetaOpV2::SetFullscreen as u32 + 1;
     assert_eq!(ask(unknown, 1, window_token, 0), MetaResultV2::Rejected);
     assert_eq!(ask(MetaOpV2::Update as u32, 1, window_token, 0), MetaResultV2::Updated(window));
     assert_eq!(table.windows().len(), 3);
@@ -1007,4 +1011,49 @@ fn windows_capability_setter_handles_reconnect_pending_resize_downgrade_and_unse
     assert!(!table.retire_resize_request(id, req6));
     assert!(!table.retire_resize_request(id, 0));
     assert_eq!(present(&mut table, (440, 320), 0), Some((440, 320)));
+}
+
+#[test]
+fn fullscreen_state_flag_blocks_focus_size_correction() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut next_id = 1000u64;
+    let MetaResultV2::Mapped {
+        host_id: id,
+        host_token: token,
+    } = table.handle_meta(&zero_meta(MetaOpV2::Map, 1), || {
+        let h = HostWindowId(next_id);
+        next_id += 1;
+        h
+    })
+    else {
+        panic!("map failed");
+    };
+    let present = |table: &mut WindowSurfaceTableV2, (w, h): (u32, u32), seq: u64, req: u32| {
+        let mut p = make_present(1, token, seq, w, h, (0, 0, w, h), PixelFormatV2::Xrgb8888);
+        p.request = req;
+        let pixels = vec![0u8; (w * h * 4) as usize];
+        assert!(matches!(
+            table.present(&p, pixels),
+            PresentResultV2::Accepted { .. }
+        ));
+    };
+    assert!(table.push_event(
+        id,
+        RESIZE,
+        1920,
+        1080,
+        SCALE_1X_MILLI,
+        STATE_ACTIVATED | STATE_FULLSCREEN,
+    ));
+    let ev = table.poll_event();
+    let req = (ev.r10 >> REQUEST_SHIFT) as u32;
+    assert_ne!(req, 0);
+    // Acknowledge fullscreen resize, then present a smaller chosen frame; FOCUS must NOT
+    // overwrite the fullscreen desktop size with the smaller frame.
+    present(&mut table, (1920, 1080), 1, req);
+    present(&mut table, (640, 400), 2, req);
+    assert_eq!(table.by_host_id(id).unwrap().chosen_size(), Some((640, 400)));
+    assert!(table.push_event(id, FOCUS, 1, 0, 0, 0));
+    let next_ev = table.poll_event();
+    assert_eq!(next_ev.kind(), FOCUS, "fullscreen window must not emit corrective RESIZE on FOCUS");
 }

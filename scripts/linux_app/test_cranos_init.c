@@ -178,7 +178,6 @@ struct session_paths {
     char card[320];
     char root_owner[320];
     char snap_wait[320];
-    char open_handler[320];
 };
 
 static void fill_session_cfg(
@@ -203,7 +202,6 @@ static void fill_session_cfg(
     snprintf(p->card, sizeof(p->card), "%s/dri/card0", td);
     snprintf(p->root_owner, sizeof(p->root_owner), "%s/root-venus-output", td);
     snprintf(p->snap_wait, sizeof(p->snap_wait), "%s/cranos_snap_wait", td);
-    snprintf(p->open_handler, sizeof(p->open_handler), "%s/cranos-chrome-open.sh", td);
 
     memset(cfg, 0, sizeof(*cfg));
     cfg->self_bin = self_bin;
@@ -225,7 +223,6 @@ static void fill_session_cfg(
     cfg->wl_pid_path = p->wlpid;
     cfg->app_pid_path = p->apid;
     cfg->mode_marker_path = p->mode;
-    cfg->chrome_open_handler_path = p->open_handler;
     cfg->xvfb_bin = p->xvfb;
     cfg->x11_bin = p->x11;
     cfg->bash_bin = "/bin/bash";

@@ -270,6 +270,14 @@ pub fn status(id: Binding) -> String {
     }
 }
 
+/// Returns `true` when this guest runs with the network permission.
+pub fn has_web(id: Binding) -> bool {
+    active().iter().flatten().any(|slot| match slot {
+        GuestNetSlot::Bound { id: owner, router, .. } => *owner == id && router.has_web(),
+        GuestNetSlot::Pending { id: owner, web, .. } => *owner == id && *web,
+    })
+}
+
 pub fn readable(id: Binding) -> bool {
     active().iter().flatten().any(|entry| {
         matches!(entry, GuestNetSlot::Bound { id: owner, router, .. } if *owner == id && router.readable())

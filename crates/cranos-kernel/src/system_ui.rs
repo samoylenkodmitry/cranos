@@ -33,7 +33,7 @@ use cranos_shell::controls::{
     Segments, Separator, Sidebar, SidebarRow, Slider, Switch, TextField,
 };
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol};
-use cranos_shell::theme::{palette, size, space, strong, text};
+use cranos_shell::theme::{metric, palette, size, space, strong, text};
 use cranpose::prelude::*;
 
 use crate::app_installer::{InstallerSnapshot, PackageSource};
@@ -222,7 +222,7 @@ pub fn SystemWindowView(props: SystemViewProps, scroll: ScrollState, shared: Sha
     let props = Rc::new(props);
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let (tab, nav) = (props.tab, Rc::clone(&shared));
-        Sidebar(move || {
+        Sidebar(metric::SIDEBAR_WIDE_W, move || {
             for (index, pages) in PAGES.iter().enumerate() {
                 if index > 0 {
                     Spacer(Modifier::empty().height(space::M));
@@ -629,7 +629,7 @@ fn home_name(entry: &Entry, store: &StorageSnapshot) -> String {
         return dir.clone();
     }
     let Some(id) = entry.home else {
-        return "no saved home".into();
+        return "temporary home".into();
     };
     let hex = id.to_hex();
     let found = store.volumes.iter().find(|v| v.id_hex == hex);
@@ -646,7 +646,7 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
         for (index, entry) in catalog.iter().enumerate().filter(|(_, e)| !is_demo_or_combo_entry(e)) {
             empty = false;
             let key = container_key(entry);
-            let memory = if entry.memory_mib == 0 { "automatic memory".into() } else { gigabytes(entry.memory_mib as u64) };
+            let memory = if entry.memory_mib == 0 { "Automatic memory".into() } else { gigabytes(entry.memory_mib as u64) };
             let cores = match entry.vcpus {
                 0 => "automatic cores".into(),
                 1 => "1 core".into(),
@@ -672,8 +672,6 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
                         choices.push(choice("Use the default", false, config(clear)));
                     }
                     PopUp(&sh, &format!("container:session:{index}"), "Session", choices);
-                } else {
-                    Hint("Temporary session");
                 }
                 Hint("At startup");
                 let toggle = config(ConfigChange::SetBootOnStart { app: boot.clone(), enabled: !on });
@@ -1453,6 +1451,9 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
     });
     let report = props.report.clone();
     Group(move || {
+        if report.is_empty() {
+            Rows::default().note("The check of the hardware runs.");
+        }
         for line in report.lines().filter(|line| !line.trim().is_empty()) {
             ReportLine(line.into());
         }

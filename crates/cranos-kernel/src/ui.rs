@@ -859,13 +859,8 @@ pub fn CranosApp(handle: UiHandle) {
                         let is_foc = focused_app == Some(id);
                         let is_max = win_flags[id.index()].2;
                         let subtitle = match id {
-                            AppId::Chat => {
-                                if sys_ws.has_model {
-                                    sys_ws.model_name.clone()
-                                } else {
-                                    String::from("No model loaded")
-                                }
-                            }
+                            // The toolbar of the chat names the model.
+                            AppId::Chat => String::new(),
                             AppId::Kiwix => format!(
                                 "{} {} | {} offline",
                                 kw_ws.catalog.len(),
@@ -883,7 +878,7 @@ pub fn CranosApp(handle: UiHandle) {
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
                             }
-                            AppId::Triage => String::from("Storage, Network, Displays & Hardware"),
+                            AppId::Triage => String::new(),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),

@@ -148,7 +148,7 @@ pub fn bytes_text(bytes: u64) -> String {
 pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, preview_scroll: ScrollState) {
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let places = state.places.clone();
-        Sidebar(move || {
+        Sidebar(metric::SIDEBAR_W, move || {
             for (header, places) in &places {
                 if places.is_empty() {
                     continue;
@@ -163,7 +163,8 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
         let state = state.clone();
         Column(Modifier::empty().weight(1.0).fill_max_height(), ColumnSpec::default(), move || {
             let bar = state.clone();
-            Toolbar(move || Tools(bar.clone()));
+            let query_w = if width < WIDE { 150.0 } else { 200.0 };
+            Toolbar(move || Tools(bar.clone(), query_w));
             let body = state.clone();
             Row(Modifier::empty().fill_max_width().weight(1.0), RowSpec::default(), move || {
                 let list = Modifier::empty().weight(1.0).fill_max_height().background(palette().content);
@@ -190,7 +191,7 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
 
 /// Controls in the toolbar. They stand in the row of the caller.
 #[composable]
-fn Tools(state: Browser) {
+fn Tools(state: Browser, query_w: f32) {
     let step = |tag: &str, name: &str, symbol, action: &Option<Action>| {
         let run = action.clone();
         IconButton(tag.into(), name.into(), symbol, false, run.is_some(), move || {
@@ -216,7 +217,7 @@ fn Tools(state: Browser) {
         state.query.clone(),
         "Search".into(),
         state.typing,
-        Modifier::empty().width(200.0),
+        Modifier::empty().width(query_w),
         move || focus.run(),
     );
 }

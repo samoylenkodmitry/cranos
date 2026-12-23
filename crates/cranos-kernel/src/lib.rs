@@ -1127,10 +1127,9 @@ enum KeyReader {
 
 /// Finds the reader of `key`.
 ///
-/// Cranpose would move its own focus with an arrow key. It would press the control of the last click
-/// with Return or Space. A click can remove a row, and the next row then takes the place of the
-/// control. So these keys press a control only while it shows the ring of the keyboard focus. The
-/// Tab key brings the ring.
+/// Cranpose would move its own focus with an arrow key. It would press the control that the Tab key
+/// reached last with Return or Space. A click hides the ring of that control, but the control keeps
+/// the focus. So these keys press a control only while it shows the ring.
 fn key_reader(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> KeyReader {
     if cranpose_ui::keyboard_focus_visible() {
         return KeyReader::Cranpose;

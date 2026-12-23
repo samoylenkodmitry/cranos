@@ -15,6 +15,9 @@
 #include "frame_probe.h"
 #include "desktop_mirror.h"
 
+// The empty part of the display. It does not count as the first frame of an application.
+#define BACKGROUND 0x1e1e20u
+
 static int is_app_window(const XWindowAttributes *attr) {
     return attr->map_state == IsViewable && !attr->override_redirect &&
            attr->width >= 64 && attr->height >= 64;
@@ -350,6 +353,64 @@ static int x11_error(Display *d, XErrorEvent *error) {
     return 0;
 }
 
+static int has_property(Display *d, Window w, const char *name, Atom *first) {
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, rest = 0;
+    unsigned char *data = NULL;
+    XGetWindowProperty(d, w, XInternAtom(d, name, False), 0, 1, False, AnyPropertyType, &type, &format,
+                       &count, &rest, &data);
+    int found = data && format == 32 && count;
+    if (found && first)
+        *first = *(Atom *)data;
+    if (data)
+        XFree(data);
+    return found;
+}
+
+// Returns true for the window of a program. A dialog or a splash screen keeps its own place.
+static int is_main_window(Display *d, Window w) {
+    Window owner = None;
+    Atom type = None;
+    return !XGetTransientForHint(d, w, &owner) &&
+           (!has_property(d, w, "_NET_WM_WINDOW_TYPE", &type) ||
+            type == XInternAtom(d, "_NET_WM_WINDOW_TYPE_NORMAL", False));
+}
+
+// Places the only program on the display, once. A large window gets the whole display. A small one,
+// or one with a fixed size, goes to the center. A window manager does this work itself.
+static void place_only_window(Display *d, Window root, int w, int h, Window *placed) {
+    Window r, p, *children = NULL, only = None;
+    unsigned n = 0, windows = 0;
+    XWindowAttributes attr, at = {0};
+    if (has_property(d, root, "_NET_SUPPORTING_WM_CHECK", NULL) || !XQueryTree(d, root, &r, &p, &children, &n))
+        return;
+    for (unsigned i = 0; i < n; ++i) {
+        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr) && is_main_window(d, children[i])) {
+            only = children[i];
+            at = attr;
+            ++windows;
+        }
+    }
+    if (children)
+        XFree(children);
+    if (windows != 1 || only == *placed)
+        return;
+    *placed = only;
+    int border = 2 * at.border_width;
+    XSizeHints hints = {0};
+    long supplied = 0;
+    (void)XGetWMNormalHints(d, only, &hints, &supplied);
+    int fixed = (hints.flags & PMaxSize) && (hints.max_width < w - border || hints.max_height < h - border);
+    int corner = at.x == 0 && at.y == 0;
+    if (!corner && (hints.flags & USPosition))
+        return; // The user chose this place, for example with -geometry.
+    if (!fixed && at.width * 2 >= w && at.height * 2 >= h)
+        XMoveResizeWindow(d, only, 0, 0, (unsigned)(w - border), (unsigned)(h - border));
+    else if (corner && at.width + border < w && at.height + border < h)
+        XMoveWindow(d, only, (w - at.width - border) / 2, (h - at.height - border) / 2);
+}
+
 // Shows the lowest window. A window manager must do this itself, because it
 // decides the order and the keyboard focus of its windows.
 static void next_window(Display *d, Window root) {
@@ -418,8 +479,12 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     int damage_event, damage_error;
     Damage damage = XDamageQueryExtension(d, &damage_event, &damage_error)
         ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
-    int started = 0, dirty = 1;
+    int started = 0, dirty = 1, moved = 1;
     unsigned idle = 0;
+    Window placed = None;
+    XSetWindowBackground(d, root, BACKGROUND);
+    XClearWindow(d, root);
+    XSelectInput(d, root, SubstructureNotifyMask);
 #ifndef CRANOS_X11_TEST
     struct x11_clip_state xclip;
     xclip_init(d, root, &xclip);
@@ -447,12 +512,18 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             XNextEvent(d, &ev);
             if (damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
+            else if (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == DestroyNotify)
+                moved = 1;
 #ifndef CRANOS_X11_TEST
             else if (ev.type == SelectionRequest)
                 xclip_handle_selection_request(d, &xclip, &ev.xselectionrequest);
             else if (ev.type == SelectionNotify)
                 xclip_handle_selection_notify(d, &xclip, &ev.xselection);
 #endif
+        }
+        if (moved) {
+            moved = 0;
+            place_only_window(d, root, (int)w, (int)h, &placed);
         }
 #ifndef CRANOS_X11_TEST
         xclip_tick(d, &xclip);
@@ -468,7 +539,15 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             if (damage)
                 XDamageSubtract(d, damage, None, None);
             uint64_t begin = probe.press ? probe_clock() : 0;
-            XImage *x = XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap);
+            XImage *x;
+            XEvent map;
+            // A window can open just before the server reads the display. Its event then comes before
+            // the image. Place the window and read again, so no frame shows it at the old place.
+            while ((x = XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap)) &&
+                   XCheckTypedEvent(d, MapNotify, &map)) {
+                XDestroyImage(x);
+                place_only_window(d, root, (int)w, (int)h, &placed);
+            }
             if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 ||
                 x->red_mask != 0xff0000 || x->green_mask != 0xff00 ||
                 x->blue_mask != 0xff || x->byte_order != LSBFirst)
@@ -477,7 +556,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             const uint32_t *src = (const uint32_t *)x->data;
             if (!started) {
                 for (size_t i = 0; i < n && !started; ++i)
-                    started = (src[i] & 0xffffff) != 0;
+                    started = (src[i] & 0xffffff) != 0 && (src[i] & 0xffffff) != BACKGROUND;
             }
             if (started && (forced || memcmp(src, last, n * 4))) {
                 memcpy(last, src, n * 4);

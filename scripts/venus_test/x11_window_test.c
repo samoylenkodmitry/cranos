@@ -144,6 +144,9 @@ int main(void) {
     unsigned long hints[5] = {2, 0, 0, 0, 0};
     XChangeProperty(client, stable, motif, motif, 32, PropModeReplace,
                     (const unsigned char *)hints, 5);
+    // A window manager places the windows. The bridge then reads the window list for the host only.
+    XChangeProperty(client, DefaultRootWindow(client), XInternAtom(client, "_NET_SUPPORTING_WM_CHECK", False),
+                    XA_WINDOW, 32, PropModeReplace, (const unsigned char *)&stable, 1);
     XSync(client, False);
     return run_x11(NULL, NULL);
 }

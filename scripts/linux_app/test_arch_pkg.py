@@ -613,6 +613,106 @@ def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
         assert os.access(tree_marked / "cranos_init", os.X_OK)
 
 
+def test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback():
+    import shutil
+    import build as linux_build
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        stage0_bin = root / "stage0_bin"
+        stage0_bin.mkdir()
+        real_log = root / "real_calls.log"
+        # Fake real compiler: writes XKM payload derived from the -R <xkb_dir>/version.txt.
+        real_compiler = stage0_bin / "xkbcomp"
+        real_compiler.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            f"log = Path({str(real_log)!r})\n"
+            "rdir = next(a[2:] for a in sys.argv[1:] if a.startswith('-R'))\n"
+            "dst = sys.argv[-1]\n"
+            "spec = sys.stdin.read()\n"
+            "ver = (Path(rdir) / 'version.txt').read_text().strip()\n"
+            "with log.open('a') as f: f.write(f'{rdir}|{ver}|{len(spec)}\\n')\n"
+            "Path(dst).write_bytes(f'XKM:{ver}'.encode())\n",
+            encoding="utf-8",
+        )
+        real_compiler.chmod(0o755)
+
+        prebuilt = root / "prebuilt"
+        prebuilt.mkdir()
+        wrapper_bin = prebuilt / "xkbcomp_cache"
+        wrapper_bin.write_text("#!/bin/sh\n# cran-xkbcomp-cache-v1\nexit 99\n", encoding="utf-8")
+        wrapper_bin.chmod(0o755)
+
+        def wire_image(tree: Path, prebuilt_dir: Path | None) -> linux_build.Image:
+            img = linux_build.Image(tree, prebuilt_dir=prebuilt_dir)
+
+            def fake_binary(src, dest=None):
+                src_p = Path(src)
+                dst = tree / (dest or str(src_p).lstrip("/"))
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, dst)
+
+            img.binary = fake_binary
+            return img
+
+        # Stage 1 (host -> pkgbuilder.img): uses stage0 real compiler and XKB_V1 data.
+        tree1 = root / "tree1"
+        (tree1 / "usr/share/X11/xkb").mkdir(parents=True)
+        (tree1 / "usr/share/X11/xkb/version.txt").write_text("XKB_V1\n", encoding="utf-8")
+        build1 = root / "build1"
+        build1.mkdir()
+        img1 = wire_image(tree1, prebuilt)
+        img1._install_xkbcomp(build1, host_bin_dir=stage0_bin)
+        img1.refresh_xkb_cache(build1, host_bin_dir=stage0_bin)
+
+        assert b"cran-xkbcomp-cache-v1" not in (tree1 / "usr/bin/xkbcomp.real").read_bytes()
+        assert b"cran-xkbcomp-cache-v1" in (tree1 / "usr/bin/xkbcomp").read_bytes()
+        assert (tree1 / "etc/xkb-cache/default.xkm").read_bytes() == b"XKM:XKB_V1"
+        assert (tree1 / "etc/xkb-cache/default.spec").read_text(encoding="utf-8") == linux_build.DEFAULT_XKB_SPEC
+
+        # Stage 2 (running INSIDE pkgbuilder.img -> app.img): host_bin_dir is tree1/usr/bin
+        # where xkbcomp IS the wrapper and xkbcomp.real IS the real compiler.
+        tree2 = root / "tree2"
+        (tree2 / "usr/share/X11/xkb").mkdir(parents=True)
+        (tree2 / "usr/share/X11/xkb/version.txt").write_text("XKB_V2\n", encoding="utf-8")
+        build2 = root / "build2"
+        build2.mkdir()
+        img2 = wire_image(tree2, prebuilt)
+        img2._install_xkbcomp(build2, host_bin_dir=tree1 / "usr/bin")
+        img2.refresh_xkb_cache(build2, host_bin_dir=tree1 / "usr/bin")
+
+        # Must copy real compiler (NOT wrapper!) to xkbcomp.real and compile from tree2's XKB_V2.
+        assert b"cran-xkbcomp-cache-v1" not in (tree2 / "usr/bin/xkbcomp.real").read_bytes()
+        assert b"cran-xkbcomp-cache-v1" in (tree2 / "usr/bin/xkbcomp").read_bytes()
+        assert (tree2 / "etc/xkb-cache/default.xkm").read_bytes() == b"XKM:XKB_V2"
+        calls = real_log.read_text(encoding="utf-8").splitlines()
+        assert len(calls) == 2 and "XKB_V1" in calls[0] and "XKB_V2" in calls[1], calls
+
+        # Fail-closed guard: refusing wrapper-only host_bin_dir with no xkbcomp.real.
+        (tree1 / "usr/bin/xkbcomp.real").unlink()
+        try:
+            linux_build.resolve_real_xkbcomp(tree1 / "usr/bin")
+        except RuntimeError as exc:
+            assert "wrapper" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError when only xkbcomp wrapper exists")
+
+        # Older prebuilt_dir without xkbcomp_cache keeps real xkbcomp directly at usr/bin/xkbcomp.
+        old_prebuilt = root / "old_prebuilt"
+        old_prebuilt.mkdir()
+        tree_old = root / "tree_old"
+        (tree_old / "usr/share/X11/xkb").mkdir(parents=True)
+        (tree_old / "usr/share/X11/xkb/version.txt").write_text("XKB_OLD\n", encoding="utf-8")
+        img_old = wire_image(tree_old, old_prebuilt)
+        img_old._install_xkbcomp(build2, host_bin_dir=stage0_bin)
+        img_old.refresh_xkb_cache(build2, host_bin_dir=stage0_bin)
+        assert (tree_old / "usr/bin/xkbcomp").is_file()
+        assert b"cran-xkbcomp-cache-v1" not in (tree_old / "usr/bin/xkbcomp").read_bytes()
+        assert not (tree_old / "usr/bin/xkbcomp.real").exists()
+        assert not (tree_old / "etc/xkb-cache").exists()
+
+
 PACKAGE_ROOT = """
 import sys
 from pathlib import Path
@@ -675,6 +775,7 @@ def main():
     test_finalize_runtime_caches_builds_the_mime_cache_from_every_package()
     test_every_package_of_a_container_starts_its_own_application()
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()
+    test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback()
     print("PASS test_arch_pkg")
 
 

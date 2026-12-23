@@ -2,7 +2,7 @@
 //!
 //! Producers (native apps and container guests via `vmmcall 0xC4A0_0011`) only enqueue 48 kHz
 //! stereo S16LE samples. One render feeds the local Intel HDA speakers and the CranVR headset.
-//! The desktop core starts and stops the device. Each guest packet also moves the
+//! The desktop core starts, stops and restores the device. Each guest packet also moves the
 //! clock and refills the DMA buffer, because a long task can block the desktop core.
 use super::{ASYNC_STOP_NS, DEVICE, OutputError, PCM_BUF_BYTES};
 use crate::sync::SpinMutex;
@@ -111,12 +111,12 @@ pub(super) fn poll() {
 
 /// Move the playback clock. Only the desktop core changes the state of the device.
 fn service(player: &mut Player, desktop: bool) {
-    let Some(device) = DEVICE.try_lock() else {
+    let Some(mut device) = DEVICE.try_lock() else {
         return;
     };
     let route = crate::audio::route();
     let now = crate::cpu::now_nanos();
-    let Some(c) = device.as_ref().filter(|c| c.dma_verified) else {
+    let Some(c) = device.as_mut().filter(|c| c.dma_verified) else {
         if desktop {
             player.step(now, route, None, &mut []);
         }
@@ -136,20 +136,24 @@ fn service(player: &mut Player, desktop: bool) {
         return;
     }
     if running && position.is_none() {
-        c.stop_stream();
+        c.lose("the stream stopped");
         return;
     }
     let action = player.step(now, route, position, buffer);
     fence(Ordering::SeqCst);
     match action {
+        Action::Keep if running => c.retry.playing(now),
         Action::Keep => {}
         Action::Start => {
             if c.reset_and_start_stream(PCM_BUF_BYTES) {
                 RUNNING.store(true, Ordering::Release);
+            } else {
+                c.lose("the stream did not start");
             }
         }
         Action::Stop => {
             c.stop_stream();
         }
+        Action::Lost => c.lose("the position stands still"),
     }
 }

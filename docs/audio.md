@@ -41,13 +41,13 @@ The [mixer](../crates/cranos-runtime/src/audio/mixer.rs) accepts up to eight sou
 
 A new source joins the mix with 20 ms of samples in its queue, or 60 ms after its first sound. The silence before the first sound does not count. A Linux guest delivers up to 16 ms of audio at once, so the reserve covers the pauses between its timer ticks. An interrupted source waits for the same reserve. One interruption therefore makes one gap and one count in `underruns`. The other sources continue.
 
-A source can run late while another one has samples in its queue. The mixer waits for it until the device has less than 20 ms of audio left. Then the late source leaves the mix and the others fill the buffer. The late source comes back with its whole lead after one gap. A shorter gap would restore less lead and lead to more gaps. This is a known limit at the start of a guest: the emulator runs showed gaps of up to 50 ms in the guest that already played.
+A source can run late while another one has samples in its queue. The mixer waits for it until the device has less than 20 ms of audio left. Then the late source leaves the mix and the others fill the buffer. The late source comes back with its whole lead after one gap. A shorter gap would restore less lead and lead to more gaps. This is a known limit: the emulator runs showed gaps of up to 50 ms in a playing guest at the start of another one, or about one second after its own start.
 
 The [player](../crates/cranos-runtime/src/audio/player.rs) reads the HDA link position and clears consumed frames. It keeps up to 50 ms of mixed audio ahead of that position. The desktop poll moves this clock. Each packet from a Linux guest moves it too, on the core that runs the guest. Playback of a guest continues while a long task blocks the desktop core, such as the memory snapshot of another guest. A native process runs on the desktop core and has no such cover beyond the 50 ms.
 
 A guest that waits for its disk has no such cover either. The desktop core serves the disks of the guests, so a blocked desktop core can stop all CPUs of a guest during a read. The launch of an application then silences another one that still loads its files. An emulator run showed gaps of up to 166 ms.
 
-An individual stop can leave 50 ms of sound in the shared buffer. The last stop clears the buffer on the next poll. The device parks after 200 ms of silence. A stall of both clocks longer than a full DMA lap (about 2.73 s) can repeat samples. The next poll restarts the stream in that case. Device removal and physical playback still need hardware tests.
+An individual stop can leave 50 ms of sound in the shared buffer. The last stop clears the buffer on the next poll. The device parks after 200 ms of silence. A stall of both clocks longer than a full DMA lap (about 2.73 s) can repeat samples. The next poll restarts the stream in that case. Physical playback still needs a hardware test.
 
 The [stream test](../scripts/test_audio_boot.py) records two native processes in one boot. The first saves a file while both play. The test checks both tones through a buffer wrap. It then checks the remaining tone after one exit and silence after both exits. A new process reads the saved pitch.
 
@@ -58,7 +58,22 @@ python3 scripts/test_audio_boot.py --efi dist/cranos.efi \
 
 ## Status
 
-`GET /audio` and the `system` tools report the output. `output` is `none` without a device, `idle` or `playing`. `underruns` counts the interruptions of all sources since the boot. `dropped_frames` counts the frames of guests that met a full queue. Each entry of `active_streams` has its own `underruns` and `dropped_frames`. The settings window shows the same values in the device line.
+`GET /audio` and the `system` tools report the output. `output` is `none` without a device, `idle`, `playing` or `lost`. `output_restarts` counts the restorations of a lost device. `underruns` counts the interruptions of all sources since the boot. `dropped_frames` counts the frames of guests that met a full queue. Each entry of `active_streams` has its own `underruns` and `dropped_frames`. The settings window shows the same values in the device line.
+
+## Loss of the output
+
+The driver gives up the device in four cases. The stream does not start. The stream does not stop. The device reports no running stream, or it answers no access. The position stands still for 250 ms during playback. The driver then clears the DMA buffer. The state becomes `lost`.
+
+The queues of all sources empty in real time while the device is away. A client continues and its queue stays below 160 ms. The desktop poll tries to restore the device at once. The pause after a failed attempt is 500 ms. It doubles with each further failure, up to 60 seconds. A loss soon after a restoration also waits for this pause and doubles it. The pause ends after five seconds of playback. An empty PCI slot keeps the pause of 500 ms, because this check costs no time. The restoration writes the bus address and the command register, resets the controller, starts the verb rings and repeats the settings of the codec. It uses the DMA memory of the first start. Playback continues with the current samples of each source.
+
+A codec that loses its settings while the controller still moves the position stays unnoticed. A controller from another PCI address also needs a new boot. A controller that does not leave its reset costs the desktop core up to 40 ms at each attempt, in the end once per minute. Such a controller can stay lost for a minute after it works again.
+
+The [loss test](../scripts/test_audio_loss_boot.py) needs KVM. It writes the device registers through the debug port of QEMU. It stops the stream, takes the converter off the stream, resets the controller and switches the power of the PCI slot for three seconds. The recording must contain the tone again after each fault. Two more faults follow directly. Their pauses must grow.
+
+```sh
+python3 scripts/test_audio_loss_boot.py --efi dist/cranos.efi \
+    --app dist/stream.elf --capture dist/loss-test
+```
 
 ## Linux producers
 

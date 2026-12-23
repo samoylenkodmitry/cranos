@@ -2,7 +2,7 @@
 use cranos_runtime::audio::{
     AudioConfig, FRAME_BYTES, OutputSink, PACKET_BYTES, PLAYBACK_BYTES, RATE,
     mixer::Source,
-    player::{Action, Frame, Player, Route, position},
+    player::{Action, Frame, Player, Route, STALL_NS, position},
 };
 
 const MS: u64 = 1_000_000;
@@ -15,6 +15,7 @@ struct Machine {
     route: Route,
     now: u64,
     position: Option<usize>,
+    frozen: bool,
     next: usize,
     rejected: usize,
     speakers: Vec<usize>,
@@ -55,6 +56,7 @@ impl Machine {
             route,
             now: 1_000 * MS,
             position: None,
+            frozen: false,
             next: 0,
             rejected: 0,
             speakers: Vec::new(),
@@ -79,7 +81,7 @@ impl Machine {
         let frames = |time: u64| (time as u128 * RATE as u128 / 1_000_000_000) as usize;
         let count = frames(self.now + ns) - frames(self.now);
         self.now += ns;
-        if let Some(at) = &mut self.position {
+        if let (Some(at), false) = (&mut self.position, self.frozen) {
             for _ in 0..count {
                 let heard = number(self.buffer[*at]);
                 self.gaps += u64::from(self.sounds && heard.is_none());
@@ -111,7 +113,7 @@ impl Machine {
         match action {
             Action::Keep => {}
             Action::Start => self.position = Some(0),
-            Action::Stop => self.position = None,
+            Action::Stop | Action::Lost => self.position = None,
         }
         let mut packet = [0; PACKET_BYTES];
         loop {
@@ -331,6 +333,33 @@ fn an_interruption_makes_one_gap_and_one_underrun() {
         assert_eq!((m.gaps, m.player.mixer.underruns), (gaps, gaps), "{lost} ms");
         assert!(m.speakers == all(m.next));
     }
+}
+
+#[test]
+fn a_stopped_position_is_a_loss_and_the_client_goes_on() {
+    let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
+    m.run(100, 5 * MS);
+    m.frozen = true;
+    let start = m.now;
+    while m.poll() != Action::Lost {
+        assert!(m.now - start < 1_000 * MS, "no loss");
+        m.wait(5 * MS);
+    }
+    assert!((STALL_NS..STALL_NS + 10 * MS).contains(&(m.now - start)));
+    // The queues empty in real time while the device is away.
+    m.route = route(OutputSink::Speakers, false, false, false);
+    m.run(10, 5 * MS);
+    let rejected = m.rejected;
+    m.run(2_000, 8_300_000);
+    assert_eq!(m.rejected, rejected);
+    let lost = m.next;
+    m.frozen = false;
+    m.route = route(OutputSink::Speakers, false, false, true);
+    m.run(100, 5 * MS);
+    m.pause(300);
+    let resumed = m.speakers.iter().position(|n| *n + 32 * PERIOD >= lost).unwrap();
+    assert!(m.speakers[resumed..].is_sorted_by(|a, b| a + 1 == *b));
+    assert_eq!(m.speakers.last(), Some(&(m.next - 1)));
 }
 
 #[test]

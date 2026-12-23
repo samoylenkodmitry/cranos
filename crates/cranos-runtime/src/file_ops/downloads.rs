@@ -15,7 +15,7 @@ pub const DOWNLOADS: &str = "Downloads";
 pub enum Home {
     /// Path of a folder.
     Folder(String),
-    /// Name of a volume of its own or of an image file. Only the program can read it.
+    /// Number of a disk of its own, in a partition or an image file. Only the program can read it.
     Volume(String),
 }
 
@@ -69,8 +69,8 @@ pub fn rows(programs: &[Program]) -> Vec<Row> {
             };
             let target = match home {
                 Home::Folder(path) => Place::parse(path).map_or_else(|why| Target::Hidden(format!("Files cannot open the home of {}: {why}", labels[0])), Target::Folder),
-                Home::Volume(name) => Target::Hidden(format!(
-                    "The home of {} is the volume {name}. Only the program can read it. Open the program to see its downloads.",
+                Home::Volume(_) => Target::Hidden(format!(
+                    "The home of {} is a disk image, not a folder. Files cannot read it. Open the program to see its downloads.",
                     labels.join(", ")
                 )),
             };

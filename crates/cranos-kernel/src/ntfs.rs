@@ -605,6 +605,12 @@ pub fn init() -> usize {
     count
 }
 
+/// Number of the volume on this partition.
+pub fn volume_at(disk_idx: usize, part_num: usize) -> Option<usize> {
+    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    vols.iter().position(|v| v.disk_idx == disk_idx && v.part_num == part_num)
+}
+
 pub fn volume_count() -> usize {
     unsafe { (*(&raw const NTFS_VOLUMES)).len() }
 }

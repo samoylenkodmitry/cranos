@@ -36,6 +36,7 @@ mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
+mod file_ops;
 mod files_ui;
 mod forensics;
 mod gdt;
@@ -1122,7 +1123,7 @@ fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
     let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
     let reads = match key {
         KeyCode::Tab => input == desktop::InputTarget::EditorBody,
-        KeyCode::Up | KeyCode::Down | KeyCode::Enter if s.desktop.is_focused(desktop::AppId::Files) => true,
+        KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Char(' ') if s.desktop.is_focused(desktop::AppId::Files) => true,
         _ => input != desktop::InputTarget::None,
     };
     reads
@@ -2589,7 +2590,7 @@ fn kernel_main(
         } else {
             false
         };
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy;
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared);
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -3249,6 +3250,14 @@ fn kernel_main(
                                 s.desktop.open_or_focus(desktop::AppId::Files);
                                 s.actions.push(UiAction::FilesNavigate(path));
                                 s.notify();
+                            }
+                            "files_change" => {
+                                let (status, body) = match file_ops::api(&payload) {
+                                    Ok(body) => ("200 OK", body),
+                                    Err(why) => ("400 Bad Request", serde_json::json!({ "ok": false, "error": why })),
+                                };
+                                net::finish_http_response(conn_idx, status, "application/json", format!("{body}\n").as_bytes());
+                                continue;
                             }
                             "editor_open" => {
                                 let name = tools::extract_json_str(&payload, "name")
@@ -4568,6 +4577,7 @@ fn kernel_main(
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
                     match key {
+                        _ if files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
@@ -4656,7 +4666,6 @@ fn kernel_main(
                                 s.editor.move_up();
                                 s.caret_visible = true;
                                 s.notify();
-                            } else if files_ui::arrow(&shared, false) {
                             } else {
                                 shared.borrow_mut().scroll_by(-90.0);
                             }
@@ -4667,7 +4676,6 @@ fn kernel_main(
                                 s.editor.move_down();
                                 s.caret_visible = true;
                                 s.notify();
-                            } else if files_ui::arrow(&shared, true) {
                             } else {
                                 shared.borrow_mut().scroll_by(90.0);
                             }
@@ -4711,7 +4719,9 @@ fn kernel_main(
                                     desktop::InputTarget::InstallerQuery => {
                                         Some(&mut s.installer_query)
                                     }
-                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
+                                    desktop::InputTarget::EditorBody
+                                    | desktop::InputTarget::FilesName
+                                    | desktop::InputTarget::None => None,
                                 };
                                 if active_input == desktop::InputTarget::TerminalCmd {
                                     if s.terminal.input_overflow
@@ -4757,7 +4767,9 @@ fn kernel_main(
                                     desktop::InputTarget::InstallerQuery => {
                                         Some(&mut s.installer_query)
                                     }
-                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
+                                    desktop::InputTarget::EditorBody
+                                    | desktop::InputTarget::FilesName
+                                    | desktop::InputTarget::None => None,
                                 };
                                 if let Some(b) = buf
                                     && b.pop().is_some()
@@ -4785,6 +4797,7 @@ fn kernel_main(
                             desktop::InputTarget::FilesSearch => {
                                 shared.borrow_mut().actions.push(UiAction::FilesQuery);
                             }
+                            desktop::InputTarget::FilesName => {}
                             desktop::InputTarget::EditorBody => {
                                 let mut s = shared.borrow_mut();
                                 s.editor.newline();
@@ -5943,19 +5956,7 @@ fn kernel_main(
                         s.notify();
                     }
                 },
-                UiAction::FilesNavigate(path) => match desktop::list_any_dir(&path) {
-                    Ok(ents) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.enter(path, ents);
-                        s.scroll_app_to_top(desktop::AppId::Files);
-                        s.notify();
-                    }
-                    Err(e) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.status = format!("Error: {}", e);
-                        s.notify();
-                    }
-                },
+                UiAction::FilesNavigate(path) => files_ui::navigate(&shared, path),
                 UiAction::FilesToggleHidden => {
                     let mut s = shared.borrow_mut();
                     s.files.show_hidden = !s.files.show_hidden;
@@ -5964,10 +5965,6 @@ fn kernel_main(
                 }
                 UiAction::FilesStep(step) => files_ui::step(&ui::UiHandle(Rc::clone(&shared)), step),
                 UiAction::FilesSelect(path) => files_ui::select(&path, &shared),
-                UiAction::FilesUp => {
-                    let parent = desktop::parent_dir(&shared.borrow().files.current_path);
-                    shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));
-                }
                 UiAction::FilesOpen(path) => {
                     if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
                         let mut s = shared.borrow_mut();

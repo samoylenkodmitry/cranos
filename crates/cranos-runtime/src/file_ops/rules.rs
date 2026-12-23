@@ -5,12 +5,13 @@
 
 use alloc::{format, string::String, vec::Vec};
 
-use super::{Disk, Fault, Place, Storage, trash::TRASH};
+use super::{Disk, Fault, Place, Storage, names, trash::TRASH};
 use crate::storage_service::FsKind;
 
 /// Start of `hiberfil.sys` that decides about the sleep of Windows.
 pub const HIBERFILE_BYTES: usize = 4096;
-const HIBERFILE: &str = "hiberfil.sys";
+/// Name of the file in the root of a Windows disk.
+pub const HIBERFILE: &str = "hiberfil.sys";
 
 /// Text for a person whose Windows sleeps.
 pub const WINDOWS_SLEEPS: &str = "Windows is not fully shut down. Start Windows and shut it down completely to change files here.";
@@ -38,6 +39,16 @@ pub struct Partition<'a> {
     /// The driver of the disk can write.
     pub writable_disk: bool,
     pub service_runs: bool,
+    /// The processor can run the service.
+    pub service_can_run: bool,
+}
+
+/// Finds the file system with this label.
+pub fn kind_of(label: &str) -> FsKind {
+    const KINDS: [FsKind; 8] = [
+        FsKind::Ext4, FsKind::Ntfs, FsKind::Btrfs, FsKind::Xfs, FsKind::Exfat, FsKind::Vfat, FsKind::F2fs, FsKind::Iso9660,
+    ];
+    KINDS.into_iter().find(|kind| kind.label() == label).unwrap_or(FsKind::Unknown)
 }
 
 /// Decides who can write to a partition.
@@ -53,6 +64,9 @@ pub fn access(part: Partition) -> Access {
     }
     if !part.writable_disk {
         return Access::Closed("CranOS only reads disks on USB and SATA.");
+    }
+    if !part.service_can_run && !part.service_runs {
+        return Access::Closed("Changes need the virtualization of an AMD processor. This computer does not offer it.");
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,
@@ -243,6 +257,23 @@ pub struct Claim {
     pub running: bool,
 }
 
+/// Returns the places that a program needs. `image` is the path of a disk image, or the name of an
+/// image in the folder of the programs on one of the disks `vols`. `folders` holds the home and the
+/// folders that the program mounts.
+pub fn needs<'a>(label: &str, running: bool, image: &str, folders: impl IntoIterator<Item = &'a str>, vols: &[&str]) -> Vec<Claim> {
+    let mut paths: Vec<String> = folders.into_iter().map(String::from).collect();
+    let name = image.trim().trim_end_matches(".img");
+    if name.contains('/') {
+        paths.push(image.trim().into());
+    } else if !name.is_empty() {
+        for vol in vols {
+            paths.push(format!("/{vol}/{PROGRAMS}/{name}.img"));
+            paths.push(format!("/{vol}/{PROGRAMS}/images/{name}.img"));
+        }
+    }
+    paths.iter().filter_map(|path| Place::parse(path).ok()).map(|place| Claim { place, label: label.into(), running }).collect()
+}
+
 /// Returns the reason when a program needs `place` or something below it.
 pub fn claimed(claims: &[Claim], place: &Place) -> Option<String> {
     let name = place.name();
@@ -254,7 +285,13 @@ pub fn claimed(claims: &[Claim], place: &Place) -> Option<String> {
     })
 }
 
-/// Returns the reason when nobody may create, rename, move or delete the entry at `place`.
+/// Returns the reason when nobody may create an entry in `folder`. A new entry takes nothing away
+/// from a program that uses the folder.
+pub fn refuses_new(survey: &Survey, folder: &Place) -> Option<String> {
+    refusal(survey, &[], &folder.child(names::NEW_FOLDER))
+}
+
+/// Returns the reason when nobody may rename, move or delete the entry at `place`.
 pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<String> {
     let name = place.name();
     let mut names = place.names();

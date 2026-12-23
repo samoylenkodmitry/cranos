@@ -99,6 +99,30 @@ def exercise(port, capture):
     wait(lambda: default() == before, "the standard app does not return")
     print("PASS Open With stores a default app and takes it back", flush=True)
 
+    # Nobody can change the boot volume. Its menu shows the commands in gray, with the reason.
+    code, reply = client.post_json("/desktop", {"action": "files_change", "op": "access", "path": path})
+    access = json.loads(reply)
+    assert code == 200 and access["writable"] is False and access["reason"], (code, reply)
+    point = d.center(d.control(tag="files:item:NOTE.TXT", clickable=True))
+    d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1], button=1))
+    wait(lambda: "files:menu:trash" in shown(), "a right click opens no menu")
+    d.screen("files-item-menu")
+    rows = {tag: c["enabled"] for tag, c in shown().items() if tag.startswith("files:menu:")}
+    assert rows == {"files:menu:open": True, "files:menu:rename": False, "files:menu:trash": False}, rows
+    key("Escape")
+    wait(lambda: "files:menu:trash" not in shown(), "Escape does not close the menu")
+    for code in ("Delete", "F2"):
+        key(code)
+    code, reply = client.post_json("/desktop", {"action": "files_change", "op": "trash", "path": path})
+    if code == 200:
+        change = json.loads(reply)["id"]
+        ask = {"action": "files_change", "op": "status", "id": change}
+        state = wait(lambda: (now := json.loads(client.post_json("/desktop", ask)[1]))["state"] in ("done", "failed") and now,
+                     "the change does not end")
+        assert state["state"] == "failed", state
+    assert "files:name" not in shown() and "NOTE.TXT" in names(), "a key changed the boot volume"
+    print("PASS A volume that nobody can change shows the reason", flush=True)
+
     # Without an index the search offers to build one. Then it finds the text of the file.
     assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
     d.post("/input", dict(type="key", code="f", ctrl=True))

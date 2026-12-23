@@ -278,6 +278,7 @@ pub enum InputTarget {
     ChatDraft,
     KiwixQuery,
     FilesSearch,
+    FilesName,
     EditorBody,
     EditorName,
     WebQuery,
@@ -295,6 +296,7 @@ impl InputTarget {
             Self::ChatDraft => "chat_draft",
             Self::KiwixQuery => "kiwix_query",
             Self::FilesSearch => "files_search",
+            Self::FilesName => "files_name",
             Self::EditorBody => "editor_body",
             Self::EditorName => "editor_name",
             Self::WebQuery => "web_query",
@@ -1234,7 +1236,7 @@ pub fn format_clock_utc() -> String {
     }
 }
 
-fn sort_dir_entries(entries: &mut [FsDirEntry]) {
+pub fn sort_dir_entries(entries: &mut [FsDirEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)

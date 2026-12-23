@@ -201,7 +201,7 @@ impl<S: Storage> Disk<'_, S> {
         let Some(old) = old else {
             return Err(Fault::Refused(format!("CranOS does not know the old place of {}", from.name())));
         };
-        self.check(survey, &old)?;
+        self.check_new(survey, &old)?;
         // The folder can be gone. Then it comes back empty.
         let mut folder = Place::root(vol);
         let parent = old.parent();
@@ -215,7 +215,7 @@ impl<S: Storage> Disk<'_, S> {
         }
         for number in 1..=names::MAX_NUMBER {
             let to = folder.child(&names::numbered(old.name(), number));
-            self.check(survey, &to)?;
+            self.check_new(survey, &to)?;
             match self.rename(from, &to).await {
                 Err(Fault::Status(STATUS_EEXIST)) => continue,
                 done => done?,

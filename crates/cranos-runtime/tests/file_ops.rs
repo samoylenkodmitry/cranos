@@ -8,7 +8,7 @@ use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
 use cranos_runtime::file_ops::edit::NameEdit;
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
-use cranos_runtime::file_ops::{Change, Claim, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, names, run};
+use cranos_runtime::file_ops::{Ask, Change, Claim, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, names, run};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::vfs_bridge::*;
@@ -660,7 +660,8 @@ fn a_program_keeps_its_image_and_its_home() {
     for path in ["/vol0/cranos/homes/app", "/vol0/cranos/homes/app/Downloads", "/vol0/cranos/homes/app/Downloads/f"] {
         assert!(running.run(trash(&running, &[path])).unwrap_err().contains("Editor runs"), "{path}");
     }
-    running.run(new_folder("vol0:/cranos/homes/app/Downloads", None)).unwrap_err();
+    // A new folder takes nothing away from the program.
+    running.run(new_folder("vol0:/cranos/homes/app/Downloads", None)).unwrap();
     running.run(trash(&running, &["/vol0/cranos/other"])).unwrap();
 }
 
@@ -684,6 +685,50 @@ fn a_file_stays_until_its_last_user_ends() {
         fake.run(trash(&fake, &[free])).unwrap();
     }
     fake.run(rename(&fake, "/vol0/work/plan", "z")).unwrap();
+}
+
+#[test]
+fn a_program_names_its_image_its_home_and_its_mounts() {
+    let of = |image: &str, folders: &[&str]| {
+        let claims = rules::needs("Editor", true, image, folders.iter().copied(), &["vol0", "ntfs2"]);
+        assert!(claims.iter().all(|claim| claim.running && claim.label == "Editor"));
+        claims.iter().map(|claim| claim.place.shown()).collect::<Vec<_>>()
+    };
+    let both = ["vol0:/cranos/app.img", "vol0:/cranos/images/app.img", "/ntfs2/cranos/app.img", "/ntfs2/cranos/images/app.img"];
+    assert_eq!(of("app", &[]), both);
+    assert_eq!(of("app.img", &[]), both);
+    assert_eq!(of("vol0:/cranos/win11.img", &["/ntfs2/cranos/homes/app", "not a path"]), ["/ntfs2/cranos/homes/app", "vol0:/cranos/win11.img"]);
+    assert!(of("", &[]).is_empty());
+}
+
+#[test]
+fn a_running_program_does_not_stop_a_new_file() {
+    let mut fake = Fake::new(&["/vol0/work/a.txt", "/vol0/other/b"]);
+    fake.run(trash(&fake, &["/vol0/work/a.txt"])).unwrap();
+    fake.claims.push(Claim { place: place("/vol0/work"), label: "Editor".into(), running: true });
+    fake.run(Change::NewFolder { folder: place("/vol0/work"), name: None }).unwrap();
+    fake.run(Change::PutBack { items: vec![seen(&fake.tree(), "/vol0/.Trash-0/files/a.txt")] }).unwrap();
+    let paths = fake.paths();
+    assert!(["/vol0/work/a.txt", "/vol0/work/untitled folder"].iter().all(|path| paths.iter().any(|known| known == path)), "{paths:?}");
+    fake.run(trash(&fake, &["/vol0/work/a.txt"])).unwrap_err();
+}
+
+#[test]
+fn the_api_asks_for_the_same_changes() {
+    let ask = |op: &str, paths: &[&str], name: Option<&str>, confirm| {
+        Ask { op: op.into(), paths: paths.iter().map(|path| path.to_string()).collect(), name: name.map(String::from), confirm }
+            .change("2026-12-23T18:00:00".into())
+    };
+    let seen = |path: &str| Seen { place: place(path), is_dir: None, size: None };
+    assert_eq!(ask("new_folder", &["vol0:/a"], None, false), Ok(Change::NewFolder { folder: place("/vol0/a"), name: None }));
+    assert_eq!(ask("rename", &["vol0:/a"], Some("b"), false), Ok(Change::Rename { item: seen("/vol0/a"), name: "b".into() }));
+    let trashed = Change::Trash { items: vec![seen("/vol0/a"), seen("/vol0/b")], date: "2026-12-23T18:00:00".into() };
+    assert_eq!(ask("trash", &["vol0:/a", "/vol0/b"], None, false), Ok(trashed));
+    assert!(ask("empty_trash", &["vol0:/"], None, false).unwrap_err().contains("confirm"));
+    assert_eq!(ask("empty_trash", &["vol0:/"], None, true), Ok(Change::EmptyTrash { vol: "vol0".into() }));
+    for (op, paths, name) in [("rename", &["vol0:/a"][..], None), ("rename", &[], Some("b")), ("trash", &[], None), ("trash", &["../a"], None), ("erase", &["vol0:/a"], None)] {
+        assert!(ask(op, paths, name, true).is_err(), "{op} {paths:?}");
+    }
 }
 
 #[test]
@@ -714,7 +759,7 @@ fn each_home_has_one_row_of_downloads() {
     assert_eq!(shown[0], ("Editor +1", &Target::Folder(place("/ntfs2/cranos/homes/shared"))));
     assert_eq!(shown[1], ("Browser", &Target::Folder(place("/vol0/cranos/homes/browser"))));
     assert_eq!(shown[2].0, "Player");
-    assert!(matches!(shown[2].1, Target::Hidden(why) if why.contains("player.img") && why.contains("Open the program")));
+    assert!(matches!(shown[2].1, Target::Hidden(why) if why.contains("Player") && why.contains("Open the program")));
     assert_eq!(shown.len(), 3);
 }
 
@@ -807,7 +852,7 @@ fn a_disk_of_windows_without_a_mount_counts_too() {
 
 #[test]
 fn each_closed_disk_says_why() {
-    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true };
+    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true };
     assert_eq!(access(open), Access::Write);
     assert_eq!(access(Partition { fs: FsKind::Ntfs, ..open }), Access::Write);
     assert_eq!(access(Partition { owner: "host_ro", service_runs: false, ..open }), Access::Later);
@@ -820,9 +865,14 @@ fn each_closed_disk_says_why() {
         (Partition { owner: "legacy_cranvol", ..open }, "keeps its home"),
         (Partition { owner: "unmounting", ..open }, "ejected"),
         (Partition { owner: "host_ro", ..open }, "did not open"),
+        (Partition { owner: "host_ro", service_runs: false, service_can_run: false, ..open }, "virtualization"),
     ] {
         assert!(matches!(access(part), Access::Closed(why) if why.contains(word)), "{part:?}: {:?}", access(part));
     }
+    for kind in [FsKind::Ext4, FsKind::Ntfs, FsKind::Btrfs, FsKind::Xfs, FsKind::Exfat, FsKind::Vfat, FsKind::F2fs, FsKind::Iso9660] {
+        assert_eq!(rules::kind_of(kind.label()), kind);
+    }
+    assert_eq!(rules::kind_of("zfs"), FsKind::Unknown);
     for (vol, word) in [("ram", "memory"), ("data0", "own data"), ("esp0", "starts from")] {
         assert!(rules::closed_place(vol).contains(word));
         assert!(Fake::new(&[]).run(empty_trash(vol)).unwrap_err().contains(word));

@@ -161,7 +161,6 @@ pub enum UiAction {
     FilesSelect(String),
     /// Goes back or forward in the history of folders.
     FilesStep(crate::files_ui::Step),
-    FilesUp,
     FilesOpen(String),
     FilesOpenWith {
         path: String,

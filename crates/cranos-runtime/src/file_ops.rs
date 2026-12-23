@@ -122,6 +122,45 @@ pub struct Seen {
     pub size: Option<u64>,
 }
 
+/// A change in the words of the desktop API.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    pub op: String,
+    pub paths: Vec<String>,
+    pub name: Option<String>,
+    /// Allows a change that nobody can take back.
+    pub confirm: bool,
+}
+
+impl Ask {
+    /// `date` is the time for the Trash, like `2026-12-23T18:00:00`.
+    pub fn change(&self, date: String) -> Result<Change, String> {
+        let places = self.paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>()?;
+        let one = || match places.as_slice() {
+            [place] => Ok(place.clone()),
+            _ => Err(format!("{} needs one path", self.op)),
+        };
+        let seen = || {
+            if places.is_empty() {
+                return Err(format!("{} needs a path", self.op));
+            }
+            Ok(places.iter().map(|place| Seen { place: place.clone(), is_dir: None, size: None }).collect())
+        };
+        match self.op.as_str() {
+            "new_folder" => Ok(Change::NewFolder { folder: one()?, name: self.name.clone() }),
+            "rename" => {
+                let name = self.name.clone().ok_or("rename needs a name")?;
+                Ok(Change::Rename { item: Seen { place: one()?, is_dir: None, size: None }, name })
+            }
+            "trash" => Ok(Change::Trash { items: seen()?, date }),
+            "put_back" => Ok(Change::PutBack { items: seen()? }),
+            "empty_trash" if !self.confirm => Err("empty_trash deletes files for good. Send \"confirm\": true.".into()),
+            "empty_trash" => Ok(Change::EmptyTrash { vol: one()?.vol().into() }),
+            other => Err(format!("CranOS does not know the change {other}")),
+        }
+    }
+}
+
 /// A change that a person asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -312,6 +351,11 @@ impl<S: Storage> Disk<'_, S> {
         if self.0.cancelled() { Err(Fault::Cancelled) } else { Ok(()) }
     }
 
+    /// Refuses a new entry at `place`. A program that uses the folder keeps all its files.
+    fn check_new(&self, survey: &Survey, place: &Place) -> Result<(), Fault> {
+        rules::refusal(survey, &[], place).map_or(Ok(()), |why| Err(Fault::Refused(why)))
+    }
+
     /// Refuses a change at `place`. The claims are read now, because a program can start at any time.
     fn check(&self, survey: &Survey, place: &Place) -> Result<(), Fault> {
         match rules::refusal(survey, &self.0.claims(), place) {
@@ -336,7 +380,7 @@ impl<S: Storage> Disk<'_, S> {
             loop {
                 let place = folder.child(&names::numbered(wanted, number));
                 place.check()?;
-                self.check(survey, &place)?;
+                self.check_new(survey, &place)?;
                 match self.make_folder(&place, 0o755).await {
                     Err(Fault::Status(STATUS_EEXIST)) if name.is_none() && number < names::MAX_NUMBER => number += 1,
                     Err(fault) => return Err(fault),
@@ -358,7 +402,7 @@ impl<S: Storage> Disk<'_, S> {
             let to = from.parent().child(name);
             to.check()?;
             self.check(survey, from)?;
-            self.check(survey, &to)?;
+            self.check_new(survey, &to)?;
             self.check_seen(item).await?;
             if to == *from {
                 return Ok(to);

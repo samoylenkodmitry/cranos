@@ -7,10 +7,11 @@ use std::rc::Rc;
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
 use cranos_shell::controls::*;
 use cranos_shell::document::{CodeActions, Document};
-use cranos_shell::files::{Browser, BrowserView, Item, Pick, Place, Preview};
+use cranos_runtime::file_ops::edit::NameEdit;
+use cranos_shell::files::{Browser, BrowserView, Item, Notice, OnRow, Place, Preview, footer};
 use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
-use cranos_shell::menu::{Command, Menu, MenuItem};
+use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::shell::*;
 use cranos_shell::appearance::LookPicker;
@@ -101,15 +102,50 @@ fn Backdrop() {
     );
 }
 
+/// What a person does in the Files window.
+#[derive(Clone, Copy, PartialEq)]
+enum Files {
+    Look,
+    /// Two rows and the menu of a right click.
+    Menu,
+    /// The same menu on a disk that nobody can change.
+    Closed,
+    Rename,
+    Trash,
+}
+
+#[composable]
+fn FilesMenu(scene: Files) {
+    let p = palette();
+    let closed = scene == Files::Closed;
+    let command = |label: &str, hint: &str| Command::new(label, none).hint(hint).enabled(!closed);
+    let mut items = vec![command("Rename", "F2").enabled(false).into(), command("Move 2 Items to Trash", "Del").into()];
+    if closed {
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::Note("Windows is not fully shut down. Start Windows and shut it down completely to change files here.".into()));
+    }
+    let (width, height) = (menu_width(&items), menu_height(&items));
+    Box(
+        Modifier::empty()
+            .absolute_offset(470.0, 262.0)
+            .size_points(width, height)
+            .background(p.panel)
+            .rounded_corners(radius::PANEL)
+            .border(1.0, p.outline, RoundedCornerShape::uniform(radius::PANEL)),
+        BoxSpec::default(),
+        move || Menu(items.clone()),
+    );
+}
+
 /// The Files window with a selected file.
 #[composable]
-fn FilesWindow(width: f32) {
+fn FilesWindow(width: f32, scene: Files) {
     Backdrop();
     let place = |name: &str, symbol, selected| Place {
         tag: name.into(), name: name.into(), symbol, selected, open: Action::new(none),
     };
-    let item = |name: &str, kind, kind_name, bytes, selected| Item { name: name.into(), kind, kind_name, bytes, selected };
-    let items = vec![
+    let item = |name: &str, kind, kind_name, bytes, selected| Item { name: name.into(), kind, kind_name, bytes, selected, edit: None };
+    let mut items = vec![
         item("Documents", FileKind::Folder, "Folder", None, false),
         item("Pictures", FileKind::Folder, "Folder", None, false),
         item("kernel.rs", FileKind::Code, "Code", Some(48_211), false),
@@ -125,24 +161,43 @@ fn FilesWindow(width: f32) {
         item("worker.elf", FileKind::Program, "Binary", Some(912_000), false),
         item("data.bin", FileKind::Other, "Binary", Some(12), false),
     ];
+    let (in_trash, closed) = (scene == Files::Trash, scene == Files::Closed);
+    match scene {
+        Files::Menu | Files::Closed => items[4].selected = true,
+        Files::Rename => items[3].edit = Some(NameEdit::new("Notes about the boot order.md", false)),
+        Files::Trash => drop(items.drain(..8)),
+        Files::Look => {}
+    }
+    let status = footer(items.len(), 0, items.iter().filter(|item| item.selected).count(), None);
     let state = Browser {
         places: vec![
-            ("Favorites", vec![place("Home", Symbol::Home, true), place("Memory", Symbol::Chip, false)]),
-            ("Locations", vec![place("Linux Disk", Symbol::Drive, false), place("Windows Disk", Symbol::Drive, false), place("Boot Volume", Symbol::Bolt, false)]),
+            ("Locations", vec![
+                place("Linux Disk", Symbol::Drive, !in_trash && !closed), place("Windows Disk", Symbol::Windows, closed),
+                place("Boot Volume", Symbol::Bolt, false), place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
+            ]),
+            ("Program Downloads", vec![place("Editor +2", Symbol::Download, false), place("Browser", Symbol::Download, false)]),
         ],
-        title: "Home".into(),
+        title: if in_trash { "Trash" } else { "home" }.into(),
         back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
         query: String::new(), typing: false, focus_query: Action::new(none),
         more: Action::new(none),
-        items: items.into(), pick: Pick::new(|_| {}),
-        preview: Some(Preview {
+        items: items.into(), on_row: OnRow::new(|_, _| {}), on_space: Action::new(none),
+        notice: in_trash.then(|| Notice {
+            text: "Delete 6 items for good? You cannot bring them back.".into(),
+            detail: String::new(),
+            buttons: vec![
+                ("files:keep", "Cancel".into(), ButtonKind::Normal, Action::new(none)),
+                ("files:delete", "Delete".into(), ButtonKind::Destructive, Action::new(none)),
+            ],
+        }),
+        preview: matches!(scene, Files::Look | Files::Rename).then(|| Preview {
             name: "Notes about the boot order.md".into(), kind: FileKind::Text, detail: "Text, 6 KB".into(),
             text: "# Boot order\n\nThe loader reads the kernel from the boot volume.\nThe kernel then starts the other cores.".into(),
             app: "Files Preview".into(), open: Action::new(none), other_apps: Action::new(none),
         }),
         reading: false, stop_reading: Action::new(none), search: None, stop_search: Action::new(none),
-        path: ["Linux Disk", "home"].map(|name| (name.into(), Action::new(none))).into(),
-        status: "14 items".into(),
+        path: [if closed { "Windows Disk" } else { "Linux Disk" }, if in_trash { "Trash" } else { "home" }].map(|name| (name.into(), Action::new(none))).into(),
+        status,
     };
     crate::place(140.0, 70.0, move || {
         let state = state.clone();
@@ -150,6 +205,9 @@ fn FilesWindow(width: f32) {
             BrowserView(state.clone(), width, rememberLazyListState(), remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
         });
     });
+    if matches!(scene, Files::Menu | Files::Closed) {
+        FilesMenu(scene);
+    }
 }
 
 /// The launcher with its grid, or with the matches of a search.
@@ -439,11 +497,20 @@ fn main() {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
         });
         save(folder.join(format!("files-{}.png", look.as_str())), || {
-            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(1000.0));
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(1000.0, Files::Look));
         });
         save(folder.join(format!("files-narrow-{}.png", look.as_str())), || {
-            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0));
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0, Files::Look));
         });
+        let scenes: [(&str, fn()); 4] = [
+            ("menu", || FilesWindow(1000.0, Files::Menu)),
+            ("closed", || FilesWindow(1000.0, Files::Closed)),
+            ("rename", || FilesWindow(1000.0, Files::Rename)),
+            ("trash", || FilesWindow(1000.0, Files::Trash)),
+        ];
+        for (name, scene) in scenes {
+            save(folder.join(format!("files-{name}-{}.png", look.as_str())), scene);
+        }
         save(folder.join(format!("reader-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Reader);
         });

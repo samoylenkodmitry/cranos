@@ -80,6 +80,8 @@ python3 scripts/test_disk_faults_boot.py --efi dist/cranos.efi --app dist/privat
 python3 scripts/test_nvme_namespace_boot.py --efi dist/cranos.efi --app dist/private.elf
 ```
 
+The last test needs QEMU 11. An older version cannot remove a namespace. The test then ends with exit code 77 and CI reports SKIP.
+
 ## Select a file for another process
 
 The desktop shows **Files** in the title bar after the loader verifies the installation against DATA.CFG. Open two registered programs. The owner can select a name with **Next file** and choose **Allow** for a running recipient. The dialog identifies installations by registered ELF filename because different applications can have the same display title. The trusted desktop can replace the one selection for each recipient. No program request or application tool argument can mint a grant. Anyone with full desktop input access can operate the picker. The remote console must therefore be trusted.

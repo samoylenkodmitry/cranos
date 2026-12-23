@@ -157,6 +157,15 @@ class Image:
         self.binary(snap_wait, "cranos_snap_wait")
         if b"cran-wait-socket-v1" in Path(snap_wait).read_bytes():
             self.write("etc/cran-wait-socket-v1", "1\n")
+        cranos_init = self._prebuilt("cranos_init")
+        if cranos_init is None and self.prebuilt_dir is None:
+            cranos_init = build / "cranos_init"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_init.c",
+                            "-o", cranos_init], check=True)
+        if cranos_init is not None:
+            self.binary(cranos_init, "cranos_init")
+            if b"cran-init-v1" in Path(cranos_init).read_bytes():
+                self.write("etc/cran-init-v1", "1\n")
         zygote = self._prebuilt("cranos_zygote")
         if zygote is None:
             zygote = build / "cranos_zygote"

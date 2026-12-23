@@ -9,3 +9,4 @@
 !docs/screenshots/*.png
 *.fd
 *.sock
+__pycache__/

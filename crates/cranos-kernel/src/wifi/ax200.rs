@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::process::is_device_range;
 use cranos_runtime::wifi::controller::{WifiHardware, WifiRxEvent};
 use cranos_runtime::wifi::frame::{
     ETH_TYPE_EAPOL, FC_FROM_DS, FC_ORDER, FC_PROTECTED, FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP,
@@ -246,7 +247,7 @@ impl Ax200Hw {
         };
 
         let mmio = read_mmio_bar0(dev.bus, dev.dev, dev.func);
-        if mmio == 0 || mmio >= (512u64 << 30) {
+        if !is_device_range(mmio, BAR0_MAP_SIZE) {
             return Err(format!(
                 "AX200 PCI {:02x}:{:02x}.{} has unusable BAR0 {:#x}",
                 dev.bus, dev.dev, dev.func, mmio

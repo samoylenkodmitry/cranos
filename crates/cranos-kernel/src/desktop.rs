@@ -395,6 +395,9 @@ pub struct DesktopState {
     pub launcher: Option<crate::launcher::LauncherState>,
     pub power_menu_open: bool,
     pub clipboard_open: bool,
+    /// Container that was in front when the clipboard opened. The panel sends to this one.
+    pub clipboard_target: Option<cranos_runtime::surface::Binding>,
+    pub restart_dialog: bool,
     pub dock_overflow_open: bool,
     pub bar_menu: Option<BarMenu>,
     pub open_tray_id: Option<u64>,
@@ -474,6 +477,8 @@ impl DesktopState {
             layout: LayoutMode::Floating,
             launcher: None,
             power_menu_open: false,
+            clipboard_target: None,
+            restart_dialog: false,
             clipboard_open: false,
             dock_overflow_open: false,
             bar_menu: None,
@@ -612,6 +617,7 @@ impl DesktopState {
     pub fn has_popover(&self) -> bool {
         self.launcher.is_some()
             || self.power_menu_open
+            || self.restart_dialog
             || self.clipboard_open
             || self.dock_overflow_open
             || self.bar_menu.is_some()
@@ -623,6 +629,7 @@ impl DesktopState {
     pub fn close_popovers(&mut self) {
         self.launcher = None;
         self.power_menu_open = false;
+        self.restart_dialog = false;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
         self.bar_menu = None;
@@ -647,6 +654,7 @@ impl DesktopState {
         let next = !self.clipboard_open;
         self.close_popovers();
         self.clipboard_open = next;
+        self.clipboard_target = next.then(crate::live_window::active_binding).flatten();
     }
 
     pub fn open_context_menu(&mut self, sx: f32, sy: f32) {

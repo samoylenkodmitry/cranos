@@ -204,10 +204,10 @@ pub fn configure_pat_wc() {
 
 /// Splits any 1 GiB page containing `phys..phys+size` into 2 MiB pages inside
 /// the identity map and applies `cache_bits` (e.g. `1 << 3` = PWT for PAT1=WC,
-/// or `(1 << 3) | (1 << 4)` = PWT|PCD for PAT3=UC).
-pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache_bits: u64) {
+/// or `(1 << 3) | (1 << 4)` = PWT|PCD for PAT3=UC). Return false without memory for a table.
+pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache_bits: u64) -> bool {
     if pml4_phys == 0 || size == 0 {
-        return;
+        return false;
     }
     const PRESENT: u64 = 1 << 0;
     const WRITABLE: u64 = 1 << 1;
@@ -228,7 +228,7 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
 
             if (pml4[i4] & PRESENT) == 0 {
                 let Some(pdpt_phys) = crate::mem::alloc_zeroed_page_phys() else {
-                    return;
+                    return false;
                 };
                 pml4[i4] = pdpt_phys | PRESENT | WRITABLE;
             }
@@ -236,12 +236,12 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
 
             if (pdpt[i3] & PRESENT) == 0 {
                 let Some(pd_phys) = crate::mem::alloc_zeroed_page_phys() else {
-                    return;
+                    return false;
                 };
                 pdpt[i3] = pd_phys | PRESENT | WRITABLE;
             } else if (pdpt[i3] & HUGE) != 0 {
                 let Some(pd_phys) = crate::mem::alloc_zeroed_page_phys() else {
-                    return;
+                    return false;
                 };
                 let pd = &mut *(pd_phys as *mut [u64; 512]);
                 let gib_base = ((i4 as u64) << 39) | ((i3 as u64) << 30);
@@ -266,6 +266,7 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
         asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
     }
+    true
 }
 
 pub const PAT_WC_BITS: u64 = 1 << 3; // PWT=1, PCD=0, PAT=0 -> PAT1 = WC

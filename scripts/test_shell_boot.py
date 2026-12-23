@@ -2,6 +2,7 @@
 """Verify the clean daily shell: 4-anchor dock, obscured native raise, duplicate
 process badges, workspace switching, two Linux guests, and 1024px dock overflow."""
 import argparse
+from http.client import HTTPException
 import json
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ WIN_RE = re.compile(r'"([^"]+)"@\((-?\d+),(-?\d+),(\d+)x(\d+),d=(\d+),v=(\d+)\)'
 POPOVER_TITLES = {
     "__launcher",
     "__quick_settings",
+    "__restart",
     "__clipboard_manager",
     "__system_menu",
     "__app_menu",
@@ -249,6 +251,47 @@ def exercise_desktop(client, log_path, capture):
 
     app("stop", one)
     app("stop", two)
+
+    # 12. Each restart control asks first. Escape and Cancel stop it. Return and the letters do nothing.
+    def key(code, **mods):
+        d.post("/input", dict(type="key", code=code, **mods))
+
+    def dialog(shown):
+        wait_host(log_path, lambda _, ws: any(w["title"] == "__restart" for w in ws) == shown,
+                  f"restart question shown={shown}")
+
+    d.press(tag="bar:system")
+    d.press(tag="menu:restart")
+    dialog(True)
+    d.screen("restart")
+    key("Enter")
+    key("r")
+    assert d.control(tag="restart:confirm", reachable=True)
+    key("Escape")
+    dialog(False)
+    d.press(tag="bar:control")
+    d.press(tag="control:restart")
+    d.press(tag="restart:cancel")
+    dialog(False)
+    key("Delete", ctrl=True, alt=True)
+    dialog(True)
+    d.press(tag="dock:files")
+    dialog(False)
+    assert "[cranos] Clean teardown and reboot" not in log_path.read_text(errors="replace")
+    print("PASS a restart asks first, and Escape or Cancel stops it", flush=True)
+    d.press(tag="bar:control")
+    d.press(tag="control:restart")
+    point = d.center(d.control(tag="restart:confirm", clickable=True))
+    # The computer can stop before it answers this click.
+    try:
+        d.click(point)
+    except (OSError, HTTPException):
+        pass
+    end = time.monotonic() + 30
+    while "[cranos] Clean teardown and reboot" not in log_path.read_text(errors="replace"):
+        assert time.monotonic() < end, "the confirmed restart did not start"
+        time.sleep(0.05)
+    print("PASS the confirmed restart ends the desktop", flush=True)
 
 
 def exercise_narrow(client, log_path, capture):

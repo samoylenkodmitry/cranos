@@ -18,7 +18,7 @@ use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
 };
 use cranos_shell::edge;
-use cranos_shell::icons::{AppIcon, Symbol};
+use cranos_shell::icons::{AppIcon, Symbol, SymbolView};
 use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
 use cranos_shell::shell::{
     self as parts, BarSymbol, BarText, ControlTile, Dock, DockItem, HoverLabel, HoverSink,
@@ -503,7 +503,10 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
         ControlCenter(&shared, &s);
     }
     if d.clipboard_open {
-        ClipboardPanel(&shared, screen);
+        ClipboardPanel(&shared, screen, d.clipboard_target);
+    }
+    if d.restart_dialog {
+        RestartDialog(&shared, screen);
     }
     if !d.has_popover() || d.launcher.is_some() {
         Notifications(&shared, &s);
@@ -537,7 +540,7 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         workspace_command(shared, d, 0).into(),
         workspace_command(shared, d, 1).into(),
         MenuItem::Separator,
-        Command::new("Restart", act(shared, UiAction::Reboot)).tag("menu:restart").into(),
+        Command::new("Restart…", act(shared, UiAction::AskRestart)).tag("menu:restart").into(),
     ]
 }
 
@@ -728,7 +731,7 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         )
         .into(),
         MenuItem::Separator,
-        Command::new("Restart", act(shared, UiAction::Reboot)).into(),
+        Command::new("Restart…", act(shared, UiAction::AskRestart)).into(),
     ]
 }
 
@@ -871,18 +874,16 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
         .position(|name| s.power_label.eq_ignore_ascii_case(name))
         .unwrap_or(usize::MAX);
     let heat = s.thermal_pill.clone();
-    let screen = crate::fb::ui_present_stats();
-    let mut facts = Vec::new();
-    if s.perf.last_tok_per_sec_x10 > 0 {
-        facts.push(format!(
+    let facts = if s.perf.last_tok_per_sec_x10 > 0 {
+        format!(
             "{} tok/s, {} GB/s, context {}",
             tenths(s.perf.last_tok_per_sec_x10),
             tenths(s.perf.last_gb_per_sec_x10),
             s.perf.kv_pos
-        ));
-    }
-    facts.push(format!("Screen: {}, {} µs", screen.mode, screen.avg_us));
-    let facts = facts.join("   ");
+        )
+    } else {
+        String::new()
+    };
     let shared = Rc::clone(shared);
     Popover("__quick_settings", place, move || {
         let p = palette();
@@ -973,7 +974,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     });
                 });
                 let facts = facts.clone();
-                let restart = Rc::new(act(&shared, UiAction::Reboot));
+                let restart = Rc::new(act(&shared, UiAction::AskRestart));
                 Row(
                     Modifier::empty().fill_max_width(),
                     RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
@@ -986,7 +987,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         let run = Rc::clone(&restart);
                         PushButton(
                             "control:restart".into(),
-                            "Restart".into(),
+                            "Restart…".into(),
                             ButtonKind::Normal,
                             true,
                             move || run(),
@@ -1086,10 +1087,62 @@ const CLIPBOARD_W: f32 = 400.0;
 const CLIPBOARD_ROWS: usize = 8;
 const CLIPBOARD_ROW_H: f32 = 46.0;
 
-/// History of the clipboard and the permission of the front container.
+/// Question before a restart. No key confirms it.
 #[composable(no_skip)]
-fn ClipboardPanel(shared: &Shared, screen: Size) {
-    let clip = Rc::new(crate::clipboard::ui_snapshot(crate::live_window::active_binding()));
+fn RestartDialog(shared: &Shared, screen: Size) {
+    let (width, height) = (300.0, 178.0);
+    let place = Rect {
+        x: libm::roundf((screen.width - width) * 0.5),
+        y: libm::roundf((screen.height - height) * 0.38),
+        width,
+        height,
+    };
+    let shared = Rc::clone(shared);
+    Popover("__restart", place, move || {
+        let shared = Rc::clone(&shared);
+        Column(
+            Modifier::empty().fill_max_size().padding(space::L),
+            ColumnSpec::default()
+                .vertical_arrangement(LinearArrangement::spaced_by(space::S))
+                .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
+            move || {
+                let p = palette();
+                SymbolView(Symbol::Restart, 36.0, p.label);
+                Label("Restart the computer?".into(), strong(p.label, size::BODY), Modifier::empty());
+                Label(
+                    "Open programs will close.".into(),
+                    text(p.label_secondary, size::CAPTION),
+                    Modifier::empty(),
+                );
+                let shared = Rc::clone(&shared);
+                Row(
+                    Modifier::empty().padding_symmetric(0.0, space::S),
+                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
+                    move || {
+                        let cancel = change(&shared, |_| {});
+                        PushButton("restart:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, cancel);
+                        PushButton(
+                            "restart:confirm".into(),
+                            "Restart".into(),
+                            ButtonKind::Destructive,
+                            true,
+                            act(&shared, UiAction::Reboot),
+                        );
+                    },
+                );
+            },
+        );
+    });
+}
+
+/// History of the clipboard and the permission of the container that was in front.
+#[composable(no_skip)]
+fn ClipboardPanel(
+    shared: &Shared,
+    screen: Size,
+    target: Option<cranos_runtime::surface::Binding>,
+) {
+    let clip = Rc::new(crate::clipboard::ui_snapshot(target));
     let rows = clip.entries.len().min(CLIPBOARD_ROWS);
     let list = if rows == 0 { 56.0 } else { rows as f32 * (CLIPBOARD_ROW_H + 2.0) };
     let container = if clip.focused_binding.is_some() { 48.0 } else { 0.0 };
@@ -1162,7 +1215,13 @@ fn ClipboardContainer(
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             let p = palette();
-            Label(label.clone(), text(p.label, size::BODY), Modifier::empty().weight(1.0));
+            Column(Modifier::empty().weight(1.0), ColumnSpec::default(), {
+                let label = label.clone();
+                move || {
+                    Label("Send to".into(), text(p.label_secondary, size::SMALL), Modifier::empty());
+                    Label(label.clone(), strong(p.label, size::BODY), Modifier::empty());
+                }
+            });
             let policy = Rc::clone(&shared);
             let labels = vec!["Ask".into(), "Always".into()];
             Segments("clipboard:policy".into(), labels, usize::from(auto), move |index| {

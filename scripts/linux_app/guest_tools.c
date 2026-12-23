@@ -115,13 +115,15 @@ static int set_up(const struct place *at) {
     if (show_all(at->image, at->out) || join(path, at->tools, "list")) return -1;
     FILE *list = fopen(path, "r");
     if (!list) return -1;
+    /* launch.sh copies this file to the log of the program. */
+    FILE *kept = join(path, at->tools, "kept") ? NULL : fopen(path, "w");
     while (!bad && fgets(line, sizeof(line), list)) {
         int words = sscanf(line, "%255s %255s %15s", name, need, word), skip = 0;
         if (words < 2) continue;
         for (int i = 0; i < failures; i++) skip |= !strcmp(need, failed[i]);
         if (skip || (strcmp(need, "-") && (join(path, at->image, need) || access(path, F_OK)))) continue;
         if (words == 3 && (join(path, at->tools, name) || !starts(path))) {
-            fprintf(stderr, "CranOS keeps %s of this image. The new one does not start.\n", name);
+            if (kept) fprintf(kept, "CranOS keeps %s of this image. The new one does not start.\n", name);
             bad = failures == MAX_FAILED;
             if (!bad) strcpy(failed[failures++], name);
             continue;
@@ -129,6 +131,7 @@ static int set_up(const struct place *at) {
         bad = put(at, name);
     }
     fclose(list);
+    if (kept) fclose(kept);
     return bad;
 }
 

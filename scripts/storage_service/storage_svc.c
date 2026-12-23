@@ -314,14 +314,16 @@ static int save_marks(const struct mounted_part *part, int wait) {
 /* Volumes whose disk still holds a mark that is gone from the list. */
 static unsigned g_unsaved;
 
-static int save_parts(unsigned parts) {
+/* `lost` has a bit for each volume with a lost mark. The result is an error of a volume in `needed`. A
+ * broken disk must not stop the changes on the other ones. */
+static int save_lost(unsigned lost, unsigned needed) {
     int status = 0;
-    g_unsaved |= parts;
+    g_unsaved |= lost;
     for (int i = 0; i < g_part_count; i++) {
         if (!(g_unsaved & 1U << i)) continue;
         int rc = g_parts[i].stamped ? save_marks(&g_parts[i], 1) : 0;
         if (rc == 0) g_unsaved &= ~(1U << i);
-        if (status == 0) status = rc;
+        else if (status == 0 && (needed & 1U << i)) status = rc;
     }
     return status;
 }
@@ -553,8 +555,9 @@ static int before_change(const struct place *p, uint16_t op, uint16_t origin) {
     if (op == OP_MKDIR && exists) return 0;
     if (real_place(p, path, sizeof(path)) != 0) {
         /* Without the folder of this place the request fails and changes nothing. */
-        return errno == ENOENT ? 0 : save_parts(drop_part(&g_marks, -1));
+        return errno == ENOENT ? 0 : save_lost(drop_part(&g_marks, -1), ~0U);
     }
+    int part = part_of(path);
     unsigned parts = drop_changed(&g_marks, path, op == OP_RENAME, origin);
     /* The desktop follows a link at the end. */
     if (!p->guest && realpath(p->name, path)) {
@@ -565,14 +568,20 @@ static int before_change(const struct place *p, uint16_t op, uint16_t origin) {
     int in_folder = op == OP_UNLINK || op == OP_RENAME || op == OP_SYMLINK || op == OP_MKDIR || op == OP_RMDIR;
     if (exists && S_ISREG(st.st_mode) && st.st_nlink > 1 && !in_folder)
         parts |= drop_part(&g_marks, part_of(path));
-    return save_parts(parts);
+    return save_lost(parts, part < 0 ? ~0U : parts | 1U << part);
+}
+
+/* A file has one path here. FAT and NTFS find a file under other spellings too, so a change could miss
+ * its mark. The desktop also writes FAT volumes by itself, past this service. */
+static int has_exact_names(const char *fs) {
+    return strcmp(fs, "ext4") == 0 || strcmp(fs, "btrfs") == 0 || strcmp(fs, "xfs") == 0 || strcmp(fs, "f2fs") == 0;
 }
 
 /* The desktop sends `watch` before the program stops, `keep` when it stands still and `ask` before it
  * continues. */
 static int handle_mark(const struct place *p, uint32_t step, uint64_t number, uint16_t origin) {
     char folder[PATH_MAX];
-    if (step == MARK_FORGET) return save_parts(forget_mark(&g_marks, number));
+    if (step == MARK_FORGET) return save_lost(forget_mark(&g_marks, number), ~0U);
     if (!realpath(p->name, folder)) return -errno;
     struct mark *mark = find_mark(&g_marks, number);
     int found = mark && strcmp(mark->folder, folder) == 0;
@@ -580,12 +589,11 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     int part = part_of(folder);
     if (part < 0 || !g_parts[part].rw) return -EROFS;
     if (step == MARK_WATCH) {
-        /* The desktop writes FAT volumes and its disk files in this folder by itself, past this
-         * service. */
-        if (strcmp(g_parts[part].fs, "vfat") == 0 || is_within("/cranos/homes", folder + strlen(g_parts[part].root)))
+        /* The desktop writes the disk files in this folder by itself, past this service. */
+        if (!has_exact_names(g_parts[part].fs) || is_within("/cranos/homes", folder + strlen(g_parts[part].root)))
             return -EOPNOTSUPP;
         int lost = watch_folder(&g_marks, part, folder, number, origin);
-        return lost < 0 ? -EINVAL : save_parts((unsigned)lost);
+        return lost < 0 ? -EINVAL : save_lost((unsigned)lost, (unsigned)lost);
     }
     if (step != MARK_KEEP || !found || mark->kept) return -ENOENT;
     /* The files come first. After a power loss a mark without them would be wrong. */
@@ -809,7 +817,7 @@ static int handle_rpc(uint8_t *buf) {
     uint16_t origin = rd_u16(buf + 6);
     struct place from, to;
 
-    if (!only_reads(op) && !changes_places(op)) (void)save_parts(drop_part(&g_marks, -1));
+    if (!only_reads(op) && !changes_places(op)) (void)save_lost(drop_part(&g_marks, -1), 0);
     switch (op) {
     case OP_HOME_MARK: {
         int status = find_place(pay, len, 0, &from);

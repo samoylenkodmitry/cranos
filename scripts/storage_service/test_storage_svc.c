@@ -236,12 +236,23 @@ static void test_marks(void) {
     assert(asks(50) && asks(51) && mark(MARK_FORGET, HOME, 50, 0) == 0 && !asks(50) && asks(51));
     assert(!strstr(on_disk.text, "0000000000000032") && mark(MARK_FORGET, HOME, 51, 0) == 0 && on_disk.len == 0);
 
-    /* The disk does not take the lost mark: the change must not happen. */
+    /* The disk does not take the lost mark: the change must not happen. The other disk still works. */
+    char second[256];
+    assert(mkdir("parts/vol1", 0755) == 0 && snprintf(second, sizeof(second), "%s", part->root) > 0);
+    second[strlen(second) - 1] = '1';
+    strcpy(g_parts[1].root, second);
+    strcpy(g_parts[1].fs, "btrfs");
+    g_parts[1].rw = 1;
+    g_part_count = 2;
+    assert(host(OP_CREATE, "/vol1/f") == 0);
     closes(52);
     on_disk.error = EIO;
+    assert(asks(52) && writes("/vol1/f", 0, 0) == 0);
     assert(writes(HOME "/f", 0, 0) == -EIO && writes(HOME "/f", BASE, 5) == -EIO && on_disk.len > 0);
+    assert(writes("/vol1/f", 0, 0) == 0);
     on_disk.error = 0;
     assert(writes(HOME "/f", 0, 0) == 0 && on_disk.len == 0);
+    g_part_count = 1;
 
     /* An eject and the next mount. Only the last mount of this service counts. */
     g_marks.count = 0;
@@ -271,6 +282,8 @@ static void test_marks(void) {
     assert(mark(MARK_WATCH, "/vol0/cranos", 71, 5) == -EOPNOTSUPP && mark(MARK_WATCH, "/vol0", 71, 5) == -EOPNOTSUPP);
     strcpy(part->fs, "vfat");
     assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP && mark(MARK_FORGET, HOME, 71, 0) == 0);
+    strcpy(part->fs, "ntfs3");
+    assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP);
     part->rw = 0;
     assert(mark(MARK_WATCH, HOME, 71, 5) == -EROFS && g_marks.count == 0);
     g_part_count = 0;

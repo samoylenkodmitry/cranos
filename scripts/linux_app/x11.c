@@ -5,6 +5,7 @@
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -470,10 +471,10 @@ static XImage *read_display(Display *d, Window root, Pixmap copy, GC gc, unsigne
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
-    for (int i = 0; !d && i < 200; ++i) {
+    for (int i = 0; !d && i < 2500; ++i) {
         d = XOpenDisplay(NULL);
         if (!d)
-            usleep(25000);
+            usleep(2000);
     }
     if (!d) {
         fputs("No X display\n", stderr);
@@ -531,7 +532,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 #endif
         // Keep polling input when the display is idle. A periodic refresh
         // covers servers that omit notifications for child windows.
-        if (!damage || !started || ++idle >= 30)
+        if (!damage || ++idle >= (started ? 30u : 10u))
             dirty = 1;
         while (XPending(d)) {
             XEvent ev;
@@ -540,6 +541,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 dirty = 1;
             else if (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == DestroyNotify) {
                 moved = 1;
+                if (!started && ev.type == MapNotify)
+                    dirty = 1;
                 // The next program can get the same window ID.
                 if (ev.type == DestroyNotify && ev.xdestroywindow.window == placed)
                     placed = None;
@@ -612,9 +615,11 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             }
             XDestroyImage(x);
         }
-        if (!started)
-            usleep(50000);
         XFlush(d);
+        if (!started && !dirty && !XEventsQueued(d, QueuedAlready)) {
+            struct pollfd pfd = {.fd = ConnectionNumber(d), .events = POLLIN};
+            (void)poll(&pfd, 1, 5);
+        }
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
             if (!e) {

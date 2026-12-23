@@ -100,6 +100,15 @@ chmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true
 ip link set lo up
 # Keep private overlay metadata outside the user-writable directory.
 mkdir -m 700 /tmp/volume
+chown 1000:1000 /tmp/home /tmp/run
+chmod 700 /tmp/home /tmp/run
+if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
+    insmod /mnt/fuse.ko || true
+fi
+mkdir -p /sys/fs/cgroup
+if mount -n -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null; then
+    [[ -w /sys/fs/cgroup/cgroup.subtree_control ]] && printf '+memory +pids\n' > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+fi
 fi
 if [[ $1 == base ]]; then
     exec /mnt/cranos_snap_wait --base-template
@@ -201,7 +210,6 @@ chown 1000:1000 /tmp/home /tmp/run
 chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
-ip link set lo up
 # Scoped live VFS grants (/grants) and per-container configured host mounts (/host/<alias>).
 vfs_base=
 if [[ ${CRANOS_VFS_RO:-0} == 1 && -n ${CRANOS_VFS_ROOT:-} && -d ${CRANOS_VFS_ROOT:-} ]]; then
@@ -221,19 +229,28 @@ elif [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]] || ( [[ ${CRANOS_
     if [[ ${CRANOS_DIR_HOME:-0} == 1 || ",${CRANOS_MOUNTS:-}," == *":rw,"* ]]; then
         vfs_scoped_args=(--rw "${vfs_scoped_args[@]}")
     fi
-    /mnt/vfs_ro "${vfs_scoped_args[@]}" &
-    vfs_scoped_pid=$!
-    for ((i=0;i<500;i++)); do
-        [[ -f $vfs_scoped_ready ]] && break
-        kill -0 "$vfs_scoped_pid" 2>/dev/null || break
-        if (( i < 40 )); then sleep .002; else sleep .02; fi
-    done
-    if [[ ! -f $vfs_scoped_ready ]] || ! kill -0 "$vfs_scoped_pid" 2>/dev/null; then
-        kill "$vfs_scoped_pid" 2>/dev/null || true
-        if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
-            exit 79
+    if [[ -f /mnt/etc/cran-vfs-daemon-v1 ]]; then
+        if ! /mnt/vfs_ro --daemon "${vfs_scoped_args[@]}" || [[ ! -s $vfs_scoped_ready ]]; then
+            if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
+                exit 79
+            fi
+            vfs_base=
         fi
-        vfs_base=
+    else
+        /mnt/vfs_ro "${vfs_scoped_args[@]}" &
+        vfs_scoped_pid=$!
+        for ((i=0;i<500;i++)); do
+            [[ -f $vfs_scoped_ready ]] && break
+            kill -0 "$vfs_scoped_pid" 2>/dev/null || break
+            if (( i < 40 )); then sleep .002; else sleep .02; fi
+        done
+        if [[ ! -f $vfs_scoped_ready ]] || ! kill -0 "$vfs_scoped_pid" 2>/dev/null; then
+            kill "$vfs_scoped_pid" 2>/dev/null || true
+            if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
+                exit 79
+            fi
+            vfs_base=
+        fi
     fi
 fi
 if [[ -n $vfs_base ]]; then

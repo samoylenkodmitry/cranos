@@ -106,6 +106,7 @@ fn output_sink_routing_and_scaled_mixer_obey_volume_and_mute() {
     assert_eq!(m.write(src, &pcm), Some(16));
 
     let mut out = [[0i16; 2]; 2];
+    m.admit(0, 0);
     let peak = m.render_scaled(&mut out, 50, false);
     assert_eq!(out[0], [10_000, -5_000]);
     assert_eq!(peak, 10_000);

@@ -13,9 +13,14 @@ use crate::kprintln;
 use crate::mem;
 use crate::pci::{Device, pci_disable_bus_master, pci_read32, pci_write32};
 pub(crate) mod background;
+mod controller;
+mod disk;
 mod io;
 mod queue;
-use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
+use controller::NvmeController;
+use cranos_runtime::nvme_recovery::{Controller, Event, FATAL, READY};
+pub use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
+use queue::{NvmeCmd, NvmeQueue};
 
 #[derive(Clone, Debug)]
 pub struct NvmeDiskInfo {
@@ -28,21 +33,6 @@ pub struct NvmeDiskInfo {
     pub pci_loc: (u8, u8, u8),
 }
 
-struct NvmeController {
-    pci_loc: (u8, u8, u8),
-    bar0: u64,
-    model: String,
-    serial: String,
-    firmware: String,
-    max_xfer_bytes: usize,
-    admin_q: NvmeQueue,
-    admin_buf_phys: u64,
-    io_q: NvmeQueue,
-    background: background::Slot,
-    prp_list_phys: u64,
-    bounce_phys: u64,
-}
-
 struct NvmeNamespace {
     ctrl_idx: usize,
     nsid: u32,
@@ -53,6 +43,20 @@ struct NvmeNamespace {
 static mut NVME_CTRLS: Vec<NvmeController> = Vec::new();
 static mut NVME_DISKS: Vec<NvmeNamespace> = Vec::new();
 
+/// Reports each change in the recovery of a controller.
+fn log((bus, dev, func): (u8, u8, u8), event: Event) {
+    let at = format!("[nvme] {bus:02x}:{dev:02x}.{func}");
+    match event {
+        Event::AbortSent(cid) => kprintln!("{at} command {cid} timed out, sent an abort"),
+        Event::Finished => kprintln!("{at} the lost command finished, no reset"),
+        Event::ResetStarted => kprintln!("{at} controller reset"),
+        Event::ResetDone => kprintln!("{at} ready after a reset"),
+        Event::Failed(reason) => kprintln!("{at} failed: {reason}"),
+        Event::Removed => kprintln!("{at} the disk was removed"),
+        Event::Returned => kprintln!("{at} the disk returned"),
+    }
+}
+
 /// Sends NVMe normal shutdown notification (`CC.SHN = 0b01`) to every active controller,
 /// waits bounded for `CSTS.SHST == 0b10`, and disables PCI bus-master DMA before reboot.
 pub fn shutdown() {
@@ -62,7 +66,8 @@ pub fn shutdown() {
             let cc_addr = c.bar0 + 0x14;
             let csts_addr = c.bar0 + 0x1C;
             let cc = rd32(cc_addr);
-            if (cc & 1) != 0 {
+            // A removed disk reads as all ones.
+            if (cc & 1) != 0 && cc != u32::MAX {
                 wr32(cc_addr, (cc & !(3 << 14)) | (1 << 14));
                 let dl = cpu::now_nanos().saturating_add(250_000_000);
                 while cpu::now_nanos() < dl {
@@ -100,10 +105,7 @@ fn wr64(addr: u64, val: u64) {
     wr32(addr + 4, (val >> 32) as u32);
 }
 
-fn init_one_nvme(
-    pci: &Device,
-    pml4_phys: u64,
-) -> Option<(NvmeController, Vec<(u32, usize, u64)>)> {
+fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
     if pci.bar0_is_io || pci.bar0 == 0 {
         return None;
     }
@@ -150,17 +152,23 @@ fn init_one_nvme(
     let id_buf = mem::alloc_dma_zeroed(4096, 4096)?;
     let prp_list_phys = mem::alloc_dma_zeroed(4096, 4096)?;
 
+    let admin_q = NvmeQueue::new(asq_phys, acq_phys, bar + 0x1000, bar + 0x1000 + db_stride);
+    let io_q = NvmeQueue::new(
+        iosq_phys,
+        iocq_phys,
+        bar + 0x1000 + 2 * db_stride,
+        bar + 0x1000 + 3 * db_stride,
+    );
+    let pci_loc = (pci.bus, pci.dev, pci.func);
+    let mut ctrl = NvmeController::new(pci_loc, bar, to_ms, admin_q, io_q, id_buf, prp_list_phys);
+
     // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4)
-    let aqa = (((Q_DEPTH - 1) as u32) << 16) | ((Q_DEPTH - 1) as u32);
-    wr32(bar + 0x24, aqa);
-    wr64(bar + 0x28, asq_phys);
-    wr64(bar + 0x30, acq_phys);
-    wr32(bar + 0x14, (4 << 20) | (6 << 16) | 1);
+    ctrl.enable();
 
     let deadline = cpu::now_nanos() + to_ms * 1_000_000;
     loop {
         let csts = rd32(bar + 0x1C);
-        if (csts & 2) != 0 {
+        if (csts & FATAL) != 0 {
             kprintln!(
                 "[nvme] {:02x}:{:02x}.{} fatal status CSTS={:#x}",
                 pci.bus,
@@ -170,7 +178,7 @@ fn init_one_nvme(
             );
             return None;
         }
-        if (csts & 1) != 0 {
+        if (csts & READY) != 0 {
             break;
         }
         if cpu::now_nanos() >= deadline {
@@ -185,23 +193,11 @@ fn init_one_nvme(
         cpu::busy_wait_us(500);
     }
 
-    let mut admin_q = NvmeQueue::new(asq_phys, acq_phys, bar + 0x1000, bar + 0x1000 + db_stride);
-
-    // 4. Identify Controller (opc=0x06, CNS=1)
-    let mut id_ctrl = NvmeCmd::ZERO;
-    id_ctrl.cdw0 = 0x06;
-    id_ctrl.prp1 = id_buf;
-    id_ctrl.cdw10 = 1;
-    if admin_q.submit_and_wait(id_ctrl, 3_000).is_err() {
-        return None;
-    }
-
-    let id_bytes = unsafe { core::slice::from_raw_parts(id_buf as *const u8, 4096) };
-    let serial = String::from(core::str::from_utf8(&id_bytes[4..24]).unwrap_or("").trim());
-    let model = core::str::from_utf8(&id_bytes[24..64])
-        .unwrap_or("NVMe SSD")
-        .trim();
-    let model_str = String::from(if model.is_empty() { "NVMe SSD" } else { model });
+    // 4. Identify Controller
+    let identify = ctrl.setup_command(controller::IDENTIFY);
+    ctrl.admin_q.submit_and_wait(identify, 3_000).ok()?;
+    (ctrl.serial, ctrl.model) = controller::identity(ctrl.admin_reply());
+    let id_bytes = ctrl.admin_reply();
     let firmware = String::from(core::str::from_utf8(&id_bytes[64..72]).unwrap_or("").trim());
     let mdts = id_bytes[77];
     let max_xfer_bytes = if mdts > 0 {
@@ -209,120 +205,51 @@ fn init_one_nvme(
     } else {
         256 * 1024
     };
+    let nn = u32::from_le_bytes(id_bytes[516..520].try_into().unwrap()).clamp(1, 8);
+    ctrl.firmware = firmware;
     // Keep the old maximum read size when possible. A smaller allocation
     // still supports every sector size on machines with fragmented memory.
-    let (max_xfer_bytes, bounce_phys) = match mem::alloc_dma_zeroed(max_xfer_bytes, 4096) {
+    (ctrl.max_xfer_bytes, ctrl.bounce_phys) = match mem::alloc_dma_zeroed(max_xfer_bytes, 4096) {
         Some(buffer) => (max_xfer_bytes, buffer),
         None if max_xfer_bytes > 128 * 1024 => (128 * 1024, mem::alloc_dma_zeroed(128 * 1024, 4096)?),
         None => return None,
     };
-    let nn = u32::from_le_bytes([id_bytes[516], id_bytes[517], id_bytes[518], id_bytes[519]])
-        .clamp(1, 8);
 
-    // 5. Set Features: Number of Queues (opc=0x09, FID=0x07, request 1 SQ + 1 CQ)
-    // Required by strict NVMe 1.4/2.0 controllers (e.g. Samsung 9100 PRO / Realtek)
-    // before Create I/O CQ/SQ.
-    let mut set_nq = NvmeCmd::ZERO;
-    set_nq.cdw0 = 0x09;
-    set_nq.cdw10 = 0x07; // FID = Number of Queues
-    set_nq.cdw11 = 0; // NSQR=0 (1 SQ), NCQR=0 (1 CQ)
-    let _ = admin_q.submit_and_wait(set_nq, 2_000);
-
-    // 6. Create I/O Completion Queue 1 (opc=0x05) and I/O Submission Queue 1 (opc=0x01)
-    let mut mk_cq = NvmeCmd::ZERO;
-    mk_cq.cdw0 = 0x05;
-    mk_cq.prp1 = iocq_phys;
-    mk_cq.cdw10 = (((Q_DEPTH - 1) as u32) << 16) | 1;
-    mk_cq.cdw11 = 1; // PC=1, IEN=0
-    if admin_q.submit_and_wait(mk_cq, 3_000).is_err() {
-        return None;
-    }
-
-    let mut mk_sq = NvmeCmd::ZERO;
-    mk_sq.cdw0 = 0x01;
-    mk_sq.prp1 = iosq_phys;
-    mk_sq.cdw10 = (((Q_DEPTH - 1) as u32) << 16) | 1;
-    mk_sq.cdw11 = (1 << 16) | 1; // CQID=1, PC=1
-    if admin_q.submit_and_wait(mk_sq, 3_000).is_err() {
-        return None;
+    // 5. Set the number of queues, then create the completion queue and the submission queue
+    let queues = ctrl.setup_command(controller::QUEUE_COUNT);
+    let _ = ctrl.admin_q.submit_and_wait(queues, 2_000);
+    for step in [controller::COMPLETION_QUEUE, controller::SUBMISSION_QUEUE] {
+        let create = ctrl.setup_command(step);
+        ctrl.admin_q.submit_and_wait(create, 3_000).ok()?;
     }
 
     // 6. Identify active Namespaces (1..=nn)
-    let mut namespaces = Vec::new();
     for nsid in 1..=nn {
-        admin_q.prepare().ok()?;
+        ctrl.admin_q.prepare().ok()?;
         unsafe { core::ptr::write_bytes(id_buf as *mut u8, 0, 4096) };
-        let mut id_ns = NvmeCmd::ZERO;
-        id_ns.cdw0 = 0x06;
-        id_ns.nsid = nsid;
-        id_ns.prp1 = id_buf;
-        id_ns.cdw10 = 0; // CNS=0 Identify Namespace
-        if admin_q.submit_and_wait(id_ns, 2_000).is_err() {
+        let identify = ctrl.identify_namespace(nsid);
+        if ctrl.admin_q.submit_and_wait(identify, 2_000).is_err() {
             continue;
         }
-        let ns_bytes = unsafe { core::slice::from_raw_parts(id_buf as *const u8, 4096) };
-        let nsze = u64::from_le_bytes([
-            ns_bytes[0],
-            ns_bytes[1],
-            ns_bytes[2],
-            ns_bytes[3],
-            ns_bytes[4],
-            ns_bytes[5],
-            ns_bytes[6],
-            ns_bytes[7],
-        ]);
-        if nsze == 0 {
+        let Some((sector_size, nsze)) = controller::geometry(ctrl.admin_reply()) else {
             continue;
-        }
-        let flbas = (ns_bytes[26] & 0x0F) as usize;
-        let lbads = ns_bytes[128 + flbas * 4 + 2];
-        if !(9..=12).contains(&lbads) {
-            continue;
-        }
-        let sector_size = 1usize << lbads;
+        };
         let size_gib = (nsze as u128 * sector_size as u128) / (1024 * 1024 * 1024);
         kprintln!(
             "[nvme] {:02x}:{:02x}.{} '{}' NS{} ({} GiB, {}B sectors, max_xfer={}KiB)",
             pci.bus,
             pci.dev,
             pci.func,
-            model_str,
+            ctrl.model,
             nsid,
             size_gib,
             sector_size,
-            max_xfer_bytes / 1024
+            ctrl.max_xfer_bytes / 1024
         );
-        namespaces.push((nsid, sector_size, nsze));
+        ctrl.namespaces.push((nsid, sector_size, nsze));
     }
 
-    if namespaces.is_empty() {
-        return None;
-    }
-
-    let io_q = NvmeQueue::new(
-        iosq_phys,
-        iocq_phys,
-        bar + 0x1000 + 2 * db_stride,
-        bar + 0x1000 + 3 * db_stride,
-    );
-
-    Some((
-        NvmeController {
-            pci_loc: (pci.bus, pci.dev, pci.func),
-            bar0: bar,
-            model: model_str,
-            serial,
-            firmware,
-            max_xfer_bytes,
-            admin_q,
-            admin_buf_phys: id_buf,
-            io_q,
-            background: background::Slot::default(),
-            prp_list_phys,
-            bounce_phys,
-        },
-        namespaces,
-    ))
+    (!ctrl.namespaces.is_empty()).then_some(ctrl)
 }
 
 /// Initializes every PCIe NVMe SSD controller in the boot inventory.
@@ -333,17 +260,16 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
 
     for dev in all_pci {
         if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02 {
-            if let Some((ctrl, nss)) = init_one_nvme(dev, pml4_phys) {
-                let ctrl_idx = ctrls.len();
-                ctrls.push(ctrl);
-                for (nsid, sector_size, total_sectors) in nss {
+            if let Some(ctrl) = init_one_nvme(dev, pml4_phys) {
+                for &(nsid, sector_size, total_sectors) in &ctrl.namespaces {
                     disks.push(NvmeNamespace {
-                        ctrl_idx,
+                        ctrl_idx: ctrls.len(),
                         nsid,
                         sector_size,
                         total_sectors,
                     });
                 }
+                ctrls.push(ctrl);
             }
         }
     }
@@ -388,62 +314,6 @@ pub fn disk_info(disk_idx: usize) -> Option<NvmeDiskInfo> {
             total_sectors: d.total_sectors,
             pci_loc: c.pci_loc,
         })
-    }
-}
-
-pub fn read_bytes(disk_idx: usize, byte_offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-    if dst.is_empty() {
-        return Ok(());
-    }
-    read_bytes_phys(disk_idx, byte_offset, dst.as_mut_ptr() as u64, dst.len())
-}
-
-/// Writes bytes to an NVMe namespace (read-modify-write via bounce buffer + NVM Flush).
-pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    unsafe {
-        let disks = &*(&raw const NVME_DISKS);
-        let ctrls = &mut *(&raw mut NVME_CTRLS);
-        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
-        let total_bytes = d.total_sectors.saturating_mul(d.sector_size as u64);
-        if byte_offset.saturating_add(src.len() as u64) > total_bytes {
-            return Err("NVMe write past end of disk");
-        }
-        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.write_bytes_bounce(d.nsid, d.sector_size, byte_offset, src)
-    }
-}
-
-/// Writes bytes to an NVMe namespace without forcing a per-write hardware NVM Flush.
-/// Callers must issue [`flush_disk`] on explicit barriers (`VIRTIO_BLK_T_FLUSH` / close).
-pub fn write_bytes_noflush(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    unsafe {
-        let disks = &*(&raw const NVME_DISKS);
-        let ctrls = &mut *(&raw mut NVME_CTRLS);
-        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
-        let total_bytes = d.total_sectors.saturating_mul(d.sector_size as u64);
-        if byte_offset.saturating_add(src.len() as u64) > total_bytes {
-            return Err("NVMe write past end of disk");
-        }
-        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.write_bytes_bounce_noflush(d.nsid, d.sector_size, byte_offset, src)
-    }
-}
-
-/// Issues a hardware NVM Flush command (`0x00`) on `disk_idx` so prior volatile writes are durable.
-pub fn flush_disk(disk_idx: usize) -> Result<(), &'static str> {
-    unsafe {
-        let disks = &*(&raw const NVME_DISKS);
-        let ctrls = &mut *(&raw mut NVME_CTRLS);
-        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
-        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.prepare_sync()?;
-        c.flush_ns(d.nsid)
     }
 }
 
@@ -494,28 +364,6 @@ pub fn gpt_partitions() -> Vec<GptPartition> {
         }
     }
     parts
-}
-
-pub fn read_bytes_phys(
-    disk_idx: usize,
-    byte_offset: u64,
-    dst_phys: u64,
-    len: usize,
-) -> Result<(), &'static str> {
-    if len == 0 {
-        return Ok(());
-    }
-    unsafe {
-        let disks = &*(&raw const NVME_DISKS);
-        let ctrls = &mut *(&raw mut NVME_CTRLS);
-        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
-        let total_bytes = d.total_sectors.saturating_mul(d.sector_size as u64);
-        if byte_offset.saturating_add(len as u64) > total_bytes {
-            return Err("NVMe read past end of disk");
-        }
-        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.read_bytes_phys(d.nsid, d.sector_size, byte_offset, dst_phys, len)
-    }
 }
 
 fn le_u128_lo(bytes: &[u8]) -> u64 {
@@ -579,7 +427,9 @@ pub fn smart_and_gpt_report() -> String {
         }
         out.push_str(&format!("NVMe SMART & Storage Audit ({} ctrl / {} ns):\n", ctrls.len(), disks.len()));
         for (ci, c) in ctrls.iter_mut().enumerate() {
-            if c.admin_q.prepare().is_err() {
+            if !c.admin_ready() {
+                let state = c.recovery.health().label();
+                out.push_str(&format!("  [nvme{ci}] '{}' sn='{}' state={state}\n", c.model, c.serial));
                 continue;
             }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
@@ -679,7 +529,10 @@ pub fn smart_alerts() -> Vec<String> {
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
         for (ci, c) in ctrls.iter_mut().enumerate() {
-            if c.admin_q.prepare().is_err() {
+            if !c.admin_ready() {
+                let level = if c.recovery.is_ready() { "WARN" } else { "CRITICAL" };
+                let state = c.recovery.health().label();
+                alerts.push(format!("[{level}] nvme{ci} '{}': state={state}, no SMART log", c.model));
                 continue;
             }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
@@ -737,7 +590,7 @@ pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
                 continue;
             }
             // Read up to 16 entries * 64 bytes = 1024 bytes (256 dwords -> NUMDL = 255)
-            if c.admin_q.prepare().is_err() {
+            if !c.admin_ready() {
                 continue;
             }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 1024);
@@ -786,6 +639,9 @@ pub fn run_device_self_test(ctrl_idx: usize, extended: bool) -> Result<String, &
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
         let c = ctrls.get_mut(ctrl_idx).ok_or("invalid NVMe controller index")?;
+        if !c.admin_ready() {
+            return Err("the NVMe controller accepts no admin command");
+        }
         let mut cmd = NvmeCmd::ZERO;
         cmd.cdw0 = 0x14; // Device Self-Test
         cmd.nsid = 0xFFFF_FFFF;
@@ -815,7 +671,7 @@ pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
                 continue;
             }
             // Device Self-Test Log is 564 bytes (141 dwords -> NUMDL = 140)
-            if c.admin_q.prepare().is_err() {
+            if !c.admin_ready() {
                 continue;
             }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 564);

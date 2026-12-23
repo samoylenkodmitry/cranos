@@ -347,8 +347,10 @@ impl FilesUiState {
 
     /// Action that opens the selected row.
     pub fn open_selected(&self) -> Option<UiAction> {
-        let entry = self.visible().find(|e| self.path_of(e) == self.selected_path)?;
-        Some(open_action(self.selected_path.clone(), entry.is_dir))
+        // The preview and its path follow the selection one step later.
+        let one = self.selection.names().len() == 1;
+        let entry = self.visible().find(|e| if one { self.selection.has(&e.name) } else { self.path_of(e) == self.selected_path })?;
+        Some(open_action(self.path_of(entry), entry.is_dir))
     }
 
     /// True when this click is the second one on the row.
@@ -673,7 +675,7 @@ fn move_to_trash(s: &mut UiShared) {
 
 /// Keeps the selected items for Paste. The disk does not change yet.
 fn keep(s: &mut UiShared, way: Way) {
-    let items = s.files.chosen();
+    let items = take_chosen(s);
     let Some(first) = items.first() else { return };
     let mut why = file_ops::closed_source(first.place.vol());
     if way == Way::Move {
@@ -698,7 +700,7 @@ fn paste(s: &mut UiShared) {
 
 /// Makes a second item beside each selected one.
 fn duplicate(s: &mut UiShared) {
-    let (items, Some(to)) = (s.files.chosen(), s.files.place()) else { return };
+    let (items, Some(to)) = (take_chosen(s), s.files.place()) else { return };
     if !items.is_empty() {
         s.files.begin(Change::Transfer { items, to, way: Way::Copy, clash: None, date: file_ops::date() });
     }

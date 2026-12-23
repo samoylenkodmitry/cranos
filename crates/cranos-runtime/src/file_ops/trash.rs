@@ -5,7 +5,7 @@
 //! the item, so the move is one rename. The old path is on the disk before the rename. A power loss
 //! between the two steps leaves the item at its old place.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 use super::{Disk, Done, Fault, Place, Progress, Seen, Storage, Survey, names, rules};
 use crate::vfs_bridge::*;
@@ -69,6 +69,12 @@ fn old_place(vol: &str, text: &[u8]) -> Option<Place> {
     }
     place.check().ok()?;
     Some(place)
+}
+
+/// Refuses the old place of an item when the disk or an installed system needs it. A program loses
+/// nothing when an item comes back.
+fn check_back(survey: &Survey, place: &Place) -> Result<(), Fault> {
+    rules::refuses_place(survey, place).map_or(Ok(()), |why| Err(Fault::Refused(why)))
 }
 
 pub(super) fn items_text(count: usize) -> String {
@@ -211,14 +217,10 @@ impl<S: Storage> Disk<'_, S> {
         }
         self.check_seen(item).await?;
         let info = info_of(vol, from.name());
-        let old = match self.read(&info, MAX_INFO_BYTES).await {
-            Err(Fault::Status(STATUS_ENOENT)) => None,
-            text => old_place(vol, &text?),
-        };
-        let Some(old) = old else {
+        let Some(old) = self.old_place(from).await? else {
             return Err(Fault::Refused(format!("CranOS does not know the old place of {}", from.name())));
         };
-        self.check_new(survey, &old)?;
+        check_back(survey, &old)?;
         // The folder can be gone. Then it comes back empty.
         let mut folder = Place::root(vol);
         let parent = old.parent();
@@ -232,7 +234,7 @@ impl<S: Storage> Disk<'_, S> {
         }
         for number in 1..=names::MAX_NUMBER {
             let to = folder.child(&names::numbered(old.name(), number));
-            self.check_new(survey, &to)?;
+            check_back(survey, &to)?;
             match self.rename(from, &to).await {
                 Err(Fault::Status(STATUS_EEXIST)) => continue,
                 done => done?,
@@ -246,12 +248,48 @@ impl<S: Storage> Disk<'_, S> {
         Err(Fault::Refused(format!("The folder has too many items with the name {}", old.name())))
     }
 
+    /// Place of an item before it came to the Trash.
+    async fn old_place(&self, item: &Place) -> Result<Option<Place>, Fault> {
+        match self.read(&info_of(item.vol(), item.name()), MAX_INFO_BYTES).await {
+            Err(Fault::Status(STATUS_ENOENT)) => Ok(None),
+            text => Ok(old_place(item.vol(), &text?)),
+        }
+    }
+
+    /// Looks at an item of the Trash and at everything below it. An error keeps the whole item.
+    async fn check_delete(&self, item: &Place, is_dir: bool) -> Result<(), Fault> {
+        if let Some(why) = rules::claimed(&self.0.claims(), item) {
+            return Err(Fault::Refused(why));
+        }
+        let mut waiting = vec![(item.clone(), self.old_place(item).await?, is_dir)];
+        while let Some((place, old, is_dir)) = waiting.pop() {
+            self.stopped()?;
+            // A Linux desktop can move the folders of the programs to the Trash.
+            if old.as_ref().is_some_and(rules::keeps_programs) {
+                return Err(Fault::Refused(format!("{} holds programs of CranOS. Put it back.", item.name())));
+            }
+            place.request_path()?;
+            if is_dir {
+                let below = self.list(&place).await?.into_iter();
+                waiting.extend(below.map(|entry| {
+                    (place.child(&entry.name), old.as_ref().map(|old| old.child(&entry.name)), entry.is_dir)
+                }));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn empty_trash(&self, vol: &str) -> Result<Done, String> {
         let files = trash_files(vol);
         let items = match self.list(&files).await {
             Err(Fault::Status(STATUS_ENOENT)) => Vec::new(),
             items => items.map_err(|fault| fault.text("The Trash"))?,
         };
+        // The whole Trash passes the checks before the first file goes.
+        for item in &items {
+            self.0.progress(Progress { done: 0, name: item.name.clone() });
+            self.check_delete(&files.child(&item.name), item.is_dir).await.map_err(|fault| fault.text(&item.name))?;
+        }
         let mut done = 0;
         for (index, item) in items.iter().enumerate() {
             let place = files.child(&item.name);

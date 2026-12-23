@@ -194,10 +194,27 @@ const VOLUME_NAMES: [&str; 8] = [
     "$RECYCLE.BIN", "hiberfil.sys", "lost+found", "pagefile.sys", "Recovery", "RECYCLER", "swapfile.sys", "System Volume Information",
 ];
 
-/// Folder with the images and the homes of the programs.
+/// Folder with the images, the homes and the saved states of the programs.
 const PROGRAMS: &str = "cranos";
-/// Folders in it that every installed program needs at their place.
-const PROGRAM_FOLDERS: [&str; 2] = ["homes", "images"];
+const HOMES: &str = "homes";
+const IMAGES: &str = "images";
+
+/// True when CranOS needs this entry to run programs. The kernel can read and write the blocks of an
+/// image while the service holds the volume, so the image has to stay. The files in the home folder
+/// of a program are free.
+pub(super) fn keeps_programs(place: &Place) -> bool {
+    let mut names = place.names();
+    if !names.next().is_some_and(|name| name.eq_ignore_ascii_case(PROGRAMS)) {
+        return false;
+    }
+    let image = |name: &str| name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img");
+    match (names.next(), names.next(), names.next()) {
+        (None, ..) => true,
+        (Some(name), None, _) => listed(&[HOMES, IMAGES], name) || image(name),
+        (Some(folder), Some(name), None) => folder.eq_ignore_ascii_case(HOMES) || folder.eq_ignore_ascii_case(IMAGES) && image(name),
+        _ => false,
+    }
+}
 
 fn listed(names: &[&str], name: &str) -> bool {
     names.iter().any(|known| known.eq_ignore_ascii_case(name))
@@ -307,13 +324,20 @@ pub fn claimed(claims: &[Claim], place: &Place) -> Option<String> {
 }
 
 /// Returns the reason when nobody may create an entry in `folder`. A new entry takes nothing away
-/// from a program that uses the folder.
+/// from a program that uses the folder. In the folder with the homes it would count as a home.
 pub fn refuses_new(survey: &Survey, folder: &Place) -> Option<String> {
     refusal(survey, &[], &folder.child(names::NEW_FOLDER))
 }
 
 /// Returns the reason when nobody may rename, move or delete the entry at `place`.
 pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<String> {
+    refuses_place(survey, place)
+        .or_else(|| keeps_programs(place).then(|| "CranOS keeps its programs here.".into()))
+        .or_else(|| claimed(claims, place))
+}
+
+/// Returns the reason when the disk or an installed system needs `place`.
+pub(super) fn refuses_place(survey: &Survey, place: &Place) -> Option<String> {
     let name = place.name();
     let mut names = place.names();
     let Some(first) = names.next() else {
@@ -325,19 +349,6 @@ pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<Strin
     }
     if listed(&VOLUME_NAMES, first) {
         return Some(format!("{first} belongs to the disk."));
-    }
-    if first.eq_ignore_ascii_case(PROGRAMS) {
-        let keeps = second.is_none_or(|second| !deeper && listed(&PROGRAM_FOLDERS, second));
-        let home_file = place.names().count() == 3
-            && second.is_some_and(|second| second.eq_ignore_ascii_case(PROGRAM_FOLDERS[0]))
-            && name.len() > 4
-            && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img");
-        if keeps {
-            return Some(format!("{name} holds the programs of CranOS and their homes."));
-        }
-        if home_file {
-            return Some(format!("{name} is the saved home of a program."));
-        }
     }
     for (system, base) in &survey.systems {
         let holds_system = !base.is_root() && place.holds(base);
@@ -364,5 +375,5 @@ pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<Strin
             return Some(format!("{first} belongs to the installed {label}. Change it there."));
         }
     }
-    claimed(claims, place)
+    None
 }

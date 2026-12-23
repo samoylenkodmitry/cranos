@@ -160,6 +160,7 @@ impl<S: Storage> Disk<'_, S> {
                 self.check(source, place)?;
             }
             check_name(survey.windows_names(), name)?;
+            self.check_new(survey, &job.to.child(name))?;
             self.check_seen(item).await?;
             let skipped = job.clash == Some(Clash::Skip) && job.taken(&here, survey.windows_names(), item).is_some();
             if !skipped && (job.way == Way::Copy || vol != job.to.vol()) {

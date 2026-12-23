@@ -712,9 +712,9 @@ fn the_disk_and_its_trash_stay() {
 
 #[test]
 fn a_program_keeps_its_image_and_its_home() {
-    let files = ["/vol0/cranos/app.img", "/vol0/cranos/homes/app/Downloads/f", "/vol0/cranos/other"];
-    let stopped = Fake::new(&files).claim("vol0:/cranos/app.img", false).claim("vol0:/cranos/homes/app", false);
-    for path in ["/vol0/cranos/app.img", "/vol0/cranos/homes/app"] {
+    let files = ["/vol0/vm/app.img", "/vol0/cranos/homes/app/Downloads/f", "/vol0/shared/f", "/vol0/cranos/other"];
+    let stopped = Fake::new(&files).claim("vol0:/vm/app.img", false).claim("vol0:/shared", false).claim("vol0:/cranos/homes/app", false);
+    for path in ["/vol0/vm/app.img", "/vol0/vm", "/vol0/shared"] {
         for change in [trash(&stopped, &[path]), rename(&stopped, path, "z")] {
             assert!(stopped.run(change).unwrap_err().contains("Editor needs"), "{path}");
         }
@@ -722,7 +722,7 @@ fn a_program_keeps_its_image_and_its_home() {
     stopped.run(trash(&stopped, &["/vol0/cranos/homes/app/Downloads/f", "/vol0/cranos/other"])).unwrap();
 
     let running = Fake::new(&files).claim("vol0:/cranos/homes/app", true);
-    for path in ["/vol0/cranos/homes/app", "/vol0/cranos/homes/app/Downloads", "/vol0/cranos/homes/app/Downloads/f"] {
+    for path in ["/vol0/cranos/homes/app/Downloads", "/vol0/cranos/homes/app/Downloads/f"] {
         assert!(running.run(trash(&running, &[path])).unwrap_err().contains("Editor runs"), "{path}");
     }
     // A new folder takes nothing away from the program.
@@ -798,15 +798,48 @@ fn the_api_asks_for_the_same_changes() {
 
 #[test]
 fn the_folders_of_the_programs_stay() {
-    let fake = Fake::new(&["/vol0/cranos/homes/a.img", "/vol0/cranos/homes/old/a.img", "/vol0/cranos/images/b.img", "/vol0/cranos/homes.txt"]);
-    for path in ["/vol0/cranos", "/vol0/cranos/homes", "/vol0/cranos/images", "/vol0/cranos/homes/a.img"] {
-        for change in [trash(&fake, &[path]), rename(&fake, path, "z")] {
-            let error = fake.run(change).unwrap_err();
-            assert!(error.contains("saved home of a program") || error.contains("holds the programs"), "{path}: {error}");
+    let fake = Fake::new(&[
+        "/vol0/cranos/homes/a.img", "/vol0/cranos/homes/old/a.img", "/vol0/cranos/images/b.IMG", "/vol0/cranos/snapshots.img",
+        "/vol0/cranos/homes.txt", "/vol0/cranos/images/notes", "/vol0/data/cranos/homes/x",
+    ]);
+    let before = fake.tree();
+    for path in [
+        "/vol0/cranos", "/vol0/cranos/homes", "/vol0/cranos/images", "/vol0/cranos/snapshots.img", "/vol0/cranos/homes/a.img",
+        "/vol0/cranos/homes/old", "/vol0/cranos/images/b.IMG",
+    ] {
+        for change in [trash(&fake, &["/vol0/cranos/homes.txt", path]), rename(&fake, path, "z")] {
+            assert_eq!(fake.run(change).unwrap_err(), "CranOS keeps its programs here.", "{path}");
         }
     }
-    // No setting names these.
-    fake.run(trash(&fake, &["/vol0/cranos/homes/old", "/vol0/cranos/images/b.img", "/vol0/cranos/homes.txt"])).unwrap();
+    // A new folder there would count as the home of a program.
+    assert_eq!(fake.run(new_folder("vol0:/cranos/homes", None)).unwrap_err(), "CranOS keeps its programs here.");
+    assert_eq!(fake.tree(), before);
+    let free = ["/vol0/cranos/homes/old/a.img", "/vol0/cranos/homes.txt", "/vol0/cranos/images/notes", "/vol0/data/cranos/homes"];
+    fake.run(trash(&fake, &free)).unwrap();
+}
+
+#[test]
+fn an_empty_trash_keeps_programs_from_another_desktop() {
+    for (old, item) in [("cranos", "homes/app/f"), ("cranos", "snapshots.img"), ("cranos/homes", "app/f"), ("cranos/images", "b/c.img b.img")] {
+        let files: Vec<String> = item.split(' ').map(|file| format!("/vol0/.Trash-0/files/thing/{file}")).collect();
+        let mut paths: Vec<&str> = files.iter().map(String::as_str).collect();
+        paths.push("/vol0/.Trash-0/files/a.txt");
+        let fake = Fake::new(&paths);
+        let text = format!("[Trash Info]\nPath={old}\n").into_bytes();
+        fake.state.lock().unwrap().tree.extend([
+            ("/vol0/.Trash-0/info".into(), Node::Folder),
+            ("/vol0/.Trash-0/info/thing.trashinfo".into(), Node::File(text, true)),
+        ]);
+        let before = fake.tree();
+        assert_eq!(fake.run(empty_trash("vol0")).unwrap_err(), "thing holds programs of CranOS. Put it back.", "{old}/{item}");
+        // The file before it in the list stays too.
+        assert_eq!(fake.tree(), before);
+        fake.run(put_back(&fake, "thing")).unwrap();
+        for file in &files {
+            assert_eq!(fake.text(&file.replace(".Trash-0/files/thing", old)), *file);
+        }
+        fake.run(empty_trash("vol0")).unwrap();
+    }
 }
 
 #[test]
@@ -1252,6 +1285,25 @@ fn a_transfer_says_why_it_cannot_start() {
     let fake = Fake::new(&["/vol0/x", "/vol0/to/x"]).claim("vol0:/to", true);
     assert!(fake.run(transfer(&fake, Way::Copy, &["/vol0/x"], "/vol0/to", Some(Clash::Replace))).unwrap_err().contains("Editor runs"));
     fake.run(transfer(&fake, Way::Copy, &["/vol0/x"], "/vol0/to", Some(Clash::KeepBoth))).unwrap();
+}
+
+#[test]
+fn a_transfer_leaves_the_folders_of_the_programs_alone() {
+    let fake = Fake::new(&["/vol0/b.img", "/vol0/cranos/images/b.img", "/vol0/cranos/homes/app/f", "/vol1/homes/x", "/vol1/to/"]);
+    let before = fake.tree();
+    for (way, from, to) in [
+        (Way::Move, "/vol0/cranos", "/vol1/to"), (Way::Move, "/vol0/cranos/homes/app", "/vol1/to"),
+        (Way::Move, "/vol0/cranos/images/b.img", "/vol0"), (Way::Copy, "/vol0/b.img", "/vol0/cranos/images"),
+        (Way::Copy, "/vol1/homes", "/vol0/cranos"), (Way::Copy, "/vol1/to", "/vol0/cranos/homes"),
+    ] {
+        for clash in [None, Some(Clash::Replace)] {
+            let error = fake.run(transfer(&fake, way, &[from], to, clash)).unwrap_err();
+            assert_eq!(error, "CranOS keeps its programs here.", "{way:?} {from} to {to}");
+        }
+    }
+    assert_eq!(fake.tree(), before);
+    // A copy of an image and of a home is free.
+    fake.run(transfer(&fake, Way::Copy, &["/vol0/cranos"], "/vol1/to", None)).unwrap();
 }
 
 #[test]

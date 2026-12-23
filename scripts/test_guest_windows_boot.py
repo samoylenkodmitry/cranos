@@ -54,7 +54,7 @@ def build_client(build):
     client = build / "twins"
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
                     HERE / "guest_windows" / "twins.c", *sources, "-o", client,
-                    "-lwayland-client"], check=True)
+                    "-lwayland-client", "-lxkbcommon"], check=True)
     return client
 
 

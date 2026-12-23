@@ -742,7 +742,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 }
 
 #if !defined(CRANOS_X11_TEST) && !defined(CRANOS_X11_CALL_TEST)
-int main(void) {
+int main(int argc, char **argv) {
+    /* A guest asks a new copy of this program if it starts with the libraries of its image. */
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
     const char *ctl_fifo = "/tmp/cranos-ctl.fifo";
     unlink(ctl_fifo);
     (void)mkfifo(ctl_fifo, 0600);

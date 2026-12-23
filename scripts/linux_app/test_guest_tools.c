@@ -1,0 +1,136 @@
+/* Host test: images with other contents get the right mixture of tools. It uses its own mounts. */
+#define CRANOS_TEST
+#include "guest_tools.c"
+#include <assert.h>
+#include <sched.h>
+
+static char g_root[] = "/tmp/cranos-tools-XXXXXX";
+
+static const char *in(const char *path) {
+    static char names[4][PATH_MAX];
+    static int next;
+    char *name = names[next++ % 4];
+    snprintf(name, PATH_MAX, "%s/%s", g_root, path);
+    return name;
+}
+
+static void file(const char *path, const char *text) {
+    const char *full = in(path);
+    int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    assert(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+}
+
+static int is(const char *path, const char *text) {
+    char found[64] = "";
+    int fd = open(in(path), O_RDONLY);
+    if (fd < 0) return !text;
+    ssize_t n = read(fd, found, sizeof(found) - 1);
+    close(fd);
+    return text && n == (ssize_t)strlen(text) && !strcmp(found, text);
+}
+
+static int run(void) {
+    char image[PATH_MAX], tools[PATH_MAX], out[PATH_MAX];
+    snprintf(image, sizeof(image), "%s", in("image"));
+    snprintf(tools, sizeof(tools), "%s", in("tools"));
+    snprintf(out, sizeof(out), "%s", in("mnt"));
+    assert(!mount("mnt", out, "tmpfs", 0, "mode=0755,size=1m"));
+    return set_up(&(struct place){image, tools, out});
+}
+
+static void fresh(void) {
+    assert(!umount2(in("mnt"), MNT_DETACH));
+}
+
+static void write_id(const char *path, unsigned id) {
+    char line[32];
+    int n = snprintf(line, sizeof(line), "0 %u 1\n", id), fd = open(path, O_WRONLY);
+    assert(fd >= 0 && write(fd, line, (size_t)n) == n && !close(fd));
+}
+
+/* Root has its own mounts. Another user needs a user namespace for them. */
+static void own_mounts(void) {
+    unsigned user = getuid(), group = getgid();
+    if (user == 0) {
+        assert(!unshare(CLONE_NEWNS));
+    } else {
+        assert(!unshare(CLONE_NEWNS | CLONE_NEWUSER));
+        int fd = open("/proc/self/setgroups", O_WRONLY);
+        assert(fd >= 0 && write(fd, "deny", 4) == 4 && !close(fd));
+        write_id("/proc/self/uid_map", user);
+        write_id("/proc/self/gid_map", group);
+    }
+    assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL));
+}
+
+int main(void) {
+    own_mounts();
+    assert(mkdtemp(g_root));
+    const char *folders[] = {"image", "image/etc", "image/etc/fonts", "image/usr", "image/usr/bin", "image/apps",
+                             "tools", "tools/etc", "tools/apps", "mnt"};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) assert(!mkdir(in(folders[i]), 0755));
+    file("image/launch.sh", "old launch");
+    file("image/x11", "old x11");
+    file("image/keeper", "old keeper");
+    file("image/etc/cran-guest", "1");
+    file("image/etc/hosts", "hosts");
+    file("image/etc/fonts/one", "font");
+    file("image/usr/bin/bash", "bash");
+    file("image/apps/chrome.sh", "chrome");
+    assert(!symlink("usr/bin", in("image/bin")));
+    file("tools/launch.sh", "new launch");
+    file("tools/open_again.sh", "again");
+    file("tools/vfs_ro", "new vfs");
+    file("tools/many", "one program");
+    assert(!symlink(in("tools/many"), in("tools/keeper")));
+    file("tools/x11", "#!/bin/sh\n[ \"$1\" = --self-test ] && [ \"$LD_BIND_NOW\" = 1 ]\n");
+    file("tools/etc/cran-x11-v2", "1");
+    file("tools/etc/cran-vfs-daemon-v1", "1");
+    file("tools/etc/cran-guest", "2");
+    file("tools/apps/shared.sh", "shared");
+    file("tools/list",
+         "launch.sh launch.sh\nkeeper keeper\nx11 x11 test\netc/cran-x11-v2 x11\nvfs_ro vfs_ro\n"
+         "etc/cran-vfs-daemon-v1 vfs_ro\nopen_again.sh -\napps/shared.sh launch.sh\netc/cran-guest etc/cran-guest\n");
+
+    /* A tool replaces the copy of the image. An image without vfs_ro gets neither it nor its marker. */
+    assert(run() == 0);
+    assert(is("mnt/keeper", "one program") && is("image/keeper", "old keeper"));
+    assert(is("mnt/launch.sh", "new launch") && is("mnt/open_again.sh", "again") && !is("mnt/x11", "old x11"));
+    assert(is("mnt/etc/cran-x11-v2", "1") && is("mnt/etc/hosts", "hosts") && is("mnt/etc/cran-guest", "2"));
+    assert(is("mnt/etc/fonts/one", "font") && is("mnt/vfs_ro", NULL) && is("mnt/etc/cran-vfs-daemon-v1", NULL));
+    assert(is("mnt/usr/bin/bash", "bash") && is("mnt/bin/bash", "bash"));
+    assert(is("mnt/apps/chrome.sh", "chrome") && is("mnt/apps/shared.sh", "shared"));
+    assert(is("image/launch.sh", "old launch") && is("image/x11", "old x11") && is("image/etc/cran-guest", "1"));
+    /* A program finds itself below the old path. Its settings hold this path. */
+    char real[PATH_MAX];
+    assert(realpath(in("mnt/bin/bash"), real) && !strcmp(real, in("mnt/usr/bin/bash")));
+    fresh();
+
+    /* A tool that does not start leaves the copy of the image and takes its marker with it. */
+    const char *broken[] = {"#!/bin/sh\nexit 1\n", "#!/no/loader\n", "#!/bin/sh\nkill -SEGV $$\n", "#!/bin/sh\nexec sleep 60\n"};
+    for (size_t i = 0; i < sizeof(broken) / sizeof(*broken); i++) {
+        file("tools/x11", broken[i]);
+        assert(run() == 0);
+        assert(is("mnt/x11", "old x11") && is("mnt/etc/cran-x11-v2", NULL) && is("mnt/launch.sh", "new launch"));
+        fresh();
+    }
+
+    /* The package builder and a marked image keep their own tools. */
+    const char *signs[] = {"image/arch_pkg.py", "image/etc/cran-own-tools"};
+    for (size_t i = 0; i < sizeof(signs) / sizeof(*signs); i++) {
+        assert(!keeps_own_tools(in("image")));
+        file(signs[i], "1");
+        assert(keeps_own_tools(in("image")));
+        assert(!unlink(in(signs[i])));
+    }
+    assert(keeps_own_tools(in("mnt")));
+
+    /* Without a list nothing is right. The caller then uses the image alone. */
+    assert(!unlink(in("tools/list")) && run() != 0);
+    fresh();
+    char command[64];
+    snprintf(command, sizeof(command), "rm -rf %s", g_root);
+    assert(!system(command));
+    puts("test_guest_tools: images get the tools that work");
+    return 0;
+}

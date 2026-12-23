@@ -5,6 +5,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+use crate::guest_tools::GuestTools;
+
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
@@ -303,6 +305,19 @@ pub struct SnapshotImage {
 impl SnapshotImage {
     pub fn has_identity(self) -> bool {
         self.size != 0 && self.superblock_sha256 != [0; 32]
+    }
+
+    /// The identity of a template. It has the guest tools of the kernel in its memory, so other
+    /// tools make another template. The kept memory of a program does not use this identity: it can
+    /// hold work that the person did not save, and it runs on with its own tools.
+    pub fn with_tools(self, tools: &GuestTools) -> Self {
+        if !self.has_identity() || tools.is_empty() {
+            return self;
+        }
+        let mut both = [0; 64];
+        both[..32].copy_from_slice(&self.superblock_sha256);
+        both[32..].copy_from_slice(&tools.digest());
+        Self { superblock_sha256: sha256_chunk(&both), ..self }
     }
 
     /// The disk is reopened after loading the boot assets. A normal app can

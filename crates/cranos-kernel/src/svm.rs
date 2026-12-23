@@ -6430,6 +6430,10 @@ fn workspace_files(
     })
 }
 
+/// The guest tools of this kernel. A program guest takes them over the copies in its image.
+pub static GUEST_TOOLS: cranos_runtime::guest_tools::GuestTools =
+    cranos_runtime::guest_tools::GuestTools::new(include_bytes!(env!("CRANOS_GUEST_TOOLS_FILE")));
+
 #[allow(clippy::too_many_arguments)]
 async fn workspace_job_ex(
     kernel_path: &str,
@@ -6450,7 +6454,12 @@ async fn workspace_job_ex(
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
     let (bzimage, k_cached) = read_vm_boot_asset(kernel_path, MAX_BZIMAGE_BYTES).await?;
-    let (initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
+    let (mut initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
+    let is_template = smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key.starts_with("base:"));
+    // A build job has no programs. It keeps the files of its image.
+    if (window.is_some() || is_template) && !GUEST_TOOLS.is_empty() {
+        initrd = alloc::sync::Arc::new(GUEST_TOOLS.append_to(&initrd));
+    }
     let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
     crate::kprintln!(
         "[guest-boot-ms] role=app kernel={} assets_ms={} kernel_cached={} initrd_cached={}",
@@ -6464,8 +6473,11 @@ async fn workspace_job_ex(
         _ => None,
     };
     if let Some(cfg) = &smp_snapshot_capture {
-        let current = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
-        if !cfg.image.capture_after_open(current, cfg.app_key.starts_with("base:"))? {
+        let mut current = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
+        if is_template {
+            current = current.map(|image| image.with_tools(&GUEST_TOOLS));
+        }
+        if !cfg.image.capture_after_open(current, is_template)? {
             smp_snapshot_capture = None;
         }
     }
@@ -7950,7 +7962,7 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
     let ws_files = [(".cmd.sh", script.as_bytes())];
     let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
         app_key: format!("base:{image}"),
-        image: snapshot_image,
+        image: snapshot_image.with_tools(&GUEST_TOOLS),
         persist_to_store: true,
     });
     let _ = workspace_job_ex(

@@ -243,6 +243,39 @@ fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The template that the desktop makes again by itself, with the number of its job.
+static TEMPLATE_WORK: crate::sync::SpinMutex<Option<(u64, String)>> = crate::sync::SpinMutex::new(None);
+
+/// Makes one old template again. The desktop calls this while no program runs.
+pub fn renew_old_template() {
+    if guests().apps.iter().any(|slot| slot.busy()) {
+        return;
+    }
+    let Some(image) = crate::vm_snapshot_host::take_old_template() else {
+        return;
+    };
+    match warm_base_container_job(&image) {
+        Ok(Some(id)) => {
+            crate::kprintln!("[base-pool] new template for {image}: the guest tools are other ones");
+            *TEMPLATE_WORK.lock() = Some((id, image));
+        }
+        Ok(None) => {}
+        Err(reason) => crate::kprintln!("[base-pool] no new template for {image}: {reason}"),
+    }
+}
+
+/// A program of the person needs the processor and the memory. The template waits for the next quiet
+/// moment.
+fn stop_template_work() {
+    let Some((id, image)) = TEMPLATE_WORK.lock().take() else {
+        return;
+    };
+    if guests().apps.iter_mut().any(|slot| slot.cancel(id, || ())) {
+        crate::kprintln!("[base-pool] the template of {image} waits");
+        crate::vm_snapshot_host::add_old_template(&image);
+    }
+}
+
 fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
     GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -3174,6 +3207,7 @@ fn start_entry(
     profile_id: Option<String>,
     builder: Option<crate::app_installer::BuilderRun>,
 ) -> String {
+    stop_template_work();
     if temporary {
         target.home = None;
         target.home_dir = None;
@@ -3249,6 +3283,14 @@ fn start_entry(
 /// Pre-warms an immutable, app-agnostic empty Linux base container snapshot (`base:{image}`)
 /// in the background so closing & relaunching ANY app in `image` starts in <150 ms with a fresh GPU.
 pub fn warm_base_container(image: &str) -> Result<String, String> {
+    Ok(match warm_base_container_job(image)? {
+        Some(_) => format!("warming base:{image} in background"),
+        None => format!("base:{image} already warm"),
+    })
+}
+
+/// Returns the number of the job, or `None` when the image has its template.
+fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
     let disk = format!("vol0:/cranos/{image}.img");
     let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
@@ -3264,7 +3306,7 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
     )
     .is_some()
     {
-        return Ok(format!("base:{image} already warm"));
+        return Ok(None);
     }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
@@ -3280,7 +3322,7 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
         })
     })
     .map_err(String::from)?;
-    Ok(format!("warming base:{image} in background"))
+    Ok(Some(id))
 }
 
 /// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.
@@ -3296,6 +3338,7 @@ pub fn start_zygote_group_vm(
     if let Some(existing) = crate::zygote_bridge::find_ready_group(group, image) {
         return Ok(existing.surface);
     }
+    stop_template_work();
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
         return Err(String::from("all Linux application slots are in use"));
@@ -3334,6 +3377,7 @@ fn start_guest_inner(
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
+    stop_template_work();
     if temporary {
         target.home = None;
         target.home_dir = None;

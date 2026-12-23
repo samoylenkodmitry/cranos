@@ -26,7 +26,7 @@ use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, prelud
 
 use crate::applications::Entry;
 use crate::desktop::{
-    ALL_APPS, AppId, BarMenu, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone, TOP_BAR_H,
+    AppId, BarMenu, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone, TOP_BAR_H,
 };
 use crate::llm_session::SessionPhase;
 use crate::system_ui::SystemTab;

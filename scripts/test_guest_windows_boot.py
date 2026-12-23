@@ -480,6 +480,7 @@ def shared_guest(d):
     group = d.get("/vm/window")["surface_id"]
     twins = start_entry(d, 0)
     wait_windows(d, "three own windows", lambda ws: len(ws) == 3)
+    d.screen("own-windows-over-common")
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
     dock.menu(names()["Alarm"])
@@ -487,7 +488,8 @@ def shared_guest(d):
     wait_until(lambda: d.get("/vm/window")["surface_id"] == group and common_window()["open"],
                lambda: (group, twins, d.get("/vm/window"), common_window()))
     assert list(names()) == ["Backup"], names()
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": twins})
+    for action in ("focus", "close"):
+        d.post("/desktop", {"action": action, "app": "guest", "surface_id": twins})
     wait_until(lambda: surfaces(d.get("/vm/window")) == {group}, lambda: d.get("/vm/window"))
     assert common_window()["open"], common_window()
     print("PASS the common window shows the next program without own windows", flush=True)

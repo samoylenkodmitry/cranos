@@ -938,9 +938,7 @@ fn init_gpu_and_update_ui(
         s.gpu_ready = false;
         s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
         if record_error {
-            let msg = String::from(
-                "RTX GPU is currently assigned to the active Venus GPU-service micro-VM",
-            );
+            let msg = cranos_runtime::user_message::gpu_busy_notice();
             s.desktop.show_toast(msg.clone(), cpu::now_nanos());
             s.load_error = Some(msg);
         }
@@ -1315,8 +1313,10 @@ impl BootAutostart {
                     if res.starts_with("error:") {
                         kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
                         let mut s = shared.borrow_mut();
-                        s.desktop
-                            .show_toast(format!("{} did not start: {res}", entry.label), now);
+                        s.desktop.show_toast(
+                            cranos_runtime::user_message::app_launch_failure(&entry.label, &res),
+                            now,
+                        );
                         s.notify();
                     } else {
                         kprintln!(
@@ -5417,7 +5417,10 @@ fn kernel_main(
                 UiAction::NetworkDhcpRefresh => {
                     let msg = match net::run_dhcp_refresh() {
                         Ok(ok) => ok,
-                        Err(err) => format!("DHCP refresh failed: {err}"),
+                        Err(err) => {
+                            kprintln!("[net] DHCP refresh failed: {err}");
+                            cranos_runtime::user_message::network_refresh_failure(&err)
+                        }
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());

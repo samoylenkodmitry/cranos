@@ -1203,6 +1203,13 @@ int main(int argc, char **argv) {
         prewarm_configured_paths();
     }
 
+    struct kept_program without_tz = {-1, -1}, with_tz = {-1, -1};
+    if (test_init) {
+        /* A fork makes the pages of the parent read-only, so it comes before the cookie. */
+        without_tz = keep_program(NULL);
+        with_tz = keep_program("OLD+3");
+    }
+
     /* Page-aligned writable cookie page so SVM packet_page() translates cleanly. */
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -1217,10 +1224,7 @@ int main(int argc, char **argv) {
 
     /* Scratch page pre-populated before capture to prove per-clone CoW memory isolation. */
     uint64_t *scratch = NULL;
-    struct kept_program without_tz = {-1, -1}, with_tz = {-1, -1};
     if (test_init) {
-        without_tz = keep_program(NULL);
-        with_tz = keep_program("OLD+3");
         /* The zone of an older start. A wake must replace it. */
         setenv("TZ", "OLD+3", 1);
         if (posix_memalign((void **)&scratch, 4096, 4096) == 0 && scratch) {

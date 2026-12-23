@@ -1,8 +1,9 @@
 /* Open two guest windows with the same title.
  *
- * Each window counts the keys and the button presses that it receives. It shows the
- * counts in its title. The host test can thus prove which window took an input. A
- * close request ends one window. The program ends with its last window. */
+ * Each window counts the keys, the button presses and the button releases that it
+ * receives. It shows the counts in its title. The host test can thus prove which window
+ * took an input and how often. A close request ends one window. The program ends with
+ * its last window. */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -23,7 +24,7 @@ struct twin {
     struct xdg_toplevel *toplevel;
     struct zxdg_toplevel_decoration_v1 *decoration;
     uint32_t color;
-    int keys, buttons, held, drawn;
+    int keys, presses, releases, drawn;
 };
 
 static struct wl_compositor *compositor;
@@ -32,7 +33,7 @@ static struct wl_seat *seat;
 static struct xdg_wm_base *shell;
 static struct zxdg_decoration_manager_v1 *decorations;
 static struct twin twins[TWINS] = {{.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}};
-static struct twin *keyboard_twin, *pointer_twin, *pressed_twin;
+static struct twin *keyboard_twin, *pointer_twin;
 
 static struct twin *twin_of(struct wl_surface *surface) {
     for (int i = 0; i < TWINS; i++)
@@ -42,9 +43,9 @@ static struct twin *twin_of(struct wl_surface *surface) {
 }
 
 static void show_counts(struct twin *t) {
-    char title[64];
-    snprintf(title, sizeof title, "Twin keys %d buttons %d%s", t->keys, t->buttons,
-             t->held ? " held" : "");
+    char title[96];
+    snprintf(title, sizeof title, "Twin keys %d presses %d releases %d", t->keys, t->presses,
+             t->releases);
     xdg_toplevel_set_title(t->toplevel, title);
     wl_surface_commit(t->surface);
 }
@@ -154,15 +155,13 @@ static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, w
 static void button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t code,
                    uint32_t state) {
     (void)d, (void)p, (void)serial, (void)time, (void)code;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        pressed_twin = pointer_twin;
-        if (pressed_twin)
-            pressed_twin->buttons++;
-    }
-    if (pressed_twin) {
-        pressed_twin->held = state == WL_POINTER_BUTTON_STATE_PRESSED;
-        show_counts(pressed_twin);
-    }
+    if (!pointer_twin)
+        return;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED)
+        pointer_twin->presses++;
+    else
+        pointer_twin->releases++;
+    show_counts(pointer_twin);
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t which, wl_fixed_t value) {
     (void)d, (void)p, (void)time, (void)which, (void)value;

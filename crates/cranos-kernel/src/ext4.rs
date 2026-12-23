@@ -896,6 +896,14 @@ pub fn leaves(path: &str, folder: &str) -> bool {
     real(path).is_some_and(|path| !real(folder).is_some_and(|folder| path.starts_with(&folder)))
 }
 
+/// Target of a link as the disk stores it. The path names a volume, like `vol0:/etc/localtime`.
+pub fn link_target(path: &str) -> Option<String> {
+    let (vol, rel) = resolve_vol_and_path(path).ok()?;
+    let (folder, name) = rel.rsplit_once('/')?;
+    let inode = vol.read_inode(vol.find_child_inode(vol.resolve_path(folder).ok()?, name).ok()?).ok()?;
+    if inode.is_symlink() { vol.read_symlink_target(&inode).ok() } else { None }
+}
+
 pub fn list_dir(path: &str) -> Result<Vec<FsDirEntry>, &'static str> {
     let (vol, rel) = resolve_vol_and_path(path)?;
     let ino = vol.resolve_path(&rel)?;

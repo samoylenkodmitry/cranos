@@ -542,7 +542,8 @@ fn load_checked(
         slot, image.size, home.unwrap_or(0), mem_mib, vcpus, accept,
     )
     .or_else(|| {
-        let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program?);
+        // Nobody deletes this file. A program with a home could continue from it again and again.
+        let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
         LiveVmSnapshot::from_disk_file(&path, accept).ok()
     })?;
     if let Some(inner) = Arc::get_mut(&mut snap) {

@@ -39,14 +39,17 @@ class FaultDisk:
         self.server.listen(1)
         threading.Thread(target=self._accept, daemon=True).start()
 
-    def cut_power(self, seed=None):
+    def cut_power(self, seed=None, idle=True):
         """Stop the disk and drop the cache. A seed keeps a random part of the cached sectors.
 
-        A drive may write cached sectors in any order. The seed selects one possible result.
+        A drive may write cached sectors in any order. The seed selects one possible result. Without
+        `idle` a disk with an empty cache continues.
         """
         with self.lock:
-            self.powered = False
             cached = len(self.cache)
+            if not cached and not idle:
+                return 0
+            self.powered = False
             if seed is not None:
                 pick = random.Random(seed)
                 self.cache = [entry for entry in self.cache if pick.random() < 0.5]

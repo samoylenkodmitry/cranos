@@ -4,8 +4,9 @@
 own   The home is a volume on its own disk. The guest writes past its page cache and sends no flush.
       Then the controller reports a fatal status and the disk loses its write cache. The fsync of the
       guest must fail.
-boot  One disk holds the EFI system partition, the guest image and a folder home. The controller
-      reports a fatal status while the guest saves files.
+boot  One disk holds the EFI system partition, the guest image and a folder home. The guest saves
+      files. The controller reports a fatal status between a write and its flush. The disk loses its
+      write cache. The guest must get an error.
 
 After the reset a new guest must read the old file and each confirmed file. It must save a new file.
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels. It
@@ -219,7 +220,14 @@ def boot(test):
     test.start()
     first = test.written()
     test.wait("saved files", 30, lambda: test.written() >= first + MIB)
+    # A fault between two saves loses nothing, so the guest rightly sees no error.
+    end = time.monotonic() + 30
+    while not (lost := test.home.cut_power(idle=False)):
+        assert time.monotonic() < end, "no write before a flush"
+        time.sleep(0.001)
     test.break_controller()
+    test.home.powered = True
+    print(f"  disk: {lost * SECTOR // 1024} KiB without a flush are lost", flush=True)
     test.recovered()
     report = test.finish()
     saved = int(re.search(r"saved=(\d+)", report)[1])
@@ -253,14 +261,15 @@ def run(case, args, tmp):
     files = build_disks(args, tmp, PROGRAM % FAULTS[case], commands, case == "own")
     endpoint = tmp / "monitor"
     devices = ["-qmp", f"unix:{endpoint},server=on,wait=off"]
-    disk = FaultDisk(tmp / "home.img", tmp / "home") if case == "own" else None
-    if disk:
+    if case == "own":
+        disk = FaultDisk(tmp / "home.img", tmp / "home")
         image, model, device = tmp / "esp.img", tmp / "data.img", "nvme"
         devices += ["-drive", f"id=home,if=none,format=raw,file={disk.uri}",
                     "-device", "nvme,id=disk,drive=home,serial=HOME"]
     else:
         image, model, device = tmp / "all.img", None, "nvme,id=disk"
         join(image, tmp / "esp.img", tmp / "data.img")
+        disk = FaultDisk(image, tmp / "home")
 
     def exercise(port):
         client = CranosClient("127.0.0.1", port)
@@ -285,8 +294,8 @@ def run(case, args, tmp):
                 assert watch.error is None and watch.longest < 1, (watch.error, watch.longest)
 
     try:
-        probe(tmp, image, model_disk=model, extra_devices=devices, esp_device=device, exercise=exercise,
-              memory_mib=8192, cpus=8)
+        probe(tmp, image if case == "own" else disk.uri, model_disk=model, extra_devices=devices,
+              esp_device=device, exercise=exercise, memory_mib=8192, cpus=8)
     finally:
         shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
     check_system_partition(image, files)

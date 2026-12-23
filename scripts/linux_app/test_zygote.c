@@ -11,10 +11,9 @@ static void append_str(uint8_t *dst, size_t *pos, const char *s) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 5 && strcmp(argv[1], "--spawn-open") == 0) {
-        const char *prog = argv[2];
-        const char *tmp_dir = argv[3];
-        const char *grants_dir = argv[4];
+    if (argc == 4 && strcmp(argv[1], "--spawn-open") == 0) {
+        const char *tmp_dir = argv[2];
+        const char *grants_dir = argv[3];
         const char *raw = getenv("CRANOS_OPEN_FILE");
         char staged[512];
         staged[0] = '\0';
@@ -22,8 +21,7 @@ int main(int argc, char **argv) {
             int rc = stage_zygote_open_file(raw, grants_dir, tmp_dir, 0, staged, sizeof(staged));
             if (rc < 0) return 1;
         }
-        const char *open_h = chrome_open_handler_for_program(prog);
-        printf("STAGED=%s\nHANDLER=%s\n", staged[0] ? staged : "UNSET", open_h ? open_h : "UNSET");
+        printf("STAGED=%s\n", staged[0] ? staged : "UNSET");
         return 0;
     }
 
@@ -97,11 +95,7 @@ int main(int argc, char **argv) {
     assert(rd_u32(ev + 12) == 14200U);
     assert(rd_u64(ev + 16) == 555ULL);
 
-    /* Open handler selection & open-file staging parity (including same-basename atomic replace) */
-    assert(strcmp(chrome_open_handler_for_program("chrome"), "/tmp/cranos-chrome-open.sh") == 0);
-    assert(chrome_open_handler_for_program("keepassxc") == NULL);
-    assert(chrome_open_handler_for_program(NULL) == NULL);
-
+    /* Open-file staging parity (including same-basename atomic replace) */
     char td_tmpl[] = "/tmp/cranos-zygote-open-XXXXXX";
     char *td = mkdtemp(td_tmpl);
     assert(td != NULL);
@@ -127,6 +121,11 @@ int main(int argc, char **argv) {
     assert(symlink(gfile, glink) == 0);
 
     assert(stage_zygote_open_file(gfile, grants, tmpdir, 0, out, sizeof(out)) == 1);
+    /* The next program must not get the link of the one before it. */
+    assert(set_open_link("https://example.org/?a=1") == 1);
+    assert(strcmp(getenv("CRANOS_OPEN_URL"), "https://example.org/?a=1") == 0);
+    assert(set_open_link(gfile) == 0 && getenv("CRANOS_OPEN_URL") == NULL);
+    assert(set_open_link("https://a b/") == 0 && set_open_link("") == 0);
     assert(strcmp(out, gfile) == 0);
     assert(stage_zygote_open_file(gdir, grants, tmpdir, 0, out, sizeof(out)) == 1);
     assert(strcmp(out, gdir) == 0);

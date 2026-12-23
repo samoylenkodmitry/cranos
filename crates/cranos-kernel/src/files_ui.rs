@@ -10,12 +10,12 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target};
-use cranos_runtime::file_ops::edit::NameEdit;
 use cranos_runtime::file_ops::select::{Pick, Selection};
-use cranos_runtime::file_ops::{Change, Place as DiskPlace, Seen, trash_files};
+use cranos_runtime::file_ops::{Change, Place as DiskPlace, Seen, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
 use cranos_shell::controls::{Action, ButtonKind};
 use cranos_shell::files::{Browser, BrowserView, Hit, Item, Notice, OnRow, Place, Press, Preview, Search, crumbs, footer};
+use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::icons::{FileKind, Symbol};
 use cranos_shell::menu::{Command, MenuItem};
 use cranpose::prelude::*;
@@ -99,7 +99,7 @@ pub struct FilesUiState {
     pub selected_path: String,
     selection: Selection,
     /// Name of the row that the person renames, and the new text.
-    rename: Option<(String, NameEdit)>,
+    rename: Option<(String, String)>,
     level: Level,
     bar: Option<Bar>,
     /// The change that runs for some time already.
@@ -296,15 +296,19 @@ impl FilesUiState {
         }
     }
 
+    /// Text of the row that the person renames.
+    pub fn new_name(&mut self) -> Option<&mut String> {
+        self.rename.as_mut().map(|(_, text)| text)
+    }
+
     /// Ends the typing. The row gets its new name.
     fn finish_name(&mut self) {
-        let Some((name, edit)) = self.rename.take() else { return };
+        let Some((name, new)) = self.rename.take() else { return };
         let item = self.place().zip(self.entries.iter().find(|entry| entry.name == name)).map(|(folder, entry)| Seen {
             place: folder.child(&name),
             is_dir: Some(entry.is_dir),
             size: (!entry.is_dir && !self.live).then_some(entry.size),
         });
-        let new = edit.text();
         if let Some(item) = item.filter(|_| new != name && !new.trim().is_empty()) {
             self.begin(Change::Rename { item, name: new });
         }
@@ -640,8 +644,10 @@ fn start_rename(s: &mut UiShared) {
         return;
     }
     let name = item.place.name();
-    s.files.rename = Some((name.into(), NameEdit::new(name, item.is_dir == Some(true))));
+    s.files.rename = Some((name.into(), name.into()));
     s.desktop.active_input = InputTarget::FilesName;
+    s.field = (InputTarget::FilesName, names::selected(name, item.is_dir == Some(true)));
+    s.caret_visible = true;
 }
 
 fn move_to_trash(s: &mut UiShared) {
@@ -786,7 +792,7 @@ fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHa
         .collect()
 }
 
-fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, shared: &UiHandle) -> Browser {
+fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
     let here = full_path(&state.current_path);
     let volumes = volumes(disks);
     let volume = volumes.iter().find(|v| format!("{}/", here.trim_end_matches('/')).starts_with(&format!("{}/", v.root.trim_end_matches('/'))));
@@ -839,7 +845,7 @@ fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, sh
                 kind_name: media.category(),
                 bytes: (!entry.is_dir).then_some(entry.size),
                 selected: state.selection.has(&entry.name) || (state.selection.names().is_empty() && state.path_of(entry) == state.selected_path),
-                edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, edit)| edit.clone()),
+                edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name)),
             }
         })
         .collect();
@@ -880,7 +886,7 @@ fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, sh
         forward: step(Step::Forward),
         up: path.len().checked_sub(2).map(|above| path[above].1.clone()),
         query: state.search_query.clone(),
-        typing,
+        cursor: cursors.search,
         focus_query: edit(shared, |s| s.desktop.active_input = InputTarget::FilesSearch),
         more: menu_now(shared, space_menu),
         on_space: {
@@ -954,12 +960,19 @@ fn press_row(shared: &UiHandle, name: &str, press: Press) {
     }
 }
 
+/// Text cursors of the window. Only the field that gets the keys has one.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Cursors {
+    pub search: Option<TextEdit>,
+    pub name: Option<TextEdit>,
+}
+
 /// Content of the Files window. `width` is the width of the window.
 #[composable]
 pub fn FilesView(
     state: FilesUiState,
     disks: Disks,
-    typing: bool,
+    cursors: Cursors,
     has_model: bool,
     width: f32,
     preview_scroll: ScrollState,
@@ -967,7 +980,7 @@ pub fn FilesView(
 ) {
     let list_scroll = rememberLazyListState();
     shared.0.borrow_mut().files_list_scroll = Some(list_scroll);
-    BrowserView(browser(&state, disks, typing, has_model, &shared), width, list_scroll, preview_scroll);
+    BrowserView(browser(&state, disks, cursors, has_model, &shared), width, list_scroll, preview_scroll);
 }
 
 /// Shows a folder. The Trash is empty before its first item, and a program without a download has no
@@ -1046,6 +1059,7 @@ fn load_preview(path: &str, shared: &Rc<RefCell<UiShared>>) {
 fn arrow(s: &mut UiShared, down: bool, shift: bool) {
     let how = Pick::of(false, shift);
     if let Some(row) = s.files.change_selection(|selection, rows| selection.step(rows, down, how)) {
+        s.desktop.active_input = InputTarget::None;
         reveal(s, row);
         let action = s.files.follow_selection();
         s.actions.extend(action);
@@ -1072,11 +1086,26 @@ pub fn key(shared: &Rc<RefCell<UiShared>>, key: KeyCode, ctrl: bool, alt: bool, 
         return false;
     }
     if s.desktop.active_input == InputTarget::FilesName {
-        type_name(&mut s, key, ctrl || alt);
+        match key {
+            KeyCode::Enter => s.files.finish_name(),
+            KeyCode::Escape => s.files.rename = None,
+            KeyCode::Up | KeyCode::Down => {}
+            // The other keys are for the text.
+            _ => return false,
+        }
+        if s.files.rename.is_none() {
+            s.desktop.active_input = InputTarget::None;
+        }
         s.notify();
         return true;
     }
-    if s.desktop.active_input != InputTarget::None || s.files.reading || s.files.search.is_some() || alt {
+    // An arrow key goes from the search field to the list.
+    let typing = match s.desktop.active_input {
+        InputTarget::None => false,
+        InputTarget::FilesSearch => !matches!(key, KeyCode::Up | KeyCode::Down),
+        _ => true,
+    };
+    if typing || s.files.reading || s.files.search.is_some() || alt {
         return false;
     }
     match key {
@@ -1092,27 +1121,6 @@ pub fn key(shared: &Rc<RefCell<UiShared>>, key: KeyCode, ctrl: bool, alt: bool, 
     }
     s.notify();
     true
-}
-
-/// Key for the name of a row. `command` is true with Ctrl or Alt.
-fn type_name(s: &mut UiShared, key: KeyCode, command: bool) {
-    let Some((_, edit)) = s.files.rename.as_mut() else {
-        s.desktop.active_input = InputTarget::None;
-        return;
-    };
-    match key {
-        KeyCode::Char(c) if !command => edit.insert(c),
-        KeyCode::Backspace => edit.backspace(),
-        KeyCode::Delete => edit.delete(),
-        KeyCode::Left | KeyCode::Right => edit.go(key == KeyCode::Right, false),
-        KeyCode::Home | KeyCode::End => edit.go(key == KeyCode::End, true),
-        KeyCode::Enter => s.files.finish_name(),
-        KeyCode::Escape => s.files.rename = None,
-        _ => {}
-    }
-    if s.files.rename.is_none() {
-        s.desktop.active_input = InputTarget::None;
-    }
 }
 
 /// Runs the changes of files and shows what they did. Returns true while a change runs.

@@ -272,6 +272,22 @@ def use_window(f):
     assert f.text("/vol0/docs/notes 1.txt") == "one" and f.text("/vol0/docs/summary.txt") == "the report"
     name("summary.txt", "lost", end="Escape")
     assert "summary.txt" in f.names("/vol0/docs")
+    # The name has the keys of each text field.
+    f.key("F2")
+    f.wait(lambda: "files:name" in f.shown(), "F2 does not start the typing")
+    f.key("a", ctrl=True)
+    f.key("c", ctrl=True)
+    f.wait(lambda: f.d.get("/clipboard")["text"] == "summary.txt", "the clipboard does not get the name")
+    f.key("Home")
+    f.type("my ")
+    f.key("Left", shift=True)
+    f.key("Down")
+    f.d.screen("files-name")
+    assert f.shown()["files:name"]["label"] == "my summary.txt", f.shown()["files:name"]
+    f.key("Enter")
+    f.wait(lambda: "my summary.txt" in f.rows(), "the file has no new name")
+    name("my summary.txt", "summary")
+    f.wait(lambda: "summary.txt" in f.rows(), "the file does not get its old name")
     print("PASS The keys make a folder and give new names", flush=True)
 
     f.click("notes 1.txt")

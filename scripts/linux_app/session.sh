@@ -137,9 +137,6 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         if [[ $app_name == shared.sh || ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
             wl_args+=(--switch-windows)
         fi
-        if [[ $app_name == chrome.sh && -z ${CRANOS_OPEN_HANDLER:-} ]]; then
-            export CRANOS_OPEN_HANDLER=/tmp/cranos-chrome-open.sh
-        fi
         if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then
             wl_args+=(--hypercall)
         fi

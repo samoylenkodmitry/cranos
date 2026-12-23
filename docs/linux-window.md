@@ -38,6 +38,8 @@ The packager reads the package's `.desktop` metadata for the default display nam
 
 GTK programs and Chrome draw their own title bar. The GNOME default shows only the close button there. Both builders add defaults to the image, so such a title bar has the three buttons of the desktop at its left end. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 gets the value from `/etc/gtk-4.0/settings.ini`. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
 
+Both builders write the picture of each program to `apps/<program>.icon` in the image. The picture comes from the `Icon=` line of the `.desktop` file. The builder prefers a PNG of 128 pixels, then a larger PNG, then an SVG, then a smaller PNG. The file holds the text `CRANICO1`, the width and the height as two 32-bit little-endian numbers, then 128 rows of 128 pixels with four bytes for red, green, blue and alpha. A picture with another shape keeps its shape and gets clear borders. A small picture keeps its size. `rsvg-convert` from the librsvg package draws the picture. It gets the file through its input, so the file cannot name other files. It has a limit of 10 seconds and 1 GiB. A missing tool or a bad picture gives an image without this file. The build goes on.
+
 The builder needs `update-mime-database` from the shared-mime-info package when an image contains MIME definitions. pacman creates `mime.cache` in a hook, so no package contains the file. GTK applications cannot load images without it. The build stops when the tool is missing or fails.
 
 The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with a tmpfs root before it starts the application. The new root mounts `/usr` from the image. `/bin` and `/lib64` are relative links into `/usr`. The bwrap sandbox needs this layout. GTK starts bwrap for each image.
@@ -165,6 +167,22 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 - An older image has no file `/cran-group-home-v1`. Its applications run one at a time until the installer builds the image again.
 
 `LINUX.CFG` holds the home in one row. The line `#group-home` before another row of the group gives it the same home. An older CranOS version skips this line. It starts the application from Files and at boot with a temporary home.
+
+## Files and links between programs
+
+A program that already runs gets a file or a link in the same session and home. The guest starts the command of the program once more with the new target. The program decides if it opens a tab or one more window. The builder keeps the place of `%f`, `%F`, `%u` or `%U` from the desktop entry of the package. It writes the MIME types of the package into `apps/<program>.open`. The desktop reads them for **Open With** and for links.
+
+A program opens an `http`, `https` or `mailto` address with `xdg-open` or its own system call for links. The [request](../crates/cranos-runtime/src/guest_request.rs) goes from the guest to the desktop. The desktop opens it in the default program for this kind of address. This program can run in another container.
+
+- The desktop takes an address only after a recent click or key in the window of the sender. It limits the rate and the length of the address. It refuses every other scheme, control characters and an address with an unclear host. A user name before the host is no part of the shown host.
+- The desktop asks when the sender has no network permission and the target has one. It shows the sender, the target, the host and the whole address. The person can allow this pair of programs for the rest of the session. The question comes right after a click in the sender. So it takes no answer in its first second. **Cancel** works at once.
+- A mail address can name more receivers, also hidden ones. The question shows the first receiver and the number of the others.
+- A link waits while a menu or a dialog of the desktop is open. After 30 seconds it ends.
+- The grants of a container stay the same. A sender without a network permission gets no answer from the page.
+
+A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
+
+An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 
 ## Public web access
 

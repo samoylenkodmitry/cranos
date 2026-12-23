@@ -5,11 +5,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cranos_runtime::file_ops::edit::NameEdit;
 use cranos_runtime::file_ops::select::Pick;
+use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, ContentBar, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
+use crate::controls::{Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
     SidebarRow, TextField, Toolbar};
 use crate::icons::{FileKind, FileIconView, Symbol, SymbolView};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
@@ -24,7 +24,7 @@ pub struct Item {
     pub bytes: Option<u64>,
     pub selected: bool,
     /// The person types a new name.
-    pub edit: Option<NameEdit>,
+    pub edit: Option<(String, Option<TextEdit>)>,
 }
 
 /// Disk or folder in the sidebar.
@@ -89,7 +89,7 @@ pub struct Browser {
     pub forward: Option<Action>,
     pub up: Option<Action>,
     pub query: String,
-    pub typing: bool,
+    pub cursor: Option<TextEdit>,
     pub focus_query: Action,
     /// Menu with the actions of the folder.
     pub more: Action,
@@ -310,7 +310,7 @@ fn Tools(state: Browser, query_w: f32) {
         Some(Symbol::Search),
         state.query.clone(),
         "Search".into(),
-        state.typing,
+        state.cursor,
         Modifier::empty().width(query_w),
         move || focus.run(),
     );
@@ -397,8 +397,8 @@ fn ItemRow(item: Item, kinds: bool, odd: bool, on_row: OnRow) {
                 move || {
                     FileIconView(item.kind, 17.0);
                     let place = Modifier::empty().weight(1.0).padding_each(space::S, 0.0, space::S, 0.0);
-                    if let Some(edit) = item.edit.clone() {
-                        NameField(edit, place);
+                    if let Some((value, cursor)) = item.edit.clone() {
+                        NameField(value, cursor, place);
                     } else {
                         Label(item.name.clone(), text(ink, size::BODY), place);
                     }
@@ -413,14 +413,14 @@ fn ItemRow(item: Item, kinds: bool, odd: bool, on_row: OnRow) {
     );
 }
 
-/// Name of a row while the person types it. The mark shows what the next letter replaces.
+/// Name of a row while the person types it.
 #[composable]
-fn NameField(edit: NameEdit, modifier: Modifier) {
+fn NameField(value: String, cursor: Option<TextEdit>, modifier: Modifier) {
     let p = palette();
     Row(
         modifier
             .test_tag("files:name")
-            .content_description(edit.text())
+            .content_description(value.clone())
             .height(ROW_H - 4.0)
             .background(p.content)
             .rounded_corners(radius::CONTROL)
@@ -428,16 +428,12 @@ fn NameField(edit: NameEdit, modifier: Modifier) {
             .clip_to_bounds()
             .padding_symmetric(space::XS, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            let ink = || text(p.label, size::BODY);
-            if !edit.before.is_empty() {
-                let mark = if edit.marked { p.accent.with_alpha(0.45) } else { Color::TRANSPARENT };
-                Text(edit.before.clone(), Modifier::empty().background(mark), ink());
+        move || match cursor {
+            Some(cursor) if !value.is_empty() => FieldText(value.clone(), cursor, size::BODY),
+            Some(_) => {
+                Box(Modifier::empty().size_points(1.5, 15.0).background(p.accent), BoxSpec::default(), || {});
             }
-            Box(Modifier::empty().size_points(1.5, 15.0).background(p.accent), BoxSpec::default(), || {});
-            if !edit.after.is_empty() {
-                Text(edit.after.clone(), Modifier::empty(), ink());
-            }
+            None => Label(value.clone(), text(p.label, size::BODY), Modifier::empty()),
         },
     );
 }

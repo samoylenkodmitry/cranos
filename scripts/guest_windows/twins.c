@@ -1,10 +1,11 @@
-/* Open two guest windows with the same title.
+/* Open three guest windows with the same title.
  *
  * Each window counts the keys, the button presses and the button releases that it
  * receives. It shows the counts in its title. The host test can thus prove which window
- * took an input and how often. A close request ends one window. The program ends with
- * its last window. */
+ * took an input and how often. A close request or the key Q ends one window. The program
+ * ends with its last window. */
 #define _GNU_SOURCE
+#include <linux/input-event-codes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,7 @@
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
-enum { TWINS = 2, WIDTH = 480, HEIGHT = 300 };
+enum { TWINS = 3, WIDTH = 480, HEIGHT = 300 };
 
 struct twin {
     struct wl_surface *surface;
@@ -32,7 +33,8 @@ static struct wl_shm *shm;
 static struct wl_seat *seat;
 static struct xdg_wm_base *shell;
 static struct zxdg_decoration_manager_v1 *decorations;
-static struct twin twins[TWINS] = {{.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}};
+static struct twin twins[TWINS] = {
+    {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
 
 static struct twin *twin_of(struct wl_surface *surface) {
@@ -122,11 +124,15 @@ static void key_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl
 }
 static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t code,
                 uint32_t state) {
-    (void)d, (void)k, (void)serial, (void)time, (void)code;
-    if (keyboard_twin && state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-        keyboard_twin->keys++;
-        show_counts(keyboard_twin);
+    (void)d, (void)k, (void)serial, (void)time;
+    if (!keyboard_twin || state != WL_KEYBOARD_KEY_STATE_PRESSED)
+        return;
+    if (code == KEY_Q) {
+        top_close(keyboard_twin, keyboard_twin->toplevel);
+        return;
     }
+    keyboard_twin->keys++;
+    show_counts(keyboard_twin);
 }
 static void modifiers(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t depressed,
                       uint32_t latched, uint32_t locked, uint32_t group) {
@@ -224,7 +230,7 @@ int main(void) {
                                              ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
         show_counts(t);
     }
-    while (twins[0].surface || twins[1].surface)
+    while (twins[0].surface || twins[1].surface || twins[2].surface)
         if (wl_display_dispatch(display) < 0)
             return 5;
     wl_display_flush(display);

@@ -113,6 +113,7 @@ def new_image(d):
 
 def old_image(d):
     d.layouts("us,ru,de")
+    d.tap(*SWITCH)
     d.state(keyboard_layout="ru")
     session = d.open(0)
     d.type("Ghb")

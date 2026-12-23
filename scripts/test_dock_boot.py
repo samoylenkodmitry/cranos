@@ -31,8 +31,8 @@ def wait(check, message, timeout=20):
 
 
 class Dock:
-    def __init__(self, port, capture):
-        self.d = Desktop(CranosClient("127.0.0.1", port), capture)
+    def __init__(self, desktop):
+        self.d = desktop
 
     def icons(self):
         """Icons from left to right."""
@@ -83,7 +83,7 @@ class Dock:
 
 
 def keep_and_remove(port, capture):
-    dock = Dock(port, capture)
+    dock = Dock(Desktop(CranosClient("127.0.0.1", port), capture))
     d = dock.d
     [files, chat, models] = USUAL
     # A new disk has no settings file.
@@ -131,6 +131,7 @@ def keep_and_remove(port, capture):
     release = dock.pull(DRAWING, files, release=False)
     dock.shows(DRAWING, files, models, NOTES)
     d.screen("dock-pull")
+    assert not d.controls(tag="dock:label"), "a label covers the pull"
     assert dock.saved() == [files, models, NOTES, DRAWING], "a pull writes before its end"
     release()
     wait(lambda: dock.saved() == [DRAWING, files, models, NOTES], dock.saved)
@@ -161,7 +162,7 @@ def keep_and_remove(port, capture):
 
 
 def after_restart(port, capture):
-    dock = Dock(port, capture)
+    dock = Dock(Desktop(CranosClient("127.0.0.1", port), capture))
     d = dock.d
     assert dock.saved() == MANY
     width = 832

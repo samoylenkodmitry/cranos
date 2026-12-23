@@ -17,6 +17,8 @@ import time
 from cranos_ctl import CranosClient
 from linux_guest import start_entry, wait_released
 from make_usb_image import build_image
+from test_dock_boot import USUAL, Dock
+from test_dock_boot import wait as wait_until
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
 from test_shell_boot import TEARDOWN, ends
@@ -34,6 +36,23 @@ for ((i = 0; i < 200; i++)); do
     sleep .05
 done
 WAYLAND_DISPLAY=twins-0 /mnt/twins {arguments}
+"""
+
+
+# Both programs run in one guest. Its display server listens before they start.
+SHARED = """#!/bin/bash
+exec /mnt/twins {arguments}
+"""
+
+# The shared guest starts its display server only with a GPU file. This test has no GPU, so a null
+# device takes the name of the file, and the server gets the same options as in `START`.
+NO_GPU_GROUP = """#!/bin/bash
+mkdir -p /dev/dri
+ln -sfn /dev/null /dev/dri/renderD128
+exec /mnt/cranos_zygote.bin "$@"
+"""
+NO_GPU_SERVER = """#!/bin/bash
+exec /mnt/wl_headless.bin "$@" --no-vulkan --drm /dev/null
 """
 
 
@@ -316,6 +335,117 @@ def own_title_bar(d):
     print("PASS a program with its own title bar used the dock and the whole desktop", flush=True)
 
 
+def icon_tags(dock):
+    return [icon["tag"] for icon in dock.icons()]
+
+
+def kept_in_dock(d, twins):
+    """Keep a running program in the dock. Its three windows then have one icon together."""
+    dock, program = Dock(d), "dock:container:desktop/twins"
+    first, second, third = hosts = sorted(twins)
+    usual = ["dock:launcher", *(item.replace("builtin", "dock") for item in USUAL)]
+    alone = usual + [f"dock:window:{host}" for host in hosts]
+
+    def shows(*tags):
+        wait_until(lambda: sorted(icon_tags(dock)) == sorted(tags), lambda: (tags, icon_tags(dock)))
+
+    def focused(host):
+        wait_windows(d, f"focus of {host}", lambda ws: ws[host]["focused"] and not ws[host]["minimized"])
+        d.control(tag="window:title", window_id=host, reachable=True)
+
+    shows(*alone)
+    title = twins[first]["title"]
+    assert dock.menu(f"dock:window:{first}") == {
+        f"item:window:{first}": title, "item:dock": "Keep in Dock", "item:startup": "Open at Startup",
+        "item:quit": "Close Window"}
+    dock.choose("item:dock")
+    shows(*usual, program)
+    assert dock.saved()[-1] == "container:desktop/twins", dock.saved()
+
+    # A click brings the highest window of the program to the front, over a window of the desktop.
+    d.click(d.center(d.control(tag="window:title", window_id=second)))
+    focused(second)
+    d.post("/desktop", {"action": "open", "app": "files"})
+    wait_windows(d, "no focus", lambda ws: not any(w["focused"] for w in ws.values()))
+    d.press(tag=program)
+    focused(second)
+    d.post("/desktop", {"action": "close", "app": "files"})
+
+    # The menu names each window. It opens the chosen one.
+    assert dock.menu(program) == {
+        **{f"item:window:{host}": title for host in hosts}, "item:dock": "Remove from Dock",
+        "item:startup": "Open at Startup", "item:quit": "Quit"}
+    d.screen("kept-program-menu")
+    dock.choose(f"item:window:{first}")
+    focused(first)
+
+    # A minimized window has its own icon at the right. The icon of the program keeps the others.
+    d.press(window_id=first, tag="window:minimize")
+    shows(*usual, program, f"dock:minimized:window:{first}")
+    d.press(tag=program)
+    assert windows(d)[first]["minimized"], windows(d)
+    for host in (second, third):
+        d.press(window_id=host, tag="window:minimize")
+    shows(*usual, program, *(f"dock:minimized:window:{host}" for host in hosts))
+    d.press(tag=program)
+    wait_windows(d, "one window", lambda ws: sum(not w["minimized"] for w in ws.values()) == 1)
+    for host, window in windows(d).items():
+        if window["minimized"]:
+            d.press(tag=f"dock:minimized:window:{host}")
+            focused(host)
+
+    # Without its place in the dock each window has an icon again.
+    dock.menu(program)
+    dock.choose("item:dock")
+    shows(*alone)
+    print("PASS a program kept in the dock has one icon for its three windows", flush=True)
+
+
+def shared_guest(d):
+    """Two programs run in one guest. The dock tells their windows apart."""
+    dock, left, right = Dock(d), "dock:container:desktop/left", "dock:container:desktop/right"
+    d.post("/config", {"dock": ["container:desktop/right", "container:desktop/left"]})
+    wait_until(lambda: icon_tags(dock) == ["dock:launcher", right, left], lambda: icon_tags(dock))
+
+    def rows(tag):
+        """Windows in the menu of an icon."""
+        found = {int(name.rsplit(":", 1)[1]) for name in dock.menu(tag) if name.startswith("item:window:")}
+        d.post("/input", {"type": "key", "code": "Escape"})
+        wait_until(lambda: not d.controls(window="__dock_menu"), "the menu stays open")
+        return found
+
+    # The first click starts the guest, the next one adds a program to it.
+    d.press(tag=left)
+    [own] = wait_windows(d, "the left window", lambda ws: len(ws) == 1 and ws)
+    d.press(tag=right)
+    both = wait_windows(d, "all windows", lambda ws: len(ws) == 4 and ws)
+    state = d.get("/vm/window")
+    assert len(state["sessions"]) == 1, state["sessions"]
+    assert len({w["launch_id"] for w in both.values()}) == 2, both
+    others = both.keys() - {own}
+    assert icon_tags(dock) == ["dock:launcher", right, left], icon_tags(dock)
+    assert rows(left) == {own} and rows(right) == others, (both, rows(left), rows(right))
+    d.screen("shared-guest")
+    for tag, group in ((left, {own}), (right, others), (left, {own})):
+        d.press(tag=tag)
+        wait_windows(d, tag, lambda ws: any(ws[host]["focused"] for host in group))
+
+    # One program ends. The other one keeps its windows, and a click starts the first one again.
+    dock.menu(right)
+    dock.choose("item:quit")
+    wait_windows(d, "one window", lambda ws: list(ws) == [own])
+    assert icon_tags(dock) == ["dock:launcher", right, left], icon_tags(dock)
+    wait_until(lambda: [a["program"] for g in d.get("/zygote/status")["groups"] for a in g["apps"]
+                        if a["state"] == "running"] == ["left"], lambda: d.get("/zygote/status"))
+    d.press(tag=right)
+    wait_windows(d, "all windows again", lambda ws: len(ws) == 4)
+    assert rows(left) == {own}, windows(d)
+    d.post("/config", {"dock": USUAL})
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": d.get("/vm/window")["surface_id"]})
+    wait_released(d)
+    print("PASS two programs in one guest have an own icon each", flush=True)
+
+
 def exercise(client, log_path, capture):
     d = Desktop(client, capture)
 
@@ -347,6 +477,7 @@ def exercise(client, log_path, capture):
     assert {c["window_id"]: c["owner"] for c in closes} == {
         host: f"guest:{host}" for host in twins}, closes
     gone, kept, spare = sorted(twins)
+    kept_in_dock(d, twins)
 
     # A desktop window covers them. The dock brings one guest window to the front again.
     d.post("/desktop", {"action": "open", "app": "files"})
@@ -549,6 +680,7 @@ def exercise(client, log_path, capture):
     print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
     own_title_bar(d)
     slow_program(d)
+    shared_guest(d)
 
     # A Linux window has the keyboard. The first Ctrl+Alt+Delete asks and a held key changes
     # nothing. The desktop sees the release too, so the second press restarts.
@@ -590,15 +722,24 @@ def main():
         for name, arguments in (("twins", ""), ("own", "own"), ("slow", "slow")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(START.replace("{arguments}", arguments))
+        for name, arguments in (("left", "own"), ("right", "")):
+            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+            script.write_text(SHARED.replace("{arguments}", arguments))
+        for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
+            starts[f"/{name}"] = script = tmp / f"{name}.sh"
+            script.write_text(text)
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
+        group = tmp / "cranos_zygote.bin"
+        subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
-            "/wl_headless": server, "/twins": client, **starts,
+            "/wl_headless.bin": server, "/cranos_zygote.bin": group, "/twins": client, **starts,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
-        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n")
+        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n"
+                       "desktop left+share=pair Left\ndesktop right+share=pair Right\n")
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))

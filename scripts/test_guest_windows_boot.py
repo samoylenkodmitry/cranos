@@ -488,7 +488,8 @@ def shared_guest(d):
     wait_until(lambda: d.get("/vm/window")["surface_id"] == group and common_window()["open"],
                lambda: (group, twins, d.get("/vm/window"), common_window()))
     assert list(names()) == ["Backup"], names()
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": twins})
+    for action in ("focus", "close"):
+        d.post("/desktop", {"action": action, "app": "guest", "surface_id": twins})
     wait_until(lambda: surfaces(d.get("/vm/window")) == {group}, lambda: d.get("/vm/window"))
     assert common_window()["open"], common_window()
     print("PASS the common window shows the next program without own windows", flush=True)

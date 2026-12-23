@@ -47,6 +47,23 @@ def exercise(port, capture):
         d.press(tag=f"settings:{name}")
         wait(lambda: PAGES[name] in labels(), f"no page {name}: {labels()}")
 
+    def seen(tag):
+        return next(((c["x"], c["y"]) for c in d.controls(tag=tag) if c["reachable"]), None)
+
+    def press(tag):
+        """Scroll the page to the control, also upwards, and click it."""
+        row = d.control(tag="settings:general")
+        at = dict(type="mouse", action="wheel", x=round(row["x"] + row["w"] + 100), y=round(row["y"] + 200))
+        for delta in (12, 12) + (-2,) * 30:
+            if seen(tag):
+                break
+            d.post("/input", dict(at, delta=delta))
+            time.sleep(0.2)
+        place = None
+        while place != (place := seen(tag)):
+            time.sleep(0.1)
+        d.press(tag=tag)
+
     d.post("/desktop", dict(action="open", app="triage"))
     for name in PAGES:
         page(name)
@@ -56,42 +73,42 @@ def exercise(port, capture):
     # A switch writes the setting, and a second click takes it back.
     page("general")
     before = config()["boot_apps"]
-    d.press(tag="startup:files")
+    press("startup:files")
     wait(lambda: "builtin:files" in config()["boot_apps"], "the switch changed nothing")
-    d.press(tag="startup:files")
+    press("startup:files")
     wait(lambda: config()["boot_apps"] == before, "the second click changed nothing")
     print("PASS A switch writes one setting and restores it", flush=True)
 
     # Escape closes a pop-up menu without a change. A row of the menu changes the container.
     page("storage")
-    d.press(tag="container:edit:0")
+    press("container:edit:0")
     memory = config()["catalog"][0]["memory_mib"]
-    d.press(tag="container:memory")
+    press("container:memory")
     choices = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:")], "no menu")
     d.screen("settings-pop-up")
     d.post("/input", dict(type="key", code="Escape"))
     wait(lambda: not [c for c in d.controls() if c["tag"].startswith("choice:")], "the menu stays open")
-    d.press(tag="container:memory")
+    press("container:memory")
     other = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"] == choices[-1]["tag"]], "no menu")[0]
     d.click(d.center(other))
     wait(lambda: d.controls(tag="container:memory", window=choices[0]["window"]) == [], "the menu stays open")
     assert config()["catalog"][0]["memory_mib"] == memory, "a choice was stored before Save"
 
     # Cancel drops the draft. Save stores it.
-    d.press(tag="container:cancel")
+    press("container:cancel")
     assert config()["catalog"][0]["memory_mib"] == memory
-    d.press(tag="container:edit:0")
-    d.press(tag="container:memory")
+    press("container:edit:0")
+    press("container:memory")
     d.press(tag=choices[-1]["tag"])
     # The folders come from the volumes of this computer.
-    d.press(tag="mount:add")
+    press("mount:add")
     folder = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:") and c["label"] == "/esp"], "no folder")
     d.click(d.center(folder[0]))
-    d.control(tag="mount:mode:0")
-    d.press(tag="container:label")
+    wait(lambda: d.controls(tag="mount:mode:0"), "no row for the folder")
+    press("container:label")
     d.post("/input", dict(type="text", text=" Two"))
     d.screen("settings-container")
-    d.press(tag="container:save")
+    press("container:save")
     saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Notes Two"), None),
                  lambda: ("not saved", config()["catalog"], d.get("/desktop"), labels()))
     assert saved["memory_mib"] != memory, saved
@@ -101,7 +118,7 @@ def exercise(port, capture):
 
     # The field of the installer takes the keyboard. Another page releases it.
     page("installer")
-    d.press(tag="installer:query")
+    press("installer:query")
     d.post("/input", dict(type="text", text="a bc"))
     assert d.get("/desktop")["active_input"] == "installer_query", d.get("/desktop")
     wait(lambda: "a bc" in labels(), labels())

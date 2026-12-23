@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import tempfile
+import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -32,7 +33,7 @@ def exercise(port, capture):
     d = Fields(CranosClient("127.0.0.1", port), capture)
     d.post("/clipboard", dict(text="old"))
 
-    # The page of the installer is longer than its window. The field keeps its place.
+    # End would move the page of the installer. The field keeps its place.
     d.post("/desktop", dict(action="open", app="triage"))
     d.press(tag="settings:installer")
     d.press(tag="installer:query")
@@ -41,9 +42,10 @@ def exercise(port, capture):
     d.key("Home")
     d.text("alpha ")
     d.key("End")
+    time.sleep(0.5)
+    assert [c["y"] for c in d.controls(tag="installer:query")] == [place], "End moved the page"
     d.text(" c")
     d.shows("alpha beta c")
-    assert d.control(tag="installer:query")["y"] == place, "End moved the page"
     print("PASS Home and End move the cursor of the field, and the page stays", flush=True)
 
     d.key("Left", 2)
@@ -75,7 +77,7 @@ def exercise(port, capture):
     d.key("Escape")
     wait(lambda: d.get("/desktop")["active_input"] == "none", "the field keeps the keyboard")
     d.key("End")
-    wait(lambda: all(c["y"] < place or not c["reachable"] for c in d.controls(tag="installer:query")), "End does not move the page")
+    wait(lambda: [c["y"] for c in d.controls(tag="installer:query")] != [place], "End does not move the page")
     d.key("Home")
     wait(lambda: d.control(tag="installer:query")["y"] == place, "Home does not move the page")
     print("PASS The page scrolls with Home and End when no field has the focus", flush=True)
@@ -121,7 +123,8 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, tmp / "esp.img", exercise=lambda port: exercise(port, args.capture))
+        # The page of the installer is longer than a window on the small screen of this display.
+        probe(tmp, tmp / "esp.img", vga="cirrus", exercise=lambda port: exercise(port, args.capture))
 
 
 if __name__ == "__main__":

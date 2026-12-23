@@ -3253,6 +3253,7 @@ fn kernel_main(
                                     .to_ascii_lowercase()
                                     .as_str()
                                 {
+                                    "general" => system_ui::SystemTab::General,
                                     "apps" => system_ui::SystemTab::Apps,
                                     "shortcuts" => system_ui::SystemTab::Shortcuts,
                                     "installer" => system_ui::SystemTab::Installer,

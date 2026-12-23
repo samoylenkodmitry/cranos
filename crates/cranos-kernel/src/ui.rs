@@ -1847,6 +1847,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     installer: Rc::new(crate::app_installer::snapshot()),
                                     report: tr,
                                     has_model: hm,
+                                    sys: sys_ws.clone(),
                                     power_label: pl,
                                     ring0_unlocked,
                                     vr_connected: crate::vr_runtime::is_connected(),

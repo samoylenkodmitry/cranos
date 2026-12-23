@@ -185,6 +185,133 @@ pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: im
     );
 }
 
+/// Button that shows the chosen value and opens a menu with the other values.
+#[composable]
+pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn() + 'static) {
+    let p = palette();
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .content_description(format!("{name}: {value}"))
+            .height(metric::CONTROL_H)
+            .background(p.control)
+            .rounded_corners(radius::CONTROL)
+            .padding_each(space::M, 0.0, space::XS, 0.0),
+        ButtonSpec::default(),
+        move || on_click(),
+        move || {
+            let value = value.clone();
+            Row(
+                Modifier::empty().fill_max_height(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Text(value.clone(), Modifier::empty(), text(p.label, size::BODY));
+                    Box(
+                        Modifier::empty()
+                            .size_points(16.0, 16.0)
+                            .background(p.accent)
+                            .rounded_corners(radius::SMALL)
+                            .draw_behind(move |scope| {
+                                Symbol::Up.draw(scope, 3.5, 0.5, 9.0, p.on_accent);
+                                Symbol::Down.draw(scope, 3.5, 6.5, 9.0, p.on_accent);
+                            }),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                },
+            );
+        },
+    );
+}
+
+/// Text field with one line. The owner of the keyboard keeps the text.
+#[composable]
+pub fn TextField(
+    tag: String,
+    symbol: Option<Symbol>,
+    value: String,
+    placeholder: String,
+    focused: bool,
+    modifier: Modifier,
+    on_focus: impl Fn() + 'static,
+) {
+    let p = palette();
+    let edge = if focused { p.accent } else { p.outline };
+    let width = if focused { 2.0 } else { 1.0 };
+    Button(
+        tagged(modifier, &tag)
+            .content_description(if value.is_empty() { placeholder.clone() } else { value.clone() })
+            .height(metric::ROW_H)
+            .background(p.field)
+            .rounded_corners(radius::CONTROL)
+            .border(width, edge, RoundedCornerShape::uniform(radius::CONTROL))
+            .padding_symmetric(space::S, 0.0),
+        ButtonSpec::default(),
+        move || on_focus(),
+        move || {
+            let (value, placeholder) = (value.clone(), placeholder.clone());
+            Row(
+                Modifier::empty().fill_max_height(),
+                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    if let Some(symbol) = symbol {
+                        SymbolView(symbol, 14.0, p.label_secondary);
+                        Spacer(Modifier::empty().width(space::XS + 2.0));
+                    }
+                    let empty = value.is_empty();
+                    if !empty {
+                        Label(value.clone(), text(p.label, size::BODY), Modifier::empty());
+                    }
+                    if focused {
+                        Box(
+                            Modifier::empty().size_points(1.5, 16.0).background(p.accent),
+                            BoxSpec::default(),
+                            || {},
+                        );
+                    }
+                    if empty {
+                        Label(placeholder.clone(), text(p.label_tertiary, size::BODY), Modifier::empty());
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// Name of a page at the top of its content.
+#[composable]
+pub fn PageTitle(title: String, trailing: impl Fn() + 'static) {
+    let trailing = Rc::new(trailing);
+    Row(
+        Modifier::empty().fill_max_width().padding_each(space::S, 0.0, 0.0, space::S),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            Text(title.clone(), Modifier::empty(), strong(palette().label, size::TITLE));
+            let trailing = Rc::clone(&trailing);
+            Row(
+                Modifier::empty(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || trailing(),
+            );
+        },
+    );
+}
+
+/// Explanation below or inside a group. The text wraps.
+#[composable]
+pub fn Note(value: String, color: Color) {
+    Text(
+        value,
+        Modifier::empty().fill_max_width().padding_symmetric(space::S, space::XS),
+        text(color, size::CAPTION),
+    );
+}
+
 /// Short state text on a tint of its own color.
 #[composable]
 pub fn Badge(label: String, color: Color) {
@@ -220,7 +347,7 @@ pub fn SectionTitle(label: String) {
     Text(
         label,
         Modifier::empty().padding_each(space::S, space::S, 0.0, space::XS),
-        strong(palette().label, size::BODY),
+        strong(palette().label_secondary, size::BODY),
     );
 }
 

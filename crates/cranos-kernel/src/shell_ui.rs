@@ -487,6 +487,8 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     }
     if let Some((x, y)) = d.context_menu {
         MenuPopover("__context_menu", x, TOP_BAR_H + y, screen, desktop_menu(&shared, d));
+    } else if let Some(menu) = &d.choices {
+        MenuPopover("__choices", menu.x - 16.0, menu.y + 8.0, screen, menu.items.clone());
     }
     if d.dock_overflow_open {
         let items = overflow_menu(&shared, &DockPlan::of(&s), d);
@@ -511,7 +513,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
 fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
     let launcher = change(shared, DesktopState::open_launcher);
     vec![
-        Command::new("About This Computer", open_settings(shared, SystemTab::Triage))
+        Command::new("About This Computer", open_settings(shared, SystemTab::General))
             .tag("menu:about")
             .into(),
         MenuItem::Separator,

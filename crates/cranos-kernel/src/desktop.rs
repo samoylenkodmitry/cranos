@@ -383,6 +383,13 @@ pub enum BarMenu {
     Container,
 }
 
+/// Open menu of a pop-up button.
+pub struct ChoiceMenu {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<cranos_shell::menu::MenuItem>,
+}
+
 pub struct DesktopState {
     pub screen_w: f32,
     pub screen_h: f32,
@@ -397,6 +404,7 @@ pub struct DesktopState {
     pub clipboard_open: bool,
     pub dock_overflow_open: bool,
     pub bar_menu: Option<BarMenu>,
+    pub choices: Option<ChoiceMenu>,
     pub open_tray_id: Option<u64>,
     pub open_menubar_menu: Option<(u64, usize, u64, u64)>,
     pub active_native_window: Option<cranpose::WindowState>,
@@ -477,6 +485,7 @@ impl DesktopState {
             clipboard_open: false,
             dock_overflow_open: false,
             bar_menu: None,
+            choices: None,
             open_tray_id: None,
             open_menubar_menu: None,
             active_native_window: None,
@@ -609,6 +618,7 @@ impl DesktopState {
             || self.clipboard_open
             || self.dock_overflow_open
             || self.bar_menu.is_some()
+            || self.choices.is_some()
             || self.open_tray_id.is_some()
             || self.open_menubar_menu.is_some()
             || self.context_menu.is_some()
@@ -620,6 +630,7 @@ impl DesktopState {
         self.clipboard_open = false;
         self.dock_overflow_open = false;
         self.bar_menu = None;
+        self.choices = None;
         self.open_tray_id = None;
         self.open_menubar_menu = None;
         self.context_menu = None;

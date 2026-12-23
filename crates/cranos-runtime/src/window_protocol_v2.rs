@@ -824,10 +824,15 @@ impl WindowSurfaceTableV2 {
                 }
             }
             MetaOpV2::Minimize | MetaOpV2::SetMaximized => {
+                // A dialog goes to the dock with the window that it blocks. It keeps its size.
+                let fits = |kind| match op {
+                    MetaOpV2::Minimize => is_v2_focus_eligible(kind),
+                    _ => kind == WindowKind::Normal,
+                };
                 let Some(win) = self.windows.iter().find(|w| {
                     w.local_win_id == meta.local_win_id
                         && w.host_token == meta.host_token
-                        && is_v2_focus_eligible(w.kind)
+                        && fits(w.kind)
                 }) else {
                     return MetaResultV2::Rejected;
                 };

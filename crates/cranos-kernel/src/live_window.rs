@@ -1112,6 +1112,8 @@ pub fn request_v2_window_close(host_id: HostWindowId) {
 pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32) {
     let resize_req = {
         let mut st = V2_HOST_WINDOWS.lock();
+        // A program may ask for this while another window has the focus.
+        let is_focused = st.focused == Some(host_id);
         let res = {
             let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
                 return;
@@ -1135,7 +1137,8 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
             let bw = (w.rect.w as u32).clamp(64, 3840);
             let bh = ((w.rect.h - chrome).max(64.0) as u32).clamp(64, 2160);
             w.last_sent_resize = (bw, bh);
-            let flags = STATE_ACTIVATED | if w.maximized { STATE_MAXIMIZED } else { 0 };
+            let flags = if is_focused { STATE_ACTIVATED } else { 0 }
+                | if w.maximized { STATE_MAXIMIZED } else { 0 };
             (bw, bh, flags)
         };
         st.layout_rev = st.layout_rev.wrapping_add(1);
@@ -3456,6 +3459,7 @@ pub fn status_json() -> String {
                     "commit_seq": w.bitmap_seq,
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,
+                    "maximized": w.maximized,
                 })
                 .to_string()
             })

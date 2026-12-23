@@ -559,6 +559,9 @@ fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
         assert_eq!(ask(maximize, 1, window_token, u64::from(on)), answer);
     }
 
+    // A dialog keeps its size.
+    assert_eq!(ask(maximize, 2, dialog_token, 1), MetaResultV2::Rejected);
+
     // A menu has no title bar. A token of another window and an unknown window name nothing.
     for op in [minimize, maximize] {
         for (local, token) in [(3, menu_token), (1, dialog_token), (9, window_token)] {

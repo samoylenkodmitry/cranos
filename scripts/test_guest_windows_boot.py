@@ -143,6 +143,10 @@ def own_title_bar(d):
     assert (large["x"], large["y"]) == (0, 0) and large["w"] > before["w"], (before, large)
     wait("a large frame", lambda ws: state(host)[3:] == (large["w"], large["h"]))
     d.screen("own-bar-maximized")
+    button(host, 2)
+    wait("minimized large window", lambda ws: ws[host]["minimized"])
+    d.press(tag=f"dock:minimized:window:{host}")
+    shows(host, 1, 1, 1, large["w"], large["h"])
     button(host, 1)
     shows(host, 1, 1, 0, before["w"], before["h"])
     after = windows(d)[host]
@@ -154,6 +158,18 @@ def own_title_bar(d):
     both = wait("the dialog", lambda ws: len(ws) == 2 and ws)
     [dialog] = both.keys() - {host}
     wait("focus of the dialog", lambda ws: ws[dialog]["focused"])
+    shows(dialog, 0, 1, 0)
+
+    # The dialog keeps its size and its place. Its next key proves that the desktop handled the
+    # request before it.
+    small = windows(d)[dialog]
+    button(dialog, 1)
+    key("a")
+    shows(dialog, 1, 1, 0, small["w"], small["h"])
+    after = windows(d)[dialog]
+    assert [after[side] for side in "xywh"] == [small[side] for side in "xywh"], (small, after)
+    assert not windows(d)[host]["maximized"], windows(d)
+
     button(dialog, 2)
     wait("minimized windows", lambda ws: all(w["minimized"] for w in ws.values()))
     assert not d.controls(tag=f"dock:minimized:window:{dialog}"), "the dialog has its own icon"
@@ -161,7 +177,7 @@ def own_title_bar(d):
     wait("restored dialog", lambda ws: ws[dialog]["focused"]
          and not any(w["minimized"] for w in ws.values()))
     key("a")
-    shows(dialog, 1, 1)
+    shows(dialog, 2, 1)
     shows(host, 1, 0)
     key("q")
     wait("the window after its dialog", lambda ws: dialog not in ws and ws[host]["focused"])

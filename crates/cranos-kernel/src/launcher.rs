@@ -111,7 +111,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
             tag: format!("launcher:container:{index}"),
             name: entry.label.clone(),
             detail: format!("Linux app, {gpu}, {state}"),
-            icon: AppIcon::Letter(entry.label.clone()),
+            icon: crate::program_icons::icon(Some(index), &entry.label),
             running,
             section: Some(APPLICATIONS),
             words: "linux",

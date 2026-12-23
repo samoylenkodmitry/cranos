@@ -1,0 +1,96 @@
+//! Pictures of the Linux programs in the catalog. Each image holds the pictures of its programs.
+//!
+//! The main loop reads one picture in a pass without input. A program shows the first letter of its
+//! name until then, and also without a picture.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use cranos_runtime::linux_app::Entry;
+use cranos_shell::icons::AppIcon;
+use cranos_shell::picture::Picture;
+
+use crate::live_window;
+use crate::sync::SpinMutex;
+
+/// Times between a change and the looks at the images. The storage service can still hold a part of
+/// a new image, so the first look can fail.
+const LOOKS_NS: [u64; 3] = [0, 5_000_000_000, 30_000_000_000];
+
+/// Image and program.
+type Key = (String, String);
+
+fn key_of(entry: &Entry) -> Key {
+    (String::from(entry.image()), String::from(entry.program()))
+}
+
+struct Shelf {
+    pictures: BTreeMap<Key, Picture>,
+    /// Programs for the present look.
+    wanted: Vec<Key>,
+    /// Times of the next looks.
+    looks: Vec<u64>,
+    changed: bool,
+}
+
+static SHELF: SpinMutex<Shelf> =
+    SpinMutex::new(Shelf { pictures: BTreeMap::new(), wanted: Vec::new(), looks: Vec::new(), changed: false });
+
+/// Reads the pictures again, because the catalog or an image changed.
+pub fn look_again() {
+    let now = crate::cpu::now_nanos();
+    SHELF.lock().looks = LOOKS_NS.map(|wait| now + wait).to_vec();
+}
+
+/// Reads one picture. Returns `true` at the end of a look that found a change.
+pub fn step() -> bool {
+    let key = {
+        let mut shelf = SHELF.lock();
+        let Some(key) = shelf.wanted.pop() else {
+            if shelf.looks.first().is_some_and(|&at| at <= crate::cpu::now_nanos()) {
+                shelf.looks.remove(0);
+                let mut keys: Vec<Key> =
+                    live_window::catalog().iter().map(key_of).collect();
+                keys.sort();
+                keys.dedup();
+                let before = shelf.pictures.len();
+                shelf.pictures.retain(|key, _| keys.contains(key));
+                shelf.changed |= shelf.pictures.len() != before;
+                shelf.wanted = keys;
+            }
+            return core::mem::take(&mut shelf.changed);
+        };
+        key
+    };
+    let file = crate::ext4::read_container_app_file(&format!("vol0:/cranos/{}.img", key.0), &format!("{}.icon", key.1));
+    let picture = file.map(|file| file.and_then(|file| Picture::from_file(&file)));
+    let mut shelf = SHELF.lock();
+    match picture {
+        Ok(Some(new)) => {
+            if !shelf.pictures.get(&key).is_some_and(|old| old.is_same(&new)) {
+                shelf.pictures.insert(key, new);
+                shelf.changed = true;
+            }
+        }
+        Ok(None) => shelf.changed |= shelf.pictures.remove(&key).is_some(),
+        // The picture stays until a look succeeds.
+        Err(_) => {}
+    }
+    false
+}
+
+/// Icon of a catalog entry, or the first letter of `label`.
+pub fn icon(entry: Option<usize>, label: &str) -> AppIcon {
+    let catalog = live_window::catalog();
+    entry
+        .and_then(|index| catalog.get(index))
+        .and_then(|entry| SHELF.lock().pictures.get(&key_of(entry)).cloned())
+        .map_or_else(|| AppIcon::Letter(String::from(label)), AppIcon::Picture)
+}
+
+/// Programs with a picture as `image/program`, for `/desktop`.
+pub fn names() -> Vec<String> {
+    SHELF.lock().pictures.keys().map(|(image, program)| format!("{image}/{program}")).collect()
+}

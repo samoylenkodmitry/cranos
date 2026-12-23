@@ -112,6 +112,7 @@ mod private_volume;
 mod guest_volume;
 mod services;
 mod process;
+mod program_icons;
 mod worker;
 mod dev_loop;
 mod driver_host;
@@ -2563,6 +2564,7 @@ fn kernel_main(
                 s.notify();
             }
             if let Some(msg) = app_installer::poll_install_completion() {
+                program_icons::look_again();
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
@@ -2603,6 +2605,9 @@ fn kernel_main(
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
+            if program_icons::step() {
+                shared.borrow_mut().notify();
+            }
         }
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
@@ -7068,6 +7073,7 @@ fn kernel_main(
                 }
                 startup::Startup::load_root(&mut s);
                 local_time::find_zone();
+                program_icons::look_again();
                 s.notify();
             }
             deferred = None;

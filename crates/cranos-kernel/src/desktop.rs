@@ -1487,7 +1487,8 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
     for name in crate::dock_ui::program_names(d) {
         out.push_str(&alloc::format!(",\"{name}\""));
     }
-    out.push_str("],\"windows\":[");
+    let pictures: Vec<String> = crate::program_icons::names().iter().map(|name| alloc::format!("\"{name}\"")).collect();
+    out.push_str(&alloc::format!("],\"pictures\":[{}],\"windows\":[", pictures.join(",")));
     for (i, id) in ALL_APPS.iter().enumerate() {
         let w = d.windows[id.index()];
         if i > 0 {

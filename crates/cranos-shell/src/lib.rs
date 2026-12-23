@@ -13,6 +13,7 @@ pub mod files;
 pub mod icons;
 pub mod launcher;
 pub mod menu;
+pub mod picture;
 pub mod shell;
 pub mod theme;
 pub mod wallpaper;

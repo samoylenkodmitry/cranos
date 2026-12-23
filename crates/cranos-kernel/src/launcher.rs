@@ -32,7 +32,7 @@ pub struct LauncherState {
     pub query: String,
     /// Place in the visible items.
     pub selected: Option<usize>,
-    /// Tag of the item with an open menu and the place of the pointer.
+    /// Tag of the item with an open menu and the place of the pointer on the screen.
     pub menu: Option<(String, f32, f32)>,
 }
 
@@ -326,7 +326,7 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
                 && let Some(tag) = tags.get(index)
             {
                 state.selected = Some(index);
-                state.menu = Some((tag.clone(), at.x, at.y));
+                state.menu = Some((tag.clone(), place.x + at.x, place.y + at.y));
                 s.notify();
             }
         })

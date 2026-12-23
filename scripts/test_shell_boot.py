@@ -137,6 +137,8 @@ def exercise_desktop(client, log_path, capture):
     d.post("/input", dict(type="mouse", action="click", button=1, x=x, y=y))
     d.control(tag="item:startup", window="__launcher_menu")
     d.screen("launcher-menu")
+    menu = d.control(tag="item:open", window="__launcher_menu")
+    assert 0 <= menu["x"] - x < 24 and 0 <= menu["y"] - y < 24, ("the menu is away from the pointer", x, y, menu)
     key("Escape")
     wait(lambda: not d.controls(tag="item:startup"), "the menu stays open")
     assert rows() == grid, rows()

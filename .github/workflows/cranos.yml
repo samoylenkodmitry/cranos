@@ -292,6 +292,7 @@ jobs:
           python3 scripts/linux_app/test_arch_pkg.py
           python3 scripts/linux_app/test_image_packages.py
           python3 scripts/linux_app/test_pkgbuilder.py
+          python3 scripts/linux_app/test_aur.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
 
   boot:

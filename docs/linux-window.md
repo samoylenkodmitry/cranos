@@ -69,6 +69,18 @@ The App Installer can add a package to a container that it built earlier. Each i
 - The installer refuses an image from a host build, an image in use and an unknown container before it starts the builder.
 - A package without an application, such as a dictionary, adds no entry to the launcher.
 
+#### Packages from the AUR
+
+The [AUR](https://aur.archlinux.org) holds build scripts of its users. Arch does not check them. [aur.py](../scripts/linux_app/aur.py) runs these scripts in the builder guest:
+
+- It reads `.SRCINFO` of the package and of each AUR package that it needs. It builds them in order. It takes all other packages from the signed Arch mirrors.
+- The build has a root folder of its own with `base-devel`. `makepkg` runs there as an unprivileged user. After each build the installer stops every process of this user.
+- The build script can reach the internet. The guest gives it one empty folder and no file of the owner.
+- `makepkg` compares the checksums in the build script. It skips the PGP signatures of source files, because the image has no keys of their authors. It also skips the tests of the package.
+- The finished package installs with the rights of the author in the image of its container only. A program from the AUR can read the home folder of that container. Use a container of its own for a package without a known author.
+
+Each install builds the AUR packages of the container again. The image list `/cran-packages-v1` marks them with `aur`. The installer needs a `pkgbuilder.img` with `/cran-install-aur-v1` and a `STORAGE.CPO` that keeps a guest inside its granted folder. It refuses an AUR package without them. The [host test](../scripts/linux_app/test_aur.py) builds packages from a local copy of the AUR. This part needs an Arch Linux machine with user namespaces.
+
 The [host test](../scripts/linux_app/test_pkgbuilder.py) runs the installer script against a local mirror with altered and unsigned packages. The [boot test](../scripts/test_app_installer.py) needs KVM with nested AMD SVM. It offers an altered Arch package to the installer inside CranOS and then installs a package from the public mirrors. It also needs the [CranOS guest kernel](guest-kernel.md). The storage service cannot use the stock Arch kernel because that kernel builds `virtio_mmio` as a module.
 
 ```sh

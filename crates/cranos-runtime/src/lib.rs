@@ -104,6 +104,7 @@ pub mod win_agent_proto;
 pub mod win_lifecycle;
 pub mod win_platform;
 pub mod worker;
+pub mod xhci_init;
 pub mod xhci_quirks;
 pub mod zygote;
 

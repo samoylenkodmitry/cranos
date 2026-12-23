@@ -128,6 +128,14 @@ class Person:
         d, steps = self.d, self.steps
         known = {(e["image"], e["program"]) for e in self.catalog()}
         self.launcher("install", "launcher:installer")
+        # The page can still show the end of an older list. The search field is above it.
+        row = d.control(tag="settings:general")
+        for _ in range(40):
+            if d.controls(tag="installer:query", reachable=True):
+                break
+            d.post("/input", dict(type="mouse", action="wheel", x=round(row["x"] + row["w"] + 100),
+                                  y=round(row["y"] + 200), delta=12))
+            time.sleep(0.2)
         d.press(tag="installer:query")
         # An empty field shows its hint. Remove the words of the search before this one.
         old = d.control(tag="installer:query")["label"]
@@ -309,16 +317,17 @@ def first_start(p):
         assert told or not button["enabled"], f"the page offers Install and says only after the click: {answer}"
 
 
-def day(p, record):
-    steps, d, args = p.steps, p.d, p.args
+def installs(p):
+    """Install the three programs, or take them from the disks of the case install. Return their rows."""
+    steps, args, kept = p.steps, p.args, p.kept.get("rows", [None] * 3)
     browser = second = aur = None
 
     with steps("install a browser"):
-        browser = p.install(args.browser)
+        browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
     with steps("install a second program into the same container", needs=["install a browser"]):
         steps.ready()
-        second = p.install(args.second, into=browser["label"])
+        second = kept[1] or p.install(args.second, into=browser["label"])
         steps.note(f"row: {second}")
         homes = [e.get("home_dir") for e in (browser, second)]
         if homes[0] != homes[1]:
@@ -326,7 +335,14 @@ def day(p, record):
     with steps("install a package from the AUR"):
         if not args.aur:
             raise NotRun("no --aur package")
-        aur = p.install(args.aur, aur=True)
+        aur = kept[2] or p.install(args.aur, aur=True)
+        steps.note(f"row: {aur}")
+    return browser, second, aur
+
+
+def day(p, record):
+    steps, d, args = p.steps, p.d, p.args
+    browser, second, aur = installs(p)
 
     with steps("start the browser from the launcher", needs=["install a browser"]):
         steps.ready()
@@ -659,6 +675,12 @@ def boot(case, args):
         token = secrets.token_hex(32)
         build_image(str(args.efi), str(esp), None, token=token, no_vnc=True, extra_esp_files=extra,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        kept = {}
+        if case == "day" and args.keep and (args.keep / "kept.json").exists():
+            kept = json.loads((args.keep / "kept.json").read_text())
+            token = kept["token"]
+            for file in (disk, esp):
+                subprocess.run(["cp", "--sparse=always", args.keep / file.name, file], check=True)
         endpoint, record = tmp / "monitor", folder / "sound.wav"
         folder.mkdir(parents=True, exist_ok=True)
 
@@ -668,15 +690,25 @@ def boot(case, args):
                 sock.connect(str(endpoint))
                 with sock.makefile("rb") as stream:
                     person = Person(port, args, folder, tmp / "serial.log", token, Monitor(sock, stream))
-                    first_start(person) if case == "first" else day(person, record)
+                    person.kept = kept
+                    if case == "install":
+                        kept.update(token=token, rows=installs(person))
+                        time.sleep(40)  # The end of the emulator is a power cut for the disks.
+                    else:
+                        first_start(person) if case == "first" else day(person, record)
                     return person.steps
 
         try:
-            return probe(tmp, esp, model_disk=disk, memory_mib=20480 if case == "day" else 8192, cpus=8,
+            return probe(tmp, esp, model_disk=disk, memory_mib=8192 if case == "first" else 20480, cpus=8,
                          allow_web=True, allow_reboot=True, console_token=token, no_vnc=True, audio_capture=record,
                          extra_devices=["-qmp", f"unix:{endpoint},server=on,wait=off"], exercise=exercise)
         finally:
             shutil.copyfile(tmp / "serial.log", folder / "serial.log")
+            if case == "install" and kept:
+                args.keep.mkdir(parents=True, exist_ok=True)
+                for file in (disk, esp):
+                    subprocess.run(["cp", "--sparse=always", file, args.keep], check=True)
+                (args.keep / "kept.json").write_text(json.dumps(kept))
 
 
 def main():
@@ -685,7 +717,9 @@ def main():
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
     parser.add_argument("--image", type=Path, help="desktop.img from linux_app/build.py --audio, for the hanging program")
-    parser.add_argument("--case", choices=("first", "day"), action="append", help="the default is both")
+    parser.add_argument("--case", choices=("first", "install", "day"), action="append",
+                        help="the default is first and day. The case install keeps the disks for later days")
+    parser.add_argument("--keep", type=Path, help="folder with the disks of the case install")
     parser.add_argument("--browser", default="firefox")
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")
@@ -696,8 +730,10 @@ def main():
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
     cases = args.case or ["first", "day"]
-    if "day" in cases and not args.builder:
-        parser.error("the case day needs --builder")
+    if cases != ["first"] and not args.builder:
+        parser.error("the cases install and day need --builder")
+    if "install" in cases and not args.keep:
+        parser.error("the case install needs --keep")
     results = [boot(case, args) for case in cases]
     print("\n".join(steps.table() for steps in results), flush=True)
     failed = [name for steps in results for name in steps.failed()]

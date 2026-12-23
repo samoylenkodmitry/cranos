@@ -419,7 +419,7 @@ static void start_warm_display_stack(void) {
     int has_xvfb = (access("/usr/bin/Xvfb", X_OK) == 0);
 
     mkdir_p_simple("/tmp/run", 0700);
-    chown("/tmp/run", 1000, 1000);
+    if (chown("/tmp/run", 1000, 1000) != 0) {}
     mkdir_p_simple("/tmp/.X11-unix", 01777);
 
     if (has_dri && has_wl) {
@@ -584,7 +584,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         }
     } else {
         mkdir_p_simple(home_dir, 0700);
-        chown(home_dir, 1000, 1000);
+        if (chown(home_dir, 1000, 1000) != 0) {}
     }
 
     char x11_marker[140];
@@ -690,7 +690,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
             setenv("GDK_BACKEND", "x11", 1);
         }
         if (chdir("/tmp/home") != 0) {
-            (void)chdir("/tmp");
+            if (chdir("/tmp") != 0) {}
         }
         if (req->open_file[0] != '\0' && strcmp(req->program, "wine") != 0) {
             char *argv[] = { "/usr/bin/bash", app_script, (char *)req->open_file, NULL };
@@ -828,7 +828,7 @@ int main(void) {
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     mkdir_p_simple("/tmp/zygote", 0755);
     mkdir_p_simple("/tmp/home", 0700);
-    chown("/tmp/home", 1000, 1000);
+    if (chown("/tmp/home", 1000, 1000) != 0) {}
 
     if (access("/run/cranos-vfs", R_OK) == 0) g_caps |= CAP_VFS;
     if (access("/sys/class/net/cran0", F_OK) == 0) g_caps |= CAP_NET;

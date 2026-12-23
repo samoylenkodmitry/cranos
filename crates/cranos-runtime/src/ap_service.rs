@@ -136,10 +136,16 @@ impl ReplyWait {
         Self(AtomicU32::new(0))
     }
 
-    /// A CPU of the guest takes the reply that the desktop core stored.
+    /// A CPU of the guest waits. It takes the reply that the desktop core stored. The other side
+    /// leaves the reply to it.
     pub fn is_taken(&self) -> bool {
         fence(Ordering::SeqCst);
         self.0.load(Ordering::SeqCst) != 0
+    }
+
+    /// CPU 0 of the guest also looks for replies. It takes one only when no CPU waits.
+    pub fn is_free(&self, has_reply: bool) -> bool {
+        has_reply && !self.is_taken()
     }
 
     /// The CPU waits while `goes_on` returns `true`. `has_news` looks for a reply, or for a request

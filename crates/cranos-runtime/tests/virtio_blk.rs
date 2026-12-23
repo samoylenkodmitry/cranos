@@ -785,9 +785,11 @@ fn a_read_gives_only_its_own_bytes() {
 }
 
 const US: u64 = 1000;
+/// The limit of a wait comes after 10 points.
+const POINT: u64 = SHORT_WAIT / 10;
 
 /// A guest CPU waits for a read of the image. Each callback of the wait is one point in time and
-/// takes 50 us. The desktop core and the guest do their steps at given points. This runs each order
+/// takes one [`POINT`]. The desktop core and the guest do their steps at given points. This runs each order
 /// of the two sides.
 struct Meeting<'a> {
     channel: &'a ApBlkChannel,
@@ -802,6 +804,8 @@ struct Meeting<'a> {
     point: Cell<usize>,
     ended: Cell<bool>,
     interrupts: Cell<u32>,
+    /// CPU 0 looks for a reply at each point. This counts the replies that it took.
+    cpu0: Option<Cell<u32>>,
 }
 
 impl<'a> Meeting<'a> {
@@ -818,6 +822,7 @@ impl<'a> Meeting<'a> {
             point: Cell::new(0),
             ended: Cell::new(false),
             interrupts: Cell::new(0),
+            cpu0: None,
         }
     }
 
@@ -845,7 +850,7 @@ impl<'a> Meeting<'a> {
 
     fn pass(&self) {
         let point = self.point.replace(self.point.get() + 1);
-        cpu::pass(50 * US);
+        cpu::pass(POINT);
         if point == self.event.0 {
             (self.event.1)(self);
         }
@@ -853,6 +858,13 @@ impl<'a> Meeting<'a> {
             if point == self.desktop[step] {
                 self.desktop(step);
             }
+        }
+        if let Some(taken) = &self.cpu0
+            && self.waits.is_free(self.channel.has_reply())
+        {
+            self.guest.borrow_mut().pump(true);
+            self.interrupt();
+            taken.set(taken.get() + 1);
         }
     }
 
@@ -913,7 +925,7 @@ fn a_reply_at_any_moment_gives_one_answer_and_one_interrupt() {
         let read = meeting.guest.borrow_mut().put(READ, 3, 0, 1024);
         let points = meeting.notify();
         if meeting.guest.borrow().answers() == 1 { during += 1 } else { after += 1 }
-        assert!(points as u64 * 50 * US <= SHORT_WAIT + 200 * US, "{points} points");
+        assert!(points <= 14, "{points} points");
         meeting.finish();
         let guest = meeting.guest.borrow();
         assert_eq!((guest.answers(), guest.status(read)), (1, 0), "{order:?}");
@@ -921,6 +933,26 @@ fn a_reply_at_any_moment_gives_one_answer_and_one_interrupt() {
         assert_eq!(guest.data(0, 1024), meeting.file.borrow().0[3 * SECTOR..][..1024]);
     }
     assert!(during > 100 && after > 100, "{during} {after}");
+}
+
+#[test]
+fn cpu_0_leaves_a_reply_to_the_cpu_that_waits() {
+    let (mut waited, mut by_cpu0) = (0, 0);
+    for order in orders() {
+        let channel = ApBlkChannel::new();
+        let mut meeting = Meeting::new(&channel, order, NEVER);
+        meeting.cpu0 = Some(Cell::new(0));
+        meeting.guest.borrow_mut().put(READ, 3, 0, 1024);
+        meeting.notify();
+        let during = meeting.guest.borrow().answers();
+        // CPU 0 can be first when the reply comes with the end of the wait.
+        assert!(order[0] >= 9 || meeting.cpu0.as_ref().unwrap().get() == 0, "{order:?}");
+        waited += during;
+        meeting.finish();
+        by_cpu0 += meeting.cpu0.as_ref().unwrap().get();
+        assert_eq!((meeting.guest.borrow().answers(), meeting.interrupts.get()), (1, 1), "{order:?}");
+    }
+    assert!(waited > 100 && by_cpu0 > 100, "{waited} {by_cpu0}");
 }
 
 #[test]
@@ -1040,7 +1072,7 @@ fn a_long_queue_gets_one_limit() {
     channel.wait(
         &meeting.waits,
         || {
-            cpu::pass(150 * US);
+            cpu::pass(3 * POINT);
             work(&meeting);
             false
         },
@@ -1051,7 +1083,7 @@ fn a_long_queue_gets_one_limit() {
             guest.is_fast()
         },
     );
-    assert!(cpu::now_nanos() - start <= SHORT_WAIT + 150 * US);
+    assert!(cpu::now_nanos() - start <= SHORT_WAIT + 3 * POINT);
     let answers = meeting.guest.borrow().answers();
     assert!((2..8).contains(&answers), "{answers}");
     meeting.finish();
@@ -1100,11 +1132,11 @@ fn a_late_look_at_the_reply_does_not_make_the_disk_slow() {
     };
     // One slow request ends the waits. No CPU waits for the next reply, so a CPU looks at it late.
     assert!(run(5000 * US, 0));
-    assert!(!run(100 * US, 500 * US));
+    assert!(!run(100 * US, SHORT_WAIT));
     for _ in 0..4 {
-        assert!(run(100 * US, 500 * US), "the late look keeps the waits off");
+        assert!(run(100 * US, SHORT_WAIT), "the late look keeps the waits off");
     }
-    assert!(run(500 * US, 0));
+    assert!(run(SHORT_WAIT, 0));
     assert!(!run(100 * US, 0));
 }
 

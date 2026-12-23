@@ -1163,17 +1163,19 @@ impl<'a> SmpShared<'a> {
         }) || (self.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.has_reply())
     }
 
+    fn has_free_blk_reply(&self) -> bool {
+        self.blk_wait.is_free(self.has_blk_reply())
+    }
+
     /// This CPU sent a request with a write to `gpa`. A fast disk answers before the CPU returns to
     /// the guest. The other CPUs can use the devices meanwhile. The wait counts against the time
-    /// slice of this CPU. It ends when another guest needs the worker.
+    /// slice of this CPU. Another guest does not end a wait. It gets the worker after the wait, when
+    /// the slice is over.
     fn wait_for_disk(&self, gpa: u64, channel: &ApBlkChannel) {
         channel.wait(
             &self.blk_wait,
             || {
-                self.stop.load(Ordering::Acquire)
-                    || self.snapshot_freeze.load(Ordering::Acquire)
-                    || self.pooled_slot.is_some()
-                        && pool::needs_worker(unsafe { core::arch::x86_64::_rdtsc() })
+                self.stop.load(Ordering::Acquire) || self.snapshot_freeze.load(Ordering::Acquire)
             },
             || self.has_blk_reply(),
             || {
@@ -1982,7 +1984,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         || !crate::gpu_bridge::is_service_hypercall_active()
                         || crate::gpu_bridge::has_service_hypercall_wake());
                 let need_dev_poll = msi_pending
-                    || shared.has_blk_reply()
+                    || shared.has_free_blk_reply()
                     || (eventinj_free
                         && (gpu_ctrl_needs_poll
                             || shared
@@ -1992,7 +1994,9 @@ pub(super) unsafe fn run_vcpu_slice(
                             || shared.vcpu0_dev_irq_hint.swap(false, Ordering::AcqRel)));
                 if need_dev_poll {
                 let mut dev = shared.devices.lock();
-                shared.pump_blk(&mut dev, true);
+                if !shared.blk_wait.is_taken() {
+                    shared.pump_blk(&mut dev, true);
+                }
                 if msi_pending && let Some(pci) = dev.pci_rt.as_mut() {
                     let mut any_msi = false;
                     let x2apic_active = vlapic.is_x2apic();
@@ -2133,7 +2137,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 && (((shared.direct_gpu || shared.gpu_service_ctrl)
                                     && crate::idt::has_gpu_msi_pending())
                                     || shared.vcpu0_dev_irq_hint.load(Ordering::Acquire)
-                                    || shared.has_blk_reply()
+                                    || shared.has_free_blk_reply()
                                     || (shared.gpu_service_ctrl
                                         && (crate::gpu_bridge::is_service_stopping()
                                             || crate::gpu_bridge::service_vcpu0_needs_wake()))

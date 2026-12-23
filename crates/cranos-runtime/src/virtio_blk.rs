@@ -9,9 +9,11 @@ const SECTOR: u64 = 512;
 /// One step moves at most this number of bytes. It limits the memory of the host for one request.
 pub const STEP: usize = 1 << 20;
 
-/// A guest CPU waits at most this time for a disk before it returns to the guest. The guest gets the
-/// data of a fast disk without another wake.
-pub const SHORT_WAIT: u64 = 500_000;
+/// A guest CPU waits at most this time for a disk before it returns to the guest. The program that
+/// reads then never sleeps for a fast disk. A program that sleeps needs a wake, and the guest can
+/// move it to a CPU without the disk interrupt. Each of its reads then needs two wakes. The time is
+/// one time slice of a guest CPU.
+pub const SHORT_WAIT: u64 = 2_000_000;
 
 /// Remembers whether a disk ends its requests in time. The device runs one request at a time.
 #[derive(Debug, Default)]

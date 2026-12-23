@@ -130,7 +130,8 @@ fn run(steps: Vec<Step>) {
             }
             Step::Write(WINDOWS) => stop(WINDOWS),
             Step::Write(id) => with_guest(id, |guest| {
-                if !zygote_bridge::end_programs(guest) {
+                // A silent group had no order to end yet.
+                if !zygote_bridge::end_programs(guest) && !zygote_bridge::request_shutdown(guest) {
                     crate::home_mark::write_files(id);
                 }
             }),

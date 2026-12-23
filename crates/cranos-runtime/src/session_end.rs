@@ -6,7 +6,8 @@
 //!
 //! Only this module decides that a program ends by force. It does so after a click of the person, or when
 //! a guest has not answered for [`SILENT_STOP_NS`]. Each click allows one step: the program gets the
-//! signal to end, then its guest writes its files without it, then the guest stops.
+//! signal to end, then its guest writes its files without it, then the guest stops. A silent guest also
+//! gets the time to write its files, because it can wait for a slow disk.
 
 use alloc::format;
 use alloc::string::String;
@@ -17,12 +18,16 @@ const SECOND: u64 = 1_000_000_000;
 pub const SLOW_SAVE_NS: u64 = 10 * SECOND;
 /// From here on the panel says that a guest does not answer.
 pub const SILENT_NS: u64 = 10 * SECOND;
-/// A guest that has not answered for this time cannot save anything. It ends without a click.
+/// A guest that has not answered for this time gets the order to write its files, without a click. When
+/// it stays silent for the same time again, it stops.
 pub const SILENT_STOP_NS: u64 = 30 * SECOND;
-/// The time for a caller without a person.
-pub const UNATTENDED_NS: u64 = 60 * SECOND;
+/// The most time that one pass adds to the silence of a guest. A desktop that stands still asks no
+/// guest, so a longer pass says nothing about the guests.
+pub const PASS_NS: u64 = SECOND / 4;
+/// The time for a caller without a person. A silent guest ends before.
+pub const UNATTENDED_NS: u64 = 75 * SECOND;
 /// The watchdog finishes at this time also with a program or a disk that still works.
-pub const WATCHDOG_NS: u64 = 90 * SECOND;
+pub const WATCHDOG_NS: u64 = 105 * SECOND;
 /// From here on the person can restart without a disk that still saves.
 pub const SLOW_DISK_NS: u64 = 30 * SECOND;
 /// A program without a window for this time has closed. A shorter gap can be a change of windows.
@@ -87,6 +92,8 @@ pub enum Disks {
     Clean,
     /// Changes can be in memory. [`Step::Eject`] starts the save.
     InUse,
+    /// The memory of these closed programs still goes to a disk. The volumes save after it.
+    Copying(Vec<String>),
     Saving,
     /// A text for the person.
     Failed(String),
@@ -108,6 +115,8 @@ pub enum Step {
     Stop(u64),
     /// Save the volumes of the storage service and stop it.
     Eject,
+    /// Forget the copies of [`Disks::Copying`]. These programs start new.
+    DropCopies,
     Finish(Goal),
 }
 
@@ -115,6 +124,8 @@ pub enum Step {
 enum Stage {
     New,
     Asked,
+    /// A silent guest has the order to write its files.
+    Waking { since: u64 },
     Saving { since: u64 },
     Ending { since: u64 },
     Stopped,
@@ -126,20 +137,30 @@ struct Member {
     stage: Stage,
     /// The person saw this name and clicked "Restart Anyway". The next step uses this up.
     consent: bool,
-    /// The last time with an open window.
-    open_ns: u64,
+    /// The time without a sign of life, and without a window. See [`PASS_NS`].
+    silent_ns: u64,
+    closed_ns: u64,
 }
 
 impl Member {
-    fn silent_ns(&self, now: u64) -> u64 {
-        now.saturating_sub(self.program.alive_ns)
+    fn new(program: Program) -> Self {
+        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0 }
+    }
+
+    fn take(&mut self, now: u64, passed: u64, program: Program) {
+        if program.alive_ns > self.program.alive_ns {
+            self.silent_ns = 0;
+        }
+        self.silent_ns = (self.silent_ns + passed).min(now.saturating_sub(program.alive_ns));
+        self.closed_ns = if program.open { 0 } else { self.closed_ns + passed };
+        self.program = program;
     }
 
     fn advance(&mut self, now: u64) -> Option<Step> {
         let id = self.program.id;
         let consent = self.consent;
-        let silent = self.silent_ns(now);
-        let closed = self.stage == Stage::Asked && now.saturating_sub(self.open_ns) >= CLOSED_NS;
+        let silent = self.silent_ns;
+        let closed = self.stage == Stage::Asked && self.closed_ns >= CLOSED_NS;
         let (stage, step) = match (self.stage, self.program.way) {
             (Stage::Stopped, _) => return None,
             // The display of such a guest can end before its files are on the disk, so its silence says
@@ -147,10 +168,21 @@ impl Member {
             (Stage::Ending { .. }, _) if consent => (Stage::Saving { since: now }, Step::Write(id)),
             (Stage::Saving { .. }, _) if consent => (Stage::Stopped, Step::Stop(id)),
             (Stage::Ending { .. } | Stage::Saving { .. }, _) => return None,
-            // A guest without a sign of life has no use for a request.
-            _ if silent >= SILENT_STOP_NS => (Stage::Stopped, Step::Stop(id)),
-            (_, Way::Request) if consent && silent >= SILENT_NS => (Stage::Stopped, Step::Stop(id)),
+            // The guest answers again and writes its files. From here on only a click ends it.
+            (Stage::Waking { since }, _) if !consent && self.program.alive_ns > since => {
+                self.stage = Stage::Saving { since };
+                return None;
+            }
+            (Stage::Waking { .. }, _) if consent || silent >= SILENT_STOP_NS => {
+                (Stage::Stopped, Step::Stop(id))
+            }
+            (Stage::Waking { .. }, _) => return None,
             (_, Way::Nothing) if consent => (Stage::Stopped, Step::Stop(id)),
+            // A silent guest has no use for a request. It can still have changes in memory.
+            _ if silent >= SILENT_STOP_NS || (consent && silent >= SILENT_NS) => {
+                self.silent_ns = 0;
+                (Stage::Waking { since: now }, Step::Write(id))
+            }
             (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
             (Stage::New, Way::Request) => (Stage::Asked, Step::Ask(id)),
             (_, Way::Snapshot { kept }) if kept || consent => {
@@ -167,7 +199,7 @@ impl Member {
     fn takes_consent(&self, now: u64) -> bool {
         match self.stage {
             Stage::New | Stage::Asked => !self.consent,
-            Stage::Ending { since } | Stage::Saving { since } => {
+            Stage::Waking { since } | Stage::Ending { since } | Stage::Saving { since } => {
                 !self.consent && now.saturating_sub(since) >= SLOW_SAVE_NS
             }
             Stage::Stopped => false,
@@ -177,6 +209,7 @@ impl Member {
     fn status(&self, now: u64) -> &'static str {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "ends now",
+            (Stage::Waking { .. }, _) => "does not answer. It gets time to write its files",
             (Stage::Ending { since } | Stage::Saving { since }, _)
                 if now.saturating_sub(since) >= SLOW_SAVE_NS =>
             {
@@ -187,7 +220,7 @@ impl Member {
                 "is being saved and comes back at the next start"
             }
             (Stage::Saving { .. }, _) => "saves its files and ends",
-            _ if self.silent_ns(now) >= SILENT_NS => "does not answer",
+            _ if self.silent_ns >= SILENT_NS => "does not answer",
             (_, Way::Request) => "has not closed yet",
             (_, Way::Snapshot { .. } | Way::Nothing) => "still runs. CranOS cannot ask it to end",
         }
@@ -197,7 +230,8 @@ impl Member {
 #[derive(Clone, Debug)]
 enum Phase {
     Programs,
-    Disks { since: u64, anyway: bool },
+    /// `drop_copies`: the click was about [`Disks::Copying`]. The volumes still save.
+    Disks { since: u64, anyway: bool, drop_copies: bool },
     Finished,
 }
 
@@ -206,6 +240,8 @@ struct Run {
     goal: Goal,
     origin: Origin,
     began: u64,
+    /// The time of the last pass.
+    seen: u64,
     phase: Phase,
     members: Vec<Member>,
     disks: Disks,
@@ -284,6 +320,7 @@ impl SessionEnd {
             goal,
             origin,
             began: now,
+            seen: now,
             phase: Phase::Programs,
             members: Vec::new(),
             disks: Disks::InUse,
@@ -311,8 +348,9 @@ impl SessionEnd {
     /// request first.
     pub fn anyway(&mut self, now: u64) {
         let Some(run) = &mut self.run else { return };
-        if let Phase::Disks { anyway, .. } = &mut run.phase {
-            *anyway = true;
+        if let Phase::Disks { anyway, drop_copies, .. } = &mut run.phase {
+            let copies = matches!(run.disks, Disks::Copying(_));
+            *(if copies { drop_copies } else { anyway }) = true;
         }
         run.accept(now);
     }
@@ -350,21 +388,13 @@ impl Run {
     }
 
     fn take(&mut self, now: u64, programs: Vec<Program>) {
+        let passed = now.saturating_sub(self.seen).min(PASS_NS);
+        self.seen = now;
         self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
         for program in programs {
             match self.members.iter_mut().find(|member| member.program.id == program.id) {
-                Some(member) => {
-                    if program.open {
-                        member.open_ns = now;
-                    }
-                    member.program = program;
-                }
-                None => self.members.push(Member {
-                    program,
-                    stage: Stage::New,
-                    consent: false,
-                    open_ns: now,
-                }),
+                Some(member) => member.take(now, passed, program),
+                None => self.members.push(Member::new(program)),
             }
         }
     }
@@ -373,14 +403,16 @@ impl Run {
     fn can_cancel(&self) -> bool {
         match self.phase {
             Phase::Programs => true,
-            Phase::Disks { .. } => matches!(self.disks, Disks::Failed(_)),
+            Phase::Disks { .. } => matches!(self.disks, Disks::Failed(_) | Disks::Copying(_)),
             Phase::Finished => false,
         }
     }
 
     fn open(&self) -> Vec<String> {
-        if let (Phase::Disks { .. }, Disks::Failed(why)) = (&self.phase, &self.disks) {
-            return alloc::vec![why.clone()];
+        match (&self.phase, &self.disks) {
+            (Phase::Disks { .. }, Disks::Failed(why)) => return alloc::vec![why.clone()],
+            (Phase::Disks { .. }, Disks::Copying(names)) => return names.clone(),
+            _ => {}
         }
         self.members.iter().map(|member| member.program.name.clone()).collect()
     }
@@ -396,10 +428,18 @@ impl Run {
             return steps;
         }
         if matches!(self.phase, Phase::Programs) {
-            self.phase = Phase::Disks { since: now, anyway: false };
+            self.phase = Phase::Disks { since: now, anyway: false, drop_copies: false };
             if self.disks == Disks::InUse {
                 self.disks = Disks::Saving;
                 steps.push(Step::Eject);
+            }
+        }
+        if let Phase::Disks { since, drop_copies, .. } = &mut self.phase {
+            let clicked = core::mem::take(drop_copies);
+            if matches!(self.disks, Disks::Copying(_)) {
+                // The time of a slow disk starts after the copies.
+                *since = now;
+                steps.extend(clicked.then_some(Step::DropCopies));
             }
         }
         let anyway = matches!(self.phase, Phase::Disks { anyway: true, .. });
@@ -432,6 +472,11 @@ impl Run {
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => {
                 view.lines.push(why.clone());
+                view.anyway = Some(force);
+            }
+            (Phase::Disks { .. }, Disks::Copying(names)) => {
+                let line = |name| format!("{name} is being saved and comes back at the next start.");
+                view.lines.extend(names.iter().map(line));
                 view.anyway = Some(force);
             }
             (Phase::Disks { since, .. }, Disks::Saving | Disks::InUse) => {

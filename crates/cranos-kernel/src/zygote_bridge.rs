@@ -163,6 +163,7 @@ pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
 
 /// Handles `HC_ZYGOTE_RECV`: pops and encodes the next queued host command for `binding`.
 pub(crate) fn handle_recv(binding: Binding, max_cap: usize) -> Option<Vec<u8>> {
+    crate::live_window::note_alive(binding);
     let mut guard = GROUPS.lock();
     let slot = guard.iter_mut().find(|g| g.binding == binding)?;
     let cmd = slot.table.pop_command()?;

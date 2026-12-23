@@ -45,7 +45,7 @@ class CranosClient:
     def end_session(self, path: str, payload: dict, seconds: float = 90) -> dict:
         """Restart the computer with /reboot or turn it off with /poweroff.
 
-        CranOS asks the open programs to end first. Without an end in one minute it keeps running.
+        CranOS asks the open programs to end first. Without an end in 75 seconds it keeps running.
         The result has `done` and the names in `waiting_for`.
         """
         _, body = self.post_json(path, payload)

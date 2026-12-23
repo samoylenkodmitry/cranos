@@ -317,8 +317,18 @@ pub fn forget_kept_open(id: Binding) {
 /// The snapshot helper of a guest asks for work. After a restore it does this when the program and
 /// its display run again.
 pub fn note_snapshot_poll(id: Binding) {
-    if let Some(open) = windows().find(id).and_then(|w| w.kept_open.as_mut()) {
-        open.wake(cpu::now_nanos());
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return };
+    w.alive_ns = cpu::now_nanos();
+    if let Some(open) = w.kept_open.as_mut() {
+        open.wake(w.alive_ns);
+    }
+}
+
+/// The supervisor of a group asks for work, also when its display program stands still.
+pub fn note_alive(id: Binding) {
+    if let Some(w) = windows().find(id) {
+        w.alive_ns = cpu::now_nanos();
     }
 }
 

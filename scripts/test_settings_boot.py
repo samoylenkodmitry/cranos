@@ -107,6 +107,8 @@ def exercise(port, capture):
 
     # Escape closes a pop-up menu without a change. A row of the menu changes the container.
     page("storage")
+    technical = [text for text in labels() if any(word in text for word in ("owner", "vol0:", "host_ro"))]
+    assert not technical, technical
     press("container:edit:0")
     memory = config()["catalog"][0]["memory_mib"]
     press("container:memory")

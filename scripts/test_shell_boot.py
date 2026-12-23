@@ -156,6 +156,8 @@ def exercise_desktop(client, log_path, capture):
     # 3. Click first pinned native process (ONE.ELF "Example") in launcher.
     first, second = [a for a in app("list") if a["kind"] == "Process"]
     assert first["name"] == second["name"] == "Example"
+    names = [d.control(tag=f"launcher:run:{item['handle']}")["label"] for item in (first, second)]
+    assert names[0] != names[1] and all(name.startswith("Example") for name in names), names
     d.press(tag=f"launcher:run:{first['handle']}")
     one = [a for a in app("list") if a["kind"] == "Process"][0]
     presented(one)

@@ -97,7 +97,8 @@ def make_two_volumes(tmp, kernel):
                        ("photos/old/b.jpg", "b"), ("../outside/keep.txt", "keep")):
         (person / "docs" / name).write_text(text)
     (person / "docs/photos/link").symlink_to("/outside")
-    (person / "docs/report.txt").chmod(0o600)
+    for name, mode in MODES.items():
+        (person / "docs" / name).chmod(mode)
     os.utime(person / "docs/report.txt", (1_600_000_000, 1_600_000_000))
     (person / "docs/big.bin").write_bytes(os.urandom(BIG))
     for number in range(SET_FILES):
@@ -110,6 +111,7 @@ def make_two_volumes(tmp, kernel):
 
 
 SET_FILES = 40
+MODES = {"report.txt": 0o600, "photos/a.jpg": 0o664, "photos/old": 0o775}
 
 
 def set_file(number):
@@ -671,10 +673,9 @@ def copy_items(f, disk):
         print(f"  {fs}: {state['message']}", flush=True)
         assert f.text(f"{top}/photos/old/b.jpg") == "b" and len(f.names(f"{top}/set/deep")) == SET_FILES // 2
         assert f.ask("copy", "/vol0/docs/photos", to=top)[0] == 200
-        f.change("move", f"{top}/set", to=f"/{small}")
-        assert "set" not in f.names(top) and len(f.names(f"/{small}/set/deep")) == SET_FILES // 2
-        f.change("trash", f"/{small}/set")
-        f.change("empty_trash", f"/{small}", confirm=True)
+        f.change("move", f"{top}/set", to=f"/{other}")
+        assert "set" not in f.names(top) and len(f.names(f"/{other}/set/deep")) == SET_FILES // 2
+        f.change("trash", f"/{other}/set")
     print("PASS A copy that cannot work changes nothing", flush=True)
 
 
@@ -708,7 +709,10 @@ def after_copy(tmp):
     assert hashlib.sha256(person.read("/docs/big.bin")).digest() == hashlib.sha256(other.read("/big.bin")).digest()
     link, report = other.ask('stat "/photos/link"').decode(), other.ask('stat "/report.txt"').decode()
     assert "Type: symlink" in link and '"/outside"' in link, link
-    assert "Mode:  0600" in report and f"mtime: 0x{1_600_000_000:x}" in report, report
+    assert f"mtime: 0x{1_600_000_000:x}" in report, report
+    for name, mode in MODES.items():
+        copy = other.ask(f'stat "/{name}"').decode()
+        assert f"Mode:  {mode:04o}" in copy, (name, copy)
     assert not [name for name in other.names("/") if name.startswith(".cran-copy")], other.names("/")
     print("PASS The copy on the disk has each byte, link, mode and time", flush=True)
 

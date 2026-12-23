@@ -584,7 +584,7 @@ fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
             items.push(
                 command(shared, "files:menu:rename", "Rename", start_rename).hint("F2").enabled(why.is_none() && count == 1).into(),
             );
-            let source = places.first().and_then(|place| file_ops::closed_source(place.vol()));
+            let source = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed_source(place.vol()));
             let copy = command(shared, "files:menu:copy", with_count("Copy", count), |s| keep(s, Way::Copy));
             items.push(copy.hint("Ctrl+C").enabled(source.is_none()).into());
             let cut = command(shared, "files:menu:cut", with_count("Cut", count), |s| keep(s, Way::Move));
@@ -594,7 +594,7 @@ fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
             items.push(MenuItem::Separator);
             let label = if count > 1 { format!("Move {} to Trash", these(count)) } else { "Move to Trash".into() };
             items.push(command(shared, "files:menu:trash", label, move_to_trash).hint("Del").enabled(why.is_none()).into());
-            with_reason(items, why)
+            with_reason(items, why.or(source))
         }
         Level::Trash => {
             let label = if count > 1 { format!("Put Back {}", these(count)) } else { "Put Back".into() };

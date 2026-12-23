@@ -267,7 +267,7 @@ impl State {
                 reply.payload = data.into_iter().skip(request.arg0 as usize).take(part).collect();
             }
             (OP_READLINK, Some(Node::Link(target))) => reply.payload = target.into_bytes(),
-            (OP_UTIMENS, Some(_)) => {}
+            (OP_CHMOD | OP_UTIMENS, Some(_)) => {}
             (OP_STATFS, Some(Node::Folder)) => {
                 reply.payload = [0, 0, self.free.unwrap_or(1 << 30), 0, 0, 1].iter().flat_map(|number: &u64| number.to_le_bytes()).collect();
             }

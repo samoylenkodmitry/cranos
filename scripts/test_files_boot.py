@@ -155,7 +155,7 @@ def exercise(port, capture):
     wait(lambda: "files:menu:trash" in shown(), "a right click opens no menu")
     d.screen("files-item-menu")
     rows = {tag: c["enabled"] for tag, c in shown().items() if tag.startswith("files:menu:")}
-    assert rows == {"files:menu:open": True, "files:menu:rename": False, "files:menu:trash": False}, rows
+    assert [tag for tag, enabled in rows.items() if enabled] == ["files:menu:open"] and len(rows) == 6, rows
     key("Escape")
     wait(lambda: "files:menu:trash" not in shown(), "Escape does not close the menu")
     for code in ("Delete", "F2"):

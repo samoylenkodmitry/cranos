@@ -361,7 +361,7 @@ impl<S: Storage> Disk<'_, S> {
             }
             // The disk holds all entries of this folder before the folder counts as copied.
             let Some(level) = levels.pop() else { return Ok(()) };
-            self.keep_time(&level.to, &level.stat).await?;
+            self.keep_facts(&level.to, &level.stat).await?;
             self.sync(&level.to).await?;
             work.copied.push(Copied { path: level.from.path()[top..].into(), stat: level.stat });
             work.progress.done += 1;
@@ -409,18 +409,22 @@ impl<S: Storage> Disk<'_, S> {
             }
             work.changed.push(from.name().into());
         }
-        self.keep_time(to, stat).await?;
+        self.keep_facts(to, stat).await?;
         self.sync(to).await?;
         work.progress.done += 1;
         Ok(true)
     }
 
-    /// Gives a copy the time of its source. Some file systems refuse it, and that loses no data.
-    async fn keep_time(&self, to: &Place, stat: &Stat) -> Result<(), Fault> {
-        match self.send(to, true, OP_UTIMENS, (stat.mtime.into(), 0, 0), &[]).await {
-            Ok(_) | Err(Fault::Status(_)) => Ok(()),
-            Err(fault) => Err(fault),
+    /// Gives a copy the permissions and the time of its source. A new entry has fewer permissions,
+    /// because the service has a umask. Some file systems refuse both, and that loses no data.
+    async fn keep_facts(&self, to: &Place, stat: &Stat) -> Result<(), Fault> {
+        for (op, args) in [(OP_CHMOD, (0, stat.mode & 0o777, 0)), (OP_UTIMENS, (stat.mtime.into(), 0, 0))] {
+            match self.send(to, true, op, args, &[]).await {
+                Ok(_) | Err(Fault::Status(_)) => {}
+                Err(fault) => return Err(fault),
+            }
         }
+        Ok(())
     }
 
     /// Deletes the source of a move. The first entry that differs from its copy ends the work.

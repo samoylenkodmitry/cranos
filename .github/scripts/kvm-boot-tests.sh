@@ -28,12 +28,12 @@ check() {
   echo "$result, $((SECONDS - start)) s: ${*##*/}" | tee -a "$summary"
 }
 boot() { local name=$1; shift; check python3 "scripts/test_${name}_boot.py" "$@"; }
-# These tests limit times that contain disk flushes. A flush of a runner disk can take 200 ms.
+# Keep runner disk stalls out of guest deadlines. QEMU still throttles the data drive in io.
 timed() { TMPDIR=/dev/shm boot "$@"; }
 
 devices() {
   timed network "${efi[@]}"
-  boot io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
+  timed io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
   boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
   boot worker "${efi[@]}" --worker dist/worker.elf

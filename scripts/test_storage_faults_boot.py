@@ -172,8 +172,10 @@ def stop_a_slow_disk(client, disk):
         if now - noted > 30:
             noted = now
             print(f"  {now - asked:.0f} s: {disk.count}", flush=True)
-        assert now - last < 30, f"no request for 30 s after {now - asked:.0f} s, {disk.count}, {state}"
-        assert now - asked < 600, f"no end after 600 s, {disk.count}, {state}"
+        # `request` in the state names the side that a request of the storage guest waits for.
+        holds = f"the drive holds {disk.busy}, {disk.count}, {state}"
+        assert now - last < 30, f"no request for 30 s after {now - asked:.0f} s, {holds}"
+        assert now - asked < 600, f"no end after 600 s, {holds}"
         time.sleep(0.2)
     print(f"  the guest ended after {time.monotonic() - asked:.1f} s, {disk.count['write'] - before} writes and "
           f"{disk.delayed} requests, the disk lost {disk.cut_power()} sectors", flush=True)

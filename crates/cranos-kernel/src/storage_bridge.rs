@@ -1319,9 +1319,17 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"partitions\":[{}]}}",
+        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"partitions\":[{}]}}",
         snap.state,
         snap.generation,
+        // The side that a request of the storage guest waits for.
+        if STORAGE_PART_BLK_CHANNEL.has_pending() {
+            "disk"
+        } else if STORAGE_PART_BLK_CHANNEL.has_reply() {
+            "guest"
+        } else {
+            "none"
+        },
         guests_stay_in_folder(),
         parts_json
     )

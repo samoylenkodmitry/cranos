@@ -33,6 +33,8 @@ class FaultDisk:
         # Seconds before the answer to each request. The disk counts these requests.
         self.delay = 0
         self.delayed = 0
+        # The request that waits for this delay.
+        self.busy = None
         # No request gets an answer while this event is clear.
         self.open = threading.Event()
         self.open.set()
@@ -136,7 +138,9 @@ class FaultDisk:
                     return
                 data = take(length) if kind == WRITE else b""
                 if self.delay:
+                    self.busy = NAMES[kind]
                     time.sleep(self.delay)
+                    self.busy = None
                     self.delayed += 1
                 if not self.open.is_set():
                     self.held = NAMES[kind]

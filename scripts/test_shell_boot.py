@@ -36,6 +36,7 @@ POPOVER_TITLES = {
     "__windows_launches",
     "__windows_temp_disk",
     "__toast",
+    "__dock",
     "__dock_label",
 }
 
@@ -231,6 +232,40 @@ def exercise_desktop(client, log_path, capture):
     )
     print("PASS built-in dock click raises when obscured, minimizes when topmost, and restores", flush=True)
 
+    # 9b. Drag Files down over the dock. The dock stays above the window and takes the clicks.
+    def drag_files(to_y):
+        close = d.control(tag="window:close", owner="desktop:files")
+        x, y = round(close["x"]) + 150, round(close["y"]) + 10
+        for action, at in (("down", y), ("move", (y + to_y) // 2), ("move", to_y), ("up", to_y)):
+            d.post("/input", dict(type="mouse", action=action, x=x, y=at))
+        return y
+
+    dock = d.control(tag="dock:files")
+    home = drag_files(round(dock["y"]) - 60)
+    _, wins = wait_host(
+        log_path,
+        lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search"
+        and top_normal(ws)["y"] < dock["y"] < top_normal(ws)["y"] + top_normal(ws)["h"],
+        "Files over the dock",
+    )
+    d.screen("window-under-dock")
+    titles = [w["title"] for w in wins]
+    assert titles.index("__dock") > titles.index("Files & Search"), titles
+    d.press(tag="dock:files")
+    wait_host(
+        log_path,
+        lambda _, ws: not any(w["title"] == "Files & Search" and w["v"] == 1 for w in ws),
+        "Files minimized by a click on the dock above it",
+    )
+    d.press(tag="dock:files")
+    wait_host(
+        log_path,
+        lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search",
+        "Files restored below the dock",
+    )
+    drag_files(home)
+    print("PASS the dock stays above a window that reaches the bottom of the screen", flush=True)
+
     # 10. Move Files to workspace 2, switch to workspace 1, click Files in dock -> switches to WS 2!
     d.post("/desktop", {"action": "move_ws", "app": "files", "id": 2})
     d.post("/desktop", {"action": "workspace", "id": 1})
@@ -345,7 +380,7 @@ def exercise_narrow(client, log_path, capture):
     # Each item is in the dock or in the popover of its overflow button, never in both.
     items = {f"dock:{name}" for name in d.get("/desktop")["dock_apps"]}
     items |= {f"dock:run:{item['handle']}" for item in running}
-    dock = {c["tag"]: c for c in d.controls(window="", clickable=True) if c["tag"].startswith("dock:")}
+    dock = {c["tag"]: c for c in d.controls(window="__dock", clickable=True) if c["tag"].startswith("dock:")}
     assert all(c["x"] >= 0 and c["x"] + c["w"] <= width for c in dock.values()), dock
     hidden = {tag.replace("dock:", "more:", 1) for tag in items - dock.keys()}
     assert hidden and set(dock) - items == {"dock:more"}, (items, sorted(dock))

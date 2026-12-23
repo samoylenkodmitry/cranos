@@ -69,6 +69,8 @@ pub struct SystemSummary {
 
 #[derive(Clone, Debug)]
 pub enum UiAction {
+    /// The person takes back the right of a program to change an open file.
+    StopFileChanges { guest: cranos_runtime::surface::Binding, grant: u64 },
     SendPrompt(String),
     StopGeneration,
     ToggleThinking,

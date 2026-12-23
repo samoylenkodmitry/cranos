@@ -11,6 +11,7 @@ use cranos_runtime::document::hidden_start;
 use cranos_runtime::intent::{IntentTarget, IntentVerb};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::storage_rpc::RpcTicket;
+use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
     HostVfsTarget, OP_READDIR, OP_UNLINK, STATUS_OK, unpack_readdir_page,
 };
@@ -28,33 +29,53 @@ const SERVICE_WAIT_NS: u64 = 25_000_000_000;
 /// How a program gets a file.
 pub enum Access {
     Change,
-    /// The text tells the person why the program cannot change the file.
-    Read(&'static str),
+    /// The text tells the person why the program cannot change the file. It can be empty.
+    Read(String),
     /// The storage service starts first.
     Wait,
 }
 
-/// Decides if a program can change this file. Another guest with the same file comes later, in
-/// `vfs_ro`, because the answer can change until the program starts.
-pub fn access(entry: &Entry, target: &HostVfsTarget, waited: bool) -> Access {
+/// Decides if a program can change this file. `vfs_ro` looks again for another guest with the same
+/// file, because the answer can change until the program starts.
+pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, waited: bool) -> Access {
+    let read = |why: &str| Access::Read(why.into());
     let Some((vol, _)) = target.service_path() else {
-        return Access::Read("This place is read-only for programs.");
+        return read("This place is read-only for programs.");
     };
     if !crate::ext4::container_image_has_root_file(&entry.disk(), WRITE_MARKER) {
-        return Access::Read("The image of this program is older. Install the program again to change files.");
+        return read("The image of this program is older. Install the program again to change files.");
     }
     if !storage_bridge::is_service_ready() && !waited {
         // An old home needs its volume for itself. The service would take the volume from it.
         if live_window::catalog().iter().any(|e| e.home.is_some()) {
-            return Access::Read("A program here has a home of an older version. It needs the volume for itself.");
+            return read("A program here has a home of an older version. It needs the volume for itself.");
         }
         return Access::Wait;
     }
     match storage_bridge::active_service_vol(&vol) {
-        Some((_, true)) if storage_bridge::can_replace() => Access::Change,
-        Some((_, true)) => Access::Read("The file STORAGE.CPO is older than the desktop."),
-        _ => Access::Read("The volume is read-only."),
+        Some((_, true)) if !storage_bridge::can_replace() => read("The file STORAGE.CPO is older than the desktop."),
+        Some((_, true)) => taken(target, guest).map_or(Access::Change, Access::Read),
+        _ => read("The volume is read-only."),
     }
+}
+
+/// Tells the person what the program can do with the file.
+pub fn status(path: &str, program: &str, access: &Access) -> String {
+    let name = path.rsplit(['/', ':']).next().unwrap_or(path);
+    match access {
+        Access::Read(why) => {
+            let text = format!("{program} opened {name}. The file is read-only there. {why}");
+            text.trim_end().into()
+        }
+        _ => format!("{program} opened {name}. It can change this file until its session ends."),
+    }
+}
+
+/// The first program with a file can change it. Another one can only read it until then.
+/// `guest` is the guest that opens the file, when it runs.
+fn taken(target: &HostVfsTarget, guest: Option<Binding>) -> Option<String> {
+    let writer = vfs_ro::writer_of(target).filter(|writer| Some(*writer) != guest)?;
+    Some(format!("{} can change it now.", live_window::trusted_label(writer, 0)))
 }
 
 /// An open request that waits for the storage service.

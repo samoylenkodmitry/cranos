@@ -18,8 +18,10 @@ use cranos_runtime::system_config::container_key;
 use cranos_runtime::vfs_bridge::parse_host_path;
 
 use crate::desktop::{self, AppId};
+use crate::documents::{self, Access};
 use crate::system_config::{self, ConfigChange};
 use crate::ui::{UiAction, UiShared};
+use crate::vfs_ro::PendingGrant;
 use crate::{live_window, tools};
 
 #[derive(Clone, Debug)]
@@ -289,21 +291,25 @@ fn dispatch(
             let host_target = parse_host_path(p).ok();
             let host_grantable = host_target.is_some();
             let access = match host_target {
-                Some(host) if res.media.is_document() => documents::access(entry, &host, waited),
-                _ => Access::Read(""),
+                Some(host) if res.media.is_document() => {
+                    documents::access(entry, &host, live_window::grant_binding(idx), waited)
+                }
+                _ => Access::Read(String::new()),
             };
             if let Access::Wait = access {
                 documents::open_later(p, explicit_verb, target.clone())?;
                 let mut s = shared.borrow_mut();
                 s.files.status = String::from("The volume starts. The file opens in a moment.");
                 s.notify();
-                return Ok(DispatchOutcome { resolution: res, target, detail: format!("{p} opens when the volume is ready") });
+                let detail = format!("{p} opens when the volume is ready");
+                return Ok(DispatchOutcome { media: res.media, verb: res.verb, target, detail });
             }
             let grant = PendingGrant {
                 host_path: String::from(p),
                 is_dir,
                 change: matches!(access, Access::Change),
             };
+            let status = documents::status(p, &entry.label, &access);
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable
@@ -312,7 +318,7 @@ fn dispatch(
             {
                 live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
-                s.files.status = format!("Opened {grant_path} (live) in {}", entry.label);
+                s.files.status = status;
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
@@ -328,7 +334,7 @@ fn dispatch(
                     return Err(String::from(err));
                 }
                 let mut s = shared.borrow_mut();
-                s.files.status = format!("Launched {} with live grant ({launch})", entry.label);
+                s.files.status = status;
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();

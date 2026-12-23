@@ -5930,6 +5930,10 @@ fn kernel_main(
                         s.notify();
                     }
                 }
+                UiAction::StopFileChanges { guest, grant } => {
+                    vfs_ro::stop_changes(guest, grant);
+                    force_render = true;
+                }
                 UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {

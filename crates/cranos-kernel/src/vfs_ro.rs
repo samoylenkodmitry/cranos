@@ -100,10 +100,10 @@ impl SessionLease {
     }
 }
 
-/// Finds another guest that can change this file: through a grant, a folder or its home.
-fn other_writer(sessions: &[SessionLease], id: Binding, target: &HostVfsTarget) -> Option<Binding> {
-    let (vol, path) = target.service_path()?;
-    paths_of(sessions).find(|p| p.id != id && p.writable && p.vol == vol && p.holds(&path)).map(|p| p.id)
+/// Tells if another guest can change this file: through a grant, a folder or its home.
+fn other_writer(sessions: &[SessionLease], id: Binding, target: &HostVfsTarget) -> bool {
+    let Some((vol, path)) = target.service_path() else { return false };
+    paths_of(sessions).any(|p| p.id != id && p.writable && p.vol == vol && p.holds(&path))
 }
 
 static GRANTS: SpinMutex<Vec<SessionLease>> = SpinMutex::new(Vec::new());
@@ -168,7 +168,7 @@ impl Lease {
             grants,
             documents: Vec::new(),
         };
-        if change && other_writer(&guard, id, &session.grants[0].target).is_none() {
+        if change && !other_writer(&guard, id, &session.grants[0].target) {
             session.allow_changes(1);
         }
         guard.push(session);
@@ -234,6 +234,12 @@ pub fn uses_hidden(name: &str) -> bool {
     GRANTS.lock().iter().any(|s| s.documents.iter().any(|d| d.rules.owns(name)))
 }
 
+/// The guest that can change this file now.
+pub fn writer_of(target: &HostVfsTarget) -> Option<Binding> {
+    let (vol, path) = target.service_path()?;
+    paths_of(&GRANTS.lock()).find(|p| p.writable && p.vol == vol && p.holds(&path)).map(|p| p.id)
+}
+
 /// A file that a person gave to a running guest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenFile {
@@ -256,21 +262,11 @@ pub fn open_files() -> Vec<OpenFile> {
         .collect()
 }
 
-/// The person allows or stops changes of one open file. Returns `false` when another guest can
-/// change it.
-pub fn set_changes(guest: Binding, grant: u64, change: bool) -> bool {
-    let mut guard = GRANTS.lock();
-    let Some(at) = guard.iter().position(|s| s.id == guest) else { return true };
-    if !change {
-        guard[at].stop_changes(grant);
-        return true;
+/// The person takes back the right to change this file. An open from Files gives it again.
+pub fn stop_changes(guest: Binding, grant: u64) {
+    if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest) {
+        session.stop_changes(grant);
     }
-    let target = guard[at].grants.iter().find(|g| g.id == grant).map(|g| g.target.clone());
-    if target.is_some_and(|t| other_writer(&guard, guest, &t).is_some()) {
-        return false;
-    }
-    guard[at].allow_changes(grant);
-    true
 }
 
 /// Mints a new live file or directory grant for a running container, returning its
@@ -285,7 +281,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
     }
     let display_name = sanitize_grant_display_name(host_path, is_dir);
     let mut guard = GRANTS.lock();
-    let change = *change && other_writer(&guard, id, &target).is_none();
+    let change = *change && !other_writer(&guard, id, &target);
     let sess = guard
         .iter_mut()
         .find(|s| s.id == id)

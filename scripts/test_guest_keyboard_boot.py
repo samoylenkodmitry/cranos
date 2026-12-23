@@ -2,8 +2,8 @@
 """Type into a Linux program with the keyboard layouts of the desktop.
 
 The emulator presses real keys. The program shows its text in the title of its window. With
---old-server a second entry runs an older display server, as an older Linux image does. An EFI
-without the layouts gets a short test of the US keys. The test runs on Linux with KVM, a C compiler,
+--old a second run has the older programs of an older Linux image. An EFI without the layouts gets a
+short test of the US keys. The test runs on Linux with KVM, a C compiler,
 wayland-scanner and debugfs."""
 import argparse
 from pathlib import Path
@@ -112,7 +112,7 @@ def new_image(d):
 def old_image(d):
     d.layouts("us,ru,de")
     d.state(keyboard_layout="ru")
-    session = d.open(1)
+    session = d.open(0)
     d.type("Ghb")
     d.shows("Ghb")
     d.post("/desktop", {"action": "system_tab", "tab": "keyboard"})
@@ -142,44 +142,36 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--old-server", type=Path)
+    parser.add_argument("--old", type=Path, help="folder with an older wl_headless and an older x11")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-letters-") as directory:
         tmp = Path(directory)
-        server, client = build_compositor(tmp), build_client(tmp)
-        old = args.old_server or server
-        starts = {}
-        for name, program in (("letters", "wl_headless"), ("old", "wl_headless_old")):
-            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(START.replace("{arguments}", "typing").replace("/mnt/wl_headless", f"/mnt/{program}"))
-        bridge = tmp / "x11"
+        server, client, bridge = build_compositor(tmp), build_client(tmp), tmp / "x11"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "linux_app/x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
-        image = tmp / "desktop.img"
-        shutil.copyfile(args.bundle / "desktop.img", image)
-        add_files(image, {
-            "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server,
-            "/wl_headless_old": old, "/twins": client, **starts,
-            **libraries(server, ("libwayland-server.so", "libvulkan.so")),
-        })
-        cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
-        cfg.write_text("desktop letters Letters\ndesktop old Older image\n")
-        build_image(str(args.efi), str(esp), None,
-                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
-        build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
+        start, cfg = tmp / "letters.sh", tmp / "LINUX.CFG"
+        start.write_text(START.replace("{arguments}", "typing"))
+        cfg.write_text("desktop letters Letters\n")
         monitor = tmp / "monitor"
 
-        def run(port):
-            d = Guest(port, args.capture, monitor)
-            if "keyboard" not in d.get("/config"):
-                old_desktop(d)
-                return
-            new_image(d)
-            if args.old_server:
-                old_image(d)
+        def run(name, server, bridge, check):
+            image, esp, disk = tmp / f"{name}.img", tmp / f"{name}-esp.img", tmp / f"{name}-disk.img"
+            shutil.copyfile(args.bundle / "desktop.img", image)
+            add_files(image, {
+                "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server,
+                "/twins": client, "/apps/letters.sh": start,
+                **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+            })
+            build_image(str(args.efi), str(esp), None,
+                        extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
+            build_gpt_ext4_disk(str(image), str(disk), str(tmp / f"{name}-root"), kernel=str(args.kernel))
+            probe(tmp, esp, model_disk=disk, extra_devices=("-qmp", f"unix:{monitor},server=on,wait=off"),
+                  exercise=lambda port: check(Guest(port, args.capture, monitor)))
 
-        probe(tmp, esp, model_disk=disk, extra_devices=("-qmp", f"unix:{monitor},server=on,wait=off"), exercise=run)
+        run("new", server, bridge, lambda d: (new_image if "keyboard" in d.get("/config") else old_desktop)(d))
+        if args.old:
+            run("old", args.old / "wl_headless", args.old / "x11", old_image)
 
 
 if __name__ == "__main__":

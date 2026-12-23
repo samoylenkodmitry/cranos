@@ -91,10 +91,17 @@ def exercise(client, capture):
             time.sleep(0.05)
         return found
 
+    def title(keys, presses, releases):
+        return f"Twin keys {keys} presses {presses} releases {releases}"
+
+    def shows(host, *counts):
+        """Wait until the window `host` has exactly these counts of keys, presses and releases."""
+        wait(f"{host} shows {counts}", lambda ws: ws[host]["title"] == title(*counts))
+
     session = start_entry(d, 0)
     pair = wait("two windows", lambda ws: len(ws) == 2 and ws)
     titles = {w["title"] for w in pair.values()}
-    assert titles == {"Twin keys 0 buttons 0"}, pair
+    assert titles == {title(0, 0, 0)}, pair
     # Move the windows apart. Both views and both title bars are then in reach.
     for column, host in enumerate(sorted(pair)):
         x, y = d.center(d.control(window_id=host, tag="window:title"))
@@ -129,21 +136,21 @@ def exercise(client, capture):
     d.post("/desktop", {"action": "close", "app": "files"})
 
     # Real input reaches only the window that the pointer selects.
-    for host, keys in ((gone, 1), (kept, 1), (kept, 2)):
+    def use(host, count):
         d.click(d.center(d.control(window_id=host, tag="guest:view")))
         d.post("/input", {"type": "key", "code": "a"})
-        wait("typed key", lambda ws: ws[host]["title"].startswith(f"Twin keys {keys} "))
+        shows(host, count, count, count)
+
+    for host, count in ((gone, 1), (kept, 1), (kept, 2)):
+        use(host, count)
     counts = windows()
-    assert counts[gone]["title"] == "Twin keys 1 buttons 1", counts
-    assert counts[kept]["title"] == "Twin keys 2 buttons 2", counts
+    assert counts[gone]["title"] == title(1, 1, 1), counts
     assert counts[kept]["focused"] and not counts[gone]["focused"], counts
 
     # A click on another window closes the open panel. The next key goes to this window.
     d.press(tag="bar:control")
     d.control(tag="control:network", reachable=True)
-    d.click(d.center(d.control(window_id=gone, tag="guest:view")))
-    d.post("/input", {"type": "key", "code": "a"})
-    wait("key after the panel", lambda ws: ws[gone]["title"] == "Twin keys 2 buttons 2")
+    use(gone, 2)
     assert not d.controls(tag="control:network"), "the panel stays open"
     print("PASS a click on a guest window closed the panel, and the window got the next key",
           flush=True)
@@ -152,28 +159,48 @@ def exercise(client, capture):
     def mouse(action, point):
         d.post("/input", {"type": "mouse", "action": action, "x": point[0], "y": point[1]})
 
-    mouse("down", d.center(d.control(window_id=gone, tag="guest:view")))
-    wait("held button", lambda ws: ws[gone]["title"] == "Twin keys 2 buttons 3 held")
+    start, other = (d.center(d.control(window_id=w, tag="guest:view")) for w in (gone, kept))
+    mouse("down", start)
+    shows(gone, 2, 3, 2)
     d.post("/desktop", {"action": "power_menu"})
     above = d.center(d.control(tag="control:network", reachable=True))
     mouse("move", above)
     mouse("up", above)
-    wait("released button", lambda ws: ws[gone]["title"] == "Twin keys 2 buttons 3")
+    shows(gone, 2, 3, 3)
     d.control(tag="control:network", reachable=True)
-    print("PASS a drag that ended above a panel released the button of the window", flush=True)
+    # The key comes after each pointer event. The counts then show a second release too.
+    d.press(tag="bar:control")
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(gone, 3, 3, 3)
+    print("PASS a drag that ended above a panel released the button of the window once", flush=True)
+
+    # The same drag without a panel ends above the other window. Only a routed release can
+    # reach the first window here.
+    mouse("down", start)
+    shows(gone, 3, 4, 3)
+    middle = tuple((a + b) / 2 for a, b in zip(start, other))
+    for point in (middle, other):
+        mouse("move", point)
+        time.sleep(0.1)
+    shows(gone, 3, 4, 3)
+    mouse("up", other)
+    shows(gone, 3, 4, 4)
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(gone, 4, 4, 4)
+    shows(kept, 2, 2, 2)
+    print("PASS a drag across the other window released the button of the first window once",
+          flush=True)
 
     # Both windows show the same title again before the close.
-    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
-    wait("same titles", lambda ws: len({w["title"] for w in ws.values()}) == 1)
+    for count in (3, 4):
+        use(kept, count)
+    assert {w["title"] for w in windows().values()} == {title(4, 4, 4)}, windows()
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)
-    assert list(left) == [kept] and left[kept]["title"] == "Twin keys 2 buttons 3", left
+    assert list(left) == [kept] and left[kept]["title"] == title(4, 4, 4), left
     assert not d.controls(window_id=gone), "the closed window still has controls"
     d.screen("one-twin")
-    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
-    d.post("/input", {"type": "key", "code": "b"})
-    wait("input after the close",
-         lambda ws: ws[kept]["title"] == "Twin keys 3 buttons 4")
+    use(kept, 5)
     print("PASS closed one of two guest windows with one title, the other took the input",
           flush=True)
     d.press(window_id=kept, tag="window:close")

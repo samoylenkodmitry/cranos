@@ -5506,7 +5506,7 @@ static void show_again(struct surface_state *s, int depth) {
     struct surface_state *parent = s->xdg_popup ? s->popup_parent : s->toplevel_parent;
     if (parent && !parent->v2_mapped && depth < 16)
         show_again(parent, depth + 1);
-    if (!s->v2_mapped && ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped)))
+    if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped))
         wm_v2_present_window(s);
 }
 
@@ -5514,7 +5514,7 @@ static void present_cached_canvas(struct server_state *srv) {
     if (srv->wm_v2 && srv->hypercall && !srv->shutting_down) {
         /* After a restore the desktop has a new and empty table of windows. The guest gets two signals
          * then, and it gets the same signals after a checkpoint, where the desktop still has its table.
-         * So a window that the desktop knows stays as it is. */
+         * So a window that the desktop knows keeps its number and only gets its picture again. */
         struct surface_state *s;
         wl_list_for_each(s, &srv->surfaces, all_link) {
             if (s->v2_mapped && wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0) == UINT64_MAX) {

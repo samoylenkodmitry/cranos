@@ -15,7 +15,7 @@ The builder creates an empty prefix in a private mount namespace with no network
 
 ## Remote access
 
-VNC allows unauthenticated viewing and input by default, even with an HTTP bearer token. A private sign-in should use both a fresh random token in `/EFI/cranos/token` and the `/EFI/cranos/no_vnc` marker. The image builder accepts `--token` and `--no-vnc` together. The health response reports `auth_required: true` and `vnc_port: 0`. The HTTP console still uses plaintext. Use a trusted network and stop all capture tools before any sign-in.
+VNC allows unauthenticated viewing and input by default, even with an HTTP bearer token. A private sign-in should use both a fresh random token in `/EFI/cranos/token` and the `/EFI/cranos/no_vnc` marker. The image builder accepts `--token` and `--no-vnc` together. CranOS does not show the token file to containers, to the HTTP file requests or to the tools of the model, and they cannot change it. Change it from another system. The health response reports `auth_required: true` and `vnc_port: 0`. The HTTP console still uses plaintext. Use a trusted network and stop all capture tools before any sign-in.
 
 ## Private Steam client
 

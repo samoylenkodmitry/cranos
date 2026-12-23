@@ -672,6 +672,9 @@ pub fn join_host_subpath(base: &HostVfsTarget, tail: &[&str]) -> Result<HostVfsT
             } else {
                 format!("{path}/{suffix}")
             };
+            if is_restricted_secret_path(&joined) {
+                return Err(STATUS_EACCES);
+            }
             Ok(HostVfsTarget::Vfat {
                 path: joined,
                 is_root: false,

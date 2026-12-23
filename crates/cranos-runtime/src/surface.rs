@@ -3,9 +3,9 @@ use alloc::{collections::VecDeque, vec::Vec};
 
 /// Maximum characters in one desktop text submission.
 pub const MAX_TEXT_CHARS: usize = 256;
-/// One full text request can arrive between guest polls. A shifted character
-/// needs four events. Keep room for focus, pointer and other pending events.
-pub const INPUT_LIMIT: usize = 4 * MAX_TEXT_CHARS + 256;
+/// One full text request can arrive between guest polls. A shifted character of
+/// another layout needs five events. Keep room for focus, pointer and other pending events.
+pub const INPUT_LIMIT: usize = 5 * MAX_TEXT_CHARS + 256;
 pub const MOTION: u16 = 1;
 pub const BUTTON: u16 = 2;
 pub const KEY: u16 = 3;
@@ -14,6 +14,9 @@ pub const RESIZE: u16 = 5;
 pub const FOCUS: u16 = 6;
 pub const TICK: u16 = 7;
 pub const CTL: u16 = 8;
+/// Keyboard layouts and Caps Lock, see [`crate::guest_keyboard::Layouts::words`]. The numbers 9 and 10
+/// belong to [`crate::window_protocol_v2`].
+pub const KEYBOARD: u16 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {

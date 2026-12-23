@@ -20,8 +20,10 @@ use cranos_runtime::audio::{AudioConfig, MicSource, OutputSink};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
-use cranos_runtime::hotkeys::HotkeyAction;
+use cranos_runtime::guest_keyboard::GuestLayouts;
+use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::intent::MediaType;
+use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
@@ -61,6 +63,7 @@ pub enum SystemTab {
     Audio,
     Network,
     Displays,
+    Keyboard,
     Triage,
 }
 
@@ -72,6 +75,7 @@ impl SystemTab {
             Self::Appearance => "Appearance",
             Self::Apps => "Applications",
             Self::Storage => "Containers & Storage",
+            Self::Keyboard => "Keyboard",
             Self::Shortcuts => "Keyboard Shortcuts",
             Self::Installer => "App Installer",
             Self::Audio => "Sound",
@@ -88,6 +92,7 @@ impl SystemTab {
             Self::Appearance => "appearance",
             Self::Apps => "apps",
             Self::Storage => "storage",
+            Self::Keyboard => "keyboard",
             Self::Shortcuts => "shortcuts",
             Self::Installer => "installer",
             Self::Audio => "audio",
@@ -203,13 +208,13 @@ fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiA
 const PAGES: [&[(SystemTab, Symbol)]; 3] = [
     &[(SystemTab::General, Symbol::Gear), (SystemTab::Appearance, Symbol::Moon), (SystemTab::Network, Symbol::Globe), (SystemTab::Audio, Symbol::Speaker), (SystemTab::Displays, Symbol::Display)],
     &[(SystemTab::Apps, Symbol::Grid), (SystemTab::Installer, Symbol::Download), (SystemTab::Storage, Symbol::Drive)],
-    &[(SystemTab::Shortcuts, Symbol::Keyboard), (SystemTab::Triage, Symbol::Pulse)],
+    &[(SystemTab::Keyboard, Symbol::Keyboard), (SystemTab::Shortcuts, Symbol::Grid), (SystemTab::Triage, Symbol::Pulse)],
 ];
 
 fn tint(tab: SystemTab) -> Color {
     let p = palette();
     match tab {
-        SystemTab::General | SystemTab::Storage | SystemTab::Shortcuts => p.gray,
+        SystemTab::General | SystemTab::Storage | SystemTab::Keyboard | SystemTab::Shortcuts => p.gray,
         SystemTab::Network | SystemTab::Installer => p.blue,
         SystemTab::Audio => p.pink,
         SystemTab::Displays => p.teal,
@@ -262,6 +267,7 @@ pub fn SystemWindowView(props: SystemViewProps, scroll: ScrollState, shared: Sha
                     Some(draft) => container_page(draft, &props, &shared),
                     None => storage_page(&props, &shared),
                 },
+                SystemTab::Keyboard => keyboard_page(&props, &shared),
                 SystemTab::Shortcuts => shortcuts_page(&props, &shared),
                 SystemTab::Installer => installer_page(&props, &shared),
                 SystemTab::Audio => sound_page(&props, &shared),
@@ -542,34 +548,109 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
     }
 }
 
+/// Row of one shortcut. `all` has every shortcut in the order of rank.
+fn shortcut_row(rows: &Rows, hotkey: &HotkeyBinding, all: &[HotkeyBinding], recording: Option<&str>, shared: &Shared) {
+    let active = recording == Some(hotkey.id.as_str());
+    let (sh, hotkey) = (Rc::clone(shared), hotkey.clone());
+    let detail = match earlier_binding(all, &hotkey.id) {
+        _ if active => "Press the new keys now. Escape keeps the old keys.".into(),
+        Some(first) => format!("These keys already belong to “{}”. Choose other keys.", first.action.label()),
+        None => String::new(),
+    };
+    rows.row(hotkey.action.label(), detail, move || {
+        let id = &hotkey.id;
+        hint("In Linux apps");
+        let toggle = act(&sh, UiAction::HotkeyToggleGuest(id.clone()));
+        Switch(format!("shortcut:guest:{id}"), "Also in Linux apps".into(), hotkey.intercept_in_guest, toggle);
+        if active {
+            button(&sh, &format!("shortcut:cancel:{id}"), "Cancel", ButtonKind::Primary, UiAction::HotkeyCancelRecord);
+        } else {
+            let record = UiAction::HotkeyStartRecord(id.clone());
+            button(&sh, &format!("shortcut:record:{id}"), &hotkey.chord.display_label(), ButtonKind::Normal, record);
+        }
+        let remove = act(&sh, UiAction::UpdateConfig(ConfigChange::RemoveHotkey(id.clone())));
+        IconButton(format!("shortcut:remove:{id}"), "Remove the shortcut".into(), Symbol::Close, false, true, remove);
+    });
+}
+
+fn set_layouts(shared: &Shared, layouts: Vec<Layout>) -> impl Fn() + 'static {
+    act(shared, UiAction::UpdateConfig(ConfigChange::SetKeyboardLayouts(layouts)))
+}
+
+/// Keyboard layouts and the one that is active after a start.
+fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
+    let layouts = crate::keyboard::layouts();
+    let more: Vec<_> = Layout::all().filter(|layout| !layouts.contains(layout)).collect();
+    let (sh, list, full) = (Rc::clone(shared), layouts.clone(), layouts.len() >= MAX_LAYOUTS);
+    title(SystemTab::Keyboard, move || {
+        let choices = more.iter().map(|&layout| {
+            let next = list.iter().copied().chain([layout]).collect();
+            choice(layout.name(), false, set_layouts(&sh, next))
+        });
+        let (choices, menu): (Vec<_>, _) = (choices.collect(), Rc::clone(&sh));
+        let add = move || open_choices(&menu, choices.clone());
+        PushButton("keyboard:add".into(), "Add Layout…".into(), ButtonKind::Normal, !full, add);
+    });
+    let (sh, list) = (Rc::clone(shared), layouts.clone());
+    Group(move || {
+        let rows = Rows::default();
+        let last = list.len() - 1;
+        let first = Layout::first(&list, crate::keyboard::is_found());
+        for (index, layout) in list.iter().enumerate() {
+            let detail = if last > 0 && index == first { "Active after a start" } else { "" };
+            let (sh, list, id) = (Rc::clone(&sh), list.clone(), layout.id());
+            rows.row(layout.name(), detail, move || {
+                let moved = |to: usize| {
+                    let mut next = list.clone();
+                    next.swap(index, to.min(last));
+                    set_layouts(&sh, next)
+                };
+                let mut rest = list.clone();
+                rest.remove(index);
+                IconButton(format!("keyboard:up:{id}"), "Move up".into(), Symbol::Up, false, index > 0, moved(index.saturating_sub(1)));
+                IconButton(format!("keyboard:down:{id}"), "Move down".into(), Symbol::Down, false, index < last, moved(index + 1));
+                IconButton(format!("keyboard:remove:{id}"), "Remove the layout".into(), Symbol::Close, false, last > 0, set_layouts(&sh, rest));
+            });
+        }
+    });
+    if crate::keyboard::is_found() {
+        Note("From your Linux system. A change here replaces the list.".into(), palette().label_secondary);
+    }
+    if layouts.iter().any(|layout| *layout != Layout::us()) {
+        for (guest, text) in [
+            (GuestLayouts::Us, "Some open Linux programs use the English (US) layout. They come from an older Linux image."),
+            (GuestLayouts::Own, "Windows uses the layout of its own settings."),
+        ] {
+            if crate::live_window::has_guest(guest) {
+                Note(text.into(), palette().label_secondary);
+            }
+        }
+    }
+    if layouts.len() < 2 {
+        return;
+    }
+    SectionTitle("Change the Layout".into());
+    let keys = props.cfg.effective_hotkeys();
+    let (sh, recording) = (Rc::clone(shared), props.hotkey_recording_id.clone());
+    Group(move || {
+        if let Some(hotkey) = keys.iter().find(|hotkey| hotkey.id == KEYBOARD_SWITCH) {
+            shortcut_row(&Rows::default(), hotkey, &keys, recording.as_deref(), &sh);
+        }
+    });
+    Note("A click on the layout in the menu bar changes it too.".into(), palette().label_secondary);
+}
+
 fn shortcuts_page(props: &SystemViewProps, shared: &Shared) {
     let sh = Rc::clone(shared);
     title(SystemTab::Shortcuts, move || {
         button(&sh, "shortcuts:reset", "Restore Defaults", ButtonKind::Normal, UiAction::UpdateConfig(ConfigChange::ResetHotkeys));
     });
     let hotkeys = props.cfg.effective_hotkeys();
-    let recording = props.hotkey_recording_id.clone();
-    let (sh, keys) = (Rc::clone(shared), hotkeys.clone());
+    let (sh, keys, recording) = (Rc::clone(shared), hotkeys.clone(), props.hotkey_recording_id.clone());
     Group(move || {
         let rows = Rows::default();
         for hotkey in &keys {
-            let active = recording.as_deref() == Some(hotkey.id.as_str());
-            let (sh, hotkey) = (Rc::clone(&sh), hotkey.clone());
-            let detail = if active { "Press the new keys now. Escape keeps the old keys." } else { "" };
-            rows.row(hotkey.action.label(), detail, move || {
-                let id = &hotkey.id;
-                hint("In Linux apps");
-                let toggle = act(&sh, UiAction::HotkeyToggleGuest(id.clone()));
-                Switch(format!("shortcut:guest:{id}"), "Also in Linux apps".into(), hotkey.intercept_in_guest, toggle);
-                if active {
-                    button(&sh, &format!("shortcut:cancel:{id}"), "Cancel", ButtonKind::Primary, UiAction::HotkeyCancelRecord);
-                } else {
-                    let record = UiAction::HotkeyStartRecord(id.clone());
-                    button(&sh, &format!("shortcut:record:{id}"), &hotkey.chord.display_label(), ButtonKind::Normal, record);
-                }
-                let remove = act(&sh, UiAction::UpdateConfig(ConfigChange::RemoveHotkey(id.clone())));
-                IconButton(format!("shortcut:remove:{id}"), "Remove the shortcut".into(), Symbol::Close, false, true, remove);
-            });
+            shortcut_row(&rows, hotkey, &keys, recording.as_deref(), &sh);
         }
     });
     Note("Click the keys of a row to record new ones. A screenshot becomes a PNG file.".into(), palette().label_secondary);

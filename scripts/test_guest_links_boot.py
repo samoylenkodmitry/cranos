@@ -397,7 +397,8 @@ def current(run):
     pages = re.findall(r"file=\S*\.html\r?\n.*?TEXT (.*)", log)
     assert len(pages) == 2 and all(any(ADDRESSES[key] in page for page in pages) for key in "23"), (got, pages)
     sent = dict(re.findall(r"SENT (\d) code (\d+)", log))
-    assert sent == {"1": "0", "2": "0", "3": "0", "4": "0", "5": "4", "6": "4", "7": "4", "8": "0"}, sent
+    assert sent == {"1": "0", "2": "0", "3": "0", "4": "0", "5": "4", "6": "4", "7": "4", "8": "0",
+                    "9": "0"}, sent
     assert run.clipboard() == before, run.clipboard()
     wait_released(d)
     print("PASS each program got its own address", flush=True)

@@ -1,7 +1,7 @@
 //! Independent Linux sessions share a foreground viewport. Only the desktop thread
 //! consumes pixels. Dropping the producer retires its input and pending frame.
 use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
-use crate::desktop_apps::{DeBtn, DeCheckbox, TrafficDot, de_txt};
+use crate::desktop_apps::{DeBtn, DeCheckbox, DeTagBtn, TrafficDot, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
@@ -1979,7 +1979,10 @@ fn V2GuestWindowFrame(
                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                             move || {
                                 let ttl_drag = ttl_inner.clone();
-                                let mut drag_mod = Modifier::empty().weight(1.0).fill_max_height();
+                                let mut drag_mod = Modifier::empty()
+                                    .test_tag("window:title")
+                                    .weight(1.0)
+                                    .fill_max_height();
                                 if !maximized {
                                     drag_mod = drag_mod.window_drag_area(|| {}, || {});
                                 }
@@ -2013,6 +2016,7 @@ fn V2GuestWindowFrame(
                                     move || {
                                         let sh_mx = Rc::clone(&sh_m3);
                                         TrafficDot(
+                                            "window:zoom",
                                             if maximized { "=" } else { "+" },
                                             Color::from_rgb_u8(40, 200, 64),
                                             move || {
@@ -2030,6 +2034,7 @@ fn V2GuestWindowFrame(
                                         );
                                         let sh_cl = Rc::clone(&sh_f3);
                                         TrafficDot(
+                                            "window:close",
                                             "x",
                                             Color::from_rgb_u8(255, 95, 87),
                                             move || {
@@ -2053,6 +2058,7 @@ fn V2GuestWindowFrame(
                     let img_opt = bmp.clone();
                     Box(
                         Modifier::empty()
+                            .test_tag("guest:view")
                             .fill_max_width()
                             .weight(1.0)
                             .draw_behind(move |scope| {
@@ -3623,6 +3629,7 @@ pub fn GuestView(
                 let img = image.clone();
                 Box(
                     Modifier::empty()
+                        .test_tag("guest:view")
                         .fill_max_width()
                         .weight(1.0)
                         .draw_behind(move |scope| {
@@ -3706,7 +3713,8 @@ pub fn GuestView(
                     let run_lbl = entries
                         .get(index)
                         .map_or("Linux", |e| e.label.as_str());
-                    DeBtn(
+                    DeTagBtn(
+                        format!("guest:resume:{surface}"),
                         format!("Resume {}  #{}  {}", run_lbl, surface, if saved { "Saved" } else { "Temporary" }),
                         Color::from_rgb_u8(24, 103, 86),
                         ink,
@@ -3741,7 +3749,8 @@ pub fn GuestView(
                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                             move || {
                                 let open = launch.clone();
-                                DeBtn(
+                                DeTagBtn(
+                                    format!("guest:temporary:{index}"),
                                     format!("{label}    Temporary"),
                                     Color::from_rgb_u8(67, 78, 98),
                                     ink,
@@ -3783,7 +3792,11 @@ pub fn GuestView(
                             } else {
                                 label.clone()
                             };
-                            DeBtn(
+                            DeTagBtn(
+                                format!(
+                                    "guest:{}:{index}",
+                                    if saved && !prefer_temp { "saved" } else { "temporary" }
+                                ),
                                 primary_label,
                                 Color::from_rgb_u8(33, 88, 149),
                                 ink,
@@ -3791,7 +3804,11 @@ pub fn GuestView(
                             );
                             if saved {
                                 let alt = launch.clone();
-                                DeBtn(
+                                DeTagBtn(
+                                    format!(
+                                        "guest:{}:{index}",
+                                        if prefer_temp { "saved" } else { "temporary" }
+                                    ),
                                     if prefer_temp { "Saved".into() } else { "Temporary".into() },
                                     Color::from_rgb_u8(67, 78, 98),
                                     ink,

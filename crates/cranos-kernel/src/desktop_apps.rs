@@ -39,6 +39,12 @@ pub fn builtin_window_state(id: AppId) -> Option<cranpose::WindowState> {
     BUILTIN_WINDOW_STATES.lock()[id.index()]
 }
 
+/// The built-in app that shows a window with this state.
+pub fn builtin_app_of(state: cranpose::WindowState) -> Option<AppId> {
+    let states = BUILTIN_WINDOW_STATES.lock();
+    crate::desktop::ALL_APPS.iter().copied().find(|id| states[id.index()] == Some(state))
+}
+
 pub fn is_builtin_window_state(id: AppId, state: cranpose::WindowState) -> bool {
     BUILTIN_WINDOW_STATES.lock()[id.index()] == Some(state)
 }
@@ -75,9 +81,21 @@ pub fn DePill(label: String, bg: Color, fg: Color) {
 
 #[composable]
 pub fn DeBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'static) {
+    DeTagBtn(String::new(), label, bg, fg, on_click);
+}
+
+/// `DeBtn` with a stable name in `GET /desktop/controls`.
+#[composable]
+pub fn DeTagBtn(
+    tag: String,
+    label: String,
+    bg: Color,
+    fg: Color,
+    on_click: impl FnMut() + 'static,
+) {
+    let name = if tag.is_empty() { Modifier::empty() } else { Modifier::empty().test_tag(tag) };
     Button(
-        Modifier::empty()
-            .background(bg)
+        name.background(bg)
             .rounded_corners(8.0)
             .border(
                 1.0,
@@ -268,9 +286,15 @@ pub fn DeInput(
 }
 
 #[composable]
-pub fn TrafficDot(label: &'static str, bg: Color, on_click: impl FnMut() + 'static) {
+pub fn TrafficDot(
+    tag: &'static str,
+    label: &'static str,
+    bg: Color,
+    on_click: impl FnMut() + 'static,
+) {
     Button(
         Modifier::empty()
+            .test_tag(tag)
             .size_points(15.0, 15.0)
             .background(bg)
             .rounded_corners(8.0)
@@ -462,7 +486,10 @@ pub fn WindowFrame(
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
                             let sub_l = sub.clone();
-                            let mut drag_mod = Modifier::empty().weight(1.0).fill_max_height();
+                            let mut drag_mod = Modifier::empty()
+                                .test_tag("window:title")
+                                .weight(1.0)
+                                .fill_max_height();
                             if can_float_edit {
                                 let s_fin = Rc::clone(&s_drop2);
                                 drag_mod = drag_mod.window_drag_area(
@@ -622,7 +649,7 @@ pub fn WindowFrame(
                                     }
                                     if let Some(from) = surface && crate::live_window::has_apps() {
                                         let picker = Rc::clone(&sm);
-                                        DeBtn("Apps".into(), Color::from_rgb_u8(33, 88, 149),
+                                        DeTagBtn("guest:apps".into(), "Apps".into(), Color::from_rgb_u8(33, 88, 149),
                                             Color::from_rgb_u8(219, 236, 253), move || {
                                                 picker.borrow_mut().actions.push(UiAction::SelectGuest(from, 0));
                                             });
@@ -630,17 +657,18 @@ pub fn WindowFrame(
                                     let sm_c = Rc::clone(&sm);
                                     let sx_c = Rc::clone(&sx);
                                     let sc_c = Rc::clone(&sc);
-                                    TrafficDot("-", Color::from_rgb_u8(254, 188, 46), move || {
+                                    TrafficDot("window:minimize", "-", Color::from_rgb_u8(254, 188, 46), move || {
                                         if current() { sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id)); }
                                     });
                                     TrafficDot(
+                                        "window:zoom",
                                         if maximized { "=" } else { "+" },
                                         Color::from_rgb_u8(40, 200, 64),
                                         move || {
                                             if current() { sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id)); }
                                         },
                                     );
-                                    TrafficDot("x", Color::from_rgb_u8(255, 95, 87), move || {
+                                    TrafficDot("window:close", "x", Color::from_rgb_u8(255, 95, 87), move || {
                                         sc_c.borrow_mut().actions.push(close());
                                     });
                                 },

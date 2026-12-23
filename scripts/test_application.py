@@ -14,6 +14,12 @@ TEXT = "First entry λ"
 UNICODE = "Белград — café\nSecond entry 📓"
 
 
+def application(d, name):
+    reply = d.post("/tool", {"name": "application", "args": {"action": "list"}})["result"]
+    item, = [a for a in json.loads(reply) if a["name"] == name]
+    return item
+
+
 def paused(d):
     apps = [a for a in d.app("list") if a["name"] != NAME]
     assert len(apps) == 1
@@ -31,7 +37,7 @@ def write(client, capture):
     assert item["text"] == "" and item["surface"] and not item["saved"]
     assert d.app("save", NAME)["saved"]
     apply, revert = d.buttons("field", 2)
-    d.click((apply[0], apply[1] - 135))
+    d.click(d.center(d.control(tag="app:input")))
     d.post("/input", dict(type="text", text=TEXT))
     time.sleep(0.3)
     d.screen("typed")
@@ -65,13 +71,7 @@ def reopen(client, capture):
     assert d.app("query", NAME) == expected
     assert d.post("/desktop", dict(action="launcher"))["launcher"]
     d.screen("launcher")
-    # The two saved rows precede the built-in applications.
-    for row in (96, 135):
-        d.click((85, row))
-        if d.app("query", NAME)["surface"]:
-            break
-        d.app("close", clock["name"])
-        assert d.post("/desktop", dict(action="launcher"))["launcher"]
+    d.press(tag=f"launcher:run:{application(d, NAME)['handle']}")
     assert d.app("query", NAME)["surface"]
     d.buttons("reopened", 3)
     back = d.app("undo", NAME)

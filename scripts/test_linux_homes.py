@@ -106,33 +106,20 @@ def check(client, capture, phase, volume, delay, log):
     def failures():
         return log.read_text(errors="replace").count("[guest-app] 'Chrome' failed: ")
 
-    def buttons(menu, color):
-        # Find the button rectangles, excluding glyphs in the middle of a row.
-        tops = []
-        prev = -10
-        for y in range(175, 550):
-            row = region(menu, 285, y, 620, 1)
-            loc = row.find(color * 60)
-            if loc < 0:
-                continue
-            if y - prev > 32:
-                tops.append((285 + loc // 3 + 10, y + 10))
-                prev = y
-        return tops
-
     def click_entry(temporary=False):
         """Click a button of the first catalog entry. The launcher has no row for XCalc."""
         alongside_browser = state()["active"]
         if alongside_browser:
-            menu = picker(d, state)
+            picker(d, state)
         else:
             d.post("/desktop", dict(action="open", app="guest", surface_id=0,
                                     x=264, y=72, w=1120, h=735))
-            menu = d.screen(phase + "-launcher")
-        saved, fresh = (buttons(menu, bytes(color)) for color in ((149, 88, 33), (98, 78, 67)))
+            d.screen(phase + "-launcher")
+        offered = {c["tag"] for c in d.controls(window="Guest", clickable=True)}
         # A running saved browser offers only Resume and Temporary.
-        assert len(saved) == (not alongside_browser) and len(fresh) == 1, (saved, fresh)
-        d.click((fresh if temporary else saved)[0])
+        assert ("guest:saved:0" in offered) == (not alongside_browser), offered
+        assert "guest:temporary:0" in offered, offered
+        d.press(tag="guest:temporary:0" if temporary else "guest:saved:0")
 
     def start(index, temporary=False):
         if index:

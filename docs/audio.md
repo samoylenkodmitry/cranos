@@ -41,7 +41,7 @@ The [mixer](../crates/cranos-runtime/src/audio/mixer.rs) accepts up to eight sou
 
 A new source joins the mix with 20 ms of samples in its queue, or 60 ms after its first sound. The silence before the first sound does not count. A Linux guest delivers up to 16 ms of audio at once, so the reserve covers the pauses between its timer ticks. An interrupted source waits for the same reserve. One interruption therefore makes one gap and one count in `underruns`. The other sources continue.
 
-A source can run late while another one has samples in its queue. The mixer waits for it until the device has less than 20 ms of audio left. Then the late source leaves the mix and the others fill the buffer. The late source comes back with its whole lead after one gap. A shorter gap would restore less lead and lead to more gaps. This is a known limit at the start of a guest: the emulator runs showed gaps of up to 50 ms in the guest that already played.
+A source can run late while another one has samples in its queue. The mixer waits for it until the device has less than 20 ms of audio left. Then the late source leaves the mix and the others fill the buffer. The late source comes back with its whole lead after one gap. A shorter gap would restore less lead and lead to more gaps. This is a known limit: the emulator runs showed gaps of up to 50 ms in a playing guest at the start of another one, or about one second after its own start.
 
 The [player](../crates/cranos-runtime/src/audio/player.rs) reads the HDA link position and clears consumed frames. It keeps up to 50 ms of mixed audio ahead of that position. The desktop poll moves this clock. Each packet from a Linux guest moves it too, on the core that runs the guest. Playback of a guest continues while a long task blocks the desktop core, such as the memory snapshot of another guest. A native process runs on the desktop core and has no such cover beyond the 50 ms.
 
@@ -66,7 +66,7 @@ The driver gives up the device in four cases. The stream does not start. The str
 
 The queues of all sources empty in real time while the device is away. A client continues and its queue stays below 160 ms. The desktop poll tries to restore the device at once, then each 500 ms. A device that fails again gets one attempt per second. The restoration writes the bus address and the command register, resets the controller, starts the verb rings and repeats the settings of the codec. It uses the DMA memory of the first start. Playback continues with the current samples of each source.
 
-A codec that loses its settings while the controller still moves the position stays unnoticed. A controller from another PCI address also needs a new boot.
+A codec that loses its settings while the controller still moves the position stays unnoticed. A controller from another PCI address also needs a new boot. A controller that does not leave its reset costs the desktop core up to 40 ms at each attempt.
 
 The [loss test](../scripts/test_audio_loss_boot.py) needs KVM. It writes the device registers through the debug port of QEMU. It stops the stream, takes the converter off the stream, resets the controller and switches the power of the PCI slot for three seconds. The recording must contain the tone again after each fault.
 

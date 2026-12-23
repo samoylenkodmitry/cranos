@@ -298,15 +298,18 @@ def first_start(p):
         time.sleep(1)
         steps.picture("installer")
         d.press(tag="installer:get:keepassxc")
-        shown = p.labels()
+        time.sleep(1)
         steps.picture("details")
-        button = d.control(tag="installer:install")
-        told = [text for text in shown if "pkgbuilder" in text or "cannot" in text.lower() or "not installed" in text]
-        d.press(tag="installer:install")
-        answer = wait_for("answer of the installer", lambda: d.get("/apps/install/status")["error"] or p.message(), 30)
-        steps.picture("answer")
-        steps.note(f"after the click: {answer}")
-        assert told or not button["enabled"], f"the page offers Install and says only after the click: {answer}"
+        button = next(iter(d.controls(tag="installer:install")), None)
+        told = [text for text in p.labels() if any(word in text.lower() for word in (
+            "pkgbuilder", "builder", "cannot", "not installed"))]
+        steps.note(f"texts about it: {told}, button: {button and button['enabled']}")
+        if button and button["enabled"]:
+            d.press(tag="installer:install")
+            answer = wait_for("answer of the installer", lambda: d.get("/apps/install/status")["error"] or p.message(), 30)
+            steps.picture("answer")
+            assert told, f"the page offers Install and says only after the click: {answer}"
+        assert told, "the page does not say why the button is off"
 
 
 def installs(p):

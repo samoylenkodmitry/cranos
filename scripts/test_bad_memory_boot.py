@@ -73,7 +73,7 @@ class Computer(Desktop):
         return self.check()
 
 
-def list_file(path, modules, pages):
+def list_file(modules, pages):
     """The file of the loader. It has at most 64 ranges and 4096 pages."""
     ranges = []
     for page in sorted(set(pages)):
@@ -84,7 +84,26 @@ def list_file(path, modules, pages):
     assert len(ranges) <= 64 and sum(count for _, count in ranges) <= 4096, len(ranges)
     raw = b"CRNMEM01" + modules + struct.pack("<Q", len(ranges))
     raw += b"".join(struct.pack("<QQ", *entry) for entry in ranges)
-    path.write_bytes(raw + hashlib.sha256(raw).digest())
+    return raw + hashlib.sha256(raw).digest()
+
+
+def change_list(image, old, new):
+    """Give the list in an image of CranOS another content. Both fit into one cluster of the disk."""
+    assert len(new) <= 4096, len(new)
+    disk = bytearray(image.read_bytes())
+    entry = disk.find(b"CRANMEM DAT")
+    content = disk.find(old)
+    assert entry % 32 == 0 and content % 512 == 0, (entry, content)
+    places = 0
+    while entry >= 0:
+        disk[entry + 28:entry + 32] = struct.pack("<I", len(new))
+        entry = disk.find(b"CRANMEM DAT", entry + 32)
+    while content >= 0:
+        disk[content:content + len(new)] = new
+        places += 1
+        content = disk.find(old, content + 4096)
+    print("list changed in", places, "places", flush=True)
+    image.write_bytes(disk)
 
 
 def main():
@@ -194,10 +213,11 @@ def run(args, tmp, ram):
             at = view.find(text, at + 1)
             if at < 0:
                 break
-    lists = {"used": tmp / "used.dat", "damaged": tmp / "damaged.dat", "long": tmp / "long.dat"}
-    list_file(lists["used"], state["file"][8:16], used)
-    lists["damaged"].write_bytes(state["file"][:-1] + bytes([state["file"][-1] ^ 1]))
-    lists["long"].write_bytes(state["file"] * 400)
+    lists = {
+        "used": list_file(state["file"][8:16], used),
+        "damaged": state["file"][:-1] + bytes([state["file"][-1] ^ 1]),
+        "long": (state["file"] * 60)[:4096],
+    }
 
     def starts(name):
         def body(d):
@@ -213,9 +233,10 @@ def run(args, tmp, ram):
                 assert d.check()["bad_pages"] == 0, d.check()
         return body
 
-    for name, path in lists.items():
+    for name, content in lists.items():
         other = tmp / f"{name}.img"
-        build_image(str(args.efi), str(other), None, self_test=False, extra_esp_files=[("CRANMEM.DAT", str(path))])
+        shutil.copyfile(image, other)
+        change_list(other, state["file"], content)
         boot(starts(name), other)
         print(f"PASS CranOS starts with a list of this kind: {name}", flush=True)
 

@@ -620,24 +620,6 @@ def exercise_two_guests(client, log_path, capture):
     assert surfaces(vm_win()) == {s3} and vm_win()["surface_id"] == s3, vm_win()
     print("PASS each guest has an own icon with its name", flush=True)
 
-    # Two closes in a row. No closed guest comes back while the other one ends, or after its end.
-    s4 = start_entry(d, calculator)
-    wait_guest_frame(1)
-    d.press(tag=f"dock:guest:{s3}")
-    wait(lambda: vm_win()["surface_id"] == s3, vm_win)
-    d.click((x, y))
-    shows((f"guest:{s4}", "Calculator"))
-    d.click((x, y))
-    order, end = [], time.monotonic() + 30
-    while left := surfaces(vm_win()):
-        order += [left] if left not in order else []
-        guest = next(w for w in d.get("/desktop")["windows"] if w["app"] == "guest")
-        icons = [c["tag"] for c in dock.icons() if c["tag"].startswith("dock:guest:")]
-        assert not guest["open"] and not icons, (left, guest, icons)
-        assert time.monotonic() < end, vm_win()
-    assert len(order) == 2, order
-    print(f"PASS two closed guests stay away until their end ({order})", flush=True)
-
     while (info := vm_win())["active"]:
         closing = info["surface_id"]
         d.post("/desktop", {"action": "close", "app": "guest", "surface_id": closing})

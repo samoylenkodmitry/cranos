@@ -2563,6 +2563,7 @@ fn kernel_main(
         // a later client must not consume the wakeup for an earlier one just
         // before idle. ready_before_idle checks any new transfers below.
         nvme::background::poll();
+        guest_volume::poll_closing();
         toolchain::poll();
 
         // Poll once per pass. Guest state lives in the job, independently of

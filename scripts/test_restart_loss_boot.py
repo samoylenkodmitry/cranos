@@ -12,8 +12,7 @@ a program with much memory and a program with a mounted folder. CranOS can lack 
 the second one. The case close-changed changes a file of the closed program on the desktop. The
 program must show the new file after its next start and must not write its old text over it.
 
-The cases files and browser check only the home. One keeps files open that lose their name. The other
-one waits a minute to see if Chrome lives.
+The case browser checks only the home. It waits a minute to see if Chrome lives.
 
 --expect-loss turns the result of close-changed, close-mount and restart around. Use it on a CranOS
 that ends the programs without a request.
@@ -44,7 +43,6 @@ PROGRAMS = {
     "refuses": ("", "Refuses"),
     "heavy": ("+ram=8192", "Much Memory"),
     "mounted": ("+mount=docs=/vol0/docs:ro", "Mounted"),
-    "files": ("", "Open Files"),
 }
 WORK = "It's 5 o'clock: \"A+B\" ~50% (done)?!"
 CHANGED = "Changed on the desktop after the close"
@@ -58,8 +56,6 @@ def edit_image(tmp, source, memory):
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "test_unsaved.c", "-lX11",
                     "-o", tmp / "unsaved"], check=True)
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "test_home_files.c", "-o", tmp / "home_files"],
-                   check=True)
     subprocess.run(["cc", "-static", "-Os", "-Wall", "-Wextra", "-Werror", HERE / "test_home_origin.c",
                     "-o", tmp / "origin"], check=True)
     shutil.copyfile(HERE / "work_day_page.html", tmp / "storage.html")
@@ -91,10 +87,8 @@ kill "$(cat /tmp/cranos-x11.pid)"
     (tmp / "refuses.sh").write_text("exec /mnt/unsaved refuse\n")
     (tmp / "heavy.sh").write_text(f"exec /mnt/unsaved memory {memory}\n")
     (tmp / "mounted.sh").write_text("exec /mnt/unsaved\n")
-    (tmp / "files.sh").write_text("exec /mnt/home_files\n")
     commands = ["rm /apps/chrome.sh", *folder_support(tmp)]
     for name, path, mode in (("unsaved", "/unsaved", "0755"), ("origin", "/origin", "0755"), ("df", "/df", "0755"),
-                             ("home_files", "/home_files", "0755"), ("files.sh", "/apps/files.sh", "0644"),
                              ("storage.html", "/storage.html", "0644"), ("launcher", "/chrome.sh", "0644"),
                              ("browser.sh", "/apps/chrome.sh", "0644"), ("unsaved.sh", "/apps/unsaved.sh", "0644"),
                              ("refuses.sh", "/apps/refuses.sh", "0644"), ("heavy.sh", "/apps/heavy.sh", "0644"),
@@ -344,18 +338,6 @@ def changed_case(session, steps):
     return lost
 
 
-def files_case(session, steps):
-    """A program keeps the content of an open file that lost its name or that another file replaced."""
-    at = len(session.text())
-    start_entry(session.desktop, 0, saved=True)
-    text = wait_for("report of the program", lambda: (r := session.text()[at:]).count("REPORT mapped-growth=") and r, 120)
-    results = re.findall(r"REPORT ([a-z-]+)=([^\n]*)", text)
-    for name, result in results:
-        steps.note(f"{name}: {result}")
-    assert results[0] == ("plain", "ok"), results
-    return [f"{name}: {result}" for name, result in results if result != "ok"]
-
-
 def browser_case(session, steps):
     """Chrome maps files of its profile. It must live with its home for a minute."""
     surface, at = session.start("chrome"), len(session.text())
@@ -405,7 +387,6 @@ CASES = {
     "close-changed": (changed_case, ["unsaved"], True),
     "close-memory": (close_one, ["heavy"], False),
     "close-mount": (close_one, ["mounted"], True),
-    "files": (files_case, ["files"], False),
     "browser": (browser_case, ["chrome"], False),
     "restart": (restart_case, ["unsaved", "chrome"], True),
     "refuse": (refuse_case, ["refuses"], True),

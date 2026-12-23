@@ -128,19 +128,11 @@ class Person:
         d, steps = self.d, self.steps
         known = {(e["image"], e["program"]) for e in self.catalog()}
         self.launcher("install", "launcher:installer")
-        # The page can still show the end of an older list. The search field is above it.
-        row = d.control(tag="settings:general")
-        for _ in range(40):
-            if d.controls(tag="installer:query", reachable=True):
-                break
-            d.post("/input", dict(type="mouse", action="wheel", x=round(row["x"] + row["w"] + 100),
-                                  y=round(row["y"] + 200), delta=12))
-            time.sleep(0.2)
         d.press(tag="installer:query")
         # An empty field shows its hint. Remove the words of the search before this one.
         old = d.control(tag="installer:query")["label"]
         if not old.startswith("Search "):
-            self.key("End")
+            # The click put the cursor at the end. The key End would scroll the page.
             for _ in old:
                 self.key("Backspace")
         self.text(package)
@@ -344,14 +336,6 @@ def day(p, record):
     steps, d, args = p.steps, p.d, p.args
     browser, second, aur = installs(p)
 
-    with steps("start the browser from the launcher", needs=["install a browser"]):
-        steps.ready()
-        surface = p.start(browser)
-        running = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("dock:")]
-        steps.note(f"dock: {running}")
-        if not any(browser["label"].split()[0] in text for text in running):
-            steps.fault("the dock shows no icon with the name of the running program")
-        p.end(surface)
     with steps("start the second program and the AUR program", needs=["install a second program into the same container"]):
         steps.ready()
         for entry in filter(None, (second, aur)):
@@ -443,6 +427,21 @@ def day(p, record):
         refused = [text for text in p.said if "did not open" in text]
         assert not refused, refused
 
+    with steps("close the browser and open a file with it", needs=["type with Shift and punctuation"]):
+        steps.ready()
+        p.end(d.get("/vm/window")["surface_id"])
+        p.open_folder("docs")
+        p.open_with("work-day.html", browser["label"])
+        # The browser comes back with its old page and the typed text. The file must open as a new page.
+        p.page.wait("a new page for the file", lambda s: not s["text"], 60)
+    with steps("close the browser and start it from the launcher", needs=["install a browser"]):
+        steps.ready()
+        p.end_all()
+        surface = p.start(browser)
+        running = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("dock:")]
+        steps.note(f"dock: {running}")
+        if not any(browser["label"].split()[0] in text for text in running):
+            steps.fault("the dock shows no icon with the name of the running program")
     with steps("open the download in another program", needs=["download a file", "install a package from the AUR"]):
         steps.ready()
         known = p.sessions()

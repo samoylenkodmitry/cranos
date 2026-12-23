@@ -514,7 +514,7 @@ fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
 }
 
 /// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
-pub fn start_install(opts: InstallOptions) -> Result<String, String> {
+pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
     }
@@ -562,6 +562,11 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     let disk = builder.disk();
     if needed.iter().any(|&(need, file)| need && !ext4::container_image_has_root_file(&disk, file)) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
+    }
+    // Without a driver in the builder the new image has none, so its entry must not ask for the GPU.
+    if opts.gpu && !ext4::container_image_has_root_file(&disk, "venus") {
+        crate::kprintln!("[installer] pkgbuilder.img has no Venus driver. '{}' gets no GPU.", opts.package);
+        opts.gpu = false;
     }
 
     let replaces = ImageReplacement::new(&image_path(&out_vol, &image))

@@ -12,7 +12,7 @@ The compiler leaves the old controls active. CranOS keeps the live clock when it
 
 > Save this stopwatch and put it in my launcher.
 
-The **Save** button in the app window does the same job. A saved app appears in the main **CranOS** menu after reboot. The launcher opens the compiled app without a model or a Linux builder. The clock reopens paused at its saved reading. **Undo** switches to the previous executable and keeps the current reading.
+The **Save** button in the app window does the same job. A saved app appears in the launcher after reboot. The launcher opens the compiled app without a model or a Linux builder. The clock reopens paused at its saved reading. **Undo** switches to the previous executable and keeps the current reading.
 
 **Hide** closes the view. A running clock keeps advancing while hidden. **Cranpose Apps** can also reopen an unsaved app until reboot. CranOS currently supports four named apps at once. The timer adapter provides one clock and one unsigned counter. The [field adapter](#editable-input) supports text programs.
 

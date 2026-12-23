@@ -626,6 +626,11 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn launch_error(label: &str, stage: &str, raw: &str) -> String {
+    crate::kprintln!("[apps] '{label}' {stage}: {raw}");
+    cranos_runtime::user_message::app_launch_failure(label, raw)
+}
+
 /// Launches any registered/discovered app (Native, LinuxContainer, LinuxWine, or Windows11Vm).
 pub fn launch_app(
     app_id: &str,
@@ -634,7 +639,11 @@ pub fn launch_app(
 ) -> Result<String, String> {
     let (profiles, apps, _) = snapshot();
     let Some(app) = apps.into_iter().find(|a| a.id == app_id) else {
-        return Err(format!("Unknown application '{app_id}'"));
+        crate::kprintln!("[apps] unknown application id '{app_id}'");
+        return Err(cranos_runtime::user_message::app_launch_failure(
+            "The program",
+            "unknown application",
+        ));
     };
     match app.backend {
         AppBackend::Native => {
@@ -642,8 +651,10 @@ pub fn launch_app(
                 shared.borrow_mut().notify();
                 return Ok(msg);
             }
-            let builtin = BuiltinBootApp::parse(&app.command)
-                .ok_or_else(|| format!("Unknown native app '{}'", app.command))?;
+            let builtin = BuiltinBootApp::parse(&app.command).ok_or_else(|| {
+                crate::kprintln!("[apps] '{}' unknown native command '{}'", app.label, app.command);
+                cranos_runtime::user_message::app_launch_failure(&app.label, "unknown native app")
+            })?;
             let id = AppId::from_builtin_boot_app(builtin);
             let mut s = shared.borrow_mut();
             s.desktop.open_or_focus(id);
@@ -658,7 +669,8 @@ pub fn launch_app(
                 &placement.overlay_id,
                 placement.shared,
                 true,
-            )?;
+            )
+            .map_err(|e| launch_error(&app.label, "backing failed", &e))?;
             let active_backing = crate::svm_uefi::active_backing_mode();
             match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
                 Ok(WindowsReuseDecision::ReuseActive) => {
@@ -668,7 +680,8 @@ pub fn launch_app(
                         Vec::new(),
                         String::new(),
                         false,
-                    )?;
+                    )
+                    .map_err(|e| launch_error(&app.label, "enqueue failed", &e))?;
                     let mut s = shared.borrow_mut();
                     s.desktop.open_or_focus(AppId::Guest);
                     s.notify();
@@ -678,8 +691,10 @@ pub fn launch_app(
                 Ok(WindowsReuseDecision::ColdStart) => {}
             }
             if !detect_win11_vm_available() {
-                return Err(String::from(
-                    "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
+                return Err(launch_error(
+                    &app.label,
+                    "blocked",
+                    "OVMF.fd not found in /cranos/OVMF.fd",
                 ));
             }
             let container_label = if placement.shared {
@@ -705,14 +720,16 @@ pub fn launch_app(
                 agent_mode: true,
                 backing_override: Some(requested_backing),
                 container_label: Some(container_label),
-            })?;
+            })
+            .map_err(|e| launch_error(&app.label, "VM start failed", &e))?;
             crate::win_agent_host::enqueue_app_launch(
                 app.label.clone(),
                 placement.exe_path,
                 Vec::new(),
                 String::new(),
                 true,
-            )?;
+            )
+            .map_err(|e| launch_error(&app.label, "enqueue failed", &e))?;
             let mut s = shared.borrow_mut();
             s.desktop.open_or_focus(AppId::Guest);
             s.notify();
@@ -758,7 +775,7 @@ pub fn launch_app(
                         Some(profile_id),
                     );
                     if res.starts_with("error:") {
-                        return Err(res);
+                        return Err(launch_error(&app.label, "launch failed", &res));
                     }
                     Ok(format!("Launching {} via Linux + Wine", app.label))
                 }
@@ -775,7 +792,7 @@ pub fn launch_app(
                         Some(profile_id),
                     );
                     if res.starts_with("error:") {
-                        return Err(res);
+                        return Err(launch_error(&app.label, "launch failed", &res));
                     }
                     Ok(format!("Launching {} in {} (Linux + Wine)", app.label, profile_label))
                 }
@@ -812,7 +829,7 @@ pub fn launch_app(
                         Some(profile_id),
                     );
                     if res.starts_with("error:") {
-                        return Err(res);
+                        return Err(launch_error(&app.label, "launch failed", &res));
                     }
                     Ok(format!("Launching {}", app.label))
                 }
@@ -839,7 +856,7 @@ pub fn launch_app(
                         Some(profile_id),
                     );
                     if res.starts_with("error:") {
-                        return Err(res);
+                        return Err(launch_error(&app.label, "launch failed", &res));
                     }
                     Ok(format!("Launching {} in {}", app.label, profile_label))
                 }

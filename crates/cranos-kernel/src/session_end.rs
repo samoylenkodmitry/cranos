@@ -174,22 +174,22 @@ fn stop(id: u64) {
 
 fn programs() -> Vec<Program> {
     let now = now_nanos();
+    let without_window = |id, name: String, way| Program { id, name, way, alive_ns: now, open: true };
     let mut out: Vec<Program> = live_window::running()
         .into_iter()
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
         .map(program)
         .collect();
-    let mut add = |id, name: String, way| {
-        out.push(Program { id, name, way, alive_ns: now, open: true });
-    };
     if let Some(install) = app_installer::snapshot().active_install {
-        add(INSTALL | install.job_id, format!("The install of {}", install.package), Way::Nothing);
+        let name = format!("The install of {}", install.package);
+        out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
     if svm_uefi::is_running() {
-        add(WINDOWS, "Windows".into(), Way::Request { end_ns: WINDOWS_END_NS });
+        let way = Way::Request { end_ns: WINDOWS_END_NS };
+        out.push(without_window(WINDOWS, "Windows".into(), way));
     }
     if tools::is_building() && out.iter().all(|program| program.id != COMPILER) {
-        add(COMPILER, "The compiler".into(), Way::Nothing);
+        out.push(without_window(COMPILER, "The compiler".into(), Way::Nothing));
     }
     out
 }

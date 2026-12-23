@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use cranos_runtime::close_wait::SaveOrder;
 use cranos_runtime::home_mark::{
     Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
 };
@@ -86,6 +87,10 @@ pub fn wait_ns() -> u64 {
 fn order(save: Save) -> bool {
     crate::svm_smp::request_app_snapshot_by_surface(save.surface, save.exit_after)
         || crate::svm::request_single_vcpu_snapshot_by_surface(save.surface, save.exit_after)
+}
+
+pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
+    crate::svm_smp::save_order(surface).or_else(|| crate::svm::save_order(surface))
 }
 
 /// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save.

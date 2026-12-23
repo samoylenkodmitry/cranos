@@ -14,6 +14,7 @@ import urllib.request
 
 class CranosClient:
     def __init__(self, host: str, port: int = 8080, token: str | None = None):
+        self.host, self.port = host, port
         self.base = f"http://{host}:{port}"
         self.token = token or os.environ.get("CRANOS_TOKEN") or ""
 

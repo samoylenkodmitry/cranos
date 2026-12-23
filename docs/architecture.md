@@ -186,6 +186,12 @@ flowchart LR
 
 - **Native Cranpose processes**: Independently compiled ELF binaries (`cranos-user`) run in isolated Ring-3 `W^X+NX` address spaces with preemptive scheduling, generation-checked surface bindings (`Binding`), bounded audio queues, and revocable per-app private file grants.
 - **Native self-hosting roadmap**: Offline content-addressed source/sysroot store (`source-store.md`), frozen dependency graphs (`build-volume.md`), isolated Ring-3 proc-macro workers, hosted `x86_64-unknown-cranos` PAL + native `rustc` (Cranelift/LLVM) toolchain, capability-based Ring-3 driver SDK with IOMMU isolation, and autonomous LLM driver generation/verification loop.
+- **End of a session**: Restart and Shut Down ask every program to close before the computer stops. The [rules](../crates/cranos-runtime/src/session_end.rs) are a state machine without hardware access.
+  - Each window of a Linux program gets a close request, so the program can show its own question. After its last window the guest ends its programs, writes its files and stops. A guest that takes no close request saves its files and a copy of its memory. It continues from this copy when the copy is on the disk. Otherwise the person decides.
+  - A panel names each program and each disk that still holds the restart. **Cancel** keeps everything that still runs. **Restart Anyway** ends the rest by force. CranOS uses force without a click only for a guest without any sign of life for 30 seconds. The panel says so.
+  - The storage service writes and unmounts the volumes after the last guest has ended. The panel shows a slow disk.
+  - `POST /reboot` and `POST /poweroff` do the same for a remote caller. The answer has the names in `waiting_for`. `GET /reboot` returns the state. The body `{"cancel":true}` stops the request. The computer keeps running when a program stays open for one minute. The body `{"force":true}` does not wait for programs.
+  - Shut Down uses the ACPI state S5. The [boot test](../scripts/test_shell_boot.py) proves it in QEMU.
 
 ## 9. Crate & Module Map
 

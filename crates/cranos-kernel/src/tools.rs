@@ -254,6 +254,13 @@ pub fn is_building() -> bool {
     guests().build.busy()
 }
 
+pub fn stop_build() {
+    let mut guests = guests();
+    if let Some(id) = guests.build.running_id() {
+        guests.build.cancel(id, || cancelled(id));
+    }
+}
+
 /// Ends the guests that prepare an image in the background. They hold nothing for the person.
 pub fn stop_background_guests() {
     let shown: Vec<u64> = crate::live_window::running().iter().map(|g| g.id.instance).collect();

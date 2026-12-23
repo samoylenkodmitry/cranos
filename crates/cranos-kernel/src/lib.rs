@@ -7041,7 +7041,7 @@ fn kernel_main(
         let view = session_end::view();
         if view != end_view {
             end_view = view;
-            shared.borrow().notify();
+            shared.borrow_mut().notify();
         }
         if certify_trial && deferred.is_none() {
             certify_trial = false;

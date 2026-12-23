@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::ring0;
 pub(crate) use cranos_runtime::guest::Window;
+use cranos_runtime::close_wait::SaveOrder;
 use cranos_runtime::guest::{Budget, Exhausted};
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -142,18 +143,16 @@ pub(crate) const VMEXIT_XSETBV: u64 = 0x8D;
 pub(crate) const INTERCEPT_XSETBV: u32 = 1 << 13;
 pub(crate) const VMEXIT_NPF: u64 = 0x400;
 static SINGLE_VCPU_SNAP_SURFACE: AtomicU64 = AtomicU64::new(0);
-static SINGLE_VCPU_SNAP_CMD: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+static SINGLE_VCPU_SAVE_ORDER: SaveOrder = SaveOrder::new();
 
 /// Requests a live checkpoint (`exit_after = false`) or hibernate-on-close (`exit_after = true`)
 /// for an active 1-vCPU app VM matching `surface_id`.
 pub(crate) fn request_single_vcpu_snapshot_by_surface(surface_id: u64, exit_after: bool) -> bool {
-    if surface_id == 0 || SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) != surface_id {
-        return false;
-    }
-    let cmd = if exit_after { 2 } else { 1 };
-    SINGLE_VCPU_SNAP_CMD.store(cmd, Ordering::Release);
-    true
+    save_order(surface_id).inspect(|order| order.give(exit_after)).is_some()
+}
+
+pub(crate) fn save_order(surface_id: u64) -> Option<&'static SaveOrder> {
+    (active_single_vcpu_surface() == Some(surface_id)).then_some(&SINGLE_VCPU_SAVE_ORDER)
 }
 
 /// Returns the surface of the active 1-vCPU app VM.
@@ -170,7 +169,7 @@ impl Drop for SingleVcpuSnapGuard {
                 .compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            SINGLE_VCPU_SNAP_CMD.store(0, Ordering::Release);
+            SINGLE_VCPU_SAVE_ORDER.clear();
         }
     }
 }
@@ -3224,7 +3223,7 @@ impl VmExecState<'_> {
                         let val = if let Some(Window::Application(id, ..)) = self.window
                             && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
                         {
-                            SINGLE_VCPU_SNAP_CMD.load(Ordering::Acquire) as u64
+                            SINGLE_VCPU_SAVE_ORDER.take()
                         } else {
                             0
                         };
@@ -3368,7 +3367,7 @@ impl VmExecState<'_> {
                             }
                             Ok(dt_us)
                         })();
-                        SINGLE_VCPU_SNAP_CMD.store(0, Ordering::Release);
+                        SINGLE_VCPU_SAVE_ORDER.clear();
                         match capture_res {
                             Ok(dt_us) => {
                                 self.captured_snapshot_us = dt_us;
@@ -4581,7 +4580,7 @@ async unsafe fn run_guest_sliced_ex(
         let single_snap_guard = if let Some(Window::Application(id, ..)) = window
             && smp_snapshot_capture.is_some()
         {
-            SINGLE_VCPU_SNAP_CMD.store(0, Ordering::Release);
+            SINGLE_VCPU_SAVE_ORDER.clear();
             SINGLE_VCPU_SNAP_SURFACE.store(id.surface, Ordering::Release);
             SingleVcpuSnapGuard(id.surface)
         } else {

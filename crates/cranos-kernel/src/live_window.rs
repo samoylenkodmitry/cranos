@@ -15,6 +15,7 @@ use cranos_runtime::focus_contract::{
     purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
+use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
 use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
@@ -3177,46 +3178,44 @@ pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
-static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(u64, u64, bool, u64)>> =
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, bool, CloseWait)>> =
     crate::sync::SpinMutex::new(Vec::new());
 
 /// The supervisor of a group gives its applications 5 seconds to end.
 const GROUP_CLOSE_NS: u64 = 10_000_000_000;
 
-fn close_after(id: Binding, app: bool, wait_ns: u64) {
-    let deadline = crate::cpu::now_nanos().saturating_add(wait_ns);
+fn close_after(id: Binding, app: bool, wait: CloseWait) {
     let mut q = PENDING_CLOSES.lock();
-    if !q.iter().any(|e| e.0 == id.surface) {
-        q.push((id.surface, id.instance, app, deadline));
+    if !q.iter().any(|entry| entry.0 == id) {
+        q.push((id, app, wait));
     }
 }
 
-/// Force-closes any guest that did not end by its deadline: an app without its
-/// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
+/// Works on the windows that a person closed. See [`cranos_runtime::close_wait`].
 pub fn poll_pending_closes(now_ns: u64) {
     let cannot_save = crate::home_mark::poll(now_ns);
-    let mut expired = Vec::new();
-    {
-        let mut q = PENDING_CLOSES.lock();
-        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
-            entry.3 = now_ns;
+    let mut steps = Vec::new();
+    PENDING_CLOSES.lock().retain_mut(|(id, app, wait)| {
+        let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else { return false };
+        if cannot_save.contains(&id.surface) {
+            wait.cannot_save(now_ns);
         }
-        let mut i = 0;
-        while i < q.len() {
-            let (surface, instance, app, deadline) = q[i];
-            let still_alive = windows().items.iter().any(|w| w.channel.id.surface == surface);
-            if !still_alive {
-                q.swap_remove(i);
-            } else if now_ns >= deadline {
-                q.swap_remove(i);
-                expired.push((instance, app));
-            } else {
-                i += 1;
+        let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
+        if step != Step::Wait {
+            steps.push((*id, *app, step, label));
+        }
+        step != Step::Force
+    });
+    for (id, app, step, label) in steps {
+        crate::kprintln!("[close] {label}: {step:?}");
+        match step {
+            Step::TellSlow => {
+                crate::zygote_bridge::set_notice(alloc::format!("{label} still saves its files."));
             }
+            Step::End if end_display(id) => {}
+            Step::End | Step::Force => crate::tools::close_guest(id.instance, app),
+            Step::Wait => {}
         }
-    }
-    for (instance, app) in expired {
-        crate::tools::close_guest(instance, app);
     }
 }
 
@@ -3227,16 +3226,17 @@ pub fn close(surface: u64) {
         .find(|w| w.channel.id.surface == surface)
         .map(|w| (w.channel.id, w.is_app_window(), w.channel.frames));
     if let Some((id, app, frames)) = target {
+        let now = crate::cpu::now_nanos();
         if id.instance == 0 {
             crate::remote_window::close_active(true);
         } else if crate::zygote_bridge::request_shutdown(id) {
-            close_after(id, app, GROUP_CLOSE_NS);
+            close_after(id, app, CloseWait::end(now, GROUP_CLOSE_NS));
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
             && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
+            close_after(id, app, CloseWait::save(now, crate::home_mark::wait_ns()));
         } else {
             crate::tools::close_guest(id.instance, app);
         }
@@ -3256,7 +3256,7 @@ pub fn close_binding(binding: Binding) -> bool {
     if binding.instance == 0 {
         crate::remote_window::close_active(true);
     } else if crate::zygote_bridge::request_shutdown(binding) {
-        close_after(binding, app, GROUP_CLOSE_NS);
+        close_after(binding, app, CloseWait::end(crate::cpu::now_nanos(), GROUP_CLOSE_NS));
     } else {
         crate::tools::close_guest(binding.instance, app);
     }

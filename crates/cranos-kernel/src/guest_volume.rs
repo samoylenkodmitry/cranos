@@ -3,6 +3,7 @@
 //! This path never formats media and never mutates host ext4 filesystem metadata.
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ext4;
@@ -14,6 +15,10 @@ use cranos_runtime::block_volume::{
 };
 
 static WRITERS: SpinMutex<Reservations> = SpinMutex::new(Reservations::new());
+/// The closed volumes with a write that still needs a flush.
+static CLOSING: SpinMutex<Vec<Closing>> = SpinMutex::new(Vec::new());
+/// A new guest waits this long for the last flush of the old one.
+const CLOSE_WAIT: u64 = 10_000_000_000;
 
 /// Physical origin of one discovered verified `CRANVOL1` writable guest home volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,12 +210,100 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
     out
 }
 
-pub struct Volume {
+/// A request of a guest. The offset counts from the start of the volume.
+pub enum Request<'a> {
+    Read(u64, usize),
+    Write(u64, &'a [u8]),
+    Flush,
+}
+
+/// The right of one program to use the volume. The right ends with this value.
+struct Grant {
+    id: Id,
     backing: VolumeBacking,
+    legacy_claim: Option<(usize, u64, u64)>,
+}
+
+impl Grant {
+    fn new(id: Id, backing: VolumeBacking) -> Result<Self, &'static str> {
+        let legacy_claim = backing_physical_claim(&backing);
+        if let Some((disk, start, claim_len)) = legacy_claim {
+            crate::storage_bridge::claim_legacy_range(disk, start, claim_len)?;
+        }
+        if let Err(err) = WRITERS.lock().acquire_backing(backing.clone()) {
+            if let Some((disk, start, claim_len)) = legacy_claim {
+                crate::storage_bridge::release_legacy_range(disk, start, claim_len);
+            }
+            return Err(err);
+        }
+        Ok(Self { id, backing, legacy_claim })
+    }
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        WRITERS.lock().release_backing(&self.backing);
+        if let Some((disk, start, claim_len)) = self.legacy_claim {
+            crate::storage_bridge::release_legacy_range(disk, start, claim_len);
+        }
+    }
+}
+
+/// The last flush of a closed volume. No other program gets the volume before its end.
+struct Closing {
+    grant: Grant,
+    flush: nvme::Job,
+}
+
+impl Closing {
+    /// Returns `true` at the end.
+    fn poll(&mut self) -> bool {
+        let Some((disk, result)) = self.flush.poll() else {
+            return false;
+        };
+        let Err(error) = result else {
+            return true;
+        };
+        if disk.is_recovering() {
+            // A slow drive can still finish its command. Then it still has the earlier writes.
+            self.flush = nvme::Job::flush(disk);
+            return false;
+        }
+        crate::kprintln!(
+            "[home] nvme{}: the last writes of a closed volume may be lost: {error}",
+            disk.index
+        );
+        true
+    }
+}
+
+/// Advances the last flush of each closed volume. The desktop core calls this in its loop.
+pub fn poll_closing() {
+    let mut closing = core::mem::take(&mut *CLOSING.lock());
+    closing.retain_mut(|volume| !volume.poll());
+    CLOSING.lock().append(&mut closing);
+}
+
+/// Waits for the last flush of a program that used this volume before.
+pub async fn closed(id: Id) -> Result<(), &'static str> {
+    let limit = crate::cpu::now_nanos() + CLOSE_WAIT;
+    while CLOSING.lock().iter().any(|volume| volume.grant.id == id) {
+        if crate::cpu::now_nanos() >= limit {
+            return Err("the last program still saves its files to this Linux home");
+        }
+        cranos_runtime::checkpoint().await;
+    }
+    Ok(())
+}
+
+pub struct Volume {
+    /// `None` only after the close.
+    grant: Option<Grant>,
     disk: nvme::OpenDisk,
     pub len: u64,
     failed: bool,
-    legacy_claim: Option<(usize, u64, u64)>,
+    /// The guest has a write without a result.
+    writing: bool,
 }
 
 fn backing_physical_claim(backing: &VolumeBacking) -> Option<(usize, u64, u64)> {
@@ -246,92 +339,76 @@ impl Volume {
                 return Err("duplicate Linux home volume");
             }
         }
-        let backing = selected.ok_or("Linux home volume unavailable")?;
-        let len = backing.len();
-        let disk = nvme::OpenDisk::new(backing.disk())?;
-        let legacy_claim = backing_physical_claim(&backing);
-        if let Some((disk, start, claim_len)) = legacy_claim {
-            crate::storage_bridge::claim_legacy_range(disk, start, claim_len)?;
-        }
-        if let Err(err) = WRITERS.lock().acquire_backing(backing.clone()) {
-            if let Some((disk, start, claim_len)) = legacy_claim {
-                crate::storage_bridge::release_legacy_range(disk, start, claim_len);
-            }
-            return Err(err);
-        }
+        Self::new(id, selected.ok_or("Linux home volume unavailable")?)
+    }
+
+    pub(crate) fn new(id: Id, backing: VolumeBacking) -> Result<Self, &'static str> {
         Ok(Self {
-            backing,
-            disk,
-            len,
+            disk: nvme::OpenDisk::new(backing.disk())?,
+            len: backing.len(),
+            grant: Some(Grant::new(id, backing)?),
             failed: false,
-            legacy_claim,
+            writing: false,
         })
     }
 
-    pub fn read(&mut self, offset: u64, dst: &mut [u8]) -> bool {
-        match &self.backing {
-            VolumeBacking::Range(range) => {
-                let Some(off) = range.translate(offset, dst.len()) else {
-                    return false;
-                };
-                self.disk.read(off, dst).is_ok()
-            }
-            VolumeBacking::Extents(map) => {
-                let Some(slices) = map.translate_slices(offset, dst.len()) else {
-                    return false;
-                };
-                let mut pos = 0usize;
-                for (phys, chunk_len) in slices {
-                    if self.disk.read(phys, &mut dst[pos..pos + chunk_len]).is_err() {
-                        return false;
-                    }
-                    pos += chunk_len;
-                }
-                pos == dst.len()
-            }
+    /// The ranges of the disk behind a range of the volume.
+    fn ranges(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
+        match &self.grant.as_ref()?.backing {
+            VolumeBacking::Range(range) => Some(vec![(range.translate(offset, len)?, len)]),
+            VolumeBacking::Extents(map) => map.translate_slices(offset, len),
         }
+    }
+
+    pub fn read(&mut self, offset: u64, mut dst: &mut [u8]) -> bool {
+        let Some(ranges) = self.ranges(offset, dst.len()) else {
+            return false;
+        };
+        ranges.into_iter().all(|(at, len)| {
+            let (part, rest) = core::mem::take(&mut dst).split_at_mut(len);
+            dst = rest;
+            self.disk.read(at, part).is_ok()
+        })
     }
 
     // Writes go to the NVMe write cache without per-sector flushes; durability is enforced on
-    // explicit `VIRTIO_BLK_T_FLUSH` barriers (`flush()`) and when the volume closes (`Drop`).
-    pub fn write(&mut self, offset: u64, src: &[u8]) -> bool {
-        match &self.backing {
-            VolumeBacking::Range(range) => {
-                let Some(off) = range.translate(offset, src.len()) else {
-                    return false;
-                };
-                if !self.failed {
-                    self.failed = self.disk.write(off, src).is_err();
-                }
-                !self.failed
-            }
-            VolumeBacking::Extents(map) => {
-                let Some(slices) = map.translate_slices(offset, src.len()) else {
-                    return false;
-                };
-                if !self.failed {
-                    let mut pos = 0usize;
-                    for (phys, chunk_len) in slices {
-                        if self.disk.write(phys, &src[pos..pos + chunk_len]).is_err() {
-                            self.failed = true;
-                            break;
-                        }
-                        pos += chunk_len;
-                    }
-                }
-                !self.failed
-            }
+    // explicit `VIRTIO_BLK_T_FLUSH` barriers (`flush()`) and after the close (`Closing`).
+    pub fn write(&mut self, offset: u64, mut src: &[u8]) -> bool {
+        let Some(ranges) = self.ranges(offset, src.len()) else {
+            return false;
+        };
+        for (at, len) in ranges {
+            let (part, rest) = src.split_at(len);
+            src = rest;
+            self.failed = self.failed || self.disk.write(at, part).is_err();
         }
+        !self.failed
     }
 
     pub fn flush(&mut self) -> bool {
-        if self.failed {
-            return false;
-        }
-        if self.disk.flush().is_err() {
-            self.failed = true;
-        }
+        self.failed = self.failed || self.disk.flush().is_err();
         !self.failed
+    }
+
+    /// Starts a request of a guest. A volume with a lost write accepts no other write.
+    pub fn start(&mut self, request: Request) -> Option<nvme::Job> {
+        match request {
+            Request::Read(offset, len) => Some(nvme::Job::read(self.disk, self.ranges(offset, len)?)),
+            _ if self.failed => None,
+            Request::Write(offset, src) => {
+                let ranges = self.ranges(offset, src.len())?;
+                self.writing = true;
+                Some(nvme::Job::write(self.disk, ranges, src))
+            }
+            Request::Flush => Some(nvme::Job::flush(self.disk)),
+        }
+    }
+
+    /// Takes the disk back at the end of the request. `lost` means a failed write or flush.
+    pub fn finish(&mut self, disk: nvme::OpenDisk, lost: bool) {
+        self.disk = disk;
+        self.writing = false;
+        self.failed |= lost;
     }
 
     pub fn failed(&self) -> bool {
@@ -353,12 +430,14 @@ impl Volume {
     }
 }
 
+/// The desktop core closes a volume. It never waits for the disk here.
 impl Drop for Volume {
     fn drop(&mut self) {
-        let _ = self.flush();
-        WRITERS.lock().release_backing(&self.backing);
-        if let Some((disk, start, claim_len)) = self.legacy_claim.take() {
-            crate::storage_bridge::release_legacy_range(disk, start, claim_len);
+        if (self.writing || self.disk.needs_flush())
+            && let Some(grant) = self.grant.take()
+        {
+            let flush = nvme::Job::flush(self.disk);
+            CLOSING.lock().push(Closing { grant, flush });
         }
     }
 }

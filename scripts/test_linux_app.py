@@ -51,16 +51,32 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     def live():
         return live_bytes(desktop)
 
+    # The places in this test belong to a guest picture of 1120x700 at (264, 145).
+    view_x, view_y, view_h = 264, 145, 700
+
+    def locate():
+        """Ask the desktop where the front guest picture is now."""
+        nonlocal view_x, view_y, view_h
+        found = desktop.controls(tag="guest:view")
+        assert found, "no guest picture on the desktop"
+        view_x, view_y, view_h = (round(found[0][key]) for key in ("x", "y", "h"))
+
+    def place(x, y):
+        """Convert a place of this test to a place on the screen."""
+        locate()
+        return x - 264 + view_x, y - 145 + view_y
+
+    def area(bmp, x, y, w, h):
+        return region(bmp, x - 264 + view_x, y - 145 + view_y, w, h)
+
     def view_row(y):
         # A second session or window adds a tab strip above the guest view.
         # The desktop then scales the 700 guest rows into the remaining height.
-        # Convert a screen row of the full view.
-        rows = state()["viewport"][1]
-        return 845 - rows + round((y - 145) * rows / 700)
+        return view_y + round((y - 145) * view_h / 700)
 
     def view(bmp, x, y, w, h):
-        top = view_row(y)
-        return region(bmp, x, top, w, view_row(y + h) - top)
+        first = view_row(y)
+        return region(bmp, x - 264 + view_x, first, w, view_row(y + h) - first)
 
     def display(bmp, y=216):
         return view(bmp, 1015, y, 56, 22)
@@ -110,6 +126,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         while time.monotonic() < deadline:
             assert state()["active"]
             bmp = desktop.screen(label)
+            locate()
             if predicate(bmp):
                 return bmp
         raise AssertionError(label)
@@ -121,7 +138,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
 
         def stopped(bmp):
             nonlocal last
-            page = region(bmp, 275, 252, 1000, 525)
+            page = area(bmp, 275, 252, 1000, 525)
             matched = predicate(bmp) and page == last
             last = page
             return matched
@@ -129,7 +146,8 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         return wait_for(label, stopped)
 
     def wheel(delta):
-        desktop.post("/input", dict(type="mouse", action="wheel", x=845, y=593, delta=delta))
+        x, y = place(845, 593)
+        desktop.post("/input", dict(type="mouse", action="wheel", x=x, y=y, delta=delta))
 
     def close(surface, survivor=None):
         status = state()
@@ -185,7 +203,8 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         code, _ = client.post_json("/desktop", dict(action="focus", app="guest", surface_id=second + 1000))
         assert code == 409 and state()["surface_id"] == second
         initial = wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
-        desktop.click((789, view_row(531)))
+        locate()
+        desktop.click((789 - 264 + view_x, view_row(531)))
         desktop.post("/input", dict(type="text", text="77"))
         blank = digits(initial)
         filled = wait_for("digits", lambda b: digits(b) != blank)
@@ -303,14 +322,14 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         assert state()["web"] is None
         # Wine 11 opens its Applications tab with a large white list box.
         def pane(bmp):
-            return region(bmp, 306, 320, 302, 155)
+            return area(bmp, 306, 320, 302, 155)
 
         # The Graphics tab adds a black font sample where the list was empty.
         def sample(bmp):
-            return region(bmp, 305, 414, 280, 26).count(b"\x00\x00\x00")
+            return area(bmp, 305, 414, 280, 26).count(b"\x00\x00\x00")
 
         wait_for("wine", lambda b: pane(b).count(b"\xff\xff\xff") > 33000 and sample(b) < 50)
-        desktop.click((480, 207))
+        desktop.click(place(480, 207))
         wait_for("graphics", lambda b: sample(b) > 300)
         assert state()["input_frames"] > 0
         close(third)
@@ -343,7 +362,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     if web:
         # A DNS response or a browser error page cannot satisfy this check.
         def chromium(bmp):
-            header = region(bmp, 268, 232, 400, 60)
+            header = area(bmp, 268, 232, 400, 60)
             return header.count(bytes.fromhex("cc6600")) > 1200 and header.count(bytes.fromhex("f7f7f7")) > 12000
 
         wait_for("chromium", chromium)
@@ -351,7 +370,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         # The heading stays in view on this short page. Track the leading
         # edge of the scrollbar thumb below the up arrow.
         def thumb(bmp):
-            line = region(bmp, 1374, 248, 1, 300)
+            line = area(bmp, 1374, 248, 1, 300)
             return next((i for i in range(300) if max(line[3*i:3*i+3]) < 170), None)
 
         top = thumb(wait_for("scrollbar", lambda b: thumb(b) is not None))
@@ -376,14 +395,14 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         desktop.post("/input", dict(type="key", code="Enter"))
         # Wait for the bold Graphics Feature Status heading.
         def ready(bmp):
-            heading = region(bmp, 280, 298, 230, 22)
+            heading = area(bmp, 280, 298, 230, 22)
             # The skeleton displays the same heading before filling in the
             # feature list. Require the left column of bullet markers too.
-            rows = [region(bmp, 303, 326 + i*19, 9, 7) for i in range(12)]
+            rows = [area(bmp, 303, 326 + i*19, 9, 7) for i in range(12)]
             # The live font can render each bullet as a 2x2 core. Require
             # adjacent text on every row as well as the bullet itself.
             return heading.count(bytes(3)) > 600 and all(
-                row.count(bytes(3)) >= 4 and region(bmp, 318, 321 + i*19, 365, 16).count(bytes(3)) >= 16
+                row.count(bytes(3)) >= 4 and area(bmp, 318, 321 + i*19, 365, 16).count(bytes(3)) >= 16
                 for i, row in enumerate(rows))
 
         wait_for("chrome-gpu", ready)
@@ -435,11 +454,11 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     settled("scrolled", lambda b: b.count(green) > 50000)
     desktop.post("/input", dict(type="key", code="Home"))
     wait_for("top", lambda b: b.count(blue) > 120000)
-    desktop.click((632, 207))
+    desktop.click(place(632, 207))
     desktop.post("/input", dict(type="text", text="cranos"))
     # Check both the white edit field and the dark glyphs in its first 54 pixels.
     def typed(bmp):
-        field = region(bmp, 432, 195, 54, 24)
+        field = area(bmp, 432, 195, 54, 24)
         ink = sum(max(field[i:i+3]) < 130 for i in range(0, len(field), 3))
         return field.count(b"\xff\xff\xff") > 900 and ink > 90
 
@@ -453,7 +472,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     code, _ = client.post_json("/desktop", dict(action="close", app="guest", surface_id=first))
     assert code == 409 and state()["surface_id"] == second
     initial = wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
-    desktop.click((789, 531))
+    desktop.click(place(789, 531))
     desktop.post("/input", dict(type="text", text="77"))
     wait_for("digits", lambda b: digits(b) != digits(initial))
     close(second)

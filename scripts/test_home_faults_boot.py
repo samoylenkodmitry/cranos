@@ -195,6 +195,10 @@ class Test:
         self.wait(f"{state} storage service", 60, lambda: self.get("/storage/service")["state"] == state)
 
 
+class NotTested(Exception):
+    """The state for the fault did not come up. The run says nothing about the system."""
+
+
 def own(test):
     test.start()
     test.wait("write without a flush", 60, lambda: len(test.home.cache) * SECTOR >= MIB)
@@ -212,7 +216,8 @@ def own(test):
     except HTTPError as error:
         assert error.code == 400, error
     print(f"  disk: {lost // 1024} KiB without a flush are lost", flush=True)
-    assert lost >= MIB, "the guest sent a flush before the fault"
+    if lost < MIB:
+        raise NotTested("a flush came before the fault")
     test.recovered()
     line = "'Files' failed: Linux home write failed"
     test.wait("error in the guest", 20, lambda: line in test.log.read_text(errors="replace"))
@@ -317,6 +322,13 @@ if __name__ == "__main__":
     args.capture.mkdir(parents=True, exist_ok=True)
     for case in args.case or CASES:
         print("case", case, flush=True)
-        with tempfile.TemporaryDirectory(prefix="cranos-home-") as directory:
-            run(case, args, Path(directory))
+        for again in reversed(range(4)):
+            try:
+                with tempfile.TemporaryDirectory(prefix="cranos-home-") as directory:
+                    run(case, args, Path(directory))
+                break
+            except NotTested as reason:
+                print("  not tested:", reason, flush=True)
+                if not again:
+                    raise
         print("PASS", case, flush=True)

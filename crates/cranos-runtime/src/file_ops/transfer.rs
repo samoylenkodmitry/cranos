@@ -88,14 +88,16 @@ impl<S: Storage> Disk<'_, S> {
             Way::Copy if self.0.volumes().iter().any(|volume| volume.name == first.place.vol() && volume.mounted) => Survey::default(),
             Way::Copy => return Err("CranOS can copy only from a disk that the file service reads.".into()),
         };
-        let (here, bytes) = self.check_transfer(survey, &source, job).await.map_err(|fault| fault.text(job.to.name()))?;
+        // The window has its own names for the disks.
+        let folder = if job.to.is_root() { "The disk" } else { job.to.name() };
+        let (here, bytes) = self.check_transfer(survey, &source, job).await.map_err(|fault| fault.text(folder))?;
         let windows = survey.windows_names();
         let taken = |item: &Seen| job.taken(&here, windows, item);
         let asks: Vec<String> = job.items.iter().filter(|item| taken(item).is_some()).map(|item| item.place.name().into()).collect();
         if job.clash.is_none() && !asks.is_empty() {
             let message = match asks.as_slice() {
-                [name] => format!("{} has an item with the name {name} already", job.to.name()),
-                names => format!("{} has items with {} of these names already", job.to.name(), names.len()),
+                [name] => format!("{} has an item with the name {name} already", folder),
+                names => format!("{} has items with {} of these names already", folder, names.len()),
             };
             return Ok(Done { message, places: Vec::new(), asks });
         }
@@ -119,7 +121,10 @@ impl<S: Storage> Disk<'_, S> {
             }
         }
         let done = if job.way == Way::Copy { "Copied" } else { "Moved" };
-        let mut message = format!("{done} {} to {}", trash::items_text(places.len()), job.to.name());
+        let mut message = format!("{done} {}", trash::items_text(places.len()));
+        if !job.to.is_root() {
+            message.push_str(&format!(" to {folder}"));
+        }
         if skipped > 0 {
             message.push_str(&format!(". Left out {}", trash::items_text(skipped)));
         }

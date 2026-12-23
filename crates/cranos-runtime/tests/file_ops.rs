@@ -1318,6 +1318,11 @@ fn a_transfer_says_why_it_cannot_start() {
     assert_eq!(inside(&secret.tree(), "/vol1"), []);
     let done = run(Way::Copy, "/vol0/links", "/ntfs0/new", None).unwrap();
     assert_eq!(done.message, "Copied 1 item to new. This disk cannot hold links, so 1 of them stayed behind");
+    // The window has its own names for the disks, so a message has none.
+    let done = fake.run(transfer(&fake, Way::Copy, &["/vol0/a/x"], "/vol1", None)).unwrap();
+    assert_eq!(done.message, "Copied 1 item");
+    let done = fake.run(transfer(&fake, Way::Copy, &["/vol0/a/x"], "/vol1", None)).unwrap();
+    assert_eq!(done.message, "The disk has an item with the name x already");
     fake.state.lock().unwrap().free = Some(3);
     assert_eq!(run(Way::Copy, "/vol0/a", "/vol0/new", None).unwrap_err(), "The disk has too little space. It needs 1 MB more.");
     // An item that stays behind needs no space.

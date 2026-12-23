@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 
 use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
-    AgentCliOptions, DEFAULT_AGENT_ADDR, DEFAULT_EVENT_BATCH_LIMIT, EV_BUTTON, EV_FOCUS, EV_KEY,
-    EV_MOTION, FrameEncoding, GuestSessionState, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD,
-    MSG_SESSION_STATE, MSG_WIN_FRAME, MSG_WIN_META, OutboundTxQueue, QueuedWinEvent,
-    WIN_FRAME_HEADER_BYTES, WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL,
+    AgentCliOptions, CAP_FRAME_REQUEST, DEFAULT_AGENT_ADDR, DEFAULT_EVENT_BATCH_LIMIT, EV_BUTTON,
+    EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, FIRST_PROOF_AGENT_CAPS, FrameEncoding,
+    GuestSessionState, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, MSG_HEARTBEAT_ACK,
+    MSG_SESSION_STATE, MSG_WIN_FRAME, MSG_WIN_FRAME_V2, MSG_WIN_META, OutboundTxQueue,
+    QueuedWinEvent, REQUEST_SHIFT, ResizeAckTracker, WIN_FRAME_HEADER_BYTES,
+    WIN_FRAME_PREFIX_BYTES, WIN_FRAME_V2_HEADER_BYTES, WIN32_MOUSEEVENTF_HWHEEL,
     WIN32_MOUSEEVENTF_WHEEL, WinEventQueue, WindowContinuityProof, WindowMetaV2,
-    append_bounded_log, downsample_bgra_box2x2, encode_changed_frame, encode_rle_bgra,
-    encode_session_state, encode_win_frame, encode_win_frame_header, encode_win_meta, fnv1a_64,
-    hash_bgra_frame, is_modifier_evdev_key, map_motion_to_window_offset, parse_cli_args,
-    select_wire_frame, should_refocus_before_key, translate_wheel_event,
+    append_bounded_log, downsample_bgra_box2x2, encode_changed_frame, encode_heartbeat_ack,
+    encode_rle_bgra, encode_session_state, encode_win_frame, encode_win_frame_header,
+    encode_win_frame_header_for_caps, encode_win_frame_v2, encode_win_frame_v2_header,
+    encode_win_meta, fnv1a_64, hash_bgra_frame, is_modifier_evdev_key, map_motion_to_window_offset,
+    parse_cli_args, select_wire_frame, should_refocus_before_key, translate_wheel_event,
 };
 
 #[test]
@@ -326,6 +329,7 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
         b: u32::from(down),
         local_win_id: win,
         host_token: tok,
+        state_flags: 0,
     };
 
     // Simulate the full 108-event wire burst for "HELLO FROM CRANOS WIN11 AGENT!" where each
@@ -447,6 +451,7 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
         b: 20,
         local_win_id: 1,
         host_token: 77,
+        state_flags: 0,
     });
     q.push(QueuedWinEvent {
         kind: EV_MOTION,
@@ -454,6 +459,7 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
         b: 25,
         local_win_id: 1,
         host_token: 77,
+        state_flags: 0,
     });
     q.push(QueuedWinEvent {
         kind: EV_BUTTON,
@@ -461,6 +467,7 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
         b: 1,
         local_win_id: 1,
         host_token: 77,
+        state_flags: 0,
     });
     q.push(key_ev(1, 77, 42, false));
     q.push(key_ev(2, 88, 42, true));
@@ -470,6 +477,7 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
         b: 0,
         local_win_id: 2,
         host_token: 88,
+        state_flags: 0,
     });
     let b_mouse = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
     assert_eq!(b_mouse.len(), 2); // coalesced motion + button before first key
@@ -917,6 +925,7 @@ fn modifier_release_dwell_is_anchored_to_last_dispatch_flushes_on_target_change_
         b: u32::from(down),
         local_win_id: win,
         host_token: tok,
+        state_flags: 0,
     };
     let dispatch_ok = |q: &mut WinEventQueue, batch: &[QueuedWinEvent], completed_at: Instant| {
         for ev in batch {
@@ -1057,6 +1066,7 @@ fn modifier_release_dwell_is_anchored_to_last_dispatch_flushes_on_target_change_
         b: 1,
         local_win_id: 2,
         host_token: 20,
+        state_flags: 0,
     });
     let flush = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(8), dwell);
     assert_eq!(flush.len(), 1);
@@ -1144,4 +1154,263 @@ fn fast_pixel_hash_detects_single_byte_changes_equal_area_resizes_and_rle_early_
     let (nw, nh, nenc, ndata) = select_wire_frame(64, 32, &noisy).unwrap();
     assert_eq!((nw, nh, nenc), (64, 32, FrameEncoding::RawBgra));
     assert_eq!(ndata, noisy);
+}
+
+#[test]
+fn win_event_queue_preserves_state_flags_and_coalesces_resizes_across_events() {
+    let mut q = WinEventQueue::new();
+    q.push(QueuedWinEvent {
+        kind: EV_RESIZE,
+        a: 500,
+        b: 400,
+        local_win_id: 1,
+        host_token: 10,
+        state_flags: 1 | (5u64 << REQUEST_SHIFT),
+    });
+    q.push(QueuedWinEvent {
+        kind: EV_FOCUS,
+        a: 1,
+        b: 0,
+        local_win_id: 1,
+        host_token: 10,
+        state_flags: 1,
+    });
+    q.push(QueuedWinEvent {
+        kind: EV_RESIZE,
+        a: 700,
+        b: 500,
+        local_win_id: 2,
+        host_token: 20,
+        state_flags: 1 | (6u64 << REQUEST_SHIFT),
+    });
+    // Newer resize for window 1 replaces window 1's older resize across intervening events,
+    // without disturbing window 2's resize.
+    q.push(QueuedWinEvent {
+        kind: EV_RESIZE,
+        a: 640,
+        b: 480,
+        local_win_id: 1,
+        host_token: 10,
+        state_flags: 1 | (7u64 << REQUEST_SHIFT),
+    });
+
+    let batch = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch[0].kind, EV_FOCUS);
+    assert_eq!(
+        (batch[1].kind, batch[1].local_win_id, batch[1].a, batch[1].b, batch[1].resize_request()),
+        (EV_RESIZE, 2, 700, 500, 6)
+    );
+    assert_eq!(
+        (batch[2].kind, batch[2].local_win_id, batch[2].a, batch[2].b, batch[2].resize_request()),
+        (EV_RESIZE, 1, 640, 480, 7)
+    );
+
+    // Numberless focus-correction resize arriving behind an unpopped numbered resize keeps the
+    // non-zero request number intact.
+    q.push(QueuedWinEvent {
+        kind: EV_RESIZE,
+        a: 640,
+        b: 480,
+        local_win_id: 1,
+        host_token: 10,
+        state_flags: 1 | (9u64 << REQUEST_SHIFT),
+    });
+    q.push(QueuedWinEvent {
+        kind: EV_RESIZE,
+        a: 320,
+        b: 260,
+        local_win_id: 1,
+        host_token: 10,
+        state_flags: 1,
+    });
+    let batch2 = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(batch2.len(), 1);
+    assert_eq!((batch2[0].a, batch2[0].b, batch2[0].resize_request()), (320, 260, 9));
+}
+
+#[test]
+fn resize_ack_tracker_isolates_inflight_captures_idle_siblings_and_tx_backpressure() {
+    // 1. Header capability dispatch: new host gets 44-byte MSG_WIN_FRAME_V2 with request at 32..36;
+    //    old host lacking CAP_FRAME_REQUEST gets legacy 40-byte MSG_WIN_FRAME.
+    let v2_hdr = encode_win_frame_v2_header(1, 0xAA, 5, 16, 16, FrameEncoding::RleBgra, 11, 20);
+    let v2_full = encode_win_frame_v2(1, 0xAA, 5, 16, 16, FrameEncoding::RleBgra, 11, &[7u8; 20]);
+    assert_eq!(&v2_full[..WIN_FRAME_V2_HEADER_BYTES], &v2_hdr);
+    let cap_v2 = encode_win_frame_header_for_caps(
+        1,
+        0xAA,
+        5,
+        16,
+        16,
+        FrameEncoding::RleBgra,
+        11,
+        FIRST_PROOF_AGENT_CAPS,
+        20,
+    );
+    assert_eq!(cap_v2.as_slice(), &v2_hdr);
+    let cap_v1 = encode_win_frame_header_for_caps(
+        1,
+        0xAA,
+        5,
+        16,
+        16,
+        FrameEncoding::RleBgra,
+        11,
+        FIRST_PROOF_AGENT_CAPS & !CAP_FRAME_REQUEST,
+        20,
+    );
+    assert_eq!(cap_v1.len(), WIN_FRAME_HEADER_BYTES);
+    assert_eq!(u16::from_le_bytes([cap_v1.as_slice()[0], cap_v1.as_slice()[1]]), MSG_WIN_FRAME);
+
+    // 2. Older in-flight capture job started BEFORE EV_RESIZE #7 MUST keep request=0 and MUST NOT
+    //    satisfy needs_ack(); once it finishes, post-resize capture forces ONE unchanged reply.
+    let pool: CapturePool<u64, (u32, cranos_win_agent::proto::EncodedFrame)> = CapturePool::new(2);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let px_same = [0x44u8, 0x55, 0x66, 0xFF].repeat(16 * 16);
+    let initial = encode_changed_frame(16, 16, &px_same, None).unwrap();
+    let initial_sig = Some(initial.signature());
+    let mut win1_tracker = ResizeAckTracker::new();
+    let sib_sig = initial_sig;
+    let sib_tracker = ResizeAckTracker::new();
+
+    // Start pre-resize capture job J1 (snapshotting applied_request = 0) with slightly changed pixel.
+    let mut px_pre = px_same.clone();
+    px_pre[0] ^= 1;
+    let j1_req = win1_tracker.applied_request();
+    assert_eq!(j1_req, 0);
+    let g_c = Arc::clone(&gate);
+    let s_c = Arc::clone(&started);
+    assert!(pool.try_submit(0x1001, 2, move || {
+        {
+            let (l, cv) = &*s_c;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (l, cv) = &*g_c;
+        let mut go = l.lock().unwrap();
+        while !*go {
+            go = cv.wait(go).unwrap();
+        }
+        encode_changed_frame(16, 16, &px_pre, initial_sig).map(|f| (j1_req, f))
+    }));
+    {
+        let (l, cv) = &*started;
+        let mut st = l.lock().unwrap();
+        while !*st {
+            st = cv.wait(st).unwrap();
+        }
+    }
+
+    // While J1 is still running PrintWindow, EV_RESIZE #7 is applied!
+    win1_tracker.record_applied_state_flags(7u64 << REQUEST_SHIFT);
+    assert!(win1_tracker.needs_ack());
+    assert!(!win1_tracker.should_force_send(0));
+    assert!(win1_tracker.should_force_send(7));
+
+    // Release J1 and drain it: carries old request=0 and leaves needs_ack() == true!
+    {
+        let (l, cv) = &*gate;
+        *l.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    while pool.is_in_flight(0x1001) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let done1 = pool.drain_completed();
+    assert_eq!(done1.len(), 1);
+    let (_, _, (comp1_req, comp1_frame)) = done1.into_iter().next().unwrap();
+    assert_eq!(comp1_req, 0);
+    win1_tracker.record_enqueued(comp1_req);
+    assert!(win1_tracker.needs_ack(), "older in-flight job must not ack newer resize #7");
+    let win1_sig = Some(comp1_frame.signature());
+
+    // Now post-resize capture J2 submits with prev_sig = None and snapshotted request = 7, even
+    // though the dialog refused resize and stayed at identical pixels (`px_pre` == `win1_sig`)!
+    let mut px_refused = px_same.clone();
+    px_refused[0] ^= 1;
+    let j2_req = win1_tracker.applied_request();
+    assert_eq!(j2_req, 7);
+    let j2_prev = if win1_tracker.needs_ack() { None } else { win1_sig };
+    assert!(pool.try_submit(0x1001, 3, move || {
+        encode_changed_frame(16, 16, &px_refused, j2_prev).map(|f| (j2_req, f))
+    }));
+    // Idle sibling window submits with its existing last_frame_sig and produces ZERO frames!
+    let sib_prev = if sib_tracker.needs_ack() { None } else { sib_sig };
+    let px_sib = px_same.clone();
+    assert!(pool.try_submit(0x2002, 2, move || {
+        encode_changed_frame(16, 16, &px_sib, sib_prev).map(|f| (0, f))
+    }));
+    while pool.is_in_flight(0x1001) || pool.is_in_flight(0x2002) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let done2 = pool.drain_completed();
+    assert_eq!(done2.len(), 1, "idle sibling must produce zero frames");
+    let (hwnd2, _, (comp2_req, comp2_frame)) = done2.into_iter().next().unwrap();
+    assert_eq!((hwnd2, comp2_req), (0x1001, 7));
+    assert_eq!(Some(comp2_frame.signature()), win1_sig, "refused resize had identical pixels");
+    assert!(win1_tracker.should_force_send(comp2_req));
+
+    // 3. TX cap backpressure rejection leaves needs_ack() == true until accepted.
+    let mut tiny_tx = OutboundTxQueue::with_max_frame_bytes(10);
+    let hdr2 = encode_win_frame_header_for_caps(
+        1,
+        0xAA,
+        3,
+        comp2_frame.wire_width,
+        comp2_frame.wire_height,
+        comp2_frame.encoding,
+        comp2_req,
+        FIRST_PROOF_AGENT_CAPS,
+        comp2_frame.data.len(),
+    );
+    assert!(!tiny_tx.enqueue_win_frame(1, hdr2, comp2_frame.data.clone()));
+    assert!(win1_tracker.needs_ack(), "TX cap rejection must keep needs_ack armed");
+
+    // 4. 1 byte of TX backpressure on a preceding frame keeps forced reply queued; replacement
+    //    changed frame MUST still carry request = 7 when inspected at receiver!
+    let mut tx = OutboundTxQueue::new();
+    tx.push_control(encode_heartbeat_ack(1234));
+    let mut w = ChunkedWriter::new(1, 1);
+    assert_eq!(tx.flush_nonblocking(&mut w, 4096).unwrap(), 1);
+    assert!(tx.enqueue_win_frame(1, hdr2, comp2_frame.data));
+    win1_tracker.record_enqueued(comp2_req);
+    assert!(!win1_tracker.needs_ack());
+
+    // Subsequent changed frame captured while applied_request is still 7 replaces queued forced
+    // reply in place before its first byte leaves.
+    let mut px_next = px_same;
+    px_next[4] ^= 0xFF;
+    let next_frame = encode_changed_frame(16, 16, &px_next, win1_sig).unwrap();
+    let next_req = win1_tracker.applied_request();
+    assert_eq!(next_req, 7);
+    let hdr3 = encode_win_frame_header_for_caps(
+        1,
+        0xAA,
+        4,
+        next_frame.wire_width,
+        next_frame.wire_height,
+        next_frame.encoding,
+        next_req,
+        FIRST_PROOF_AGENT_CAPS,
+        next_frame.data.len(),
+    );
+    assert!(tx.enqueue_win_frame(1, hdr3, next_frame.data));
+    w.chunk_limit = 4096;
+    w.would_block_after = 64;
+    w.reset_burst();
+    tx.flush_nonblocking(&mut w, 65536).unwrap();
+    let parsed = parse_agent_wire_frames(&w.out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, MSG_HEARTBEAT_ACK);
+    assert_eq!(parsed[1].0, MSG_WIN_FRAME_V2);
+    assert_eq!(u64::from_le_bytes(parsed[1].1[16..24].try_into().unwrap()), 4);
+    assert_eq!(u32::from_le_bytes(parsed[1].1[32..36].try_into().unwrap()), 7);
+
+    // 5. Session lock / reconnect reset clears both applied and acked so the host retiring open
+    //    resizes on SessionState(Locked) and surviving WinMapped stays symmetric with the helper.
+    win1_tracker.reset();
+    assert!(!win1_tracker.needs_ack());
+    assert_eq!(win1_tracker.applied_request(), 0);
+    pool.shutdown();
 }

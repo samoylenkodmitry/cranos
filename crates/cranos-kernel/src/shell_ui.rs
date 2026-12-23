@@ -1090,7 +1090,7 @@ const CLIPBOARD_ROW_H: f32 = 46.0;
 /// Question before a restart. No key confirms it.
 #[composable(no_skip)]
 fn RestartDialog(shared: &Shared, screen: Size) {
-    let (width, height) = (300.0, 178.0);
+    let (width, height) = (260.0, 156.0);
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
         y: libm::roundf((screen.height - height) * 0.38),
@@ -1116,7 +1116,7 @@ fn RestartDialog(shared: &Shared, screen: Size) {
                 );
                 let shared = Rc::clone(&shared);
                 Row(
-                    Modifier::empty().padding_symmetric(0.0, space::S),
+                    Modifier::empty().padding_each(0.0, space::S, 0.0, 0.0),
                     RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
                     move || {
                         let cancel = change(&shared, |_| {});

@@ -185,12 +185,13 @@ class Links:
     def kept(self, program):
         return any(program in s["name"] for s in self.d.get("/vm/snapshots")["snapshots"])
 
-    def close(self, program, host):
-        """Close the container of a program with its menu."""
-        self.focus(host)
-        self.d.press(tag="bar:container")
-        self.d.press(tag="menu:close-container")
+    def keep(self, program, name, host):
+        """End a program and keep its memory."""
+        surface = self.of(program)[host]["session_surface"]
+        reply = self.d.post("/vm/snapshot/app", {"surface_id": surface, "exit": True})
+        assert reply["ok"], reply
         self.wait(f"the end of {program}", lambda: not self.of(program))
+        self.wait(f"kept memory of {program}", lambda: self.kept(name))
 
     def leave(self, program, host):
         """End a program with the key Q. Return the lines that it wrote."""
@@ -204,8 +205,7 @@ class Links:
 def kept_memory(run, letters, old):
     """A closed program comes back from its kept memory and has to open a file."""
     d = run.d
-    run.close("Letters", list(letters)[0])
-    run.wait("kept memory of Letters", lambda: run.kept("desktop/letters"))
+    run.keep("Letters", "desktop/letters", list(letters)[0])
     run.open_file("desktop/letters")
     # Its two windows are back. The file has one more.
     letters = run.shows("Letters", 3)
@@ -213,16 +213,14 @@ def kept_memory(run, letters, old):
     print("PASS a program from kept memory opened a file", flush=True)
 
     # The older image has no handler for one more file. The person must read that.
-    run.close("Older reader", list(old)[0])
-    run.wait("kept memory of the older image", lambda: run.kept("older/webview"))
+    run.keep("Older reader", "older/webview", list(old)[0])
     run.open_file("older/webview")
     old = run.shows("Older reader", 1)
     shown = run.wait("the message", lambda: d.controls(window="__toast"), 30)
     text = " ".join(c["label"] for c in shown)
     assert "Older reader came back as you left it and cannot open note.txt" in text, shown
     d.screen("kept-older-image")
-    run.close("Older reader", list(old)[0])
-    run.wait("kept memory again", lambda: run.kept("older/webview"))
+    run.keep("Older reader", "older/webview", list(old)[0])
     d.client.delete("/vm/snapshots")
     assert not run.kept("older/webview")
     run.open_file("older/webview")
@@ -368,9 +366,12 @@ def main():
                             others={"cranos/older.img": old, "cranos/vmlinuz-cranos-app": args.app_kernel,
                                     "home/s/note.txt": note})
         exercise = old_desktop if args.old_desktop else current
-        probe(tmp, esp, model_disk=disk, memory_mib=8192, cpus=4,
-              exercise=lambda port: exercise(Links(CranosClient("127.0.0.1", port), tmp / "serial.log",
-                                                   args.capture)))
+        try:
+            probe(tmp, esp, model_disk=disk, memory_mib=8192, cpus=4,
+                  exercise=lambda port: exercise(Links(CranosClient("127.0.0.1", port), tmp / "serial.log",
+                                                       args.capture)))
+        finally:
+            shutil.copyfile(tmp / "serial.log", args.capture / "serial.log")
 
 
 if __name__ == "__main__":

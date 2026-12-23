@@ -5505,16 +5505,13 @@ fn kernel_main(
                             let storage = system_config::discover_storage_snapshot();
                             let mut s = shared.borrow_mut();
                             s.storage_snapshot = storage;
-                            s.desktop.show_toast(
-                                String::from("System configuration saved to ESP"),
-                                cpu::now_nanos(),
-                            );
+                            // The control shows the new value. Only a failure needs a message.
                             s.notify();
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
                             s.desktop
-                                .show_toast(format!("Config save failed: {err}"), cpu::now_nanos());
+                                .show_toast(format!("The setting was not saved: {err}"), cpu::now_nanos());
                             s.notify();
                         }
                     }
@@ -5597,7 +5594,7 @@ fn kernel_main(
                                     s.desktop.active_input = desktop::InputTarget::None;
                                 }
                                 s.desktop.show_toast(
-                                    format!("Saved container '{}' to LINUX.CFG", draft.label),
+                                    format!("Saved the container {}", draft.label),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();
@@ -5605,7 +5602,7 @@ fn kernel_main(
                             Err(err) => {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.show_toast(
-                                    format!("Container save failed: {err}"),
+                                    format!("The container was not saved: {err}"),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();

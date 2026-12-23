@@ -437,6 +437,15 @@ def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> Non
     raise AssertionError(f"base:{image} did not become ready:\n{log.read_text(errors='replace')[off:]}")
 
 
+def zygote_ready_marker(group: str, image: str) -> str:
+    return f"[zygote] group='{group}' image='{image}' ready ("
+
+
+def assert_not_zygote_ready(delta: str, group: str, image: str) -> None:
+    marker = zygote_ready_marker(group, image)
+    assert marker not in delta, f"{group} already reached ready before cancel ({marker}):\n{delta}"
+
+
 def wait_fork_us(
     log: Path,
     off: int,
@@ -541,7 +550,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_a})
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_a_us, delta_a = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
-    assert "[zygote] group='group_a'" in delta_a, delta_a
+    assert zygote_ready_marker("group_a", "btst") in delta_a, delta_a
     snaps_after_a = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_a), f"zygote must not save app snap: {snaps_after_a}"
 
@@ -568,7 +577,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_b})
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_b_us, delta_b = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
-    assert "[zygote] group='group_b'" in delta_b, delta_b
+    assert zygote_ready_marker("group_b", "btst") in delta_b, delta_b
     snaps_after_b = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_b), f"zygote must not save app snap: {snaps_after_b}"
     print(
@@ -687,9 +696,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
         time.sleep(0.005)
     assert saw_restore, f"never observed base:btst restore marker before cancel:\n{log.read_text(errors='replace')[off_cancel:]}"
     delta_pre = log.read_text(errors="replace")[off_cancel:]
-    assert "[zygote] group='group_c' ready" not in delta_pre, (
-        f"group_c already reached ready before cancel:\n{delta_pre}"
-    )
+    assert_not_zygote_ready(delta_pre, "group_c", "btst")
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_cancel})
     wait_app_released(d, baseline, drop_snapshots=False)
     # Prove the cancelled run left no stale report that could satisfy the retry.
@@ -709,7 +716,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_c})
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_c_us, delta_c = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
-    assert "[zygote] group='group_c'" in delta_c, delta_c
+    assert zygote_ready_marker("group_c", "btst") in delta_c, delta_c
     print(
         f"PASS [5/6] mid-restore cancel + clean retry from base:btst: "
         f"fork={fork_c_us}us pres={gc_pres_ms:.1f}ms vis={gc_vis_ms:.1f}ms max_rtt={rtt_c:.1f}ms",
@@ -759,7 +766,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1g})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta_v1g = log.read_text(errors="replace")[off:]
-    assert "[zygote] group='gv1'" in delta_v1g, delta_v1g
+    assert zygote_ready_marker("gv1", "btst_v1") in delta_v1g, delta_v1g
     assert "[vm-snapshot] forked 'base:btst_v1'" not in delta_v1g, f"v1 shared-group must fail closed:\n{delta_v1g}"
 
     print(

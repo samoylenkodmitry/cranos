@@ -3142,20 +3142,12 @@ fn kernel_main(
                             }
                             "tile" => {
                                 let mut s = shared.borrow_mut();
-                                let ws = s.desktop.active_ws as usize;
-                                s.desktop.layout = desktop::LayoutMode::Tiled;
-                                s.desktop.ws_layouts[ws] = desktop::LayoutMode::Tiled;
-                                s.desktop.snap_preview = None;
-                                s.desktop.close_popovers();
+                                s.desktop.set_layout(desktop::LayoutMode::Tiled);
                                 s.notify();
                             }
                             "float" => {
                                 let mut s = shared.borrow_mut();
-                                let ws = s.desktop.active_ws as usize;
-                                s.desktop.layout = desktop::LayoutMode::Floating;
-                                s.desktop.ws_layouts[ws] = desktop::LayoutMode::Floating;
-                                s.desktop.snap_preview = None;
-                                s.desktop.close_popovers();
+                                s.desktop.set_layout(desktop::LayoutMode::Floating);
                                 s.notify();
                             }
                             "snap" => {

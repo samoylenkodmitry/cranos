@@ -33,7 +33,16 @@ pub fn find_layouts() {
         kprintln!("[keyboard] a Linux system on the disk uses the layouts {}", ids(&layouts));
         *FOUND.lock() = layouts;
     }
-    apply();
+    if is_found() {
+        input::start_layouts(layouts(), true);
+    } else {
+        apply();
+    }
+}
+
+/// Starts with the list of the settings file.
+pub fn start() {
+    input::start_layouts(layouts(), false);
 }
 
 /// The list comes from a Linux system on the disk, because the person chose none.

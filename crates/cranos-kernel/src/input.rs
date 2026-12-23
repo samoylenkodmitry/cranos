@@ -339,6 +339,10 @@ pub fn push_key(usage: u8, down: bool) {
     }
 }
 
+pub fn start_layouts(layouts: Vec<Layout>, found: bool) {
+    with_queue(|queue| queue.keyboard.start(layouts, found));
+}
+
 pub fn set_layouts(layouts: Vec<Layout>) {
     with_queue(|queue| queue.keyboard.set_layouts(layouts));
 }

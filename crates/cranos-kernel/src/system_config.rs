@@ -155,7 +155,7 @@ pub fn restore() {
             vr_host::sync_from_system_config(&cfg.vr);
             crate::audio::sync_from_system_config(cfg.audio);
             cranos_shell::theme::set_look(cfg.look);
-            crate::keyboard::apply();
+            crate::keyboard::start();
         }
         Err(err) => {
             kprintln!(

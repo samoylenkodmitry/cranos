@@ -288,6 +288,15 @@ impl Keyboard {
         Self { layouts: Vec::new(), active: 0, caps: false, caps_held: false, dead: None, held: [None; 256] }
     }
 
+    /// Starts with a list. A list of the person starts with its first layout. Nobody chose a `found` list,
+    /// so it starts with its first layout that has Latin letters. A person who does not know about the
+    /// list can type a file name, an address and a password then.
+    pub fn start(&mut self, layouts: Vec<Layout>, found: bool) {
+        self.active = layouts.iter().position(|layout| !found || layout.is_latin()).unwrap_or(0);
+        self.layouts = layouts;
+        self.dead = None;
+    }
+
     /// Changes the list. The active layout stays when the new list has it.
     pub fn set_layouts(&mut self, layouts: Vec<Layout>) {
         let active = self.layout();

@@ -73,7 +73,7 @@ def build_client(build):
     client = build / "twins"
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
                     HERE / "guest_windows" / "twins.c", *sources, "-o", client,
-                    "-lwayland-client"], check=True)
+                    "-lwayland-client", "-lxkbcommon"], check=True)
     return client
 
 
@@ -472,9 +472,28 @@ def shared_guest(d):
     wait_until(lambda: list(names()) == ["Backup"] and running() == ["backup"], names)
     print("PASS two programs in one guest have an own icon each", flush=True)
 
+    def common_window():
+        return next(w for w in d.get("/desktop")["windows"] if w["app"] == "guest")
+
+    # A program with windows of its own starts between two programs of the common window. The close
+    # of the front one shows the other one.
+    group = d.get("/vm/window")["surface_id"]
+    twins = start_entry(d, 0)
+    wait_windows(d, "three own windows", lambda ws: len(ws) == 3)
+    start_entry(d, 5)
+    wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
+    dock.menu(names()["Alarm"])
+    dock.choose("item:quit")
+    wait_until(lambda: d.get("/vm/window")["surface_id"] == group and common_window()["open"],
+               lambda: (group, twins, d.get("/vm/window"), common_window()))
+    assert list(names()) == ["Backup"], names()
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": twins})
+    wait_until(lambda: surfaces(d.get("/vm/window")) == {group}, lambda: d.get("/vm/window"))
+    assert common_window()["open"], common_window()
+    print("PASS the common window shows the next program without own windows", flush=True)
+
     # A person closes both guests of the common window. Backup ignores the request to end, so its
     # guest needs four seconds. It stays away, also when the other guest has ended.
-    group = d.get("/vm/window")["surface_id"]
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
     for left, name in ((["Alarm"], "Backup"), ([], "Alarm")):
@@ -484,7 +503,7 @@ def shared_guest(d):
     seen, end = [], time.monotonic() + 20
     while sessions := surfaces(d.get("/vm/window")):
         seen += [sessions] if sessions not in seen else []
-        guest = next(w for w in d.get("/desktop")["windows"] if w["app"] == "guest")
+        guest = common_window()
         assert not guest["open"] and not names(), (sessions, guest, names())
         assert time.monotonic() < end, sessions
     assert seen[-1] == {group}, f"the guest of Backup {group} did not end last: {seen}"

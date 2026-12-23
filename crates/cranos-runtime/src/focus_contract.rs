@@ -592,15 +592,6 @@ impl KeyRecipientTracker {
     }
 }
 
-/// Returns the Linux key codes for one guest key release. The key comes first. The
-/// shift, ctrl and alt keys still held in the guest follow. A remote tap sends no
-/// separate modifier release, so an omitted code leaves that key down in the guest.
-pub fn release_chord(code: u32, held: &mut [bool; 3]) -> impl Iterator<Item = u32> + use<> {
-    let held = core::mem::take(held);
-    let modifiers = [42, 29, 56].into_iter().zip(held);
-    core::iter::once(code).chain(modifiers.filter_map(|(key, down)| down.then_some(key)))
-}
-
 /// Linux `input-event-codes.h` pointer button codes preserved through guest input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

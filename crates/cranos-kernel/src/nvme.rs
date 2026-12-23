@@ -20,7 +20,7 @@ mod job;
 mod queue;
 use controller::NvmeController;
 use cranos_runtime::nvme_recovery::{
-    BootPollState, Controller, Event, poll_boot_controllers,
+    BootPollState, Controller, Event, poll_boot_controllers, shutdown_controllers_concurrent,
 };
 pub use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
 pub use job::Job;
@@ -62,36 +62,20 @@ fn log((bus, dev, func): (u8, u8, u8), event: Event) {
 }
 
 /// Sends NVMe normal shutdown notification (`CC.SHN = 0b01`) to every active controller
-/// simultaneously, waits bounded for all to report `CSTS.SHST == 0b10`, and disables PCI
-/// bus-master DMA before reboot.
+/// simultaneously without heap allocation (safe on fault/reboot paths), waits bounded for
+/// all to report `CSTS.SHST == 0b10`, and disables PCI bus-master DMA before reboot.
 pub fn shutdown() {
     unsafe {
         let ctrls = &*(&raw const NVME_CTRLS);
-        let mut waiting = Vec::with_capacity(ctrls.len());
-        for c in ctrls {
-            let cc_addr = c.bar0 + 0x14;
-            let cc = rd32(cc_addr);
-            // A removed disk reads as all ones.
-            if (cc & 1) != 0 && cc != u32::MAX {
-                wr32(cc_addr, (cc & !(3 << 14)) | (1 << 14));
-                waiting.push(c.bar0 + 0x1C);
-            }
-        }
-        if !waiting.is_empty() {
-            let dl = cpu::now_nanos().saturating_add(250_000_000);
-            while !waiting.is_empty() && cpu::now_nanos() < dl {
-                waiting.retain(|&csts_addr| {
-                    let csts = rd32(csts_addr);
-                    csts != u32::MAX && ((csts >> 2) & 3) != 2
-                });
-                if !waiting.is_empty() {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-        for c in ctrls {
-            pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2);
-        }
+        shutdown_controllers_concurrent(
+            ctrls,
+            |c| rd32(c.bar0 + 0x14),
+            |c, val| wr32(c.bar0 + 0x14, val),
+            |c| rd32(c.bar0 + 0x1C),
+            |c| pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2),
+            cpu::now_nanos,
+            250_000_000,
+        );
     }
 }
 
@@ -164,7 +148,7 @@ fn prepare_nvme_disable(pci: &Device, pml4_phys: u64) -> Option<(PendingControll
     ))
 }
 
-fn allocate_and_enable_nvme(pending: &mut PendingController, now_ns: u64) -> Option<u64> {
+fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
     // 2. Allocate Admin + I/O queues and DMA buffers
     let asq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let acq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
@@ -192,10 +176,12 @@ fn allocate_and_enable_nvme(pending: &mut PendingController, now_ns: u64) -> Opt
         prp_list_phys,
     );
 
-    // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4)
+    // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4).
+    // Measure the enable deadline after `ctrl.enable()` so allocations never eat the device timeout.
     ctrl.enable();
+    let deadline = cpu::now_nanos().saturating_add(pending.to_ms.saturating_mul(1_000_000));
     pending.ctrl = Some(ctrl);
-    Some(now_ns.saturating_add(pending.to_ms.saturating_mul(1_000_000)))
+    Some(deadline)
 }
 
 fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {

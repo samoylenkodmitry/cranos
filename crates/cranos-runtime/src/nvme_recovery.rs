@@ -361,6 +361,54 @@ pub enum BootPollState {
     EnableAllocFailed,
 }
 
+/// Polls all NVMe controllers concurrently during shutdown without heap allocation (safe from
+/// fault/panic handlers): sends `CC.SHN = 0b01` to every enabled, present controller, waits up to
+/// `timeout_ns` until all enabled, present controllers reach `CSTS.SHST == 0b10`, and disables bus
+/// mastering on every controller.
+pub fn shutdown_controllers_concurrent<T>(
+    ctrls: &[T],
+    mut read_cc: impl FnMut(&T) -> u32,
+    mut write_cc: impl FnMut(&T, u32),
+    mut read_csts: impl FnMut(&T) -> u32,
+    mut disable_bus_master: impl FnMut(&T),
+    mut now_ns: impl FnMut() -> u64,
+    timeout_ns: u64,
+) {
+    let mut any_notified = false;
+    for c in ctrls {
+        let cc = read_cc(c);
+        // A removed disk reads as all ones.
+        if (cc & 1) != 0 && cc != u32::MAX {
+            write_cc(c, (cc & !(3 << 14)) | (1 << 14));
+            any_notified = true;
+        }
+    }
+    if any_notified {
+        let dl = now_ns().saturating_add(timeout_ns);
+        while now_ns() < dl {
+            let mut remaining = false;
+            for c in ctrls {
+                let cc = read_cc(c);
+                if (cc & 1) == 0 || cc == u32::MAX {
+                    continue;
+                }
+                let csts = read_csts(c);
+                if csts != u32::MAX && ((csts >> 2) & 3) != 2 {
+                    remaining = true;
+                    break;
+                }
+            }
+            if !remaining {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    for c in ctrls {
+        disable_bus_master(c);
+    }
+}
+
 /// Advances all NVMe controllers concurrently from `Disabling` (`CC.EN = 0`) through
 /// `on_disabled` (`CC.EN = 1`) to `Ready` (`CSTS.RDY = 1`) with `10..=250 us` exponential
 /// backoff. A slow or failing controller never delays another controller's `Disabling ->
@@ -368,7 +416,7 @@ pub enum BootPollState {
 pub fn poll_boot_controllers<T>(
     items: &mut [(T, BootPollState)],
     mut read_csts: impl FnMut(&T) -> u32,
-    mut on_disabled: impl FnMut(&mut T, u64) -> Option<u64>,
+    mut on_disabled: impl FnMut(&mut T) -> Option<u64>,
     mut now_ns: impl FnMut() -> u64,
     mut sleep_us: impl FnMut(u64),
 ) {
@@ -383,7 +431,7 @@ pub fn poll_boot_controllers<T>(
                     if csts == u32::MAX {
                         *state = BootPollState::Fatal(csts);
                     } else if (csts & READY) == 0 {
-                        *state = match on_disabled(item, now) {
+                        *state = match on_disabled(item) {
                             Some(enable_deadline) => {
                                 backoff_us = 10;
                                 remaining = true;
@@ -457,8 +505,9 @@ mod boot_wait_tests {
                     READY
                 }
             },
-            |id, now| {
+            |id| {
                 assert_eq!(*id, 1);
+                let now = clock.get();
                 ctrl1_enabled_at.set(Some(now));
                 Some(now + 1_000_000)
             },
@@ -495,9 +544,9 @@ mod boot_wait_tests {
                     0
                 }
             },
-            |id, now| {
+            |id| {
                 enabled[*id].set(true);
-                Some(now + 2_000_000)
+                Some(clock.get() + 2_000_000)
             },
             || clock.get(),
             |us| clock.set(clock.get() + us * 1_000),
@@ -525,7 +574,8 @@ mod boot_wait_tests {
                     READY
                 }
             },
-            |id, now| {
+            |id| {
+                let now = clock.get();
                 en_t[*id].set(Some(now));
                 Some(now + 5_000_000)
             },
@@ -535,5 +585,68 @@ mod boot_wait_tests {
         assert_eq!(items[0].1, BootPollState::Ready);
         assert_eq!(items[1].1, BootPollState::Ready);
         assert!(en_t[1].get().unwrap() < en_t[0].get().unwrap());
+    }
+
+    #[test]
+    fn shutdown_handles_removed_stuck_and_completing_controllers_without_alloc() {
+        // ctrl 0: removed (0xFFFF_FFFF) -> never notified, never waited on
+        // ctrl 1: enabled, completes SHST=0b10 immediately after SHN write
+        // ctrl 2: enabled, stuck at SHST=0b01 until bounded timeout
+        let cc = [Cell::new(u32::MAX), Cell::new(1u32), Cell::new(1u32)];
+        let csts = [Cell::new(u32::MAX), Cell::new(READY), Cell::new(READY | (1 << 2))];
+        let mut notified = [false; 3];
+        let mut bm_disabled = [false; 3];
+        let ticks = Cell::new(0u64);
+
+        shutdown_controllers_concurrent(
+            &[0usize, 1, 2],
+            |&i| cc[i].get(),
+            |&i, val| {
+                cc[i].set(val);
+                notified[i] = true;
+                if i == 1 {
+                    csts[1].set(READY | (2 << 2)); // SHST == 0b10 complete
+                }
+            },
+            |&i| csts[i].get(),
+            |&i| bm_disabled[i] = true,
+            || {
+                let t = ticks.get();
+                ticks.set(t + 50_000_000);
+                t
+            },
+            250_000_000,
+        );
+        assert_eq!(notified, [false, true, true]);
+        assert_eq!(bm_disabled, [true, true, true]);
+        assert_eq!((cc[1].get() >> 14) & 3, 1);
+        assert_eq!((cc[2].get() >> 14) & 3, 1);
+        assert!(ticks.get() >= 250_000_000);
+
+        // Removed controller + completing controller exits immediately without waiting for timeout.
+        let cc2 = [Cell::new(u32::MAX), Cell::new(1u32)];
+        let csts2 = [Cell::new(u32::MAX), Cell::new(READY)];
+        let mut bm2 = [false; 2];
+        let polls2 = Cell::new(0u64);
+        shutdown_controllers_concurrent(
+            &[0usize, 1],
+            |&i| cc2[i].get(),
+            |&i, val| {
+                cc2[i].set(val);
+                if i == 1 {
+                    csts2[1].set(READY | (2 << 2));
+                }
+            },
+            |&i| csts2[i].get(),
+            |&i| bm2[i] = true,
+            || {
+                let p = polls2.get();
+                polls2.set(p + 1);
+                p
+            },
+            250_000_000,
+        );
+        assert_eq!(bm2, [true, true]);
+        assert!(polls2.get() <= 3, "expected immediate exit, got {} polls", polls2.get());
     }
 }

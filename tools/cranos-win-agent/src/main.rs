@@ -97,11 +97,13 @@ fn main() {
 
     let addr = opts.addr;
     let include_unmanaged = opts.include_unmanaged;
+    let mod_release_dwell = Duration::from_millis(opts.mod_release_dwell_ms);
 
     let monitor = SessionMonitor::new();
     let (win_session_id, user_sid_hash) = query_session_identity();
     logger.log(&format!(
-        "starting cranos-win-agent addr={addr} session_id={win_session_id} include_unmanaged={include_unmanaged}"
+        "starting cranos-win-agent addr={addr} session_id={win_session_id} include_unmanaged={include_unmanaged} mod_release_dwell_ms={}",
+        opts.mod_release_dwell_ms
     ));
     struct CompletedCapture {
         epoch: u64,
@@ -357,7 +359,11 @@ fn main() {
                 //     cleanly across 4 ms ticks so WinUI/RichEdit queues observe accurate live
                 //     modifier state, and accounting held modifiers strictly on successful
                 //     SendInput dispatch).
-                for ev in event_queue.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
+                for ev in event_queue.pop_tick_batch_at(
+                    DEFAULT_EVENT_BATCH_LIMIT,
+                    Instant::now(),
+                    mod_release_dwell,
+                ) {
                     if let Some(&hwnd) = hwnd_by_local.get(&ev.local_win_id)
                         && let Some(tw) = windows_by_hwnd.get(&hwnd)
                         && tw.host_token != 0
@@ -372,11 +378,13 @@ fn main() {
                             tw.last_sent_h,
                         );
                         if ev.kind == EV_KEY {
-                            event_queue.record_modifier_dispatch(
+                            event_queue.record_key_dispatch_at(
                                 ev.local_win_id,
+                                ev.host_token,
                                 ev.a,
                                 ev.b != 0,
-                                out.send_input_err.is_none(),
+                                out.dispatched,
+                                Instant::now(),
                             );
                         }
                         if out.refocused {

@@ -2,6 +2,7 @@
 //! `cranos-runtime::window_protocol_v2` (zero external dependencies).
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 pub const AGENT_STREAM_MAGIC: [u8; 8] = *b"CRNW2\x00\x01\x00";
 pub const AGENT_PROTO_VERSION: u16 = 1;
@@ -791,6 +792,8 @@ pub fn should_refocus_before_key(
 
 pub const DEFAULT_AGENT_ADDR: &str = "10.77.0.1:47701";
 pub const DEFAULT_MAX_LOG_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MOD_RELEASE_DWELL_MS: u64 = 0;
+pub const MAX_MOD_RELEASE_DWELL_MS: u64 = 250;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentCliOptions {
@@ -798,6 +801,7 @@ pub struct AgentCliOptions {
     pub include_unmanaged: bool,
     pub attach_console: bool,
     pub log_path: Option<String>,
+    pub mod_release_dwell_ms: u64,
 }
 
 impl Default for AgentCliOptions {
@@ -807,11 +811,13 @@ impl Default for AgentCliOptions {
             include_unmanaged: false,
             attach_console: false,
             log_path: None,
+            mod_release_dwell_ms: DEFAULT_MOD_RELEASE_DWELL_MS,
         }
     }
 }
 
-/// Parses `cranos-win-agent.exe` CLI flags (`--addr`, `--include-unmanaged`, `--console`, `--log`).
+/// Parses `cranos-win-agent.exe` CLI flags (`--addr`, `--include-unmanaged`, `--console`, `--log`,
+/// `--mod-release-dwell-ms`).
 pub fn parse_cli_args<I, S>(args: I) -> AgentCliOptions
 where
     I: IntoIterator<Item = S>,
@@ -849,6 +855,16 @@ where
             if !s.is_empty() {
                 opts.log_path = Some(String::from(s));
             }
+        } else if arg == "--mod-release-dwell-ms" {
+            if let Some(v) = iter.next()
+                && let Ok(ms) = v.as_ref().trim().parse::<u64>()
+            {
+                opts.mod_release_dwell_ms = ms.min(MAX_MOD_RELEASE_DWELL_MS);
+            }
+        } else if let Some(v) = arg.strip_prefix("--mod-release-dwell-ms=")
+            && let Ok(ms) = v.trim().parse::<u64>()
+        {
+            opts.mod_release_dwell_ms = ms.min(MAX_MOD_RELEASE_DWELL_MS);
         }
     }
     opts
@@ -884,6 +900,10 @@ pub struct WinEventQueue {
     /// Tracks `(local_win_id, evdev_mod_code)` currently held in Win32 via `SendInput` so an
     /// unexpected window unmap or TCP disconnect mid-burst never leaves a modifier stuck down.
     dispatched_mods: Vec<(u32, u32)>,
+    /// Timestamp of the last dispatched non-modifier key `(local_win_id, host_token, when)` used
+    /// to anchor an optional non-blocking modifier-release dwell without extending on repeated
+    /// polls.
+    last_non_mod_key_dispatch: Option<(u32, u64, Instant)>,
 }
 
 impl WinEventQueue {
@@ -891,6 +911,7 @@ impl WinEventQueue {
         Self {
             queue: VecDeque::new(),
             dispatched_mods: Vec::new(),
+            last_non_mod_key_dispatch: None,
         }
     }
 
@@ -900,6 +921,41 @@ impl WinEventQueue {
 
     pub fn len(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Records the outcome of an actually-attempted `SendInput` for a key event on
+    /// `(local_win_id, host_token)` at completion timestamp `completed_at`.
+    /// - Failed or skipped dispatches (`!succeeded`) never alter held modifier state and never
+    ///   arm or extend `last_non_mod_key_dispatch`.
+    /// - Successful modifier presses/releases update `dispatched_mods` (and a successful release
+    ///   clears any pending dwell anchor for that target).
+    /// - Successful non-modifier key dispatches anchor `last_non_mod_key_dispatch` to
+    ///   `completed_at` so any opt-in modifier-release dwell measures real post-`SendInput` hold
+    ///   time rather than batch dequeue time.
+    pub fn record_key_dispatch_at(
+        &mut self,
+        local_win_id: u32,
+        host_token: u64,
+        evdev_code: u32,
+        pressed: bool,
+        succeeded: bool,
+        completed_at: Instant,
+    ) {
+        if !succeeded {
+            return;
+        }
+        if is_modifier_evdev_key(evdev_code) {
+            self.record_modifier_dispatch(local_win_id, evdev_code, pressed, true);
+            if !pressed
+                && self
+                    .last_non_mod_key_dispatch
+                    .is_some_and(|(w, t, _)| (w, t) == (local_win_id, host_token))
+            {
+                self.last_non_mod_key_dispatch = None;
+            }
+        } else {
+            self.last_non_mod_key_dispatch = Some((local_win_id, host_token, completed_at));
+        }
     }
 
     /// Records the outcome of an actually-attempted `SendInput` for a modifier key on
@@ -932,6 +988,7 @@ impl WinEventQueue {
     /// key-up evdev codes for all currently-held dispatched modifiers (plus any queued bare
     /// releases not preceded by an undispatched press in the same queue).
     pub fn take_all_modifier_releases(&mut self) -> Vec<u32> {
+        self.last_non_mod_key_dispatch = None;
         let mut releases = Vec::new();
         for (_, code) in self.dispatched_mods.drain(..) {
             if !releases.contains(&code) {
@@ -961,6 +1018,12 @@ impl WinEventQueue {
     /// evdev codes (held for that window or bare-queued for it, excluding modifiers still held by
     /// a surviving window) so global Win32 modifier state never sticks when a window closes.
     pub fn take_window_modifier_releases(&mut self, local_win_id: u32) -> Vec<u32> {
+        if self
+            .last_non_mod_key_dispatch
+            .is_some_and(|(wid, _, _)| wid == local_win_id)
+        {
+            self.last_non_mod_key_dispatch = None;
+        }
         let mut candidates = Vec::new();
         self.dispatched_mods.retain(|&(wid, code)| {
             if wid == local_win_id {
@@ -1036,10 +1099,62 @@ impl WinEventQueue {
         self.queue.push_back(ev);
     }
 
-    /// Pops one tick's ordered batch (at most `max_events`), yielding before any modifier state
-    /// transition that follows non-modifier keys in the same tick, before cross-window key target
-    /// switches, or before non-key events after key injections.
+    /// Pops one tick's ordered batch (at most `max_events`) with zero extra modifier-release dwell.
     pub fn pop_tick_batch(&mut self, max_events: usize) -> Vec<QueuedWinEvent> {
+        self.pop_tick_batch_at(max_events, Instant::now(), Duration::ZERO)
+    }
+
+    /// Pops one tick's ordered batch (at most `max_events`) at timestamp `now`, honoring an
+    /// optional non-blocking `mod_release_dwell` anchored strictly at the last non-modifier key
+    /// dispatch on the same `(local_win_id, host_token)`.
+    ///
+    /// Strict global FIFO ordering is always preserved:
+    /// - Same-window keys queued behind a held `Mod UP` wait behind it (never pass it).
+    /// - Any waiting different-target event or non-key event (focus, click, wheel, motion, close,
+    ///   resize) flushes the leading `Mod UP`(s) immediately so held modifiers never leak onto a
+    ///   sibling window or pointer action.
+    /// - Repeated polls never extend the deadline; if `Mod UP` arrives at or after `last + dwell`,
+    ///   it dispatches immediately with zero added delay.
+    pub fn pop_tick_batch_at(
+        &mut self,
+        max_events: usize,
+        now: Instant,
+        mod_release_dwell: Duration,
+    ) -> Vec<QueuedWinEvent> {
+        if !mod_release_dwell.is_zero()
+            && let Some((last_win, last_tok, last_at)) = self.last_non_mod_key_dispatch
+            && let Some(&front) = self.queue.front()
+        {
+            let front_is_same_mod_up = front.kind == EV_KEY
+                && front.b == 0
+                && is_modifier_evdev_key(front.a)
+                && (front.local_win_id, front.host_token) == (last_win, last_tok);
+            if front_is_same_mod_up {
+                let elapsed = now.saturating_duration_since(last_at);
+                if elapsed < mod_release_dwell {
+                    // Flush immediately if any non-key event or different-target event waits behind
+                    // the leading modifier release(s) so held Shift can never leak across targets.
+                    let needs_immediate_flush = self
+                        .queue
+                        .iter()
+                        .skip_while(|e| {
+                            e.kind == EV_KEY
+                                && e.b == 0
+                                && is_modifier_evdev_key(e.a)
+                                && (e.local_win_id, e.host_token) == (last_win, last_tok)
+                        })
+                        .any(|e| {
+                            e.kind != EV_KEY
+                                || (e.local_win_id, e.host_token) != (last_win, last_tok)
+                        });
+                    if !needs_immediate_flush {
+                        return Vec::new();
+                    }
+                }
+                self.last_non_mod_key_dispatch = None;
+            }
+        }
+
         let limit = max_events.max(1);
         let mut out = Vec::new();
         let mut dispatched_non_mod_key = false;
@@ -1070,6 +1185,12 @@ impl WinEventQueue {
                 dispatched_any_key = true;
                 if !is_mod {
                     dispatched_non_mod_key = true;
+                } else if ev.b == 0
+                    && self
+                        .last_non_mod_key_dispatch
+                        .is_some_and(|(w, t, _)| (w, t) == target)
+                {
+                    self.last_non_mod_key_dispatch = None;
                 }
                 out.push(ev);
             } else {
@@ -1077,6 +1198,7 @@ impl WinEventQueue {
                     break;
                 }
                 dispatched_non_key = true;
+                self.last_non_mod_key_dispatch = None;
                 out.push(self.queue.pop_front().unwrap());
             }
         }

@@ -271,6 +271,7 @@ fn cli_args_and_bounded_log_behave_deterministically() {
             include_unmanaged: false,
             attach_console: false,
             log_path: None,
+            mod_release_dwell_ms: 0,
         }
     );
 
@@ -280,16 +281,25 @@ fn cli_args_and_bounded_log_behave_deterministically() {
         "--include-unmanaged",
         "--console",
         "--log=C:\\Temp\\agent.log",
+        "--mod-release-dwell-ms=50",
     ]);
     assert_eq!(parsed.addr, "10.77.0.1:48000");
     assert!(parsed.include_unmanaged);
     assert!(parsed.attach_console);
     assert_eq!(parsed.log_path.as_deref(), Some("C:\\Temp\\agent.log"));
+    assert_eq!(parsed.mod_release_dwell_ms, 50);
 
-    let parsed_eq = parse_cli_args(["--addr=10.77.0.1:47702", "--log", "D:\\win-agent.log"]);
+    let parsed_eq = parse_cli_args([
+        "--addr=10.77.0.1:47702",
+        "--log",
+        "D:\\win-agent.log",
+        "--mod-release-dwell-ms",
+        "999",
+    ]);
     assert_eq!(parsed_eq.addr, "10.77.0.1:47702");
     assert!(!parsed_eq.attach_console);
     assert_eq!(parsed_eq.log_path.as_deref(), Some("D:\\win-agent.log"));
+    assert_eq!(parsed_eq.mod_release_dwell_ms, 250);
 
     // Bounded log appends cleanly and drops oldest complete lines when exceeding cap.
     let mut log = String::new();
@@ -897,6 +907,191 @@ fn outbound_tx_queue_zero_progress_would_block_keeps_unsent_frame_cancelable_and
     assert_eq!(parsed[0].0, MSG_WIN_FRAME);
     assert_eq!(u32::from_le_bytes(parsed[0].1[0..4].try_into().unwrap()), 1);
     assert_eq!(parsed[1].0, MSG_SESSION_STATE);
+}
+
+#[test]
+fn modifier_release_dwell_is_anchored_to_last_dispatch_flushes_on_target_change_and_clears_on_coalesce() {
+    let key_ev = |win: u32, tok: u64, code: u32, down: bool| QueuedWinEvent {
+        kind: EV_KEY,
+        a: code,
+        b: u32::from(down),
+        local_win_id: win,
+        host_token: tok,
+    };
+    let dispatch_ok = |q: &mut WinEventQueue, batch: &[QueuedWinEvent], completed_at: Instant| {
+        for ev in batch {
+            if ev.kind == EV_KEY {
+                q.record_key_dispatch_at(
+                    ev.local_win_id,
+                    ev.host_token,
+                    ev.a,
+                    ev.b != 0,
+                    true,
+                    completed_at,
+                );
+            }
+        }
+    };
+    let dwell = Duration::from_millis(50);
+    let t0 = Instant::now();
+
+    // 1. Deadline is anchored strictly to the actual post-SendInput completion timestamp (+45ms),
+    //    NOT batch dequeue time (t0). Repeated polls at +50ms and +94ms MUST NOT release Shift UP
+    //    or extend the deadline; Shift UP + queued Shift-free 'b' release at +95ms (45ms + 50ms).
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));  // Shift DOWN
+    q.push(key_ev(1, 10, 30, true));  // A DOWN
+    q.push(key_ev(1, 10, 30, false)); // A UP
+    q.push(key_ev(1, 10, 42, false)); // Shift UP
+    q.push(key_ev(1, 10, 48, true));  // b DOWN (unshifted!)
+    q.push(key_ev(1, 10, 48, false)); // b UP
+
+    let b0 = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell);
+    assert_eq!(b0.len(), 3); // Shift DOWN, A DOWN, A UP
+    // Simulate SendInput finishing A UP at t0 + 45ms:
+    q.record_key_dispatch_at(1, 10, 42, true, true, t0 + Duration::from_millis(5));
+    q.record_key_dispatch_at(1, 10, 30, true, true, t0 + Duration::from_millis(20));
+    q.record_key_dispatch_at(1, 10, 30, false, true, t0 + Duration::from_millis(45));
+    for dt in [50u64, 70, 94] {
+        assert!(
+            q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(dt), dwell)
+                .is_empty(),
+            "poll at +{dt}ms must hold Shift UP until +95ms and keep 'b' strictly behind it"
+        );
+    }
+    let b1 = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(95), dwell);
+    assert_eq!(
+        b1.iter().map(|e| (e.a, e.b)).collect::<Vec<_>>(),
+        vec![(42, 0), (48, 1), (48, 0)]
+    );
+    assert!(q.is_empty());
+
+    // 2. A skipped (token-mismatched/unmapped) or failed SendInput key MUST NOT arm or extend
+    //    the modifier-release delay.
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    assert_eq!(q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell).len(), 3);
+    // Simulate failed SendInput for both A DOWN and A UP at t0 + 45ms:
+    q.record_key_dispatch_at(1, 10, 30, true, false, t0 + Duration::from_millis(20));
+    q.record_key_dispatch_at(1, 10, 30, false, false, t0 + Duration::from_millis(45));
+    let b_failed = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(46), dwell);
+    assert_eq!(b_failed.len(), 1);
+    assert_eq!((b_failed[0].a, b_failed[0].b), (42, 0));
+
+    // Skipped batch (no record_key_dispatch_at called at all) also creates zero delay:
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    assert_eq!(q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell).len(), 3);
+    let b_skipped = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(5), dwell);
+    assert_eq!(b_skipped.len(), 1);
+    assert_eq!((b_skipped[0].a, b_skipped[0].b), (42, 0));
+
+    // A failed trailing key-up must NOT extend an earlier successful key-down's anchor:
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    assert_eq!(q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell).len(), 3);
+    q.record_key_dispatch_at(1, 10, 30, true, true, t0 + Duration::from_millis(10));
+    q.record_key_dispatch_at(1, 10, 30, false, false, t0 + Duration::from_millis(45));
+    assert!(q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(59), dwell).is_empty());
+    let b_partial = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(60), dwell);
+    assert_eq!(b_partial.len(), 1);
+    assert_eq!((b_partial[0].a, b_partial[0].b), (42, 0));
+
+    // 3. A Shift UP arriving AFTER the deadline (t0 + 80ms after t0 completion) dispatches
+    //    immediately with zero wait.
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    let b = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell);
+    assert_eq!(b.len(), 3);
+    dispatch_ok(&mut q, &b, t0);
+    q.push(key_ev(1, 10, 42, false));
+    let b_late = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(80), dwell);
+    assert_eq!(b_late.len(), 1);
+    assert_eq!((b_late[0].a, b_late[0].b), (42, 0));
+
+    // 4. Coalescing [Shift UP, Shift DOWN] during dwell leaves ZERO stale delay: next shifted key
+    //    dispatches immediately at t0 + 10ms.
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    let b = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell);
+    assert_eq!(b.len(), 3);
+    dispatch_ok(&mut q, &b, t0);
+    assert!(q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(5), dwell).is_empty());
+    // Coalesce Shift UP with new Shift DOWN + B tap:
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 48, true));
+    q.push(key_ev(1, 10, 48, false));
+    let b_coal = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(10), dwell);
+    assert_eq!(
+        b_coal.iter().map(|e| (e.a, e.b)).collect::<Vec<_>>(),
+        vec![(48, 1), (48, 0)]
+    );
+
+    // 5. Sibling click (EV_BUTTON) or focus change arriving behind a deferred Shift UP MUST flush
+    //    Shift UP immediately BEFORE the click so held Shift never leaks to the sibling window!
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    let b = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell);
+    assert_eq!(b.len(), 3);
+    dispatch_ok(&mut q, &b, t0);
+    q.push(QueuedWinEvent {
+        kind: EV_BUTTON,
+        a: 1,
+        b: 1,
+        local_win_id: 2,
+        host_token: 20,
+    });
+    let flush = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(8), dwell);
+    assert_eq!(flush.len(), 1);
+    assert_eq!((flush[0].kind, flush[0].local_win_id, flush[0].a, flush[0].b), (EV_KEY, 1, 42, 0));
+    let click = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(12), dwell);
+    assert_eq!(click.len(), 1);
+    assert_eq!((click[0].kind, click[0].local_win_id, click[0].a, click[0].b), (EV_BUTTON, 2, 1, 1));
+
+    // 6. Sibling key arriving behind a deferred Shift UP also flushes Shift UP immediately!
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    let b = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell);
+    assert_eq!(b.len(), 3);
+    dispatch_ok(&mut q, &b, t0);
+    q.push(key_ev(2, 20, 48, true));
+    let flush2 = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(8), dwell);
+    assert_eq!(flush2.len(), 1);
+    assert_eq!((flush2[0].local_win_id, flush2[0].a, flush2[0].b), (1, 42, 0));
+    let sib_key = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0 + Duration::from_millis(12), dwell);
+    assert_eq!(sib_key.len(), 1);
+    assert_eq!((sib_key[0].local_win_id, sib_key[0].a, sib_key[0].b), (2, 48, 1));
+
+    // 7. Immediate unmap / lock cleanup mid-dwell clears the deadline cleanly.
+    let mut q = WinEventQueue::new();
+    q.push(key_ev(1, 10, 42, true));
+    q.push(key_ev(1, 10, 30, true));
+    q.push(key_ev(1, 10, 30, false));
+    q.push(key_ev(1, 10, 42, false));
+    let b = q.pop_tick_batch_at(DEFAULT_EVENT_BATCH_LIMIT, t0, dwell);
+    dispatch_ok(&mut q, &b, t0);
+    assert_eq!(q.take_all_modifier_releases(), vec![42]);
+    assert!(q.is_empty());
 }
 
 #[test]

@@ -1183,6 +1183,7 @@ fn evdev_to_scancode(code: u32) -> Option<(WORD, bool)> {
 pub struct DispatchOutcome {
     pub refocused: bool,
     pub fg_before: u64,
+    pub dispatched: bool,
     pub send_input_err: Option<DWORD>,
 }
 
@@ -1263,6 +1264,8 @@ pub fn dispatch_win_event(
             unsafe {
                 if SendInput(1, &inp, size_of::<INPUT>() as i32) == 0 {
                     outcome.send_input_err = Some(GetLastError());
+                } else {
+                    outcome.dispatched = true;
                 }
             }
         }
@@ -1286,6 +1289,8 @@ pub fn dispatch_win_event(
             unsafe {
                 if SendInput(1, &inp, size_of::<INPUT>() as i32) == 0 {
                     outcome.send_input_err = Some(GetLastError());
+                } else {
+                    outcome.dispatched = true;
                 }
             }
         }
@@ -1329,6 +1334,8 @@ pub fn dispatch_win_event(
                 unsafe {
                     if SendInput(1, &inp, size_of::<INPUT>() as i32) == 0 {
                         outcome.send_input_err = Some(GetLastError());
+                    } else {
+                        outcome.dispatched = true;
                     }
                 }
             }

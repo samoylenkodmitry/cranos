@@ -6,6 +6,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Where the package builder image (`pkgbuilder.img`) was found on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

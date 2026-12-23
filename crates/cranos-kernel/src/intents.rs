@@ -15,6 +15,7 @@ use cranos_runtime::intent::{
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::{cannot_open_while_running, opens_of};
 use cranos_runtime::system_config::container_key;
+use cranos_runtime::user_message::file_open_status;
 use cranos_runtime::vfs_bridge::parse_host_path;
 
 use crate::desktop::{self, AppId};
@@ -281,6 +282,7 @@ pub fn dispatch_open(
             }
             let is_dir = res.media == MediaType::Directory;
             let host_grantable = parse_host_path(p).is_ok();
+            let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable
@@ -289,7 +291,7 @@ pub fn dispatch_open(
             {
                 live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
-                s.files.status = format!("Opened {grant_path} (live) in {}", entry.label);
+                s.files.status = file_open_status(&entry.label, base, true, true);
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
@@ -305,7 +307,7 @@ pub fn dispatch_open(
                     return Err(String::from(err));
                 }
                 let mut s = shared.borrow_mut();
-                s.files.status = format!("Launched {} with live grant ({launch})", entry.label);
+                s.files.status = file_open_status(&entry.label, base, true, false);
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
@@ -331,7 +333,7 @@ pub fn dispatch_open(
                     Ok(_binding) => {
                         live_window::raise_program(&entry.label);
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Opened {rel} in running {}", entry.label);
+                        s.files.status = file_open_status(&entry.label, base, false, true);
                         s.desktop.open_or_focus(AppId::Guest);
                         s.actions.push(UiAction::WinOpen(AppId::Guest));
                         s.notify();
@@ -349,7 +351,7 @@ pub fn dispatch_open(
                             return Err(String::from(err));
                         }
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
+                        s.files.status = file_open_status(&entry.label, base, false, false);
                         s.desktop.open_or_focus(AppId::Guest);
                         s.actions.push(UiAction::WinOpen(AppId::Guest));
                         s.notify();

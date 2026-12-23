@@ -22,6 +22,8 @@ pub const UNATTENDED_NS: u64 = 60 * SECOND;
 pub const WATCHDOG_NS: u64 = 90 * SECOND;
 /// From here on the person can restart without a disk that still saves.
 pub const SLOW_DISK_NS: u64 = 30 * SECOND;
+/// A program without a window for this time has closed. A shorter gap can be a change of windows.
+pub const CLOSED_NS: u64 = SECOND;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goal {
@@ -53,7 +55,8 @@ pub enum Origin {
 /// How a program can end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// It takes a request and may refuse it. After the consent it gets `end_ns` to end.
+    /// It takes a request and may refuse it. After its last window or after the consent it gets
+    /// `end_ns` to end.
     Request { end_ns: u64 },
     /// It takes no request, so its whole state goes to the disk and comes back at the next start.
     Snapshot,
@@ -70,6 +73,8 @@ pub struct Program {
     pub way: Way,
     /// The time of its last sign of life, or of its start.
     pub alive_ns: u64,
+    /// A window is open. The guest can run on after the last one.
+    pub open: bool,
     /// Its snapshot is on the way to the disk.
     pub saving: bool,
 }
@@ -117,6 +122,8 @@ struct Member {
     stage: Stage,
     /// The person saw this name and clicked "Restart Anyway".
     consent: bool,
+    /// The last time with an open window.
+    open_ns: u64,
 }
 
 impl Member {
@@ -132,7 +139,9 @@ impl Member {
         // A guest without a sign of life has no use for a request.
         let gone = self.silent_ns(now) >= SILENT_STOP_NS;
         let out_of_time = match (self.stage, self.program.way) {
-            (Stage::Ending { since }, Way::Request { end_ns }) => now.saturating_sub(since) >= end_ns,
+            (Stage::Ending { since }, Way::Request { end_ns }) => {
+                self.consent && now.saturating_sub(since) >= end_ns
+            }
             (_, Way::Request { .. }) => self.consent && self.silent_ns(now) >= SILENT_NS,
             (_, Way::Snapshot | Way::Nothing) => self.consent,
         };
@@ -140,8 +149,9 @@ impl Member {
             self.stage = Stage::Stopped;
             return Some(Step::Stop(id));
         }
+        let closed = self.stage == Stage::Asked && now.saturating_sub(self.open_ns) >= CLOSED_NS;
         match (self.stage, self.program.way) {
-            (Stage::New | Stage::Asked, Way::Request { .. }) if self.consent => {
+            (Stage::New | Stage::Asked, Way::Request { .. }) if self.consent || closed => {
                 self.stage = Stage::Ending { since: now };
                 Some(Step::End(id))
             }
@@ -294,11 +304,12 @@ impl SessionEnd {
         }
     }
 
-    /// Takes the programs that run now and the state of the disks.
+    /// Takes the programs that run now and the state of the disks. The caller carries out the steps in
+    /// this order.
     pub fn update(&mut self, now: u64, programs: Vec<Program>, disks: Disks) -> Vec<Step> {
         let Some(run) = &mut self.run else { return Vec::new() };
         run.disks = disks;
-        run.take(programs);
+        run.take(now, programs);
         let elapsed = now.saturating_sub(run.began);
         match run.origin {
             Origin::Remote if elapsed >= UNATTENDED_NS && run.can_cancel() => {
@@ -319,12 +330,22 @@ impl SessionEnd {
 }
 
 impl Run {
-    fn take(&mut self, programs: Vec<Program>) {
+    fn take(&mut self, now: u64, programs: Vec<Program>) {
         self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
         for program in programs {
             match self.members.iter_mut().find(|member| member.program.id == program.id) {
-                Some(member) => member.program = program,
-                None => self.members.push(Member { program, stage: Stage::New, consent: false }),
+                Some(member) => {
+                    if program.open {
+                        member.open_ns = now;
+                    }
+                    member.program = program;
+                }
+                None => self.members.push(Member {
+                    program,
+                    stage: Stage::New,
+                    consent: false,
+                    open_ns: now,
+                }),
             }
         }
     }

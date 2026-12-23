@@ -22,7 +22,7 @@ impl Desk {
     }
 
     fn start(&mut self, id: u64, name: &str, way: Way) {
-        self.programs.push(Program { id, name: name.into(), way, alive_ns: self.now, saving: false });
+        self.programs.push(Program { id, name: name.into(), way, alive_ns: self.now, open: true, saving: false });
     }
 
     fn program(&mut self, id: u64) -> &mut Program {
@@ -103,6 +103,33 @@ fn a_program_that_refuses_waits_for_the_person() {
     assert_eq!(desk.wait(2, 0), [Step::Stop(1)]);
     desk.ends(1);
     assert_eq!(desk.wait(1, 0), [Step::Eject]);
+}
+
+#[test]
+fn a_guest_without_a_window_ends_without_a_click() {
+    let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
+    desk.begin(RESTART, Origin::Person);
+    // One window closes and the next one opens in the same second.
+    desk.program(1).open = false;
+    desk.now += S / 2;
+    assert_eq!(desk.pass(), []);
+    desk.program(1).open = true;
+    assert_eq!(desk.wait(60, 0), []);
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+    // Its program still works. Without a click no force ends it.
+    assert_eq!(desk.wait(300, 0), []);
+    assert_eq!(desk.view().anyway, Some("Restart Anyway"));
+    desk.end.anyway();
+    assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
+}
+
+#[test]
+fn a_program_that_still_starts_is_asked_when_it_can_answer() {
+    let mut desk = Desk::new(&[(1, "Editor", Way::Nothing)]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), []);
+    desk.program(1).way = ASKS;
+    assert_eq!(desk.wait(1, 0), [Step::Ask(1)]);
 }
 
 #[test]

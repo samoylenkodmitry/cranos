@@ -12,13 +12,15 @@ use core::future::Future;
 use cranos_runtime::checkpoint;
 use cranos_runtime::net_iface::{EgressRoute, IfaceId};
 use cranos_runtime::net_tasks::parse_dns_a_record;
+use cranos_runtime::sntp::{self, SntpSample};
 
 use super::{
     NET_STATE, NetStack, TCP_ACK, TCP_FIN, TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN, TcpTuple, cpu,
-    format_ip, is_ready, parse_ipv4, poll,
+    format_ip, is_airgap, is_ready, parse_ipv4, poll,
 };
 
 const MAX_CLIENT_DNS: usize = 16;
+const MAX_CLIENT_SNTP: usize = 4;
 const MAX_CLIENT_TCP: usize = 16;
 const MAX_CLIENT_TCP_RX_BYTES: usize = 512 * 1024;
 const MAX_CLIENT_TCP_OOO_SEGS: usize = 32;
@@ -30,6 +32,19 @@ struct ClientDnsSlot {
     sport: u16,
     txid: u16,
     result: Option<Result<[u8; 4], &'static str>>,
+}
+
+struct ClientSntpSlot {
+    id: u64,
+    iface: IfaceId,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    sport: u16,
+    orig_secs: u32,
+    orig_frac: u32,
+    t1_mono_ns: u64,
+    rejected: u32,
+    result: Option<SntpSample>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +124,7 @@ impl ClientTcpSlot {
 pub(super) struct ClientPool {
     next_id: u64,
     dns: Vec<ClientDnsSlot>,
+    sntp: Vec<ClientSntpSlot>,
     tcp: Vec<ClientTcpSlot>,
 }
 
@@ -117,6 +133,7 @@ impl ClientPool {
         Self {
             next_id: 1,
             dns: Vec::new(),
+            sntp: Vec::new(),
             tcp: Vec::new(),
         }
     }
@@ -171,6 +188,47 @@ impl NetStack {
                     && let Some(res) = parse_dns_a_record(slot.txid, dns_p)
                 {
                     slot.result = Some(res);
+                }
+            }
+        }
+        matched
+    }
+
+    pub(super) fn handle_client_sntp(
+        &mut self,
+        iface: IfaceId,
+        src_ip: [u8; 4],
+        udp: &[u8],
+        rx_mono_ns: u64,
+    ) -> bool {
+        if self.client.sntp.is_empty() || udp.len() < 8 {
+            return false;
+        }
+        let sport = u16::from_be_bytes([udp[0], udp[1]]);
+        let dport = u16::from_be_bytes([udp[2], udp[3]]);
+        let payload = &udp[8..];
+        let mut matched = false;
+        for slot in &mut self.client.sntp {
+            if slot.iface == iface
+                && slot.dst_ip == src_ip
+                && slot.dst_port == sport
+                && slot.sport == dport
+            {
+                matched = true;
+                if slot.result.is_none() {
+                    match sntp::parse_reply(
+                        payload,
+                        slot.orig_secs,
+                        slot.orig_frac,
+                        slot.t1_mono_ns,
+                        rx_mono_ns,
+                    ) {
+                        Ok(sample) => slot.result = Some(sample),
+                        Err(_) => {
+                            slot.rejected = slot.rejected.saturating_add(1);
+                            crate::local_time::record_sntp_rejection();
+                        }
+                    }
                 }
             }
         }
@@ -474,6 +532,118 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
         }
         if now >= deadline {
             return Err("DNS query timed out");
+        }
+    }
+}
+
+struct SntpSlotGuard(u64);
+
+impl Drop for SntpSlotGuard {
+    fn drop(&mut self) {
+        if let Some(st) = NET_STATE.lock().as_mut()
+            && let Some(pos) = st.client.sntp.iter().position(|s| s.id == self.0)
+        {
+            st.client.sntp.swap_remove(pos);
+        }
+    }
+}
+
+/// Sends one non-blocking RFC 4330 SNTPv4 UDP request and waits cooperatively for a valid reply.
+pub async fn sntp_query_async(
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    timeout_ms: u64,
+) -> Result<SntpSample, &'static str> {
+    if is_airgap() {
+        return Err("airgap mode active");
+    }
+    if !is_ready() {
+        return Err("no network interface ready");
+    }
+    let (route, dst_mac) = resolve_route_and_mac_async(None, dst_ip, 800)
+        .await
+        .map_err(|_| "ARP resolve for SNTP failed")?;
+
+    let (slot_id, t1_mono_ns) = {
+        if is_airgap() {
+            return Err("airgap mode active");
+        }
+        let mut guard = NET_STATE.lock();
+        let st = guard.as_mut().ok_or("NIC missing")?;
+        if st.client.sntp.len() >= MAX_CLIENT_SNTP {
+            return Err("too many concurrent SNTP queries");
+        }
+        let id = st.client.alloc_id();
+        let sport = st.ephemeral_port;
+        st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+        let t1 = cpu::now_nanos();
+        let seed = t1
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ id.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let orig_secs = ((seed >> 32) as u32) | 1;
+        let orig_frac = (seed as u32) | 1;
+        let req = sntp::build_request(orig_secs, orig_frac);
+        st.client.sntp.push(ClientSntpSlot {
+            id,
+            iface: route.iface,
+            dst_ip,
+            dst_port,
+            sport,
+            orig_secs,
+            orig_frac,
+            t1_mono_ns: t1,
+            rejected: 0,
+            result: None,
+        });
+        if !st.send_udp_on(
+            route.iface,
+            dst_mac,
+            route.local_ip,
+            dst_ip,
+            sport,
+            dst_port,
+            &req,
+        ) {
+            if let Some(pos) = st.client.sntp.iter().position(|s| s.id == id) {
+                st.client.sntp.swap_remove(pos);
+            }
+            return Err("SNTP transmit failed");
+        }
+        (id, t1)
+    };
+    let _guard = SntpSlotGuard(slot_id);
+
+    let deadline = t1_mono_ns.saturating_add(timeout_ms.clamp(250, 5_000) * 1_000_000);
+    loop {
+        checkpoint().await;
+        if is_airgap() {
+            return Err("airgap mode active");
+        }
+        let now = cpu::now_nanos();
+        let rejected = {
+            let mut guard = NET_STATE.lock();
+            let st = guard.as_mut().ok_or("NIC missing")?;
+            if !st
+                .router
+                .interface(route.iface)
+                .is_some_and(|i| i.is_routable())
+            {
+                return Err("network interface link down");
+            }
+            let Some(slot) = st.client.sntp.iter_mut().find(|s| s.id == slot_id) else {
+                return Err("SNTP slot missing");
+            };
+            if let Some(sample) = slot.result.take() {
+                return Ok(sample);
+            }
+            slot.rejected
+        };
+        if now >= deadline {
+            return if rejected > 0 {
+                Err("SNTP reply rejected")
+            } else {
+                Err("SNTP query timed out")
+            };
         }
     }
 }

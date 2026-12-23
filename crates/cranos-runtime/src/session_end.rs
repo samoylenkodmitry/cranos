@@ -1,0 +1,408 @@
+//! The end of a session: restart or power off.
+//!
+//! Every program gets a request to end and has time to save. Then the disks save and the computer
+//! restarts or turns off. The kernel calls [`SessionEnd::update`] on each pass with the programs that
+//! still run and carries out the returned steps. Nothing here waits.
+//!
+//! Only this module decides that a program ends by force. It does so after the consent of the person,
+//! or when a guest has not answered for [`SILENT_STOP_NS`].
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+const SECOND: u64 = 1_000_000_000;
+/// From here on the panel says that a guest does not answer.
+pub const SILENT_NS: u64 = 10 * SECOND;
+/// A guest that has not answered for this time cannot save anything. It ends without a click.
+pub const SILENT_STOP_NS: u64 = 30 * SECOND;
+/// The time for a caller without a person.
+pub const UNATTENDED_NS: u64 = 60 * SECOND;
+/// The watchdog finishes at this time also with a program or a disk that still works.
+pub const WATCHDOG_NS: u64 = 90 * SECOND;
+/// From here on the person can restart without a disk that still saves.
+pub const SLOW_DISK_NS: u64 = 30 * SECOND;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goal {
+    /// The firmware starts `entry` next. A cancelled restart forgets it.
+    Restart { entry: Option<u16> },
+    PowerOff,
+}
+
+impl Goal {
+    pub const fn verb(self) -> &'static str {
+        match self {
+            Self::Restart { .. } => "Restart",
+            Self::PowerOff => "Shut Down",
+        }
+    }
+}
+
+/// Who asked for the end. It decides what happens when a program does not end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Waits for a click.
+    Person,
+    /// Stops after [`UNATTENDED_NS`] and reports the names.
+    Remote,
+    /// Restarts in every case, because nobody uses the computer.
+    Watchdog,
+}
+
+/// How a program can end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// It takes a request and may refuse it. After the consent it gets `end_ns` to end.
+    Request { end_ns: u64 },
+    /// It takes no request, so its whole state goes to the disk and comes back at the next start.
+    Snapshot,
+    /// It takes no request and has no snapshot. It ends by itself or by force.
+    Nothing,
+}
+
+/// A program that runs now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// The number of this run. Another run of the same program has another number.
+    pub id: u64,
+    pub name: String,
+    pub way: Way,
+    /// The time of its last sign of life, or of its start.
+    pub alive_ns: u64,
+    /// Its snapshot is on the way to the disk.
+    pub saving: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Disks {
+    /// Nothing has to be saved, or everything is saved.
+    Clean,
+    /// Changes can be in memory. [`Step::Eject`] starts the save.
+    InUse,
+    Saving,
+    /// A text for the person.
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Ask the windows to close. Change nothing when the program refuses.
+    Ask(u64),
+    /// Take back the request.
+    GoOn(u64),
+    /// Write the snapshot, then end the guest.
+    Save(u64),
+    /// Signal the program to end, wait for it and sync.
+    End(u64),
+    /// Drop the guest.
+    Stop(u64),
+    /// Save the volumes of the storage service and stop it.
+    Eject,
+    Finish(Goal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    New,
+    Asked,
+    Saving,
+    Ending { since: u64 },
+    Stopped,
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    program: Program,
+    stage: Stage,
+    /// The person saw this name and clicked "Restart Anyway".
+    consent: bool,
+}
+
+impl Member {
+    fn silent_ns(&self, now: u64) -> u64 {
+        now.saturating_sub(self.program.alive_ns)
+    }
+
+    fn advance(&mut self, now: u64) -> Option<Step> {
+        let id = self.program.id;
+        if self.stage == Stage::Stopped || self.program.saving {
+            return None;
+        }
+        // A guest without a sign of life has no use for a request.
+        let gone = self.silent_ns(now) >= SILENT_STOP_NS;
+        let out_of_time = match (self.stage, self.program.way) {
+            (Stage::Ending { since }, Way::Request { end_ns }) => now.saturating_sub(since) >= end_ns,
+            (_, Way::Request { .. }) => self.consent && self.silent_ns(now) >= SILENT_NS,
+            (_, Way::Snapshot | Way::Nothing) => self.consent,
+        };
+        if gone || out_of_time {
+            self.stage = Stage::Stopped;
+            return Some(Step::Stop(id));
+        }
+        match (self.stage, self.program.way) {
+            (Stage::New | Stage::Asked, Way::Request { .. }) if self.consent => {
+                self.stage = Stage::Ending { since: now };
+                Some(Step::End(id))
+            }
+            (Stage::New, Way::Request { .. }) => {
+                self.stage = Stage::Asked;
+                Some(Step::Ask(id))
+            }
+            (Stage::New, Way::Snapshot) => {
+                self.stage = Stage::Saving;
+                Some(Step::Save(id))
+            }
+            _ => None,
+        }
+    }
+
+    fn status(&self, now: u64) -> &'static str {
+        match (self.stage, self.program.way) {
+            (Stage::Stopped, _) => "ends now",
+            _ if self.program.saving => "is being saved and comes back at the next start",
+            _ if self.silent_ns(now) >= SILENT_NS => "does not answer",
+            (Stage::Ending { .. }, _) => "saves its work and ends",
+            (_, Way::Request { .. }) => "has not closed yet",
+            (_, Way::Snapshot) => "is being saved and comes back at the next start",
+            (_, Way::Nothing) => "still works. CranOS cannot ask it to end",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Phase {
+    Programs,
+    Disks { since: u64, anyway: bool },
+    Finished,
+}
+
+#[derive(Clone, Debug)]
+struct Run {
+    goal: Goal,
+    origin: Origin,
+    began: u64,
+    phase: Phase,
+    members: Vec<Member>,
+    disks: Disks,
+}
+
+/// How the last request ended without a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Outcome {
+    #[default]
+    None,
+    Cancelled,
+    /// No person was there to decide about these programs, or about this disk.
+    OutOfTime(Vec<String>),
+}
+
+/// What the panel shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    pub title: &'static str,
+    /// Each line starts with the name of the program.
+    pub lines: Vec<String>,
+    pub cancel: bool,
+    /// The label of the button that goes on by force.
+    pub anyway: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionEnd {
+    run: Option<Run>,
+    outcome: Outcome,
+}
+
+impl SessionEnd {
+    pub const fn new() -> Self {
+        Self { run: None, outcome: Outcome::None }
+    }
+
+    /// No program and no service may start while this is true.
+    pub const fn is_active(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub const fn outcome(&self) -> &Outcome {
+        &self.outcome
+    }
+
+    /// The names of the programs that still run.
+    pub fn waiting_for(&self) -> Vec<String> {
+        self.run.as_ref().map_or_else(Vec::new, |run| {
+            run.members.iter().map(|member| member.program.name.clone()).collect()
+        })
+    }
+
+    /// Begins. A second click changes nothing. A person takes over a request without a person, so its
+    /// time limit ends.
+    pub fn request(&mut self, goal: Goal, origin: Origin, now: u64) -> Result<(), &'static str> {
+        if let Some(run) = &mut self.run {
+            let same = matches!(
+                (run.goal, goal),
+                (Goal::PowerOff, Goal::PowerOff) | (Goal::Restart { .. }, Goal::Restart { .. })
+            );
+            if !same {
+                return Err(match run.goal {
+                    Goal::Restart { .. } => "The computer already restarts. Cancel this first.",
+                    Goal::PowerOff => "The computer already shuts down. Cancel this first.",
+                });
+            }
+            if origin == Origin::Person {
+                run.origin = Origin::Person;
+            }
+            return Ok(());
+        }
+        self.outcome = Outcome::None;
+        self.run = Some(Run {
+            goal,
+            origin,
+            began: now,
+            phase: Phase::Programs,
+            members: Vec::new(),
+            disks: Disks::InUse,
+        });
+        Ok(())
+    }
+
+    /// Keeps everything that still runs. A program that already saves and ends does not come back.
+    pub fn cancel(&mut self) -> Vec<Step> {
+        self.leave(Outcome::Cancelled)
+    }
+
+    fn leave(&mut self, outcome: Outcome) -> Vec<Step> {
+        let can = self.run.as_ref().is_some_and(Run::can_cancel);
+        let Some(run) = self.run.take_if(|_| can) else { return Vec::new() };
+        self.outcome = outcome;
+        run.members
+            .iter()
+            .filter(|member| member.stage == Stage::Asked)
+            .map(|member| Step::GoOn(member.program.id))
+            .collect()
+    }
+
+    /// The person accepts the loss for everything on the panel. A program that appears later gets a
+    /// request first.
+    pub fn anyway(&mut self) {
+        let Some(run) = &mut self.run else { return };
+        if let Phase::Disks { anyway, .. } = &mut run.phase {
+            *anyway = true;
+        }
+        for member in &mut run.members {
+            member.consent = true;
+        }
+    }
+
+    /// Takes the programs that run now and the state of the disks.
+    pub fn update(&mut self, now: u64, programs: Vec<Program>, disks: Disks) -> Vec<Step> {
+        let Some(run) = &mut self.run else { return Vec::new() };
+        run.disks = disks;
+        run.take(programs);
+        let elapsed = now.saturating_sub(run.began);
+        match run.origin {
+            Origin::Remote if elapsed >= UNATTENDED_NS && run.can_cancel() => {
+                let open = run.open();
+                return self.leave(Outcome::OutOfTime(open));
+            }
+            Origin::Watchdog if elapsed >= UNATTENDED_NS => {
+                run.members.iter_mut().for_each(|member| member.consent = true);
+            }
+            _ => {}
+        }
+        run.advance(now, run.origin == Origin::Watchdog && elapsed >= WATCHDOG_NS)
+    }
+
+    pub fn view(&self, now: u64) -> Option<View> {
+        self.run.as_ref().map(|run| run.view(now))
+    }
+}
+
+impl Run {
+    fn take(&mut self, programs: Vec<Program>) {
+        self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
+        for program in programs {
+            match self.members.iter_mut().find(|member| member.program.id == program.id) {
+                Some(member) => member.program = program,
+                None => self.members.push(Member { program, stage: Stage::New, consent: false }),
+            }
+        }
+    }
+
+    /// Volumes that are on their way out cannot come back.
+    fn can_cancel(&self) -> bool {
+        match self.phase {
+            Phase::Programs => true,
+            Phase::Disks { .. } => matches!(self.disks, Disks::Failed(_)),
+            Phase::Finished => false,
+        }
+    }
+
+    fn open(&self) -> Vec<String> {
+        if let (Phase::Disks { .. }, Disks::Failed(why)) = (&self.phase, &self.disks) {
+            return alloc::vec![why.clone()];
+        }
+        self.members.iter().map(|member| member.program.name.clone()).collect()
+    }
+
+    fn advance(&mut self, now: u64, last_moment: bool) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if matches!(self.phase, Phase::Finished) {
+            return steps;
+        }
+        // Also a program that appears while the disks save has to end first.
+        steps.extend(self.members.iter_mut().filter_map(|member| member.advance(now)));
+        if !self.members.is_empty() && !last_moment {
+            return steps;
+        }
+        if matches!(self.phase, Phase::Programs) {
+            self.phase = Phase::Disks { since: now, anyway: false };
+            if self.disks == Disks::InUse {
+                self.disks = Disks::Saving;
+                steps.push(Step::Eject);
+            }
+        }
+        let anyway = matches!(self.phase, Phase::Disks { anyway: true, .. });
+        if self.disks == Disks::Clean || anyway || last_moment {
+            self.phase = Phase::Finished;
+            steps.push(Step::Finish(self.goal));
+        }
+        steps
+    }
+
+    fn view(&self, now: u64) -> View {
+        let restart = matches!(self.goal, Goal::Restart { .. });
+        let force = if restart { "Restart Anyway" } else { "Shut Down Anyway" };
+        let mut view = View {
+            title: if restart { "The computer restarts" } else { "The computer shuts down" },
+            lines: Vec::new(),
+            cancel: self.can_cancel(),
+            anyway: None,
+        };
+        if !self.members.is_empty() {
+            view.lines = self
+                .members
+                .iter()
+                .map(|member| format!("{} {}.", member.program.name, member.status(now)))
+                .collect();
+            view.anyway = self.members.iter().any(|member| !member.consent).then_some(force);
+            return view;
+        }
+        match (&self.phase, &self.disks) {
+            (Phase::Disks { .. }, Disks::Failed(why)) => {
+                view.lines.push(why.clone());
+                view.anyway = Some(force);
+            }
+            (Phase::Disks { since, .. }, Disks::Saving | Disks::InUse) => {
+                if now.saturating_sub(*since) >= SLOW_DISK_NS {
+                    view.lines.push("A disk is slow and still saves. Without it the last changes are lost.".into());
+                    view.anyway = Some(force);
+                } else {
+                    view.lines.push("The disks save.".into());
+                }
+            }
+            _ => {}
+        }
+        view
+    }
+}

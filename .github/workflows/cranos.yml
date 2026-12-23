@@ -48,7 +48,9 @@ jobs:
           persist-credentials: false
       # Only the kernel and the boot loader stay out of the applications.
       - id: key
-        run: echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+        run: |
+          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+          echo 'manifest-hash=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**', 'x86_64-unknown-cranos.json', 'crates/cranos-user/app.ld', 'scripts/build_user.sh', 'scripts/sandbox.ld', 'scripts/pack_source_store.py') }}' >> "$GITHUB_OUTPUT"
       # Main always builds the applications. A pull request reuses the result of equal sources.
       - name: Reuse the applications of equal sources
         id: apps
@@ -57,9 +59,17 @@ jobs:
         with:
           key: ${{ steps.key.outputs.key }}
           path: dist/*.elf
-      - if: steps.apps.outputs.cache-hit != 'true'
-        run: rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src
-      - name: Build user applications from a verified snapshot with an empty Cargo cache
+      - name: Install the user application toolchain
+        id: toolchain
+        if: steps.apps.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src
+          sysroot=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" --print sysroot)
+          commit=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" -vV | awk '/^commit-hash: / { print $2 }')
+          echo "library=$sysroot/lib/rustlib/src/rust/library" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Unpack and verify offline snapshot
+        id: unpack
         if: steps.apps.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -80,14 +90,93 @@ jobs:
             CRANOS_TEST_VOLUME="$store/$mode.img" CRANOS_TEST_PIN="$frozen" CRANOS_TEST_MODE="$mode" \
               cargo "+$CRANOS_BUILD_TOOLCHAIN" test --locked -p cranos-runtime --test frozen -- --ignored
           done
-          cd "$store/tree/cranos"
+          # Hash every unpacked vendored file, directory and rust-src.lock on disk so any missing
+          # or altered snapshot input (including build-script directory inputs) misses the cache
+          # and forces a clean offline build. Normalize vendor mtimes after hashing so vendored
+          # build scripts do not rerun solely from unpack timestamps.
+          vendor_hash=$(python3 - "$store/tree/vendor" "$store/tree/rust-src.lock" <<'PY'
+          import hashlib, os, sys
+          from pathlib import Path
+
+          vendor = Path(sys.argv[1])
+          rust_src_lock = Path(sys.argv[2])
+          h = hashlib.sha256()
+          h.update(rust_src_lock.read_bytes())
+          for path in sorted(vendor.rglob("*"), key=lambda p: p.relative_to(vendor).as_posix()):
+              rel = path.relative_to(vendor).as_posix()
+              if path.is_symlink():
+                  raise SystemExit(f"unexpected symlink in unpacked vendor tree: {rel}")
+              if path.is_dir():
+                  h.update(f"D {rel}\n".encode())
+              elif path.is_file():
+                  mode = 1 if (path.stat().st_mode & 0o111) else 0
+                  data = path.read_bytes()
+                  h.update(f"F {rel} {mode} {len(data)} {hashlib.sha256(data).hexdigest()}\n".encode())
+          fixed = 1577836800
+          for dirpath, _, filenames in os.walk(vendor, topdown=False):
+              for name in filenames:
+                  os.utime(os.path.join(dirpath, name), (fixed, fixed))
+              os.utime(dirpath, (fixed, fixed))
+          print(h.hexdigest())
+          PY
+          )
+          echo "deps-key=offline-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ steps.toolchain.outputs.commit }}-${vendor_hash}-${{ steps.key.outputs.manifest-hash }}" >> "$GITHUB_OUTPUT"
+      # Cache only external dependencies and rust-src keyed by the exact unpacked vendor tree.
+      # Workspace crates (except key-hashed web-time) are stripped before saving.
+      - name: Reuse offline build dependencies
+        id: deps
+        if: steps.apps.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.unpack.outputs.deps-key }}
+          path: |
+            ${{ steps.toolchain.outputs.library }}
+            ${{ runner.temp }}/offline-target/release/build
+            ${{ runner.temp }}/offline-target/x86_64-unknown-cranos/release/build
+      - name: Build user applications from a verified snapshot with an empty Cargo cache
+        if: steps.apps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source-store/tree/cranos"
           CARGO_HOME="$(mktemp -d)"
           export CARGO_HOME CARGO_NET_OFFLINE=true
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/offline-target"
+          export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
+          export CARGO_BUILD_FINGERPRINT=content
           cargo "+$CRANOS_BUILD_TOOLCHAIN" metadata --all-features --frozen --format-version 1 >/dev/null
           bash scripts/build_user.sh
           cmp Cargo.lock "$GITHUB_WORKSPACE/Cargo.lock"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp dist/*.elf "$GITHUB_WORKSPACE/dist/"
+      - name: Keep workspace crates out of the offline dependency cache
+        if: steps.apps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          git diff --exit-code -- Cargo.lock
+          python3 - "$RUNNER_TEMP/offline-target" <<'PY'
+          from pathlib import Path
+          import shutil
+          import sys
+          import tomllib
+
+          target = Path(sys.argv[1])
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          local = {p["name"] for p in packages if "source" not in p}
+          local.discard("web-time")
+          for build in (target / "release/build", target / "x86_64-unknown-cranos/release/build"):
+              for name in sorted(local):
+                  entry = build / name
+                  if entry.is_dir():
+                      shutil.rmtree(entry)
+          PY
+      - name: Keep offline build dependencies
+        if: steps.apps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.unpack.outputs.deps-key }}
+          path: |
+            ${{ steps.toolchain.outputs.library }}
+            ${{ runner.temp }}/offline-target/release/build
+            ${{ runner.temp }}/offline-target/x86_64-unknown-cranos/release/build
       - name: Keep the applications for equal sources
         if: steps.apps.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

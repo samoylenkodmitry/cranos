@@ -114,7 +114,8 @@ NAMESPACE = ["unshare", "--map-root-user", "--map-auto", "--mount", "--pid", "--
 
 
 def can_build():
-    return all(map(shutil.which, ("pacman", "makepkg", "unshare"))) and subprocess.run(
+    # Debian has pacman and makepkg too, but no keys of the Arch packagers.
+    return Path("/etc/pacman.d/gnupg").is_dir() and all(map(shutil.which, ("pacman", "makepkg", "unshare"))) and subprocess.run(
         [*NAMESPACE, "true"], capture_output=True).returncode == 0
 
 

@@ -153,6 +153,8 @@ struct ActiveInstall {
     target: Option<ContainerProfile>,
     /// No guest opens the image before the catalog has its entry.
     replaces: ImageReplacement,
+    /// The user wanted the GPU, but the builder has no driver for a new image.
+    without_gpu: bool,
 }
 
 /// The job of the builder guest, or 0. A job number is random and never 0.
@@ -564,10 +566,8 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
     // Without a driver in the builder the new image has none, so its entry must not ask for the GPU.
-    if opts.gpu && !ext4::container_image_has_root_file(&disk, "venus") {
-        crate::kprintln!("[installer] pkgbuilder.img has no Venus driver. '{}' gets no GPU.", opts.package);
-        opts.gpu = false;
-    }
+    let without_gpu = opts.gpu && !in_use && !ext4::container_image_has_root_file(&disk, "venus");
+    opts.gpu &= !without_gpu;
 
     let replaces = ImageReplacement::new(&image_path(&out_vol, &image))
         .map_err(|e| format!("Cannot install '{}': {e}", opts.package))?;
@@ -616,9 +616,10 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
         || String::from("new isolated container"),
         |t| format!("{image}.img of '{}'", t.label),
     );
-    let msg = format!("Installing '{}' ({}) into {place}...", opts.package, opts.source.label());
+    let again = if aur && in_use { " It builds the AUR packages of this container again." } else { "" };
+    let msg = format!("Installing '{}' ({}) into {place}...{again}", opts.package, opts.source.label());
     let mut st = STATE.lock();
-    st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces }));
+    st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces, without_gpu }));
     st.status = msg.clone();
     st.error = None;
     Ok(msg)
@@ -718,7 +719,7 @@ pub fn poll_install_completion() -> Option<String> {
 }
 
 fn finish_install(active: &ActiveInstall) -> Result<String, String> {
-    let ActiveInstall { opts, out_vol, image, target, replaces } = active;
+    let ActiveInstall { opts, out_vol, image, target, replaces, without_gpu } = active;
     let path = format!("{}/{}", images_dir(out_vol), install_folder(replaces.id()));
     let folder = GuestFolder::new(out_vol, path);
     let receipt = read_receipt(&folder, &opts.package, replaces.id())?;
@@ -754,6 +755,9 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
             .map_err(|e| format!("'{program}' is not in the container '{}' yet: {e}. Install again.", target.label))?;
     }
     Ok(match done {
+        InstalledEntry::Added(label) if *without_gpu => {
+            format!("Installed '{label}' without the GPU, because pkgbuilder.img has no Venus driver")
+        }
         InstalledEntry::Added(label) => format!("Installed '{label}' — ready to launch in Apps"),
         InstalledEntry::Kept(label) => format!("Reinstalled '{label}' with its existing container settings"),
     })

@@ -67,7 +67,7 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
         name: String::from(id.name()),
         detail: String::from("CranOS app"),
         icon: app_icon(id),
-        running: s.desktop.windows[id.index()].open,
+        running: crate::dock_ui::open_apps(&s.desktop).any(|open| open == id),
         section: Some(SYSTEM),
         words,
         open: Action::new(act(shared, UiAction::WinOpen(id))),

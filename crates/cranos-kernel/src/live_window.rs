@@ -873,13 +873,70 @@ pub fn foreground_uses_v2() -> bool {
     !w.v2.windows().is_empty()
 }
 
-/// Returns `true` when each running guest has windows of its own. The common window of the guests is
-/// not on the desktop then.
-pub fn guests_have_own_windows() -> bool {
+/// Program in a guest without windows of its own. All these guests share one window.
+#[derive(Clone, PartialEq)]
+pub struct CommonGuest {
+    pub binding: Binding,
+    /// Number of the program in a shared guest.
+    pub launch: Option<u32>,
+    pub label: String,
+    /// Entry of the Linux catalog.
+    pub entry: Option<usize>,
+    /// The common window shows this guest.
+    pub shown: bool,
+}
+
+/// Programs that use the common window, the guest in front last. A guest leaves the list when a
+/// person closes it. It can need seconds for its end.
+pub fn common_guests() -> Vec<CommonGuest> {
     let recovery = crate::win_agent_host::recovery_desktop_binding();
-    let slot = windows();
-    let own = |w: &Window| !w.v2.windows().is_empty() && recovery != Some(w.channel.id);
-    !slot.menu && !slot.items.is_empty() && slot.items.iter().all(own)
+    let ending = ending_surfaces();
+    let catalog = catalog();
+    let guests: Vec<_> = {
+        let slot = windows();
+        let front = slot.items.last().filter(|_| !slot.menu).map(|w| w.channel.id);
+        slot.items
+            .iter()
+            .filter(|w| w.v2.windows().is_empty() || recovery == Some(w.channel.id))
+            .filter(|w| !ending.contains(&w.channel.id.surface))
+            .map(|w| CommonGuest {
+                binding: w.channel.id,
+                launch: None,
+                label: w.label(&catalog).unwrap_or_else(|| String::from("Linux")),
+                entry: w.app,
+                shown: front == Some(w.channel.id),
+            })
+            .collect()
+    };
+    let mut programs = Vec::new();
+    for guest in guests {
+        let members = crate::zygote_bridge::programs_of(&catalog, guest.binding);
+        if members.is_empty() {
+            programs.push(guest);
+            continue;
+        }
+        programs.extend(members.into_iter().map(|(launch, label, entry)| CommonGuest {
+            launch: Some(launch),
+            label,
+            entry,
+            ..guest.clone()
+        }));
+    }
+    programs
+}
+
+/// Name of what the common window of the guests shows. `None` stands for the page with all
+/// containers.
+pub fn common_window_name() -> Option<String> {
+    let catalog = catalog();
+    let (binding, label) = {
+        let slot = windows();
+        let front = slot.items.last().filter(|_| !slot.menu)?;
+        (front.channel.id, front.label(&catalog))
+    };
+    let programs = crate::zygote_bridge::programs_of(&catalog, binding);
+    let names: Vec<String> = programs.into_iter().map(|program| program.1).collect();
+    Some(if names.is_empty() { label.unwrap_or_else(|| String::from("Linux")) } else { names.join(", ") })
 }
 
 /// Drains any pending `META_OP_START_MOVE` drag request targeting a specific v2 [`HostWindowId`].
@@ -2280,23 +2337,12 @@ pub fn focused_container_info() -> Option<FocusedContainerInfo> {
     }
     let w = slot.items.last()?;
     let cat = catalog();
-    let (label, image) = w
-        .app
-        .and_then(|i| cat.get(i))
-        .map(|e| (e.label.clone(), String::from(e.image())))
-        .unwrap_or_else(|| {
-            (
-                w.shared_title
-                    .clone()
-                    .unwrap_or_else(|| String::from("Container")),
-                String::new(),
-            )
-        });
+    let entry = w.app.and_then(|i| cat.get(i));
     Some(FocusedContainerInfo {
         binding: w.channel.id,
         app_index: w.app,
-        label,
-        image,
+        label: w.label(&cat).unwrap_or_else(|| String::from("Container")),
+        image: entry.map_or_else(String::new, |e| String::from(e.image())),
         saved: w.saved,
         client_decorations: w.client_decorations,
         active_windows: w.active_windows.max(1),
@@ -2313,9 +2359,7 @@ pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
         .enumerate()
         .map(|(i, w)| {
             let lbl = w
-                .shared_title
-                .clone()
-                .or_else(|| w.app.and_then(|idx| cat.get(idx)).map(|e| e.label.clone()))
+                .label(&cat)
                 .unwrap_or_else(|| format!("Container #{}", w.channel.id.surface));
             (w.channel.id.surface, lbl, !slot.menu && i == last_idx)
         })
@@ -2329,6 +2373,14 @@ fn windows() -> SpinMutexGuard<'static, Windows> {
 impl Window {
     fn is_app_window(&self) -> bool {
         self.app.is_some() || self.shared_title.is_some()
+    }
+
+    fn label(&self, catalog: &[linux_app::Entry]) -> Option<String> {
+        if self.channel.id.instance == 0 {
+            return Some(String::from("Remote display"));
+        }
+        let entry = self.app.and_then(|index| catalog.get(index));
+        self.shared_title.clone().or_else(|| entry.map(|entry| entry.label.clone()))
     }
 
     fn focus(&mut self, focused: bool, now: u64) {
@@ -2867,13 +2919,22 @@ pub fn close(surface: u64) {
     }
 }
 
+/// Guests that a person closed and that have not ended.
+fn ending_surfaces() -> Vec<u64> {
+    PENDING_CLOSES.lock().iter().map(|pending| pending.0).collect()
+}
+
 /// Closes a guest and shows the next one in the common window of the guests. Returns `false` when
-/// no other guest runs. A guest can need seconds for its end, so it leaves the window first.
+/// the window shows nothing else. A guest can need seconds for its end, so it leaves the window
+/// first.
 pub fn close_and_show_next(surface: u64) -> bool {
     close(surface);
-    let mut ending: Vec<u64> = PENDING_CLOSES.lock().iter().map(|pending| pending.0).collect();
+    let mut ending = ending_surfaces();
     ending.push(surface);
     let mut slot = windows();
+    if slot.menu || slot.items.last().is_some_and(|w| w.channel.id.surface != surface) {
+        return true;
+    }
     let Some(next) = slot.items.iter().rposition(|w| !ending.contains(&w.channel.id.surface)) else {
         return false;
     };
@@ -3685,20 +3746,14 @@ pub fn status_json() -> String {
     )
 }
 
+/// Detail next to the name of the program in the title bar of the common window.
 pub fn subtitle() -> String {
-    match windows().items.last() {
+    let slot = windows();
+    match slot.items.last().filter(|_| !slot.menu) {
         None => "Linux applications".into(),
-        Some(w) if w.channel.id.instance == 0 => "Remote display".into(),
+        Some(w) if w.channel.id.instance == 0 => String::new(),
         Some(w) if w.front.is_none() => "Starting Linux".into(),
-        Some(w) => {
-            let cat = catalog();
-            let label = w
-                .shared_title
-                .as_deref()
-                .or_else(|| w.app.and_then(|i| cat.get(i)).map(|a| a.label.as_str()))
-                .unwrap_or("Linux");
-            format!("{label}    {}    {} x {}", if w.saved { "Saved" } else { "Temporary" }, w.size.0, w.size.1)
-        }
+        Some(w) => format!("{}    {} x {}", if w.saved { "Saved" } else { "Temporary" }, w.size.0, w.size.1),
     }
 }
 

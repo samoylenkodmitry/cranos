@@ -5818,14 +5818,28 @@ fn kernel_main(
                     }
                 }
                 UiAction::CloseGuest(surface) => {
-                    if surface == live_window::surface() {
-                        let others = live_window::close_and_show_next(surface);
-                        let mut s = shared.borrow_mut();
-                        if !others {
-                            s.desktop.close(desktop::AppId::Guest);
-                        }
-                        s.notify();
+                    let front = surface == live_window::surface();
+                    let stays = live_window::close_and_show_next(surface);
+                    let mut s = shared.borrow_mut();
+                    if front && !stays {
+                        s.desktop.close(desktop::AppId::Guest);
                     }
+                    s.notify();
+                }
+                UiAction::ShowGuest { binding, dock } => {
+                    let shown = live_window::common_guests()
+                        .iter()
+                        .any(|guest| guest.binding == binding && guest.shown);
+                    let next = if dock && shown {
+                        UiAction::WinDockClick(desktop::AppId::Guest)
+                    } else if live_window::focus_live_surface(binding) {
+                        UiAction::WinOpen(desktop::AppId::Guest)
+                    } else {
+                        continue;
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.actions.push(next);
+                    s.notify();
                 }
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();

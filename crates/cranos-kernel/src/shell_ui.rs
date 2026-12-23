@@ -147,9 +147,7 @@ impl Front {
     fn name(&self) -> String {
         match self {
             Self::Desktop => String::from("Desktop"),
-            Self::Builtin(AppId::Guest) => crate::live_window::focused_container_info()
-                .map_or_else(|| String::from(AppId::Guest.name()), |c| c.label),
-            Self::Builtin(id) => String::from(id.name()),
+            Self::Builtin(id) => window_name(*id),
             Self::Guest(_, name) | Self::Native(name) => name.clone(),
         }
     }
@@ -570,12 +568,19 @@ pub fn launcher_shortcut() -> String {
         .unwrap_or_default()
 }
 
-/// Action that ends a built-in app.
+/// Name of the program in the window of a built-in app.
+pub fn window_name(id: AppId) -> String {
+    let guest = (id == AppId::Guest).then(crate::live_window::common_window_name).flatten();
+    guest.unwrap_or_else(|| String::from(id.name()))
+}
+
+/// Action that ends the program in the window of a built-in app. The page with all containers ends
+/// no guest.
 pub fn quit(id: AppId) -> UiAction {
-    match id {
-        AppId::Guest => UiAction::CloseGuest(crate::live_window::surface()),
-        id => UiAction::WinClose(id),
+    if id == AppId::Guest && crate::live_window::common_window_name().is_some() {
+        return UiAction::CloseGuest(crate::live_window::surface());
     }
+    UiAction::WinClose(id)
 }
 
 /// Menu below the name of the front program.
@@ -636,13 +641,15 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
     }
     items.push(tile_command(shared, d));
     let mut windows = Vec::new();
-    for id in ALL_APPS {
-        let w = d.windows[id.index()];
-        if w.open {
-            let command = Command::new(id.name(), act(shared, UiAction::WinOpen(id)))
-                .checked(matches!(front, Front::Builtin(f) if *f == id));
-            windows.push(command.into());
-        }
+    let is_front = |id| matches!(front, Front::Builtin(f) if *f == id);
+    for id in crate::dock_ui::open_apps(d) {
+        let command = Command::new(id.name(), act(shared, UiAction::WinOpen(id)));
+        windows.push(command.checked(is_front(id)).into());
+    }
+    for guest in crate::live_window::common_guests() {
+        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let command = Command::new(guest.label, act(shared, show));
+        windows.push(command.checked(guest.shown && is_front(AppId::Guest)).into());
     }
     for task in crate::live_window::v2_dock_tasks(48) {
         let command = Command::new(guest_name(&task), act(shared, UiAction::FocusV2Window(task.host_id)))

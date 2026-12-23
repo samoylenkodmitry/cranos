@@ -139,6 +139,8 @@ pub enum UiAction {
     StartGuest(Option<usize>, bool),
     OpenOrResumeContainer(usize),
     CloseGuest(u64),
+    /// Shows a guest in the common window. A dock click on the guest in front hides the window.
+    ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
     SelectGuest(u64, u64),
     WinMinimize(AppId),
     WinMaximize(AppId),

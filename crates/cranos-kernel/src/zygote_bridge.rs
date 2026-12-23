@@ -11,7 +11,8 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppState,
+    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppRecord,
+    ZygoteAppState,
     ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
 
@@ -283,7 +284,10 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
 pub fn entry_of_launch(catalog: &[Entry], binding: Binding, launch_id: u32) -> Option<usize> {
     let guard = GROUPS.lock();
     let table = &guard.iter().find(|g| g.binding == binding)?.table;
-    let app = table.apps().iter().find(|app| app.app_id == launch_id)?;
+    entry_of(catalog, table, table.apps().iter().find(|app| app.app_id == launch_id)?)
+}
+
+fn entry_of(catalog: &[Entry], table: &ZygoteGroupTable, app: &ZygoteAppRecord) -> Option<usize> {
     let same = |entry: &Entry| {
         entry.share_group.as_deref() == Some(table.group.as_str())
             && entry.image() == table.image
@@ -292,6 +296,16 @@ pub fn entry_of_launch(catalog: &[Entry], binding: Binding, launch_id: u32) -> O
     app.catalog_index
         .filter(|&index| catalog.get(index).is_some_and(same))
         .or_else(|| catalog.iter().position(same))
+}
+
+/// Programs that run in the shared guest `binding`: the launch, the name and the catalog entry.
+pub fn programs_of(catalog: &[Entry], binding: Binding) -> Vec<(u32, String, Option<usize>)> {
+    let guard = GROUPS.lock();
+    let Some(table) = guard.iter().find(|g| g.binding == binding).map(|g| &g.table) else {
+        return Vec::new();
+    };
+    let program = |app: &ZygoteAppRecord| (app.app_id, app.label.clone(), entry_of(catalog, table, app));
+    table.active_apps().map(program).collect()
 }
 
 /// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
@@ -456,6 +470,24 @@ pub fn enqueue_kill(group: &str, app_id: u32) -> Result<(), String> {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }
     Ok(())
+}
+
+/// Ends one program of the shared guest `binding`. Returns `false` when no other program runs in
+/// it. The guest itself has to end then.
+pub fn end_launch(binding: Binding, launch_id: u32) -> bool {
+    let mut guard = GROUPS.lock();
+    let Some(slot) = guard.iter_mut().find(|g| g.binding == binding) else {
+        return false;
+    };
+    if slot.table.active_app_count() < 2 || slot.table.enqueue_kill(launch_id).is_err() {
+        return false;
+    }
+    let pooled = slot.pooled_slot;
+    drop(guard);
+    if let Some(p) = pooled {
+        let _ = crate::svm_smp::wake_app_vcpu0(p);
+    }
+    true
 }
 
 /// Gracefully shuts down a shared Zygote host VM.

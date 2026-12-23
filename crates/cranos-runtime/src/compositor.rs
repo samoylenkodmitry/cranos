@@ -706,6 +706,17 @@ impl CompositorScene {
         true
     }
 
+    /// Changes the opacity of a layer without an upload.
+    pub fn set_opacity(&mut self, id: HostWindowId, opacity: u8) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id && w.opacity != opacity) else {
+            return false;
+        };
+        win.opacity = opacity;
+        let bounds = win.visible.then(|| win.screen_bounds(self.screen_w, self.screen_h)).flatten();
+        self.add_damage(bounds);
+        true
+    }
+
     /// Resizes a window's backing texture: bumps `backing_gen` and `content_rev`, retires the
     /// old backing after the active GPU fence, and preserves `HostWindowId`, focus, menu owner,
     /// and any active pointer capture.

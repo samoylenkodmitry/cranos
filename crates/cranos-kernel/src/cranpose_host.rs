@@ -1493,6 +1493,7 @@ pub struct CranposeHost {
     height_px: u32,
     primary: CachedSurface,
     window_surfaces: Vec<(NodeId, CachedSurface)>,
+    gpu_shadows: GpuShadows,
     areas_scratch: Vec<PixelRect>,
     shade: ShadePainter,
     needs_initial_paint: bool,
@@ -1562,6 +1563,7 @@ impl CranposeHost {
             height_px,
             primary: CachedSurface::new(width_px, height_px),
             window_surfaces,
+            gpu_shadows: GpuShadows::default(),
             areas_scratch: Vec::new(),
             shade: ShadePainter::default(),
             needs_initial_paint: true,
@@ -1908,8 +1910,9 @@ impl CranposeHost {
         let scale = self.router.scale;
         let active_root = self.router.active_root;
         let mut focused_host_id = None;
+        self.gpu_shadows.sync(&self.router.windows, &self.window_surfaces, scale);
         let mut layers: Vec<crate::gpu_compositor::DesktopLayerInput<'_>> =
-            Vec::with_capacity(self.router.windows.len());
+            Vec::with_capacity(self.router.windows.len() * 5);
         for win in &self.router.windows {
             let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
             else {
@@ -1924,6 +1927,8 @@ impl CranposeHost {
                 focused_host_id = Some(host_id);
             }
             let (cx, cy) = win.content_origin();
+            let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
+            self.gpu_shadows.push(win, scale, strength as u8, &mut layers);
             layers.push(crate::gpu_compositor::DesktopLayerInput {
                 host_id,
                 node_id: win.native_host_id.0,
@@ -1934,6 +1939,7 @@ impl CranposeHost {
                 content_rev: cached.content_rev,
                 visible: win.visible,
                 translucent: win.transparent || cached.corners.radius() > 0,
+                opacity: 255,
                 backdrop_blur_radius: 0,
                 rgba: &cached.rgba,
             });
@@ -2265,6 +2271,82 @@ impl CranposeHost {
         true
     }
 }
+
+/// Shadow pictures of the windows for the GPU compositor. A window move needs no new picture.
+#[derive(Default)]
+struct GpuShadows {
+    items: Vec<GpuShadow>,
+    /// Number of pictures drawn so far. The compositor uploads a picture with a new number.
+    drawn: u64,
+}
+
+struct GpuShadow {
+    window: NodeId,
+    /// Width, height and corner radius of the window.
+    shape: (u32, u32, u32),
+    bands: [edge::ShadowBand; 4],
+    rev: u64,
+}
+
+impl GpuShadows {
+    /// Draws the shadow of each new or resized window.
+    fn sync(&mut self, windows: &[ManagedWindow], surfaces: &[(NodeId, CachedSurface)], scale: f32) {
+        self.items.retain(|item| windows.iter().any(|win| win.id == item.window));
+        for win in windows.iter().filter(|win| win.shadow && !win.decorations) {
+            let Some((_, surface)) = surfaces.iter().find(|(id, _)| *id == win.id) else {
+                continue;
+            };
+            let shape = (surface.width, surface.height, surface.corners.radius());
+            let old = self.items.iter().position(|item| item.window == win.id);
+            if old.is_some_and(|i| self.items[i].shape == shape) {
+                continue;
+            }
+            self.drawn += 1;
+            let bands = edge::shadow_bands(shape.0, shape.1, shape.2, scale);
+            let item = GpuShadow { window: win.id, shape, bands, rev: self.drawn };
+            match old {
+                Some(i) => self.items[i] = item,
+                None => self.items.push(item),
+            }
+        }
+    }
+
+    /// Adds the shadow layers of `win`. A window that lost its shadow keeps hidden layers,
+    /// because the compositor never takes the ID of a removed layer again.
+    fn push<'a>(
+        &'a self,
+        win: &ManagedWindow,
+        scale: f32,
+        opacity: u8,
+        layers: &mut Vec<crate::gpu_compositor::DesktopLayerInput<'a>>,
+    ) {
+        let Some(item) = self.items.iter().find(|item| item.window == win.id) else {
+            return;
+        };
+        let (x, y) = win.content_origin();
+        let (x, y) = (libm::roundf(x * scale) as i32, libm::roundf(y * scale) as i32);
+        for (part, band) in item.bands.iter().enumerate() {
+            let id = SHADOW_LAYER | win.native_host_id.0 << 2 | part as u64;
+            layers.push(crate::gpu_compositor::DesktopLayerInput {
+                host_id: cranos_runtime::focus_contract::HostWindowId(id),
+                node_id: id,
+                dst_x: x + band.x,
+                dst_y: y + band.y,
+                width: band.width,
+                height: band.height,
+                content_rev: item.rev,
+                visible: win.visible && win.shadow,
+                translucent: true,
+                opacity,
+                backdrop_blur_radius: 0,
+                rgba: &band.rgba,
+            });
+        }
+    }
+}
+
+/// Bit of a layer ID that no window has.
+const SHADOW_LAYER: u64 = 1 << 62;
 
 /// Paints window shadows. It keeps the two density rows between frames.
 #[derive(Default)]

@@ -3291,9 +3291,6 @@ impl VmExecState<'_> {
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
                             let capture_tsc =
                                 unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
-                            let exit_after = flags
-                                & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
-                                != 0;
                             let home = match self.window {
                                 Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
                                 Some(Window::Application(id, _, None)) => {

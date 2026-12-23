@@ -63,10 +63,11 @@ FAULTS = {
     "own": """sync; sleep 7
 yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc status=none || report "no write"
 sleep 7; sync new && sleep 100; exit 3""",
+    # A guest cannot start a program from its image during the recovery. It already used `sleep`.
     "boot": """n=0
 while [ $n -lt 200 ] && error=$({ yes "$n" | head -c 100000 > "save$n" && sync "save$n"; } 2>&1); do
   n=$((n+1)); sleep 0.1; done
-report "saved=$n $error\"""",
+sleep 2; report "saved=$n $error\"""",
 }
 
 

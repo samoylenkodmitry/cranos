@@ -252,7 +252,7 @@ pub fn TextField(
         move || {
             let (value, placeholder) = (value.clone(), placeholder.clone());
             Row(
-                Modifier::empty().fill_max_height(),
+                Modifier::empty().fill_max_width().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     if let Some(symbol) = symbol {

@@ -58,7 +58,7 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
         AppId::Triage => (builtin_tag(id), "preferences system triage configuration"),
         AppId::Terminal => (builtin_tag(id), "shell console command"),
         AppId::Editor => (builtin_tag(id), "text code editor script assembly"),
-        AppId::Kiwix => (builtin_tag(id), "wikipedia zim library offline"),
+        AppId::Kiwix => (builtin_tag(id), "kiwix wikipedia zim library offline"),
         AppId::Web => (builtin_tag(id), "browser internet"),
         AppId::ComposeApp => (builtin_tag(id), "cranscript compose apps"),
         AppId::CranVr => (builtin_tag(id), "quest headset virtual reality"),

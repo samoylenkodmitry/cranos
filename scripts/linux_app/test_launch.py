@@ -2128,14 +2128,17 @@ class CranosInitParityTests(unittest.TestCase):
             mnt = Path(td) / "mnt"
             (mnt / "etc").mkdir(parents=True)
             (mnt / "apps").mkdir()
+            (mnt / "dri").mkdir()
+            (mnt / "dri/renderD128").write_text("", encoding="utf-8")
             (mnt / "etc/cran-guest").write_text("1\n", encoding="utf-8")
             (mnt / "etc/cran-vfs-daemon-v1").write_text("1\n", encoding="utf-8")
-            for helper in ("cranos_zygote", "vfs_ro"):
+            for helper in ("cranos_zygote", "vfs_ro", "net", "wl_headless"):
                 p = mnt / helper
                 p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 p.chmod(0o755)
-            for app in ("app_a", "shared", "pkgbuilder", "wine", "steam"):
+            for app in ("app_a", "app_x", "chrome", "shared", "pkgbuilder", "wine", "steam"):
                 (mnt / f"apps/{app}.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (mnt / "apps/app_x.x11").write_text("1\n", encoding="utf-8")
 
             def check(prog: str, extra_env: dict[str, str] | None = None) -> tuple[int, str]:
                 env = {"PATH": "/usr/bin:/bin", "CRANOS_SKIP_BASE_INIT": "1"}
@@ -2151,19 +2154,22 @@ class CranosInitParityTests(unittest.TestCase):
                 )
                 return r.returncode, r.stdout.strip()
 
-            # Native eligible cases.
-            for prog, extra in (
-                ("zygote", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro"}),
-                ("zygote", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro,beta:rw"}),
-                ("app_a", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro"}),
-                ("app_a", {"CRANOS_GRANTS": "0"}),
+            # Native eligible cases (zygote, X11, Wayland+Venus, web, live_snap, open_file).
+            for prog, extra, want_wl in (
+                ("zygote", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro"}, 0),
+                ("zygote", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro,beta:rw", "CRANOS_WEB": "1", "CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}, 0),
+                ("app_a", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro"}, 0),
+                ("app_a", {"CRANOS_GRANTS": "0"}, 0),
+                ("app_a", {"CRANOS_WEB": "1", "CRANOS_LIVE_SNAP": "1", "CRANOS_OPEN_FILE": "/grants/doc.pdf"}, 0),
+                ("chrome", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1", "CRANOS_LIVE_SNAP": "1", "CRANOS_OPEN_FILE": "/grants/doc.pdf"}, 1),
             ):
                 with self.subTest(native=(prog, extra)):
                     rc, out = check(prog, extra)
                     self.assertEqual(rc, 0, out)
                     self.assertIn("ELIG=NATIVE", out)
+                    self.assertIn(f"WAYLAND={want_wl}", out)
 
-            # Every fallback trigger must fall back to launch.sh before starting VFS or touching home.
+            # Every fallback trigger must fall back to launch.sh before starting VFS, mounting, or spawning net.
             fallbacks = [
                 ("app_a", {"CRANOS_SKIP_BASE_INIT": "0"}),
                 ("base", {}),
@@ -2174,17 +2180,16 @@ class CranosInitParityTests(unittest.TestCase):
                 ("app_a", {"CRANOS_HOME": "1"}),
                 ("app_a", {"CRANOS_AUDIO": "1"}),
                 ("app_a", {"CRANOS_VR_PORT": "9950"}),
+                ("app_a", {"CRANOS_VR_UDP_PORTS": "9900-9910"}),
                 ("app_a", {"CRANOS_VR_BUS": "1"}),
                 ("app_a", {"CRANOS_VR_AUDIO": "1"}),
                 ("app_a", {"CRANOS_DIRECT_GPU": "1"}),
                 ("app_a", {"CRANOS_NVENC": "1"}),
-                ("app_a", {"CRANOS_WEB": "1"}),
                 ("app_a", {"CRANOS_VFS_RO": "1"}),
                 ("app_a", {"CRANOS_VENUS": "1"}),
                 ("app_a", {"CRANOS_WAYLAND": "1"}),
-                ("app_a", {"CRANOS_LIVE_SNAP": "1"}),
+                ("app_x", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}),
                 ("app_a", {"CRANOS_SNAPSHOT_PREPARE": "1"}),
-                ("app_a", {"CRANOS_OPEN_FILE": "/grants/doc.pdf"}),
                 ("app_a", {"WINEPREFIX": "/tmp/home/prefix"}),
                 ("app_a", {"CRANOS_MOUNTS": "alpha:cow"}),
             ]
@@ -2194,7 +2199,20 @@ class CranosInitParityTests(unittest.TestCase):
                     self.assertEqual(rc, 1, (prog, extra, out))
                     self.assertIn("ELIG=FALLBACK", out)
 
-            # Fail-closed exit codes match launch.sh (64 for bad/missing prog, 79 for bad mounts).
+            # Missing renderD128 or missing wl_headless falls back cleanly before any side effects.
+            (mnt / "dri/renderD128").unlink()
+            rc, out = check("chrome", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1"})
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ELIG=FALLBACK", out)
+            (mnt / "dri/renderD128").write_text("", encoding="utf-8")
+            (mnt / "wl_headless").unlink()
+            rc, out = check("chrome", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1"})
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ELIG=FALLBACK", out)
+            (mnt / "wl_headless").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (mnt / "wl_headless").chmod(0o755)
+
+            # Fail-closed exit codes match launch.sh (64 bad/missing prog, 79 bad mounts, 77 missing net).
             for prog, extra, expected in (
                 ("../escape", {}, 64),
                 ("missing_app", {}, 64),
@@ -2205,7 +2223,6 @@ class CranosInitParityTests(unittest.TestCase):
                     rc, out = check(prog, extra)
                     self.assertEqual(rc, expected, out)
                     if expected == 64:
-                        # Reference launch.sh head produces the exact same 64 exit code.
                         head = LAUNCH_SH[: LAUNCH_SH.index("if [[ ${CRANOS_SKIP_BASE_INIT:-0}")].replace("/mnt", str(mnt))
                         sh_res = subprocess.run(
                             ["bash", "-c", head, "launch.sh", prog],
@@ -2216,9 +2233,17 @@ class CranosInitParityTests(unittest.TestCase):
                         )
                         self.assertEqual(sh_res.returncode, 64, sh_res.stderr)
 
-            # Missing etc/cran-vfs-daemon-v1 forces shell fallback when scoped VFS is needed.
+            # Missing /mnt/net with CRANOS_WEB=1 fails closed with 77 (after mount/fallback checks).
+            (mnt / "net").unlink()
+            rc, out = check("app_a", {"CRANOS_WEB": "1"})
+            self.assertEqual(rc, 77, out)
+            self.assertIn("ELIG=BAD_NET", out)
+            rc, out = check("app_a", {"CRANOS_WEB": "1", "CRANOS_MOUNTS": "bad:mode"})
+            self.assertEqual(rc, 79, out)
+
+            # Missing etc/cran-vfs-daemon-v1 forces shell fallback before spawning net or touching mounts.
             (mnt / "etc/cran-vfs-daemon-v1").unlink()
-            rc, out = check("app_a", {"CRANOS_DIR_HOME": "1"})
+            rc, out = check("app_a", {"CRANOS_DIR_HOME": "1", "CRANOS_WEB": "1"})
             self.assertEqual(rc, 1, out)
             self.assertIn("ELIG=FALLBACK", out)
 
@@ -2551,6 +2576,698 @@ sys.exit(4)
                     self.assertEqual(rc, 13, err)
                     launched = (root / "launch.log").read_text(encoding="utf-8").splitlines()
                     self.assertEqual(launched, ["zmain", "app001", "app064", "app065"], (mode, runner, launched))
+
+    def test_open_file_staging_parity_and_same_basename_handoff(self) -> None:
+        start = LAUNCH_SH.index("if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then")
+        end = LAUNCH_SH.index("\nif [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then", start)
+        block = LAUNCH_SH[start:end]
+
+        def run_both(tmp_dir: Path, grants_dir: Path, open_file: str) -> tuple[tuple[int, str, str], tuple[int, str, str]]:
+            sh_tmp = tmp_dir / "sh"
+            na_tmp = tmp_dir / "na"
+            sh_tmp.mkdir(parents=True, exist_ok=True)
+            na_tmp.mkdir(parents=True, exist_ok=True)
+            script = (
+                "set -euo pipefail\n"
+                "chown() { :; }; chmod() { :; }\n"
+                + block.replace("/grants/", f"{grants_dir}/").replace("/tmp/open", str(sh_tmp / "open"))
+                + '\necho "OUT=${CRANOS_OPEN_FILE:-UNSET}"\n'
+            )
+            sh = subprocess.run(
+                ["bash", "-c", script],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": open_file},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            na = subprocess.run(
+                [str(self._bin), "--stage-open", str(na_tmp), str(grants_dir)],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": open_file},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            return (
+                (sh.returncode, sh.stdout.strip().replace(str(sh_tmp), "<TMP>"), sh.stderr),
+                (na.returncode, na.stdout.strip().replace(str(na_tmp), "<TMP>"), na.stderr),
+            )
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            grants = root / "grants"
+            grants.mkdir()
+            (grants / "doc.pdf").write_bytes(b"%PDF")
+            (grants / "folder").mkdir()
+            (grants / "link.pdf").symlink_to(grants / "doc.pdf")
+
+            work = root / "work"
+            work.mkdir()
+            for fname in ("_photo.png", "-report.pdf", "f__DSC1234.jpg", "bad space.txt", ".hidden", "a" * 97):
+                (work / fname).write_bytes(f"data:{fname}".encode())
+            (work / "sym.png").symlink_to(work / "_photo.png")
+
+            for label, target, expect_out, expect_err in (
+                ("grants file", str(grants / "doc.pdf"), f"OUT={grants / 'doc.pdf'}", ""),
+                ("grants dir", str(grants / "folder"), f"OUT={grants / 'folder'}", ""),
+                ("grants symlink rejected", str(grants / "link.pdf"), "OUT=UNSET", "missing or symlink"),
+                ("grants dotdot missing", str(grants / "sub/../nope.pdf"), "OUT=UNSET", "missing or symlink"),
+                ("leading underscore", str(work / "_photo.png"), "OUT=<TMP>/open/_photo.png", ""),
+                ("leading dash", str(work / "-report.pdf"), "OUT=<TMP>/open/-report.pdf", ""),
+                ("mixed name", str(work / "f__DSC1234.jpg"), "OUT=<TMP>/open/f__DSC1234.jpg", ""),
+                ("unsafe space", str(work / "bad space.txt"), "OUT=UNSET", "rejected unsafe CRANOS_OPEN_FILE basename"),
+                ("unsafe dotfile", str(work / ".hidden"), "OUT=UNSET", "rejected unsafe CRANOS_OPEN_FILE basename"),
+                ("unsafe 97 chars", str(work / ("a" * 97)), "OUT=UNSET", "rejected unsafe CRANOS_OPEN_FILE basename"),
+                ("missing file", str(work / "missing.txt"), "OUT=UNSET", "missing or symlink"),
+                ("regular symlink", str(work / "sym.png"), "OUT=UNSET", "missing or symlink"),
+            ):
+                with self.subTest(case=label):
+                    case_dir = root / f"case_{label.replace(' ', '_')}"
+                    (sh_rc, sh_out, sh_err), (na_rc, na_out, na_err) = run_both(case_dir, grants, target)
+                    self.assertEqual(sh_rc, 0, sh_err)
+                    self.assertEqual(na_rc, 0, na_err)
+                    self.assertEqual(sh_out, expect_out)
+                    self.assertEqual(na_out, expect_out)
+                    if expect_err:
+                        self.assertIn(expect_err, sh_err)
+                        self.assertIn(expect_err, na_err)
+                    elif expect_out.startswith("OUT=<TMP>/open/"):
+                        rel = expect_out.removeprefix("OUT=<TMP>/")
+                        na_file = case_dir / "na" / rel
+                        self.assertEqual(na_file.read_bytes(), Path(target).read_bytes())
+                        self.assertEqual(na_file.stat().st_mode & 0o777, 0o444)
+
+            # Second file open with the SAME basename while an existing browser keeps the first
+            # file open: atomic rename preserves the first open inode AND forwards the second
+            # file into the running browser via SingletonSocket + CRANOS_OPEN_HANDLER.
+            stage_tmp = root / "same_base_tmp"
+            stage_tmp.mkdir()
+            d1 = root / "d1"
+            d2 = root / "d2"
+            d1.mkdir()
+            d2.mkdir()
+            f1 = d1 / "report.txt"
+            f2 = d2 / "report.txt"
+            f1.write_bytes(b"first-version-payload")
+            f2.write_bytes(b"second-version-payload")
+
+            r1 = subprocess.run(
+                [str(self._bin), "--stage-open", str(stage_tmp), str(grants)],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(f1)},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            staged = Path(r1.stdout.strip().removeprefix("OUT="))
+            self.assertEqual(staged, stage_tmp / "open/report.txt")
+            first_ino = staged.stat().st_ino
+            with staged.open("rb") as open_first_fd:
+                # Simulate existing browser with SingletonSocket and open handler.
+                home = root / "chrome_home"
+                (home / "profile").mkdir(parents=True)
+                sock_path = home / "profile/SingletonSocket"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                self.addCleanup(srv.close)
+
+                r2 = subprocess.run(
+                    [str(self._bin), "--stage-open", str(stage_tmp), str(grants)],
+                    env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(f2)},
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                staged2 = Path(r2.stdout.strip().removeprefix("OUT="))
+                self.assertEqual(staged2, staged)
+                self.assertNotEqual(staged2.stat().st_ino, first_ino)
+                self.assertEqual(staged2.stat().st_mode & 0o777, 0o444)
+                # Existing open fd MUST still read the uncorrupted first file.
+                self.assertEqual(open_first_fd.read(), b"first-version-payload")
+                # New open of the staged path reads the second file.
+                self.assertEqual(staged2.read_bytes(), b"second-version-payload")
+
+                # Warm chrome.sh handoff must forward the second file to the existing browser.
+                forward_log = root / "chrome_forward.log"
+                fake_chrome = root / "fake_chrome"
+                fake_chrome.write_text(
+                    f"#!{sys.executable}\n"
+                    "import pathlib, sys\n"
+                    'p = sys.argv[-1].removeprefix("file://")\n'
+                    f"pathlib.Path({str(forward_log)!r}).write_text(sys.argv[-1] + '|' + pathlib.Path(p).read_text())\n",
+                    encoding="utf-8",
+                )
+                fake_chrome.chmod(0o755)
+                handler = root / "cranos-chrome-open.sh"
+                chrome_src = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", td + "/")
+                chrome_src = chrome_src.replace("/dev/dri/renderD128", "/dev/null")
+                chrome_src = chrome_src.replace("/opt/google/chrome/chrome", str(fake_chrome))
+                res_warm = subprocess.run(
+                    ["bash", "-c", chrome_src],
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(home),
+                        "WAYLAND_DISPLAY": "wayland-0",
+                        "CRANOS_OPEN_FILE": str(staged2),
+                        "CRANOS_OPEN_HANDLER": str(handler),
+                    },
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(res_warm.returncode, 0, res_warm.stderr)
+                self.assertTrue(sock_path.exists(), "SingletonSocket must stay intact")
+                self.assertEqual(
+                    forward_log.read_text(encoding="utf-8"),
+                    f"file://{staged2}|second-version-payload",
+                )
+
+    def test_web_network_setup_parity_with_launch_sh(self) -> None:
+        start = LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then")
+        end = LAUNCH_SH.index("\nif [[ ${1:-} == zygote ]]; then", start)
+        block = LAUNCH_SH[start:end]
+
+        def run_case(runner: str, net_script: str | None) -> tuple[int, list[str]]:
+            with tempfile.TemporaryDirectory(dir="/tmp") as td:
+                root = Path(td)
+                mnt = root / "mnt"
+                sys_net = root / "sys_net"
+                tmp_dir = root / "tmp"
+                mnt.mkdir()
+                sys_net.mkdir()
+                tmp_dir.mkdir()
+                if net_script is not None:
+                    net_bin = mnt / "net"
+                    net_bin.write_text(
+                        "#!/bin/bash\n"
+                        + net_script.replace("/SYS_NET", str(sys_net)),
+                        encoding="utf-8",
+                    )
+                    net_bin.chmod(0o755)
+                if runner == "launch.sh":
+                    ip_log = tmp_dir / "ip.log"
+                    fake_ip = root / "ip"
+                    fake_ip.write_text(
+                        f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> {ip_log}\n",
+                        encoding="utf-8",
+                    )
+                    fake_ip.chmod(0o755)
+                    sh_block = (
+                        block.replace("/mnt/net", str(mnt / "net"))
+                        .replace("/sys/class/net", str(sys_net))
+                        .replace("/tmp/cranos-net.ready", str(tmp_dir / "cranos-net.ready"))
+                    )
+                    script = (
+                        "set -euo pipefail\n"
+                        "trap 'kill ${network:-} 2>/dev/null || true' EXIT\n"
+                        + sh_block
+                    )
+                    res = subprocess.run(
+                        ["bash", "-c", script],
+                        env={"PATH": f"{root}:/usr/bin:/bin", "CRANOS_WEB": "1"},
+                        text=True,
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    lines = ip_log.read_text(encoding="utf-8").splitlines() if ip_log.exists() else []
+                    # Normalize ip invocations into canonical actions matching cranos_init's net.log.
+                    norm: list[str] = []
+                    if "addr add 10.77.0.2/30 dev cran0" in lines and "link set cran0 up" in lines and "route add default dev cran0" in lines:
+                        norm.append("cran0 10.77.0.2/30 up default")
+                    if "link set usb0 up" in lines:
+                        norm.append("usb0 up")
+                    return res.returncode, norm
+
+                res = subprocess.run(
+                    [str(self._bin), "--setup-web", str(mnt), str(sys_net), str(tmp_dir)],
+                    env={"PATH": "/usr/bin:/bin", "CRANOS_WEB": "1"},
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                log_p = tmp_dir / "net.log"
+                return res.returncode, (log_p.read_text(encoding="utf-8").splitlines() if log_p.exists() else [])
+
+        for label, net_script, expect_rc, expect_actions in (
+            (
+                "dual cran0+usb0 with ready file",
+                'mkdir -p /SYS_NET/usb0 /SYS_NET/cran0; : > "$CRANOS_NET_READY"; exec sleep 10\n',
+                0,
+                ["cran0 10.77.0.2/30 up default", "usb0 up"],
+            ),
+            (
+                "legacy cran0 only without ready file",
+                "mkdir -p /SYS_NET/cran0; exec sleep 10\n",
+                0,
+                ["cran0 10.77.0.2/30 up default"],
+            ),
+            (
+                "usb0 without ready file times out",
+                "mkdir -p /SYS_NET/usb0; exec sleep 10\n",
+                11,
+                [],
+            ),
+            (
+                "early exit net helper",
+                "exit 3\n",
+                11,
+                [],
+            ),
+            (
+                "missing net helper",
+                None,
+                77,
+                [],
+            ),
+        ):
+            with self.subTest(case=label):
+                sh_res = run_case("launch.sh", net_script)
+                na_res = run_case("cranos_init", net_script)
+                self.assertEqual(sh_res, (expect_rc, expect_actions), f"launch.sh: {sh_res}")
+                self.assertEqual(na_res, (expect_rc, expect_actions), f"cranos_init: {na_res}")
+
+    def test_wayland_session_keep_alive_handoff_and_cancel_retry_parity(self) -> None:
+        wl_server = f"#!{sys.executable}\n" + """
+import os, pathlib, socket, sys, time
+td = pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
+(td / "wl_argv.txt").write_text("\\n".join(sys.argv[1:]) + "\\n")
+(td / "wl_env.txt").write_text(
+    f"WL_OUTPUT={os.environ.get('CRANOS_WL_OUTPUT', '')}\\n"
+    f"OPAQUE_FILE={os.environ.get('CRANOS_WL_OPAQUE_FD_FILE', '')}\\n"
+    f"PID={os.getpid()}\\n"
+)
+fd198_open = False
+try:
+    os.fstat(198)
+    fd198_open = True
+except OSError:
+    pass
+(td / "wl_fd198.txt").write_text("1\\n" if fd198_open else "0\\n")
+opaque = os.environ.get("CRANOS_WL_OPAQUE_FD_FILE")
+if opaque and os.environ.get("TEST_WRITE_OPAQUE") == "1":
+    pathlib.Path(opaque).write_text("1\\n")
+if os.environ.get("WL_EARLY_EXIT") == "1":
+    sys.exit(2)
+sock_path = td / "wayland-0"
+try:
+    sock_path.unlink()
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX)
+s.bind(str(sock_path))
+s.listen(1)
+time.sleep(float(os.environ.get("WL_SECONDS", "20")))
+sys.exit(int(os.environ.get("WL_EXIT_CODE", "5")))
+"""
+
+        def run_wl_case(
+            runner: str,
+            prog: str,
+            clients: dict[str, str],
+            *,
+            x11_apps: tuple[str, ...] = (),
+            observer_body: str | None = None,
+            venus_core: bool = False,
+            extra_env: dict[str, str] | None = None,
+            handoff: bool = False,
+        ) -> tuple[int, list[str], str, Path]:
+            directory = tempfile.TemporaryDirectory(dir="/tmp")
+            self.addCleanup(directory.cleanup)
+            td = directory.name
+            root = Path(td)
+            (root / "apps").mkdir()
+            (root / "etc").mkdir()
+            (root / "dri").mkdir()
+            (root / "dri/renderD128").write_text("", encoding="utf-8")
+            (root / "dri/card0").write_text("card0", encoding="utf-8")
+            if venus_core:
+                (root / "etc/cran-venus-core").write_text("1\n", encoding="utf-8")
+            (root / "wl_headless").write_text(wl_server, encoding="utf-8")
+            (root / "wl_headless").chmod(0o755)
+            xwl_server = f"#!{sys.executable}\n" + """
+import os, pathlib, socket, sys, time
+td = pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
+(td / "xwl_argv.txt").write_text("\\n".join(sys.argv[1:]) + "\\n")
+s = socket.socket(socket.AF_UNIX)
+s.bind(str(td / "Xvfb.socket"))
+s.listen(1)
+time.sleep(15)
+"""
+            (root / "Xwayland").write_text(xwl_server, encoding="utf-8")
+            (root / "Xwayland").chmod(0o755)
+            for name, body in clients.items():
+                (root / f"apps/{name}.sh").write_text(body.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
+                (root / f"apps/{name}.sh").chmod(0o755)
+            for name in x11_apps:
+                (root / f"apps/{name}.x11").write_text("1\n", encoding="utf-8")
+
+            env = {
+                "HOME": td,
+                "XDG_RUNTIME_DIR": td,
+                "PATH": f"{td}:/usr/bin:/bin",
+                "CRANOS_VENUS": "1",
+                "CRANOS_WAYLAND": "1",
+                "CRANOS_KEEP_ALIVE": "1",
+                **(extra_env or {}),
+            }
+            if observer_body is not None:
+                obs = root / "observer.sh"
+                obs.write_text("#!/bin/bash\n" + observer_body.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
+                obs.chmod(0o755)
+                env["CRANOS_WL_OBSERVER"] = str(obs)
+
+            if runner == "session.sh":
+                session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
+                session = session.replace("/usr/bin/bash", "/bin/bash")
+                if sys.platform == "darwin":
+                    session = session.replace("read -r -t 0.25", "read -r -t 1")
+                session = (
+                    session.replace("/tmp/", td + "/")
+                    .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                    .replace("/mnt/", td + "/")
+                    .replace("-c /dev/dri/renderD128", f"-e {td}/dri/renderD128")
+                    .replace("--drm /dev/dri/renderD128", f"--drm {td}/dri/renderD128")
+                    .replace("/usr/bin/Xwayland", f"{td}/Xwayland")
+                )
+                cmd = ["bash", "-c", session, "session", f"{td}/apps/{prog}.sh"]
+            else:
+                flag = "--handoff" if handoff else "--session"
+                cmd = [str(self._bin), flag, td, prog]
+
+            res = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=20)
+            return res.returncode, res.stdout.splitlines(), res.stderr, root
+
+        # 1. Dual-runner parity across Wayland env, opaque-fd, argv, keep-alive exits 12/13/14, and lazy Xwayland.
+        env_probe = (
+            "touch /tmp/cranos-first-present\n"
+            "printf 'VK=%s\\nGBM=%s\\nWL=%s\\nGDK=%s\\nMOZ=%s\\nDISP=%s\\nOPENH=%s\\nOPAQUE=%s\\nOPAQUEF=%s\\n' "
+            "\"${VK_ICD_FILENAMES:-}\" \"${GBM_BACKEND:-}\" \"${WAYLAND_DISPLAY:-}\" \"${GDK_BACKEND:-}\" "
+            "\"${MOZ_ENABLE_WAYLAND:-}\" \"${DISPLAY:-UNSET}\" \"${CRANOS_OPEN_HANDLER:-UNSET}\" "
+            "\"${CRANOS_VENUS_OPAQUE_FD:-UNSET}\" \"${CRANOS_WL_OPAQUE_FD_FILE:-UNSET}\" > /tmp/client_env.txt\n"
+            "until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done\n"
+            "echo 2 > /tmp/cranos-ctl.fifo\n"
+        )
+        x11_child = (
+            "printf 'XDISP=%s\\nXGDK=%s\\nXGEOM=%s\\nXWL=%s\\n' "
+            "\"${DISPLAY:-}\" \"${GDK_BACKEND:-}\" \"${CRANOS_X11_GEOMETRY:-}\" \"${WAYLAND_DISPLAY:-UNSET}\" "
+            "> /tmp/x11_child_env.txt\n"
+        )
+        for runner in ("session.sh", "cranos_init"):
+            with self.subTest(wayland_env_and_xwayland=runner):
+                rc, lines, err, root = run_wl_case(
+                    runner,
+                    "chrome",
+                    {"chrome": env_probe, "legacy": x11_child},
+                    x11_apps=("legacy",),
+                    observer_body="for ((i=0;i<250;i++)); do [[ -f /tmp/x11_child_env.txt ]] && exit 0; sleep .02; done; exit 9",
+                    venus_core=True,
+                    extra_env={
+                        "TEST_WRITE_OPAQUE": "1",
+                        "CRANOS_WL_DUMP": "/tmp/wl.dump",
+                        "CRANOS_WL_EVENTS": "/tmp/wl.ev",
+                        "CRANOS_WL_CLIPBOARD": "/tmp/wl.clip",
+                    },
+                )
+                self.assertEqual(rc, 0, (runner, lines, err))
+                self.assertEqual(
+                    (root / "client_env.txt").read_text(encoding="utf-8").splitlines(),
+                    [
+                        "VK=/usr/share/vulkan/icd.d/virtio_icd.json",
+                        "GBM=venus",
+                        "WL=wayland-0",
+                        "GDK=wayland",
+                        "MOZ=1",
+                        "DISP=UNSET",
+                        f"OPENH={root / 'cranos-chrome-open.sh'}",
+                        "OPAQUE=1",
+                        "OPAQUEF=UNSET",
+                    ],
+                )
+                self.assertEqual(
+                    (root / "x11_child_env.txt").read_text(encoding="utf-8").splitlines(),
+                    ["XDISP=:0", "XGDK=x11", "XGEOM=1280x720", "XWL=UNSET"],
+                )
+                wl_args = (root / "wl_argv.txt").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    wl_args,
+                    [
+                        "--width", "1280", "--height", "720",
+                        "--drm", str(root / "dri/renderD128"),
+                        "--socket", "wayland-0",
+                        "--switch-windows", "--hypercall",
+                        "--dump", "/tmp/wl.dump",
+                        "--event-fifo", "/tmp/wl.ev",
+                        "--clipboard-out", "/tmp/wl.clip",
+                    ],
+                )
+                self.assertTrue((root / "cranos-wl.pid").read_text(encoding="utf-8").strip().isdigit())
+                self.assertIn("-geometry", (root / "xwl_argv.txt").read_text(encoding="utf-8").splitlines())
+
+        for label, extra_env, obs_body, clients, expect in (
+            ("early wl exit 12", {"WL_EARLY_EXIT": "1"}, None, {"client": "echo never"}, [12, []]),
+            ("wl fail exit 13", {"WL_SECONDS": "0.3", "WL_EXIT_CODE": "5"}, "exec sleep 5", {"client": "echo ok"}, [13, ["ok", "wl_headless ended with status 5"]]),
+            ("observer fail exit 13", {"WL_SECONDS": "20"}, "sleep .3; exit 7", {"client": "echo ok"}, [13, ["ok", "observer ended with status 7"]]),
+            ("client fail before frame exit 14", {"WL_SECONDS": "20"}, "exec sleep 20", {"client": "echo bad; exit 137"}, [14, ["bad", "client ended with status 137 before a frame"]]),
+        ):
+            for runner in ("session.sh", "cranos_init"):
+                with self.subTest(case=label, runner=runner):
+                    rc, lines, err, _ = run_wl_case(runner, "client", clients, observer_body=obs_body, extra_env=extra_env)
+                    self.assertEqual([rc, lines], expect, (runner, err))
+
+        # 2. Live-snap + venus-output fd 197 -> fd 198 handoff (and fallback without recursion).
+        for venus_mode in ("present", "fallback"):
+            with self.subTest(handoff_venus_mode=venus_mode), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                root = Path(td)
+                (root / "apps").mkdir()
+                (root / "etc").mkdir()
+                (root / "dri").mkdir()
+                (root / "dri/renderD128").write_text("", encoding="utf-8")
+                (root / "dri/card0").write_text("card0", encoding="utf-8")
+                (root / "wl_headless").write_text(wl_server, encoding="utf-8")
+                (root / "wl_headless").chmod(0o755)
+                (root / "cranos_snap_wait").write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, pathlib, subprocess, sys\n"
+                    f"td = pathlib.Path({td!r})\n"
+                    "assert sys.argv[1:3] == ['--live-session', '--'], sys.argv\n"
+                    "os.fstat(197)\n"
+                    "(td / 'snap_saw.txt').write_text(os.environ.get('CRANOS_OPEN_HANDLER', '') + '\\n')\n"
+                    "rc = subprocess.run(sys.argv[3:], pass_fds=(197,)).returncode\n"
+                    "os.close(197)\n"
+                    "sys.exit(rc)\n",
+                    encoding="utf-8",
+                )
+                (root / "cranos_snap_wait").chmod(0o755)
+                if venus_mode == "present":
+                    vo_body = (
+                        f"#!{sys.executable}\n"
+                        "import os, pathlib, socket, sys\n"
+                        f"td = pathlib.Path({td!r})\n"
+                        "os.fstat(197)\n"
+                        "os.close(197)\n"
+                        "a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "os.dup2(b.fileno(), 198)\n"
+                        "os.set_inheritable(198, True)\n"
+                        "b.close()\n"
+                        "os.environ['CRANOS_WL_OUTPUT'] = '1280x720'\n"
+                        "(td / 'venus_output_ran.txt').write_text('present\\n')\n"
+                        "os.execv(sys.argv[1], sys.argv[1:])\n"
+                    )
+                else:
+                    vo_body = (
+                        f"#!{sys.executable}\n"
+                        "import os, pathlib, sys\n"
+                        f"td = pathlib.Path({td!r})\n"
+                        "os.fstat(197)\n"
+                        "os.close(197)\n"
+                        "(td / 'venus_output_ran.txt').write_text('fallback\\n')\n"
+                        "os.execv(sys.argv[1], sys.argv[1:])\n"
+                    )
+                (root / "venus-output").write_text(vo_body, encoding="utf-8")
+                (root / "venus-output").chmod(0o755)
+                probe_py = root / "chrome_probe.py"
+                probe_py.write_text(
+                    "import os, pathlib\n"
+                    "open198 = True\n"
+                    "try:\n"
+                    "    os.fstat(198)\n"
+                    "except OSError:\n"
+                    "    open198 = False\n"
+                    f"pathlib.Path({str(root / 'chrome_seen.txt')!r}).write_text(\n"
+                    "    f\"WL_OUT={os.environ.get('CRANOS_WL_OUTPUT', 'UNSET')}|FD198={int(open198)}|OPENH={os.environ.get('CRANOS_OPEN_HANDLER', '')}\"\n"
+                    ")\n",
+                    encoding="utf-8",
+                )
+                (root / "apps/chrome.sh").write_text(
+                    f"#!/bin/bash\ntouch {td}/cranos-first-present\n{sys.executable} {probe_py}\n",
+                    encoding="utf-8",
+                )
+                (root / "apps/chrome.sh").chmod(0o755)
+                obs = root / "obs.sh"
+                obs.write_text("#!/bin/bash\nsleep .5; exit 0\n", encoding="utf-8")
+                obs.chmod(0o755)
+                res = subprocess.run(
+                    [str(self._bin), "--handoff", td, "chrome"],
+                    env={
+                        "HOME": td,
+                        "XDG_RUNTIME_DIR": td,
+                        "PATH": f"{td}:/usr/bin:/bin",
+                        "CRANOS_VENUS": "1",
+                        "CRANOS_WAYLAND": "1",
+                        "CRANOS_KEEP_ALIVE": "1",
+                        "CRANOS_LIVE_SNAP": "1",
+                        "CRANOS_WL_OBSERVER": str(obs),
+                        "WL_SECONDS": "20",
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual((root / "snap_saw.txt").read_text().strip(), str(root / "cranos-chrome-open.sh"))
+                self.assertEqual((root / "venus_output_ran.txt").read_text().strip(), venus_mode)
+                self.assertEqual(
+                    (root / "wl_fd198.txt").read_text().strip(),
+                    "1" if venus_mode == "present" else "0",
+                )
+                self.assertEqual(
+                    (root / "chrome_seen.txt").read_text().strip(),
+                    f"WL_OUT=UNSET|FD198=0|OPENH={root / 'cranos-chrome-open.sh'}",
+                )
+
+        # 3. Cancelled Wayland launch followed by retry gets a brand-new display and observer.
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            import signal
+            import time
+
+            root = Path(td)
+            (root / "apps").mkdir()
+            (root / "etc").mkdir()
+            (root / "dri").mkdir()
+            (root / "dri/renderD128").write_text("", encoding="utf-8")
+            (root / "wl_headless").write_text(wl_server, encoding="utf-8")
+            (root / "wl_headless").chmod(0o755)
+            obs_log = root / "obs_pids.log"
+            obs = root / "obs.sh"
+            obs.write_text(
+                f"#!/bin/bash\nprintf '%s\\n' \"$$\" >> {obs_log}\n"
+                "if [[ ${OBS_EXIT_FAST:-0} == 1 ]]; then sleep .2; exit 0; fi\n"
+                "exec sleep 20\n",
+                encoding="utf-8",
+            )
+            obs.chmod(0o755)
+            (root / "apps/chrome.sh").write_text(
+                f"#!/bin/bash\ntouch {td}/cranos-first-present\nexec sleep 20\n",
+                encoding="utf-8",
+            )
+            (root / "apps/chrome.sh").chmod(0o755)
+            base_env = {
+                "HOME": td,
+                "XDG_RUNTIME_DIR": td,
+                "PATH": f"{td}:/usr/bin:/bin",
+                "CRANOS_VENUS": "1",
+                "CRANOS_WAYLAND": "1",
+                "CRANOS_KEEP_ALIVE": "1",
+                "CRANOS_WL_OBSERVER": str(obs),
+                "WL_SECONDS": "20",
+            }
+            p1 = subprocess.Popen(
+                [str(self._bin), "--session", td, "chrome"],
+                env=base_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if (root / "cranos-wl.pid").exists() and obs_log.exists() and obs_log.read_text().strip():
+                    break
+                time.sleep(0.02)
+            wl_pid_1 = int((root / "cranos-wl.pid").read_text().strip())
+            obs_pid_1 = int(obs_log.read_text().splitlines()[0])
+            p1.send_signal(signal.SIGTERM)
+            p1.communicate(timeout=5)
+            for old_pid in (wl_pid_1, obs_pid_1):
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(old_pid, 0)
+
+            p2 = subprocess.run(
+                [str(self._bin), "--session", td, "chrome"],
+                env={**base_env, "OBS_EXIT_FAST": "1"},
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            wl_pid_2 = int((root / "cranos-wl.pid").read_text().strip())
+            obs_pids = [int(x) for x in obs_log.read_text().splitlines() if x.strip()]
+            self.assertEqual(len(obs_pids), 2)
+            self.assertNotEqual(wl_pid_1, wl_pid_2)
+            self.assertNotEqual(obs_pids[0], obs_pids[1])
+
+        # 4. Startup cancellation with SIGTERM-ignoring server/net helper MUST escalate to SIGKILL
+        #    within bounded grace and reap the exact child (no 7 s hang or orphan process).
+        for mode, expect_rc in (("x11", 10), ("wayland", 12), ("web", 11)):
+            with self.subTest(term_ignoring_cancel=mode), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                import signal
+                import time
+
+                root = Path(td)
+                ready_file = root / "started.pid"
+                stub = (
+                    "#!/bin/bash\n"
+                    "trap '' TERM\n"
+                    f"printf '%s\\n' \"$$\" > {ready_file}\n"
+                    "exec sleep 7\n"
+                )
+                if mode == "web":
+                    mnt = root / "mnt"
+                    sys_net = root / "sys_net"
+                    tmp_dir = root / "tmp"
+                    mnt.mkdir()
+                    sys_net.mkdir()
+                    tmp_dir.mkdir()
+                    (mnt / "net").write_text(stub, encoding="utf-8")
+                    (mnt / "net").chmod(0o755)
+                    cmd = [str(self._bin), "--setup-web", str(mnt), str(sys_net), str(tmp_dir)]
+                    env = {"PATH": "/usr/bin:/bin", "CRANOS_WEB": "1"}
+                else:
+                    (root / "apps").mkdir()
+                    (root / "etc").mkdir()
+                    (root / "dri").mkdir()
+                    (root / "dri/renderD128").write_text("", encoding="utf-8")
+                    (root / "apps/chrome.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                    (root / "apps/chrome.sh").chmod(0o755)
+                    srv_name = "wl_headless" if mode == "wayland" else "Xvfb"
+                    (root / srv_name).write_text(stub, encoding="utf-8")
+                    (root / srv_name).chmod(0o755)
+                    (root / "x11").write_text("#!/bin/bash\nexec sleep 7\n", encoding="utf-8")
+                    (root / "x11").chmod(0o755)
+                    cmd = [str(self._bin), "--session", td, "chrome"]
+                    env = {
+                        "HOME": td,
+                        "XDG_RUNTIME_DIR": td,
+                        "PATH": f"{td}:/usr/bin:/bin",
+                        "CRANOS_KEEP_ALIVE": "1",
+                    }
+                    if mode == "wayland":
+                        env["CRANOS_VENUS"] = "1"
+                        env["CRANOS_WAYLAND"] = "1"
+
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if ready_file.exists() and ready_file.read_text().strip().isdigit():
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(ready_file.exists(), f"{mode} stub never started")
+                child_pid = int(ready_file.read_text().strip())
+                t_term = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=2.0)
+                elapsed = time.monotonic() - t_term
+                self.assertEqual(proc.returncode, expect_rc, mode)
+                self.assertLess(elapsed, 1.5, f"{mode} startup cancel blocked for {elapsed:.2f}s")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
 
 
 class XkbcompCacheTests(unittest.TestCase):

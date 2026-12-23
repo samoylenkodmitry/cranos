@@ -1,9 +1,10 @@
 /*
- * Test driver for `cranos_init.c` (#252 Phase 1).
+ * Test driver for `cranos_init.c` (#252).
  *
- * Exposes `cranos_init.c`'s eligibility decision, home/bookmark seeding, and X11 keep-alive
- * supervisor against isolated temp directories so `test_launch.py` can execute the exact same
- * behavioral parity suite against both `launch.sh`/`session.sh` and `cranos_init`.
+ * Exposes `cranos_init.c`'s eligibility decision, home/bookmark seeding, `CRANOS_OPEN_FILE`
+ * staging, `CRANOS_WEB` net setup, `venus-output`/`--live-session` handoff, and X11/Wayland
+ * keep-alive supervisor against isolated temp directories so `test_launch.py` can execute the
+ * exact same behavioral parity suite against both `launch.sh`/`session.sh` and `cranos_init`.
  */
 #define CRANOS_INIT_TEST 1
 #include "cranos_init.c"
@@ -47,27 +48,58 @@ static void run_self_tests(void) {
     assert(valid_prog_name("../bad") == 0);
     assert(valid_prog_name("has.dot") == 0);
 
+    /* 4. Open-file basename validation matches launch.sh regex. */
+    assert(valid_open_basename("_photo.png") == 1);
+    assert(valid_open_basename("-report.pdf") == 1);
+    assert(valid_open_basename("f__DSC1234.jpg") == 1);
+    assert(valid_open_basename(".") == 0);
+    assert(valid_open_basename("..") == 0);
+    assert(valid_open_basename(".hidden") == 0);
+    assert(valid_open_basename("bad space.txt") == 0);
+    assert(valid_open_basename("bad/slash.txt") == 0);
+    assert(valid_open_basename("bad$meta.txt") == 0);
+    char ok96[97], bad97[98];
+    memset(ok96, 'a', 96);
+    ok96[96] = '\0';
+    memset(bad97, 'a', 97);
+    bad97[97] = '\0';
+    assert(valid_open_basename(ok96) == 1);
+    assert(valid_open_basename(bad97) == 0);
+
     printf("TEST_CRANOS_INIT_SELF_OK\n");
 }
 
 static int run_check_elig_cli(const char *mnt_dir, const char *prog) {
+    char net_bin[320], wl_bin[320], render_path[320];
+    snprintf(net_bin, sizeof(net_bin), "%s/net", mnt_dir);
+    snprintf(wl_bin, sizeof(wl_bin), "%s/wl_headless", mnt_dir);
+    snprintf(render_path, sizeof(render_path), "%s/dri/renderD128", mnt_dir);
+
     struct cranos_init_cfg cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.mnt_dir = mnt_dir;
+    cfg.net_bin = net_bin;
+    cfg.wl_headless_bin = wl_bin;
+    cfg.dri_render_path = render_path;
     cfg.check_fuse_dev = 0;
+    cfg.check_dri_char_dev = 0;
 
     struct mount_spec mounts[MAX_MOUNTS];
     int mcnt = 0;
     int need_scoped = 0;
-    enum init_elig elig = check_hot_path_eligibility(&cfg, prog, mounts, &mcnt, &need_scoped);
+    int use_wayland = 0;
+    enum init_elig elig = check_hot_path_eligibility(
+        &cfg, prog, mounts, &mcnt, &need_scoped, &use_wayland
+    );
     const char *label = "UNKNOWN";
     switch (elig) {
         case ELIG_NATIVE: label = "NATIVE"; break;
         case ELIG_FALLBACK_SHELL: label = "FALLBACK"; break;
         case ELIG_BAD_ARG: label = "BAD_ARG"; break;
+        case ELIG_BAD_NET: label = "BAD_NET"; break;
         case ELIG_BAD_MOUNT: label = "BAD_MOUNT"; break;
     }
-    printf("ELIG=%s NEED_SCOPED=%d MOUNTS=%d\n", label, need_scoped, mcnt);
+    printf("ELIG=%s NEED_SCOPED=%d MOUNTS=%d WAYLAND=%d\n", label, need_scoped, mcnt, use_wayland);
     return (int)elig;
 }
 
@@ -85,39 +117,134 @@ static int run_seed_home_cli(const char *home_dir, const char *host_dir) {
     return 0;
 }
 
-static int run_session_cli(const char *td, const char *prog) {
-    char sock[320], ctl[320], fp[320], out[320], xpid[320], apid[320], mode[320];
-    char xvfb[320], x11[320];
-    snprintf(sock, sizeof(sock), "%s/Xvfb.socket", td);
-    snprintf(ctl, sizeof(ctl), "%s/cranos-ctl.fifo", td);
-    snprintf(fp, sizeof(fp), "%s/cranos-first-present", td);
-    snprintf(out, sizeof(out), "%s/output", td);
-    snprintf(xpid, sizeof(xpid), "%s/cranos-x11.pid", td);
-    snprintf(apid, sizeof(apid), "%s/cranos-app.pid", td);
-    snprintf(mode, sizeof(mode), "%s/cranos-init.mode", td);
-    snprintf(xvfb, sizeof(xvfb), "%s/Xvfb", td);
-    snprintf(x11, sizeof(x11), "%s/x11", td);
+static int run_stage_open_cli(const char *tmp_dir, const char *grants_dir) {
+    struct cranos_init_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.tmp_dir = tmp_dir;
+    cfg.grants_dir = grants_dir;
+    cfg.drop_privs = 0;
+
+    int rc = stage_open_file(&cfg);
+    if (rc != 0) return 1;
+    const char *out = getenv("CRANOS_OPEN_FILE");
+    printf("OUT=%s\n", (out && out[0]) ? out : "UNSET");
+    return 0;
+}
+
+static int run_setup_web_cli(const char *mnt_dir, const char *sys_net_dir, const char *tmp_dir) {
+    char net_bin[320], net_ready[320], net_log[320];
+    snprintf(net_bin, sizeof(net_bin), "%s/net", mnt_dir);
+    snprintf(net_ready, sizeof(net_ready), "%s/cranos-net.ready", tmp_dir);
+    snprintf(net_log, sizeof(net_log), "%s/net.log", tmp_dir);
 
     struct cranos_init_cfg cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.mnt_dir = td;
-    cfg.tmp_dir = td;
-    cfg.run_dir = td;
-    cfg.home_dir = td;
-    cfg.x11_sock_path = sock;
-    cfg.ctl_fifo_path = ctl;
-    cfg.first_present_path = fp;
-    cfg.output_path = out;
-    cfg.x11_pid_path = xpid;
-    cfg.app_pid_path = apid;
-    cfg.mode_marker_path = mode;
-    cfg.xvfb_bin = xvfb;
-    cfg.x11_bin = x11;
-    cfg.bash_bin = "/bin/bash";
-    cfg.drop_privs = 0;
-    cfg.check_fuse_dev = 0;
+    cfg.mnt_dir = mnt_dir;
+    cfg.tmp_dir = tmp_dir;
+    cfg.sys_net_dir = sys_net_dir;
+    cfg.net_bin = net_bin;
+    cfg.net_ready_default = net_ready;
+    cfg.net_log_path = net_log;
+    cfg.configure_net_ioctl = 0;
 
-    return run_native_x11_session(&cfg, prog);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_init_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    pid_t net_pid = -1;
+    int rc = setup_web_network(&cfg, &net_pid);
+    if (net_pid > 1) {
+        terminate_and_reap_child(net_pid, 200);
+    }
+    return rc;
+}
+
+struct session_paths {
+    char sock[320];
+    char ctl[320];
+    char fp[320];
+    char out[320];
+    char xpid[320];
+    char wlpid[320];
+    char apid[320];
+    char mode[320];
+    char xvfb[320];
+    char x11[320];
+    char wl[320];
+    char xwl[320];
+    char render[320];
+    char card[320];
+    char root_owner[320];
+    char snap_wait[320];
+    char open_handler[320];
+};
+
+static void fill_session_cfg(
+    const char *self_bin,
+    const char *td,
+    struct session_paths *p,
+    struct cranos_init_cfg *cfg
+) {
+    snprintf(p->sock, sizeof(p->sock), "%s/Xvfb.socket", td);
+    snprintf(p->ctl, sizeof(p->ctl), "%s/cranos-ctl.fifo", td);
+    snprintf(p->fp, sizeof(p->fp), "%s/cranos-first-present", td);
+    snprintf(p->out, sizeof(p->out), "%s/output", td);
+    snprintf(p->xpid, sizeof(p->xpid), "%s/cranos-x11.pid", td);
+    snprintf(p->wlpid, sizeof(p->wlpid), "%s/cranos-wl.pid", td);
+    snprintf(p->apid, sizeof(p->apid), "%s/cranos-app.pid", td);
+    snprintf(p->mode, sizeof(p->mode), "%s/cranos-init.mode", td);
+    snprintf(p->xvfb, sizeof(p->xvfb), "%s/Xvfb", td);
+    snprintf(p->x11, sizeof(p->x11), "%s/x11", td);
+    snprintf(p->wl, sizeof(p->wl), "%s/wl_headless", td);
+    snprintf(p->xwl, sizeof(p->xwl), "%s/Xwayland", td);
+    snprintf(p->render, sizeof(p->render), "%s/dri/renderD128", td);
+    snprintf(p->card, sizeof(p->card), "%s/dri/card0", td);
+    snprintf(p->root_owner, sizeof(p->root_owner), "%s/root-venus-output", td);
+    snprintf(p->snap_wait, sizeof(p->snap_wait), "%s/cranos_snap_wait", td);
+    snprintf(p->open_handler, sizeof(p->open_handler), "%s/cranos-chrome-open.sh", td);
+
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->self_bin = self_bin;
+    cfg->mnt_dir = td;
+    cfg->tmp_dir = td;
+    cfg->run_dir = td;
+    cfg->home_dir = td;
+    cfg->dri_render_path = p->render;
+    cfg->dri_card_path = p->card;
+    cfg->venus_output_root_bin = p->root_owner;
+    cfg->snap_wait_bin = p->snap_wait;
+    cfg->wl_headless_bin = p->wl;
+    cfg->xwayland_bin = p->xwl;
+    cfg->x11_sock_path = p->sock;
+    cfg->ctl_fifo_path = p->ctl;
+    cfg->first_present_path = p->fp;
+    cfg->output_path = p->out;
+    cfg->x11_pid_path = p->xpid;
+    cfg->wl_pid_path = p->wlpid;
+    cfg->app_pid_path = p->apid;
+    cfg->mode_marker_path = p->mode;
+    cfg->chrome_open_handler_path = p->open_handler;
+    cfg->xvfb_bin = p->xvfb;
+    cfg->x11_bin = p->x11;
+    cfg->bash_bin = "/bin/bash";
+    cfg->drop_privs = 0;
+    cfg->check_fuse_dev = 0;
+    cfg->check_dri_char_dev = 0;
+    cfg->configure_net_ioctl = 0;
+}
+
+static int run_session_cli(const char *self_bin, const char *td, const char *prog, int handoff_mode) {
+    struct session_paths p;
+    struct cranos_init_cfg cfg;
+    fill_session_cfg(self_bin, td, &p, &cfg);
+    setenv("CRANOS_INIT_TEST_TD", td, 1);
+    int use_wl = should_use_wayland(&cfg, prog);
+    if (handoff_mode) {
+        return launch_native_session_handoff(&cfg, prog, use_wl);
+    }
+    return use_wl ? run_native_wayland_session(&cfg, prog) : run_native_x11_session(&cfg, prog);
 }
 
 int main(int argc, char **argv) {
@@ -125,15 +252,35 @@ int main(int argc, char **argv) {
         run_self_tests();
         return 0;
     }
+    if (argc == 3 && strcmp(argv[1], "--session-only") == 0) {
+        const char *td = getenv("CRANOS_INIT_TEST_TD");
+        if (!td || !td[0]) return 64;
+        struct session_paths p;
+        struct cranos_init_cfg cfg;
+        fill_session_cfg(argv[0], td, &p, &cfg);
+        return run_session_only(&cfg, argv[2]);
+    }
     if (argc == 4 && strcmp(argv[1], "--check-elig") == 0) {
         return run_check_elig_cli(argv[2], argv[3]);
     }
     if (argc == 4 && strcmp(argv[1], "--seed-home") == 0) {
         return run_seed_home_cli(argv[2], argv[3]);
     }
-    if (argc == 4 && strcmp(argv[1], "--session") == 0) {
-        return run_session_cli(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "--stage-open") == 0) {
+        return run_stage_open_cli(argv[2], argv[3]);
     }
-    fprintf(stderr, "usage: test_cranos_init --self-test | --check-elig <mnt> <prog> | --seed-home <home> <host> | --session <td> <prog>\n");
+    if (argc == 5 && strcmp(argv[1], "--setup-web") == 0) {
+        return run_setup_web_cli(argv[2], argv[3], argv[4]);
+    }
+    if (argc == 4 && strcmp(argv[1], "--session") == 0) {
+        return run_session_cli(argv[0], argv[2], argv[3], 0);
+    }
+    if (argc == 4 && strcmp(argv[1], "--handoff") == 0) {
+        return run_session_cli(argv[0], argv[2], argv[3], 1);
+    }
+    fprintf(stderr, "usage: test_cranos_init --self-test | --check-elig <mnt> <prog> | "
+                    "--seed-home <home> <host> | --stage-open <tmp> <grants> | "
+                    "--setup-web <mnt> <sys_net> <tmp> | --session <td> <prog> | "
+                    "--handoff <td> <prog> | --session-only <prog>\n");
     return 64;
 }

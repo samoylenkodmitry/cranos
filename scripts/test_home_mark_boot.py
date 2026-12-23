@@ -38,10 +38,16 @@ pvfs calc_shared1+home={volume} Volume
 
 class Test:
     def __init__(self, desktop, log):
-        self.d, self.log, self.times = desktop, log, {}
+        self.d, self.log, self.times, self.faults = desktop, log, {}, []
         self.d.post("/desktop", {"action": "workspace", "id": 2})
         wait_storage_ready(self.d)
         self.memory = live_bytes(self.d)
+
+    def check(self, right, fault):
+        """Note a fault and go on, so one run shows every case."""
+        if not right:
+            self.faults.append(fault)
+            print(f"  FAULT {fault}", flush=True)
 
     def ok(self, reply):
         assert reply.get("ok"), reply
@@ -71,18 +77,21 @@ class Test:
         self.d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
         wait_app_released(self.d, self.memory)
         self.note("close", began)
-        assert not look or found, "the desktop shows no message"
+        self.check(not look or found, "the desktop shows no message")
         return self.log.read_text(errors="replace")[at:]
 
     def expect(self, what, home, continues, look=None):
         """The program continues, or it starts fresh and leaves a note in its home."""
-        exists = vfs(self.d, "read", f"/vol0/homes/{home}/launches.log").get("ok")
-        before = len(read_launches(self.d, home)) if exists else 0
+        before = self.starts(home)
         text = self.use(0, look)
-        new = len(read_launches(self.d, home)) - before
-        assert new == (0 if continues else 1), f"{what}: {new} new starts\n{text[-3000:]}"
-        print(f"  {what}: {'continues' if continues else 'starts fresh'}", flush=True)
+        new = self.starts(home) - before
+        self.check(new == (0 if continues else 1), f"{what}: {new} new starts")
+        print(f"  {what}: {'starts fresh' if new else 'continues'}", flush=True)
         return text
+
+    def starts(self, home):
+        exists = vfs(self.d, "read", f"/vol0/homes/{home}/launches.log").get("ok")
+        return len(read_launches(self.d, home)) if exists else 0
 
     def toast(self):
         deadline = time.monotonic() + 3
@@ -92,8 +101,8 @@ class Test:
             time.sleep(0.1)
         return False
 
-    def set_up(self, **values):
-        self.d.post("/config/containers", {"action": "upsert", "index": 0, **values})
+    def set_up(self, index=0, **values):
+        self.d.post("/config/containers", {"action": "upsert", "index": index, **values})
 
 
 def copies(text, program):
@@ -106,6 +115,7 @@ def marks(test):
     for processors in (2, 1):
         print(f"{processors} processors", flush=True)
         test.set_up(vcpus=processors)
+        test.set_up(2, vcpus=processors)
         d.client.delete("/vm/snapshots")
         test.expect("no saved memory", "one", False)
         test.times.clear()
@@ -117,7 +127,7 @@ def marks(test):
         test.expect("a change beside the home", "one", True)
         test.ok(vfs(d, "write", "/vol0/homes/one/note", "in the home"))
         text = test.expect("the desktop writes a file", "one", False, test.toast)
-        assert f"[home-mark] {CHANGED}" in text, text
+        test.check(f"[home-mark] {CHANGED}" in text, "the log has no message")
         test.expect("no change", "one", True)
         test.use(1)
         test.expect("another program replaces a file", "one", False)
@@ -128,11 +138,10 @@ def marks(test):
         test.set_up(home_dir="vol0:/homes/one")
         test.expect("the first home again", "one", True)
         text = test.use(0, saved=False)
-        assert not copies(text, "calc_persist"), f"a temporary start took the memory of the home\n{text}"
+        test.check(not copies(text, "calc_persist"), "a temporary start took the memory of the home")
         test.expect("a temporary start before", "one", True)
-        assert not copies(test.use(2), "calc_shared1")
-        assert copies(test.use(2), "calc_shared1"), "a program with its own volume does not continue"
-        print("  a program with its own volume: continues", flush=True)
+        test.check(not copies(test.use(2), "calc_shared1"), "the first start with a volume took a copy")
+        test.check(copies(test.use(2), "calc_shared1"), "a program with its own volume starts fresh")
 
 
 def old_storage(test):
@@ -141,7 +150,7 @@ def old_storage(test):
         test.expect("an old storage service", "one", False)
         test.expect("an old storage service", "one", False)
         saved = [s["name"] for s in test.d.get("/vm/snapshots")["snapshots"]]
-        assert not any("calc_persist" in name for name in saved), saved
+        test.check(not any("calc_persist" in name for name in saved), f"copies without a mark: {saved}")
     text = test.log.read_text(errors="replace")
     assert "STORAGE.CPO is too old. A program with a home folder starts fresh after each close." in text
 
@@ -171,6 +180,7 @@ def main():
         try:
             test = Test(Desktop(CranosClient("127.0.0.1", port), args.capture or tmp), log)
             (old_storage if args.old_storage else marks)(test)
+            assert not test.faults, "\n".join(test.faults)
         finally:
             if args.capture:
                 args.capture.mkdir(parents=True, exist_ok=True)

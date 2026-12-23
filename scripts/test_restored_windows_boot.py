@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Close programs into their saved memory and open them again. Each window must come back once.
+
+One program has three windows. Another one has a window with a dialog. The test runs on Linux with
+KVM, a C compiler, wayland-scanner and debugfs. It needs an unpacked bundle of build_desktop.py. The
+emulator has no GPU for the guest."""
+import argparse
+from collections import Counter
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, wait_released
+from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
+from test_guest_windows_boot import START, Desktop, add_files, build_client, libraries, wait_windows, windows
+from test_task_boot import probe
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "linux_app"))
+from build import build_compositor  # noqa: E402
+
+SERVER = "--socket twins-0 &\n"
+
+
+def titles(d):
+    return Counter(w["title"] for w in windows(d).values())
+
+
+def snapshot(d, session, close):
+    """Save the program. The desktop sends this request too when a person closes a program."""
+    reply = d.post("/vm/snapshot/app", {"surface_id": session, "exit": close})
+    assert reply["ok"], reply
+
+
+def press(d, code):
+    d.post("/input", {"type": "key", "code": code})
+
+
+def comes_back(d, entry, count, prepare=lambda: None):
+    session = start_entry(d, entry)
+    wait_windows(d, "the windows", lambda ws: len(ws) == (1 if entry else count))
+    prepare()
+    wait_windows(d, "all windows", lambda ws: len(ws) == count)
+    before, ids = titles(d), set(windows(d))
+    snapshot(d, session, False)
+    # The program stops for the copy and goes on. No event tells the end of this.
+    time.sleep(3)
+    assert set(windows(d)) == ids, ("a copy of an open program", titles(d))
+    for _ in range(2):
+        snapshot(d, session, True)
+        wait_windows(d, "the end", lambda ws: not ws)
+        wait_released(d)
+        session = start_entry(d, entry)
+        wait_windows(d, "the windows from the saved memory", lambda ws: len(ws) >= count)
+        # A second window for the same program would come with the second signal.
+        time.sleep(3)
+        assert titles(d) == before, ("windows after the restore", before, titles(d))
+    # The windows work. The first press goes to the window with the focus.
+    press(d, "a")
+    wait_windows(d, "a key", lambda ws: titles(d) != before and len(ws) == count)
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_windows(d, "the end", lambda ws: not ws)
+    wait_released(d)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("efi", "kernel", "initrd", "bundle"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--server", type=Path, help="another wl_headless for a comparison")
+    parser.add_argument("--capture", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="cranos-restored-") as directory:
+        tmp = Path(directory)
+        server, client, bridge = args.server or build_compositor(tmp), build_client(tmp), tmp / "x11"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "linux_app/x11.c",
+                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+        assert SERVER in START
+        starts = {}
+        for name, arguments in (("three", ""), ("dialog", "own")):
+            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+            script.write_text(START.replace("{arguments}", arguments).replace(
+                SERVER, SERVER + "echo $! >/tmp/cranos-wl.pid\n"))
+        image, esp, disk, cfg = (tmp / name for name in ("desktop.img", "esp.img", "disk.img", "LINUX.CFG"))
+        shutil.copyfile(args.bundle / "desktop.img", image)
+        add_files(image, {
+            "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server, "/twins": client,
+            **starts, **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+        })
+        cfg.write_text("desktop three Three windows\ndesktop dialog Dialog\n")
+        build_image(str(args.efi), str(esp), None,
+                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
+        build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
+
+        def run(port):
+            d = Desktop(CranosClient("127.0.0.1", port), args.capture)
+            comes_back(d, 0, 3)
+            print("PASS three windows stay three after a copy and two restores", flush=True)
+            comes_back(d, 1, 2, lambda: press(d, "d"))
+            print("PASS a window and its dialog come back once", flush=True)
+
+        probe(tmp, esp, model_disk=disk, exercise=run)
+
+
+if __name__ == "__main__":
+    main()

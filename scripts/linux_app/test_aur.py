@@ -169,9 +169,11 @@ with contextlib.redirect_stdout(out):
 packages = {}
 for file in map(Path, out.getvalue().split()):
     with tarfile.open(file) as tar:
-        packages[aur.package_name(file)] = {
+        packages[file.name.removesuffix(".pkg.tar")] = {
             m.name: tar.extractfile(m).read().decode() for m in tar if m.isreg() and m.name.startswith("usr/")}
-print(json.dumps({"packages": packages, "build root": (file.parent.parent / "root").exists()}))
+left = [p.name for p in Path("/proc").iterdir() if p.name.isdigit() and p.stat().st_uid == aur.BUILDER]
+print(json.dumps({"packages": packages, "processes": left,
+                  "build root": (file.parent.parent / "root").exists()}))
 """
 
 
@@ -179,10 +181,15 @@ print(json.dumps({"packages": packages, "build root": (file.parent.parent / "roo
 class BuildTests(unittest.TestCase):
     def test_builds_of_a_local_aur(self):
         LocalAur.packages = {
-            # The second build needs a program from the first one. The first leaves a process.
+            # The second build needs a program from the first one. The first leaves a process, settings
+            # for makepkg and a file name with an option for pacman. It looks for the installer too.
             "engine": recipe("engine", 'install -Dm755 /dev/stdin "$pkgdir/usr/bin/engine" <<< "echo engine"\n'
-                             "setsid sleep 1000 &"),
-            "shop": recipe("shop", 'mkdir -p "$pkgdir/usr/share/shop"\n'
+                             "setsid sleep 1000 &\n"
+                             'echo "PKGEXT=.none" | tee /tmp/left ~/.makepkg.conf\n'
+                             "touch \"$PKGDEST\"/$'0\\n--overwrite=*\\n.pkg.tar'\n"
+                             '! grep -l "[d]river.py" /proc/[0-9]*/cmdline || exit 1'),
+            "shop": recipe("shop", '[[ ! -e /tmp/left && ! -e ~/.makepkg.conf ]] || exit 1\n'
+                           'mkdir -p "$pkgdir/usr/share/shop"\n'
                            'bash /usr/bin/engine > "$pkgdir/usr/share/shop/made-by"\n'
                            'cp "$srcdir/data.txt" "$pkgdir/usr/share/shop/"', makedepends=["engine>=1", "bash"]),
             "broken": recipe("broken", "false"),
@@ -219,7 +226,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(json.loads(output), {
             "packages": {"engine": {"usr/bin/engine": "echo engine\n"},
                          "shop": {"usr/share/shop/data.txt": "data\n", "usr/share/shop/made-by": "engine\n"}},
-            "build root": False})
+            "processes": [], "build root": False})
         for name in ("broken", "altered"):
             status, output, log = results[name]
             self.assertEqual((status, output), (1, ""), log[-3000:])

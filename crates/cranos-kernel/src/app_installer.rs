@@ -337,6 +337,9 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
     } else if target.home_dir.is_some() {
         note.push_str(" The applications of this container use one home.");
     }
+    if STATE.lock().selected_source == PackageSource::Aur {
+        note.push_str(" The author of an AUR package can change every program in this image.");
+    }
     note
 }
 
@@ -754,12 +757,17 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
         join_container(target, &program, matches!(done, InstalledEntry::Added(_)))
             .map_err(|e| format!("'{program}' is not in the container '{}' yet: {e}. Install again.", target.label))?;
     }
+    // The author of an AUR package chooses the label.
+    let from = match opts.source {
+        PackageSource::Aur => format!(" from the AUR package {}", opts.package),
+        PackageSource::Official => String::new(),
+    };
     Ok(match done {
         InstalledEntry::Added(label) if *without_gpu => {
-            format!("Installed '{label}' without the GPU, because pkgbuilder.img has no Venus driver")
+            format!("Installed '{label}'{from} without the GPU, because pkgbuilder.img has no Venus driver")
         }
-        InstalledEntry::Added(label) => format!("Installed '{label}' — ready to launch in Apps"),
-        InstalledEntry::Kept(label) => format!("Reinstalled '{label}' with its existing container settings"),
+        InstalledEntry::Added(label) => format!("Installed '{label}'{from} — ready to launch in Apps"),
+        InstalledEntry::Kept(label) => format!("Reinstalled '{label}'{from} with its existing container settings"),
     })
 }
 

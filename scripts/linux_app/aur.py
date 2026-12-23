@@ -2,7 +2,8 @@
 
 The AUR holds build scripts of its users. `makepkg` runs such a script as an unprivileged user in a
 root folder of its own. That root gets signed packages from the Arch mirrors only. The guest is the
-security border: it reaches the internet and the folder of its job.
+security border: it reaches the internet and the folder of its job. pacman runs the install script of
+a finished package as root, so the author controls the whole image of the container.
 
 The program prints the files of the built packages. A package comes after the packages that it needs.
 """
@@ -13,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tarfile
@@ -155,18 +155,13 @@ class Builder:
             (self.root / "etc/resolv.conf").unlink(missing_ok=True)
             shutil.copyfile("/etc/resolv.conf", self.root / "etc/resolv.conf")
         with (self.root / "etc/passwd").open("a") as file:
-            file.write(f"cranos-build:x:{BUILDER}:{BUILDER}::/build:/bin/bash\n")
+            file.write(f"cranos-build:x:{BUILDER}:{BUILDER}::/build/.home:/bin/bash\n")
         with (self.root / "etc/group").open("a") as file:
             file.write(f"cranos-build:x:{BUILDER}:\n")
         # The image takes the files at once, so a compressed package would only cost time.
-        (self.root / "build/.makepkg.conf").write_text(
-            "OPTIONS+=(!debug !lto)\nPKGEXT=.pkg.tar\nPKGDEST=/build/out\n"
-            f"MAKEFLAGS=-j{os.cpu_count() or 1}\n")
-        (self.root / "build/out").mkdir()
-        self.give("build")
-
-    def give(self, folder: str):
-        subprocess.run(["chown", "-R", f"{BUILDER}:{BUILDER}", self.root / folder], check=True)
+        with (self.root / "etc/makepkg.conf").open("a") as file:
+            file.write("\nOPTIONS+=(!debug !lto)\nPKGEXT=.pkg.tar\nPKGDEST=/build/.out\n"
+                       f"MAKEFLAGS=-j{os.cpu_count() or 1}\n")
 
     def official(self, dep: str) -> bool:
         return self.pacman("-Sp", dep, quiet=True)
@@ -203,44 +198,43 @@ class Builder:
         print(f"==> {source.base}", file=sys.stderr, flush=True)
         if arch and not self.pacman("-S", "--needed", "--asdeps", *arch):
             raise BuildError(f"pacman cannot install what {source.base} needs")
-        self.give(f"build/{source.base}")
+        # The name of a package cannot start with a dot.
+        out = self.root / "build/.out"
+        folders = [self.root / "build" / source.base, self.root / "build/.home", out]
+        for folder in folders[1:]:
+            folder.mkdir()
+        subprocess.run(["chown", "-R", f"{BUILDER}:{BUILDER}", *folders], check=True)
         # --nodeps: the packages are there. pacman cannot run as this user.
         # --skippgpcheck: the guest has no keys of the authors. The checksums still hold.
         script = ('cd "/build/$1" && exec makepkg --nodeps --nocheck --skippgpcheck --noconfirm')
-        command = ["chroot", f"--userspec={BUILDER}:{BUILDER}", self.root, "/usr/bin/env", "-i",
-                   "HOME=/build", "USER=cranos-build", "LANG=C.UTF-8", "TERM=dumb",
+        # The kernel ends every process of the build together with makepkg. The build sees no other one.
+        command = ["unshare", "--pid", "--fork", f"--mount-proc={self.root / 'proc'}",
+                   "chroot", f"--userspec={BUILDER}:{BUILDER}", self.root, "/usr/bin/env", "-i",
+                   "HOME=/build/.home", "USER=cranos-build", "LANG=C.UTF-8", "TERM=dumb",
                    "PATH=/usr/local/bin:/usr/bin:/usr/bin/core_perl", "/bin/bash", "-c", script,
                    "makepkg", source.base]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr)
-        self.stop_processes()
         if done.returncode != 0:
             raise BuildError(f"makepkg cannot build {source.base} (status {done.returncode})")
         built = {}
-        for file in sorted((self.root / "build/out").iterdir()):
+        for file in sorted(out.iterdir()):
             if ".pkg.tar" in file.name and file.is_file() and not file.is_symlink():
-                target = self.work / "packages" / file.name
-                shutil.move(file, target)
-                built[package_name(target)] = target
+                name = self.package_name(file)
+                if name in packages:
+                    # The build script chose the old file name.
+                    built[name] = shutil.move(file, self.work / "packages" / f"{name}.pkg.tar")
         if missing := [name for name in packages if name not in built]:
             raise BuildError(f"the build of {source.base} made no package {missing[0]}")
-        # Sources can take more space than the packages.
-        shutil.rmtree(self.root / "build" / source.base)
+        # Sources can take more space than the packages. The next build must not find a file of this one.
+        subprocess.run(["find", *(self.root / name for name in ("build", "tmp", "var/tmp")), "-xdev",
+                        "-user", str(BUILDER), "-delete"], check=True)
         return [built[name] for name in packages]
 
-    def stop_processes(self):
-        """End what a build script left behind. It could hold a mount or change a later build."""
-        for _ in range(20):
-            left = [int(path.name) for path in Path("/proc").iterdir()
-                    if path.name.isdigit() and runs_as(path, BUILDER)]
-            for pid in left:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if not left:
-                return
-            time.sleep(0.1)
-        raise BuildError("a process of the build does not end")
+    def package_name(self, file: Path) -> str:
+        """Ask pacman, because it installs the file later. A package can contain more than one name."""
+        done = subprocess.run(["pacman", "--config", self.config, "-Qpq", file], stdout=subprocess.PIPE,
+                              stderr=sys.stderr, text=True)
+        return done.stdout.strip()
 
     def run(self, wanted: list[str]) -> list[Path]:
         (self.work / "packages").mkdir(parents=True)
@@ -261,25 +255,6 @@ class Builder:
             if subprocess.run(["umount", "-l", mount], stderr=sys.stderr).returncode != 0:
                 return
         shutil.rmtree(self.root, ignore_errors=True)
-
-
-def runs_as(process: Path, user: int) -> bool:
-    try:
-        # A process that ended can stay in the list until its parent asks for the status.
-        state = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()[0]
-        return state not in "ZX" and process.stat().st_uid == user
-    except OSError:
-        return False
-
-
-def package_name(file: Path) -> str:
-    with tarfile.open(file) as tar:
-        for member in tar:
-            if member.name == ".PKGINFO":
-                for line in tar.extractfile(member).read().decode(errors="replace").splitlines():
-                    if line.startswith("pkgname = "):
-                        return line.removeprefix("pkgname = ").strip()
-    raise BuildError(f"{file.name} is no package")
 
 
 def main():

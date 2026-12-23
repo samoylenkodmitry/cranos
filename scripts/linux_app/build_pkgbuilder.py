@@ -143,7 +143,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             "sort", "uniq", "mktemp", "mv", "tee", "head", "tail", "wc", "stat",
             "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
             "basename", "sh", "rmdir", "touch", "xargs", "date", "id", "whoami",
-            "glib-compile-schemas", "gdk-pixbuf-query-loaders", "update-mime-database",
+            "glib-compile-schemas", "gdk-pixbuf-query-loaders", "update-mime-database", "unshare",
         ):
             p = Path("/usr/bin") / prog
             if p.is_file():

@@ -74,10 +74,10 @@ The App Installer can add a package to a container that it built earlier. Each i
 The [AUR](https://aur.archlinux.org) holds build scripts of its users. Arch does not check them. [aur.py](../scripts/linux_app/aur.py) runs these scripts in the builder guest:
 
 - It reads `.SRCINFO` of the package and of each AUR package that it needs. It builds them in order. It takes all other packages from the signed Arch mirrors.
-- The build has a root folder of its own with `base-devel`. `makepkg` runs there as an unprivileged user. After each build the installer stops every process of this user.
+- The build has a root folder of its own with `base-devel`. `makepkg` runs there as an unprivileged user. Each build has its own process list, home folder and output folder. The kernel ends all its processes together with `makepkg`.
 - The build script can reach the internet. The guest gives it one empty folder and no file of the owner.
 - `makepkg` compares the checksums in the build script. It skips the PGP signatures of source files, because the image has no keys of their authors. It also skips the tests of the package.
-- The finished package installs with the rights of the author in the image of its container only. A program from the AUR can read the home folder of that container. Use a container of its own for a package without a known author.
+- pacman runs the install script of the finished package as root in the builder guest. The author can therefore change every program in the image of this container, also the official ones. Without a shared home these programs still have homes of their own, but the changed program can read its own home. The author can also choose the name and the report of the new application. The result message shows the AUR package next to the name. Use a container of its own for a package without a known author.
 
 Each install builds the AUR packages of the container again. The image list `/cran-packages-v1` marks them with `aur`. The installer needs a `pkgbuilder.img` with `/cran-install-aur-v1` and a `STORAGE.CPO` that keeps a guest inside its granted folder. It refuses an AUR package without them. The [host test](../scripts/linux_app/test_aur.py) builds packages from a local copy of the AUR. This part needs an Arch Linux machine with user namespaces.
 

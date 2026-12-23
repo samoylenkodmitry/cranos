@@ -444,13 +444,16 @@ int main(void) {
         assert(out_hdr.error == unsupported[i].error);
     }
 
-    /* 6. FUSE_FORGET produces zero reply and evicts inode cleanly. */
+    /* 6. FUSE_FORGET produces zero reply and evicts inode cleanly after the last use. */
     struct fuse_forget_in fgt;
     memset(&fgt, 0, sizeof(fgt));
     fgt.nlookup = 1;
     n = send_msg(&st, FUSE_FORGET, 13, file_ino, &fgt, sizeof(fgt), resp,
                  sizeof(resp));
     assert(n == 0);
+    assert(inode_find_by_id(&st, file_ino) != NULL);
+    char release[24] = {0};
+    send_msg(&st, FUSE_RELEASE, 13, file_ino, release, sizeof(release), resp, sizeof(resp));
     assert(inode_find_by_id(&st, file_ino) == NULL);
 
     /* 7. FUSE_DESTROY sets destroyed flag cleanly. */
@@ -462,6 +465,7 @@ int main(void) {
     VfsState rw;
     assert(vfs_state_init(&rw) == 0);
     rw.rw_enabled = 1;
+    clean_all_kept(&rw);
 
     n = send_msg(&rw, FUSE_LOOKUP, 20, FUSE_ROOT_ID, "home", 5, resp, sizeof(resp));
     memcpy(&out_hdr, resp, sizeof(out_hdr));
@@ -526,6 +530,7 @@ int main(void) {
     memcpy(&sfo, resp + sizeof(out_hdr), sizeof(sfo));
     assert(sfo.st.blocks == 1000000u && sfo.st.bavail == 450000u);
 
+    send_msg(&rw, FUSE_RELEASE, 26, note_ino, release, sizeof(release), resp, sizeof(resp));
     send_msg(&rw, FUSE_UNLINK, 27, home_ino, "note2.txt", 10, resp, sizeof(resp));
     memcpy(&out_hdr, resp, sizeof(out_hdr));
     assert(out_hdr.error == 0 && g_rw_unlinked == 1);

@@ -977,3 +977,47 @@ fn looks_like_utf8_text(bytes: &[u8]) -> bool {
     }
     core::str::from_utf8(sample).is_ok()
 }
+
+/// A program from kept memory has this time to ask for its item. The time starts when the guest runs
+/// again.
+pub const KEPT_OPEN_NS: u64 = 5_000_000_000;
+
+/// A file or an address for a program that comes back from its kept memory. A guest that can open
+/// one more item asks the desktop for items all the time. An older guest never asks. It would lose
+/// the item without a word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptOpen {
+    name: Option<String>,
+    until_ns: Option<u64>,
+}
+
+impl KeptOpen {
+    pub fn file(name: &str) -> Self {
+        Self { name: Some(name.into()), until_ns: None }
+    }
+
+    pub fn address() -> Self {
+        Self { name: None, until_ns: None }
+    }
+
+    /// The guest runs again. Before this moment its programs stand still and have no GPU.
+    pub fn wake(&mut self, now_ns: u64) {
+        self.until_ns.get_or_insert(now_ns.saturating_add(KEPT_OPEN_NS));
+    }
+
+    pub fn is_awake(&self) -> bool {
+        self.until_ns.is_some()
+    }
+
+    pub fn is_lost(&self, now_ns: u64) -> bool {
+        self.until_ns.is_some_and(|until| now_ns >= until)
+    }
+
+    pub fn lost_text(&self, program: &str) -> String {
+        let (what, again) = match &self.name {
+            Some(name) => (name.as_str(), "file"),
+            None => ("the address", "address"),
+        };
+        format!("{program} came back as you left it and cannot open {what}. Quit it, then open the {again} again.")
+    }
+}

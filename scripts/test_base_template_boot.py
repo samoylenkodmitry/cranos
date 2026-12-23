@@ -246,6 +246,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 'body=$(\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
+                '  printf "zone=%(%Z%z)T\\n" -1\n'
                 '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
                 '  printf "done=1\\n"\n'
                 ')\n'
@@ -255,6 +256,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 tree, "app_v1_group", "#2090f0", "540x580+10+60",
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
+                '  printf "zone=%(%Z%z)T\\n" -1\n'
                 '  printf "init_mode=%s\\n" "$(cat /tmp/cranos-init.mode 2>/dev/null || echo shell)"\n'
                 '  printf "done=1\\n"\n'
                 ')\n'
@@ -282,6 +284,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 'if [[ -f /tmp/xkb-real.log ]]; then while read -r _; do xkb_real=$((xkb_real+1)); done < /tmp/xkb-real.log; fi\n'
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
+                '  printf "zone=%(%Z%z)T\\n" -1\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
                 '  printf "beta=%s\\n" "$(test -e /host/beta && echo PRESENT || echo ABSENT)"\n'
                 '  printf "link=%s\\n" "$(test -L "$HOME/Host/alpha" && cat "$HOME/Host/alpha/a.txt" || echo NONE)"\n'
@@ -640,6 +643,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert vfs(d, "write", "/vol0/alpha/a.txt", "alpha-secret-a").get("ok") is True
     assert vfs(d, "write", "/vol0/beta/b.txt", "beta-secret-b").get("ok") is True
 
+    # A guest that starts cold gets the time zone of the desktop, also from an old image.
+    d.post("/config", {"time_zone": "Asia/Kolkata"})
     worst_tick_us = 0
 
     # 1. Cold-start control (before warming base:btst).
@@ -652,7 +657,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep = wait_vfs_report(d, "/vol0/homes/ga/report_ga1.txt")
     assert rep["group"] == "group_a" and rep["alpha"] == "alpha-secret-a" and rep["beta"] == "ABSENT", rep
-    assert rep["init_mode"] == "shell", rep
+    assert rep["init_mode"] == "shell" and rep["zone"] == "IST+0530", rep
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta = log.read_text(errors="replace")[off:]
@@ -758,7 +763,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
 
     # 4. Dedicated container mount transitions edited IN PLACE on ONE catalog row (index 4,
     #    container_key `btst/app_ded`): no-mounts -> add alpha:ro -> change to beta:rw -> remove mounts.
-    # 4a. Unmounted launch captures `app:btst/app_ded`.
+    # 4a. Unmounted launch captures `app:btst/app_ded~<its folder home>`.
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_d0 = start_entry(d, 4, saved=True)
@@ -773,7 +778,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=False)
     wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     snaps_d0 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
-    assert "app:btst/app_ded" in snaps_d0, f"expected unmounted app snapshot, got {snaps_d0}"
+    assert any(name.startswith("app:btst/app_ded~") for name in snaps_d0), f"expected unmounted app snapshot, got {snaps_d0}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
     # 4b. Edit index 4 in place to add mount alpha:ro: must skip & drop app:btst/app_ded,
@@ -801,7 +806,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert "Wrong magic value 0x00000000" not in delta_d, f"unexpected unbound virtio-mmio probe:\n{delta_d}"
     snaps_d1 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
-    assert "app:btst/app_ded" not in snaps_d1, f"mounted launch must drop/skip app snap: {snaps_d1}"
+    assert not any(name.startswith("app:btst/app_ded") for name in snaps_d1), f"mounted launch must drop/skip app snap: {snaps_d1}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
     # 4c. Edit index 4 in place to replace alpha:ro with beta:rw: must restore fresh from base:btst.
@@ -924,7 +929,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1m = wait_vfs_report(d, "/vol0/homes/v1m/report_v1m.txt")
-    assert rep_v1m["alpha"] == "alpha-secret-a" and rep_v1m["init_mode"] == "shell", rep_v1m
+    assert rep_v1m["alpha"] == "alpha-secret-a" and rep_v1m["init_mode"] == "shell" and rep_v1m["zone"] == "IST+0530", rep_v1m
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1m})
     wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1m = log.read_text(errors="replace")[off:]
@@ -939,7 +944,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1g = wait_vfs_report(d, "/vol0/homes/v1g/report_v1g.txt")
-    assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell", rep_v1g
+    assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell" and rep_v1g["zone"] == "IST+0530", rep_v1g
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1g})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta_v1g = log.read_text(errors="replace")[off:]

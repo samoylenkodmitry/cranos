@@ -1,5 +1,5 @@
 use cranos_runtime::intent::{
-    IntentTarget, IntentVerb, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
+    IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
     resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
@@ -294,4 +294,20 @@ fn a_link_goes_only_to_a_program_that_opens_its_scheme() {
     let none = resolve_media(MediaType::WebLink, None, &[], &[], &[]);
     assert_eq!(none.default, IntentTarget::Native(NativeHandler::WebReader));
     assert!(resolve_media(MediaType::MailLink, None, &[], &[], &[]).candidates.is_empty());
+}
+
+#[test]
+fn a_program_from_kept_memory_has_five_seconds_after_it_runs_again() {
+    let mut open = KeptOpen::file("note.txt");
+    // A slow restore counts for nothing.
+    assert!(!open.is_awake() && !open.is_lost(u64::MAX));
+    open.wake(1_000);
+    open.wake(9_000);
+    assert!(open.is_awake());
+    assert!(!open.is_lost(1_000 + KEPT_OPEN_NS - 1));
+    assert!(open.is_lost(1_000 + KEPT_OPEN_NS));
+    let text = "Letters came back as you left it and cannot open note.txt. Quit it, then open the file again.";
+    assert_eq!(open.lost_text("Letters"), text);
+    let text = "Reader came back as you left it and cannot open the address. Quit it, then open the address again.";
+    assert_eq!(KeptOpen::address().lost_text("Reader"), text);
 }

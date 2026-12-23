@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -328,6 +329,16 @@ struct fuse_dirent {
 #define VFS_MAX_WRITE_REQ  (512U * 1024U)
 #define VFS_MAX_INODES 65536U
 
+/* A file that lost its name lives on in this folder while a program has it open or mapped. The
+ * folder is at the top of the home or of the mounted folder, so the old folder of the file can go
+ * too. No program sees it. The name starts like the other hidden files of CranOS. */
+#define VFS_KEPT_DIR ".cran-save-open"
+#define VFS_KEPT_MAX_AGE (30ULL * 24U * 3600U)
+
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
+
 #ifndef FUSE_MAX_PAGES
 #define FUSE_MAX_PAGES (1U << 22)
 #endif
@@ -532,6 +543,10 @@ typedef struct {
     int writable;
     int dirty;
     int used;
+    /* Open files of this node. The kernel sends a release after the last close and unmap. */
+    uint32_t opens;
+    /* The file has no name any more. Its last release deletes it. */
+    int kept;
     char path[VFS_MAX_PATH + 1];
 } VfsInode;
 
@@ -541,6 +556,9 @@ typedef struct {
     uint64_t next_ino;
     int rw_enabled;
     int destroyed;
+    /* Makes the names of the kept files unique among all guests. */
+    uint64_t kept_tag;
+    uint32_t kept_count;
 } VfsState;
 
 static int vfs_state_init(VfsState *st) {
@@ -559,6 +577,13 @@ static int vfs_state_init(VfsState *st) {
     st->nodes[0].path[0] = '/';
     st->nodes[0].path[1] = '\0';
     st->next_ino = FUSE_ROOT_ID + 1;
+    st->kept_tag = ((uint64_t)time(NULL) << 24) ^ (uint64_t)getpid();
+    int random = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (random >= 0) {
+        ssize_t got = read(random, &st->kept_tag, sizeof(st->kept_tag));
+        (void)got;
+        close(random);
+    }
     return 0;
 }
 
@@ -611,6 +636,7 @@ static VfsInode *inode_intern(VfsState *st, uint64_t parent, const char *path,
         st->cap = new_cap;
     }
     VfsInode *node = &st->nodes[free_idx];
+    memset(node, 0, sizeof(*node));
     node->ino = st->next_ino++;
     node->parent = parent;
     node->nlookup = 1;
@@ -631,7 +657,7 @@ static void inode_forget(VfsState *st, uint64_t ino, uint64_t nlookup) {
         return;
     }
     if (nlookup >= node->nlookup) {
-        node->used = 0;
+        node->used = node->opens > 0;
         node->nlookup = 0;
     } else {
         node->nlookup -= nlookup;
@@ -671,31 +697,302 @@ static void fill_attr_ex(struct fuse_attr *a, const VfsInode *node) {
     a->mtime = node->mtime;
     a->atime = node->mtime;
     a->ctime = node->mtime;
-    a->nlink = node->is_dir ? 2u : 1u;
+    a->nlink = node->kept ? 0u : (node->is_dir ? 2u : 1u);
     a->uid = 1000u;
     a->gid = 1000u;
     a->blksize = 4096u;
 }
 
-static void inode_remove_path(VfsState *st, const char *path) {
+static VfsInode *inode_find_by_path(VfsState *st, const char *path) {
     for (size_t i = 1; i < st->cap; ++i) {
         if (st->nodes[i].used && strcmp(st->nodes[i].path, path) == 0) {
-            st->nodes[i].used = 0;
-            st->nodes[i].nlookup = 0;
-            return;
+            return &st->nodes[i];
         }
+    }
+    return NULL;
+}
+
+static void inode_remove_path(VfsState *st, const char *path) {
+    VfsInode *node = inode_find_by_path(st, path);
+    if (node) {
+        node->used = 0;
+        node->nlookup = 0;
     }
 }
 
-static void inode_rename_path(VfsState *st, const char *old_path, uint64_t new_parent,
-                              const char *new_path) {
-    inode_remove_path(st, new_path);
+/* Moves the node of a file or a folder with every node below it. */
+static void inode_move_path(VfsState *st, const char *old_path, const char *new_path) {
+    size_t old_len = strlen(old_path);
     for (size_t i = 1; i < st->cap; ++i) {
-        if (st->nodes[i].used && strcmp(st->nodes[i].path, old_path) == 0) {
-            st->nodes[i].parent = new_parent;
-            snprintf(st->nodes[i].path, sizeof(st->nodes[i].path), "%s", new_path);
+        VfsInode *node = &st->nodes[i];
+        if (!node->used || strncmp(node->path, old_path, old_len) != 0 ||
+            (node->path[old_len] != '\0' && node->path[old_len] != '/')) {
+            continue;
+        }
+        char moved[2 * VFS_MAX_PATH + 2];
+        int n = snprintf(moved, sizeof(moved), "%s%s", new_path, node->path + old_len);
+        if (n < 0 || (size_t)n > VFS_MAX_PATH) {
+            node->used = 0;
+            continue;
+        }
+        memcpy(node->path, moved, (size_t)n + 1u);
+    }
+}
+
+static void inode_set_parent(VfsState *st, const char *path, uint64_t parent) {
+    VfsInode *node = inode_find_by_path(st, path);
+    if (node) {
+        node->parent = parent;
+    }
+}
+
+static int host_path_op(uint16_t op, uint32_t arg1, const char *path) {
+    return vfs_rpc_ex(VFS2_MAGIC, op, 0, arg1, 0, path, NULL, 0,
+                      NULL, NULL, NULL, NULL, NULL, 0, NULL);
+}
+
+static int host_rename(const char *old_path, const char *new_path, uint32_t flags) {
+    return vfs_rpc_ex(VFS2_MAGIC, VFS_OP_RENAME, 0, flags, (uint32_t)strlen(old_path),
+                      old_path, (const unsigned char *)new_path, strlen(new_path),
+                      NULL, NULL, NULL, NULL, NULL, 0, NULL);
+}
+
+/* Returns the length of the home or of the mounted folder at the start of a path, or 0. */
+static size_t top_folder_len(const char *path) {
+    static const char HOME[] = "/home", MOUNTS[] = "/mounts/";
+    if (strncmp(path, HOME, sizeof(HOME) - 1u) == 0 &&
+        (path[sizeof(HOME) - 1u] == '\0' || path[sizeof(HOME) - 1u] == '/')) {
+        return sizeof(HOME) - 1u;
+    }
+    if (strncmp(path, MOUNTS, sizeof(MOUNTS) - 1u) == 0) {
+        size_t name = strcspn(path + sizeof(MOUNTS) - 1u, "/");
+        return name == 0 ? 0 : sizeof(MOUNTS) - 1u + name;
+    }
+    return 0;
+}
+
+static int is_kept_dir(const char *parent, const char *name, size_t name_len) {
+    return name_len == sizeof(VFS_KEPT_DIR) - 1u && memcmp(name, VFS_KEPT_DIR, name_len) == 0 &&
+           parent[0] == '/' && parent[1] != '\0' && top_folder_len(parent) == strlen(parent);
+}
+
+/* Moves a file that a program has open to a name that nobody else uses. `kept` gets this name. */
+static int host_keep_file(VfsState *st, const char *path, char *kept) {
+    size_t top = top_folder_len(path);
+    char folder[VFS_MAX_PATH + 1];
+    if (top == 0 || top + sizeof(VFS_KEPT_DIR) + 48u > VFS_MAX_PATH) {
+        return -EXDEV;
+    }
+    snprintf(folder, sizeof(folder), "%.*s/%s", (int)top, path, VFS_KEPT_DIR);
+    snprintf(kept, VFS_MAX_PATH + 1u, "%.*s/%s/%llx-%llx-%x", (int)top, path, VFS_KEPT_DIR,
+             (unsigned long long)time(NULL), (unsigned long long)st->kept_tag, ++st->kept_count);
+    int err = host_rename(path, kept, 0);
+    /* Another guest with the same folder can remove the empty folder between the two steps. */
+    for (int attempt = 0; err == -ENOENT && attempt < 3; ++attempt) {
+        err = host_path_op(VFS_OP_MKDIR, 0700u, folder);
+        if (err < 0 && err != -EEXIST) {
+            return err;
+        }
+        err = host_rename(path, kept, 0);
+    }
+    if (err < 0) {
+        (void)host_path_op(VFS_OP_RMDIR, 0, folder);
+    }
+    return err;
+}
+
+static void inode_keep(VfsInode *node, const char *kept) {
+    node->kept = 1;
+    snprintf(node->path, sizeof(node->path), "%s", kept);
+}
+
+/* Deletes a kept file after its last use, and the folder with the last file in it. */
+static void inode_drop_kept(VfsState *st, VfsInode *node) {
+    (void)host_path_op(VFS_OP_UNLINK, 0, node->path);
+    node->used = 0;
+    node->kept = 0;
+    *strrchr(node->path, '/') = '\0';
+    size_t len = strlen(node->path);
+    for (size_t i = 1; i < st->cap; ++i) {
+        const VfsInode *other = &st->nodes[i];
+        if (other->used && other->kept && strncmp(other->path, node->path, len) == 0) {
             return;
         }
+    }
+    (void)host_path_op(VFS_OP_RMDIR, 0, node->path);
+}
+
+static void inode_release(VfsState *st, uint64_t ino) {
+    VfsInode *node = inode_find_by_id(st, ino);
+    if (!node || node->opens == 0 || --node->opens > 0) {
+        return;
+    }
+    if (node->kept) {
+        inode_drop_kept(st, node);
+    } else if (node->nlookup == 0) {
+        node->used = 0;
+    }
+}
+
+/* Deletes a name. The file lives on while a program has it open or mapped. */
+static int unlink_file(VfsState *st, const char *path) {
+    VfsInode *node = inode_find_by_path(st, path);
+    char kept[VFS_MAX_PATH + 1];
+    if (node && node->opens > 0 && host_keep_file(st, path, kept) == 0) {
+        inode_keep(node, kept);
+        return 0;
+    }
+    /* A full disk can refuse a new folder. The person must still be able to delete the file. */
+    int err = host_path_op(VFS_OP_UNLINK, 0, path);
+    if (err == 0) {
+        inode_remove_path(st, path);
+    }
+    return err;
+}
+
+/* Replaces a file that a program has open. The name leads to the old or to the new file at every
+ * moment. When the machine stops between two steps, the name leads to the new file and the old
+ * text stays under the old name of the new file. */
+static int rename_over_open(VfsState *st, const char *old_path, const char *new_path,
+                            VfsInode *target) {
+    char kept[VFS_MAX_PATH + 1];
+    int err = host_rename(old_path, new_path, RENAME_EXCHANGE);
+    if (err == 0) {
+        if (host_keep_file(st, old_path, kept) == 0) {
+            inode_keep(target, kept);
+        } else {
+            (void)host_path_op(VFS_OP_UNLINK, 0, old_path);
+        }
+        return 0;
+    }
+    /* EINVAL: this file system cannot exchange two names. */
+    if (err != -EINVAL || host_keep_file(st, new_path, kept) < 0) {
+        return host_rename(old_path, new_path, 0);
+    }
+    err = host_rename(old_path, new_path, 0);
+    if (err == 0) {
+        inode_keep(target, kept);
+    } else {
+        (void)host_rename(kept, new_path, 0);
+        *strrchr(kept, '/') = '\0';
+        (void)host_path_op(VFS_OP_RMDIR, 0, kept);
+    }
+    return err;
+}
+
+static int rename_path(VfsState *st, const char *old_path, const char *new_path,
+                       uint64_t old_parent, uint64_t new_parent, uint32_t flags) {
+    VfsInode *target = inode_find_by_path(st, new_path);
+    int err;
+    if (flags == 0 && target && target->opens > 0 && !target->is_dir && top_folder_len(new_path) > 0) {
+        err = rename_over_open(st, old_path, new_path, target);
+    } else {
+        err = host_rename(old_path, new_path, flags);
+    }
+    if (err < 0) {
+        return err;
+    }
+    if ((flags & RENAME_EXCHANGE) != 0) {
+        static const char ASIDE[] = "?";
+        inode_move_path(st, new_path, ASIDE);
+        inode_move_path(st, old_path, new_path);
+        inode_move_path(st, ASIDE, old_path);
+        inode_set_parent(st, old_path, old_parent);
+    } else {
+        inode_remove_path(st, new_path);
+        inode_move_path(st, old_path, new_path);
+    }
+    inode_set_parent(st, new_path, new_parent);
+    return 0;
+}
+
+/* Reads the time in the name of a kept file. Returns 0 for any other name. */
+static uint64_t kept_since(const char *name, size_t len) {
+    char text[64];
+    unsigned long long since, tag;
+    unsigned count;
+    int end = 0;
+    if (len >= sizeof(text)) {
+        return 0;
+    }
+    memcpy(text, name, len);
+    text[len] = '\0';
+    if (sscanf(text, "%llx-%llx-%x%n", &since, &tag, &count, &end) != 3 || (size_t)end != len) {
+        return 0;
+    }
+    return since;
+}
+
+/* Deletes the kept files of guests that ended without a release. Only one guest at a time has a
+ * home, so nobody uses a kept file in it before this guest starts. Another guest can use the same
+ * mounted folder now. There only a file of a month ago goes. */
+static void clean_kept(const char *top, int only_old) {
+    static unsigned char page[VFS_READDIR_BUF_BYTES];
+    char folder[VFS_MAX_PATH + 1];
+    if (snprintf(folder, sizeof(folder), "%s/%s", top, VFS_KEPT_DIR) >= (int)sizeof(folder)) {
+        return;
+    }
+    uint64_t now = (uint64_t)time(NULL), cursor = 0;
+    int left = 0;
+    for (int pages = 0; pages < 4096; ++pages) {
+        uint32_t next = 0;
+        size_t len = 0;
+        if (vfs_rpc(VFS_OP_READDIR, cursor, 0, folder, NULL, &next, page, sizeof(page), &len) < 0) {
+            return;
+        }
+        int deleted = 0;
+        for (size_t pos = 0; pos + 12u <= len;) {
+            size_t name_len = get_le16(page + pos + 2);
+            const char *name = (const char *)page + pos + 12u;
+            pos += 12u + name_len;
+            if (pos > len) {
+                break;
+            }
+            uint64_t since = kept_since(name, name_len);
+            char path[VFS_MAX_PATH + 1];
+            if (since == 0 || (only_old && since + VFS_KEPT_MAX_AGE > now) ||
+                snprintf(path, sizeof(path), "%s/%.*s", folder, (int)name_len, name) >= (int)sizeof(path) ||
+                host_path_op(VFS_OP_UNLINK, 0, path) != 0) {
+                left += 1;
+                continue;
+            }
+            deleted += 1;
+        }
+        if (deleted > 0) {
+            cursor = 0;
+            left = 0;
+        } else if (next != 0) {
+            cursor = next;
+        } else {
+            break;
+        }
+    }
+    if (left == 0) {
+        (void)host_path_op(VFS_OP_RMDIR, 0, folder);
+    }
+}
+
+/* A guest calls this at its first start only. A guest that goes on from its saved memory still has
+ * its kept files open. */
+static void clean_all_kept(VfsState *st) {
+    static unsigned char mounts[VFS_READDIR_BUF_BYTES];
+    size_t len = 0;
+    if (!st->rw_enabled) {
+        return;
+    }
+    clean_kept("/home", 0);
+    if (vfs_rpc(VFS_OP_READDIR, 0, 0, "/mounts", NULL, NULL, mounts, sizeof(mounts), &len) < 0) {
+        return;
+    }
+    for (size_t pos = 0; pos + 12u <= len;) {
+        size_t name_len = get_le16(mounts + pos + 2);
+        const char *name = (const char *)mounts + pos + 12u;
+        pos += 12u + name_len;
+        char top[VFS_MAX_PATH + 1];
+        if (pos > len || snprintf(top, sizeof(top), "/mounts/%.*s", (int)name_len, name) >= (int)sizeof(top)) {
+            break;
+        }
+        clean_kept(top, 1);
     }
 }
 
@@ -742,6 +1039,9 @@ static int build_child_path(const char *parent, const char *name, char *out,
     if (!name || name[0] == '\0' || strcmp(name, ".") == 0 ||
         strcmp(name, "..") == 0 || strchr(name, '/') != NULL) {
         return -EACCES;
+    }
+    if (is_kept_dir(parent, name, strlen(name))) {
+        return -ENOENT;
     }
     int n;
     if (strcmp(parent, "/") == 0) {
@@ -1038,6 +1338,11 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 uint64_t dino =
                     synthetic_child_ino(node->path, ename, name_len);
                 uint64_t next_off = 3u + host_idx;
+                if (is_kept_dir(node->path, ename, name_len)) {
+                    host_idx += 1;
+                    pos += 12u + name_len;
+                    continue;
+                }
                 if (!append_dirent(dst, max_out, &used, dino, next_off,
                                    entry_dir ? DT_DIR : DT_REG, ename,
                                    name_len)) {
@@ -1096,6 +1401,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             node->size = 0;
             node->dirty = 1;
         }
+        node->opens += 1;
         struct fuse_open_out out;
         memset(&out, 0, sizeof(out));
         out.fh = node->ino;
@@ -1166,6 +1472,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
     case FUSE_RELEASE:
     case FUSE_FLUSH: {
         int err = flush_document(inode_find_by_id(st, in.nodeid));
+        if (in.opcode == FUSE_RELEASE) {
+            inode_release(st, in.nodeid);
+        }
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;
     }
@@ -1306,6 +1615,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         child->dirty = 1;
         child->mode = mode;
         child->mtime = mtime;
+        child->opens += 1;
         struct {
             struct fuse_entry_out ent;
             struct fuse_open_out op;
@@ -1390,11 +1700,13 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
         }
-        uint16_t op = (in.opcode == FUSE_RMDIR) ? VFS_OP_RMDIR : VFS_OP_UNLINK;
-        err = vfs_rpc_ex(VFS2_MAGIC, op, 0, 0, 0, child_path, NULL, 0,
-                         NULL, NULL, NULL, NULL, NULL, 0, NULL);
-        if (err == 0) {
-            inode_remove_path(st, child_path);
+        if (in.opcode == FUSE_UNLINK) {
+            err = unlink_file(st, child_path);
+        } else {
+            err = host_path_op(VFS_OP_RMDIR, 0, child_path);
+            if (err == 0) {
+                inode_remove_path(st, child_path);
+            }
         }
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;
@@ -1450,13 +1762,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, e1 < 0 ? e1 : e2, NULL, 0, resp_len_out);
             return;
         }
-        size_t old_len = strlen(old_path);
-        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_RENAME, 0, rflags, (uint32_t)old_len,
-                             old_path, (const unsigned char *)new_path, strlen(new_path),
-                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
-        if (err == 0) {
-            inode_rename_path(st, old_path, new_dir->ino, new_path);
-        }
+        int err = rename_path(st, old_path, new_path, old_dir->ino, new_dir->ino, rflags);
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;
     }
@@ -1814,7 +2120,11 @@ int main(int argc, char **argv) {
         close(fuse_fd);
         return 1;
     }
+    /* The desktop tells for each file if this guest can write it. */
     st.rw_enabled = 1;
+    if (rw_mode) {
+        clean_all_kept(&st);
+    }
 
     const size_t io_cap = VFS_MAX_READ_REPLY + 65536u;
     uint8_t *req_buf = malloc(io_cap);
@@ -1873,10 +2183,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    close(fuse_fd);
+    /* No program can use a file of this mount now. */
+    for (size_t i = 1; i < st.cap; ++i) {
+        if (st.nodes[i].used && st.nodes[i].kept) {
+            inode_drop_kept(&st, &st.nodes[i]);
+        }
+    }
     free(req_buf);
     free(resp_buf);
     vfs_state_free(&st);
-    close(fuse_fd);
     return 0;
 }
 #endif

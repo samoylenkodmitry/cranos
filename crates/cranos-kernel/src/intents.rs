@@ -15,6 +15,7 @@ use cranos_runtime::intent::{
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::{cannot_open_while_running, opens_of};
 use cranos_runtime::system_config::container_key;
+use cranos_runtime::user_message::file_open_status;
 use cranos_runtime::vfs_bridge::parse_host_path;
 
 use crate::desktop::{self, AppId};
@@ -133,6 +134,20 @@ pub fn apply_default_json(body: &str) -> Result<String, String> {
         })?;
     }
     Ok(resolution_json(None, None))
+}
+
+/// Tells the person about a program from kept memory that did not take its file or address. Returns
+/// `true` when the desktop changed.
+pub fn poll_kept_opens(shared: &Rc<RefCell<UiShared>>) -> bool {
+    let now = crate::cpu::now_nanos();
+    let Some(text) = live_window::take_lost_open(now) else {
+        return false;
+    };
+    let mut s = shared.borrow_mut();
+    s.files.status = text.clone();
+    s.desktop.show_toast(text, now);
+    s.notify();
+    true
 }
 
 /// Fails when the program runs with its saved home. The home belongs to the running session, so a
@@ -310,6 +325,7 @@ fn dispatch(
                 change: matches!(access, Access::Change),
             };
             let status = documents::status(p, &entry.label, &access);
+            let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable
@@ -360,7 +376,7 @@ fn dispatch(
                     Ok(_binding) => {
                         live_window::raise_program(&entry.label);
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Opened {rel} in running {}", entry.label);
+                        s.files.status = file_open_status(&entry.label, base, false, true);
                         s.desktop.open_or_focus(AppId::Guest);
                         s.actions.push(UiAction::WinOpen(AppId::Guest));
                         s.notify();
@@ -378,7 +394,7 @@ fn dispatch(
                             return Err(String::from(err));
                         }
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
+                        s.files.status = file_open_status(&entry.label, base, false, false);
                         s.desktop.open_or_focus(AppId::Guest);
                         s.actions.push(UiAction::WinOpen(AppId::Guest));
                         s.notify();

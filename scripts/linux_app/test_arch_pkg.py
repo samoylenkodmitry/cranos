@@ -865,6 +865,25 @@ def test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback():
         assert not (tree_old / "etc/xkb-cache").exists()
 
 
+def test_an_image_names_a_display_server_that_restores_each_window_once():
+    import build as linux_build
+
+    marker = b"cran-restored-windows-v1"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, content, known in (("new", b"server " + marker, True), ("old", b"server", False)):
+            prebuilt, tree = root / name, root / f"{name}-tree"
+            prebuilt.mkdir()
+            (prebuilt / "wl_headless").write_bytes(content)
+            img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+            img.binary = img.put
+            img.compositor(root)
+            assert (tree / "wl_headless").read_bytes() == content
+            assert (tree / "etc/cran-restored-windows-v1").exists() == known, name
+    # The source of the server holds the marker, so a server from this folder gets the file.
+    assert marker in (HERE / "wl_headless.c").read_bytes()
+
+
 PACKAGE_ROOT = """
 import sys
 from pathlib import Path
@@ -931,6 +950,7 @@ def main():
     test_a_click_on_a_link_goes_to_the_desktop()
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback()
+    test_an_image_names_a_display_server_that_restores_each_window_once()
     print("PASS test_arch_pkg")
 
 

@@ -16,6 +16,8 @@ use cranos_runtime::focus_contract::{
     purge_v2_session_windows, release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
+use cranos_runtime::guest_request::{Link, link_page};
+use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
@@ -251,11 +253,70 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
         w.live_grants_supported = true;
     }
     w.links_supported = (caps & 2) != 0;
-    w.open_inbox.front().map(|item| match item {
+    if w.kept_open.as_ref().is_some_and(|open| !open.is_awake()) {
+        return None;
+    }
+    let item = w.open_inbox.front_mut()?;
+    if !w.links_supported
+        && let OpenInboxItem::Link(address) = item
+    {
+        // An older guest takes no links. Its browser can open a page with the link.
+        let page = link_page(&Link::parse(address).ok()?);
+        *item = OpenInboxItem::Copied { name: "link.html".into(), bytes: page.into_bytes() };
+    }
+    let found = match item {
         OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
+        OpenInboxItem::DirectPath(_) if caps & 1 == 0 => return None,
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
         OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
-    })
+    };
+    w.kept_open = None;
+    Some(found)
+}
+
+/// Gives an item to a program that comes back from its kept memory. The item waits in the inbox until
+/// the guest runs again. `path` is the place of a granted file in the guest.
+pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &str) {
+    use crate::svm::OpenHandoff;
+    let name = String::from(path.rsplit('/').next().unwrap_or(path));
+    let (open, item) = match handoff {
+        OpenHandoff::LiveGrant(_) => (KeptOpen::file(&name), OpenInboxItem::DirectPath(path.into())),
+        OpenHandoff::Link(address) => (KeptOpen::address(), OpenInboxItem::Link(address.clone())),
+        OpenHandoff::CopiedFile(_, bytes) => {
+            (KeptOpen::file(&name), OpenInboxItem::Copied { name, bytes: bytes.clone() })
+        }
+    };
+    if let Some(w) = windows().find(id) {
+        w.kept_open = Some(open);
+        w.open_inbox.push_back(item);
+    }
+}
+
+/// The program starts again without its kept memory. The new start gets the item itself.
+pub fn forget_kept_open(id: Binding) {
+    if let Some(w) = windows().find(id)
+        && w.kept_open.take().is_some()
+    {
+        w.open_inbox.clear();
+    }
+}
+
+/// The snapshot helper of a guest asks for work. After a restore it does this when the program and
+/// its display run again.
+pub fn note_snapshot_poll(id: Binding) {
+    if let Some(open) = windows().find(id).and_then(|w| w.kept_open.as_mut()) {
+        open.wake(cpu::now_nanos());
+    }
+}
+
+/// Takes the item back from a program that did not ask for it. Returns the text for the person.
+pub fn take_lost_open(now_ns: u64) -> Option<String> {
+    let mut slot = windows();
+    let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
+    let open = w.kept_open.take()?;
+    w.open_inbox.clear();
+    let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
+    Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
 
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
@@ -440,6 +501,7 @@ struct Window {
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
+    kept_open: Option<KeptOpen>,
     links_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
@@ -699,6 +761,21 @@ pub fn v2_newest_commit_seq(id: Binding, host_id: HostWindowId) -> u64 {
     slot.find(id)
         .and_then(|w| w.v2.by_host_id(host_id))
         .map_or(0, |s| s.newest_accepted_seq)
+}
+
+/// Configures whether `(id, host_id)` reports numbered resize replies and retires open or queued
+/// resize requests from any earlier agent connection.
+pub fn set_v2_window_numbered_resizes(id: Binding, host_id: HostWindowId, numbered: bool) -> bool {
+    let mut slot = windows();
+    slot.find(id)
+        .is_some_and(|w| w.v2.set_window_numbered_resizes(host_id, numbered))
+}
+
+/// Retires an open resize request that was discarded before reaching the guest.
+pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32) -> bool {
+    let mut slot = windows();
+    slot.find(id)
+        .is_some_and(|w| w.v2.retire_resize_request(host_id, request))
 }
 
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
@@ -2739,6 +2816,7 @@ impl Lease {
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
+            kept_open: None,
             links_supported: false,
             person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
@@ -2822,9 +2900,13 @@ fn close_after(id: Binding, app: bool, wait_ns: u64) {
 /// Force-closes any guest that did not end by its deadline: an app without its
 /// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
+    let cannot_save = crate::home_mark::poll(now_ns);
     let mut expired = Vec::new();
     {
         let mut q = PENDING_CLOSES.lock();
+        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
+            entry.3 = now_ns;
+        }
         let mut i = 0;
         while i < q.len() {
             let (surface, instance, app, deadline) = q[i];
@@ -2858,10 +2940,9 @@ pub fn close(surface: u64) {
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
-            && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
-                || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
+            && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000);
+            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
         } else {
             crate::tools::close_guest(id.instance, app);
         }

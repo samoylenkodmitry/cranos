@@ -20,6 +20,7 @@ use cranos_runtime::system_config::{
     BootApp, DisplayOutputPref, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig,
     VrRuntimePref, codec_as_str, container_key, parse_codec,
 };
+use cranos_runtime::time_zone::{ClockStyle, TimeConfig, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 use cranos_runtime::vr_presentation::StreamPreferences;
 
@@ -39,6 +40,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         appearance: Appearance::Dark,
         accent: Accent::Blue,
     },
+    time: TimeConfig::new(),
     containers: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
@@ -120,6 +122,9 @@ pub enum ConfigChange {
     UpsertApp(AppRecord),
     RemoveApp(String),
     SetLook(DesktopLook),
+    /// `None` goes back to the zone that the system finds on the disks.
+    SetZone(Option<Zone>),
+    SetClock(ClockStyle),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -159,6 +164,10 @@ pub fn restore() {
 
 pub fn snapshot() -> SystemConfig {
     CONFIG.lock().clone()
+}
+
+pub fn time() -> TimeConfig {
+    CONFIG.lock().time
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -255,6 +264,8 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
                 cfg.remove_app(&id);
             }
             ConfigChange::SetLook(look) => cfg.look = look,
+            ConfigChange::SetZone(zone) => cfg.set_zone(zone),
+            ConfigChange::SetClock(clock) => cfg.set_clock(clock),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
@@ -596,6 +607,11 @@ pub fn status_json() -> String {
             "appearance": cfg.look.appearance.as_str(),
             "accent": cfg.look.accent.as_str(),
         },
+        "time": {
+            "zone": cfg.time.zone.map(Zone::name),
+            "found": crate::local_time::found_zone().map(Zone::name),
+            "clock": cfg.time.clock.as_str(),
+        },
         "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,
         "intents": intents_json,
@@ -633,6 +649,8 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "boot_on_start"
                 | "appearance"
                 | "accent"
+                | "time_zone"
+                | "clock"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -705,6 +723,17 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         if let Some(v) = obj.get("accent") {
             let name = v.as_str().ok_or("invalid accent")?;
             cfg.look.accent = Accent::parse(name).ok_or("unsupported accent")?;
+        }
+        if let Some(v) = obj.get("time_zone") {
+            cfg.set_zone(match v.as_str() {
+                Some(name) => Some(Zone::find(name).ok_or("unsupported time_zone")?),
+                None if v.is_null() => None,
+                None => return Err("invalid time_zone"),
+            });
+        }
+        if let Some(v) = obj.get("clock") {
+            let name = v.as_str().ok_or("invalid clock")?;
+            cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
         }
         cfg.vr.validate()
     })?;

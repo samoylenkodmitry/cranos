@@ -279,7 +279,7 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             if !TEMP_DISK_TRACKER.lock().had_fatal_since(min_overlay_id) {
                 let mut toast = UEFI_PENDING_TOAST_ERR.lock();
                 if toast.is_none() {
-                    *toast = Some(format!("Windows 11 VM failed: {err}"));
+                    *toast = Some(cranos_runtime::user_message::windows_vm_failure(&err));
                 }
             }
             kprintln!("[uefi] background VM error: {err}");

@@ -112,6 +112,8 @@ pub enum UiAction {
     InstallerToggleOption(&'static str),
     InstallerSetTargetContainer(Option<String>),
     InstallerInstall,
+    InstallerCancel(u64),
+    InstallerRescan,
     RefreshVrMenu,
     VrMenuRequest(cranvr_common::menu::Request),
     UpdateConfig(crate::system_config::ConfigChange),

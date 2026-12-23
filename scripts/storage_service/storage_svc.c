@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/openat2.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,8 +26,11 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "home_marks.h"
 
 #define HC_SHUTDOWN          0xC4A00003ULL
 #define HC_STORAGE_SVC_HELLO 0xC4A00015ULL
@@ -55,15 +59,25 @@
 #define OP_FSYNC        15U
 #define OP_UTIMENS      16U
 #define OP_FALLOCATE    17U
-#define OP_REPLACE      19U
+#define OP_HOME_MARK    18U
+#define OP_REPLACE      20U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
 #define FLAG_IS_SYMLINK (1U << 1)
 #define FLAG_WRITABLE   (1U << 2)
 
+/* The steps of OP_HOME_MARK. */
+#define MARK_ASK    0U
+#define MARK_WATCH  1U
+#define MARK_KEEP   2U
+#define MARK_FORGET 3U
+/* On the top folder of a volume. Only the administrator sees it. */
+#define MARKS_ATTRIBUTE "trusted.cranos.homes"
+
 #define GUEST_BASE_FEATURE "guest-base-v1"
 #define FOLDER_OWNER_FEATURE "folder-owner-v1"
+#define HOME_MARK_FEATURE "home-mark-v1"
 #define REPLACE_FEATURE "replace-v1"
 
 /* OP_REPLACE: the old content gets the name of the new file. */
@@ -80,10 +94,16 @@ struct mounted_part {
     char fs[16];
     char mp[96];
     int rw;
+    /* The real path of `mp`. */
+    char root[128];
+    /* Only ext4 tells whether another system mounted the volume. Its marks survive an eject. */
+    int stamped;
+    struct mount_stamp stamp;
 };
 
 static struct mounted_part g_parts[MAX_PARTS];
 static int g_part_count = 0;
+static struct marks g_marks;
 
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
@@ -310,13 +330,74 @@ static int replace_document(const struct place *from, const struct place *to, in
     return error;
 }
 
+/* Reads the superblock of an ext4 file system, mounted or not. */
+static int read_stamp(const char *device, struct mount_stamp *stamp) {
+    uint8_t sb[1024];
+    int fd = open(device, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = pread(fd, sb, sizeof(sb), 1024);
+    close(fd);
+    if (n != (ssize_t)sizeof(sb) || rd_u16(sb + 0x38) != 0xEF53) return 0;
+    stamp->mounted = (uint64_t)rd_u32(sb + 0x2C) | (uint64_t)sb[0x275] << 32;
+    stamp->checked = rd_u32(sb + 0x40);
+    stamp->mounts = rd_u16(sb + 0x34);
+    return 1;
+}
+
+/* Brings the disk to the state of the list. `wait` returns after the disk has it. */
+static int save_marks(const struct mounted_part *part, int wait) {
+    char text[MARKS_TEXT];
+    size_t len = marks_to_text(&g_marks, (int)(part - g_parts), part->root, &part->stamp, text);
+    int fd = open(part->mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int rc = -1;
+    if (len > 0) rc = fsetxattr(fd, MARKS_ATTRIBUTE, text, len, 0);
+    /* An old text on the disk would hold marks that are wrong now. */
+    if (rc != 0) rc = fremovexattr(fd, MARKS_ATTRIBUTE);
+    if (rc != 0 && errno == ENODATA) rc = 0;
+    if (rc == 0 && wait) rc = fsync(fd);
+    int status = rc == 0 ? 0 : -errno;
+    close(fd);
+    return status;
+}
+
+/* Volumes whose disk still holds a mark that is gone from the list. */
+static unsigned g_unsaved;
+
+/* `lost` has a bit for each volume with a lost mark. The result is an error of a volume in `needed`. A
+ * broken disk must not stop the changes on the other ones. */
+static int save_lost(unsigned lost, unsigned needed) {
+    int status = 0;
+    g_unsaved |= lost;
+    for (int i = 0; i < g_part_count; i++) {
+        if (!(g_unsaved & 1U << i)) continue;
+        int rc = g_parts[i].stamped ? save_marks(&g_parts[i], 1) : 0;
+        if (rc == 0) g_unsaved &= ~(1U << i);
+        else if (status == 0 && (needed & 1U << i)) status = rc;
+    }
+    return status;
+}
+
+/* Takes the marks that this service left on the volume. `before` is NULL or the stamp from before the
+ * mount. */
+static void load_marks(int index, const struct mount_stamp *before) {
+    struct mounted_part *part = &g_parts[index];
+    char text[MARKS_TEXT + 1];
+    ssize_t n = getxattr(part->mp, MARKS_ATTRIBUTE, text, MARKS_TEXT);
+    if (n < 0) return;
+    text[n] = '\0';
+    if (before) marks_from_text(&g_marks, index, part->root, before, text);
+    (void)save_marks(part, 0);
+}
+
 static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
-    /* The kernel reads what this service can do: requests of guests stay in their folder, and a
-     * new entry gets the owner of its folder. The service can replace a document in one step. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n", GUEST_BASE_FEATURE,
-                                   FOLDER_OWNER_FEATURE, REPLACE_FEATURE);
+    /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
+     * gets the owner of its folder, a change of a home folder removes its marks and a new file can
+     * replace a document in one step. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, REPLACE_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -373,6 +454,8 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
             ro_opts = "iocharset=utf8";
         }
 
+        struct mount_stamp before;
+        int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before);
         int actual_rw = want_rw;
         int rc = mount(dev_path, mp, fs, mflags, opts);
         if (rc != 0 && opts[0] != '\0') {
@@ -396,6 +479,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         snprintf(p->fs, sizeof(p->fs), "%s", fs);
         snprintf(p->mp, sizeof(p->mp), "%s", mp);
         p->rw = actual_rw;
+        char *root = realpath(mp, NULL);
+        snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);
+        free(root);
+        p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp);
+        if (p->stamped) load_marks(g_part_count - 1, known ? &before : NULL);
         fprintf(stderr, "[storage-svc] mounted %s (%s %s) at %s\n",
                 dev_path, fs, actual_rw ? "rw" : "ro", mp);
         int wrote = snprintf(report + rlen, report_cap - rlen, "%s:%s\n",
@@ -443,7 +531,133 @@ static int sync_and_unmount_all(char *failed, size_t cap) {
             first ? "unmounted with errors" : "cleanly synced and unmounted", g_part_count);
     fflush(stderr);
     g_part_count = 0;
+    g_marks.count = 0;
+    g_unsaved = 0;
     return first;
+}
+
+/* The volume of a real path, or -1. */
+static int part_of(const char *path) {
+    for (int i = 0; i < g_part_count; i++)
+        if (is_within(path, g_parts[i].root)) return i;
+    return -1;
+}
+
+/* The real path of the entry itself. A link at the end stays a link. */
+static int real_place(const struct place *p, char *out, size_t cap) {
+    char folder[PATH_MAX];
+    const char *leaf = p->name;
+    if (p->guest) {
+        char fd_path[40];
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", p->dir);
+        ssize_t n = readlink(fd_path, folder, sizeof(folder) - 1);
+        if (n < 0) {
+            /* The folder is open, so it exists. ENOENT would mean the opposite to the caller. */
+            errno = EIO;
+            return -1;
+        }
+        folder[n] = '\0';
+    } else {
+        char parent[sizeof(p->path)];
+        size_t len = strlen(p->name);
+        while (len > 1 && p->name[len - 1] == '/') len--;
+        while (len > 1 && p->name[len - 1] != '/') len--;
+        leaf = p->name + len;
+        snprintf(parent, sizeof(parent), "%.*s", (int)len, p->name);
+        if (!realpath(parent, folder)) return -1;
+    }
+    int n = snprintf(out, cap, "%s/%.*s", folder, (int)strcspn(leaf, "/"), leaf);
+    if (n > 0 && (size_t)n < cap) return 0;
+    errno = ENAMETOOLONG;
+    return -1;
+}
+
+/* Requests that change nothing. A new request that is not on one of these two lists removes every
+ * mark, so a forgotten entry costs a fresh start and never old memory. */
+static int only_reads(uint16_t op) {
+    switch (op) {
+    case OP_STAT: case OP_READDIR: case OP_READ: case OP_READLINK: case OP_STATFS: case OP_FSYNC:
+    case OP_HOME_MARK: case OP_SYNC_UNMOUNT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Requests that change only the places that they give to `before_change`. */
+static int changes_places(uint16_t op) {
+    switch (op) {
+    case OP_WRITE: case OP_CREATE: case OP_MKDIR: case OP_UNLINK: case OP_RMDIR: case OP_RENAME:
+    case OP_TRUNCATE: case OP_CHMOD: case OP_SYMLINK: case OP_UTIMENS: case OP_FALLOCATE: case OP_REPLACE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Removes the marks that a change makes wrong, and waits until the disk knows it. The change must not
+ * happen after an error. A repeated request tries to save again. */
+static int before_change(const struct place *p, uint16_t op, uint16_t origin) {
+    if ((g_marks.count == 0 && g_unsaved == 0) || only_reads(op)) return 0;
+    char path[PATH_MAX];
+    struct stat st;
+    int exists = fstatat(p->dir, p->name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    /* The desktop makes the folders of each home at each start. They are there already. */
+    if (op == OP_MKDIR && exists) return 0;
+    if (real_place(p, path, sizeof(path)) != 0) {
+        /* Without the folder of this place the request fails and changes nothing. */
+        return errno == ENOENT ? 0 : save_lost(drop_part(&g_marks, -1), ~0U);
+    }
+    int part = part_of(path);
+    unsigned parts = drop_changed(&g_marks, path, op == OP_RENAME, origin);
+    /* The desktop follows a link at the end. */
+    if (!p->guest && realpath(p->name, path)) {
+        parts |= drop_changed(&g_marks, path, 0, origin);
+        exists = stat(path, &st) == 0;
+    }
+    /* The other name of this file can be in a home. The requests for a folder do not change the file. */
+    int in_folder = op == OP_UNLINK || op == OP_RENAME || op == OP_SYMLINK || op == OP_MKDIR || op == OP_RMDIR
+        || op == OP_REPLACE;
+    if (exists && S_ISREG(st.st_mode) && st.st_nlink > 1 && !in_folder)
+        parts |= drop_part(&g_marks, part_of(path));
+    return save_lost(parts, part < 0 ? ~0U : parts | 1U << part);
+}
+
+/* A file has one path here. FAT and NTFS find a file under other spellings too, so a change could miss
+ * its mark. The desktop also writes FAT volumes by itself, past this service. */
+static int has_exact_names(const char *fs) {
+    return strcmp(fs, "ext4") == 0 || strcmp(fs, "btrfs") == 0 || strcmp(fs, "xfs") == 0 || strcmp(fs, "f2fs") == 0;
+}
+
+/* The desktop sends `watch` before the program stops, `keep` when it stands still and `ask` before it
+ * continues. */
+static int handle_mark(const struct place *p, uint32_t step, uint64_t number, uint16_t origin) {
+    char folder[PATH_MAX];
+    if (step == MARK_FORGET) return save_lost(forget_mark(&g_marks, number), ~0U);
+    if (!realpath(p->name, folder)) return -errno;
+    struct mark *mark = find_mark(&g_marks, number);
+    int found = mark && strcmp(mark->folder, folder) == 0;
+    if (step == MARK_ASK) return found && mark->kept ? 0 : -ENOENT;
+    int part = part_of(folder);
+    if (part < 0 || !g_parts[part].rw) return -EROFS;
+    if (step == MARK_WATCH) {
+        /* The desktop writes the disk files in this folder by itself, past this service. */
+        if (!has_exact_names(g_parts[part].fs) || is_within("/cranos/homes", folder + strlen(g_parts[part].root)))
+            return -EOPNOTSUPP;
+        int lost = watch_folder(&g_marks, part, folder, number, origin);
+        return lost < 0 ? -EINVAL : save_lost((unsigned)lost, (unsigned)lost);
+    }
+    if (step != MARK_KEEP || !found || mark->kept) return -ENOENT;
+    /* The files come first. After a power loss a mark without them would be wrong. */
+    int fd = open(g_parts[part].mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int status = fd >= 0 && syncfs(fd) == 0 ? 0 : -errno;
+    if (fd >= 0) close(fd);
+    if (status == 0) {
+        mark->kept = 1;
+        if (g_parts[part].stamped) status = save_marks(&g_parts[part], 0);
+    }
+    if (status != 0) (void)forget_mark(&g_marks, number);
+    return status;
 }
 
 static int compare_dirent_names(const void *a, const void *b) {
@@ -651,9 +865,18 @@ static int handle_rpc(uint8_t *buf) {
     uint32_t base = rd_u32(buf + 28);
     uint8_t *pay = buf + VFS_HEADER_BYTES;
     size_t len = pay_len;
+    /* The guest behind this request. The desktop sends 0. */
+    uint16_t origin = rd_u16(buf + 6);
     struct place from, to;
 
+    if (!only_reads(op) && !changes_places(op)) (void)save_lost(drop_part(&g_marks, -1), 0);
     switch (op) {
+    case OP_HOME_MARK: {
+        int status = find_place(pay, len, 0, &from);
+        if (status == 0) status = handle_mark(&from, arg1, rd_u64(buf + 8), origin);
+        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        return 0;
+    }
     case OP_SYNC_UNMOUNT: {
         int error = sync_and_unmount_all((char *)pay, 1024);
         uint32_t names = error ? (uint32_t)strlen((char *)pay) : 0;
@@ -671,13 +894,15 @@ static int handle_rpc(uint8_t *buf) {
         if (status == 0) {
             status = find_place(pay + aux0, pay_len - aux0, base >> 16, &to);
             if (status == 0) {
-                if (op == OP_REPLACE) {
+                status = before_change(&from, op, origin);
+                if (status == 0) status = before_change(&to, op, origin);
+                if (status == 0 && op == OP_REPLACE) {
                     int kept = 0;
                     int error = from.guest && to.guest
                         ? replace_document(&from, &to, (arg1 & REPLACE_KEEP_OLD) != 0, &kept) : EINVAL;
                     if (error != 0) status = errno_to_status(error);
                     answer = (uint64_t)kept;
-                } else if (renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) {
+                } else if (status == 0 && renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) {
                     status = errno_to_status(errno);
                 }
                 leave_place(&to);
@@ -722,7 +947,9 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
         return 0;
     }
-    handle_file(buf, op, &from, len);
+    status = before_change(&from, op, origin);
+    if (status < 0) write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+    else handle_file(buf, op, &from, len);
     leave_place(&from);
     return 0;
 }

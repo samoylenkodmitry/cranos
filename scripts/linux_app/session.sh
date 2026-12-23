@@ -8,8 +8,39 @@ xwl_pid=
 server=
 bridge=
 client=
+# Each client is the first process of its own process group. "set -m" gives it this group.
+clients=()
+# The display process asks this process to end the session.
+export CRANOS_SESSION_PID=$$
+trap 'exit 0' TERM
+
+# True while a program of this session runs. A zombie has ended.
+programs_run() {
+    local stat line fields
+    for stat in /proc/[0-9]*/stat; do
+        read -r line <"$stat" || continue
+        fields=(${line##*) })
+        [[ ${fields[0]} == Z || " ${clients[*]} " != *" ${fields[2]} "* ]] || return 0
+    done 2>/dev/null
+    return 1
+}
+
+# The programs end first, so they can write their files and still have their display.
 cleanup() {
-    kill ${client:-} ${bridge:-} ${xwl_pid:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
+    local signal client i
+    trap '' TERM
+    if (( ${#clients[@]} )); then
+        for signal in TERM KILL; do
+            for client in "${clients[@]}"; do
+                kill -s "$signal" -- "-$client" 2>/dev/null || true
+            done
+            for ((i=0;i<100;i++)); do
+                programs_run || break 2
+                sleep .05
+            done
+        done
+    fi
+    kill ${bridge:-} ${xwl_pid:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -54,6 +85,8 @@ failed=
 start_client() {
     local name=${1##*/}
     client=$!
+    set +m
+    clients+=("$client")
     printf '%s\n' "$client" >/tmp/cranos-app.pid
     starting+=("$client ${name%.sh}")
 }
@@ -171,7 +204,8 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             "$CRANOS_WL_OBSERVER" &
             bridge=$!
         fi
-        /usr/bin/bash "$1" > /tmp/output 2>&1 &
+        set -m
+        /usr/bin/bash "$1" > /tmp/output 2>&1 </dev/null &
         start_client "$1"
         rc=0
         if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
@@ -221,9 +255,11 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                                 xwl_pid=$!
                                 wait_for_display "$xwl_pid" /tmp/.X11-unix/X0 || true
                             fi
-                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 &
+                            set -m
+                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 </dev/null &
                         else
-                            /usr/bin/bash "$target" >> /tmp/output 2>&1 &
+                            set -m
+                            /usr/bin/bash "$target" >> /tmp/output 2>&1 </dev/null &
                         fi
                         start_client "$target"
                     fi
@@ -268,7 +304,8 @@ wait_for_display "$server" /tmp/.X11-unix/X0 || exit 10
 /mnt/x11 &
 bridge=$!
 printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
-/usr/bin/bash "$1" > /tmp/output 2>&1 &
+set -m
+/usr/bin/bash "$1" > /tmp/output 2>&1 </dev/null &
 start_client "$1"
 rc=0
 if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
@@ -310,7 +347,8 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
                 target="/mnt/apps/${ctl_apps[$((idx - 1))]}.sh"
             fi
             if [[ -n $target && -f $target ]]; then
-                /usr/bin/bash "$target" >> /tmp/output 2>&1 &
+                set -m
+                /usr/bin/bash "$target" >> /tmp/output 2>&1 </dev/null &
                 start_client "$target"
             fi
         fi

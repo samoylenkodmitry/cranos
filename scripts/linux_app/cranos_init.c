@@ -45,6 +45,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #endif
 
 /* Image.base() writes etc/cran-init-v1 only when this marker is present in the binary. */
@@ -957,6 +958,7 @@ static pid_t spawn_client_app(
     pid_t p = fork();
     if (p < 0) return -1;
     if (p == 0) {
+        (void)setpgid(0, 0);
         int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append_output ? O_APPEND : O_TRUNC);
         int ofd = open(cfg->output_path, flags, 0644);
         if (ofd >= 0) {
@@ -975,10 +977,41 @@ static pid_t spawn_client_app(
         execv(argv[0], argv);
         _exit(127);
     }
+    /* Both processes do this, so the group exists before the first signal. */
+    (void)setpgid(p, p);
     write_pid_file(cfg->app_pid_path, p);
     return p;
 }
 
+/* The host waits 15 seconds for the end of the whole guest. */
+#define PROGRAM_END_MS 5000
+
+/* Reaps the children that have ended. Returns the number of process groups that still run. */
+static size_t reap_groups(const pid_t *groups, size_t n) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    size_t live = 0;
+    for (size_t i = 0; i < n; i++) {
+        live += groups[i] > 1 && (kill(-groups[i], 0) == 0 || errno == EPERM);
+    }
+    return live;
+}
+
+/* Sends a signal to all programs and waits for their end. */
+static size_t end_groups(const pid_t *groups, size_t n, int signal_nr, int wait_ms) {
+    for (size_t i = 0; i < n; i++) {
+        if (groups[i] > 1) (void)kill(-groups[i], signal_nr);
+    }
+    int64_t deadline = init_mono_ms() + wait_ms;
+    size_t live;
+    while ((live = reap_groups(groups, n)) > 0 && init_mono_ms() < deadline) {
+        struct timespec ts = {0, 2000000}; /* 2 ms */
+        nanosleep(&ts, NULL);
+    }
+    return live;
+}
+
+/* The programs end first, so they can write their files and still have their display. Each client is
+ * the first process of its own process group. */
 static void kill_all_session_procs(
     pid_t primary,
     pid_t bridge,
@@ -986,57 +1019,12 @@ static void kill_all_session_procs(
     const pid_t *clients,
     size_t n_clients
 ) {
-    pid_t live[MAX_SPAWNED_PIDS + 4];
-    size_t n_live = 0;
-    for (size_t i = 0; i < n_clients && n_live < MAX_SPAWNED_PIDS; i++) {
-        if (clients[i] > 1) live[n_live++] = clients[i];
+    if (end_groups(clients, n_clients, SIGTERM, PROGRAM_END_MS) > 0) {
+        (void)end_groups(clients, n_clients, SIGKILL, 500);
     }
-    if (bridge > 1) live[n_live++] = bridge;
-    if (xwl_pid > 1) live[n_live++] = xwl_pid;
-    if (primary > 1) live[n_live++] = primary;
-
-    for (size_t i = 0; i < n_live; i++) {
-        if (waitpid(live[i], NULL, WNOHANG) == 0) {
-            (void)kill(live[i], SIGTERM);
-        } else {
-            live[i] = 0;
-        }
-    }
-
-    int all_reaped = 0;
-    int64_t deadline = init_mono_ms() + 250;
-    while (init_mono_ms() < deadline) {
-        pid_t w = waitpid(-1, NULL, WNOHANG);
-        if (w < 0 && errno == ECHILD) {
-            all_reaped = 1;
-            break;
-        }
-        if (w > 0) {
-            for (size_t i = 0; i < n_live; i++) {
-                if (live[i] == w) live[i] = 0;
-            }
-            continue;
-        }
-        struct timespec ts = {0, 2000000}; /* 2 ms */
-        nanosleep(&ts, NULL);
-    }
-    if (!all_reaped) {
-        for (size_t i = 0; i < n_live; i++) {
-            if (live[i] > 1 && waitpid(live[i], NULL, WNOHANG) == 0) {
-                (void)kill(live[i], SIGKILL);
-            } else {
-                live[i] = 0;
-            }
-        }
-        int64_t kill_deadline = init_mono_ms() + 500;
-        while (init_mono_ms() < kill_deadline) {
-            pid_t w = waitpid(-1, NULL, WNOHANG);
-            if (w < 0 && errno == ECHILD) break;
-            if (w <= 0) {
-                struct timespec ts = {0, 2000000}; /* 2 ms */
-                nanosleep(&ts, NULL);
-            }
-        }
+    const pid_t display[] = {bridge, xwl_pid, primary};
+    for (size_t i = 0; i < 3; i++) {
+        if (display[i] > 1 && kill(display[i], 0) == 0) terminate_and_reap_child(display[i], 250);
     }
 }
 
@@ -1173,10 +1161,10 @@ static void record_reaped_child(
             break;
         }
     }
-    for (size_t k = 0; k < sess->all_clients_cnt; k++) {
-        if (sess->all_clients[k] == w) {
+    /* The first process of a program can end before the rest of its group. */
+    for (size_t k = sess->all_clients_cnt; k-- > 0;) {
+        if (kill(-sess->all_clients[k], 0) != 0) {
             sess->all_clients[k] = sess->all_clients[--sess->all_clients_cnt];
-            break;
         }
     }
 }
@@ -1325,6 +1313,14 @@ static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    /* The display process asks this process to end the session. */
+    char pid[16];
+    snprintf(pid, sizeof(pid), "%ld", (long)getpid());
+    setenv("CRANOS_SESSION_PID", pid, 1);
+#ifdef __linux__
+    /* Reap the processes that outlive the first process of a program. */
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+#endif
     return 0;
 }
 

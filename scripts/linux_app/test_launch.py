@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -2465,6 +2466,29 @@ class CranosInitParityTests(unittest.TestCase):
                 self._run_native_bookmarks(na_root, mounts_csv)
                 self.assertEqual(normalize(self._snapshot_tree(sh_root / "home"), sh_root), sh_first)
                 self.assertEqual(normalize(self._snapshot_tree(na_root / "home"), na_root), na_first)
+
+    def test_a_session_ends_its_programs_before_the_display(self) -> None:
+        loop = "while :; do sleep .02; done"
+        bridge = ("until [[ -e $HOME/ready ]]; do sleep .01; done; "
+                  f"trap 'echo display >>\"$HOME/order\"; exit 0' TERM; kill -s TERM $CRANOS_SESSION_PID; {loop}")
+        # The program is a child of its script, so the signal must reach the whole group.
+        saves = f"trap 'sleep .5; echo saved >>\"$HOME/order\"; exit 0' TERM; touch $HOME/ready; {loop}"
+        hangs = f"trap '' TERM; touch $HOME/ready; {loop}"
+        # The shell script finds the processes in /proc.
+        runners = ("cranos_init",) if sys.platform == "darwin" else ("session.sh", "cranos_init")
+        cases = [
+            (f"{name} ({runner})", expected, self._prepare_dual_keep_alive(runner, bridge, "20", {"client": program}))
+            for name, expected, program in (
+                ("program saves", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
+                ("program hangs", ["display"], f"bash -c {shlex.quote(hangs)}; true"),
+            )
+            for runner in runners
+        ]
+        with ThreadPoolExecutor(len(cases)) as pool:
+            for name, expected, future in [(name, expected, pool.submit(run)) for name, expected, run in cases]:
+                with self.subTest(name):
+                    rc, _, errors, root = future.result()
+                    self.assertEqual((rc, (root / "order").read_text().split()), (0, expected), errors)
 
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str], extra_env: dict[str, str] | None = None):
         server = f"#!{sys.executable}\n" + """

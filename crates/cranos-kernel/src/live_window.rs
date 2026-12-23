@@ -21,7 +21,7 @@ use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
+use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
@@ -536,10 +536,20 @@ struct Window {
     v2_keys: GuestKeyboard,
     /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
-    /// The display program sends each window on its own, so CranOS can ask each one to close.
-    asks_windows: bool,
+    asks: Asks,
     /// The display program ends at its next poll.
     ending: bool,
+}
+
+/// The way of a close request to the windows of a guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// The display program knows no close request.
+    Nothing,
+    /// The display program sends each window on its own.
+    EachWindow,
+    /// One picture has all windows. The display program counts them and passes the request on.
+    AllAtOnce { windows: u32 },
 }
 
 #[derive(Clone)]
@@ -708,6 +718,8 @@ pub const SURFACE_META_CSD: u64 = 1 << 0;
 pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
 /// The guest knows the event `KEYBOARD`. It sends this at its start and after its saved memory returns.
 pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
+/// The guest knows the event `CLOSE`. The number of its windows is exact, also zero.
+pub const SURFACE_META_ASKS: u64 = 1 << 3;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -832,7 +844,7 @@ pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     let mut slot = windows();
     let w = slot.find(id)?;
     w.alive_ns = cpu::now_nanos();
-    w.asks_windows = true;
+    w.asks = Asks::EachWindow;
     if w.ending && !w.v2.has_pending_events() {
         return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
     }
@@ -2524,6 +2536,9 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
                 w.show_layouts(cpu::now_nanos());
             }
         }
+        if (flags & SURFACE_META_ASKS) != 0 {
+            w.asks = Asks::AllAtOnce { windows: active_windows };
+        }
     }
 }
 
@@ -2622,8 +2637,12 @@ pub fn running() -> Vec<Running> {
             id: w.channel.id,
             name: w.label(&cat),
             app: w.is_app_window(),
-            asks_windows: w.asks_windows,
-            open: if w.asks_windows { w.asked_windows().next().is_some() } else { w.channel.frames > 0 },
+            asks_windows: w.asks != Asks::Nothing,
+            open: match w.asks {
+                Asks::Nothing => w.channel.frames > 0,
+                Asks::EachWindow => w.asked_windows().next().is_some(),
+                Asks::AllAtOnce { windows } => windows > 0,
+            },
             alive_ns: w.alive_ns,
         })
         .collect()
@@ -2633,6 +2652,9 @@ pub fn running() -> Vec<Running> {
 pub fn ask_to_close(id: Binding) {
     let mut slot = windows();
     let Some(w) = slot.find(id) else { return };
+    if let Asks::AllAtOnce { .. } = w.asks {
+        w.channel.push(id, CLOSE, 0, 0, cpu::now_nanos());
+    }
     let ids: Vec<HostWindowId> = w.asked_windows().collect();
     for host_id in ids {
         w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
@@ -2645,8 +2667,14 @@ pub fn ask_to_close(id: Binding) {
 /// Returns false for a guest without such a display program.
 pub fn end_display(id: Binding) -> bool {
     let mut slot = windows();
-    let Some(w) = slot.find(id).filter(|w| w.asks_windows) else { return false };
-    w.ending = true;
+    let Some(w) = slot.find(id) else { return false };
+    match w.asks {
+        Asks::Nothing => return false,
+        Asks::EachWindow => w.ending = true,
+        Asks::AllAtOnce { .. } => {
+            w.channel.push(id, CLOSE, 1, 0, cpu::now_nanos());
+        }
+    }
     drop(slot);
     crate::gpu_bridge::wake_smp_client_vcpu();
     true
@@ -3116,7 +3144,7 @@ impl Lease {
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
             alive_ns: cpu::now_nanos(),
-            asks_windows: false,
+            asks: Asks::Nothing,
             ending: false,
         });
         drop(slots);

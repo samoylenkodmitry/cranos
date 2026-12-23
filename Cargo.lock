@@ -758,6 +758,7 @@ dependencies = [
 name = "cranos-shell"
 version = "0.1.0"
 dependencies = [
+ "cranos-runtime",
  "cranpose",
  "cranpose-app-shell",
  "cranpose-render-common",

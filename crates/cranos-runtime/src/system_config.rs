@@ -7,6 +7,7 @@ use crate::app_model::{
     encode_profiles, valid_id,
 };
 use crate::audio::{AudioConfig, MicSource, OutputSink};
+use crate::desktop_look::{Accent, Appearance, DesktopLook};
 use crate::block_volume::crc32_ieee;
 use crate::hotkeys::{
     HotkeyBinding, MAX_HOTKEY_BINDINGS, default_hotkeys,
@@ -319,6 +320,7 @@ pub struct DisplayOutputPref {
 pub struct SystemConfig {
     pub vr: VrConfig,
     pub audio: AudioConfig,
+    pub look: DesktopLook,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
@@ -655,6 +657,15 @@ impl SystemConfig {
             if self.audio.mic_enabled { "on" } else { "off" },
             self.audio.mic_source.as_str(),
         );
+        // An older system rejects a file with a key that it does not know, so the file names
+        // the look only after a change.
+        let usual = DesktopLook::default();
+        if self.look.appearance != usual.appearance {
+            body.push_str(&format!("desktop.appearance={}\n", self.look.appearance.as_str()));
+        }
+        if self.look.accent != usual.accent {
+            body.push_str(&format!("desktop.accent={}\n", self.look.accent.as_str()));
+        }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
                 return Err("invalid container config key");
@@ -800,6 +811,12 @@ impl SystemConfig {
                 "vr.floor_offset_mm" => {
                     cfg.vr.floor_offset_mm =
                         value.parse().map_err(|_| "invalid vr.floor_offset_mm")?;
+                }
+                "desktop.appearance" => {
+                    cfg.look.appearance = Appearance::parse(value).ok_or("invalid desktop.appearance")?;
+                }
+                "desktop.accent" => {
+                    cfg.look.accent = Accent::parse(value).ok_or("invalid desktop.accent")?;
                 }
                 "audio.volume_pct" => {
                     cfg.audio.volume_pct =

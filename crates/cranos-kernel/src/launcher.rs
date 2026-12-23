@@ -135,6 +135,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
     }
     for (tab, words) in [
         (SystemTab::General, "about computer startup boot performance memory"),
+        (SystemTab::Appearance, "dark light mode theme accent color wallpaper"),
         (SystemTab::Apps, "linux windows programs steam"),
         (SystemTab::Storage, "containers disk share folder"),
         (SystemTab::Shortcuts, "keyboard hotkey keys"),

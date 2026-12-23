@@ -1678,10 +1678,12 @@ fn wallpaper_pixels(look: cranos_shell::theme::Appearance, (width, height): (u32
 pub fn Wallpaper(width: f32, height: f32) {
     let look = cranos_shell::theme::appearance();
     let size = crate::cranpose_services_host::screen_pixels();
-    let picture = cranpose::rememberMutableStateOf(|| {
-        ImageBitmap::from_rgba8(size.0, size.1, wallpaper_pixels(look, size)).ok()
-    });
-    let picture = picture.get_non_reactive();
+    let draw = move || ImageBitmap::from_rgba8(size.0, size.1, wallpaper_pixels(look, size)).ok();
+    let shown = cranpose::rememberMutableStateOf(|| (look, draw()));
+    if shown.get_non_reactive().0 != look {
+        shown.set((look, draw()));
+    }
+    let picture = shown.get_non_reactive().1;
     Box(
         Modifier::empty().fill_max_size().draw_behind(move |scope| {
             if let Some(picture) = picture.clone() {

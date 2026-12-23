@@ -1,0 +1,151 @@
+//! Choice of the look: the light and the dark appearance and the accent color.
+
+use std::rc::Rc;
+
+use cranpose::prelude::*;
+
+use crate::controls::{Group, GroupRow, Separator};
+use crate::theme::{
+    Accent, Appearance, DesktopLook, accent_color, palette, palette_of, radius, size, space, strong, text,
+};
+use crate::wallpaper;
+
+const PICTURE: (f32, f32) = (112.0, 72.0);
+const RING: f32 = 3.0;
+const DOT: f32 = 18.0;
+
+fn title(name: &str) -> String {
+    let mut letters = name.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// Small desktop with one window in the colors of `appearance`.
+fn draw_desktop(scope: &mut dyn DrawScope, appearance: Appearance, accent: Accent) {
+    let p = palette_of(DesktopLook { appearance, accent });
+    let area = |x: f32, y: f32, width: f32, height: f32| Rect { x, y, width, height };
+    let mut fill = |rect: Rect, color: Color, corner: f32| {
+        scope.draw_round_rect_at(rect, Brush::solid(color), CornerRadii::uniform(corner));
+    };
+    fill(area(0.0, 0.0, PICTURE.0, 6.0), p.menu_bar, 0.0);
+    fill(area(17.0, 15.0, 82.0, 46.0), p.outline, 5.0);
+    fill(area(18.0, 16.0, 80.0, 44.0), p.window, 4.0);
+    fill(area(18.0, 24.0, 22.0, 32.0), p.sidebar, 0.0);
+    for (at, color) in [p.light_close, p.light_minimize, p.light_zoom].into_iter().enumerate() {
+        fill(area(22.0 + at as f32 * 6.0, 19.0, 3.5, 3.5), color, 1.75);
+    }
+    fill(area(45.0, 28.0, 48.0, 6.0), p.accent, 2.0);
+    for (at, width) in [40.0, 46.0, 30.0].into_iter().enumerate() {
+        fill(area(45.0, 38.0 + at as f32 * 6.0, width, 2.5), p.label_tertiary, 1.0);
+    }
+}
+
+#[composable]
+fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
+    let p = palette();
+    let name = title(appearance.as_str());
+    let picture = rememberMutableStateOf(|| {
+        let (width, height) = (PICTURE.0 as u32 * 2, PICTURE.1 as u32 * 2);
+        ImageBitmap::from_rgba8(width, height, wallpaper::render(appearance, width, height)).ok()
+    });
+    let picture = picture.get_non_reactive();
+    let on_select = Rc::new(on_select);
+    Column(
+        Modifier::empty(),
+        ColumnSpec::default()
+            .vertical_arrangement(LinearArrangement::spaced_by(space::XS))
+            .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
+        move || {
+            let on_select = Rc::clone(&on_select);
+            let picture = picture.clone();
+            let ring = if selected { p.accent } else { Color::TRANSPARENT };
+            Button(
+                Modifier::empty()
+                    .test_tag(format!("look:{}", appearance.as_str()))
+                    .content_description(name.clone())
+                    .semantics(move |c| c.selected = Some(selected))
+                    .size_points(PICTURE.0 + 2.0 * RING, PICTURE.1 + 2.0 * RING)
+                    .border(RING, ring, RoundedCornerShape::uniform(radius::GROUP))
+                    .padding(RING),
+                ButtonSpec::default(),
+                move || on_select(),
+                move || {
+                    let picture = picture.clone();
+                    Box(
+                        Modifier::empty()
+                            .size_points(PICTURE.0, PICTURE.1)
+                            .rounded_corners(radius::GROUP - RING)
+                            .clip_to_bounds()
+                            .draw_behind(move |scope| {
+                                if let Some(picture) = picture.clone() {
+                                    let area = Rect { x: 0.0, y: 0.0, width: PICTURE.0, height: PICTURE.1 };
+                                    scope.draw_image_at(area, picture, 1.0, None);
+                                }
+                                draw_desktop(scope, appearance, accent);
+                            }),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                },
+            );
+            let style = if selected { strong(p.label, size::CAPTION) } else { text(p.label_secondary, size::CAPTION) };
+            Text(name.clone(), Modifier::empty(), style);
+        },
+    );
+}
+
+#[composable]
+fn AccentDot(accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
+    let p = palette();
+    let color = accent_color(accent, crate::theme::appearance());
+    let mark = palette_of(DesktopLook { appearance: crate::theme::appearance(), accent }).on_accent;
+    Button(
+        Modifier::empty()
+            .test_tag(format!("accent:{}", accent.as_str()))
+            .content_description(title(accent.as_str()))
+            .semantics(move |c| c.selected = Some(selected))
+            .size_points(DOT + 6.0, DOT + 6.0)
+            .draw_behind(move |scope| {
+                let center = Point::new(DOT * 0.5 + 3.0, DOT * 0.5 + 3.0);
+                scope.draw_circle(Brush::solid(p.outline), center, DOT * 0.5 + 0.75);
+                scope.draw_circle(Brush::solid(color), center, DOT * 0.5);
+                if selected {
+                    scope.draw_circle(Brush::solid(mark), center, 3.5);
+                }
+            }),
+        ButtonSpec::default(),
+        move || on_select(),
+        || {},
+    );
+}
+
+/// Page of System Settings with the appearance and the accent color.
+#[composable]
+pub fn LookPicker(look: DesktopLook, on_change: impl Fn(DesktopLook) + 'static) {
+    let on_change: Rc<dyn Fn(DesktopLook)> = Rc::new(on_change);
+    Group(move || {
+        let change = Rc::clone(&on_change);
+        GroupRow("Appearance".into(), "The wallpaper follows it.".into(), move || {
+            for appearance in Appearance::ALL {
+                let change = Rc::clone(&change);
+                LookCard(appearance, look.accent, look.appearance == appearance, move || {
+                    change(DesktopLook { appearance, ..look });
+                });
+            }
+        });
+        Separator(0.0);
+        let change = Rc::clone(&on_change);
+        GroupRow("Accent Color".into(), title(look.accent.as_str()), move || {
+            Row(Modifier::empty(), RowSpec::default(), {
+                let change = Rc::clone(&change);
+                move || {
+                    for accent in Accent::ALL {
+                        let change = Rc::clone(&change);
+                        AccentDot(accent, look.accent == accent, move || {
+                            change(DesktopLook { accent, ..look });
+                        });
+                    }
+                }
+            });
+        });
+    });
+}

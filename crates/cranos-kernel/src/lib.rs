@@ -3257,6 +3257,7 @@ fn kernel_main(
                                     .as_str()
                                 {
                                     "general" => system_ui::SystemTab::General,
+                                    "appearance" => system_ui::SystemTab::Appearance,
                                     "apps" => system_ui::SystemTab::Apps,
                                     "shortcuts" => system_ui::SystemTab::Shortcuts,
                                     "installer" => system_ui::SystemTab::Installer,

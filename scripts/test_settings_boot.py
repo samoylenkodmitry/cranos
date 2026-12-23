@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Use System Settings with the pointer: pages, switches, pop-up menus and the container editor."""
 import argparse
-import json
 from pathlib import Path
+import struct
 import tempfile
 import time
 
@@ -13,6 +13,7 @@ from test_task_boot import probe
 
 PAGES = {
     "general": "General",
+    "appearance": "Appearance",
     "apps": "Applications",
     "storage": "Containers & Storage",
     "shortcuts": "Keyboard Shortcuts",
@@ -61,6 +62,31 @@ def exercise(port, capture):
     d.press(tag="startup:files")
     wait(lambda: config()["boot_apps"] == before, "the second click changed nothing")
     print("PASS A switch writes one setting and restores it", flush=True)
+
+    # The window follows the look at once. The store keeps it.
+    def sidebar_color():
+        row = d.control(tag="settings:general")
+        bmp = d.screen("settings-look")
+        off, _, width, height = struct.unpack_from("<IIii", bmp, 10)
+        x, y = round(row["x"] + row["w"] - 4), round(row["y"] + row["h"] / 2)
+        row_at = height - 1 - y if height > 0 else y
+        at = off + row_at * ((width * 3 + 3) & ~3) + x * 3
+        return max(bmp[at:at + 3])
+
+    page("appearance")
+    assert config()["desktop"] == {"appearance": "dark", "accent": "blue"}, config()["desktop"]
+    assert sidebar_color() < 80
+    d.press(tag="look:light")
+    wait(lambda: config()["desktop"]["appearance"] == "light", "the look is not stored")
+    wait(lambda: sidebar_color() > 200, "the sidebar stays dark")
+    d.press(tag="accent:green")
+    wait(lambda: config()["desktop"]["accent"] == "green", "the accent is not stored")
+    d.screen("settings-light")
+    d.press(tag="look:dark")
+    d.press(tag="accent:blue")
+    wait(lambda: config()["desktop"] == {"appearance": "dark", "accent": "blue"}, "the old look does not come back")
+    wait(lambda: sidebar_color() < 80, "the sidebar stays light")
+    print("PASS The desktop follows the appearance and the accent color", flush=True)
 
     # Escape closes a pop-up menu without a change. A row of the menu changes the container.
     page("storage")

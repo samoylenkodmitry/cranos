@@ -27,6 +27,7 @@ use cranos_runtime::system_config::{
     BootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
+use cranos_shell::appearance::LookPicker;
 use cranos_shell::controls::{
     Badge, ButtonKind, Group, GroupRow, IconButton, Note, PageTitle, PushButton, SectionTitle,
     Segments, Separator, Sidebar, SidebarRow, Slider, Switch, TextField,
@@ -48,6 +49,7 @@ use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 pub enum SystemTab {
     #[default]
     General,
+    Appearance,
     Apps,
     Storage,
     Shortcuts,
@@ -63,6 +65,7 @@ impl SystemTab {
     pub const fn name(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Apps => "Applications",
             Self::Storage => "Containers & Storage",
             Self::Shortcuts => "Keyboard Shortcuts",
@@ -78,6 +81,7 @@ impl SystemTab {
     pub const fn id(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Appearance => "appearance",
             Self::Apps => "apps",
             Self::Storage => "storage",
             Self::Shortcuts => "shortcuts",
@@ -193,7 +197,7 @@ fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiA
 }
 
 const PAGES: [&[(SystemTab, Symbol)]; 3] = [
-    &[(SystemTab::General, Symbol::Gear), (SystemTab::Network, Symbol::Globe), (SystemTab::Audio, Symbol::Speaker), (SystemTab::Displays, Symbol::Display)],
+    &[(SystemTab::General, Symbol::Gear), (SystemTab::Appearance, Symbol::Moon), (SystemTab::Network, Symbol::Globe), (SystemTab::Audio, Symbol::Speaker), (SystemTab::Displays, Symbol::Display)],
     &[(SystemTab::Apps, Symbol::Grid), (SystemTab::Installer, Symbol::Download), (SystemTab::Storage, Symbol::Drive)],
     &[(SystemTab::Shortcuts, Symbol::Keyboard), (SystemTab::Triage, Symbol::Pulse)],
 ];
@@ -205,6 +209,7 @@ fn tint(tab: SystemTab) -> Color {
         SystemTab::Network | SystemTab::Installer => p.blue,
         SystemTab::Audio => p.pink,
         SystemTab::Displays => p.teal,
+        SystemTab::Appearance => p.orange,
         SystemTab::Apps => p.purple,
         SystemTab::Triage => p.green,
     }
@@ -247,6 +252,7 @@ pub fn SystemWindowView(props: SystemViewProps, scroll: ScrollState, shared: Sha
             ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::XS)),
             move || match props.tab {
                 SystemTab::General => general_page(&props, &shared),
+                SystemTab::Appearance => appearance_page(&props, &shared),
                 SystemTab::Apps => apps_page(&props, &shared),
                 SystemTab::Storage => match &props.container_editor {
                     Some(draft) => container_page(draft, &props, &shared),
@@ -265,6 +271,12 @@ pub fn SystemWindowView(props: SystemViewProps, scroll: ScrollState, shared: Sha
 
 fn title(tab: SystemTab, trailing: impl Fn() + 'static) {
     PageTitle(tab.name().into(), trailing);
+}
+
+fn appearance_page(props: &SystemViewProps, shared: &Shared) {
+    title(SystemTab::Appearance, || {});
+    let shared = Rc::clone(shared);
+    LookPicker(props.cfg.look, move |look| act(&shared, UiAction::UpdateConfig(ConfigChange::SetLook(look)))());
 }
 
 /// Computer, performance, access of programs, and the apps that open at startup.

@@ -646,6 +646,7 @@ impl PartialEq for UiHandle {
 #[composable]
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
+    cranos_shell::theme::FollowLook();
     let rev = rememberMutableStateOf(|| 0u64);
     // Unconditional fixed slot order for per-window ScrollStates
     let sc0 = remember(|| ScrollState::new(0.0)).with(|s| *s);

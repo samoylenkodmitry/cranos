@@ -1,5 +1,6 @@
 //! Every color, radius, distance, type size and duration of the desktop.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::boxed::Box;
 use std::sync::RwLock;
@@ -7,33 +8,30 @@ use std::sync::RwLock;
 use cranpose::prelude::*;
 use cranpose::text::{FontFamily, FontWeight, SpanStyle, TextUnit};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Appearance {
-    Dark = 0,
-    Light = 1,
-}
-
-impl Appearance {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.trim() {
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            _ => None,
-        }
-    }
-}
+pub use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 
 static APPEARANCE: AtomicU8 = AtomicU8::new(Appearance::Dark as u8);
+static ACCENT: AtomicU8 = AtomicU8::new(Accent::Blue as u8);
 
-pub fn appearance() -> Appearance {
+std::thread_local! {
+    /// Counts the changes of the look for the views that read it.
+    static CHANGES: Cell<Option<MutableState<u32>>> = const { Cell::new(None) };
+}
+
+/// Each view that reads the look after this call draws itself again when the look changes. The
+/// desktop calls it once, before its first view.
+#[composable]
+pub fn FollowLook() {
+    CHANGES.set(Some(rememberMutableStateOf(|| 0u32)));
+}
+
+fn announce() {
+    if let Some(changes) = CHANGES.get() {
+        changes.set(changes.get_non_reactive().wrapping_add(1));
+    }
+}
+
+fn current_appearance() -> Appearance {
     if APPEARANCE.load(Ordering::Relaxed) == Appearance::Light as u8 {
         Appearance::Light
     } else {
@@ -41,9 +39,20 @@ pub fn appearance() -> Appearance {
     }
 }
 
-/// Selects the palette. The caller recomposes the desktop after it.
-pub fn set_appearance(appearance: Appearance) {
-    APPEARANCE.store(appearance as u8, Ordering::Relaxed);
+pub fn appearance() -> Appearance {
+    if let Some(changes) = CHANGES.get() {
+        let _ = changes.get();
+    }
+    current_appearance()
+}
+
+/// Selects the palette. The views follow after [`FollowLook`].
+pub fn set_look(look: DesktopLook) {
+    let custom = CUSTOM.write().ok().and_then(|mut custom| custom.take()).is_some();
+    let before = (APPEARANCE.swap(look.appearance as u8, Ordering::Relaxed), ACCENT.swap(look.accent as u8, Ordering::Relaxed));
+    if custom || before != (look.appearance as u8, look.accent as u8) {
+        announce();
+    }
 }
 
 /// One appearance. Text and separators carry their own opacity, so they fit each surface.
@@ -118,7 +127,7 @@ const fn alpha(c: Color, a: f32) -> Color {
 const WHITE: Color = rgb(255, 255, 255);
 const BLACK: Color = rgb(0, 0, 0);
 
-static DARK: Palette = Palette {
+const DARK: Palette = Palette {
     label: alpha(WHITE, 0.92),
     label_secondary: alpha(WHITE, 0.66),
     label_tertiary: alpha(WHITE, 0.52),
@@ -155,7 +164,7 @@ static DARK: Palette = Palette {
     light_idle: rgb(82, 82, 87),
 };
 
-static LIGHT: Palette = Palette {
+const LIGHT: Palette = Palette {
     label: alpha(BLACK, 0.86),
     label_secondary: alpha(BLACK, 0.62),
     label_tertiary: alpha(BLACK, 0.52),
@@ -192,20 +201,70 @@ static LIGHT: Palette = Palette {
     light_idle: rgb(200, 200, 205),
 };
 
-/// Both palettes with the accent color of the user.
-static CUSTOM: RwLock<Option<&'static [Palette; 2]>> = RwLock::new(None);
-
-/// The palette of the current appearance.
-pub fn palette() -> &'static Palette {
-    let custom = CUSTOM.read().ok().and_then(|custom| *custom);
-    match (custom, appearance()) {
-        (Some(pair), look) => &pair[look as usize],
-        (None, Appearance::Dark) => &DARK,
-        (None, Appearance::Light) => &LIGHT,
+/// Fill of an accent in the dark and in the light appearance.
+pub const fn accent_color(accent: Accent, look: Appearance) -> Color {
+    match (accent, look) {
+        (Accent::Blue, Appearance::Dark) => DARK.accent,
+        (Accent::Blue, Appearance::Light) => LIGHT.accent,
+        (Accent::Purple, _) => rgb(150, 76, 210),
+        (Accent::Pink, _) => rgb(222, 56, 116),
+        (Accent::Red, _) => rgb(212, 54, 48),
+        (Accent::Orange, _) => rgb(200, 92, 0),
+        (Accent::Yellow, _) => rgb(236, 178, 20),
+        (Accent::Green, _) => rgb(34, 136, 64),
+        (Accent::Graphite, _) => rgb(112, 112, 118),
     }
 }
 
-/// Selects the accent color. The caller recomposes the desktop after it.
+/// White text needs a fill that is darker than the middle of the perceived brightness.
+const fn with_accent(look: Palette, accent: Color) -> Palette {
+    let bright = 0.299 * accent.0 + 0.587 * accent.1 + 0.114 * accent.2 > 0.62;
+    let on_accent = if bright { rgb(24, 24, 27) } else { WHITE };
+    Palette { accent, on_accent, ..look }
+}
+
+/// The palettes of one accent, in the order of [`Appearance`].
+const fn pair(accent: Accent) -> [Palette; 2] {
+    [
+        with_accent(DARK, accent_color(accent, Appearance::Dark)),
+        with_accent(LIGHT, accent_color(accent, Appearance::Light)),
+    ]
+}
+
+/// The palettes of each accent, in the order of [`Accent`].
+static PALETTES: [[Palette; 2]; 8] = [
+    pair(Accent::Blue),
+    pair(Accent::Purple),
+    pair(Accent::Pink),
+    pair(Accent::Red),
+    pair(Accent::Orange),
+    pair(Accent::Yellow),
+    pair(Accent::Green),
+    pair(Accent::Graphite),
+];
+
+/// Both palettes with an accent color that a tool set.
+static CUSTOM: RwLock<Option<&'static [Palette; 2]>> = RwLock::new(None);
+
+/// The palette of the current look.
+pub fn palette() -> &'static Palette {
+    let look = appearance() as usize;
+    let custom = CUSTOM.read().ok().and_then(|custom| *custom);
+    let accent = usize::from(ACCENT.load(Ordering::Relaxed)).min(PALETTES.len() - 1);
+    &custom.unwrap_or(&PALETTES[accent])[look]
+}
+
+/// The palette of a look that the desktop may not use now, for a picture of it.
+pub fn palette_of(look: DesktopLook) -> &'static Palette {
+    &PALETTES[look.accent as usize][look.appearance as usize]
+}
+
+/// Background of the programs that name their own colors for a dark surface.
+pub fn canvas() -> Color {
+    DARK.content
+}
+
+/// Sets an accent color until the next change of the look.
 ///
 /// A change keeps the old palettes in memory, because views hold references to them. They take
 /// about 1 KiB.
@@ -214,13 +273,11 @@ pub fn set_accent((r, g, b): (u8, u8, u8)) {
     if palette().accent == accent {
         return;
     }
-    // White text needs a fill that is darker than the middle of the perceived brightness.
-    let bright = 0.299 * accent.0 + 0.587 * accent.1 + 0.114 * accent.2 > 0.62;
-    let on_accent = if bright { rgb(24, 24, 27) } else { WHITE };
-    let pair = [DARK, LIGHT].map(|look| Palette { accent, on_accent, ..look });
+    let pair = [with_accent(DARK, accent), with_accent(LIGHT, accent)];
     if let Ok(mut custom) = CUSTOM.write() {
         *custom = Some(Box::leak(Box::new(pair)));
     }
+    announce();
 }
 
 /// Type sizes in points.
@@ -327,7 +384,7 @@ mod tests {
 
     #[test]
     fn text_is_readable_on_every_surface() {
-        for p in [&DARK, &LIGHT] {
+        for p in PALETTES.iter().flatten() {
             for surface in [p.window, p.title_bar, p.title_bar_inactive, p.sidebar, p.content, p.panel] {
                 assert!(contrast(over(p.label, surface), surface) > 9.0);
                 assert!(contrast(over(p.label_secondary, surface), surface) > 4.5);
@@ -336,7 +393,7 @@ mod tests {
             for state in [p.green, p.orange, p.red, p.teal, p.purple, p.pink] {
                 assert!(contrast(state, p.window) > 3.0, "{state:?}");
             }
-            assert!(contrast(p.on_accent, p.accent) > 3.9);
+            assert!(contrast(p.on_accent, p.accent) > 3.9, "{:?}", p.accent);
         }
     }
 }

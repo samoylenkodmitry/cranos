@@ -14,7 +14,7 @@ use cranos_runtime::focus_contract::{
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
     purge_v2_session_windows, release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
-    resolve_v2_focus_after_sync, topmost_v2_window, window_group,
+    resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
@@ -1216,7 +1216,8 @@ pub fn has_grabbing_v2_popup() -> bool {
 
 fn map_v2_targeted_coords(host_id: HostWindowId, local_x: i32, local_y: i32) -> Option<(u32, u32)> {
     let st = V2_HOST_WINDOWS.lock();
-    let w = st.windows.iter().find(|w| w.host_id == host_id)?;
+    // A headset can still point at a window that went to the dock.
+    let w = st.windows.iter().find(|w| w.host_id == host_id && !w.minimized)?;
     let chrome = if w.csd || !matches!(w.kind, WindowKind::Normal | WindowKind::Dialog) {
         0.0
     } else {
@@ -1247,7 +1248,7 @@ pub fn pointer_v2_targeted_button(
     button: u8,
     pressed: bool,
 ) -> bool {
-    let (has_grab, target_is_grab, blocking_modal) = {
+    let (has_grab, target_is_grab, hidden, blocking_modal) = {
         let st = V2_HOST_WINDOWS.lock();
         let any = st
             .windows
@@ -1259,7 +1260,8 @@ pub fn pointer_v2_targeted_button(
         let entries = v2_window_entries_locked(&st);
         let eff = resolve_blocking_modal(&entries, host_id);
         let modal = (eff != host_id).then_some(eff);
-        (any, inside, modal)
+        let hidden = entries.iter().any(|w| w.host_id == host_id && w.hidden);
+        (any, inside, hidden, modal)
     };
     match decide_targeted_window_button(
         &mut *GRAB_DISMISS_GATE_VR_TARGETED.lock(),
@@ -1268,13 +1270,14 @@ pub fn pointer_v2_targeted_button(
         pressed,
         has_grab,
         target_is_grab,
+        hidden,
         blocking_modal,
     ) {
         TargetedButtonAction::DismissGrabbingPopups => {
             let _ = dismiss_grabbing_v2_popups(Some(host_id));
             false
         }
-        TargetedButtonAction::ConsumeRelease => false,
+        TargetedButtonAction::ConsumeRelease | TargetedButtonAction::Ignore => false,
         TargetedButtonAction::FocusModal(modal_child) => {
             V2_HOST_WINDOWS.lock().pending_raise = Some(modal_child);
             set_v2_focus(Some(modal_child));
@@ -1303,7 +1306,7 @@ pub fn pointer_v2_targeted_button(
 
 /// Delivers targeted vertical scroll wheel notches to v2 window `host_id`.
 pub fn pointer_v2_targeted_wheel(host_id: HostWindowId, scroll_delta: i8) {
-    if scroll_delta == 0 {
+    if scroll_delta == 0 || map_v2_targeted_coords(host_id, 0, 0).is_none() {
         return;
     }
     let code = if scroll_delta > 0 { 4 } else { 5 };
@@ -1312,7 +1315,8 @@ pub fn pointer_v2_targeted_wheel(host_id: HostWindowId, scroll_delta: i8) {
 }
 
 /// Updates v2 shell focus to `next` (or blurs previous v2 focus when `next` is `None`),
-/// always redirecting through any active blocking modal chain.
+/// always redirecting through any active blocking modal chain. A window in the dock never takes
+/// the focus. [`activate_v2_dock_task`] brings it back first.
 pub fn set_v2_focus(next: Option<HostWindowId>) {
     let (prev, effective_next) = {
         let mut st = V2_HOST_WINDOWS.lock();
@@ -1323,6 +1327,9 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
             let entries = v2_window_entries_locked(&st);
             Some(resolve_blocking_modal(&entries, hid))
         });
+        if st.windows.iter().any(|w| resolved == Some(w.host_id) && w.minimized) {
+            return;
+        }
         if st.focused == resolved {
             if let (Some(req), Some(eff)) = (next, resolved)
                 && eff != req
@@ -2302,7 +2309,8 @@ pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
         .collect()
 }
 
-/// Brings the live surface identified by `binding` to the foreground of the guest viewport.
+/// Brings the live surface identified by `binding` to the foreground of the guest viewport. A
+/// guest with windows of its own shows one of them, also when all of them are in the dock.
 /// Returns `false` if the surface was closed or its binding is stale.
 pub fn focus_live_surface(binding: Binding) -> bool {
     let mut slot = windows();
@@ -2326,6 +2334,16 @@ pub fn focus_live_surface(binding: Binding) -> bool {
         }
     }
     slot.menu = false;
+    drop(slot);
+    if crate::win_agent_host::recovery_desktop_binding() != Some(binding) {
+        let window = {
+            let st = V2_HOST_WINDOWS.lock();
+            window_of_session(&v2_window_entries_locked(&st), binding.surface)
+        };
+        if let Some(host_id) = window {
+            let _ = activate_v2_dock_task(host_id);
+        }
+    }
     true
 }
 

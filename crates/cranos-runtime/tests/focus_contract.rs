@@ -5,7 +5,7 @@ use cranos_runtime::focus_contract::{
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, compute_dock_layout, purge_v2_session_windows, release_chord,
     resolve_blocking_modal, resolve_global_bar_app_label, resolve_v2_focus_after_sync,
-    topmost_v2_window, window_group,
+    topmost_v2_window, window_group, window_of_session,
 };
 
 #[test]
@@ -931,6 +931,12 @@ fn a_hidden_window_never_gets_the_focus() {
     assert_eq!(resolve_v2_focus_after_sync(&windows, id(1002), &[], &[]), id(1001));
     assert_eq!(topmost_v2_window(&windows), id(1001));
     assert_eq!(topmost_v2_window(&[hidden(1002, 1)]), None);
+
+    // A person asks for a running program. A window on the desktop comes first. With all windows
+    // in the dock the highest one comes back.
+    assert_eq!(window_of_session(&windows, 1), id(1000));
+    assert_eq!(window_of_session(&[hidden(1000, 1), hidden(1002, 1), shown(1003, 2)], 1), id(1002));
+    assert_eq!(window_of_session(&windows, 3), None);
 
     // A new window that is already hidden, and a dialog in the dock that blocks nothing.
     let newest = [HostWindowId(1002)];

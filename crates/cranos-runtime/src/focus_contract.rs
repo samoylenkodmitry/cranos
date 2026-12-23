@@ -705,6 +705,8 @@ pub enum TargetedButtonAction {
     ConsumeRelease,
     /// Redirect focus to the active blocking modal window instead of delivering to the target.
     FocusModal(HostWindowId),
+    /// A press on a window that is in the dock changes nothing.
+    Ignore,
     /// Focus the target (on press) and deliver the Linux evdev button edge.
     DeliverButton {
         host_id: HostWindowId,
@@ -724,8 +726,14 @@ pub fn decide_targeted_window_button(
     pressed: bool,
     has_grabbing_popup: bool,
     target_is_grabbing_popup: bool,
+    target_hidden: bool,
     blocking_modal: Option<HostWindowId>,
 ) -> TargetedButtonAction {
+    // The release of an earlier press still goes to the guest. Its button would stay down.
+    if pressed && target_hidden {
+        gate.suppress_button(button_bit);
+        return TargetedButtonAction::Ignore;
+    }
     match gate.on_button(button_bit, pressed, has_grabbing_popup, target_is_grabbing_popup) {
         GrabDismissOutcome::DismissAndConsumePress => TargetedButtonAction::DismissGrabbingPopups,
         GrabDismissOutcome::ConsumeRelease => TargetedButtonAction::ConsumeRelease,
@@ -1038,6 +1046,17 @@ pub fn topmost_v2_window(windows: &[V2WindowEntry]) -> Option<HostWindowId> {
     let windows = &shown_windows(windows);
     let top = windows.iter().rev().find(|w| is_v2_focus_eligible(w.kind))?;
     Some(resolve_blocking_modal(windows, top.host_id))
+}
+
+/// Returns the window that a person means with a running program: the highest window of its guest
+/// on the desktop, or the highest one in the dock when all of them are there.
+pub fn window_of_session(windows: &[V2WindowEntry], session_id: u64) -> Option<HostWindowId> {
+    let mut own = windows
+        .iter()
+        .rev()
+        .filter(|w| w.session_id == session_id && is_v2_focus_eligible(w.kind));
+    let shown = own.clone().find(|w| !w.hidden);
+    shown.or_else(|| own.next()).map(|w| w.host_id)
 }
 
 fn shown_windows(windows: &[V2WindowEntry]) -> Vec<V2WindowEntry> {

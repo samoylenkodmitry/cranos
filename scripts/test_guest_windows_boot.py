@@ -93,6 +93,26 @@ def wait_windows(d, label, ready, timeout=60):
     return found
 
 
+def headset(d, action, title, label, ready):
+    """Press a button of the menu that CranVR shows in the headset, then wait for its effect.
+
+    The desktop fills the lists of this menu only while a headset grant is active. The reply does
+    not tell what the desktop did."""
+    d.post("/vr/desktop/grant", {})
+    try:
+        end = time.monotonic() + 10
+        while not (found := [
+                button["press"] for page in d.get("/vr/menu")["pages"] for item in page["items"]
+                if item.get("title") == title for button in item.get("buttons", [])
+                if (button.get("press") or {}).get("id") == action]):
+            assert time.monotonic() < end, (action, title, d.get("/vr/menu"))
+            time.sleep(0.05)
+        d.post("/vr/menu/request", found[0])
+        return wait_windows(d, label, ready)
+    finally:
+        d.post("/vr/desktop/revoke", {})
+
+
 def own_title_bar(d):
     """Use the buttons of a title bar that the program draws. The desktop draws none for it."""
     def wait(label, ready):
@@ -164,8 +184,9 @@ def own_title_bar(d):
     # request before it.
     small = windows(d)[dialog]
     button(dialog, 1)
-    key("a")
-    shows(dialog, 1, 1, 0, small["w"], small["h"])
+    for count in (1, 2):
+        key("a")
+        shows(dialog, count, 1, 0, small["w"], small["h"])
     after = windows(d)[dialog]
     assert [after[side] for side in "xywh"] == [small[side] for side in "xywh"], (small, after)
     assert not windows(d)[host]["maximized"], windows(d)
@@ -177,7 +198,16 @@ def own_title_bar(d):
     wait("restored dialog", lambda ws: ws[dialog]["focused"]
          and not any(w["minimized"] for w in ws.values()))
     key("a")
-    shows(dialog, 2, 1)
+    shows(dialog, 3, 1)
+    shows(host, 1, 0)
+
+    # A person with a headset chooses the blocked window. The same happens as with the dock.
+    button(dialog, 2)
+    wait("minimized windows", lambda ws: all(w["minimized"] for w in ws.values()))
+    headset(d, "window.focus", windows(d)[host]["title"], "dialog in the headset",
+            lambda ws: ws[dialog]["focused"] and not any(w["minimized"] for w in ws.values()))
+    key("a")
+    shows(dialog, 4, 1)
     shows(host, 1, 0)
     key("q")
     wait("the window after its dialog", lambda ws: dialog not in ws and ws[host]["focused"])
@@ -359,16 +389,25 @@ def exercise(client, log_path, capture):
     # Show Desktop moves both windows away.
     d.post("/desktop", {"action": "minimize_all"})
     wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
-    for host in (gone, kept):
-        d.press(tag=f"dock:minimized:window:{host}")
-        wait("restored window", lambda ws: ws[host]["focused"])
+    # A person asks for the running program, not for a window. One window comes back.
+    headset(d, "cranos.focus", "Twins", "one window of the program",
+            lambda ws: [w["focused"] for w in ws.values() if not w["minimized"]] == [True])
+    d.post("/desktop", {"action": "minimize_all"})
+    wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
+    d.press(tag=f"dock:minimized:window:{gone}")
+    wait("restored window", lambda ws: ws[gone]["focused"])
+    headset(d, "window.focus", windows(d)[kept]["title"], "window in the headset",
+            lambda ws: ws[kept]["focused"] and not ws[kept]["minimized"])
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(kept, 6, 4, 4)
+    shows(gone, 6, 6, 6)
     print("PASS a guest window went into the dock and came back with its place and input",
           flush=True)
 
     # Both windows show the same title again before the close.
-    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
-    shows(kept, 5, 5, 5)
-    use(kept, 6)
+    for count in (5, 6):
+        d.click(d.center(d.control(window_id=kept, tag="guest:view")))
+        shows(kept, 6, count, count)
     assert {w["title"] for w in windows(d).values()} == {title(6, 6, 6)}, windows(d)
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)

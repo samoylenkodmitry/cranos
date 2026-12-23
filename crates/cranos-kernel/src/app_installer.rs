@@ -11,6 +11,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -138,7 +139,7 @@ struct InstallerState {
     audio: bool,
     persistent_home: bool,
     auto_clipboard: bool,
-    active: Option<ActiveInstall>,
+    active: Option<Arc<ActiveInstall>>,
 }
 
 /// An install from the start of the builder guest to the entry in the catalog.
@@ -603,7 +604,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     );
     let msg = format!("Installing '{}' ({}) into {place}...", opts.package, opts.source.label());
     let mut st = STATE.lock();
-    st.active = Some(ActiveInstall { opts, out_vol, image, target, replaces });
+    st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces }));
     st.status = msg.clone();
     st.error = None;
     Ok(msg)
@@ -678,16 +679,14 @@ fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<serd
 /// Waits for the end of the builder guest. Then it moves the new image into place and adds it to
 /// `LINUX.CFG` and the launcher.
 pub fn poll_install_completion() -> Option<String> {
-    let active = {
-        let mut st = STATE.lock();
-        if st.active.as_ref()?.replaces.id() == BUILDER_JOB.load(Ordering::Acquire) {
-            return None;
-        }
-        st.active.take()?
-    };
+    let active = STATE.lock().active.clone()?;
+    if active.replaces.id() == BUILDER_JOB.load(Ordering::Acquire) {
+        return None;
+    }
     let result = finish_install(&active);
     remove_install_folders(&active.out_vol);
     let mut st = STATE.lock();
+    st.active = None;
     let msg = match result {
         Ok(msg) => {
             st.error = None;

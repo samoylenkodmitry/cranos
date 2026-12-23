@@ -1126,7 +1126,7 @@ mod listener;
 use listener::{ApiConn, ApiConnState, ConnKind, TcpTuple};
 pub mod usb;
 
-pub use client::{AsyncTcpStream, block_on_net, dns_resolve_async};
+pub use client::{AsyncTcpStream, block_on_net, dns_resolve_async, sntp_query_async};
 
 const DEFERRED_HOST_RX_CAP: usize = 64;
 
@@ -1190,6 +1190,7 @@ struct KernelIface {
     next_link_check: u64,
     next_probe: u64,
     acquiring: Option<dhcp::Client>,
+    dhcp_ntp: [u8; 4],
     last_beacon_ns: u64,
     last_link_epoch: u64,
 }
@@ -1488,6 +1489,7 @@ impl NetStack {
             next_link_check: 0,
             next_probe: 0,
             acquiring: None,
+            dhcp_ntp: [0; 4],
             last_beacon_ns: 0,
             last_link_epoch: epoch,
         });
@@ -4600,6 +4602,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/time" {
+            let body = format!("{}\n", crate::local_time::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/config" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::SystemConfig {
@@ -4954,8 +4959,11 @@ impl NetStack {
                     self.handle_api_tcp(iface, lease.ip, src_mac, src_ip, l4);
                 }
             } else if proto == IP_PROTO_UDP {
-                if !self.handle_client_dns(iface, l4) {
-                    self.dispatch_udp_subs(iface, src_mac, src_ip, dst_ip, l4, cpu::now_nanos());
+                let rx_ns = cpu::now_nanos();
+                if !self.handle_client_dns(iface, l4)
+                    && !self.handle_client_sntp(iface, src_ip, l4, rx_ns)
+                {
+                    self.dispatch_udp_subs(iface, src_mac, src_ip, dst_ip, l4, rx_ns);
                 }
             }
         }
@@ -4963,6 +4971,9 @@ impl NetStack {
 
     fn set_address(&mut self, iface: IfaceId, lease: dhcp::Lease, from_dhcp: bool) {
         let dns = if lease.dns != [0; 4] { lease.dns } else { lease.gw };
+        if let Some(idx) = self.iface_idx(iface) {
+            self.ifaces[idx].dhcp_ntp = if from_dhcp { lease.ntp } else { [0; 4] };
+        }
         self.router.set_ipv4(
             iface,
             Some(Ipv4Lease {
@@ -5043,14 +5054,20 @@ impl NetStack {
         let Some(xid) = self.ifaces[idx].acquiring.as_ref().map(|c| c.xid) else {
             return false;
         };
-        let Some((kind, ip, server, mask, gw, dns)) = parse_dhcp_reply(frame, xid, Some(mac)) else {
+        let Some(reply) = parse_dhcp_reply(frame, xid, Some(mac)) else {
             return false;
         };
-        let lease = dhcp::Lease { ip, mask, gw, dns };
+        let lease = dhcp::Lease {
+            ip: reply.yiaddr,
+            mask: reply.mask,
+            gw: reply.router,
+            dns: reply.dns,
+            ntp: reply.ntp,
+        };
         let action = self.ifaces[idx]
             .acquiring
             .as_mut()
-            .and_then(|c| c.receive(cpu::now_nanos(), kind, server, lease));
+            .and_then(|c| c.receive(cpu::now_nanos(), reply.msg_type, reply.server_ip, lease));
         if let Some(action) = action {
             self.address_action(idx, action);
         }
@@ -5075,6 +5092,7 @@ impl NetStack {
 
     fn on_interface_down(&mut self, idx: usize, id: IfaceId, now: u64) {
         self.ifaces[idx].acquiring = None;
+        self.ifaces[idx].dhcp_ntp = [0; 4];
         self.ifaces[idx].next_probe = now.saturating_add(200_000_000);
         self.router.set_ipv4(id, None);
         self.sync_primary_ipv4_cache();
@@ -5208,11 +5226,21 @@ impl NetStack {
     }
 }
 
+struct DhcpReply {
+    msg_type: u8,
+    yiaddr: [u8; 4],
+    server_ip: [u8; 4],
+    mask: [u8; 4],
+    router: [u8; 4],
+    dns: [u8; 4],
+    ntp: [u8; 4],
+}
+
 fn parse_dhcp_reply(
     frame: &[u8],
     xid: u32,
     expected_mac: Option<[u8; 6]>,
-) -> Option<(u8, [u8; 4], [u8; 4], [u8; 4], [u8; 4], [u8; 4])> {
+) -> Option<DhcpReply> {
     if frame.len() < 14 + 20 + 8 + 244 {
         return None;
     }
@@ -5250,6 +5278,7 @@ fn parse_dhcp_reply(
     let mut mask = [255, 255, 255, 0];
     let mut router = [0u8; 4];
     let mut dns = [0u8; 4];
+    let mut ntp = [0u8; 4];
     let mut o = 240usize;
     while o < dhcp.len() {
         let code = dhcp[o];
@@ -5273,12 +5302,21 @@ fn parse_dhcp_reply(
             1 if len >= 4 => mask.copy_from_slice(&val[0..4]),
             3 if len >= 4 => router.copy_from_slice(&val[0..4]),
             6 if len >= 4 => dns.copy_from_slice(&val[0..4]),
+            42 if len >= 4 => ntp.copy_from_slice(&val[0..4]),
             54 if len >= 4 => server_ip.copy_from_slice(&val[0..4]),
             _ => {}
         }
         o += 2 + len;
     }
-    Some((msg_type, yiaddr, server_ip, mask, router, dns))
+    Some(DhcpReply {
+        msg_type,
+        yiaddr,
+        server_ip,
+        mask,
+        router,
+        dns,
+        ntp,
+    })
 }
 
 // ============================================================================
@@ -5318,6 +5356,7 @@ pub fn init_stack(boot_info: &cranos_boot_info::BootInfo) -> bool {
                     },
                     gw: boot_info.static_gw,
                     dns: boot_info.static_dns,
+                    ntp: [0; 4],
                 }),
             udp_queues: Vec::new(),
             auth_token,
@@ -6155,6 +6194,18 @@ static PRIMARY_IPV4_BITS: AtomicU32 = AtomicU32::new(0);
 pub fn primary_ipv4() -> Option<[u8; 4]> {
     let bits = PRIMARY_IPV4_BITS.load(Ordering::Acquire);
     (bits != 0).then(|| bits.to_be_bytes())
+}
+
+/// Returns the NTP server advertised via DHCP Option 42 on the primary interface, if any.
+pub fn dhcp_ntp_server() -> Option<[u8; 4]> {
+    if is_airgap() || !is_ready() {
+        return None;
+    }
+    let guard = NET_STATE.lock();
+    let st = guard.as_ref()?;
+    let primary_id = st.router.primary_interface()?.id;
+    let ntp = st.iface_by_id(primary_id)?.dhcp_ntp;
+    cranos_runtime::sntp::is_valid_unicast_ipv4(ntp).then_some(ntp)
 }
 
 pub fn interfaces_revision() -> u64 {
@@ -7295,21 +7346,21 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
                 let f = &buf[..n];
                 let hit = if rx_iface == iface_id {
                     parse_dhcp_reply(f, xid_inform, None)
-                        .filter(|r| r.0 == 5)
+                        .filter(|r| r.msg_type == 5)
                         .map(|r| (r, "ACK/INFORM"))
                         .or_else(|| {
                             parse_dhcp_reply(f, xid_disc, None)
-                                .filter(|r| r.0 == 2)
+                                .filter(|r| r.msg_type == 2)
                                 .map(|r| (r, "OFFER"))
                         })
                 } else {
                     None
                 };
-                if let Some(((_mt, yiaddr, si, _sm, ro, dn), kind)) = hit {
+                if let Some((r, kind)) = hit {
                     let mut smac = [0u8; 6];
                     smac.copy_from_slice(&f[6..12]);
-                    if !servers.iter().any(|s| s.0 == si && s.1 == smac) {
-                        servers.push((si, smac, yiaddr, ro, dn, kind));
+                    if !servers.iter().any(|s| s.0 == r.server_ip && s.1 == smac) {
+                        servers.push((r.server_ip, smac, r.yiaddr, r.router, r.dns, kind));
                     }
                 } else {
                     st.handle_background_frame(rx_iface, f);

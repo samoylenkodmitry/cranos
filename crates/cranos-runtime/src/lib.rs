@@ -85,6 +85,7 @@ pub mod saved_apps;
 pub mod scheduler;
 pub mod serial_fifo;
 pub mod service;
+pub mod sntp;
 pub mod source_store;
 pub mod storage_rpc;
 pub mod storage_service;

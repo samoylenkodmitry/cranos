@@ -6939,7 +6939,8 @@ fn kernel_main(
             }
         }
         let apps_changed = interactive::poll() | native::poll();
-        if tasks::poll() || apps_changed || compose_rt::take_needs_recompose() {
+        let guests_changed = zygote_bridge::take_change();
+        if tasks::poll() || apps_changed || guests_changed || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;
         } else if compose_rt::has_active_animations() {

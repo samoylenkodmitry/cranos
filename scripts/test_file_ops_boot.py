@@ -33,6 +33,7 @@ from test_task_boot import probe
 SECTOR = 512
 MIB = 1 << 20
 PERSON_MIB = 128
+HEAP = 6000
 LINUX = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 WINDOWS = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
 
@@ -80,6 +81,10 @@ def make_volumes(tmp, kernel):
     for name, text in (("report.txt", "the report"), ("notes 1.txt", "one"), ("notes 2.txt", "two"),
                        ("photos/a.jpg", "a"), ("photos/old/b.jpg", "b"), ("../outside/keep.txt", "keep")):
         (person / "docs" / name).write_text(text)
+    # A delete of these files takes longer than a few questions of a test.
+    (person / "heap").mkdir()
+    for number in range(HEAP):
+        (person / "heap" / f"{number}").touch()
     # A recursive delete must not follow these links.
     (person / "docs/photos/link").symlink_to("/outside")
     (person / "docs/shortcut").symlink_to("../outside")
@@ -137,6 +142,15 @@ class Files:
         state = self.end(self.begin(op, *paths, **more))
         assert state["state"] == "done", (op, paths, state)
         return state
+
+    def access(self, path, timeout=30):
+        """Reason why nobody can change `path`, or None, after CranOS looked at the volume."""
+        limit = time.monotonic() + timeout
+        while not (reply := self.ask("access", path)[1])["checked"]:
+            assert time.monotonic() < limit, reply
+            time.sleep(0.1)
+        assert reply["writable"] is (reply["reason"] is None), reply
+        return reply["reason"]
 
     def refused(self, op, *paths, **more):
         """A guard can answer at once or when it has looked at the disk."""
@@ -318,11 +332,18 @@ def try_guards(f, person, system):
         f.refused("rename", f"/{system}/{path}", name="gone")
     f.refused("new_folder", f"/{system}/usr", name="mine")
     f.change("trash", f"/{system}/home/me/notes.txt")
-    access = f.ask("access", f"/{system}/usr/bin/tool")[1]
-    assert access["writable"] is False and access["reason"], access
-    assert f.ask("access", f"/{person}/docs")[1]["writable"] is True
-    for path in ("", "/cranos", "/cranos/homes", "/cranos/images", "/.Trash-0"):
+    assert "installed Linux" in f.access(f"/{system}/usr/bin/tool")
+    assert f.access(f"/{person}/docs") is None
+    for path in ("", "/.Trash-0"):
         f.refused("trash", f"/{person}{path}")
+    f.write(f"/{person}/cranos/snapshots.img", "states")
+    f.write(f"/{person}/cranos/images/tool.img", "image")
+    for path in ("", "/homes", "/homes/editor", "/images", "/images/tool.img", "/snapshots.img"):
+        for op, more in (("trash", {}), ("rename", dict(name="gone"))):
+            why = f.refused(op, f"/{person}/cranos{path}", **more)
+            assert why == "CranOS keeps its programs here.", (path, why)
+        reason = f.access(f"/{person}/cranos{path}")
+        assert reason == "CranOS keeps its programs here.", (path, reason)
     f.refused("trash", "/esp0/EFI")
     f.refused("new_folder", "/ram", name="x")
     assert f.text(f"/{system}/usr/bin/tool") == "tool" and "homes" in f.names(f"/{person}/cranos")
@@ -467,18 +488,19 @@ def stay_responsive(f, disk):
     assert slowest < 0.5, slowest
     disk.delay = 0
     f.wait(lambda: "many" not in f.rows(), "the folder stays", 60)
-    # A request of the disk takes longer than a question of this test, so Stop comes in time.
-    disk.delay = 0.5
+    f.change("empty_trash", "vol0:/", confirm=True)
+    f.change("trash", "vol0:/heap")
     change = f.begin("empty_trash", "vol0:/", confirm=True)
     f.wait(lambda: f.state(change).get("done", 0) > 3, "the Trash does not get smaller", 60)
     f.ask("stop")
     state = f.end(change)
-    disk.delay = 0
     left = f.names("/vol0/.Trash-0/files")
     print(f"  after Stop: {state}", flush=True)
-    assert state["state"] == "failed" and "Stopped" in state["message"] and left == ["many"], (state, left)
-    assert 0 < len(f.names("/vol0/.Trash-0/files/many")) < 60
-    assert f.text("/vol0/.Trash-0/info/many.trashinfo"), "the text about a folder is gone before the folder"
+    assert state["state"] == "failed" and "Stopped" in state["message"] and left == ["heap"], (state, left)
+    files = len(f.names("/vol0/.Trash-0/files/heap"))
+    print(f"  {files} of {HEAP} files stay", flush=True)
+    assert 0 < files < HEAP
+    assert f.text("/vol0/.Trash-0/info/heap.trashinfo"), "the text about a folder is gone before the folder"
     f.change("empty_trash", "vol0:/", confirm=True)
     assert f.names("/vol0/.Trash-0/files") == []
 

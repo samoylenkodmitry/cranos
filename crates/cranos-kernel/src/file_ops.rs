@@ -412,7 +412,8 @@ pub fn date() -> String {
 }
 
 /// Runs a request of the desktop API with the checks of the window. `op` is a change, `status` with
-/// the `id` of a change, `stop`, or `access` with a path.
+/// the `id` of a change, `stop`, or `access` with a path. The answer to `access` has `checked: false`
+/// until CranOS has looked at the volume. A change always looks first.
 pub fn api(payload: &str) -> Result<serde_json::Value, String> {
     let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
     let text = |key: &str| json[key].as_str().map(String::from);
@@ -432,11 +433,17 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
             if paths.is_empty() {
                 return Err("access needs a path".into());
             }
-            let why = match paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>() {
-                Ok(places) => closed(places[0].vol()).or_else(|| refusal(&places)),
-                Err(why) => Some(why),
+            let (why, checked) = match paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>() {
+                Ok(places) => {
+                    let vol = places[0].vol();
+                    if wants_look(vol) {
+                        ask_look(Place::root(vol), false);
+                    }
+                    (closed(vol).or_else(|| refusal(&places)), known(vol).is_some())
+                }
+                Err(why) => (Some(why), true),
             };
-            Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why }))
+            Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why, "checked": checked || why.is_some() }))
         }
         _ => {
             let change = Ask { op, paths, name: text("name"), confirm: json["confirm"] == true }.change(date())?;

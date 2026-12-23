@@ -162,6 +162,12 @@ def own_title_bar(d):
     large = windows(d)[host]
     assert (large["x"], large["y"]) == (0, 0) and large["w"] > before["w"], (before, large)
     wait("a large frame", lambda ws: state(host)[3:] == (large["w"], large["h"]))
+    # The pointer left the dock. The label of its icon is gone too, also after the window came back
+    # from there.
+    end = time.monotonic() + 10
+    while d.controls(tag="dock:label"):
+        assert time.monotonic() < end, "the label of the dock stays"
+        time.sleep(0.05)
     d.screen("own-bar-maximized")
     button(host, 2)
     wait("minimized large window", lambda ws: ws[host]["minimized"])

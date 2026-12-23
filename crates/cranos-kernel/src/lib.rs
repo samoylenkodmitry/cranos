@@ -101,6 +101,7 @@ mod cranvr_ui;
 mod tls;
 mod tasks;
 mod interactive;
+mod app_window;
 mod applications;
 mod native;
 mod private_volume;
@@ -113,6 +114,7 @@ mod driver_host;
 mod driver_service;
 mod toolchain;
 mod tools;
+mod shell_ui;
 mod ui;
 mod remote_window;
 #[cfg(feature = "wgpu-custom")]
@@ -2242,6 +2244,7 @@ fn kernel_main(
         } else {
             net::summary_line()
         },
+        link: net::desktop_link(),
         model_name: String::new(),
         model_detail: String::new(),
         has_model: false,
@@ -2290,29 +2293,40 @@ fn kernel_main(
         run_external_app(app, &mut hw_fb, ui_scale, cx, cy, moved);
     }
     cranpose_services_host::install(logical_w, logical_h, ui_scale);
+    // The library's own face follows, for the characters that Inter does not have.
+    let ui_fonts = [
+        cranos_shell::FONTS[0],
+        cranos_shell::FONTS[1],
+        cranpose_render_common::text_fonts::DEFAULT_FONT_BYTES,
+    ];
     let mut ui = CranposeHost::new(
         boot_info.fb.width,
         boot_info.fb.height,
         ui_scale,
         SystemTheme::Dark,
-        &[],
+        &ui_fonts,
         move || CranosApp(UiHandle(Rc::clone(&shared_for_ui))),
     );
     ui.set_work_area(desktop::TOP_BAR_H, desktop::DOCK_AREA_H);
     {
         let s_press = Rc::clone(&shared);
-        ui.set_on_primary_press(move |button, screen_y| {
-            if button == PointerButton::Primary
-                && screen_y >= desktop::TOP_BAR_H
-                && screen_y < logical_h - desktop::DOCK_AREA_H
-            {
-                let mut s = s_press.borrow_mut();
-                if s.desktop.has_popover() {
-                    s.desktop.close_popovers();
-                    s.notify();
+        ui.set_on_press(Box::new(move |level, button, screen_y| {
+            // An open panel keeps the keyboard. It closes before the press goes to another
+            // window, so the next key goes to this window too.
+            let outside = match level {
+                Some(level) => level == cranpose::WindowLevel::Normal,
+                None => {
+                    button == PointerButton::Primary
+                        && screen_y >= desktop::TOP_BAR_H
+                        && screen_y < logical_h - desktop::DOCK_AREA_H
                 }
+            };
+            let mut s = s_press.borrow_mut();
+            if outside && s.desktop.has_popover() {
+                s.desktop.close_popovers();
+                s.notify();
             }
-        });
+        }));
     }
     #[cfg(feature = "desktop-demo")]
     let mut demo_ui: Option<demo_host::DemoSession> = None;
@@ -2324,6 +2338,7 @@ fn kernel_main(
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
+    let mut delete_held = false;
     let mut was_guest_target: Option<cranos_runtime::focus_contract::HostWindowId> = None;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
@@ -4044,9 +4059,11 @@ fn kernel_main(
                 hw_watchdog::pet();
             }
             let cur_net = net::summary_line();
+            let link = net::desktop_link();
             let mut s = shared.borrow_mut();
-            if s.sys.net_summary != cur_net {
+            if s.sys.net_summary != cur_net || s.sys.link != link {
                 s.sys.net_summary = cur_net;
+                s.sys.link = link;
                 s.notify();
             }
         }
@@ -4114,7 +4131,11 @@ fn kernel_main(
         } else {
             None
         };
-        if was_guest_target != now_guest_target {
+        // The guest window of a drag keeps the focus until the release, also when a panel opens
+        // above it. A guest releases its buttons when it loses the focus. The release of the drag
+        // would then reach the window a second time.
+        let dragged = ui.pressed_window_state().and_then(live_window::v2_host_id_for_state);
+        if was_guest_target != now_guest_target && (dragged.is_none() || dragged != was_guest_target) {
             if let Some(old_wid) = was_guest_target {
                 for (evdev_code, _) in key_tracker.release_for_blur(old_wid) {
                     if old_wid.0 >= 1000 {
@@ -4125,8 +4146,8 @@ fn kernel_main(
                 }
             }
             live_window::set_v2_focus(v2_active_wid);
+            was_guest_target = now_guest_target;
         }
-        was_guest_target = now_guest_target;
         let mut first_action = None;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
@@ -4175,10 +4196,33 @@ fn kernel_main(
                 }
                 continue;
             }
+            let delete_was_held = delete_held;
+            match ev {
+                InputEvent::KeyDown { key: KeyCode::Delete, .. } => delete_held = true,
+                InputEvent::KeyUp { key: KeyCode::Delete } => delete_held = false,
+                _ => {}
+            }
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
+                let asked = shared.borrow().desktop.restart_dialog;
                 if key == KeyCode::Delete && ctrl && alt {
-                    shared.borrow_mut().actions.push(UiAction::Reboot);
+                    // A second press restarts, so a computer without a pointer can do it. A held
+                    // key repeats its down event. Such a repeat confirms nothing.
+                    if !asked {
+                        shared.borrow_mut().actions.push(UiAction::AskRestart);
+                    } else if !delete_was_held {
+                        shared.borrow_mut().actions.push(UiAction::Reboot);
+                    }
                     input_triggered_render = true;
+                    continue;
+                }
+                if asked {
+                    // Only Escape has a meaning here. No other key reaches a program.
+                    if key == KeyCode::Escape {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.close_popovers();
+                        s.notify();
+                        input_triggered_render = true;
+                    }
                     continue;
                 }
                 let recording_hk = shared.borrow().hotkey_recording_id.clone();
@@ -6396,6 +6440,12 @@ fn kernel_main(
                         }
                     }
                 }
+                UiAction::AskRestart => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close_popovers();
+                    s.desktop.restart_dialog = true;
+                    s.notify();
+                }
                 UiAction::Reboot => {
                     kprintln!("[cranos] Clean teardown and reboot...");
                     interactive::checkpoint();
@@ -6944,6 +6994,7 @@ fn kernel_main(
                 s.sys.storage_summary = startup.storage_summary(nvme_disks, esp_vols);
                 s.sys.audio_summary = startup.audio_summary();
                 s.sys.net_summary = net::summary_line();
+                s.sys.link = net::desktop_link();
                 if startup.models_scanned {
                     s.discovered_models = core::mem::take(&mut startup.models);
                     s.models_scanned = true;

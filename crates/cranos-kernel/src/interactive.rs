@@ -2,8 +2,9 @@
 //! and clock belong to the desktop and survive a new build or model unload.
 use crate::applications::Entry;
 use crate::{
+    app_window::{AppWindow, first_place},
     build_service, cpu,
-    desktop_apps::{DeChip, de_txt},
+    desktop_apps::DeChip,
     elf_loader, sandbox,
     tools::json_escape,
 };
@@ -11,10 +12,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
 use cranos_runtime::lifecycle::{Command, Lifecycle};
 use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, Rollback, SLOTS};
-use cranpose::{
-    BasicTextField, TextFieldState, WindowConfig, WindowModifierExt, prelude::*,
-    rememberWindowStateAt,
-};
+use cranos_shell::controls::{Action, ButtonKind, PushButton};
+use cranos_shell::theme::{palette, radius, size, space, text};
+use cranpose::{BasicTextField, TextFieldState, prelude::*, rememberWindowStateAt};
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 const BUILD: &[u8] = include_bytes!("../../../scripts/build_rust_app.sh");
@@ -660,7 +661,7 @@ pub fn Launcher(accent: Color, revision: u64) {
 }
 
 #[composable]
-pub fn Windows(revision: u64) {
+pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
     let views: Vec<_> = apps()
         .iter()
@@ -683,23 +684,14 @@ pub fn Windows(revision: u64) {
         .collect();
     for (surface, index, name, build, labels, view, draft, fault, saved, undo) in views {
         cranpose::key(0x5255_5354_0000_0000u64 ^ surface, move || {
-            let pos = 88.0 + index as f32 * 36.0;
             let height = if matches!(view.content, Content::Input(_)) {
                 308.0
             } else {
                 228.0
             };
-            let window = rememberWindowStateAt(pos, pos, 516.0, height);
+            let place = first_place(88.0 + index as f32 * 36.0, 516.0, height);
+            let window = rememberWindowStateAt(place.x, place.y, 516.0, height);
             bind_window(surface, window);
-            let cfg = WindowConfig::borderless_for_state(format!("Rust / {name}"), window)
-                .with_shadow(true)
-                .with_resizable(false)
-                .on_close_requested(move || click(surface, Control::Hide));
-            let ink = Color::from_rgb_u8(234, 242, 255);
-            let dim = Color::from_rgb_u8(153, 177, 208);
-            let accent = Color::from_rgb_u8(87, 224, 189);
-            let dark = Color::from_rgb_u8(14, 24, 41);
-            let title = name.clone();
             let labels = labels.clone();
             let count = view.detail.clone();
             let pending = draft.is_some();
@@ -737,107 +729,83 @@ pub fn Windows(revision: u64) {
             } else {
                 String::new()
             };
-            Column(
-                Modifier::empty()
-                    .window(cfg)
-                    .size_points(516.0, height)
-                    .background(dark)
-                    .padding(20.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(13.0)),
+            let frame = AppWindow {
+                id: format!("Rust / {name}"),
+                title: name.clone(),
+                detail: format!("Build {build}"),
+                state: window,
+                active: front == Some(window),
+                limits: None,
+                on_close: Action::new(move || click(surface, Control::Hide)),
+                on_resized: Rc::new(|_, _| {}),
+                inset: 128.0,
+            };
+            AppWindow(
+                frame,
+                Modifier::empty(),
                 move || {
-                    let title = title.clone();
-                    Row(
-                        Modifier::empty().fill_max_width(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            Text(
-                                title.clone(),
-                                Modifier::empty().weight(1.0).window_drag_area(|| {}, || {}),
-                                de_txt(ink, 18.0),
-                            );
-                            Text(
-                                format!("Build {build}"),
-                                Modifier::empty().padding_symmetric(14.0, 0.0),
-                                de_txt(dim, 12.0),
-                            );
-                            if undo {
-                                crate::desktop_apps::DeBtn("Undo".into(), dark, dim, move || {
-                                    click(surface, Control::Undo)
-                                });
-                            }
-                            crate::desktop_apps::DeBtn(
-                                save_label.into(),
-                                dark,
-                                accent,
-                                move || click(surface, Control::Save),
-                            );
-                            crate::desktop_apps::DeTagBtn(
-                                "window:close".into(),
-                                "Hide".into(),
-                                Color::from_rgb_u8(36, 51, 75),
-                                ink,
-                                move || click(surface, Control::Hide),
-                            );
-                        },
-                    );
-                    if let Some(editor) = &editor {
-                        BasicTextField(
-                            editor.clone(),
-                            Modifier::empty()
-                                .test_tag("app:input")
-                                .fill_max_width()
-                                .height(124.0)
-                                .background(Color::from_rgb_u8(30, 45, 68))
-                                .rounded_corners(8.0)
-                                .padding(10.0),
-                            de_txt(ink, 18.0),
-                        );
-                    } else {
-                        Text(display.clone(), Modifier::empty(), de_txt(ink, 44.0));
+                    if undo {
+                        PushButton(String::new(), "Undo".into(), ButtonKind::Normal, true, move || {
+                            click(surface, Control::Undo);
+                        });
                     }
-                    let count = count.clone();
-                    Row(
-                        Modifier::empty().fill_max_width(),
-                        RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
+                    PushButton(String::new(), save_label.into(), ButtonKind::Normal, true, move || {
+                        click(surface, Control::Save);
+                    });
+                },
+                move || {
+                    let (editor, display) = (editor.clone(), display.clone());
+                    let (count, labels) = (count.clone(), labels.clone());
+                    Column(
+                        Modifier::empty().fill_max_size().padding(space::L),
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::M)),
                         move || {
-                            Text(
-                                status.to_owned(),
-                                Modifier::empty(),
-                                de_txt(if active { accent } else { dim }, 14.0),
-                            );
-                            Text(count.clone(), Modifier::empty(), de_txt(ink, 15.0));
-                        },
-                    );
-                    let labels = labels.clone();
-                    let editor = editor.clone();
-                    Row(
-                        Modifier::empty().fill_max_width(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
-                        move || {
-                            for (i, label) in labels.iter().enumerate() {
-                                let label = label.clone();
-                                let (bg, fg) = if i == 0 {
-                                    (accent, dark)
-                                } else {
-                                    (Color::from_rgb_u8(42, 64, 95), ink)
-                                };
-                                let input = editor.clone();
-                                Button(
+                            let p = palette();
+                            if let Some(editor) = &editor {
+                                BasicTextField(
+                                    editor.clone(),
                                     Modifier::empty()
-                                        .size_points(111.0, 39.0)
-                                        .background(bg)
-                                        .rounded_corners(8.0)
-                                        .padding_symmetric(12.0, 9.0),
-                                    ButtonSpec::default(),
-                                    move || click(surface, Control::Button(i, input.clone())),
-                                    move || {
-                                        Text(label.clone(), Modifier::empty(), de_txt(fg, 14.0));
-                                    },
+                                        .test_tag("app:input")
+                                        .fill_max_width()
+                                        .height(124.0)
+                                        .background(p.field)
+                                        .rounded_corners(radius::CONTROL)
+                                        .border(1.0, p.outline, RoundedCornerShape::uniform(radius::CONTROL))
+                                        .padding(10.0),
+                                    text(p.label, 18.0),
                                 );
+                            } else {
+                                Text(display.clone(), Modifier::empty(), text(p.label, 44.0));
                             }
+                            let count = count.clone();
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
+                                move || {
+                                    Text(
+                                        status.to_owned(),
+                                        Modifier::empty(),
+                                        text(if active { p.green } else { p.label_secondary }, size::BODY),
+                                    );
+                                    Text(count.clone(), Modifier::empty(), text(p.label, size::BODY));
+                                },
+                            );
+                            let labels = labels.clone();
+                            let editor = editor.clone();
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                                move || {
+                                    for (i, label) in labels.iter().enumerate() {
+                                        let kind = if i == 0 { ButtonKind::Primary } else { ButtonKind::Normal };
+                                        let input = editor.clone();
+                                        PushButton(String::new(), label.clone(), kind, true, move || {
+                                            click(surface, Control::Button(i, input.clone()));
+                                        });
+                                    }
+                                },
+                            );
                         },
                     );
                 },

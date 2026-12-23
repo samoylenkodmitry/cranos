@@ -42,6 +42,19 @@ pub fn update_primary_screen(logical_w: f32, logical_h: f32, scale: f32) {
     *SCREEN_METRICS.lock() = (logical_w.max(1.0), logical_h.max(1.0), scale.max(0.5));
 }
 
+/// Size of the primary screen in points.
+pub fn screen_size() -> (f32, f32) {
+    let (w, h, _) = *SCREEN_METRICS.lock();
+    (w, h)
+}
+
+/// Size of the primary screen in pixels. The first composition runs before the framebuffer
+/// is registered, so this comes from the metrics of `install`.
+pub fn screen_pixels() -> (u32, u32) {
+    let (w, h, scale) = *SCREEN_METRICS.lock();
+    ((w * scale + 0.5) as u32, (h * scale + 0.5) as u32)
+}
+
 /// Returns and clears any pending save notification toast produced by `CranosFilePicker`.
 pub fn take_toast() -> Option<String> {
     LAST_SAVED_TOAST.lock().take()

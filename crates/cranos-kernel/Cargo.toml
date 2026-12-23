@@ -19,6 +19,7 @@ wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose
 cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm", default-features = false }
 cranos-runtime = { path = "../cranos-runtime" }
+cranos-shell = { path = "../cranos-shell" }
 cranos-window = { path = "../cranos-window" }
 cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "62a07285a731ba31df55d831a5c7650e3063347f" }
 cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "62a07285a731ba31df55d831a5c7650e3063347f", default-features = false, features = ["pure-crypto"] }

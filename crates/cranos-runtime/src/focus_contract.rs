@@ -796,16 +796,13 @@ pub struct V2DockTask {
     pub blocked_by_modal: bool,
 }
 
-/// Pure width/overflow plan for the CranOS bottom Dock across built-ins, native processes,
-/// and v2 guest windows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Split of the dock between visible icons and its overflow list, across built-in apps,
+/// native processes and v2 guest windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockLayoutPlan {
-    pub btn_w: f32,
-    pub gap: f32,
     pub vis_dynamic_apps: usize,
     pub vis_running_native: usize,
     pub vis_v2_tasks: usize,
-    pub max_chars: usize,
 }
 
 /// Returns `true` when `kind` can own keyboard focus (top-level windows and dialogs).
@@ -1180,63 +1177,27 @@ pub fn build_v2_dock_tasks(
         .collect()
 }
 
-/// Computes the exact bottom Dock sizing and overflow split across pinned anchors, dynamic
-/// built-in apps, running isolated native processes, and v2 guest window tasks.
-/// Preserves identical geometry when `run_v2 == 0`.
+/// Splits the running programs between the dock and its overflow list.
+///
+/// `capacity` is the number of icons that fit into the dock. `anchors` icons always stay.
+/// When the rest does not fit, one place goes to the icon that opens the overflow list.
 pub fn compute_dock_layout(
-    screen_w: f32,
+    capacity: usize,
     anchors: usize,
     dyn_apps: usize,
     run_native: usize,
     run_v2: usize,
 ) -> DockLayoutPlan {
-    let total_dyn = dyn_apps + run_native + run_v2;
-    let total_btns = anchors + total_dyn;
-    let inner_w = (screen_w - 24.0).max(320.0) - 24.0;
-    let need = |n: usize, bw: f32, gap: f32, div: bool| -> f32 {
-        n as f32 * bw
-            + (n.saturating_sub(1)) as f32 * gap
-            + if div { 1.0 + gap } else { 0.0 }
+    let fits = anchors + dyn_apps + run_native + run_v2 <= capacity;
+    let mut free = capacity.saturating_sub(if fits { anchors } else { anchors + 1 });
+    let mut take = |wanted: usize| {
+        let shown = wanted.min(free);
+        free -= shown;
+        shown
     };
-    if need(total_btns, 76.0, 8.0, total_dyn > 0) <= inner_w {
-        return DockLayoutPlan {
-            btn_w: 76.0,
-            gap: 8.0,
-            vis_dynamic_apps: dyn_apps,
-            vis_running_native: run_native,
-            vis_v2_tasks: run_v2,
-            max_chars: 9,
-        };
-    }
-    let gap = 6.0;
-    let min_bw = 70.0;
-    let avail = (inner_w - if total_dyn > 0 { 1.0 + gap } else { 0.0 }).max(280.0);
-    let max_btns = (((avail + gap) / (min_bw + gap)) as usize).max(anchors + 1);
-    if total_btns <= max_btns {
-        let bw = ((avail - (total_btns.saturating_sub(1)) as f32 * gap) / total_btns as f32)
-            .clamp(min_bw, 76.0);
-        return DockLayoutPlan {
-            btn_w: bw,
-            gap,
-            vis_dynamic_apps: dyn_apps,
-            vis_running_native: run_native,
-            vis_v2_tasks: run_v2,
-            max_chars: if bw < 72.0 { 8 } else { 9 },
-        };
-    }
-    let vis_slots = max_btns.saturating_sub(anchors + 1);
-    let vis_dynamic_apps = dyn_apps.min(vis_slots);
-    let rem_after_dyn = vis_slots.saturating_sub(vis_dynamic_apps);
-    let vis_running_native = run_native.min(rem_after_dyn);
-    let vis_v2_tasks = run_v2.min(rem_after_dyn.saturating_sub(vis_running_native));
-    let shown = anchors + vis_dynamic_apps + vis_running_native + vis_v2_tasks + 1;
-    let bw = ((avail - (shown.saturating_sub(1)) as f32 * gap) / shown as f32).clamp(min_bw, 76.0);
     DockLayoutPlan {
-        btn_w: bw,
-        gap,
-        vis_dynamic_apps,
-        vis_running_native,
-        vis_v2_tasks,
-        max_chars: if bw < 72.0 { 8 } else { 9 },
+        vis_dynamic_apps: take(dyn_apps),
+        vis_running_native: take(run_native),
+        vis_v2_tasks: take(run_v2),
     }
 }

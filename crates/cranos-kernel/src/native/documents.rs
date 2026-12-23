@@ -2,6 +2,8 @@
 //! volume. Recheck both runs and the displayed choice before applying a click.
 use super::*;
 use crate::private_volume::PrivateFiles;
+use cranos_shell::controls::{Action as Click, ButtonKind, PushButton};
+use cranos_shell::theme::{palette, size, space, strong, text};
 use cranos_runtime::{files, lifecycle::allocate_id};
 use std::boxed::Box as Heap;
 
@@ -266,64 +268,62 @@ fn dialog() -> Option<Dialog> {
 }
 
 #[composable(no_skip)]
-pub(super) fn Picker(revision: u64) {
+pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
     let _ = revision;
     let Some(d) = dialog() else { return };
     let id = d.revision;
     let state = rememberWindowStateAt(178., 120., 498., 340.);
-    let close = move || act(id, Action::Close);
-    let cfg = WindowConfig::borderless_for_state("File access", state)
-        .with_shadow(true)
-        .on_close_requested(close);
-    let ink = Color::from_rgb_u8(234, 242, 255);
-    let muted = Color::from_rgb_u8(173, 195, 212);
-    let bg = Color::from_rgb_u8(14, 24, 41);
-    Column(
-        Modifier::empty()
-            .window(cfg)
-            .size_points(498., 340.)
-            .background(bg)
-            .padding(16.),
-        ColumnSpec::default(),
+    let window = AppWindow {
+        id: "File access".into(),
+        title: "File access".into(),
+        detail: d.title.clone(),
+        state,
+        active: front == Some(state),
+        limits: None,
+        on_close: Click::new(move || act(id, Action::Close)),
+        on_resized: Rc::new(|_, _| {}),
+        inset: 80.,
+    };
+    AppWindow(
+        window,
+        Modifier::empty(),
+        || {},
         move || {
             let d = d.clone();
-            let title = d.title;
-            Row(
-                Modifier::empty().size_points(466., 42.),
-                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+            Column(
+                Modifier::empty().fill_max_size().padding(space::L),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
-                    Text(
-                        title.clone(),
-                        Modifier::empty().weight(1.).window_drag_area(|| {}, || {}),
-                        de_txt(ink, 18.),
+                    let p = palette();
+                    if !d.choice.is_empty() {
+                        Text(d.choice.clone(), Modifier::empty(), strong(p.label, size::BODY));
+                    }
+                    let buttons = d.buttons.clone();
+                    Row(
+                        Modifier::empty().fill_max_width(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+                        move || {
+                            for (label, action) in buttons.clone() {
+                                let kind = match action {
+                                    Action::Copy => ButtonKind::Primary,
+                                    _ => ButtonKind::Normal,
+                                };
+                                PushButton(String::new(), label, kind, true, move || act(id, action));
+                            }
+                        },
                     );
-                    DeBtn("Close".into(), Color::from_rgb_u8(59, 70, 91), ink, close);
-                },
-            );
-            Text(d.choice, Modifier::empty().height(34.), de_txt(ink, 16.));
-            Row(
-                Modifier::empty().size_points(466., 42.),
-                RowSpec::default(),
-                move || {
-                    for (label, action) in d.buttons.clone() {
-                        let color = match action {
-                            Action::Switch => Color::from_rgb_u8(53, 78, 110),
-                            Action::Copy => Color::from_rgb_u8(40, 106, 91),
-                            _ => Color::from_rgb_u8(54, 65, 97),
+                    if !d.message.is_empty() {
+                        Text(d.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                    }
+                    for (label, action) in d.targets.clone() {
+                        let kind = match action {
+                            Action::Revoke(_) => ButtonKind::Destructive,
+                            _ => ButtonKind::Normal,
                         };
-                        DeBtn(label, color, ink, move || act(id, action));
+                        PushButton(String::new(), label, kind, true, move || act(id, action));
                     }
                 },
             );
-            Text(d.message, Modifier::empty().height(35.), de_txt(muted, 14.));
-            for (label, action) in d.targets {
-                let color = if matches!(action, Action::Revoke(_)) {
-                    Color::from_rgb_u8(138, 61, 68)
-                } else {
-                    Color::from_rgb_u8(38, 97, 150)
-                };
-                DeBtn(label, color, ink, move || act(id, action));
-            }
         },
     );
 }

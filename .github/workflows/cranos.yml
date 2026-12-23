@@ -201,7 +201,7 @@ jobs:
       - run: cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml
       - run: cargo +nightly test --locked --manifest-path tools/cranos-win-agent/Cargo.toml
       - run: cargo +nightly check --locked --target x86_64-pc-windows-gnu --all-targets --manifest-path tools/cranos-win-agent/Cargo.toml
-      - run: cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-boot-info
+      - run: cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
         run: |

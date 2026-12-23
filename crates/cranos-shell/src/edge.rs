@@ -1,0 +1,181 @@
+//! Soft shadow and round corners of the desktop windows.
+//!
+//! The host paints a shadow only outside the window body. The middle rows of a window stay
+//! opaque, so the host copies them and blends the corner rows only.
+
+use cranpose::WindowLevel;
+
+use crate::theme::radius;
+
+/// Reach of the shadow on each side of a window, in points.
+pub const LEFT: f32 = 36.0;
+pub const RIGHT: f32 = 36.0;
+pub const TOP: f32 = REACH - DROP;
+pub const BOTTOM: f32 = REACH + DROP;
+
+const REACH: f32 = 36.0;
+const DROP: f32 = 10.0;
+/// The shadow fades to less than one color step at `REACH`.
+const SOFTNESS: f32 = 14.0;
+
+const ACTIVE: u32 = 142;
+const IDLE: u32 = 78;
+
+/// Corner radius of a window in points. A window without a shadow fills its place, so it is
+/// square.
+pub fn corner(shadow: bool, level: WindowLevel, height: f32) -> f32 {
+    if !shadow {
+        return 0.0;
+    }
+    match level {
+        WindowLevel::Normal => radius::WINDOW,
+        // A hover label is lower than a menu, so its corners are smaller.
+        _ => radius::PANEL.min(libm::roundf(height * 0.25)),
+    }
+}
+
+/// Coverage of the top left `radius` x `radius` corner of a window, row by row.
+fn corner_cover(radius: u32) -> Vec<u8> {
+    let r = radius as f32;
+    let mut out = vec![0u8; (radius * radius) as usize];
+    for (i, cover) in out.iter_mut().enumerate() {
+        let dx = r - (i as u32 % radius) as f32 - 0.5;
+        let dy = r - (i as u32 / radius) as f32 - 0.5;
+        let inside = (r - libm::sqrtf(dx * dx + dy * dy) + 0.5).clamp(0.0, 1.0);
+        *cover = libm::roundf(inside * 255.0) as u8;
+    }
+    out
+}
+
+/// Round corners of one window surface.
+#[derive(Default)]
+pub struct Corners {
+    radius: u32,
+    cover: Vec<u8>,
+}
+
+impl Corners {
+    pub fn radius(&self) -> u32 {
+        self.radius
+    }
+
+    /// Sets the radius. Returns `true` when the surface must draw its old corners again.
+    pub fn set(&mut self, radius: u32) -> bool {
+        if self.radius == radius {
+            return false;
+        }
+        self.radius = radius;
+        self.cover = corner_cover(radius);
+        true
+    }
+
+    /// Limits the alpha of the corner pixels. A second call changes nothing.
+    pub fn cut(&self, rgba: &mut [u8], width: u32, height: u32) {
+        let r = self.radius;
+        if r == 0 || width < 2 * r || height < 2 * r {
+            return;
+        }
+        for (i, &cover) in self.cover.iter().enumerate() {
+            if cover == 255 {
+                continue;
+            }
+            let (x, y) = (i as u32 % r, i as u32 / r);
+            for (px, py) in [
+                (x, y),
+                (width - 1 - x, y),
+                (x, height - 1 - y),
+                (width - 1 - x, height - 1 - y),
+            ] {
+                let a = (py as usize * width as usize + px as usize) * 4 + 3;
+                if let Some(a) = rgba.get_mut(a) {
+                    *a = (*a).min(cover);
+                }
+            }
+        }
+    }
+
+    /// Number of pixels at each end of a row that belong to the corner or to the edge line.
+    /// `from_edge` counts rows from the nearer horizontal edge.
+    pub fn inset(&self, from_edge: u32, line: u32) -> u32 {
+        let r = self.radius;
+        if from_edge >= r {
+            return line;
+        }
+        let dy = r as f32 - from_edge as f32 - 0.5;
+        let inner = (r - line.min(r)) as f32 - 0.5;
+        let half = libm::sqrtf((inner * inner - dy * dy).max(0.0));
+        (libm::ceilf(r as f32 - half) as u32).clamp(line, r)
+    }
+}
+
+/// Shadow density along one axis, 0 to 255 for each pixel of `range`.
+///
+/// `start` and `end` are the edges of the window on this axis.
+pub fn density(start: i32, end: i32, range: core::ops::Range<i32>, scale: f32, out: &mut Vec<u8>) {
+    out.clear();
+    let soft = SOFTNESS * scale * core::f32::consts::SQRT_2;
+    let half = |distance: f32| 0.5 * (1.0 + libm::erff(distance / soft));
+    out.extend(range.map(|at| {
+        let at = at as f32 + 0.5;
+        let cover = half(at - start as f32) + half(end as f32 - at) - 1.0;
+        libm::roundf(cover.clamp(0.0, 1.0) * 255.0) as u8
+    }));
+}
+
+/// Downward shift of the shadow in pixels.
+pub fn drop_px(scale: f32) -> i32 {
+    libm::roundf(DROP * scale) as i32
+}
+
+/// Opacity of the shadow below the window center, 0 to 255.
+pub fn strength(active: bool, level: WindowLevel) -> u32 {
+    if active || !matches!(level, WindowLevel::Normal) { ACTIVE } else { IDLE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shadow_ends_inside_the_damage_of_a_window() {
+        for scale in [1.0f32, 2.0] {
+            let pad = (LEFT * scale) as i32;
+            let mut cover = Vec::new();
+            density(0, 400, -pad - 1..400 + pad + 1, scale, &mut cover);
+            let last = u32::from(*cover.last().unwrap()) * ACTIVE / 255;
+            assert!(u32::from(cover[0]) * ACTIVE / 255 <= 1 && last <= 1);
+            assert!(cover[pad as usize + 200] == 255);
+        }
+        assert_eq!(TOP + BOTTOM, LEFT + RIGHT);
+    }
+
+    #[test]
+    fn corners_are_cut_once_and_the_middle_stays_opaque() {
+        let mut corners = Corners::default();
+        assert!(corners.set(11) && !corners.set(11));
+        let (w, h) = (60u32, 40u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        corners.cut(&mut rgba, w, h);
+        let first = rgba.clone();
+        corners.cut(&mut rgba, w, h);
+        assert_eq!(first, rgba);
+        let alpha = |x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+        assert_eq!([alpha(0, 0), alpha(59, 0), alpha(0, 39), alpha(59, 39)], [0; 4]);
+        for y in 11..29 {
+            assert!((0..w).all(|x| alpha(x, y) == 255));
+        }
+        for y in 0..11 {
+            let inset = corners.inset(y, 1);
+            assert!((inset..w - inset).all(|x| alpha(x, y) == 255), "{y} {inset}");
+        }
+    }
+
+    #[test]
+    fn a_square_window_keeps_every_pixel() {
+        let corners = Corners::default();
+        let mut rgba = vec![255u8; 32 * 32 * 4];
+        corners.cut(&mut rgba, 32, 32);
+        assert!(rgba.iter().all(|&b| b == 255));
+        assert_eq!(corners.inset(0, 0), 0);
+    }
+}

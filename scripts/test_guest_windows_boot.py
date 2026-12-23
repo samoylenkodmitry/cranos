@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot a guest that opens two windows with the same title. Close one of them.
+"""Boot a guest that opens three windows with the same title. Use and close them.
 
 The guest runs the display server of the Linux bundle and a small client. Both need no
 GPU. The test selects a window by its ID, clicks the real control of this window and
@@ -18,6 +18,7 @@ from linux_guest import start_entry, wait_released
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
+from test_shell_boot import TEARDOWN, ends
 from test_task_boot import probe
 
 HERE = Path(__file__).resolve().parent
@@ -78,7 +79,7 @@ def libraries(binary, names):
     return found
 
 
-def exercise(client, capture):
+def exercise(client, log_path, capture):
     d = Desktop(client, capture)
 
     def windows():
@@ -91,46 +92,150 @@ def exercise(client, capture):
             time.sleep(0.05)
         return found
 
+    def title(keys, presses, releases):
+        return f"Twin keys {keys} presses {presses} releases {releases}"
+
+    def shows(host, *counts):
+        """Wait until the window `host` has exactly these counts of keys, presses and releases."""
+        wait(f"{host} shows {counts}", lambda ws: ws[host]["title"] == title(*counts))
+
     session = start_entry(d, 0)
-    pair = wait("two windows", lambda ws: len(ws) == 2 and ws)
-    titles = {w["title"] for w in pair.values()}
-    assert titles == {"Twin keys 0 buttons 0"}, pair
-    # Move the windows apart. Both views and both title bars are then in reach.
-    for column, host in enumerate(sorted(pair)):
+    twins = wait("three windows", lambda ws: len(ws) == 3 and ws)
+    titles = {w["title"] for w in twins.values()}
+    assert titles == {title(0, 0, 0)}, twins
+    # Move the windows apart. Each view and each title bar is then in reach.
+    for host, target in zip(sorted(twins), ((420, 300), (1040, 300), (420, 680))):
         x, y = d.center(d.control(window_id=host, tag="window:title"))
-        target = 420 + 620 * column, 300
         for action, point in (("down", (x, y)), ("move", target), ("up", target)):
             d.post("/input", {"type": "mouse", "action": action, "x": point[0], "y": point[1]})
             time.sleep(0.1)
     d.screen("twins")
     closes = d.controls(tag="window:close", window=titles.pop(), reachable=True)
     assert {c["window_id"]: c["owner"] for c in closes} == {
-        host: f"guest:{host}" for host in pair}, closes
-    gone, kept = sorted(pair)
+        host: f"guest:{host}" for host in twins}, closes
+    gone, kept, spare = sorted(twins)
+
+    # A desktop window covers them. The dock brings one guest window to the front again.
+    d.post("/desktop", {"action": "open", "app": "files"})
+    files = d.control(tag="window:title", owner="desktop:files")
+    covered = d.controls(tag="window:title", window_id=kept, reachable=True)
+    assert not covered, covered
+    d.press(tag=f"dock:window:{kept}")
+    d.control(tag="window:title", window_id=kept, reachable=True)
+    # The menu of the bar belongs to the container only while its window is in front.
+    d.control(tag="bar:container", reachable=True)
+    d.screen("guest-over-files")
+    d.press(tag="bar:control")
+    d.control(tag="control:network", reachable=True)
+    # The open panel takes the keyboard. The guest stays the front app of the bar.
+    d.control(tag="bar:container")
+    d.screen("guest-control-center")
+    d.press(tag="bar:control")
+    d.click(d.center(d.control(tag="window:title", window_id=files["window_id"])))
+    assert not d.controls(tag="bar:container"), "the desktop window shows the container menu"
+    d.post("/desktop", {"action": "close", "app": "files"})
 
     # Real input reaches only the window that the pointer selects.
-    for host, keys in ((gone, 1), (kept, 1), (kept, 2)):
+    def use(host, count):
         d.click(d.center(d.control(window_id=host, tag="guest:view")))
         d.post("/input", {"type": "key", "code": "a"})
-        wait("typed key", lambda ws: ws[host]["title"].startswith(f"Twin keys {keys} "))
+        shows(host, count, count, count)
+
+    for host, count in ((gone, 1), (kept, 1), (kept, 2)):
+        use(host, count)
     counts = windows()
-    assert counts[gone]["title"] == "Twin keys 1 buttons 1", counts
-    assert counts[kept]["title"] == "Twin keys 2 buttons 2", counts
+    assert counts[gone]["title"] == title(1, 1, 1), counts
     assert counts[kept]["focused"] and not counts[gone]["focused"], counts
 
-    # Both windows show the same title again before the close.
-    d.click(d.center(d.control(window_id=gone, tag="guest:view")))
+    # A click on another window closes the open panel. The next key goes to this window.
+    d.press(tag="bar:control")
+    d.control(tag="control:network", reachable=True)
+    use(gone, 2)
+    assert not d.controls(tag="control:network"), "the panel stays open"
+    print("PASS a click on a guest window closed the panel, and the window got the next key",
+          flush=True)
+
+    # A drag begins in a window and ends above a panel. The window gets the release.
+    def mouse(action, point):
+        d.post("/input", {"type": "mouse", "action": action, "x": point[0], "y": point[1]})
+
+    start, other = (d.center(d.control(window_id=w, tag="guest:view")) for w in (gone, kept))
+    mouse("down", start)
+    shows(gone, 2, 3, 2)
+    d.post("/desktop", {"action": "power_menu"})
+    above = d.center(d.control(tag="control:network", reachable=True))
+    mouse("move", above)
+    time.sleep(0.5)
+    shows(gone, 2, 3, 2)
+    mouse("up", above)
+    shows(gone, 2, 3, 3)
+    d.control(tag="control:network", reachable=True)
+    # The key comes after each pointer event. The counts then show a second release too.
+    d.press(tag="bar:control")
     d.post("/input", {"type": "key", "code": "a"})
-    wait("same titles", lambda ws: len({w["title"] for w in ws.values()}) == 1)
+    shows(gone, 3, 3, 3)
+    print("PASS a drag that ended above a panel released the button of the window once", flush=True)
+
+    # The same drag without a panel ends above the other window. Only a routed release can
+    # reach the first window here.
+    mouse("down", start)
+    shows(gone, 3, 4, 3)
+    middle = tuple((a + b) / 2 for a, b in zip(start, other))
+    for point in (middle, other):
+        mouse("move", point)
+        time.sleep(0.1)
+    shows(gone, 3, 4, 3)
+    mouse("up", other)
+    shows(gone, 3, 4, 4)
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(gone, 4, 4, 4)
+    shows(kept, 2, 2, 2)
+    print("PASS a drag across the other window released the button of the first window once",
+          flush=True)
+
+    # The question of a restart opens during a drag. It takes the keys.
+    mouse("down", start)
+    shows(gone, 4, 5, 4)
+    d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True})
+    d.control(tag="restart:cancel")
+    d.post("/input", {"type": "key", "code": "a"})
+    time.sleep(0.5)
+    shows(gone, 4, 5, 4)
+    d.post("/input", {"type": "key", "code": "Escape"})
+    end = time.monotonic() + 10
+    while d.controls(tag="restart:cancel"):
+        assert time.monotonic() < end, "Escape did not close the question"
+        time.sleep(0.05)
+    mouse("up", start)
+    shows(gone, 4, 5, 5)
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(gone, 5, 5, 5)
+    print("PASS the question of a restart took the keys during a drag", flush=True)
+
+    # The program closes a window during its drag. The next window gets the keys at once, before
+    # the button goes up. A later click there works as before.
+    use(kept, 3)
+    point = d.center(d.control(window_id=spare, tag="guest:view"))
+    mouse("down", point)
+    shows(spare, 0, 1, 0)
+    d.post("/input", {"type": "key", "code": "q"})
+    wait("the next window", lambda ws: spare not in ws and ws[kept]["focused"])
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(kept, 4, 3, 3)
+    mouse("up", point)
+    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
+    shows(kept, 4, 4, 4)
+    print("PASS a window closed during its drag, and the next window got the keys", flush=True)
+
+    # Both windows show the same title again before the close.
+    use(kept, 5)
+    assert {w["title"] for w in windows().values()} == {title(5, 5, 5)}, windows()
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)
-    assert list(left) == [kept] and left[kept]["title"] == "Twin keys 2 buttons 2", left
+    assert list(left) == [kept] and left[kept]["title"] == title(5, 5, 5), left
     assert not d.controls(window_id=gone), "the closed window still has controls"
     d.screen("one-twin")
-    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
-    d.post("/input", {"type": "key", "code": "b"})
-    wait("input after the close",
-         lambda ws: ws[kept]["title"] == "Twin keys 3 buttons 3")
+    use(kept, 6)
     print("PASS closed one of two guest windows with one title, the other took the input",
           flush=True)
     d.press(window_id=kept, tag="window:close")
@@ -139,6 +244,44 @@ def exercise(client, capture):
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
     wait_released(d)
     print("PASS closed the empty container and released its memory", flush=True)
+
+    # The container ends during a drag. The desktop takes the keys and the pointer back.
+    session = start_entry(d, 0)
+    front = max(wait("three windows", lambda ws: len(ws) == 3 and ws))
+    point = d.center(d.control(window_id=front, tag="guest:view"))
+    mouse("down", point)
+    shows(front, 0, 1, 0)
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    assert not windows(), windows()
+    d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True})
+    d.control(tag="restart:cancel")
+    mouse("up", point)
+    d.press(tag="restart:cancel")
+    d.press(tag="bar:control")
+    d.control(tag="control:network", reachable=True)
+    d.press(tag="bar:control")
+    print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
+
+    # A Linux window has the keyboard. The first Ctrl+Alt+Delete asks and a held key changes
+    # nothing. The desktop sees the release too, so the second press restarts.
+    def chord(action):
+        d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True,
+                          "action": action})
+
+    start_entry(d, 0)
+    front = max(wait("three windows", lambda ws: len(ws) == 3 and ws))
+    use(front, 1)
+    for _ in range(3):
+        chord("down")
+        d.control(tag="restart:cancel")
+    time.sleep(0.5)
+    shows(front, 1, 1, 1)
+    chord("up")
+    d.control(tag="restart:cancel")
+    assert TEARDOWN not in log_path.read_text(errors="replace"), "a held key restarts"
+    ends(log_path, lambda: chord("down"))
+    print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
 def main():
@@ -164,7 +307,8 @@ def main():
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         probe(tmp, esp, model_disk=disk,
-              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), args.capture))
+              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log",
+                                             args.capture))
 
 
 if __name__ == "__main__":

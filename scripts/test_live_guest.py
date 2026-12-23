@@ -137,10 +137,11 @@ def check(client, capture=None, chat=False):
         # Establish the same overlap before sampling the visible pixel counts.
         layout = post("/desktop", dict(action="focus", app="guest", surface_id=surface,
                                        x=100, y=84, w=768, h=483))
-        guest = next(w for w in layout["windows"] if w["app"] == "guest")
+        assert any(w["app"] == "guest" and w["open"] for w in layout["windows"]), layout
         wait(lambda s: s["focused"] and s["viewport"] == [768, 448])
         initial = frame("first")
-        mouse = dict(type="mouse", action="click", x=guest["x"] + 114, y=guest["y"] + 38 + 35 + 80)
+        picture = next(c for c in get("/desktop/controls")["controls"] if c["tag"] == "guest:view")
+        mouse = dict(type="mouse", action="click", x=round(picture["x"]) + 114, y=round(picture["y"]) + 80)
         post("/input", mouse)
         changed = wait(lambda s: s["input_frames"] > first["input_frames"])
         assert changed["presented"] > first["presented"]

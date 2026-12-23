@@ -63,7 +63,7 @@ def check(port, log, cpus=None):
     assert int(boot["ethernet"]) <= int(boot["usb"]), boot
     assert "[BOOT_INPUT_US]" not in text
     # Send the click without a request before it. The lookup of the control draws a frame.
-    launcher = d.center(d.control(tag="bar:launcher"))
+    launcher = d.center(d.control(tag="dock:launcher"))
     d.click(launcher)
     opened = launcher_pixels(d.screen("open"))
     assert sum(a != b for a, b in zip(initial, opened)) > len(initial) // 2
@@ -92,7 +92,7 @@ def check(port, log, cpus=None):
     assert m["open_to_frame_ns"] >= m["load_ns"] > 0, m
     assert app("metrics", active)["open_to_frame_ns"] == m["open_to_frame_ns"]
     app("stop", active)
-    sample = {key: int(boot[key]) for key in ("loader", "frame", "dispatch")}
+    sample = {key: int(boot[key]) for key in ("loader", "ui", "frame", "dispatch")}
     sample["processor_start"] = int(boot["smp"]) - int(boot["memory"])
     sample.update({k: int(v) for k, v in reply.items()})
     sample["open_to_frame"] = m["open_to_frame_ns"] // 1000

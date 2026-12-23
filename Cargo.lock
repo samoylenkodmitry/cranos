@@ -700,6 +700,7 @@ dependencies = [
  "cranos-boot-info",
  "cranos-llm",
  "cranos-runtime",
+ "cranos-shell",
  "cranos-window",
  "cranpose",
  "cranpose-app-shell",
@@ -751,6 +752,18 @@ dependencies = [
  "cranos-boot-info",
  "libm",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "cranos-shell"
+version = "0.1.0"
+dependencies = [
+ "cranpose",
+ "cranpose-app-shell",
+ "cranpose-render-common",
+ "cranpose-render-pixels",
+ "cranpose-ui",
+ "libm",
 ]
 
 [[package]]

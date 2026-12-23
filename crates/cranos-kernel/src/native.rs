@@ -1,9 +1,9 @@
 //! Launch installed processes. A detached process retains its private pages.
 //! Its channel and image belong to one attachment only.
 use crate::{
+    app_window::{AppWindow, HEADER_H, Limits, first_place},
     applications::Entry,
     cpu,
-    desktop_apps::{DeBtn, DeTagBtn, de_txt},
     fat32,
     process::Process,
 };
@@ -14,9 +14,10 @@ use cranos_runtime::{
     scheduler::FrameClock,
     surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
 };
-use cranpose::WindowResizeDirection;
-use cranpose::{WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateAt};
+use cranos_shell::{controls::{Action, IconButton}, icons::Symbol};
+use cranpose::{prelude::*, rememberWindowStateAt};
 use cranpose_ui::{FocusRequester, ImageBitmap, KeyEvent};
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 mod documents;
@@ -434,7 +435,7 @@ fn resize(id: Binding, w: f32, h: f32) {
     };
     let size = (
         (w.round() as u32).clamp(300, 1920),
-        ((h - 46.).round() as u32).clamp(120, 1080),
+        ((h - HEADER_H).round() as u32).clamp(120, 1080),
     );
     if v.requested.unwrap_or((v.width, v.height)) != size {
         v.requested = Some(size);
@@ -472,7 +473,7 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
 }
 
 #[composable(no_skip)]
-pub fn Windows(revision: u64) {
+pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
     let windows: Vec<_> = apps()
         .iter()
@@ -497,8 +498,8 @@ pub fn Windows(revision: u64) {
         .collect();
     for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in windows {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
-            let pos = 100.0 + index as f32 * 50.;
-            let state = rememberWindowStateAt(pos, pos, w, h + 46.);
+            let place = first_place(100.0 + index as f32 * 50., w, h + HEADER_H);
+            let state = rememberWindowStateAt(place.x, place.y, w, h + HEADER_H);
             bind_window(id, state);
             let hide = move || {
                 let _ = dispatch(
@@ -515,56 +516,40 @@ pub fn Windows(revision: u64) {
                 last_focus.with(|c| c.set(focus_gen));
                 let _ = focus.request_focus();
             }
-            let cfg = WindowConfig::borderless_for_state(name.clone(), state)
-                .with_shadow(true)
-                .with_resizable(adaptive)
-                .on_close_requested(hide);
-            let cfg = if adaptive {
-                cfg.with_min_size(300., 166.)
-                    .with_max_size(1920., 1126.)
-                    .on_resized(move |w, h| resize(id, w, h))
-            } else {
-                cfg
-            };
-            let title = name.clone();
             let bitmap = image.clone();
-            let bg = Color::from_rgb_u8(14, 24, 41);
-            let ink = Color::from_rgb_u8(234, 242, 255);
-            Column(
-                Modifier::empty()
-                    .window(cfg)
-                    .on_preview_key_event(move |key| adaptive && send_key(id, key))
-                    .size_points(w, h + 46.)
-                    .background(bg),
-                ColumnSpec::default(),
+            let window = AppWindow {
+                id: name.clone(),
+                title: name.clone(),
+                detail: String::new(),
+                state,
+                active: front == Some(state),
+                limits: adaptive.then_some(Limits {
+                    min: Size::new(300., 120. + HEADER_H),
+                    max: Size::new(1920., 1080. + HEADER_H),
+                }),
+                on_close: Action::new(hide),
+                on_resized: Rc::new(move |w, h| resize(id, w, h)),
+                inset: 96.,
+            };
+            AppWindow(
+                window,
+                Modifier::empty().on_preview_key_event(move |key| adaptive && send_key(id, key)),
                 move || {
-                    let title = title.clone();
-                    Row(
-                        Modifier::empty()
-                            .size_points(w, 46.)
-                            .padding_symmetric(10., 4.),
-                        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            Text(
-                                title.clone(),
-                                Modifier::empty().weight(1.).window_drag_area(|| {}, || {}),
-                                de_txt(ink, 17.),
-                            );
-                            if has_files {
-                                DeTagBtn(
-                                    "app:files".into(),
-                                    "Files".into(),
-                                    Color::from_rgb_u8(36, 84, 124),
-                                    ink,
-                                    move || documents::open(id),
-                                );
-                            }
-                            DeTagBtn("window:close".into(), "Hide".into(), bg, ink, hide);
-                            DeTagBtn("app:stop".into(), "Stop".into(), bg, ink, move || {
-                                let _ = dispatch(handle, Command::Stop { run: id.instance });
-                            });
-                        },
-                    );
+                    if has_files {
+                        IconButton(
+                            "app:files".into(),
+                            "Files".into(),
+                            Symbol::Folder,
+                            false,
+                            true,
+                            move || documents::open(id),
+                        );
+                    }
+                    IconButton("app:stop".into(), "Stop".into(), Symbol::Power, false, true, move || {
+                        let _ = dispatch(handle, Command::Stop { run: id.instance });
+                    });
+                },
+                move || {
                     let pixels = bitmap.clone();
                     let target = if adaptive {
                         Modifier::empty().focus_requester(&focus).focus_target()
@@ -599,23 +584,11 @@ pub fn Windows(revision: u64) {
                                 }
                             }),
                         BoxSpec::default(),
-                        move || {
-                            if adaptive {
-                                Box(
-                                    Modifier::empty()
-                                        .absolute_offset(w - 18., h - 18.)
-                                        .size_points(18., 18.)
-                                        .background(Color::from_rgb_u8(71, 94, 121))
-                                        .window_resize_area(WindowResizeDirection::SouthEast),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                            }
-                        },
+                        || {},
                     );
                 },
             );
         });
     }
-    documents::Picker(revision);
+    documents::Picker(revision, front);
 }

@@ -6058,6 +6058,25 @@ pub struct InterfaceUiSummary {
     pub mac: String,
 }
 
+/// Interface that carries the traffic of the desktop, as the menu bar shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopLink {
+    pub wireless: bool,
+    pub up: bool,
+    pub address: Option<[u8; 4]>,
+}
+
+/// Returns the primary interface, or `None` before the network starts and without an adapter.
+pub fn desktop_link() -> Option<DesktopLink> {
+    let guard = NET_STATE.lock();
+    let iface = guard.as_ref()?.router.primary_interface()?;
+    Some(DesktopLink {
+        wireless: iface.kind == LinkKind::Wifi,
+        up: iface.link_up,
+        address: iface.is_routable().then(|| iface.ip()),
+    })
+}
+
 static NET_IFACE_REV: AtomicU64 = AtomicU64::new(1);
 static PRIMARY_IPV4_BITS: AtomicU32 = AtomicU32::new(0);
 

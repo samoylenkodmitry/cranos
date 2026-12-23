@@ -790,12 +790,12 @@ def main() -> None:
         d_after_drag = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
         kw_rect = next(w for w in d_after_drag["windows"] if w["app"] == "kiwix")
         assert kw_rect["x"] >= 180 and kw_rect["y"] >= 90, f"titlebar drag did not move Kiwix window: {kw_rect}"
-        # Real mouse click on top-left CranOS App Launcher button
-        bar_x, bar_y = middle(tag="bar:launcher")
+        # Real mouse click on the launcher icon in the dock
+        bar_x, bar_y = middle(tag="dock:launcher")
         post_json("/input", {"type": "mouse", "x": bar_x, "y": bar_y, "action": "click"})
         time.sleep(0.12)
         d_after_click = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
-        assert d_after_click["launcher"] is True, f"clicking CranOS top-bar button did not open launcher: {d_after_click}"
+        assert d_after_click["launcher"] is True, f"clicking the launcher icon did not open the launcher: {d_after_click}"
         if bmp_dir:
             open(os.path.join(bmp_dir, "qemu_floating.bmp"), "wb").write(
                 urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=1", timeout=15).read()
@@ -803,7 +803,7 @@ def main() -> None:
         post_json("/input", {"type": "mouse", "x": bar_x, "y": bar_y, "action": "click"})
         time.sleep(0.1)
         d_closed = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
-        assert d_closed["launcher"] is False, f"clicking CranOS button did not close launcher: {d_closed}"
+        assert d_closed["launcher"] is False, f"clicking the launcher icon did not close the launcher: {d_closed}"
         # Real mouse click on shifted Kiwix window close button (verifies absolute_offset hit-testing!)
         close_x, close_y = middle(tag="window:close", window="Kiwix Library")
         post_json("/input", {"type": "mouse", "x": close_x, "y": close_y, "action": "click"})

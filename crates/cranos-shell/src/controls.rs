@@ -1,0 +1,444 @@
+//! Controls that every window shares: buttons, switches, segments, sliders, rows and groups.
+
+use std::rc::Rc;
+
+use cranpose::prelude::*;
+
+use crate::icons::{Symbol, SymbolView};
+use crate::theme::{metric, palette, radius, size, space, strong, text};
+
+/// Callback that a value such as a dock item keeps. A clone shares it.
+#[derive(Clone)]
+pub struct Action(Rc<dyn Fn()>);
+
+impl Action {
+    pub fn new(run: impl Fn() + 'static) -> Self {
+        Self(Rc::new(run))
+    }
+
+    pub fn run(&self) {
+        (self.0)();
+    }
+}
+
+/// Two actions are equal when they share one callback. A component that gets a new action
+/// composes again. A component that recomposes because of its own state keeps the old one.
+impl PartialEq for Action {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn tagged(modifier: Modifier, tag: &str) -> Modifier {
+    if tag.is_empty() { modifier } else { modifier.test_tag(tag) }
+}
+
+/// One line of text that ends with an ellipsis when the place is too narrow.
+#[composable]
+pub fn Label(value: String, style: TextStyle, modifier: Modifier) {
+    BasicText(value, modifier, style, TextOverflow::Ellipsis, false, 1, 1);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// Gray push button.
+    Normal,
+    /// The main action of a window.
+    Primary,
+    /// An action that removes data or stops a program.
+    Destructive,
+    /// Text without a fill, for toolbars.
+    Plain,
+}
+
+/// Push button with a fixed height.
+#[composable]
+pub fn PushButton(tag: String, label: String, kind: ButtonKind, enabled: bool, on_click: impl Fn() + 'static) {
+    let p = palette();
+    let (fill, ink) = match kind {
+        ButtonKind::Normal => (p.control, p.label),
+        ButtonKind::Primary => (p.accent, p.on_accent),
+        ButtonKind::Destructive => (p.control, p.red),
+        ButtonKind::Plain => (Color::TRANSPARENT, p.label),
+    };
+    let ink = if enabled { ink } else { p.label_tertiary };
+    let fill = if enabled || kind != ButtonKind::Primary { fill } else { p.control };
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .height(metric::CONTROL_H)
+            .background(fill)
+            .rounded_corners(radius::CONTROL)
+            .padding_symmetric(space::M, 0.0),
+        ButtonSpec::default(),
+        move || {
+            if enabled {
+                on_click();
+            }
+        },
+        move || {
+            Row(
+                Modifier::empty().fill_max_height(),
+                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                {
+                    let label = label.clone();
+                    move || {
+                        Text(label.clone(), Modifier::empty(), text(ink, size::BODY));
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// Square button with one symbol. `active` shows a pressed state that stays.
+#[composable]
+pub fn IconButton(tag: String, name: String, symbol: Symbol, active: bool, enabled: bool, on_click: impl Fn() + 'static) {
+    let p = palette();
+    let ink = match (enabled, active) {
+        (false, _) => p.label_tertiary,
+        (true, true) => p.label,
+        (true, false) => p.label_secondary,
+    };
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .content_description(name)
+            .size_points(28.0, metric::CONTROL_H)
+            .background(if active { p.control_pressed } else { Color::TRANSPARENT })
+            .rounded_corners(radius::CONTROL),
+        ButtonSpec::default(),
+        move || {
+            if enabled {
+                on_click();
+            }
+        },
+        move || {
+            Box(
+                Modifier::empty().fill_max_size(),
+                BoxSpec::default().content_alignment(Alignment::CENTER),
+                move || SymbolView(symbol, 16.0, ink),
+            );
+        },
+    );
+}
+
+/// On and off switch.
+#[composable]
+pub fn Switch(tag: String, name: String, on: bool, on_toggle: impl Fn() + 'static) {
+    let p = palette();
+    let fill = if on { p.accent } else { p.control_pressed };
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .content_description(name)
+            .semantics(move |c| c.toggled = Some(ToggleableState::from(on)))
+            .size_points(38.0, 22.0)
+            .background(fill)
+            .rounded_corners(radius::PILL)
+            .draw_behind(move |scope| {
+                let x = if on { 27.0 } else { 11.0 };
+                scope.draw_circle(
+                    Brush::solid(Color::from_rgb_u8(0, 0, 0).with_alpha(0.22)),
+                    Point::new(x, 11.8),
+                    9.2,
+                );
+                scope.draw_circle(Brush::solid(Color::WHITE), Point::new(x, 11.0), 9.0);
+            }),
+        ButtonSpec::default(),
+        move || on_toggle(),
+        || {},
+    );
+}
+
+/// A row of two or more choices. One of them is selected.
+#[composable]
+pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: impl Fn(usize) + 'static) {
+    let p = palette();
+    let on_select = Rc::new(on_select);
+    Row(
+        Modifier::empty()
+            .height(metric::CONTROL_H)
+            .background(p.control)
+            .rounded_corners(radius::CONTROL)
+            .padding(2.0),
+        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            for (index, label) in labels.iter().enumerate() {
+                let label = label.clone();
+                let choose = Rc::clone(&on_select);
+                let on = index == selected;
+                let name = if tag.is_empty() { String::new() } else { format!("{tag}:{index}") };
+                Button(
+                    tagged(Modifier::empty(), &name)
+                        .semantics(move |c| c.selected = Some(on))
+                        .fill_max_height()
+                        .background(if on { p.control_pressed } else { Color::TRANSPARENT })
+                        .rounded_corners(radius::SMALL)
+                        .padding_symmetric(space::M, 1.5),
+                    ButtonSpec::default(),
+                    move || choose(index),
+                    move || {
+                        let ink = if on { p.label } else { p.label_secondary };
+                        Text(label.clone(), Modifier::empty(), text(ink, size::CAPTION));
+                    },
+                );
+            }
+        },
+    );
+}
+
+/// Short state text on a tint of its own color.
+#[composable]
+pub fn Badge(label: String, color: Color) {
+    Box(
+        Modifier::empty()
+            .background(color.with_alpha(0.16))
+            .rounded_corners(radius::SMALL)
+            .padding_symmetric(6.0, 2.0),
+        BoxSpec::default(),
+        move || {
+            Text(label.clone(), Modifier::empty(), strong(color, size::SMALL));
+        },
+    );
+}
+
+/// Line of one point across the parent. `inset` keeps it clear of the row symbol.
+#[composable]
+pub fn Separator(inset: f32) {
+    Box(
+        Modifier::empty().fill_max_width().padding_each(inset, 0.0, 0.0, 0.0).height(1.0).draw_behind(move |scope| {
+            let s = scope.size();
+            let line = Rect { x: inset, y: 0.0, width: (s.width - inset).max(0.0), height: 1.0 };
+            scope.draw_rect_at(line, Brush::solid(palette().separator));
+        }),
+        BoxSpec::default(),
+        || {},
+    );
+}
+
+/// Name of a page section above its group.
+#[composable]
+pub fn SectionTitle(label: String) {
+    Text(
+        label,
+        Modifier::empty().padding_each(space::S, space::S, 0.0, space::XS),
+        strong(palette().label, size::BODY),
+    );
+}
+
+/// Box around the rows of one section.
+#[composable]
+pub fn Group(content: impl Fn() + 'static) {
+    let p = palette();
+    Column(
+        Modifier::empty()
+            .fill_max_width()
+            .background(p.group)
+            .rounded_corners(radius::GROUP)
+            .border(1.0, p.separator, RoundedCornerShape::uniform(radius::GROUP))
+            .padding_symmetric(space::M, space::XS),
+        ColumnSpec::default(),
+        move || content(),
+    );
+}
+
+/// Row of a group: name and explanation on the left, controls on the right.
+#[composable]
+pub fn GroupRow(title: String, detail: String, trailing: impl Fn() + 'static) {
+    let p = palette();
+    let trailing = Rc::new(trailing);
+    Row(
+        Modifier::empty().fill_max_width().padding_symmetric(0.0, space::S),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            let (title, detail) = (title.clone(), detail.clone());
+            Column(
+                Modifier::empty().weight(1.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                move || {
+                    Text(title.clone(), Modifier::empty(), text(p.label, size::BODY));
+                    if !detail.is_empty() {
+                        Text(detail.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                    }
+                },
+            );
+            let trailing = Rc::clone(&trailing);
+            Row(
+                Modifier::empty(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || trailing(),
+            );
+        },
+    );
+}
+
+/// Column of places or sections at the left edge of a window.
+#[composable]
+pub fn Sidebar(content: impl Fn() + 'static) {
+    let p = palette();
+    Column(
+        Modifier::empty()
+            .width(metric::SIDEBAR_W)
+            .fill_max_height()
+            .background(p.sidebar)
+            .draw_behind(move |scope| {
+                let s = scope.size();
+                let edge = Rect { x: s.width - 1.0, y: 0.0, width: 1.0, height: s.height };
+                scope.draw_rect_at(edge, Brush::solid(p.separator));
+            })
+            .padding_symmetric(space::S, space::S),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(1.0)),
+        move || content(),
+    );
+}
+
+/// Gray name above a block of sidebar rows.
+#[composable]
+pub fn SidebarHeader(label: String) {
+    Text(
+        label,
+        Modifier::empty().padding_each(space::S, space::S, 0.0, space::XS),
+        strong(palette().label_tertiary, size::SMALL),
+    );
+}
+
+/// Place or section in a sidebar. `tint` fills the square behind the symbol.
+#[composable]
+pub fn SidebarRow(tag: String, symbol: Symbol, tint: Option<Color>, label: String, selected: bool, on_click: impl Fn() + 'static) {
+    let p = palette();
+    let ink = if selected { p.on_accent } else { p.label };
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .semantics(move |c| c.selected = Some(selected))
+            .fill_max_width()
+            .height(metric::ROW_H)
+            .background(if selected { p.accent } else { Color::TRANSPARENT })
+            .rounded_corners(radius::CONTROL)
+            .padding_symmetric(6.0, 0.0),
+        ButtonSpec::default(),
+        move || on_click(),
+        move || {
+            let label = label.clone();
+            Row(
+                Modifier::empty().fill_max_size(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    match tint {
+                        Some(fill) => SymbolTile(symbol, fill, 20.0),
+                        None => SymbolView(symbol, 17.0, if selected { p.on_accent } else { p.accent }),
+                    }
+                    Label(label.clone(), text(ink, size::BODY), Modifier::empty());
+                },
+            );
+        },
+    );
+}
+
+/// White symbol on a small colored tile.
+#[composable]
+pub fn SymbolTile(symbol: Symbol, fill: Color, side: f32) {
+    Box(
+        Modifier::empty()
+            .size_points(side, side)
+            .background(fill)
+            .rounded_corners(side * 0.26)
+            .draw_behind(move |scope| {
+                let inset = side * 0.16;
+                symbol.draw(scope, inset, inset, side - 2.0 * inset, Color::WHITE);
+            }),
+        BoxSpec::default(),
+        || {},
+    );
+}
+
+/// Fill and edge of a menu, popover or notification. The host cuts the corners of its window.
+pub fn panel(modifier: Modifier, corner: f32) -> Modifier {
+    let p = palette();
+    modifier
+        .background(p.panel)
+        .border(1.0, p.outline, RoundedCornerShape::uniform(corner))
+}
+
+/// Horizontal slider from 0 to 1.
+///
+/// The knob follows the pointer with a local state. `on_set` gets the value when the pointer
+/// button goes up, so one drag stores one value.
+#[composable]
+pub fn Slider(tag: String, name: String, value: f32, enabled: bool, on_set: impl Fn(f32) + 'static) {
+    let p = palette();
+    let drag = cranpose::rememberMutableStateOf(|| None::<f32>);
+    let width = remember(|| Rc::new(core::cell::Cell::new(1.0f32))).with(Rc::clone);
+    let measured = Rc::clone(&width);
+    let shown = drag.get().unwrap_or(value).clamp(0.0, 1.0);
+    let on_set = Rc::new(on_set);
+    Box(
+        tagged(Modifier::empty(), &tag)
+            .content_description(name)
+            .fill_max_width()
+            .height(metric::CONTROL_H)
+            .draw_behind(move |scope| {
+                let s = scope.size();
+                measured.set(s.width);
+                let y = s.height * 0.5;
+                let track = Rect { x: 0.0, y: y - 3.0, width: s.width, height: 6.0 };
+                scope.draw_round_rect_at(track, Brush::solid(p.control_pressed), CornerRadii::uniform(3.0));
+                let x = KNOB * 0.5 + shown * (s.width - KNOB);
+                let fill = Rect { width: x, ..track };
+                let ink = if enabled { p.accent } else { p.gray };
+                scope.draw_round_rect_at(fill, Brush::solid(ink), CornerRadii::uniform(3.0));
+                let shade = Color::from_rgb_u8(0, 0, 0).with_alpha(0.25);
+                scope.draw_circle(Brush::solid(shade), Point::new(x, y + 0.8), KNOB * 0.5 + 0.3);
+                scope.draw_circle(Brush::solid(Color::WHITE), Point::new(x, y), KNOB * 0.5);
+            })
+            .pointer_input(enabled, move |scope| {
+                let (width, on_set) = (Rc::clone(&width), Rc::clone(&on_set));
+                async move {
+                    scope
+                        .await_pointer_event_scope(|events| async move {
+                            loop {
+                                let event = events.await_pointer_event().await;
+                                if !enabled {
+                                    continue;
+                                }
+                                let at = ((event.position.x - KNOB * 0.5) / (width.get() - KNOB).max(1.0)).clamp(0.0, 1.0);
+                                match event.kind {
+                                    PointerEventKind::Down => drag.set(Some(at)),
+                                    PointerEventKind::Move if drag.get_non_reactive().is_some() => drag.set(Some(at)),
+                                    PointerEventKind::Up if drag.get_non_reactive().is_some() => {
+                                        drag.set(None);
+                                        on_set(at);
+                                    }
+                                    PointerEventKind::Cancel => drag.set(None),
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .await;
+                }
+            }),
+        BoxSpec::default(),
+        || {},
+    );
+}
+
+const KNOB: f32 = 18.0;
+
+/// Reports when the pointer enters and leaves an element. The state stays inside the element,
+/// so a pointer move recomposes nothing else.
+pub async fn hover(scope: PointerInputScope, changed: impl Fn(bool) + 'static) {
+    scope
+        .await_pointer_event_scope(|events| async move {
+            loop {
+                match events.await_pointer_event().await.kind {
+                    PointerEventKind::Enter => changed(true),
+                    PointerEventKind::Exit | PointerEventKind::Cancel => changed(false),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+}

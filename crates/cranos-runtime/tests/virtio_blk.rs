@@ -743,8 +743,11 @@ fn one_notification_runs_a_full_queue() {
             guest.put_parts(number * 3, READ, number as u64, &[(number as u64 * 512, 512)]);
         }
         guest.notify();
+        // The CPU holds the devices for one reply at a time, however long the queue is.
         while channel.service_once(&mut file) {
+            let before = guest.answers();
             guest.pump(true);
+            assert_eq!(guest.answers(), before + 1);
         }
         assert_eq!(guest.answers(), 85);
         assert_eq!(guest.data(0, 85 * 512), [7; 85 * 512]);

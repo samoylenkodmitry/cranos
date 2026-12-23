@@ -50,6 +50,9 @@ pub const CAP_CONTINUITY: u32 = 1 << 4;
 pub const CAP_RLE_BGRA: u32 = 1 << 5;
 /// Reserved capability bit for host file grants — MUST stay clear in the first proof.
 pub const CAP_HOST_FILE_GRANTS: u32 = 1 << 6;
+/// Guest carries `request: u32` inside `MSG_WIN_FRAME_V2` headers so `WindowSurfaceTableV2`
+/// tracks numbered resize completion on Windows windows just like Wayland `AckConfigure`.
+pub const CAP_FRAME_REQUEST: u32 = 1 << 7;
 
 /// Default capability set supported by the first vertical Windows proof (no host file grants).
 pub const FIRST_PROOF_HOST_CAPS: u32 = CAP_TRUSTED_GUEST_SESSION
@@ -57,7 +60,8 @@ pub const FIRST_PROOF_HOST_CAPS: u32 = CAP_TRUSTED_GUEST_SESSION
     | CAP_LAUNCH_APP
     | CAP_MODAL_SCOPE
     | CAP_CONTINUITY
-    | CAP_RLE_BGRA;
+    | CAP_RLE_BGRA
+    | CAP_FRAME_REQUEST;
 
 /// Wire message type IDs.
 pub const MSG_HELLO: u16 = 1;
@@ -72,6 +76,7 @@ pub const MSG_LAUNCH_RESULT: u16 = 9;
 pub const MSG_RUN_EXITED: u16 = 10;
 pub const MSG_HEARTBEAT: u16 = 11;
 pub const MSG_HEARTBEAT_ACK: u16 = 12;
+pub const MSG_WIN_FRAME_V2: u16 = 13;
 
 /// Interactive Windows user-session state reported positively by the guest agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +168,9 @@ pub enum AgentFrame {
         width: u32,
         height: u32,
         encoding: FrameEncoding,
+        /// Resize request number answered by this frame (`0` for legacy `MSG_WIN_FRAME` or before
+        /// any numbered resize has been applied on this connection).
+        request: u32,
         data: Vec<u8>,
     },
     WinEvent {
@@ -387,9 +395,11 @@ impl AgentFrame {
                 width,
                 height,
                 encoding,
+                request,
                 data,
             } => {
-                payload.reserve(32 + data.len());
+                let with_request = *request != 0;
+                payload.reserve(if with_request { 36 } else { 32 } + data.len());
                 payload.extend_from_slice(&local_win_id.to_le_bytes());
                 payload.push(*encoding as u8);
                 payload.extend_from_slice(&[0u8; 3]);
@@ -397,8 +407,15 @@ impl AgentFrame {
                 payload.extend_from_slice(&commit_seq.to_le_bytes());
                 payload.extend_from_slice(&width.to_le_bytes());
                 payload.extend_from_slice(&height.to_le_bytes());
+                if with_request {
+                    payload.extend_from_slice(&request.to_le_bytes());
+                }
                 payload.extend_from_slice(data);
-                MSG_WIN_FRAME
+                if with_request {
+                    MSG_WIN_FRAME_V2
+                } else {
+                    MSG_WIN_FRAME
+                }
             }
             Self::WinEvent {
                 kind,
@@ -577,7 +594,7 @@ impl AgentFrame {
                     min_commit_seq,
                 })
             }
-            MSG_WIN_FRAME => {
+            MSG_WIN_FRAME | MSG_WIN_FRAME_V2 => {
                 let local_win_id = c.u32().ok_or(StreamError::MalformedPayload)?;
                 let enc_u8 = c.u8().ok_or(StreamError::MalformedPayload)?;
                 let encoding =
@@ -587,6 +604,11 @@ impl AgentFrame {
                 let commit_seq = c.u64().ok_or(StreamError::MalformedPayload)?;
                 let width = c.u32().ok_or(StreamError::MalformedPayload)?;
                 let height = c.u32().ok_or(StreamError::MalformedPayload)?;
+                let request = if msg_type == MSG_WIN_FRAME_V2 {
+                    c.u32().ok_or(StreamError::MalformedPayload)?
+                } else {
+                    0
+                };
                 if local_win_id == 0
                     || host_token == 0
                     || commit_seq == 0
@@ -605,6 +627,7 @@ impl AgentFrame {
                     width,
                     height,
                     encoding,
+                    request,
                     data,
                 })
             }
@@ -796,7 +819,7 @@ pub fn decode_frame_to_rgba8(
 
 fn max_payload_for(msg_type: u16) -> Result<usize, StreamError> {
     match msg_type {
-        MSG_WIN_FRAME => Ok(MAX_PIXEL_PAYLOAD),
+        MSG_WIN_FRAME | MSG_WIN_FRAME_V2 => Ok(MAX_PIXEL_PAYLOAD),
         MSG_HELLO
         | MSG_HELLO_ACK
         | MSG_SESSION_STATE

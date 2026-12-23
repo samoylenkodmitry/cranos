@@ -34,6 +34,12 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
+/// Color of a hill at `depth` below its ridge.
+fn hill_color(hill: &Hill, depth: f32) -> Rgb {
+    let left = 1.0 - (depth * 3.4).clamp(0.0, 1.0);
+    mix(hill.ridge, hill.foot, 1.0 - left * left)
+}
+
 /// Renders the wallpaper as RGBA rows. The work is linear in the number of pixels.
 pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
     let (sky, hills) = match appearance {
@@ -64,9 +70,12 @@ pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
         let v = y as f32 * inv_h;
         let base = mix(sky[0], sky[1], (v * 1.7).min(1.0));
         for (x, px) in row.chunks_exact_mut(4).enumerate() {
-            let mut c = base;
-            for (i, hill) in hills.iter().enumerate() {
-                let depth = v - ridges[x][i];
+            let heights = &ridges[x];
+            // The front hill that covers the pixel hides all behind it, so the colors start there.
+            let first = (0..hills.len()).rev().find(|&i| v >= heights[i]);
+            let mut c = first.map_or(base, |i| hill_color(&hills[i], v - heights[i]));
+            for i in first.map_or(0, |i| i + 1)..hills.len() {
+                let depth = v - heights[i];
                 if depth <= -inv_h * 1.5 {
                     // The next hill casts a soft shade upwards on this one.
                     let near = 1.0 + depth * 14.0;
@@ -74,11 +83,9 @@ pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
                         let shade = 1.0 - 0.13 * near * near;
                         c = [c[0] * shade, c[1] * shade, c[2] * shade];
                     }
-                    continue;
+                } else {
+                    c = mix(c, hill_color(&hills[i], depth), depth * edge + 1.0);
                 }
-                let cover = (depth * edge + 1.0).clamp(0.0, 1.0);
-                let t = (depth * 3.4).clamp(0.0, 1.0);
-                c = mix(c, mix(hill.ridge, hill.foot, 1.0 - (1.0 - t) * (1.0 - t)), cover);
             }
             let dither = PATTERN[y & 3][x & 3];
             px[0] = (c[0] + dither) as u8;

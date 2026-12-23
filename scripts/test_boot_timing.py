@@ -92,7 +92,7 @@ def check(port, log, cpus=None):
     assert m["open_to_frame_ns"] >= m["load_ns"] > 0, m
     assert app("metrics", active)["open_to_frame_ns"] == m["open_to_frame_ns"]
     app("stop", active)
-    sample = {key: int(boot[key]) for key in ("loader", "frame", "dispatch")}
+    sample = {key: int(boot[key]) for key in ("loader", "ui", "frame", "dispatch")}
     sample["processor_start"] = int(boot["smp"]) - int(boot["memory"])
     sample.update({k: int(v) for k, v in reply.items()})
     sample["open_to_frame"] = m["open_to_frame_ns"] // 1000

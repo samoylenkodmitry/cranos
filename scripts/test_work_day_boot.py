@@ -145,7 +145,10 @@ class Person:
         if slowest > 1:
             steps.fault(f"the desktop did not answer for {slowest:.1f} s during a package search")
         steps.picture("results")
-        d.press(tag=f"installer:get:{package}", timeout=30)
+        # The installer can select the best match itself. Its button is off then.
+        row = wait_for(f"{package} in the results", lambda: d.controls(tag=f"installer:get:{package}"), 30)[0]
+        if row["enabled"]:
+            d.press(tag=f"installer:get:{package}")
         if into:
             d.press(tag="installer:target")
             rows = wait_for("containers", lambda: [c for c in d.controls(clickable=True)

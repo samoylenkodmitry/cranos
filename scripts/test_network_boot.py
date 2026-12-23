@@ -215,7 +215,9 @@ def run(efi, mode):
             )
         else:
             extra = ()
-        probe(tmp, image, exercise=check, before_start=start,
+        # OVMF can stall before the first kernel message with KVM's in-kernel
+        # interrupt controller. Use the same split as the offline NVMe boot.
+        probe(tmp, image, exercise=check, before_start=start, split_irqchip=True,
               extra_devices=extra,
               netdev="hubport,id=n,hubid=0" if isolated else None)
 

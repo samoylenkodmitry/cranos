@@ -212,6 +212,15 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
         img.write("etc/cran-vfs-ro-v1", "1\n")
         if not legacy_v1:
             img.write("etc/cran-vfs-daemon-v1", "1\n")
+            net_bin = temp / "net"
+            subprocess.run(
+                [
+                    "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(SCRIPTS / "linux_app/net.c"), "-o", str(net_bin),
+                ],
+                check=True,
+            )
+            img.binary(net_bin, "net")
 
         if legacy_v1:
             v1_bin = temp / "cranos_snap_wait_v1"
@@ -304,6 +313,19 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 'printf \'xkb_keymap "default" {\\n    xkb_keycodes { include "evdev+aliases(qwerty)" };\\n    xkb_types { include "complete" };\\n    xkb_compatibility { include "complete" };\\n    xkb_symbols { include "pc+de+inet(evdev)" };\\n    xkb_geometry { include "pc(pc105)" };\\n};\\n\' | /usr/bin/xkbcomp -w 1 -R/usr/share/X11/xkb -xkm - /tmp/custom_de.xkm\n'
                 'xkb_real_after=0\n'
                 'if [[ -f /tmp/xkb-real.log ]]; then while read -r _; do xkb_real_after=$((xkb_real_after+1)); done < /tmp/xkb-real.log; fi\n'
+                'cran0_up=0; cran0_def=0; cran0_sub=0; cran0_ip=0\n'
+                'if [[ -r /sys/class/net/cran0/flags ]]; then\n'
+                '  read -r cflags < /sys/class/net/cran0/flags\n'
+                '  (( (cflags & 1) != 0 )) && cran0_up=1\n'
+                'fi\n'
+                'if [[ -r /proc/net/route ]]; then\n'
+                '  while read -r rdev rdst _ _ _ _ _ rmask _; do\n'
+                '    [[ $rdev == cran0 && $rdst == 00000000 && $rmask == 00000000 ]] && cran0_def=1\n'
+                '    [[ $rdev == cran0 && $rdst == 00004D0A && $rmask == FCFFFFFF ]] && cran0_sub=1\n'
+                '  done < /proc/net/route\n'
+                'fi\n'
+                'fib_txt=$(cat /proc/net/fib_trie 2>/dev/null || true)\n'
+                '[[ $fib_txt == *10.77.0.2* ]] && cran0_ip=1\n'
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo MISSING)"\n'
@@ -318,6 +340,10 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '  printf "xkb_real_before=%d\\n" "$xkb_real_before"\n'
                 '  printf "xkb_real_after=%d\\n" "$xkb_real_after"\n'
                 '  printf "xkb_custom_ok=%s\\n" "$([[ -s /tmp/custom_de.xkm ]] && echo 1 || echo 0)"\n'
+                '  printf "cran0_up=%d\\n" "$cran0_up"\n'
+                '  printf "cran0_def=%d\\n" "$cran0_def"\n'
+                '  printf "cran0_sub=%d\\n" "$cran0_sub"\n'
+                '  printf "cran0_ip=%d\\n" "$cran0_ip"\n'
                 '  printf "done=1\\n"\n'
                 ')\n'
                 'printf "%s\\n" "$body" > "$HOME/report_gb1.txt"',
@@ -706,6 +732,9 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_b["xkb_real_after"] == "1" and rep_b["xkb_custom_ok"] == "1", (
         f"expected changed keymap to fall back once to xkbcomp.real: {rep_b}"
     )
+    assert rep_b["cran0_up"] == "1" and rep_b["cran0_def"] == "1" and rep_b["cran0_sub"] == "1" and rep_b["cran0_ip"] == "1", (
+        f"expected native cranos_init ioctl cran0 setup (10.77.0.2/30 UP + default route): {rep_b}"
+    )
     b_written = vfs(d, "read", "/vol0/beta/b_written.txt")
     assert b_written.get("ok") is True and b_written.get("text") == "written-by-group-b", b_written
     # Zero cross-group home leakage.
@@ -739,7 +768,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_d0 = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_d0["alpha"] == "ABSENT" and rep_d0["beta"] == "ABSENT", rep_d0
-    assert rep_d0["init_mode"] == "shell", rep_d0
+    assert rep_d0["init_mode"] == "x11", rep_d0
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d0})
     wait_app_released(d, baseline, drop_snapshots=False)
     wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
@@ -816,7 +845,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_d2 = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_d2["alpha"] == "ABSENT" and rep_d2["beta"] == "ABSENT", rep_d2
-    assert rep_d2["init_mode"] == "shell", rep_d2
+    assert rep_d2["init_mode"] == "x11", rep_d2
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d2})
     wait_app_released(d, baseline, drop_snapshots=False)
     wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
@@ -963,8 +992,8 @@ def main() -> None:
         catalog.write_text(
             "btst app_ga1+share=group_a+home=dir:/vol0/homes/ga+mount=alpha=/vol0/alpha:ro GroupA1\n"
             "btst app_ga2+share=group_a+home=dir:/vol0/homes/ga+mount=alpha=/vol0/alpha:ro GroupA2\n"
-            "btst app_gb1+share=group_b+home=dir:/vol0/homes/gb+mount=beta=/vol0/beta:rw GroupB1\n"
-            "btst app_gb2+share=group_b+home=dir:/vol0/homes/gb+mount=beta=/vol0/beta:rw GroupB2\n"
+            "btst app_gb1+web+share=group_b+home=dir:/vol0/homes/gb+mount=beta=/vol0/beta:rw GroupB1\n"
+            "btst app_gb2+web+share=group_b+home=dir:/vol0/homes/gb+mount=beta=/vol0/beta:rw GroupB2\n"
             "btst app_ded+home=dir:/vol0/homes/dm DedMounted\n"
             "btst app_gc1+share=group_c+home=dir:/vol0/homes/gc+mount=alpha=/vol0/alpha:ro GroupC1\n"
             "btst app_gc2+share=group_c+home=dir:/vol0/homes/gc+mount=alpha=/vol0/alpha:ro GroupC2\n"

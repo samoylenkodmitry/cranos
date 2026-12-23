@@ -35,6 +35,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "open_file_stage.h"
+
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <grp.h>
@@ -187,20 +189,6 @@ static int valid_mount_alias(const char *s) {
     for (size_t i = 1; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (!isalnum(c) && c != '_' && c != '-') return 0;
-    }
-    return 1;
-}
-
-static int valid_open_basename(const char *s) {
-    if (!s || !s[0]) return 0;
-    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
-    size_t n = strlen(s);
-    if (n > 96) return 0;
-    unsigned char c0 = (unsigned char)s[0];
-    if (!isalnum(c0) && c0 != '_' && c0 != '-') return 0;
-    for (size_t i = 1; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0;
     }
     return 1;
 }
@@ -558,114 +546,23 @@ static void seed_home_and_bookmarks(
 }
 
 /*
- * Validates and stages CRANOS_OPEN_FILE matching launch.sh.
- * Regular files outside `/grants/` are staged via `mkstemp` + atomic `rename` into
- * `<tmp_dir>/open/<base>` (mode `0444`, owner `1000:1000`) so a second open with the same
- * basename atomically replaces the path without mutating the inode held open by a live app.
+ * Validates and stages CRANOS_OPEN_FILE via shared `open_file_stage.h` matching launch.sh.
  */
 static int stage_open_file(const struct cranos_init_cfg *cfg) {
     const char *raw = getenv("CRANOS_OPEN_FILE");
     if (!raw || !raw[0]) return 0;
-
-    char grants_prefix[320];
-    snprintf(grants_prefix, sizeof(grants_prefix), "%s/", cfg->grants_dir);
-    size_t gplen = strlen(grants_prefix);
-
-    struct stat lst;
-    if (strncmp(raw, grants_prefix, gplen) == 0 &&
-        strstr(raw, "..") == NULL &&
-        lstat(raw, &lst) == 0 && !S_ISLNK(lst.st_mode)) {
+    char staged[512];
+    int rc = cranos_stage_open_file_path(
+        raw, cfg->grants_dir, cfg->tmp_dir, cfg->drop_privs,
+        "cranos_init", staged, sizeof(staged));
+    if (rc < 0) return -1;
+    if (rc == 0) {
+        unsetenv("CRANOS_OPEN_FILE");
         return 0;
     }
-
-    if (lstat(raw, &lst) == 0 && S_ISREG(lst.st_mode)) {
-        const char *slash = strrchr(raw, '/');
-        const char *base = slash ? slash + 1 : raw;
-        if (!valid_open_basename(base)) {
-            fprintf(stderr, "cranos_init: rejected unsafe CRANOS_OPEN_FILE basename: %s\n", base);
-            unsetenv("CRANOS_OPEN_FILE");
-            return 0;
-        }
-        int sfd = open(raw, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (sfd < 0) {
-            fprintf(stderr, "cranos_init: CRANOS_OPEN_FILE missing or symlink: %s\n", raw);
-            unsetenv("CRANOS_OPEN_FILE");
-            return 0;
-        }
-        struct stat fst;
-        if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
-            close(sfd);
-            fprintf(stderr, "cranos_init: CRANOS_OPEN_FILE missing or symlink: %s\n", raw);
-            unsetenv("CRANOS_OPEN_FILE");
-            return 0;
-        }
-
-        char open_dir[384];
-        snprintf(open_dir, sizeof(open_dir), "%s/open", cfg->tmp_dir);
-        mkdir_p(open_dir, 0755);
-        (void)chmod(open_dir, 0755);
-        chown_if_needed(open_dir, 1000, 1000, cfg->drop_privs);
-
-        char tmp_path[448];
-        snprintf(tmp_path, sizeof(tmp_path), "%s/.stage.XXXXXX", open_dir);
-        int dfd = mkstemp(tmp_path);
-        if (dfd < 0) {
-            close(sfd);
-            return -1;
-        }
-        (void)fcntl(dfd, F_SETFD, FD_CLOEXEC);
-
-        char buf[16384];
-        int copy_err = 0;
-        for (;;) {
-            ssize_t rn = read(sfd, buf, sizeof(buf));
-            if (rn < 0) {
-                if (errno == EINTR) continue;
-                copy_err = 1;
-                break;
-            }
-            if (rn == 0) break;
-            size_t off = 0;
-            while (off < (size_t)rn) {
-                ssize_t wn = write(dfd, buf + off, (size_t)rn - off);
-                if (wn < 0) {
-                    if (errno == EINTR) continue;
-                    copy_err = 1;
-                    break;
-                }
-                if (wn == 0) {
-                    copy_err = 1;
-                    break;
-                }
-                off += (size_t)wn;
-            }
-            if (copy_err) break;
-        }
-        close(sfd);
-        if (copy_err || fchmod(dfd, 0444) != 0) {
-            close(dfd);
-            (void)unlink(tmp_path);
-            return -1;
-        }
-        if (cfg->drop_privs) {
-            if (fchown(dfd, 1000, 1000) != 0) {
-                (void)errno;
-            }
-        }
-        close(dfd);
-
-        char dst[512];
-        snprintf(dst, sizeof(dst), "%s/%.96s", open_dir, base);
-        if (rename(tmp_path, dst) != 0) {
-            (void)unlink(tmp_path);
-            return -1;
-        }
-        setenv("CRANOS_OPEN_FILE", dst, 1);
-        return 0;
+    if (strcmp(staged, raw) != 0) {
+        setenv("CRANOS_OPEN_FILE", staged, 1);
     }
-
-    fprintf(stderr, "cranos_init: CRANOS_OPEN_FILE missing or symlink: %s\n", raw);
-    unsetenv("CRANOS_OPEN_FILE");
     return 0;
 }
 

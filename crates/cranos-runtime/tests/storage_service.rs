@@ -106,6 +106,17 @@ fn enforces_single_owner_exclusivity_bounds_and_clean_handback() {
     assert_eq!(table.begin_unmount(gen1), 4);
     assert!(table.active_service_vol("vol0").is_none());
     assert!(table.is_owned_by_service("vol0"));
+    // The unmount writes to vol0. A read-only volume stays read-only.
+    assert!(table.bounds_check_io(gen1, 0, 4096, 4096, true).is_ok());
+    assert!(table.bounds_check_io(gen1, 1, 0, 512, true).is_err());
+
+    // The service never got the eject, so each volume is there again as before.
+    table.cancel_unmount(gen1 + 1);
+    assert!(table.active_service_vol("vol0").is_none());
+    table.cancel_unmount(gen1);
+    assert_eq!(table.active_service_vol("vol0"), Some((gen1, true)));
+    assert_eq!(table.active_service_vol("ntfs2"), Some((gen1, false)));
+    assert_eq!(table.begin_unmount(gen1), 4);
     assert_eq!(table.release_service_generation(gen1), 4);
     assert!(!table.is_owned_by_service("vol0"));
     assert!(table.claim_legacy_range(0, 2 * gib, 64 << 20).is_ok());

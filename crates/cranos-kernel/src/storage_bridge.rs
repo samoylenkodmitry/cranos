@@ -686,8 +686,14 @@ pub fn sync_and_unmount_all() -> Result<(), String> {
     let _ = LEASES.lock().begin_unmount(generation);
     let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
     let runs = SERVICE_READY.load(Ordering::Acquire);
-    let result = match eject_result(reply, runs, EJECT_RECEIVED.load(Ordering::Acquire)) {
-        Eject::Pending(why) => Err(String::from(why)),
+    let received = EJECT_RECEIVED.load(Ordering::Acquire);
+    let result = match eject_result(reply, runs, received) {
+        Eject::Pending(why) => {
+            if !received {
+                LEASES.lock().cancel_unmount(generation);
+            }
+            Err(String::from(why))
+        }
         Eject::Ended(result) => {
             SERVICE_STOPPING.store(true, Ordering::Release);
             wake_service_vcpu0();

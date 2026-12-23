@@ -53,7 +53,8 @@ def fixture(tmp, source, bridge):
     # The image can contain an older sound bridge than the source tree.
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", bridge, "-lasound", "-o", tmp / "bridge"], check=True)
     (tmp / "tone.html").write_text(PAGE)
-    commands = ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755", "write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
+    commands = ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755",
+                "write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
                 "write tone.html /tone.html", "sif /tone.html mode 0100644"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")

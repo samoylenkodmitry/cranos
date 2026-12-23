@@ -10,9 +10,10 @@ use cranos_runtime::guest_eth::{
 use cranos_runtime::guest_tcp::{LocalTcpServer, LocalTcpState, TcpEvent, WIN_AGENT_TCP_PORT};
 use cranos_runtime::surface::{BUTTON, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_agent_proto::{
-    AGENT_PROTO_VERSION, AGENT_STREAM_MAGIC, AgentFrame, AgentStreamDecoder,
+    AGENT_PROTO_VERSION, AGENT_STREAM_MAGIC, AgentFrame, AgentStreamDecoder, CAP_FRAME_REQUEST,
     CAP_HOST_FILE_GRANTS, FIRST_PROOF_HOST_CAPS, FrameEncoding, GuestSessionState, LaunchOutcome,
-    MAX_CONTROL_PAYLOAD, MSG_HELLO, StreamError, decode_frame_to_rgba8, encode_rle_bgra,
+    MAX_CONTROL_PAYLOAD, MSG_HELLO, MSG_WIN_FRAME_V2, StreamError, decode_frame_to_rgba8,
+    encode_rle_bgra,
 };
 use cranos_runtime::win_lifecycle::{
     AgentGen, EnvId, RequestId, RunId, SessionGen, WindowContinuityProof, WindowsEnvController,
@@ -20,8 +21,8 @@ use cranos_runtime::win_lifecycle::{
 };
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, MetaOpV2, MetaResultV2, POINTER_LEAVE,
-    PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentResultV2, PresentV2, WM_V2_VERSION, WindowMetaV2,
-    WindowSurfaceTableV2,
+    PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentResultV2, PresentV2, REQUEST_SHIFT, STATE_ACTIVATED,
+    WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2,
 };
 
 const TCP_FIN: u8 = 0x01;
@@ -270,6 +271,7 @@ fn offline_local_tcp_handles_magic_hello_concurrent_syn_reset_and_http_probe_res
         width: 4,
         height: 2,
         encoding: FrameEncoding::RleBgra,
+        request: 0,
         data: rle,
     };
 
@@ -517,6 +519,10 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
     assert_eq!(guest_proto::EV_FOCUS, FOCUS);
     assert_eq!(guest_proto::EV_CLOSE_REQUEST, CLOSE_REQUEST);
     assert_eq!(guest_proto::EV_POINTER_LEAVE, POINTER_LEAVE);
+    assert_eq!(guest_proto::CAP_FRAME_REQUEST, CAP_FRAME_REQUEST);
+    assert_eq!(guest_proto::FIRST_PROOF_AGENT_CAPS, FIRST_PROOF_HOST_CAPS);
+    assert_eq!(guest_proto::MSG_WIN_FRAME_V2, MSG_WIN_FRAME_V2);
+    assert_eq!(guest_proto::REQUEST_SHIFT, REQUEST_SHIFT);
 
     // 2. Host encodes every Host->Guest frame; actual guest `HostFrameDecoder` decodes them!
     let mut gdec = guest_proto::HostFrameDecoder::new();
@@ -679,6 +685,16 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
         guest_proto::FrameEncoding::RleBgra,
         &rle,
     ));
+    wire_g2h.extend_from_slice(&guest_proto::encode_win_frame_v2(
+        3,
+        0xDEAD_1234,
+        7,
+        257,
+        1,
+        guest_proto::FrameEncoding::RleBgra,
+        42,
+        &rle,
+    ));
     wire_g2h.extend_from_slice(&guest_proto::encode_launch_started(5, 77, 4444));
     wire_g2h.extend_from_slice(&guest_proto::encode_run_exited(77, 0));
     wire_g2h.extend_from_slice(&guest_proto::encode_heartbeat_ack(12345));
@@ -705,6 +721,17 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
             commit_seq: 6,
             width: 257,
             height: 1,
+            request: 0,
+            ..
+        })
+    ));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::WinFrame {
+            commit_seq: 7,
+            width: 257,
+            height: 1,
+            request: 42,
             ..
         })
     ));
@@ -1102,4 +1129,617 @@ fn coalesced_35_frames_drain_across_polls_without_new_tcp_bytes_and_backpressure
         }
     }
     assert!(ctrl.peek_ready_launch().is_none());
+}
+
+#[test]
+fn windows_resize_request_end_to_end_backpressure_refused_resize_and_reconnect() {
+    use std::io::{self, Write};
+
+    struct OneByteBackpressureWriter {
+        remaining_writes: usize,
+        chunk: usize,
+        out: Vec<u8>,
+    }
+    impl Write for OneByteBackpressureWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining_writes == 0 {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            self.remaining_writes -= 1;
+            let n = buf.len().min(self.chunk);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Truncated MSG_WIN_FRAME_V2 (32-byte legacy prefix without the 4-byte request field) fails.
+    assert_eq!(
+        AgentFrame::decode(MSG_WIN_FRAME_V2, &[0u8; 32]),
+        Err(StreamError::MalformedPayload)
+    );
+
+    // Full host <-> guest resize lifecycle:
+    // WindowSurfaceTableV2 -> AgentFrame::WinEvent -> guest HostFrameDecoder -> WinEventQueue
+    // -> ResizeAckTracker -> encode_win_frame_header_for_caps -> OutboundTxQueue -> Host decoder
+    // -> WindowSurfaceTableV2::present.
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let gmeta = guest_proto::WindowMetaV2 {
+        op: guest_proto::META_OP_MAP,
+        local_win_id: 1,
+        parent_local_id: 0,
+        launch_id: 9,
+        kind: guest_proto::WIN_KIND_DIALOG,
+        modal_scope: guest_proto::MODAL_SCOPE_NONE,
+        flags: guest_proto::META_FLAG_CSD | guest_proto::META_FLAG_RESIZABLE,
+        host_token: 0,
+        title: guest_proto::copy_c_utf8("Save As"),
+        app_id: guest_proto::copy_c_utf8("notepad.exe"),
+    };
+    let meta = WindowMetaV2::from_bytes(&gmeta.encode_200()).unwrap();
+    let (host_id, host_token) = match table.handle_meta(&meta, || HostWindowId(500)) {
+        MetaResultV2::Mapped {
+            host_id,
+            host_token,
+        } => (host_id, host_token),
+        other => panic!("expected Mapped, got {other:?}"),
+    };
+    assert!(table.set_window_numbered_resizes(host_id, true));
+
+    let negotiated_caps = guest_proto::FIRST_PROOF_AGENT_CAPS & FIRST_PROOF_HOST_CAPS;
+    assert_ne!(negotiated_caps & CAP_FRAME_REQUEST, 0);
+
+    let mut host_dec = AgentStreamDecoder::new_host();
+    let mut guest_dec = guest_proto::HostFrameDecoder::new();
+    let mut ev_q = guest_proto::WinEventQueue::new();
+    let mut tx_q = guest_proto::OutboundTxQueue::new();
+    let mut tracker = guest_proto::ResizeAckTracker::new();
+    let mut commit_seq = 0u64;
+    let mut last_sig: Option<guest_proto::FrameSignature> = None;
+
+    tx_q.push_control(guest_proto::AGENT_STREAM_MAGIC.to_vec());
+
+    let solid_bgra = |w: u32, h: u32, b: u8| -> Vec<u8> {
+        [b, 0x40, 0x80, 0xFF].repeat((w as usize) * (h as usize))
+    };
+
+    // Helper: capture + enqueue on guest side using exact main.rs logic.
+    let enqueue_capture = |w: u32,
+                           h: u32,
+                           px: &[u8],
+                           caps: u32,
+                           tracker: &mut guest_proto::ResizeAckTracker,
+                           last_sig: &mut Option<guest_proto::FrameSignature>,
+                           commit_seq: &mut u64,
+                           tx_q: &mut guest_proto::OutboundTxQueue|
+     -> bool {
+        let req = tracker.applied_request();
+        let prev = if tracker.needs_ack() { None } else { *last_sig };
+        let Some(frame) = guest_proto::encode_changed_frame(w, h, px, prev) else {
+            return false;
+        };
+        let sig = frame.signature();
+        let force = tracker.should_force_send(req);
+        if !force && *last_sig == Some(sig) {
+            return false;
+        }
+        let next_seq = commit_seq.saturating_add(1);
+        let hdr = guest_proto::encode_win_frame_header_for_caps(
+            1,
+            host_token,
+            next_seq,
+            frame.wire_width,
+            frame.wire_height,
+            frame.encoding,
+            req,
+            caps,
+            frame.data.len(),
+        );
+        if tx_q.enqueue_win_frame(1, hdr, frame.data) {
+            tracker.record_enqueued(req);
+            *last_sig = Some(sig);
+            *commit_seq = next_seq;
+            true
+        } else {
+            false
+        }
+    };
+
+    // Initial dialog frame 300x200.
+    let px_300 = solid_bgra(300, 200, 0x10);
+    assert!(enqueue_capture(
+        300,
+        200,
+        &px_300,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    let mut wire = OneByteBackpressureWriter {
+        remaining_writes: 64,
+        chunk: 4096,
+        out: Vec::new(),
+    };
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    let Some(AgentFrame::WinFrame {
+        commit_seq: seq0,
+        width,
+        height,
+        encoding,
+        request,
+        data,
+        ..
+    }) = host_dec.pop_frame().unwrap()
+    else {
+        panic!("expected initial WinFrame");
+    };
+    assert_eq!(request, 0);
+    let rgba = decode_frame_to_rgba8(width, height, encoding, &data).unwrap();
+    let desc0 = PresentV2 {
+        version: WM_V2_VERSION,
+        local_win_id: 1,
+        host_token,
+        commit_seq: seq0,
+        pixels_gva: 1,
+        pixel_format: PixelFormatV2::Xrgb8888 as u32,
+        stride_bytes: width * 4,
+        raster_w: width,
+        raster_h: height,
+        logical_buffer_w: width,
+        logical_buffer_h: height,
+        geom_x: 0,
+        geom_y: 0,
+        geom_w: width,
+        geom_h: height,
+        opaque_flags: PRESENT_FLAG_OPAQUE,
+        request,
+    };
+    assert!(matches!(table.present(&desc0, rgba), PresentResultV2::Accepted { .. }));
+    assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), Some((300, 200)));
+
+    // Desktop requests 640x480; dialog refuses completely (stays 300x200 with IDENTICAL pixels).
+    // Meanwhile 1 byte of backpressure sits on a preceding control frame so the first forced reply
+    // stays queued in OutboundTxQueue when a subsequent changed frame replaces it!
+    assert!(table.push_event(host_id, RESIZE, 640, 480, 1000, STATE_ACTIVATED));
+    let host_ev = table.poll_event();
+    let wire_ev = AgentFrame::WinEvent {
+        kind: host_ev.kind(),
+        a: host_ev.a(),
+        b: host_ev.b(),
+        local_win_id: host_ev.local_win_id(),
+        host_token: host_ev.r8,
+        scale_milli: host_ev.r9,
+        state_flags: host_ev.r10,
+    };
+    let expected_req = (host_ev.r10 >> REQUEST_SHIFT) as u32;
+    assert_ne!(expected_req, 0);
+
+    guest_dec.push(&wire_ev.encode());
+    match guest_dec.pop().unwrap() {
+        Some(guest_proto::HostFrame::WinEvent {
+            kind,
+            a,
+            b,
+            local_win_id,
+            host_token: tok,
+            state_flags,
+            ..
+        }) => {
+            ev_q.push(guest_proto::QueuedWinEvent {
+                kind,
+                a,
+                b,
+                local_win_id,
+                host_token: tok,
+                state_flags,
+            });
+        }
+        other => panic!("expected WinEvent, got {other:?}"),
+    }
+    let batch = ev_q.pop_tick_batch(32);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].resize_request(), expected_req);
+    tracker.record_applied_state_flags(batch[0].state_flags);
+    assert!(tracker.needs_ack());
+
+    // Push a control frame and write EXACTLY 1 byte before WouldBlock!
+    tx_q.push_control(guest_proto::encode_heartbeat_ack(999));
+    wire.remaining_writes = 1;
+    wire.chunk = 1;
+    assert_eq!(tx_q.flush_nonblocking(&mut wire, 4096).unwrap(), 1);
+
+    // First forced reply: identical pixels at 300x200 MUST enqueue (commit_seq = 2, request = req).
+    assert!(enqueue_capture(
+        300,
+        200,
+        &px_300,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    assert!(!tracker.needs_ack());
+    // While still idle with identical pixels, no second forced frame is emitted.
+    assert!(!enqueue_capture(
+        300,
+        200,
+        &px_300,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+
+    // Before byte 0 of the forced reply leaves TX, a changed paint arrives at 300x200 and replaces
+    // the queued forced reply in OutboundTxQueue — it MUST still carry `expected_req`!
+    let px_300_caret = solid_bgra(300, 200, 0x20);
+    assert!(enqueue_capture(
+        300,
+        200,
+        &px_300_caret,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    assert_eq!(commit_seq, 3);
+
+    // Release backpressure and inspect decoded frames at host receiver.
+    wire.remaining_writes = 64;
+    wire.chunk = 4096;
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    assert_eq!(
+        host_dec.pop_frame().unwrap(),
+        Some(AgentFrame::HeartbeatAck { millis: 999 })
+    );
+    let Some(AgentFrame::WinFrame {
+        commit_seq: seq_rx,
+        width,
+        height,
+        encoding,
+        request: req_rx,
+        data,
+        ..
+    }) = host_dec.pop_frame().unwrap()
+    else {
+        panic!("expected replacement WinFrame");
+    };
+    assert_eq!(host_dec.pop_frame().unwrap(), None);
+    assert_eq!(seq_rx, 3, "changed frame replaced queued forced reply in place");
+    assert_eq!(
+        req_rx, expected_req,
+        "replacement frame under 1-byte backpressure must still carry applied resize request"
+    );
+
+    let rgba_rx = decode_frame_to_rgba8(width, height, encoding, &data).unwrap();
+    let desc_rx = PresentV2 {
+        commit_seq: seq_rx,
+        request: req_rx,
+        ..desc0
+    };
+    assert!(matches!(
+        table.present(&desc_rx, rgba_rx),
+        PresentResultV2::Accepted { .. }
+    ));
+    // Open request is now closed! Dialog expanding its Details pane (320x260) immediately works.
+    let px_320 = solid_bgra(320, 260, 0x30);
+    assert!(enqueue_capture(
+        320,
+        260,
+        &px_320,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    let Some(AgentFrame::WinFrame {
+        commit_seq: seq_exp,
+        width: ew,
+        height: eh,
+        encoding: eenc,
+        request: ereq,
+        data: edata,
+        ..
+    }) = host_dec.pop_frame().unwrap()
+    else {
+        panic!("expected expanded WinFrame");
+    };
+    let desc_exp = PresentV2 {
+        commit_seq: seq_exp,
+        stride_bytes: ew * 4,
+        raster_w: ew,
+        raster_h: eh,
+        logical_buffer_w: ew,
+        logical_buffer_h: eh,
+        geom_w: ew,
+        geom_h: eh,
+        request: ereq,
+        ..desc0
+    };
+    let rgba_exp = decode_frame_to_rgba8(ew, eh, eenc, &edata).unwrap();
+    assert!(matches!(
+        table.present(&desc_exp, rgba_exp),
+        PresentResultV2::Accepted { .. }
+    ));
+    assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), Some((320, 260)));
+
+    // Reconnect with a pending desktop resize: host retires old request on surviving WinMapped,
+    // new helper resets tracker, and user resizing dialog to 360x280 works before any new resize.
+    assert!(table.push_event(host_id, RESIZE, 700, 500, 1000, STATE_ACTIVATED));
+    let _lost_req = table.poll_event();
+    assert!(table.set_window_numbered_resizes(host_id, true));
+    tracker.reset();
+    last_sig = None;
+    let px_360 = solid_bgra(360, 280, 0x40);
+    assert!(enqueue_capture(
+        360,
+        280,
+        &px_360,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    let Some(AgentFrame::WinFrame {
+        commit_seq: seq_rec,
+        width: rw,
+        height: rh,
+        encoding: renc,
+        request: rreq,
+        data: rdata,
+        ..
+    }) = host_dec.pop_frame().unwrap()
+    else {
+        panic!("expected post-reconnect WinFrame");
+    };
+    assert_eq!(rreq, 0);
+    let rgba_rec = decode_frame_to_rgba8(rw, rh, renc, &rdata).unwrap();
+    let desc_rec = PresentV2 {
+        commit_seq: seq_rec,
+        stride_bytes: rw * 4,
+        raster_w: rw,
+        raster_h: rh,
+        logical_buffer_w: rw,
+        logical_buffer_h: rh,
+        geom_w: rw,
+        geom_h: rh,
+        request: rreq,
+        ..desc0
+    };
+    assert!(matches!(
+        table.present(&desc_rec, rgba_rec),
+        PresentResultV2::Accepted { .. }
+    ));
+    assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), Some((360, 280)));
+
+    // Session lock BEFORE helper dispatches a queued EV_RESIZE + EV_KEY:
+    // helper drops both queued events (take_all_modifier_releases), resets its resize tracker, and
+    // sends SessionState(Locked); host retires open resizes on lock while preserving numbered mode
+    // so after unlock the first clean frame + user dialog expansion works immediately, AND a later
+    // desktop resize still operates in numbered mode (or legacy mode if downgraded).
+    let mut ctrl = WindowsEnvController::new(EnvId(1));
+    ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+    assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+
+    assert!(table.push_event(host_id, RESIZE, 640, 480, 1000, STATE_ACTIVATED));
+    let lock_resize = table.poll_event();
+    let lock_req = (lock_resize.r10 >> REQUEST_SHIFT) as u32;
+    assert_ne!(lock_req, 0);
+    ev_q.push(guest_proto::QueuedWinEvent {
+        kind: lock_resize.kind(),
+        a: lock_resize.a(),
+        b: lock_resize.b(),
+        local_win_id: lock_resize.local_win_id(),
+        host_token: lock_resize.r8,
+        state_flags: lock_resize.r10,
+    });
+    ev_q.push(guest_proto::QueuedWinEvent {
+        kind: guest_proto::EV_KEY,
+        a: 30,
+        b: 1,
+        local_win_id: 1,
+        host_token,
+        state_flags: 0,
+    });
+
+    // Windows locks before dispatch: helper clears frames, resets resize tracker, drops queue.
+    tx_q.clear_frames();
+    tracker.reset();
+    last_sig = None;
+    assert!(ev_q.take_all_modifier_releases().is_empty());
+    assert!(ev_q.is_empty());
+    tx_q.push_control(guest_proto::encode_session_state(
+        guest_proto::GuestSessionState::Locked,
+        1,
+        0xCAFE,
+    ));
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    assert!(matches!(
+        host_dec.pop_frame().unwrap(),
+        Some(AgentFrame::SessionState {
+            state: GuestSessionState::Locked,
+            ..
+        })
+    ));
+    // Host mirrors WinAgentHost::handle_frame(SessionState::Locked): lock controller + retire.
+    ctrl.on_session_locked();
+    assert!(table.set_window_numbered_resizes(host_id, true));
+
+    // Windows unlocks: first clean 360x280 frame carries request=0, then user expands dialog to
+    // 410x305 (also request=0) -> chosen_size MUST immediately become Some((410, 305)).
+    tx_q.push_control(guest_proto::encode_session_state(
+        guest_proto::GuestSessionState::DesktopReadyUnlocked,
+        1,
+        0xCAFE,
+    ));
+    assert!(enqueue_capture(
+        360,
+        280,
+        &px_360,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    assert!(matches!(
+        host_dec.pop_frame().unwrap(),
+        Some(AgentFrame::SessionState {
+            state: GuestSessionState::DesktopReadyUnlocked,
+            ..
+        })
+    ));
+    assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+    let Some(AgentFrame::WinFrame {
+        commit_seq: seq_u1,
+        width: u1w,
+        height: u1h,
+        encoding: u1enc,
+        request: u1req,
+        data: u1data,
+        ..
+    }) = host_dec.pop_frame().unwrap()
+    else {
+        panic!("expected post-unlock WinFrame");
+    };
+    assert_eq!(u1req, 0);
+    let rgba_u1 = decode_frame_to_rgba8(u1w, u1h, u1enc, &u1data).unwrap();
+    let desc_u1 = PresentV2 {
+        commit_seq: seq_u1,
+        stride_bytes: u1w * 4,
+        raster_w: u1w,
+        raster_h: u1h,
+        logical_buffer_w: u1w,
+        logical_buffer_h: u1h,
+        geom_w: u1w,
+        geom_h: u1h,
+        request: u1req,
+        ..desc0
+    };
+    assert!(matches!(
+        table.present(&desc_u1, rgba_u1),
+        PresentResultV2::Accepted { .. }
+    ));
+    assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), None);
+
+    let px_410 = solid_bgra(410, 305, 0x55);
+    assert!(enqueue_capture(
+        410,
+        305,
+        &px_410,
+        negotiated_caps,
+        &mut tracker,
+        &mut last_sig,
+        &mut commit_seq,
+        &mut tx_q
+    ));
+    tx_q.flush_nonblocking(&mut wire, 1024 * 1024).unwrap();
+    host_dec.push_bytes(&wire.out).unwrap();
+    wire.out.clear();
+    let Some(AgentFrame::WinFrame {
+        commit_seq: seq_u2,
+        width: u2w,
+        height: u2h,
+        encoding: u2enc,
+        request: u2req,
+        data: u2data,
+        ..
+    }) = host_dec.pop_frame().unwrap()
+    else {
+        panic!("expected post-unlock user-resized WinFrame");
+    };
+    assert_eq!(u2req, 0);
+    let rgba_u2 = decode_frame_to_rgba8(u2w, u2h, u2enc, &u2data).unwrap();
+    let desc_u2 = PresentV2 {
+        commit_seq: seq_u2,
+        stride_bytes: u2w * 4,
+        raster_w: u2w,
+        raster_h: u2h,
+        logical_buffer_w: u2w,
+        logical_buffer_h: u2h,
+        geom_w: u2w,
+        geom_h: u2h,
+        request: u2req,
+        ..desc0
+    };
+    assert!(matches!(
+        table.present(&desc_u2, rgba_u2),
+        PresentResultV2::Accepted { .. }
+    ));
+    assert_eq!(
+        table.by_host_id(host_id).unwrap().chosen_size(),
+        Some((410, 305)),
+        "first own size after lock/unlock must succeed without a second desktop resize"
+    );
+
+    // Numbered mode remains intact after unlock: a new desktop resize still ignores 35 unnumbered
+    // frames and closes cleanly on the matching request number.
+    assert!(table.push_event(host_id, RESIZE, 640, 480, 1000, STATE_ACTIVATED));
+    let post_lock_req = (table.poll_event().r10 >> REQUEST_SHIFT) as u32;
+    assert_ne!(post_lock_req, 0);
+    for _ in 0..35 {
+        commit_seq += 1;
+        let still = PresentV2 {
+            commit_seq,
+            request: 0,
+            ..desc_u2
+        };
+        assert!(matches!(
+            table.present(&still, vec![0x55; 410 * 305 * 4]),
+            PresentResultV2::Accepted { .. }
+        ));
+    }
+    assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), None);
+    commit_seq += 1;
+    let acked = PresentV2 {
+        commit_seq,
+        request: post_lock_req,
+        ..desc_u2
+    };
+    assert!(matches!(
+        table.present(&acked, vec![0x55; 410 * 305 * 4]),
+        PresentResultV2::Accepted { .. }
+    ));
+    commit_seq += 1;
+    let after_ack = PresentV2 {
+        commit_seq,
+        stride_bytes: 430 * 4,
+        raster_w: 430,
+        raster_h: 320,
+        logical_buffer_w: 430,
+        logical_buffer_h: 320,
+        geom_w: 430,
+        geom_h: 320,
+        request: post_lock_req,
+        ..desc0
+    };
+    assert!(matches!(
+        table.present(&after_ack, vec![0x66; 430 * 320 * 4]),
+        PresentResultV2::Accepted { .. }
+    ));
+    assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), Some((430, 320)));
 }

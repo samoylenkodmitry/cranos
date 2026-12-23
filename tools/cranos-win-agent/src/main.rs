@@ -24,13 +24,13 @@ fn main() {
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::proto::{
-        AGENT_STREAM_MAGIC, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES, EV_KEY,
-        EncodedFrame, FrameSignature, GuestSessionState, HostFrame, HostFrameDecoder,
-        META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE,
-        OutboundTxQueue, QueuedWinEvent, WinEventQueue, WindowContinuityProof, WindowMetaV2,
-        append_bounded_log, copy_c_utf8, encode_heartbeat_ack, encode_hello, encode_launch_failed,
-        encode_launch_started, encode_run_exited, encode_session_state, encode_win_frame_header,
-        encode_win_meta, parse_cli_args,
+        AGENT_STREAM_MAGIC, CAP_FRAME_REQUEST, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES,
+        EV_KEY, EV_RESIZE, EncodedFrame, FrameSignature, GuestSessionState, HostFrame,
+        HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP,
+        META_OP_UPDATE, OutboundTxQueue, QueuedWinEvent, ResizeAckTracker, WinEventQueue,
+        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack,
+        encode_hello, encode_launch_failed, encode_launch_started, encode_run_exited,
+        encode_session_state, encode_win_frame_header_for_caps, encode_win_meta, parse_cli_args,
     };
 
     use win32::{
@@ -109,6 +109,7 @@ fn main() {
         epoch: u64,
         local_win_id: u32,
         host_token: u64,
+        resize_request: u32,
         frame: EncodedFrame,
     }
 
@@ -131,6 +132,7 @@ fn main() {
         last_sent_w: u32,
         last_sent_h: u32,
         last_capture_submit: Instant,
+        resize: ResizeAckTracker,
     }
 
     let mut windows_by_hwnd: HashMap<u64, TrackedWindow> = HashMap::new();
@@ -177,6 +179,7 @@ fn main() {
                     last_sent_w: 0,
                     last_sent_h: 0,
                     last_capture_submit: Instant::now() - Duration::from_secs(1),
+                    resize: ResizeAckTracker::new(),
                 },
             );
         }
@@ -210,6 +213,7 @@ fn main() {
             w.host_token = 0;
             w.map_sent = false;
             w.last_frame_sig = None;
+            w.resize.reset();
         }
 
         let mut tx_queue = OutboundTxQueue::new();
@@ -226,6 +230,7 @@ fn main() {
         let mut event_queue = WinEventQueue::new();
         let mut rx_buf = [0u8; 32 * 1024];
         let mut hello_acked = false;
+        let mut host_caps: u32 = 0;
         let mut last_state: Option<GuestSessionState> = None;
         let mut last_enum = Instant::now() - Duration::from_secs(1);
 
@@ -244,12 +249,13 @@ fn main() {
 
             while let Ok(Some(frame)) = decoder.pop() {
                 match frame {
-                    HostFrame::HelloAck { agent_gen, .. } => {
+                    HostFrame::HelloAck { agent_gen, caps } => {
                         hello_acked = true;
+                        host_caps = caps;
                         let st = monitor.current_state();
                         last_state = Some(st);
                         logger.log(&format!(
-                            "hello acked gen={agent_gen} initial_state={st:?}"
+                            "hello acked gen={agent_gen} caps={caps:#x} initial_state={st:?}"
                         ));
                         tx_queue.push_control(encode_session_state(
                             st,
@@ -272,6 +278,7 @@ fn main() {
                             // first fresh paint after a helper restart is accepted immediately!
                             tw.commit_seq = tw.commit_seq.max(min_commit_seq);
                             tw.last_frame_sig = None;
+                            tw.resize.reset();
                         }
                     }
                     HostFrame::WinEvent {
@@ -280,6 +287,7 @@ fn main() {
                         b,
                         local_win_id,
                         host_token,
+                        state_flags,
                         ..
                     } => {
                         // Validate window ownership & token BEFORE queueing/coalescing so a stale
@@ -295,6 +303,7 @@ fn main() {
                                 b,
                                 local_win_id,
                                 host_token,
+                                state_flags,
                             });
                         }
                     }
@@ -341,6 +350,7 @@ fn main() {
                     tx_queue.clear_frames();
                     for tw in windows_by_hwnd.values_mut() {
                         tw.last_frame_sig = None;
+                        tw.resize.reset();
                     }
                 }
                 tx_queue.push_control(encode_session_state(
@@ -365,7 +375,7 @@ fn main() {
                     mod_release_dwell,
                 ) {
                     if let Some(&hwnd) = hwnd_by_local.get(&ev.local_win_id)
-                        && let Some(tw) = windows_by_hwnd.get(&hwnd)
+                        && let Some(tw) = windows_by_hwnd.get_mut(&hwnd)
                         && tw.host_token != 0
                         && tw.host_token == ev.host_token
                     {
@@ -377,6 +387,9 @@ fn main() {
                             tw.last_sent_w,
                             tw.last_sent_h,
                         );
+                        if ev.kind == EV_RESIZE && (host_caps & CAP_FRAME_REQUEST) != 0 {
+                            tw.resize.record_applied_state_flags(ev.state_flags);
+                        }
                         if ev.kind == EV_KEY {
                             event_queue.record_key_dispatch_at(
                                 ev.local_win_id,
@@ -538,6 +551,7 @@ fn main() {
                                     last_sent_w: 0,
                                     last_sent_h: 0,
                                     last_capture_submit: Instant::now() - Duration::from_secs(1),
+                                    resize: ResizeAckTracker::new(),
                                 },
                             );
                         }
@@ -559,12 +573,16 @@ fn main() {
                     let mut candidates: Vec<(u32, u64)> = windows_by_hwnd
                         .iter()
                         .filter_map(|(&hwnd, tw)| {
+                            let needs_ack = tw.resize.needs_ack();
                             if tw.host_token == 0
-                                || now.duration_since(tw.last_capture_submit) < capture_interval
+                                || (!needs_ack
+                                    && now.duration_since(tw.last_capture_submit)
+                                        < capture_interval)
                             {
                                 return None;
                             }
-                            if tx_busy && tx_queue.has_queued_frame_for(tw.local_win_id) {
+                            if !needs_ack && tx_busy && tx_queue.has_queued_frame_for(tw.local_win_id)
+                            {
                                 return None;
                             }
                             Some((tw.local_win_id, hwnd))
@@ -581,13 +599,19 @@ fn main() {
                             let epoch = capture_epoch;
                             let local_win_id = tw.local_win_id;
                             let host_token = tw.host_token;
-                            let prev_sig = tw.last_frame_sig;
+                            let resize_request = tw.resize.applied_request();
+                            let prev_sig = if tw.resize.needs_ack() {
+                                None
+                            } else {
+                                tw.last_frame_sig
+                            };
                             if capture_pool.try_submit(hwnd, tw.commit_seq + 1, move || {
                                 capture_and_encode_window(hwnd, prev_sig).map(|frame| {
                                     CompletedCapture {
                                         epoch,
                                         local_win_id,
                                         host_token,
+                                        resize_request,
                                         frame,
                                     }
                                 })
@@ -611,26 +635,30 @@ fn main() {
                         continue;
                     };
                     let frame_sig = comp.frame.signature();
+                    let force_ack = tw.resize.should_force_send(comp.resize_request);
                     if tw.local_win_id != comp.local_win_id
                         || tw.host_token == 0
                         || tw.host_token != comp.host_token
-                        || tw.last_frame_sig == Some(frame_sig)
+                        || (!force_ack && tw.last_frame_sig == Some(frame_sig))
                     {
                         continue;
                     }
                     let next_seq = tw.commit_seq.saturating_add(1);
-                    let hdr = encode_win_frame_header(
+                    let hdr = encode_win_frame_header_for_caps(
                         tw.local_win_id,
                         tw.host_token,
                         next_seq,
                         comp.frame.wire_width,
                         comp.frame.wire_height,
                         comp.frame.encoding,
+                        comp.resize_request,
+                        host_caps,
                         comp.frame.data.len(),
                     );
                     if tx_queue.enqueue_win_frame(tw.local_win_id, hdr, comp.frame.data) {
-                        // Record raw-dimension signature + wire dims ONLY after acceptance so
+                        // Record raw-dimension signature + wire dims + ack ONLY after acceptance so
                         // backpressure retries on idle and equal-area resizes never get skipped.
+                        tw.resize.record_enqueued(comp.resize_request);
                         tw.last_frame_sig = Some(frame_sig);
                         tw.last_sent_w = comp.frame.wire_width;
                         tw.last_sent_h = comp.frame.wire_height;

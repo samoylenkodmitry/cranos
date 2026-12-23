@@ -126,6 +126,12 @@ class Person:
 
     # Longer work
 
+    def select(self, package):
+        """Select a package of the installer. The installer can select the best match itself."""
+        row = wait_for(package, lambda: self.d.controls(tag=f"installer:get:{package}"), 30)[0]
+        if row["enabled"]:
+            self.d.press(tag=row["tag"])
+
     def install(self, package, aur=False, into=None):
         """Install one package with the installer window. Return its row in the catalog."""
         d, steps = self.d, self.steps
@@ -145,10 +151,7 @@ class Person:
         if slowest > 1:
             steps.fault(f"the desktop did not answer for {slowest:.1f} s during a package search")
         steps.picture("results")
-        # The installer can select the best match itself. Its button is off then.
-        row = wait_for(f"{package} in the results", lambda: d.controls(tag=f"installer:get:{package}"), 30)[0]
-        if row["enabled"]:
-            d.press(tag=f"installer:get:{package}")
+        self.select(package)
         if into:
             d.press(tag="installer:target")
             rows = wait_for("containers", lambda: [c for c in d.controls(clickable=True)
@@ -303,7 +306,7 @@ def first_start(p):
         p.launcher("install", "launcher:installer")
         time.sleep(1)
         steps.picture("installer")
-        d.press(tag="installer:get:keepassxc")
+        p.select("keepassxc")
         time.sleep(1)
         steps.picture("details")
         button = next(iter(d.controls(tag="installer:install")), None)

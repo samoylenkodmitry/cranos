@@ -186,7 +186,10 @@ def own(test):
     test.wait("first write", 30, lambda: test.stats()[0] >= first + MIB)
     time.sleep(3)
     written, flushes = test.stats()
-    now = test.wait("second write", 20, lambda: (now := test.stats())[0] >= written + MIB and now)
+    test.wait("second write", 20, lambda: test.stats()[0] >= written + MIB)
+    # The program ends its write before the fault. Linux commits the journal 5 s after the write.
+    time.sleep(1)
+    now = test.stats()
     test.break_controller()
     print(f"  disk: {(now[0] - written) // 1024} KiB written, {now[1] - flushes} flushes", flush=True)
     assert now[1] == flushes, "the guest sent a flush before the fault"

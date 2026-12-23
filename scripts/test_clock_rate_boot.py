@@ -121,7 +121,7 @@ def main():
         build_program_image(tmp / "programs.img", 64)
         (tmp / "snapshots.img").write_bytes(b"\1" * (STORE_MIB << 20))
         build_data_disk(tmp / "programs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
-                        tmp / "snapshots.img")
+                        store=tmp / "snapshots.img")
         shutil.rmtree(tmp / "root")
         (tmp / "empty").touch()
         build_ext4_with_files(tmp / "homes.img", {"cranos_root/empty": tmp / "empty"})

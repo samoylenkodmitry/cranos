@@ -207,7 +207,7 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Text(value.clone(), Modifier::empty(), text(p.label, size::BODY));
+                    Label(value.clone(), text(p.label, size::BODY), Modifier::empty().width_in(0.0, metric::POP_UP_MAX_W));
                     Box(
                         Modifier::empty()
                             .size_points(16.0, 16.0)

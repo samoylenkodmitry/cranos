@@ -134,7 +134,8 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         items.push(builtin(shared, s, id));
     }
     for (tab, words) in [
-        (SystemTab::Apps, "startup boot login programs"),
+        (SystemTab::General, "about computer startup boot performance memory"),
+        (SystemTab::Apps, "linux windows programs steam"),
         (SystemTab::Storage, "containers disk share folder"),
         (SystemTab::Shortcuts, "keyboard hotkey keys"),
         (SystemTab::Audio, "audio volume speaker microphone"),

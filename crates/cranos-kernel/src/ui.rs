@@ -1583,7 +1583,7 @@ pub fn CranosApp(handle: UiHandle) {
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
                             }
-                            AppId::Triage => String::from("Storage, Network, Displays & Hardware"),
+                            AppId::Triage => String::new(),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),
@@ -1847,6 +1847,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     installer: Rc::new(crate::app_installer::snapshot()),
                                     report: tr,
                                     has_model: hm,
+                                    sys: sys_ws.clone(),
                                     power_label: pl,
                                     ring0_unlocked,
                                     vr_connected: crate::vr_runtime::is_connected(),

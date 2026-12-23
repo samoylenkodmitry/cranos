@@ -242,6 +242,10 @@ pub mod metric {
     pub const ROW_H: f32 = 28.0;
     pub const TOOLBAR_H: f32 = 44.0;
     pub const SIDEBAR_W: f32 = 184.0;
+    /// Sidebar with long names, as in System Settings.
+    pub const SIDEBAR_WIDE_W: f32 = 204.0;
+    /// Longest text of a pop-up button. A longer one ends with an ellipsis.
+    pub const POP_UP_MAX_W: f32 = 180.0;
     pub const DOCK_ICON: f32 = 46.0;
     pub const DOCK_GAP: f32 = 8.0;
     pub const TRAFFIC_LIGHT: f32 = 12.0;

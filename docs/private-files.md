@@ -37,11 +37,11 @@ Each application holds a file grant. Each file request takes an owned copy of it
 
 The [driver](../crates/cranos-kernel/src/nvme/background.rs) uses its own DMA buffer. Each command owns a separate reply. Only a live request can copy its response into an application. A stop drops the request and cancels future transfers. The controller completes an already submitted write and its flush even if the receiver exits. A later read may therefore see a committed update.
 
-The [command queue](../crates/cranos-kernel/src/nvme/queue.rs) holds the DMA buffer after a read timeout. A new request checks for a successful completion with the original command ID. The driver discards the late result before it starts the new request. An absent completion blocks reuse. An unexpected ID or a failed late completion retires the queue until reset. A timed-out write or flush also requires reset because its commit status remains unknown. The driver never retries that write.
+The [command queue](../crates/cranos-kernel/src/nvme/queue.rs) keeps the DMA buffer after a timeout. The driver reuses the buffer only after one of these events: the completion of the lost command arrives, a disabled controller reports `CSTS.RDY = 0`, or the device leaves the bus. Command identifiers continue after a reset. An old completion never ends a new command. The driver never repeats a failed write.
 
-The [synchronous path](../crates/cranos-kernel/src/nvme/io.rs) uses the same controller-owned DMA region as the cooperative path. This includes aligned reads for Linux home volumes. The driver copies the data into the caller's memory after a successful completion. Large aligned reads incur an extra copy. The controller reserves up to 512 KiB for each synchronous transfer. The cooperative path retains its 128 KiB limit. An unplugged controller or an uncertain write still needs a reset. A namespace can return on the same running controller.
+The [synchronous path](../crates/cranos-kernel/src/nvme/io.rs) uses the same controller-owned DMA region as the cooperative path. This includes aligned reads for Linux home volumes. The driver copies the data into the caller's memory after a successful completion. Large aligned reads incur an extra copy. The controller reserves up to 512 KiB for each synchronous transfer. The cooperative path retains its 128 KiB limit. A namespace can return on the same running controller.
 
-The [host tests](../crates/cranos-runtime/tests/nvme_queue.rs) simulate queue memory and time. Run them with `cargo +nightly test -p cranos-runtime --test nvme_queue`.
+The host tests use the source files of the driver. The [queue test](../crates/cranos-runtime/tests/nvme_queue.rs) covers the rings. The [driver test](../crates/cranos-runtime/tests/nvme_driver.rs) uses a model of a controller. The model checks the buffer of each lost command until the end of that command. Run them with `cargo +nightly test -p cranos-runtime --test nvme_queue --test nvme_driver --test nvme_recovery`.
 
 The [slow disk test](../scripts/test_io_boot.py) limits a disposable NVMe drive to 256 KiB per second. A moving window must complete two updates while a reader still waits for its initial reply. The test ends the run, opens a different installation and restarts the first. Both installations save data. The test checks the contents of both directories and rejects the stale run.
 
@@ -50,15 +50,32 @@ python3 scripts/test_io_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
     --store dist/private.elf --capture dist/delayed
 ```
 
-## Delayed read and live namespace replacement
+## A disk that stops answering or leaves
 
-The [recovery test](../scripts/test_nvme_recovery.py) uses fresh files in a temporary directory. It needs QEMU with KVM and hotplug support for `nvme-ns`. The test ran on QEMU 11.1.3. The monitor listens on a private Unix socket.
+A command has a limit of 5 s. A flush has a limit of 3 s. The driver reads the status register 10 ms after the start of a command and then every 10 ms. A fatal status or a removed device ends the request at that point. An idle controller gets one look per second.
 
-The test delays the second read past the five-second command timeout. It releases the throttle and waits for the late completion. A fresh instance saves a file and opens it again. The test then removes the virtual namespace while the desktop runs. It attaches a different volume of the same size. The application rejects its ID. The test checks the bytes of both volumes after the original returns. This covers the native private file service. A live Linux guest with a mounted filesystem needs separate testing.
+The [recovery](../crates/cranos-runtime/src/nvme_recovery.rs) advances by one step in each desktop turn. No step waits.
+
+1. The driver sends an Abort for the lost command and waits 25 s for its completion. A slow drive needs no reset.
+2. The driver then resets the controller. A fatal status causes the reset at once. The reset covers every partition of the drive. It sends no write. It clears the queues after the controller reports that it stopped. It creates the I/O queue again and compares the serial number, the model and the size of each namespace.
+3. A controller that does not stop or start gets no bus access. The disk counts as failed. The same happens after four lost commands in a row. The driver tries again after 5 s. The interval doubles up to 60 s.
+4. A removed disk can return to the same slot. The driver restores its address and its payload size. Another disk in that slot gets no request.
+
+New requests wait at most 5 s for a reset. They fail immediately with a failed or removed disk. The kernel log and the SMART report show the state.
+
+A reset can drop the write cache of the drive. A guest or a store that wrote data without a flush gets an error for its next request. A guest that used a removed disk gets an error too. Both must open the disk again. A private file needs no such step because each request checks the volume and each save ends with a flush.
+
+The [fault test](../scripts/test_disk_faults_boot.py) runs six cases with KVM: a lost read, a lost write, a slow read, a fatal status, a disk removed during a save and another disk in the slot. Each case checks the answer time of the desktop, the saved file and a new save. The [namespace test](../scripts/test_nvme_namespace_boot.py) replaces a namespace of a running controller. The test ran on QEMU 11.1.3. No case ran on real hardware. The synchronous path still blocks the desktop for up to 5 s when a command gets no answer. Linux guests and the boot disk use this path. Such a request fails at once while a recovery runs.
+
+The [home test](../scripts/test_home_faults_boot.py) resets the controller below a Linux guest with a saved home. In the first case the home has its own disk. The guest wrote data to it without a flush. The guest gets an error from its `fsync`. In the second case one disk holds the EFI system partition, the guest image and the folder of the home. A new guest then reads each confirmed file and saves a new one. This test needs nested AMD SVM and Arch Linux packages. CI does not run it.
 
 ```sh
 bash scripts/build_user.sh
-python3 scripts/test_nvme_recovery.py --efi dist/cranos.efi --app dist/private.elf
+python3 scripts/test_home_faults_boot.py --efi dist/cranos.efi --app-kernel vmlinuz-cranos-app \
+    --storage-kernel vmlinuz-cranos-storage --capture dist/home-faults
+python3 scripts/test_disk_faults_boot.py --efi dist/cranos.efi --app dist/private.elf \
+    --capture dist/disk-faults
+python3 scripts/test_nvme_namespace_boot.py --efi dist/cranos.efi --app dist/private.elf
 ```
 
 ## Select a file for another process

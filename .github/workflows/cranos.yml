@@ -242,6 +242,9 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vr_audio.c -lasound -o "$RUNNER_TEMP/vr-audio"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_audio.c -lasound -o "$RUNNER_TEMP/test-audio"
           "$RUNNER_TEMP/test-audio"
+          cc -O2 -Wall -Wextra -Werror scripts/test_tone.c -lasound -lm -o "$RUNNER_TEMP/test-tone"
+          python3 -B scripts/test_audio_capture.py
+          python3 -m py_compile scripts/test_audio_guests_boot.py
           python3 -m py_compile scripts/test_wifi_input_boot.py
           python3 -m py_compile scripts/test_persistent_captures_boot.py
           python3 -m py_compile scripts/test_fastboot_lazy_scan.py
@@ -382,6 +385,9 @@ jobs:
               --clock dist/cadence.elf --capture "$RUNNER_TEMP/launch"
             python3 scripts/test_io_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
               --store dist/private.elf --capture "$RUNNER_TEMP/delayed"
+            python3 scripts/test_disk_faults_boot.py --efi dist/cranos.efi --app dist/private.elf \
+              --capture "$RUNNER_TEMP/disk-faults"
+            python3 scripts/test_nvme_namespace_boot.py --efi dist/cranos.efi --app dist/private.elf
             python3 scripts/test_frame_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
               --stalled dist/stalled.elf --store dist/private.elf --capture "$RUNNER_TEMP/frames"
             python3 scripts/test_input_boot.py --efi dist/cranos.efi --app dist/input.elf \

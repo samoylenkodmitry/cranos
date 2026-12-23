@@ -4,10 +4,17 @@ use crate::{guest_memory, surface::Binding};
 use alloc::collections::VecDeque;
 
 const SLOTS: usize = guest_memory::SLOTS + 4;
-const CAPACITY: usize = PACKET_BYTES * 32;
+pub const CAPACITY: usize = PACKET_BYTES * 32;
 pub const CHUNK_FRAMES: usize = RATE / 20;
 pub const LEAD: usize = RATE / 20;
-const GUARD: usize = RATE / 200;
+/// A new or interrupted source waits for this many frames. The period of a
+/// Linux guest is five ms, yet its timer delivers up to 16 ms at once.
+pub const RESERVE: usize = RATE / 50;
+/// A shorter sound starts after this time.
+const RESERVE_NS: u64 = 60_000_000;
+/// Wait for a late source until the device has less than this many frames left.
+pub const LOW: usize = RATE / 50;
+pub const GUARD: usize = RATE / 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -19,8 +26,23 @@ struct Queue {
     owner: Source,
     samples: VecDeque<u8>,
     started: bool,
+    waits_since: Option<u64>,
     gain_pct: u8,
     muted: bool,
+    underruns: u64,
+    dropped: u64,
+}
+
+impl Queue {
+    fn frames(&self) -> usize {
+        self.samples.len() / FRAME_BYTES
+    }
+
+    fn starve(&mut self) -> u64 {
+        let gap = u64::from(core::mem::take(&mut self.started));
+        self.underruns += gap;
+        gap
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,11 +51,14 @@ pub struct ActiveSource {
     pub gain_pct: u8,
     pub muted: bool,
     pub queued_frames: usize,
+    pub underruns: u64,
+    pub dropped_frames: u64,
 }
 
 pub struct Mixer {
     streams: [Option<Queue>; SLOTS],
     pub underruns: u64,
+    pub dropped_frames: u64,
 }
 
 impl Mixer {
@@ -41,6 +66,7 @@ impl Mixer {
         Self {
             streams: [const { None }; SLOTS],
             underruns: 0,
+            dropped_frames: 0,
         }
     }
 
@@ -55,8 +81,11 @@ impl Mixer {
             owner,
             samples: VecDeque::with_capacity(CAPACITY),
             started: false,
+            waits_since: None,
             gain_pct: 100,
             muted: false,
+            underruns: 0,
+            dropped: 0,
         });
         true
     }
@@ -78,7 +107,9 @@ impl Mixer {
                 owner: q.owner,
                 gain_pct: q.gain_pct,
                 muted: q.muted,
-                queued_frames: q.samples.len() / FRAME_BYTES,
+                queued_frames: q.frames(),
+                underruns: q.underruns,
+                dropped_frames: q.dropped,
             })
             .collect()
     }
@@ -111,13 +142,51 @@ impl Mixer {
         Some(pcm.len())
     }
 
+    /// A guest cannot wait for space, so it loses a chunk that the full queue rejects.
+    pub fn write_or_drop(&mut self, owner: Source, pcm: &[u8]) -> Option<usize> {
+        let written = self.write(owner, pcm)?;
+        if written == 0
+            && let Some(q) = self.streams.iter_mut().flatten().find(|q| q.owner == owner)
+        {
+            let frames = (pcm.len() / FRAME_BYTES) as u64;
+            q.dropped += frames;
+            self.dropped_frames += frames;
+        }
+        Some(written)
+    }
+
+    /// Let each waiting source with enough frames into the mix.
+    ///
+    /// The silence before the first sound does not count. A Linux guest sends
+    /// some of it and then pauses until its program supplies samples.
+    pub fn admit(&mut self, now: u64, reserve: usize) {
+        for q in self.streams.iter_mut().flatten().filter(|q| !q.started) {
+            let silent = q.samples.iter().take_while(|byte| **byte == 0).count();
+            q.samples.drain(..silent / FRAME_BYTES * FRAME_BYTES);
+            if q.samples.is_empty() {
+                q.waits_since = None;
+                continue;
+            }
+            let since = *q.waits_since.get_or_insert(now);
+            q.started = q.frames() >= reserve || now.saturating_sub(since) >= RESERVE_NS;
+            if q.started {
+                q.waits_since = None;
+            }
+        }
+    }
+
+    fn playing(&self) -> impl Iterator<Item = usize> {
+        self.streams.iter().flatten().filter(|q| q.started).map(Queue::frames)
+    }
+
+    /// The frames of the fullest playing source.
     pub fn pending(&self) -> usize {
-        self.streams
-            .iter()
-            .flatten()
-            .map(|q| q.samples.len() / FRAME_BYTES)
-            .max()
-            .unwrap_or(0)
+        self.playing().max().unwrap_or(0)
+    }
+
+    /// The frames that every playing source can supply now.
+    pub fn ready(&self) -> usize {
+        self.playing().min().unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,10 +196,15 @@ impl Mixer {
     /// Count one gap per active producer, not one per silent frame or poll.
     pub fn starved(&mut self) {
         for q in self.streams.iter_mut().flatten() {
-            if q.started {
-                q.started = false;
-                self.underruns += 1;
-            }
+            self.underruns += q.starve();
+        }
+    }
+
+    /// Drop frames that no output plays. This is not an underrun.
+    pub fn discard(&mut self, frames: usize) {
+        for q in self.streams.iter_mut().flatten().filter(|q| q.started) {
+            q.samples.drain(..(frames * FRAME_BYTES).min(q.samples.len()));
+            q.started = !q.samples.is_empty();
         }
     }
 
@@ -155,15 +229,11 @@ impl Mixer {
         let mut peak = 0u16;
         for frame in frames {
             let mut sum = [0i32; 2];
-            for q in self.streams.iter_mut().flatten() {
+            for q in self.streams.iter_mut().flatten().filter(|q| q.started) {
                 if q.samples.is_empty() {
-                    if q.started {
-                        self.underruns += 1;
-                        q.started = false;
-                    }
+                    self.underruns += q.starve();
                     continue;
                 }
-                q.started = true;
                 let src_gain = if q.muted { 0i32 } else { q.gain_pct as i32 };
                 for channel in &mut sum {
                     let s = i16::from_le_bytes([
@@ -207,15 +277,22 @@ impl Cursor {
         played
     }
 
-    pub fn refill(&mut self, size: usize, pending: usize) -> (usize, usize) {
+    /// Return the offset and the count of the next frames to render.
+    ///
+    /// The fullest source has `pending` frames. Every source has `ready` frames.
+    pub fn refill(&mut self, size: usize, pending: usize, ready: usize) -> (usize, usize) {
         // A Linux writer supplies only five ms at a time. Leave room for
         // dispatch jitter before the first period, then follow the link clock.
-        let start = if self.queued == 0 {
-            LEAD.saturating_sub(pending).max(GUARD)
+        let (start, frames) = if self.queued == 0 {
+            let frames = ready.min(LEAD - GUARD);
+            (LEAD - frames, frames)
         } else {
-            self.queued.max(GUARD)
+            // One source can be full while another one waits for its next period. Its
+            // silence would enter the buffer early. Use the frames ahead of the link first.
+            let start = self.queued.max(GUARD);
+            let wanted = ready.max(LOW.saturating_sub(self.queued));
+            (start, pending.min(LEAD.saturating_sub(start)).min(wanted))
         };
-        let frames = pending.min(LEAD.saturating_sub(start));
         if frames != 0 {
             self.queued = start + frames;
         }
@@ -254,6 +331,7 @@ mod tests {
         assert_eq!(m.write(guest(1), &pcm.repeat(2)), Some(8));
         assert_eq!(m.write(guest(2), &stereo(-31_000, 31_000)), Some(4));
         let mut frames = [[0; 2]; 2];
+        m.admit(0, 0);
         m.render(&mut frames);
         assert_eq!(frames, [[29_000, -29_000], [i16::MAX, i16::MIN]]);
         assert_eq!(m.underruns, 1);
@@ -263,6 +341,7 @@ mod tests {
         assert_eq!(m.write(guest(1), &pcm), None);
         m.close(guest(1));
         assert_eq!(m.write(guest(3), &stereo(1, -2)), Some(4));
+        m.admit(0, 0);
         m.render(&mut frames);
         assert_eq!(frames, [[30_001, -30_002], [0, 0]]);
         assert_eq!(m.underruns, 3);
@@ -284,13 +363,19 @@ mod tests {
         for _ in 0..CAPACITY / PACKET_BYTES {
             assert_eq!(m.write(guest(0), &bytes), Some(bytes.len()));
         }
+        m.admit(0, 0);
         m.render(&mut [[0; 2]; 1]);
         assert_eq!(m.write(guest(0), &bytes), Some(0));
+        assert_eq!(m.dropped_frames, 0);
+        assert_eq!(m.write_or_drop(guest(0), &bytes), Some(0));
+        assert_eq!(m.dropped_frames, (PACKET_BYTES / FRAME_BYTES) as u64);
+        assert_eq!(m.active_sources()[0].dropped_frames, m.dropped_frames);
         assert_eq!(m.pending(), CAPACITY / FRAME_BYTES - 1);
         m.close(guest(0));
         assert!(m.open(guest(100)));
         assert_eq!(m.pending(), 0);
         assert_eq!(m.write(guest(100), &bytes), Some(PACKET_BYTES));
+        m.admit(0, 0);
         m.render(&mut [[0; 2]; PACKET_BYTES / FRAME_BYTES]);
         m.starved();
         m.starved();
@@ -302,9 +387,49 @@ mod tests {
         let size = super::super::PLAYBACK_BYTES / FRAME_BYTES;
         let mut cursor = Cursor::default();
         let period = PACKET_BYTES / FRAME_BYTES;
-        assert_eq!(cursor.refill(size, period), (LEAD - period, period));
+        assert_eq!(cursor.refill(size, period, period), (LEAD - period, period));
         cursor.advance(period * 2, size);
-        assert_eq!(cursor.refill(size, period), (LEAD, period));
+        assert_eq!(cursor.refill(size, period, period), (LEAD, period));
+    }
+
+    #[test]
+    fn a_source_joins_with_a_reserve_or_after_a_delay() {
+        let mut m = Mixer::new();
+        assert!(m.open(guest(0)) && m.open(guest(1)));
+        let period = [1; PACKET_BYTES];
+        m.write(guest(0), &[0; PACKET_BYTES]);
+        for _ in 0..RESERVE * FRAME_BYTES / PACKET_BYTES - 1 {
+            m.write(guest(0), &period);
+        }
+        m.admit(1, RESERVE);
+        assert_eq!((m.pending(), m.ready()), (0, 0));
+        m.write(guest(0), &period);
+        m.write(guest(1), &period);
+        m.admit(2, RESERVE);
+        assert_eq!((m.pending(), m.ready()), (RESERVE, RESERVE));
+        m.admit(2 + RESERVE_NS, RESERVE);
+        assert_eq!(m.ready(), PACKET_BYTES / FRAME_BYTES);
+        m.render(&mut [[0; 2]; RESERVE]);
+        // The interrupted source waits again.
+        m.write(guest(1), &period);
+        m.admit(3 + RESERVE_NS, RESERVE);
+        assert_eq!(m.underruns, 1);
+        assert_eq!((m.pending(), m.active_sources()[1].underruns), (0, 1));
+    }
+
+    #[test]
+    fn a_full_source_waits_for_a_late_one_until_the_low_mark() {
+        let size = super::super::PLAYBACK_BYTES / FRAME_BYTES;
+        let mut cursor = Cursor {
+            position: 0,
+            queued: LEAD - 480,
+        };
+        assert_eq!(cursor.refill(size, 7000, 0).1, 0);
+        assert_eq!(cursor.refill(size, 7000, 240), (LEAD - 480, 240));
+        cursor.queued = LOW - 100;
+        assert_eq!(cursor.refill(size, 7000, 0), (LOW - 100, 100));
+        cursor.queued = LOW - 100;
+        assert_eq!(cursor.refill(size, 7000, 7000), (LOW - 100, LEAD - LOW + 100));
     }
 
     #[test]
@@ -315,10 +440,10 @@ mod tests {
             queued: 400,
         };
         assert_eq!(c.advance(100, size), 200);
-        assert_eq!(c.refill(size, 20), (100 + GUARD, 20));
+        assert_eq!(c.refill(size, 20, 20), (100 + GUARD, 20));
         assert_eq!(c.advance(4200, size), 4100);
         assert_eq!(c.queued, 0);
-        assert_eq!(c.refill(size, size), (4200 + GUARD, LEAD - GUARD));
-        assert_eq!(c.refill(size, 1000).1, 0);
+        assert_eq!(c.refill(size, size, size), (4200 + GUARD, LEAD - GUARD));
+        assert_eq!(c.refill(size, 1000, 1000).1, 0);
     }
 }

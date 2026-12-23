@@ -1,0 +1,741 @@
+//! Runs the kernel driver against a model of a controller. The model does everything that a broken
+//! controller may do. It writes the memory of a lost command as late as the rules allow.
+use cranos_runtime::nvme_recovery::{Event, Health};
+use std::pin::pin;
+use std::sync::{Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+
+#[path = "../../cranos-kernel/src/nvme/background.rs"]
+mod background;
+#[path = "../../cranos-kernel/src/nvme/controller.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod controller;
+#[path = "../../cranos-kernel/src/nvme/disk.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod disk;
+#[path = "../../cranos-kernel/src/nvme/io.rs"]
+mod io;
+#[path = "../../cranos-kernel/src/nvme/queue.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod queue;
+use controller::NvmeController;
+use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
+use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
+
+const LOCATION: (u8, u8, u8) = (1, 0, 0);
+const BOUNCE: usize = 128 * 1024;
+const SECTORS: usize = 2048;
+const MS: u64 = 1_000_000;
+
+mod cpu {
+    /// Each look at the clock takes 100 us. The device works in this time.
+    pub fn now_nanos() -> u64 {
+        let device = super::device();
+        device.now += 100_000;
+        device.tick();
+        device.now
+    }
+}
+
+struct NvmeNamespace {
+    ctrl_idx: usize,
+    nsid: u32,
+    sector_size: usize,
+    total_sectors: u64,
+}
+static mut NVME_CTRLS: Vec<NvmeController> = Vec::new();
+static mut NVME_DISKS: Vec<NvmeNamespace> = Vec::new();
+static mut DEVICE: Option<Box<Device>> = None;
+/// The driver has global state. One test uses it at a time.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn device() -> &'static mut Device {
+    unsafe { (*(&raw mut DEVICE)).as_mut().unwrap() }
+}
+
+fn controller() -> &'static mut NvmeController {
+    unsafe { &mut (&mut *(&raw mut NVME_CTRLS))[0] }
+}
+
+fn rd32(addr: u64) -> u32 {
+    device().tick();
+    unsafe { (addr as *const u32).read_volatile() }
+}
+fn wr32(addr: u64, value: u32) {
+    if device().mapped() {
+        unsafe { (addr as *mut u32).write_volatile(value) };
+    }
+    device().tick();
+}
+fn wr64(addr: u64, value: u64) {
+    wr32(addr, value as u32);
+    wr32(addr + 4, (value >> 32) as u32);
+}
+fn pci_read32(bus: u8, dev: u8, func: u8, at: u8) -> u32 {
+    assert_eq!((bus, dev, func), LOCATION);
+    let device = device();
+    if device.present { device.config[at as usize / 4] } else { u32::MAX }
+}
+fn pci_write32(_: u8, _: u8, _: u8, at: u8, value: u32) {
+    let device = device();
+    if !device.present {
+        return;
+    }
+    let slot = &mut device.config[at as usize / 4];
+    // The upper half of the command register holds the status.
+    *slot = if at == 4 { *slot & 0xFFFF_0000 | value & 0xFFFF } else { value };
+    device.tick();
+}
+fn log(at: (u8, u8, u8), event: Event) {
+    assert_eq!(at, LOCATION);
+    device().events.push(event);
+}
+
+struct Held {
+    queue: usize,
+    cmd: NvmeCmd,
+    /// The transfer buffer at the time of the command. The driver must not change it.
+    memory: Vec<u8>,
+}
+
+/// The driver uses contiguous memory for each transfer. A flush has none.
+fn buffer(cmd: &NvmeCmd) -> &'static [u8] {
+    if cmd.cdw0 & 0xFF == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(cmd.prp1 as *const u8, (cmd.cdw12 as usize + 1) * 512) }
+}
+
+struct Device {
+    now: u64,
+    bar: Vec<u32>,
+    config: [u32; 64],
+    present: bool,
+    /// The value of a register read without a device.
+    gone: u32,
+    /// The registers have an address.
+    visible: bool,
+    enabled: bool,
+    rings: [(u64, u64); 2],
+    head: [usize; 2],
+    tail: [usize; 2],
+    phase: [bool; 2],
+    disk: Vec<u8>,
+    /// Written data without a flush.
+    cache: Vec<(usize, Vec<u8>)>,
+    serial: &'static [u8; 20],
+    /// The next command with this opcode never finishes.
+    hold: Option<u32>,
+    held: Option<Held>,
+    /// A slow device finishes the held command at this time.
+    held_until: u64,
+    abort_works: bool,
+    stops: bool,
+    commands: Vec<u32>,
+    resets: usize,
+    events: Vec<Event>,
+}
+
+impl Device {
+    fn config(bar: u32) -> [u32; 64] {
+        let mut config = [0; 64];
+        config[0] = 0x5007_144D;
+        config[1] = 1 << 20;
+        config[4] = bar | 4;
+        config[5] = 0;
+        config[13] = 0x40;
+        config[16] = 0x5001;
+        config[20] = 0x0002_0010;
+        config[22] = 0x2000;
+        config
+    }
+
+    fn mapped(&self) -> bool {
+        self.present && self.config[1] & 2 != 0 && self.config[4] == 0x8000_0004
+    }
+
+    fn unplug(&mut self) {
+        self.present = false;
+        self.enabled = false;
+        self.held = None;
+        self.cache.clear();
+        self.tick();
+    }
+
+    fn plug(&mut self) {
+        self.present = true;
+        self.config = Self::config(0);
+    }
+
+    fn bus_master(&self) -> bool {
+        self.config[1] & 4 != 0
+    }
+
+    fn tick(&mut self) {
+        if !self.mapped() {
+            self.bar.fill(self.gone);
+            self.visible = false;
+            return;
+        }
+        if !self.visible {
+            self.bar.fill(0);
+            self.visible = true;
+        }
+        if let Some(held) = &self.held {
+            assert!(buffer(&held.cmd) == held.memory, "the driver reuses memory of a lost command");
+        }
+        if self.now >= self.held_until {
+            self.finish_held(0);
+        }
+        let enable = self.bar[5] & 1 != 0;
+        if self.enabled && !enable && self.stops {
+            // The controller finishes its transfers before it reports the stop.
+            self.finish_held(0);
+            self.enabled = false;
+            self.bar[7] = 0;
+            self.cache.clear();
+            self.bar[0x400..0x404].fill(0);
+        } else if !self.enabled && enable && self.bar[7] == 0 {
+            let address = |at: usize| self.bar[at] as u64 | (self.bar[at + 1] as u64) << 32;
+            self.rings = [(address(10), address(12)), (0, 0)];
+            (self.head, self.tail, self.phase) = ([0; 2], [0; 2], [true; 2]);
+            self.enabled = true;
+            self.resets += 1;
+            self.bar[7] = 1;
+        }
+        if !self.enabled || self.bar[7] & 2 != 0 {
+            return;
+        }
+        for queue in 0..2 {
+            while self.head[queue] != self.bar[0x400 + queue * 2] as usize {
+                if !self.bus_master() {
+                    self.bar[7] |= 2;
+                    return;
+                }
+                assert!(queue == 0 || self.held.is_none(), "a second command during a lost one");
+                let at = self.rings[queue].0 as *const NvmeCmd;
+                let cmd = unsafe { at.add(self.head[queue]).read_volatile() };
+                self.head[queue] = (self.head[queue] + 1) % Q_DEPTH;
+                self.run(queue, cmd);
+            }
+        }
+    }
+
+    fn run(&mut self, queue: usize, cmd: NvmeCmd) {
+        let opcode = cmd.cdw0 & 0xFF;
+        if queue == 0 {
+            let status = match opcode {
+                1 => {
+                    self.rings[1].0 = cmd.prp1;
+                    0
+                }
+                5 => {
+                    self.rings[1].1 = cmd.prp1;
+                    0
+                }
+                6 => {
+                    let page = self.identify(cmd.cdw10 == 1);
+                    unsafe { (cmd.prp1 as *mut [u8; 4096]).write(page) };
+                    0
+                }
+                8 => {
+                    let lost = self.held.as_ref().map(|held| held.cmd.cdw0 >> 16);
+                    if self.abort_works && lost == Some(cmd.cdw10 >> 16) {
+                        self.finish_held(7);
+                    }
+                    0
+                }
+                _ => 0,
+            };
+            self.complete(0, cmd, status);
+            return;
+        }
+        self.commands.push(opcode);
+        if self.hold == Some(opcode) {
+            self.hold = None;
+            self.held = Some(Held { queue, cmd, memory: buffer(&cmd).to_vec() });
+            return;
+        }
+        self.transfer(&cmd);
+        self.complete(queue, cmd, 0);
+    }
+
+    fn transfer(&mut self, cmd: &NvmeCmd) {
+        let (at, len) = (cmd.cdw10 as usize * 512, (cmd.cdw12 as usize + 1) * 512);
+        let memory = cmd.prp1 as *mut u8;
+        match cmd.cdw0 & 0xFF {
+            0 => {
+                for (at, data) in std::mem::take(&mut self.cache) {
+                    self.disk[at..at + data.len()].copy_from_slice(&data);
+                }
+            }
+            1 => self.cache.push((at, buffer(cmd).to_vec())),
+            2 => {
+                let mut data = self.disk[at..at + len].to_vec();
+                for (start, written) in &self.cache {
+                    for (i, byte) in written.iter().enumerate() {
+                        if (at..at + len).contains(&(start + i)) {
+                            data[start + i - at] = *byte;
+                        }
+                    }
+                }
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), memory, len) };
+            }
+            other => panic!("opcode {other}"),
+        }
+    }
+
+    /// The device still transfers the data of the lost command, then it completes it.
+    fn finish_held(&mut self, status: u32) {
+        if let Some(held) = self.held.take() {
+            if status == 0 {
+                self.transfer(&held.cmd);
+            }
+            self.complete(held.queue, held.cmd, status);
+        }
+    }
+
+    fn complete(&mut self, queue: usize, cmd: NvmeCmd, status: u32) {
+        let entry = [0, 0, 0, cmd.cdw0 >> 16 | status << 17 | (self.phase[queue] as u32) << 16];
+        let ring = self.rings[queue].1 as *mut [u32; 4];
+        unsafe { ring.add(self.tail[queue]).write_volatile(entry) };
+        self.tail[queue] = (self.tail[queue] + 1) % Q_DEPTH;
+        self.phase[queue] ^= self.tail[queue] == 0;
+    }
+
+    fn identify(&self, controller: bool) -> [u8; 4096] {
+        let mut page = [0; 4096];
+        if controller {
+            page[4..24].copy_from_slice(self.serial);
+            page[24..64].fill(b' ');
+            page[24..34].copy_from_slice(b"Model disk");
+        } else {
+            page[..8].copy_from_slice(&(SECTORS as u64).to_le_bytes());
+            page[130] = 9;
+        }
+        page
+    }
+}
+
+/// Memory for the rings and the buffers of the driver.
+#[repr(align(4096))]
+struct Memory([u8; 6 * 4096 + BOUNCE]);
+
+struct Machine {
+    _memory: Box<Memory>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+fn boot() -> Machine {
+    let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut memory: Box<Memory> = Box::new(Memory([0; 6 * 4096 + BOUNCE]));
+    let page = memory.0.as_mut_ptr() as u64;
+    let mut config = Device::config(0x8000_0000);
+    config[1] |= 0x0406;
+    // The firmware set a larger payload than the default of the device.
+    config[22] = 0x2850;
+    unsafe {
+        DEVICE = Some(Box::new(Device {
+            now: 0,
+            bar: vec![0; 0x404],
+            config,
+            present: true,
+            gone: u32::MAX,
+            visible: true,
+            enabled: false,
+            rings: [(0, 0); 2],
+            head: [0; 2],
+            tail: [0; 2],
+            phase: [true; 2],
+            disk: vec![0; SECTORS * 512],
+            cache: Vec::new(),
+            serial: b"SERIAL-1            ",
+            hold: None,
+            held: None,
+            held_until: u64::MAX,
+            abort_works: false,
+            stops: true,
+            commands: Vec::new(),
+            resets: 0,
+            events: Vec::new(),
+        }));
+        NVME_DISKS = vec![NvmeNamespace {
+            ctrl_idx: 0,
+            nsid: 1,
+            sector_size: 512,
+            total_sectors: SECTORS as u64,
+        }];
+    }
+    let bar = device().bar.as_ptr() as u64;
+    let queue = |n: u64| {
+        NvmeQueue::new(
+            page + n * 8192,
+            page + n * 8192 + 4096,
+            bar + 0x1000 + n * 8,
+            bar + 0x1004 + n * 8,
+        )
+    };
+    let mut ctrl = NvmeController::new(
+        LOCATION, bar, 1_000, queue(0), queue(1), page + 4 * 4096, page + 5 * 4096,
+    );
+    (ctrl.bounce_phys, ctrl.max_xfer_bytes) = (page + 6 * 4096, BOUNCE);
+    (ctrl.serial, ctrl.model) = ("SERIAL-1".into(), "Model disk".into());
+    ctrl.namespaces = vec![(1, 512, SECTORS as u64)];
+    unsafe { NVME_CTRLS = vec![ctrl] };
+    // The first start uses the same steps as a recovery.
+    controller().io_q.retire();
+    background::wake();
+    wait_until(Health::Ready, 1_000);
+    let device = device();
+    device.events.clear();
+    (device.resets, device.enabled) = (0, true);
+    for (i, byte) in device.disk.iter_mut().enumerate() {
+        *byte = (i / 4096 % 200) as u8 + 1;
+    }
+    Machine { _memory: memory, _lock: lock }
+}
+
+/// Polls like the desktop. Each poll must be short.
+fn wait_until(health: Health, limit_ms: u64) -> u64 {
+    let start = device().now;
+    loop {
+        let before = device().now;
+        background::poll();
+        assert!(device().now - before <= 2 * MS, "a poll waits for the device");
+        if controller().recovery.health() == health && controller().io_q.fault().is_none()
+            || controller().recovery.health() == health && health != Health::Ready
+        {
+            return (device().now - start) / MS;
+        }
+        assert!(device().now - start < limit_ms * MS, "no change to {health:?}: {:?}", device().events);
+        // The desktop draws a frame.
+        device().now += MS;
+        device().tick();
+    }
+}
+
+/// Runs one request to its end and returns the time in milliseconds.
+fn transfer(disk: &OpenDisk, at: usize, data: &mut [u8], write: bool) -> (Result<(), &'static str>, u64) {
+    let start = device().now;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut request = pin!(background::transfer(disk, at, data, write));
+    loop {
+        if let Poll::Ready(result) = request.as_mut().poll(&mut cx) {
+            return (result, (device().now - start) / MS);
+        }
+        background::poll();
+        device().now += MS / 4;
+    }
+}
+
+fn read_page(page: usize) -> Result<u8, &'static str> {
+    let mut data = [0; 4096];
+    transfer(&OpenDisk::new(0)?, page * 4096, &mut data, false).0?;
+    assert!(data.iter().all(|byte| *byte == data[0]));
+    Ok(data[0])
+}
+
+fn save_page(page: usize, value: u8) -> Result<(), &'static str> {
+    let result = transfer(&OpenDisk::new(0)?, page * 4096, &mut [value; 4096], true).0;
+    if result.is_ok() {
+        assert_eq!(device().disk[page * 4096], value, "saved without a flush");
+    }
+    result
+}
+
+fn works_again() {
+    assert_eq!(read_page(3), Ok(4));
+    assert_eq!(save_page(5, 0x77), Ok(()));
+    assert_eq!(read_page(5), Ok(0x77));
+}
+
+#[test]
+fn a_command_without_an_answer_ends_in_a_reset() {
+    for opcode in [2, 1, 0] {
+        let _machine = boot();
+        device().hold = Some(opcode);
+        let disk = OpenDisk::new(0).unwrap();
+        let (result, waited) = transfer(&disk, 0, &mut [0x55; 4096], opcode != 2);
+        assert_eq!(result, Err("NVMe command timeout"));
+        assert!((3_000..5_100).contains(&waited), "opcode {opcode}: {waited} ms");
+        assert!(device().held.is_some());
+        // A synchronous request fails at once. It leaves the memory of the lost command alone.
+        let start = device().now;
+        assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
+        assert!(write_bytes(0, 0, &[9; 512]).is_err());
+        assert!(device().now - start < 2 * MS);
+        assert!(wait_until(Health::Ready, 26_000) >= 24_000);
+        assert_eq!(device().events[1..], [Event::ResetStarted, Event::ResetDone]);
+        assert!(matches!(device().events[0], Event::AbortSent(_)));
+        works_again();
+    }
+}
+
+#[test]
+fn an_abort_that_works_needs_no_reset() {
+    let _machine = boot();
+    (device().hold, device().abort_works) = (Some(2), true);
+    assert_eq!(read_page(0), Err("NVMe command timeout"));
+    assert!(wait_until(Health::Ready, 100) < 10);
+    assert_eq!((device().resets, device().events.last()), (0, Some(&Event::Finished)));
+    works_again();
+}
+
+#[test]
+fn a_request_waits_for_a_short_recovery() {
+    let _machine = boot();
+    (device().hold, device().held_until) = (Some(2), device().now + 8_000 * MS);
+    assert!(read_page(0).is_err());
+    let mut data = [0; 4096];
+    let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 4096, &mut data, false);
+    assert_eq!((result, data[0]), (Ok(()), 2));
+    assert!((2_900..3_100).contains(&waited), "{waited} ms");
+}
+
+#[test]
+fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
+    for (opcode, abort_works) in [(2, false), (2, true), (1, false), (0, false)] {
+        let _machine = boot();
+        let mut other = OpenDisk::new(0).unwrap();
+        other.write(8192, &[7; 512]).unwrap();
+        (device().hold, device().abort_works) = (Some(opcode), abort_works);
+        device().held_until = device().now + 28_000 * MS;
+        let (result, waited) =
+            transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0x55; 4096], opcode != 2);
+        assert_eq!(result, Err("NVMe command timeout"));
+        assert!(waited < 5_100, "{waited} ms");
+        let waited = wait_until(Health::Ready, 26_000);
+        assert_eq!(waited < 100, abort_works, "{waited} ms");
+        assert!(matches!(device().events[..], [Event::AbortSent(_), Event::Finished]));
+        assert_eq!(device().resets, 0);
+        // The early abort changes nothing for a guest with a write in the cache of the drive.
+        other.flush().unwrap();
+        assert_eq!(device().disk[8192], 7);
+        works_again();
+    }
+}
+
+#[test]
+fn a_controller_that_never_stops_keeps_the_memory() {
+    let _machine = boot();
+    (device().hold, device().stops) = (Some(2), false);
+    assert!(read_page(0).is_err());
+    let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
+    assert!(result.is_err() && waited < 5_100, "{result:?} after {waited} ms");
+    wait_until(Health::Failed, 26_000);
+    assert!(!device().bus_master() && device().resets == 0);
+    let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
+    assert_eq!((result, waited), (Err("the NVMe controller failed"), 0));
+    // The driver tries again later.
+    device().stops = true;
+    wait_until(Health::Ready, 20_000);
+    works_again();
+}
+
+#[test]
+fn a_fatal_status_ends_the_request_early() {
+    let _machine = boot();
+    // The controller cannot read its queue. It reports a fatal error.
+    device().config[1] &= !4;
+    let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
+    assert_eq!(result, Err("the NVMe controller stopped"));
+    assert!(waited < 30, "{waited} ms");
+    wait_until(Health::Ready, 100);
+    assert_eq!(device().events, [Event::ResetStarted, Event::ResetDone]);
+    works_again();
+}
+
+#[test]
+fn an_idle_controller_with_a_fatal_status_recovers_before_the_next_request() {
+    let _machine = boot();
+    device().bar[7] |= 2;
+    let start = device().now;
+    while device().events.is_empty() {
+        background::poll();
+        device().now += MS;
+    }
+    assert!(device().now - start < 1_100 * MS);
+    wait_until(Health::Ready, 100);
+    works_again();
+}
+
+#[test]
+fn a_removed_disk_fails_requests_and_returns() {
+    for (gone, during) in [(u32::MAX, true), (0, true), (u32::MAX, false), (0, false)] {
+        let _machine = boot();
+        let mut old = OpenDisk::new(0).unwrap();
+        old.write(0, &[1; 512]).unwrap();
+        old.flush().unwrap();
+        device().gone = gone;
+        if during {
+            device().hold = Some(1);
+            let mut data = [0x55; 4096];
+            let mut request = pin!(background::transfer(&old, 0, &mut data, true));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            device().tick();
+            assert!(device().held.is_some());
+            device().unplug();
+            let start = device().now;
+            while request.as_mut().poll(&mut cx).is_pending() {
+                background::poll();
+            }
+            assert!(device().now - start < 30 * MS);
+        } else {
+            device().unplug();
+            let (result, waited) = transfer(&old, 0, &mut [0; 4096], false);
+            assert!(result.is_err() && waited < 30, "{result:?} after {waited} ms");
+        }
+        wait_until(Health::Removed, 100);
+        assert_eq!(read_page(0), Err("the NVMe disk was removed"));
+        assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
+        device().plug();
+        wait_until(Health::Ready, 2_000);
+        assert_eq!(device().events, [Event::Removed, Event::Returned, Event::ResetDone]);
+        assert_eq!(device().config[22], 0x2850, "the payload size limits are lost");
+        // An old mount must not write to the disk. Its view may be wrong.
+        assert_eq!(old.write(0, &[1; 512]), Err("the disk was removed"));
+        assert_eq!(old.read(0, &mut [0; 512]), Err("the disk was removed"));
+        assert!(transfer(&old, 0, &mut [2; 4096], true).0.is_err());
+        works_again();
+    }
+}
+
+#[test]
+fn a_disk_can_change_its_place_between_two_looks() {
+    let _machine = boot();
+    device().unplug();
+    device().plug();
+    // The new device has no address. The driver sees an old address without a device.
+    assert!(read_page(0).is_err());
+    wait_until(Health::Ready, 2_000);
+    assert_eq!(device().events, [Event::Removed, Event::Returned, Event::ResetDone]);
+    works_again();
+}
+
+#[test]
+fn another_disk_in_the_slot_gets_no_request() {
+    let _machine = boot();
+    device().unplug();
+    wait_until(Health::Removed, 2_000);
+    device().serial = b"SERIAL-2            ";
+    device().plug();
+    device().commands.clear();
+    wait_until(Health::Failed, 2_000);
+    assert_eq!(device().events.last(), Some(&Event::Failed("another disk is in the slot")));
+    assert!(!device().bus_master());
+    assert!(read_page(0).is_err() && write_bytes(0, 0, &[1; 512]).is_err());
+    assert!(device().commands.is_empty());
+}
+
+#[test]
+fn a_reset_between_a_write_and_its_flush_is_no_save() {
+    let _machine = boot();
+    let mut disk = OpenDisk::new(0).unwrap();
+    let mut other = OpenDisk::new(0).unwrap();
+    other.write(8192, &[7; 512]).unwrap();
+    other.flush().unwrap();
+    disk.write(0, &[9; 512]).unwrap();
+    device().hold = Some(2);
+    assert!(read_page(1).is_err());
+    wait_until(Health::Ready, 26_000);
+    // The reset dropped the write cache.
+    assert_eq!(device().disk[0], 1);
+    let lost = Err("a reset came between a write and its flush");
+    assert_eq!(disk.flush(), lost);
+    assert_eq!(disk.write(0, &[9; 512]), lost);
+    assert_eq!(disk.flush(), lost, "the error stays until the disk is opened again");
+    // A user without open writes continues.
+    other.write(8192, &[8; 512]).unwrap();
+    other.flush().unwrap();
+    assert_eq!(device().disk[8192], 8);
+}
+
+#[test]
+fn synchronous_requests_have_a_bound_and_recover() {
+    let _machine = boot();
+    let mut sector = [0; 512];
+    device().hold = Some(2);
+    let start = device().now;
+    assert_eq!(read_bytes(0, 0, &mut sector), Err("NVMe command timeout"));
+    assert!(device().now - start < 5_010 * MS);
+    assert!(read_bytes(0, 0, &mut sector).is_err());
+    wait_until(Health::Ready, 26_000);
+    read_bytes(0, 0, &mut sector).unwrap();
+    assert_eq!(sector, [1; 512]);
+    // A stopped controller ends the wait early.
+    device().config[1] &= !4;
+    let start = device().now;
+    assert_eq!(write_bytes(0, 0, &[3; 512]), Err("the NVMe controller stopped"));
+    assert!(device().now - start < 30 * MS);
+    wait_until(Health::Ready, 2_000);
+    write_bytes(0, 0, &[3; 512]).unwrap();
+    assert_eq!(device().disk[..513], [&[3; 512][..], &[1]].concat());
+}
+
+#[test]
+fn a_cancelled_request_keeps_its_memory_until_the_answer() {
+    let _machine = boot();
+    device().hold = Some(2);
+    let mut cx = Context::from_waker(Waker::noop());
+    let disk = OpenDisk::new(0).unwrap();
+    {
+        let mut data = [0; 4096];
+        let mut request = pin!(background::transfer(&disk, 0, &mut data, false));
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+    }
+    // The next request waits for the command of the dropped one.
+    let mut data = [6; 4096];
+    let mut request = pin!(background::transfer(&disk, 4096, &mut data, true));
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    background::poll();
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    device().finish_held(0);
+    assert!(background::poll());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    while request.as_mut().poll(&mut cx).is_pending() {
+        background::ready_before_idle();
+    }
+    assert_eq!(device().commands, [2, 1, 0]);
+    assert_eq!(device().disk[4096], 6);
+    assert!(device().events.is_empty());
+}
+
+#[test]
+fn a_read_never_gives_the_device_the_buffer_of_the_caller() {
+    let _machine = boot();
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let mut page = Page([0; 4096]);
+    device().hold = Some(2);
+    let target = page.0.as_mut_ptr() as u64;
+    assert!(read_bytes_phys(0, 0, target, 4096).is_err());
+    let held = device().held.as_ref().unwrap();
+    assert_eq!(held.cmd.prp1, controller().bounce_phys);
+    wait_until(Health::Ready, 26_000);
+    assert_eq!(page.0, [0; 4096], "the late data reached the caller");
+}
+
+#[test]
+fn an_unaligned_write_keeps_both_edges() {
+    let _machine = boot();
+    write_bytes(0, 511, &[0x33; 2]).unwrap();
+    assert_eq!(device().disk[510..514], [1, 0x33, 0x33, 1]);
+    assert_eq!(device().commands, [2, 1, 0]);
+}
+
+#[test]
+fn the_page_list_covers_the_last_page_within_the_transfer_limit() {
+    let _machine = boot();
+    let ctrl = controller();
+    let bounce = ctrl.bounce_phys;
+    let cmd = ctrl.transfer_command(1, 512, 0, 9, false).unwrap();
+    assert_eq!(cmd.prp2, bounce + 4096);
+    let cmd = ctrl.transfer_command(1, 512, 1 << 32, 17, false).unwrap();
+    assert_eq!((cmd.cdw10, cmd.cdw11, cmd.cdw12), (0, 1, 16));
+    assert_eq!(cmd.prp2, ctrl.prp_list_phys);
+    let list = unsafe { std::slice::from_raw_parts(ctrl.prp_list_phys as *const u64, 3) };
+    assert_eq!(list, [bounce + 4096, bounce + 8192, 0]);
+    assert!(ctrl.transfer_command(1, 4096, 0, 33, false).is_err());
+    assert!(ctrl.transfer_command(1, 4096, 0, 0, false).is_err());
+}

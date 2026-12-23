@@ -295,7 +295,9 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
                     let p = palette();
-                    Text(d.choice.clone(), Modifier::empty(), strong(p.label, size::BODY));
+                    if !d.choice.is_empty() {
+                        Text(d.choice.clone(), Modifier::empty(), strong(p.label, size::BODY));
+                    }
                     let buttons = d.buttons.clone();
                     Row(
                         Modifier::empty().fill_max_width(),
@@ -310,7 +312,9 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
                             }
                         },
                     );
-                    Text(d.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                    if !d.message.is_empty() {
+                        Text(d.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                    }
                     for (label, action) in d.targets.clone() {
                         let kind = match action {
                             Action::Revoke(_) => ButtonKind::Destructive,

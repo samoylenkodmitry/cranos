@@ -49,6 +49,59 @@ fn contiguous_and_sparse_frames_coexist_with_model_limit_and_quarantine() {
 }
 
 #[test]
+fn the_count_of_the_free_frames_is_right_after_any_calls() {
+    const FRAMES: usize = 64;
+    let mut pool = FramePool::new(0x1_0000_0000, FRAMES * FRAME_2M);
+    let mut state = 1u64;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    let (mut leases, mut frames, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut model, mut full) = (0, 0);
+    for _ in 0..20_000 {
+        let vm = SparseVmId(random(3) as u64);
+        match random(12) {
+            0..5 => frames.extend(pool.alloc_sparse_frame(vm, model).map(|hpa| (vm, hpa))),
+            5 if !frames.is_empty() => {
+                let (vm, hpa) = frames.swap_remove(random(frames.len()));
+                pool.free_sparse_frame(vm, hpa);
+            }
+            6 => leases.extend(pool.reserve_contiguous(model, (1 + random(6)) * FRAME_2M)),
+            7 if !leases.is_empty() => {
+                // A frame in quarantine never comes back, so only a few leases go there.
+                let lease = leases.swap_remove(random(leases.len()));
+                if random(200) == 0 {
+                    pool.quarantine_contiguous(lease);
+                } else {
+                    pool.release_contiguous(lease);
+                }
+            }
+            8 => {
+                let own: Vec<_> = frames.iter().filter(|f| f.0 == vm).map(|f| f.1).collect();
+                if pool.keep_frames(vm, own.iter().copied()) {
+                    frames.retain(|f| f.0 != vm);
+                    kept.push(own);
+                }
+            }
+            9 if !kept.is_empty() => {
+                pool.release_kept(kept.swap_remove(random(kept.len())).into_iter());
+            }
+            10 => {
+                pool.release_all_sparse(vm);
+                frames.retain(|f| f.0 != vm);
+            }
+            // A model takes any size below the used frames.
+            11 => model = random(pool.model_limit_bytes() + 1),
+            _ => {}
+        }
+        assert_eq!(pool.free_frames(model), pool.free_frames_above(model));
+        full += (pool.free_frames(model) == 0) as usize;
+    }
+    assert!(full > 0 && pool.quarantined_bytes() > 0);
+}
+
+#[test]
 fn sparse_allocation_respects_model_floor_and_never_collides() {
     let base = 0x2_0000_0000u64;
     let mut pool = FramePool::new(base, 6 * FRAME_2M);

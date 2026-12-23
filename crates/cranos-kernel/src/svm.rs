@@ -5556,9 +5556,7 @@ pub async fn run_installed_with_handoff(
             ));
         };
         let Some((_, true)) = crate::storage_bridge::active_service_vol(&vol) else {
-            return Err(format!(
-                "The storage service cannot write to '{vol}', so the home folders on it stay closed. Eject the disks and try again. An old STORAGE.CPO can be the reason too."
-            ));
+            return Err(crate::storage_bridge::why_read_only(&vol));
         };
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };

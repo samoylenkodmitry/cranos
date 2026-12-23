@@ -61,7 +61,6 @@ impl SystemTab {
     }
 }
 
-||||||| 451e7cf
 
 /// Shows one page of System Settings and starts the reads that the page needs.
 pub fn select_tab(s: &mut UiShared, tab: SystemTab) {

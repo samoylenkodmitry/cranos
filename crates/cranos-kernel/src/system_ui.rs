@@ -29,6 +29,7 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
+use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::time_zone::{ClockStyle, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::appearance::LookPicker;
@@ -147,8 +148,15 @@ pub struct SystemViewProps {
     pub wifi_saved: Vec<WifiSavedProfileSummary>,
     pub wifi_ui: WifiUiSnapshot,
     pub audio: crate::audio::AudioUiSnapshot,
-    pub active_input: InputTarget,
+    /// Field that gets the keys, and its text cursor.
+    pub input: (InputTarget, TextEdit),
     pub hotkey_recording_id: Option<String>,
+}
+
+impl SystemViewProps {
+    fn cursor_in(&self, field: InputTarget) -> Option<TextEdit> {
+        (self.input.0 == field).then_some(self.input.1)
+    }
 }
 
 /// Callback that changes the container in the editor.
@@ -925,7 +933,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         button(&sh, "container:save", "Save", ButtonKind::Primary, UiAction::SaveContainerDraft);
     });
     let (dr, sh) = (d.clone(), Rc::clone(shared));
-    let typing = props.active_input == InputTarget::ContainerLabel;
+    let typing = props.cursor_in(InputTarget::ContainerLabel);
     Group(move || {
         let rows = Rows::default();
         let (label, sh2) = (dr.label.clone(), Rc::clone(&sh));
@@ -1272,21 +1280,20 @@ fn wifi_state(props: &SystemViewProps, shared: &Shared) {
 /// Form for a network. The snapshot holds the length of the password only.
 fn wifi_join(props: &SystemViewProps, shared: &Shared) {
     SectionTitle("Join a Network".into());
-    let (form, input, sh) = (props.wifi_ui.clone(), props.active_input, Rc::clone(shared));
+    let (form, sh) = (props.wifi_ui.clone(), Rc::clone(shared));
+    let [name, password] = [InputTarget::WifiSsid, InputTarget::WifiPassphrase].map(|field| props.cursor_in(field));
     Group(move || {
         let rows = Rows::default();
         let (sh2, ssid) = (Rc::clone(&sh), form.ssid_input.clone());
         rows.row("Network name", "", move || {
             let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiSsid);
-            let focused = input == InputTarget::WifiSsid;
-            TextField("wifi:ssid".into(), None, ssid.clone(), "Name".into(), focused, Modifier::empty().width(260.0), focus);
+            TextField("wifi:ssid".into(), None, ssid.clone(), "Name".into(), name, Modifier::empty().width(260.0), focus);
         });
         if !form.open_network {
             let (sh2, dots) = (Rc::clone(&sh), "•".repeat(form.passphrase_len));
             rows.row("Password", "", move || {
                 let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiPassphrase);
-                let focused = input == InputTarget::WifiPassphrase;
-                TextField("wifi:password".into(), None, dots.clone(), "Password".into(), focused, Modifier::empty().width(260.0), focus);
+                TextField("wifi:password".into(), None, dots.clone(), "Password".into(), password, Modifier::empty().width(260.0), focus);
             });
         }
         rows.switch("wifi:open", "Network without a password", "", form.open_network, edit(&sh, |s| {
@@ -1358,7 +1365,7 @@ fn wifi_networks(props: &SystemViewProps, shared: &Shared) {
 fn installer_page(props: &SystemViewProps, shared: &Shared) {
     title(SystemTab::Installer, || {});
     let (query, sh) = (props.installer_query.clone(), Rc::clone(shared));
-    let focused = props.active_input == InputTarget::InstallerQuery;
+    let focused = props.cursor_in(InputTarget::InstallerQuery);
     let searching = props.installer.searching;
     Row(
         Modifier::empty().fill_max_width(),
@@ -1542,6 +1549,18 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
             joined.is_some(),
             state.install_block_reason.is_some(),
         );
+        if let Some(target) = joined.as_ref().filter(|_| state.asks_target && !busy) {
+            let package = state.selected_pkg.as_deref().unwrap_or_default();
+            rows.note(crate::app_installer::target_question(package, target));
+            let into = format!("Install Into {}", target.label);
+            rows.row("", "", move || {
+                let install = act(&sh2, UiAction::InstallerInstall { confirmed: true });
+                PushButton("installer:into".into(), into.clone(), ButtonKind::Normal, !blocked, install);
+                let new = act(&sh2, UiAction::InstallerSetTargetContainer(None));
+                PushButton("installer:new".into(), "Use a New Container".into(), ButtonKind::Primary, true, new);
+            });
+            return;
+        }
         rows.row("", "", move || {
             let label = match (busy, joins) {
                 (true, _) => "Installing",
@@ -1553,7 +1572,7 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
                 label.into(),
                 ButtonKind::Primary,
                 !busy && !blocked,
-                act(&sh2, UiAction::InstallerInstall),
+                act(&sh2, UiAction::InstallerInstall { confirmed: false }),
             );
         });
     });

@@ -5,10 +5,11 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{
-    Badge, ButtonKind, ContentBar, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle, PushButton,
-    ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, Switch, TextArea,
-    TextField, ToggleButton, Toolbar,
+    Badge, ButtonKind, ContentBar, CursorText, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
+    PushButton, ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, Switch,
+    TextArea, TextField, ToggleButton, Toolbar,
 };
 use cranos_shell::document::{CodeActions, Document, Snippet, code_color};
 use cranos_shell::files::bytes_text;
@@ -67,7 +68,7 @@ fn document(source: String, shared: &Shared) {
 
 /// Offline archives in the sidebar, with a search and a reader.
 #[composable(no_skip)]
-pub fn KiwixView(state: KiwixUiState, typing: bool, has_model: bool, scroll: ScrollState, shared: Shared) {
+pub fn KiwixView(state: KiwixUiState, typing: Option<TextEdit>, has_model: bool, scroll: ScrollState, shared: Shared) {
     let state = Rc::new(state);
     split_window(state, shared, move |state, shared| archives(state, shared), move |state, shared| {
         let reading = !state.article_text.is_empty();
@@ -184,7 +185,7 @@ fn article(state: &Rc<KiwixUiState>, has_model: bool, shared: &Shared) {
 
 /// Web search and page reader.
 #[composable(no_skip)]
-pub fn WebView(state: WebUiState, typing: bool, has_model: bool, scroll: ScrollState, shared: Shared) {
+pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scroll: ScrollState, shared: Shared) {
     let state = Rc::new(state);
     window(move || {
         let reading = !state.page_text.is_empty();
@@ -238,7 +239,7 @@ fn run_command(s: &mut UiShared) {
 
 /// Shell of CranOS: commands, scripts and small programs in Ring 3.
 #[composable(no_skip)]
-pub fn TerminalView(state: TerminalUiState, typing: bool, scroll: ScrollState, shared: Shared) {
+pub fn TerminalView(state: TerminalUiState, typing: Option<TextEdit>, scroll: ScrollState, shared: Shared) {
     let state = Rc::new(state);
     window(move || {
         let sh = Rc::clone(&shared);
@@ -281,8 +282,8 @@ pub fn TerminalView(state: TerminalUiState, typing: bool, scroll: ScrollState, s
 #[composable(no_skip)]
 pub fn EditorView(
     state: EditorUiState,
-    typing_name: bool,
-    typing_body: bool,
+    typing_name: Option<TextEdit>,
+    typing_body: Option<TextEdit>,
     caret_visible: bool,
     has_model: bool,
     scroll: ScrollState,
@@ -327,8 +328,11 @@ pub fn EditorView(
                 .padding_symmetric(0.0, space::S),
             ColumnSpec::default(),
             move || {
-                for index in 0..st.lines.len() {
-                    code_line(&st, index, typing_body && caret_visible, &sh);
+                let edit = typing_body.map(|edit| edit.within(&st.source));
+                let mut start = 0;
+                for (index, line) in st.source.split('\n').enumerate() {
+                    code_line(&st, (index, start, line), edit, caret_visible, &sh);
+                    start += line.len() + 1;
                 }
             },
         );
@@ -371,33 +375,33 @@ fn scripts(state: &Rc<EditorUiState>, shared: &Shared) {
     }
 }
 
-fn code_line(state: &Rc<EditorUiState>, index: usize, caret: bool, shared: &Shared) {
+/// One line of the editor: its number, its first byte in the text and its characters.
+fn code_line(state: &Rc<EditorUiState>, line: (usize, usize, &str), edit: Option<TextEdit>, caret: bool, shared: &Shared) {
     let p = palette();
-    let (line, here) = (&state.lines[index], index == state.cursor_line);
-    let shown = match (here && caret, line.is_empty()) {
-        (true, _) => format!("{line}|"),
-        (false, true) => String::from(" "),
-        (false, false) => line.clone(),
-    };
+    let (index, start, line) = line;
+    let end = start + line.len();
+    let cursor = edit.map(|edit| edit.cursor()).filter(|at| (start..=end).contains(at));
+    let here = cursor.is_some();
+    let selected = edit.map_or(0..0, |edit| edit.selection());
+    let selected = selected.start.clamp(start, end) - start..selected.end.clamp(start, end) - start;
+    let shown = String::from(if line.is_empty() { " " } else { line });
+    let cursor = cursor.filter(|_| caret).map(|at| at - start);
     let ink = code_color(line, state.is_asm);
-    let select = edit(shared, move |s| {
-        s.editor.cursor_line = index;
-        s.desktop.active_input = InputTarget::EditorBody;
-        s.caret_visible = true;
-    });
+    let select = crate::ui_kit::edit(shared, move |s| s.place_editor_cursor(end));
     Button(
         Modifier::empty()
             .fill_max_width()
+            .test_tag(format!("editor:line:{}", index + 1))
             .background(if here { p.group } else { Color::TRANSPARENT })
             .padding_symmetric(space::M, 2.0),
         ButtonSpec::default(),
         select,
         move || {
-            let shown = shown.clone();
+            let (shown, selected) = (shown.clone(), selected.clone());
             Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
                 let number = if here { p.label } else { p.label_tertiary };
                 Text(format!("{}", index + 1), Modifier::empty().width(34.0), code(number, size::CAPTION));
-                Text(shown.clone(), Modifier::empty(), code(ink, size::BODY));
+                CursorText(shown.clone(), selected.clone(), cursor, false, Modifier::empty(), code(ink, size::BODY));
             });
         },
     );
@@ -414,7 +418,7 @@ pub struct ChatState {
     pub tools_enabled: bool,
     pub loop_label: &'static str,
     pub sys: SystemSummary,
-    pub typing: bool,
+    pub cursor: Option<TextEdit>,
 }
 
 /// Prompts for an empty chat.
@@ -559,7 +563,7 @@ fn composer(state: &Rc<ChatState>, shared: &Shared) {
         move || {
             let focus = type_into(&sh, InputTarget::ChatDraft);
             let field = Modifier::empty().weight(1.0);
-            TextArea("chat:draft".into(), st.draft.clone(), "Message".into(), st.typing, field, focus);
+            TextArea("chat:draft".into(), st.draft.clone(), "Message".into(), st.cursor, field, focus);
             if st.phase == SessionPhase::Idle {
                 let ready = !st.draft.trim().is_empty();
                 let send = act(&sh, UiAction::SendPrompt(st.draft.clone()));

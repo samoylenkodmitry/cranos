@@ -5,6 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+# Keep the EFI and offline app builds on the same compiler across PR and main runs.
+# The host tests still exercise the latest nightly.
+env:
+  CRANOS_BUILD_TOOLCHAIN: nightly-2026-12-23
 # Replace an obsolete PR run. Each push to main keeps its own verification.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -18,30 +22,31 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - run: rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src
       - name: Build user applications from a verified snapshot with an empty Cargo cache
         run: |
           set -euo pipefail
           store="$RUNNER_TEMP/source-store"
           python3 -B scripts/test_freeze_build.py
-          pin=$(python3 -B scripts/pack_source_store.py "$store")
-          cargo +nightly run --locked -p cranos-runtime --example unpack_source_store -- \
+          pin=$(python3 -B scripts/pack_source_store.py "$store" --toolchain "$CRANOS_BUILD_TOOLCHAIN")
+          cargo "+$CRANOS_BUILD_TOOLCHAIN" run --locked -p cranos-runtime --example unpack_source_store -- \
             "$store" "$pin" "$store/tree"
           # Exercise the real Cargo unit graph with a fixture compiler identity.
           for mode in eager scoped; do
             flags=()
             if [[ "$mode" == scoped ]]; then flags+=(--scoped); fi
             frozen=$(python3 -B scripts/freeze_build.py "$store/$mode.img" "${flags[@]}" \
+              --toolchain "$CRANOS_BUILD_TOOLCHAIN" \
               --extractor target/debug/examples/unpack_source_store --store "$store" \
               --snapshot "$pin" --compiler "$(printf '%064d' 1)" \
               --package cranos-boot-info --example sha256)
             CRANOS_TEST_VOLUME="$store/$mode.img" CRANOS_TEST_PIN="$frozen" CRANOS_TEST_MODE="$mode" \
-              cargo +nightly test --locked -p cranos-runtime --test frozen -- --ignored
+              cargo "+$CRANOS_BUILD_TOOLCHAIN" test --locked -p cranos-runtime --test frozen -- --ignored
           done
           cd "$store/tree/cranos"
           CARGO_HOME="$(mktemp -d)"
           export CARGO_HOME CARGO_NET_OFFLINE=true
-          cargo +nightly metadata --all-features --frozen --format-version 1 >/dev/null
+          cargo "+$CRANOS_BUILD_TOOLCHAIN" metadata --all-features --frozen --format-version 1 >/dev/null
           bash scripts/build_user.sh
           cmp Cargo.lock "$GITHUB_WORKSPACE/Cargo.lock"
       # Boot the release apps built from the verified tree with an empty Cargo home.
@@ -71,7 +76,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
+      - run: rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/check_kernel_atomics.py --self-test
       - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py

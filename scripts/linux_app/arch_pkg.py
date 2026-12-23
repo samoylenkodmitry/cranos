@@ -897,8 +897,7 @@ def build_container(args) -> tuple[Path, str]:
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
         temp = Path(temporary)
         tree = temp / "tree"
-        extra_libs = (sysroot / "usr/lib",) if sysroot != Path("/") else ()
-        img = linux_build.Image(tree, prebuilt_dir=prebuilt_dir, extra_lib_dirs=extra_libs)
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt_dir, sysroot=sysroot)
         img.base(temp)
         if args.venus:
             img.gpu_graphics(temp)

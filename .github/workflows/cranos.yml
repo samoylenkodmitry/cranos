@@ -289,6 +289,8 @@ jobs:
           python3 scripts/test_guest_volume.py
           python3 scripts/linux_app/test_steam_client.py
           python3 scripts/linux_app/test_launch.py
+          # A test runs the dynamic loader in a package root of its own.
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 scripts/linux_app/test_arch_pkg.py
           python3 scripts/linux_app/test_image_packages.py
           python3 scripts/linux_app/test_pkgbuilder.py

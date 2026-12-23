@@ -3,6 +3,23 @@
 //! Shared between bare-metal `cranos-kernel::power` and host-side tests so idle desktop silence,
 //! light apps, sustained GPU/VR workloads, and bare-metal LLM inference follow one verified policy.
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Clevo NH5xAx EC81 RAM mailbox offsets (ACPI `ssdt4.dsl` `OperationRegion EC81`).
+pub const CLEVO_EC_FCMD: u8 = 0xF8;
+pub const CLEVO_EC_FDAT: u8 = 0xF9;
+pub const CLEVO_EC_FBUF: u8 = 0xFA;
+pub const CLEVO_EC_CMD_SET_FAN: u8 = 0xC1;
+
+/// Bitmask covering all four Clevo EC fan channels (`ch 1..=4`, bits `0..=3`).
+pub const CLEVO_ALL_CHANNELS_MASK: u8 = 0x0F;
+
+/// Hardware I/O interface for Clevo EC RAM fan-duty writes and automatic-control restoration.
+pub trait ClevoEcIo {
+    fn write_ram(&mut self, offset: u8, val: u8) -> bool;
+    fn delay_us(&mut self, us: u64);
+}
+
 /// Hold duration after sustained CPU or GPU workload activity before dropping back to silent idle.
 pub const ACTIVE_HOLD_NS: u64 = 1_500_000_000;
 
@@ -214,4 +231,128 @@ pub const fn select_fan_curves(
             }
         }
     }
+}
+
+/// Decision for handling a CPU temperature sample inside `power::tick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuTempStep {
+    /// Live temperature reading (`> 0` °C) ready for smoothing, P-states, and fan curves.
+    Valid(u8),
+    /// A CPU temperature sensor is expected on a laptop with EC fan control, but returned no
+    /// valid reading: fail closed to firmware automatic fan control and skip manual EC writes.
+    FailClosedToFirmware,
+    /// Platform has no mandatory sensor+EC pairing; continue with the previously cached reading.
+    UseCached(u8),
+}
+
+/// Evaluates whether a CPU temperature poll can drive manual fan/P-state policy or must fail
+/// closed to firmware automatic fan control.
+#[inline]
+pub const fn evaluate_cpu_temp_sample(
+    has_cpu_sensor: bool,
+    has_ec: bool,
+    sample: Option<u8>,
+    cached_c: u8,
+) -> CpuTempStep {
+    match sample {
+        Some(t) if t > 0 => CpuTempStep::Valid(t),
+        _ if has_cpu_sensor && has_ec => CpuTempStep::FailClosedToFirmware,
+        _ => CpuTempStep::UseCached(cached_c),
+    }
+}
+
+/// Returns `true` when the EC GPU temperature sensor should be polled now.
+/// A zero `last_poll_ns` means no poll has occurred yet since boot, so early ticks (< 2 s uptime)
+/// still read the GPU sensor immediately.
+#[inline]
+pub const fn should_poll_gpu_temp(now_ns: u64, last_poll_ns: u64, interval_ns: u64) -> bool {
+    last_poll_ns == 0 || now_ns.saturating_sub(last_poll_ns) >= interval_ns
+}
+
+/// Chooses the fan duty before emergency clamps are applied.
+/// On the first post-boot EC write (`last_written == 0`), jumps straight to `initial_duty` instead
+/// of slewing upward from zero duty.
+#[inline]
+pub const fn select_fan_duty_step(
+    last_written: u8,
+    initial_duty: u8,
+    slewed_duty: u8,
+    manual_duty: u8,
+) -> u8 {
+    if manual_duty > 0 {
+        manual_duty
+    } else if last_written == 0 {
+        initial_duty
+    } else {
+        slewed_duty
+    }
+}
+
+/// Returns `true` when P-state/CPB MSRs must be pushed to all online primary cores.
+#[inline]
+pub const fn should_reconcile_pstate(
+    prev_pstate: u8,
+    prev_boost: bool,
+    want_pstate: u8,
+    want_boost: bool,
+    force: bool,
+) -> bool {
+    force || prev_pstate != want_pstate || prev_boost != want_boost
+}
+
+/// Programs manual fan duties across Clevo EC channels 1..=4, recording each channel's bit in
+/// `manual_mask` before issuing `SET_FAN` so partial writes or ambiguous command timeouts always
+/// leave restoration armed for every channel that could have left firmware automatic control.
+pub fn clevo_write_fan_duties_with(
+    manual_mask: &AtomicU8,
+    cpu_duty: u8,
+    gpu_duty: u8,
+    io: &mut impl ClevoEcIo,
+) -> bool {
+    let duties = [
+        (1u8, cpu_duty),
+        (2u8, gpu_duty),
+        (3u8, gpu_duty),
+        (4u8, gpu_duty),
+    ];
+    for (ch, duty) in duties {
+        let bit = 1u8 << (ch - 1);
+        if !io.write_ram(CLEVO_EC_FDAT, ch) || !io.write_ram(CLEVO_EC_FBUF, duty) {
+            return false;
+        }
+        manual_mask.fetch_or(bit, Ordering::AcqRel);
+        if !io.write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN) {
+            return false;
+        }
+        io.delay_us(200);
+    }
+    true
+}
+
+/// Restores every Clevo EC fan channel marked in `manual_mask` back to firmware automatic control
+/// (`FDAT = 0xFF, FBUF = ch, FCMD = SET_FAN`). Clears a channel's bit only after all three EC RAM
+/// writes succeed, so incomplete restores stay armed and retry on subsequent calls until every
+/// channel has returned to automatic control.
+pub fn clevo_restore_auto_fans_with(manual_mask: &AtomicU8, io: &mut impl ClevoEcIo) -> bool {
+    let pending = manual_mask.load(Ordering::Acquire) & CLEVO_ALL_CHANNELS_MASK;
+    if pending == 0 {
+        return true;
+    }
+    let mut all_ok = true;
+    for ch in 1..=4u8 {
+        let bit = 1u8 << (ch - 1);
+        if (pending & bit) == 0 {
+            continue;
+        }
+        let ok = io.write_ram(CLEVO_EC_FDAT, 0xFF)
+            && io.write_ram(CLEVO_EC_FBUF, ch)
+            && io.write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN);
+        if ok {
+            manual_mask.fetch_and(!bit, Ordering::AcqRel);
+        } else {
+            all_ok = false;
+        }
+        io.delay_us(200);
+    }
+    all_ok
 }

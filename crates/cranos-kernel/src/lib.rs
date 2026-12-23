@@ -1919,6 +1919,7 @@ fn run_external_app(
                 ExternalHost::Gpu(_) => hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, false),
             }
         }
+        power::tick(false);
         if !input::has_pending() {
             core::hint::spin_loop();
         }

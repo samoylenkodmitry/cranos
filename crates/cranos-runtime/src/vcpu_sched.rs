@@ -155,6 +155,7 @@ pub struct PoolScheduler {
     passed_over: Option<VcpuKey>,
     /// No halted vCPU has an earlier deadline. A wakeup can leave the value too early.
     next_deadline: Option<u64>,
+    dedicated_demand: usize,
     max_asid: u32,
     next_asid: u32,
     asid_epoch: u64,
@@ -179,6 +180,7 @@ impl PoolScheduler {
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             passed_over: None,
             next_deadline: None,
+            dedicated_demand: 0,
             max_asid,
             next_asid: if max_asid >= 2 { 2 } else { 1 },
             asid_epoch: 1,
@@ -236,21 +238,23 @@ impl PoolScheduler {
         }
     }
 
-    /// Requests up to `count` highest-index non-draining workers to exit gracefully and
-    /// returns `(ap_idx, apic_id)` pairs to IPI immediately.
+    /// Requests up to `count` non-draining workers to exit gracefully (preferring idle workers
+    /// over ones currently executing a vCPU slice) and returns `(ap_idx, apic_id)` pairs to IPI.
     pub fn request_drain_workers(&mut self, count: usize) -> Vec<(usize, u32)> {
         let mut out = Vec::new();
         if count == 0 {
             return out;
         }
-        for idx in (0..MAX_POOL_APS).rev() {
-            if out.len() >= count {
-                break;
-            }
-            let w = &mut self.workers[idx];
-            if w.active && !w.draining {
-                w.draining = true;
-                out.push((idx, w.apic_id));
+        for idle_only in [true, false] {
+            for idx in (0..MAX_POOL_APS).rev() {
+                if out.len() >= count {
+                    return out;
+                }
+                let w = &mut self.workers[idx];
+                if w.active && !w.draining && (!idle_only || w.current.is_none()) {
+                    w.draining = true;
+                    out.push((idx, w.apic_id));
+                }
             }
         }
         out
@@ -259,6 +263,45 @@ impl PoolScheduler {
     /// Number of currently active (non-draining) pool AP workers.
     pub fn active_worker_count(&self) -> usize {
         self.workers.iter().filter(|w| w.active && !w.draining).count()
+    }
+
+    /// Reserves `count` APs for an in-flight dedicated reclamation so normal pool growth cannot
+    /// steal newly drained workers before the claimant allocates them.
+    pub fn reserve_dedicated_demand(&mut self, count: usize) {
+        self.dedicated_demand = self.dedicated_demand.saturating_add(count);
+    }
+
+    /// Releases `count` APs from the in-flight dedicated reclamation reservation.
+    pub fn release_dedicated_demand(&mut self, count: usize) {
+        self.dedicated_demand = self.dedicated_demand.saturating_sub(count);
+    }
+
+    /// Number of APs currently reserved for in-flight dedicated reclamations.
+    pub fn pending_dedicated_demand(&self) -> usize {
+        self.dedicated_demand
+    }
+
+    /// Computes how many additional pool workers to request to drain so total pending dedicated
+    /// demand (`dedicated_demand`) can be met alongside `avail_aps` already free APs, accounting
+    /// for workers already draining and keeping at least one worker while any pooled VM is active.
+    pub fn additional_drain_for_dedicated(&self, avail_aps: usize) -> usize {
+        let shortfall = self.dedicated_demand.saturating_sub(avail_aps);
+        let active = self.active_worker_count();
+        let already_draining = self.total_worker_count().saturating_sub(active);
+        let additional = shortfall.saturating_sub(already_draining);
+        let min_keep = usize::from(self.active_vm_count() > 0);
+        additional.min(active.saturating_sub(min_keep))
+    }
+
+    /// Computes how many new pool workers may be spawned right now given `desired_vcpus` and
+    /// `avail_aps`, withholding any APs currently reserved for pending dedicated reclamations.
+    pub fn pool_grow_count(&self, desired_vcpus: usize, avail_aps: usize) -> usize {
+        let current_workers = self.active_worker_count();
+        let pool_avail = avail_aps.saturating_sub(self.dedicated_demand);
+        let want_total = desired_vcpus
+            .min(current_workers.saturating_add(pool_avail))
+            .min(MAX_POOL_APS);
+        want_total.saturating_sub(current_workers)
     }
 
     /// Total physical worker slots currently occupied (including draining ones).

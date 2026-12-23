@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
@@ -26,7 +27,7 @@ use cranos_runtime::vfs_bridge::{
 use crate::sync::SpinMutex;
 
 mod rpc;
-use rpc::{RpcMailbox, VfsMessage};
+use rpc::RpcMailbox;
 
 /// `storage-service` handshake registering mounted `(vol_name, rw)` partitions.
 pub(crate) const HC_STORAGE_SVC_HELLO: u64 = 0xC4A0_0015;
@@ -191,7 +192,7 @@ impl StoragePartBlkChannel {
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();
 
-static RPC_CALLER_LOCK: SpinMutex<()> = SpinMutex::new(());
+static RPC_BROKER: SpinMutex<StorageRpcBroker> = SpinMutex::new(StorageRpcBroker::new());
 static RPC: RpcMailbox = RpcMailbox::new();
 
 fn wake_service_vcpu0() {
@@ -433,8 +434,10 @@ pub(crate) fn note_page_fault(fault: PageFault) {
 /// Ends the open request when the storage guest stops. `tools::poll_guest` then finishes the
 /// session, because it polls each guest that is not ready.
 pub(crate) fn service_stopped() {
+    let generation = ACTIVE_GEN.load(Ordering::Acquire);
     SERVICE_READY.store(false, Ordering::Release);
-    RPC.abort(ACTIVE_GEN.load(Ordering::Acquire));
+    RPC.abort(generation);
+    RPC_BROKER.lock().abort_generation(generation);
 }
 
 /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
@@ -459,9 +462,20 @@ pub(crate) fn handle_send(reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool 
     accepted
 }
 
-/// Executes one host-validated `VFS2` POSIX RPC on `storage-service`, pumping
-/// [`STORAGE_PART_BLK_CHANNEL`] on BSP while waiting so cache-miss disk I/O never deadlocks.
-pub fn execute_vfs2_rpc(
+const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
+
+fn pump_rpc_broker() {
+    while STORAGE_PART_BLK_CHANNEL.service_once() {}
+    let need_wake = RPC_BROKER.lock().advance(crate::cpu::now_nanos(), &RPC);
+    if need_wake {
+        wake_service_vcpu0();
+    }
+}
+
+/// Enqueues one host-validated `VFS2` POSIX RPC on the single-owner storage broker without blocking
+/// BSP or holding any spinlock across yields.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_vfs2_rpc(
     vol_name: &str,
     require_rw: bool,
     op: u16,
@@ -470,8 +484,7 @@ pub fn execute_vfs2_rpc(
     aux0: u32,
     aux1: u32,
     payload: Vec<u8>,
-) -> Result<VfsMessage, i16> {
-    let _serial = RPC_CALLER_LOCK.lock();
+) -> Result<RpcTicket, i16> {
     let generation = if op == OP_SYNC_UNMOUNT {
         if !SERVICE_READY.load(Ordering::Acquire) {
             return Err(STATUS_EIO);
@@ -494,17 +507,96 @@ pub fn execute_vfs2_rpc(
         aux1,
         payload,
     };
-    RPC.submit(generation, op, request)?;
-    wake_service_vcpu0();
+    let now = crate::cpu::now_nanos();
+    let deadline_ns = now.saturating_add(VFS2_RPC_TIMEOUT_NS);
+    let (ticket, need_wake) = {
+        let mut broker = RPC_BROKER.lock();
+        let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
+        let wake = broker.advance(now, &RPC);
+        (ticket, wake)
+    };
+    if need_wake {
+        wake_service_vcpu0();
+    }
+    Ok(ticket)
+}
 
-    let deadline_ns = crate::cpu::now_nanos().saturating_add(15_000_000_000);
-    let mut last_power_ns = crate::cpu::now_nanos();
+/// Pumps `STORAGE_PART_BLK_CHANNEL` and advances the single-owner broker, returning `Some(result)`
+/// once `ticket` resolves.
+pub fn poll_vfs2_rpc(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
+    pump_rpc_broker();
+    RPC_BROKER.lock().take_completed(ticket)
+}
+
+/// Cancels a pending or completed non-blocking storage RPC ticket without corrupting the mailbox.
+pub fn cancel_vfs2_rpc(ticket: RpcTicket) {
+    RPC_BROKER.lock().cancel(ticket);
+}
+
+struct PendingRpcTicket {
+    ticket: RpcTicket,
+    completed: bool,
+}
+
+impl Drop for PendingRpcTicket {
+    fn drop(&mut self) {
+        if !self.completed {
+            cancel_vfs2_rpc(self.ticket);
+        }
+    }
+}
+
+/// Asynchronous version of [`execute_vfs2_rpc`] that yields on BSP between polls so concurrent
+/// pooled guests and desktop ticks continue making progress on small core counts.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_vfs2_rpc_async(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    arg0: u64,
+    arg1: u32,
+    aux0: u32,
+    aux1: u32,
+    payload: Vec<u8>,
+) -> Result<VfsMessage, i16> {
+    let mut guard = PendingRpcTicket {
+        ticket: submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?,
+        completed: false,
+    };
     loop {
-        while STORAGE_PART_BLK_CHANNEL.service_once() {}
-        let now = crate::cpu::now_nanos();
-        if let Some(result) = RPC.poll(generation, now >= deadline_ns) {
+        if let Some(result) = poll_vfs2_rpc(guard.ticket) {
+            guard.completed = true;
             return result;
         }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Executes one host-validated `VFS2` POSIX RPC on `storage-service`, pumping
+/// [`STORAGE_PART_BLK_CHANNEL`] and the single-owner broker on BSP while waiting so neither
+/// cache-miss disk I/O nor concurrent non-blocking pooled callers can deadlock.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_vfs2_rpc(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    arg0: u64,
+    arg1: u32,
+    aux0: u32,
+    aux1: u32,
+    payload: Vec<u8>,
+) -> Result<VfsMessage, i16> {
+    let mut guard = PendingRpcTicket {
+        ticket: submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?,
+        completed: false,
+    };
+    let mut last_power_ns = crate::cpu::now_nanos();
+    loop {
+        if let Some(result) = poll_vfs2_rpc(guard.ticket) {
+            guard.completed = true;
+            return result;
+        }
+        let now = crate::cpu::now_nanos();
         if now.saturating_sub(last_power_ns) >= 250_000_000 {
             let _ = crate::power::tick(true);
             last_power_ns = now;
@@ -619,8 +711,8 @@ pub async fn ensure_service_ready() -> Result<(), String> {
 }
 
 /// Recursively creates every directory component in `service_path` (e.g. `/vol0/cranos/homes/chrome`)
-/// on a writable partition mounted inside `storage-service`.
-pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> {
+/// on a writable partition mounted inside `storage-service`, yielding on BSP while waiting.
+pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> {
     let trimmed = service_path.trim_end_matches('/');
     let mut parts = trimmed.split('/').filter(|s| !s.is_empty());
     let Some(vol_seg) = parts.next() else {
@@ -630,7 +722,7 @@ pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> 
     for seg in parts {
         cur.push('/');
         cur.push_str(seg);
-        let rep = execute_vfs2_rpc(
+        let rep = execute_vfs2_rpc_async(
             vol_name,
             true,
             OP_MKDIR,
@@ -640,6 +732,7 @@ pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> 
             0,
             cur.as_bytes().to_vec(),
         )
+        .await
         .map_err(|st| format!("mkdir '{cur}' failed (status {st})"))?;
         if rep.status != STATUS_OK && rep.status != STATUS_EEXIST {
             return Err(format!("mkdir '{cur}' failed (status {})", rep.status));

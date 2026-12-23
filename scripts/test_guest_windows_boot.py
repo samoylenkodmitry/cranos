@@ -630,8 +630,9 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run(doc, programs, exercise, **machine):
+    """Boot CranOS with `programs`, a list of the mode of the test client and its label."""
+    parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     args = parser.parse_args()
@@ -646,9 +647,9 @@ def main():
                         HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                        check=True)
         starts = {}
-        for name, arguments in (("twins", ""), ("own", "own"), ("slow", "slow")):
+        for name, _ in programs:
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(START.replace("{arguments}", arguments))
+            script.write_text(START.replace("{arguments}", name))
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         add_files(image, {
@@ -657,13 +658,17 @@ def main():
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
-        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n")
+        cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
-        probe(tmp, esp, model_disk=disk,
+        probe(tmp, esp, model_disk=disk, **machine,
               exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log",
                                              args.capture))
+
+
+def main():
+    run(__doc__, [("twins", "Twins"), ("own", "Own title bar"), ("slow", "Slow program")], exercise)
 
 
 if __name__ == "__main__":

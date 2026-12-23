@@ -15,12 +15,13 @@ use cranos_runtime::focus_contract::{
     purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
+use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
 use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
+use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
@@ -533,6 +534,22 @@ struct Window {
     /// Requests of the programs for the dock or for a new size, the newest last.
     pending_v2_state: Vec<MetaResultV2>,
     v2_keys: GuestKeyboard,
+    /// The last poll of the display program in the guest, or the start.
+    alive_ns: u64,
+    asks: Asks,
+    /// The display program ends at its next poll.
+    ending: bool,
+}
+
+/// The way of a close request to the windows of a guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// The display program knows no close request.
+    Nothing,
+    /// The display program sends each window on its own.
+    EachWindow,
+    /// One picture has all windows. The display program counts them and passes the request on.
+    AllAtOnce { windows: u32 },
 }
 
 #[derive(Clone)]
@@ -701,6 +718,8 @@ pub const SURFACE_META_CSD: u64 = 1 << 0;
 pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
 /// The guest knows the event `KEYBOARD`. It sends this at its start and after its saved memory returns.
 pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
+/// The guest knows the event `CLOSE`. The number of its windows is exact, also zero.
+pub const SURFACE_META_ASKS: u64 = 1 << 3;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -824,6 +843,11 @@ pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     let mut slot = windows();
     let w = slot.find(id)?;
+    w.alive_ns = cpu::now_nanos();
+    w.asks = Asks::EachWindow;
+    if w.ending && !w.v2.has_pending_events() {
+        return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
+    }
     Some(w.v2.poll_event())
 }
 
@@ -2512,6 +2536,9 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
                 w.show_layouts(cpu::now_nanos());
             }
         }
+        if (flags & SURFACE_META_ASKS) != 0 {
+            w.asks = Asks::AllAtOnce { windows: active_windows };
+        }
     }
 }
 
@@ -2569,6 +2596,90 @@ pub fn focused_container_info() -> Option<FocusedContainerInfo> {
     })
 }
 
+impl Window {
+    fn label(&self, catalog: &[linux_app::Entry]) -> String {
+        self.shared_title
+            .clone()
+            .or_else(|| self.app.and_then(|idx| catalog.get(idx)).map(|e| e.label.clone()))
+            .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
+    }
+
+    /// The windows that take a request. A popup closes with its window.
+    fn asked_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ {
+        self.v2
+            .windows()
+            .iter()
+            .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+            .map(|w| w.host_id)
+    }
+}
+
+/// A guest with a window or with a place for one.
+pub struct Running {
+    pub id: Binding,
+    pub name: String,
+    /// An installed program. Otherwise the output of a build.
+    pub app: bool,
+    /// See [`ask_to_close`].
+    pub asks_windows: bool,
+    pub open: bool,
+    pub alive_ns: u64,
+}
+
+/// Lists the guests that run programs. The Windows guest and a remote desktop are no part of it.
+pub fn running() -> Vec<Running> {
+    let slot = windows();
+    let cat = catalog();
+    slot.items
+        .iter()
+        .filter(|w| w.channel.id.instance != 0 && !w.fixed_mode)
+        .map(|w| Running {
+            id: w.channel.id,
+            name: w.label(&cat),
+            app: w.is_app_window(),
+            asks_windows: w.asks != Asks::Nothing,
+            open: match w.asks {
+                Asks::Nothing => w.channel.frames > 0,
+                Asks::EachWindow => w.asked_windows().next().is_some(),
+                Asks::AllAtOnce { windows } => windows > 0,
+            },
+            alive_ns: w.alive_ns,
+        })
+        .collect()
+}
+
+/// Asks each window of a guest to close. The program can show a question and stay.
+pub fn ask_to_close(id: Binding) {
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return };
+    if let Asks::AllAtOnce { .. } = w.asks {
+        w.channel.push(id, CLOSE, 0, 0, cpu::now_nanos());
+    }
+    let ids: Vec<HostWindowId> = w.asked_windows().collect();
+    for host_id in ids {
+        w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
+    }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+}
+
+/// The display program of the guest ends at its next poll. The guest then ends its programs and saves.
+/// Returns false for a guest without such a display program.
+pub fn end_display(id: Binding) -> bool {
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return false };
+    match w.asks {
+        Asks::Nothing => return false,
+        Asks::EachWindow => w.ending = true,
+        Asks::AllAtOnce { .. } => {
+            w.channel.push(id, CLOSE, 1, 0, cpu::now_nanos());
+        }
+    }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    true
+}
+
 /// Lists all currently active running container sessions `(surface_id, label, is_foreground)`.
 pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
     let slot = windows();
@@ -2577,14 +2688,7 @@ pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
     slot.items
         .iter()
         .enumerate()
-        .map(|(i, w)| {
-            let lbl = w
-                .shared_title
-                .clone()
-                .or_else(|| w.app.and_then(|idx| cat.get(idx)).map(|e| e.label.clone()))
-                .unwrap_or_else(|| format!("Container #{}", w.channel.id.surface));
-            (w.channel.id.surface, lbl, !slot.menu && i == last_idx)
-        })
+        .map(|(i, w)| (w.channel.id.surface, w.label(&cat), !slot.menu && i == last_idx))
         .collect()
 }
 
@@ -3039,6 +3143,9 @@ impl Lease {
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
+            alive_ns: cpu::now_nanos(),
+            asks: Asks::Nothing,
+            ending: false,
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -3099,46 +3206,44 @@ pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
-static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(u64, u64, bool, u64)>> =
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, bool, CloseWait)>> =
     crate::sync::SpinMutex::new(Vec::new());
 
 /// The supervisor of a group gives its applications 5 seconds to end.
 const GROUP_CLOSE_NS: u64 = 10_000_000_000;
 
-fn close_after(id: Binding, app: bool, wait_ns: u64) {
-    let deadline = crate::cpu::now_nanos().saturating_add(wait_ns);
+fn close_after(id: Binding, app: bool, wait: CloseWait) {
     let mut q = PENDING_CLOSES.lock();
-    if !q.iter().any(|e| e.0 == id.surface) {
-        q.push((id.surface, id.instance, app, deadline));
+    if !q.iter().any(|entry| entry.0 == id) {
+        q.push((id, app, wait));
     }
 }
 
-/// Force-closes any guest that did not end by its deadline: an app without its
-/// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
+/// Works on the windows that a person closed. See [`cranos_runtime::close_wait`].
 pub fn poll_pending_closes(now_ns: u64) {
     let cannot_save = crate::home_mark::poll(now_ns);
-    let mut expired = Vec::new();
-    {
-        let mut q = PENDING_CLOSES.lock();
-        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
-            entry.3 = now_ns;
+    let mut steps = Vec::new();
+    PENDING_CLOSES.lock().retain_mut(|(id, app, wait)| {
+        let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else { return false };
+        if cannot_save.contains(&id.surface) {
+            wait.cannot_save(now_ns);
         }
-        let mut i = 0;
-        while i < q.len() {
-            let (surface, instance, app, deadline) = q[i];
-            let still_alive = windows().items.iter().any(|w| w.channel.id.surface == surface);
-            if !still_alive {
-                q.swap_remove(i);
-            } else if now_ns >= deadline {
-                q.swap_remove(i);
-                expired.push((instance, app));
-            } else {
-                i += 1;
+        let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
+        if step != Step::Wait {
+            steps.push((*id, *app, step, label));
+        }
+        step != Step::Force
+    });
+    for (id, app, step, label) in steps {
+        crate::kprintln!("[close] {label}: {step:?}");
+        match step {
+            Step::TellSlow => {
+                crate::zygote_bridge::set_notice(alloc::format!("{label} still saves its files."));
             }
+            Step::End if end_display(id) => {}
+            Step::End | Step::Force => crate::tools::close_guest(id.instance, app),
+            Step::Wait => {}
         }
-    }
-    for (instance, app) in expired {
-        crate::tools::close_guest(instance, app);
     }
 }
 
@@ -3149,16 +3254,17 @@ pub fn close(surface: u64) {
         .find(|w| w.channel.id.surface == surface)
         .map(|w| (w.channel.id, w.is_app_window(), w.channel.frames));
     if let Some((id, app, frames)) = target {
+        let now = crate::cpu::now_nanos();
         if id.instance == 0 {
             crate::remote_window::close_active(true);
         } else if crate::zygote_bridge::request_shutdown(id) {
-            close_after(id, app, GROUP_CLOSE_NS);
+            close_after(id, app, CloseWait::end(now, GROUP_CLOSE_NS));
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
             && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
+            close_after(id, app, CloseWait::save(now, crate::home_mark::wait_ns()));
         } else {
             crate::tools::close_guest(id.instance, app);
         }
@@ -3178,7 +3284,7 @@ pub fn close_binding(binding: Binding) -> bool {
     if binding.instance == 0 {
         crate::remote_window::close_active(true);
     } else if crate::zygote_bridge::request_shutdown(binding) {
-        close_after(binding, app, GROUP_CLOSE_NS);
+        close_after(binding, app, CloseWait::end(crate::cpu::now_nanos(), GROUP_CLOSE_NS));
     } else {
         crate::tools::close_guest(binding.instance, app);
     }
@@ -3272,6 +3378,11 @@ pub fn poll(id: Binding) -> Option<u64> {
     let mut slot = windows();
     let w = slot.find(id)?;
     let now = cpu::now_nanos();
+    w.alive_ns = now;
+    // A program can bring its own display program. The one of the session ends too.
+    if w.ending && w.channel.queued() == 0 {
+        w.channel.push(id, CLOSE, 1, 0, now);
+    }
     let ev = w.channel.poll(id, now);
     // Polling an empty input queue only means the bridge is idle. Give
     // the X server and client time to handle a delivered event on this

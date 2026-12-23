@@ -14,7 +14,10 @@
  * needs 700 ms for each answer to the desktop. The title shows the same numbers.
  *
  * With the argument "typing" the program opens one window and shows the typed text in its title and
- * on its output. A shortcut looks like ^c and a dead key like [dead_acute]. Escape clears the text. */
+ * on its output. A shortcut looks like ^c and a dead key like [dead_acute]. Escape clears the text.
+ *
+ * With the argument "keep" this window stays open after a close request, like a program that asks
+ * about unsaved work. Only the key Q ends it. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -53,7 +56,7 @@ static struct xdg_wm_dialog_v1 *dialogs;
 static struct twin twins[TWINS] = {
     {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
-static int own_bar, slow, pointer_x, pointer_y;
+static int own_bar, slow, keep, pointer_x, pointer_y;
 static struct xkb_context *typing;
 static struct xkb_state *letters;
 static char text[80];
@@ -69,7 +72,7 @@ static void show_counts(struct twin *t) {
     char title[96];
     if (typing)
         snprintf(title, sizeof title, "Typed %s", text);
-    else if (own_bar || slow)
+    else if (own_bar || slow || keep)
         snprintf(title, sizeof title, "Own keys %d active %d maximized %d size %dx%d%s", t->keys,
                  t->active, t->maximized, t->width, t->height, t->fullscreen ? " full" : "");
     else
@@ -141,9 +144,7 @@ static void top_configure(void *data, struct xdg_toplevel *top, int32_t w, int32
         t->fullscreen |= *state == XDG_TOPLEVEL_STATE_FULLSCREEN;
     }
 }
-static void top_close(void *data, struct xdg_toplevel *top) {
-    struct twin *t = data;
-    (void)top;
+static void end_window(struct twin *t) {
     if (keyboard_twin == t)
         keyboard_twin = NULL;
     if (pointer_twin == t)
@@ -156,6 +157,11 @@ static void top_close(void *data, struct xdg_toplevel *top) {
     xdg_surface_destroy(t->xdg);
     wl_surface_destroy(t->surface);
     memset(t, 0, sizeof *t);
+}
+static void top_close(void *data, struct xdg_toplevel *top) {
+    (void)top;
+    if (!keep)
+        end_window(data);
 }
 static const struct xdg_toplevel_listener top_listener = {
     .configure = top_configure, .close = top_close};
@@ -257,7 +263,7 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
         return;
     }
     if (code == KEY_Q) {
-        top_close(keyboard_twin, keyboard_twin->toplevel);
+        end_window(keyboard_twin);
         return;
     }
     if (own_bar && code == KEY_D && !twins[1].surface) {
@@ -382,6 +388,7 @@ int main(int argc, char **argv) {
     own_bar = argc > 1 && !strcmp(argv[1], "own");
     slow = argc > 1 && !strcmp(argv[1], "slow");
     typing = argc > 1 && !strcmp(argv[1], "typing") ? xkb_context_new(XKB_CONTEXT_NO_FLAGS) : NULL;
+    keep = argc > 1 && !strcmp(argv[1], "keep");
     if (!display)
         return 1;
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
@@ -391,7 +398,7 @@ int main(int argc, char **argv) {
     xdg_wm_base_add_listener(shell, &shell_listener, NULL);
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &keyboard_listener, NULL);
     wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
-    for (int i = 0; i < (own_bar || slow || typing ? 1 : TWINS); i++)
+    for (int i = 0; i < (own_bar || slow || typing || keep ? 1 : TWINS); i++)
         open_window(&twins[i], NULL);
     while (twins[0].surface || twins[1].surface || twins[2].surface)
         if (wl_display_dispatch(display) < 0)

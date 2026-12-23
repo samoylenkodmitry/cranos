@@ -46,14 +46,14 @@ unsafe fn inl(port: u16) -> u32 {
 }
 
 #[inline]
-unsafe fn outw(port: u16, val: u16) {
+pub(crate) unsafe fn outw(port: u16, val: u16) {
     unsafe {
         asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags))
     };
 }
 
 #[inline]
-unsafe fn inw(port: u16) -> u16 {
+pub(crate) unsafe fn inw(port: u16) -> u16 {
     let val: u16;
     unsafe {
         asm!("in ax, dx", in("dx") port, out("ax") val, options(nomem, nostack, preserves_flags))

@@ -2,7 +2,7 @@ use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, HEADER_BYTES, HostVfsTarget, MAX_VFS_BULK_PAYLOAD_BYTES,
     MountMode, OP_FALLOCATE, OP_READ, OP_READDIR, OP_RENAME, OP_STAT, OP_SYMLINK, OP_WRITE,
     STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
-    STATUS_OK, ScopedVfsTarget, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
+    STATUS_OK, ScopedVfsTarget, ServicePath, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
     VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply,
     map_guest_vfs_path, pack_readdir_page, parse_host_path, resolve_scoped_access,
     resolve_scoped_path, resolve_scoped_rename, sanitize_grant_display_name, unpack_readdir_page,
@@ -401,9 +401,8 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
     assert_eq!(
         resolve_scoped_rename("/home/a", "/home/b", false, false, &mounts, &[], Some(&dir_home)),
         Ok((
-            String::from("vol0"),
-            String::from("/cranos/homes/chrome/a"),
-            String::from("/cranos/homes/chrome/b"),
+            service_path("vol0", "/vol0/cranos/homes/chrome", "/a"),
+            service_path("vol0", "/vol0/cranos/homes/chrome", "/b"),
         ))
     );
     assert_eq!(
@@ -441,4 +440,69 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
         bsize: 4096,
     };
     assert_eq!(VfsStatFs::from_le_bytes(&st.to_le_bytes()), Some(st));
+}
+
+fn service_path(vol: &str, folder: &str, below: &str) -> ServicePath {
+    ServicePath { vol: vol.into(), path: format!("{folder}{below}"), base: folder.len() as u32 }
+}
+
+#[test]
+fn a_service_path_marks_the_part_that_the_guest_chose() {
+    let home = parse_host_path("vol0:/cranos/homes/shop").unwrap();
+    let mount = |alias: &str, host_path: &str, mode| ContainerMount {
+        alias: alias.into(),
+        host_path: host_path.into(),
+        mode,
+    };
+    let mounts = [
+        mount("games", "/ntfs2/games", MountMode::ReadWrite),
+        mount("disk", "vol0:/", MountMode::ReadWrite),
+        mount("docs", "/vol0/docs", MountMode::ReadOnly),
+    ];
+    let grants = [DynamicGrant {
+        id: 1,
+        display_name: "photos".into(),
+        target: parse_host_path("/vol0/home/me/photos").unwrap(),
+        is_dir: true,
+        writable: false,
+    }];
+    let access = |path: &str| {
+        resolve_scoped_access(path, true, true, &mounts, &grants, Some(&home)).unwrap()
+    };
+    for (guest, vol, folder, below) in [
+        ("/home", "vol0", "/vol0/cranos/homes/shop", ""),
+        ("/home/a/./b//c", "vol0", "/vol0/cranos/homes/shop", "/a/b/c"),
+        ("/mounts/games/x", "ntfs2", "/ntfs2/games", "/x"),
+        ("/mounts/disk/x/y", "vol0", "/vol0", "/x/y"),
+        ("/mounts/docs/x", "vol0", "/vol0/docs", "/x"),
+        ("/grants/1/photos", "vol0", "/vol0/home/me/photos", ""),
+        ("/grants/1/photos/2026/a.jpg", "vol0", "/vol0/home/me/photos", "/2026/a.jpg"),
+        ("/vol0/etc/fstab", "vol0", "/vol0", "/etc/fstab"),
+    ] {
+        assert_eq!(access(guest).service_path(), Some(service_path(vol, folder, below)), "{guest}");
+    }
+    assert_eq!(access("/mounts").service_path(), None);
+}
+
+#[test]
+fn a_guest_cannot_replace_its_granted_folder() {
+    let home = parse_host_path("vol0:/cranos/homes/shop").unwrap();
+    let mounts = [ContainerMount {
+        alias: "games".into(),
+        host_path: "/vol0/games".into(),
+        mode: MountMode::ReadWrite,
+    }];
+    let access =
+        |path: &str| resolve_scoped_access(path, false, true, &mounts, &[], Some(&home)).unwrap();
+    for folder in ["/home", "/home/", "/mounts/games"] {
+        assert!(access(folder).writable_path().is_ok(), "a guest can sync or date the folder");
+        assert_eq!(access(folder).entry_path(), Err(STATUS_EACCES), "{folder}");
+        let rename = |from: &str, to: &str| {
+            resolve_scoped_rename(from, to, false, true, &mounts, &[], Some(&home))
+        };
+        assert_eq!(rename(folder, "/home/x"), Err(STATUS_EACCES), "{folder}");
+        assert_eq!(rename("/home/x", folder), Err(STATUS_EACCES), "{folder}");
+        assert!(rename("/home/x", "/mounts/games/x").is_ok());
+    }
+    assert!(access("/home/x").entry_path().is_ok());
 }

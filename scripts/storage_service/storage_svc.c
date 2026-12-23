@@ -8,10 +8,13 @@
  * VFS2 POSIX RO+RW RPCs over a 1 MiB bulk shared buffer via HC_STORAGE_SVC_RECV
  * and HC_STORAGE_SVC_SEND.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +23,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
@@ -57,7 +61,13 @@
 #define FLAG_IS_SYMLINK (1U << 1)
 #define FLAG_WRITABLE   (1U << 2)
 
+#define GUEST_BASE_FEATURE "guest-base-v1"
+
 #define MAX_PARTS 16
+
+#ifndef STORAGE_ROOT
+#define STORAGE_ROOT "/srv/parts"
+#endif
 
 struct mounted_part {
     char vol[32];
@@ -172,16 +182,75 @@ static int build_local_path(const char *svc_path, size_t len, char *out, size_t 
             return -EACCES;
         }
     }
-    int n = snprintf(out, out_cap, "/srv/parts%.*s", (int)len, svc_path);
+    int n = snprintf(out, out_cap, STORAGE_ROOT "%.*s", (int)len, svc_path);
     if (n <= 0 || (size_t)n >= out_cap) return -ENAMETOOLONG;
     return 0;
 }
 
+/*
+ * The file of a request. `name` is relative to the open folder `dir`. A guest chooses the part of
+ * the path below its granted folder, and it can create links there. No request of a guest follows
+ * such a link, because the link can point out of the folder. The kernel of the guest resolves links
+ * with OP_READLINK in its own tree.
+ */
+struct place {
+    int dir;
+    int guest;
+    char *name;
+    char path[640];
+};
+
+static int open_beneath(int dir, const char *name, int flags, mode_t mode) {
+    struct open_how how = {
+        .flags = (uint64_t)(unsigned)(flags | O_CLOEXEC),
+        .mode = (flags & O_CREAT) ? mode : 0,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    return (int)syscall(SYS_openat2, dir, name, &how, sizeof(how));
+}
+
+/* `base` is the length of the granted folder in the path, or 0 for a request of the host. */
+static int find_place(const uint8_t *svc_path, size_t len, uint32_t base, struct place *p) {
+    p->dir = AT_FDCWD;
+    p->guest = 0;
+    p->name = p->path;
+    int rc = build_local_path((const char *)svc_path, len, p->path, sizeof(p->path));
+    if (rc < 0 || base == 0 || base == len) return rc;
+    if (base > len || svc_path[base] != '/') return -EINVAL;
+
+    char *below = p->path + strlen(STORAGE_ROOT) + base;
+    char *leaf = strrchr(below, '/');
+    if (leaf[1] == '\0') return -EINVAL;
+    *below++ = '\0';
+    p->dir = open(p->path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (p->dir >= 0 && leaf >= below) {
+        *leaf = '\0';
+        int folder = open_beneath(p->dir, below, O_PATH | O_DIRECTORY, 0);
+        int saved_err = errno;
+        close(p->dir);
+        errno = saved_err;
+        p->dir = folder;
+    }
+    if (p->dir < 0) return errno_to_status(errno);
+    p->guest = 1;
+    p->name = leaf + 1;
+    return 0;
+}
+
+static int open_place(const struct place *p, int flags, mode_t mode) {
+    if (p->guest) return open_beneath(p->dir, p->name, flags, mode);
+    return openat(p->dir, p->name, flags | O_CLOEXEC, mode);
+}
+
+static void leave_place(const struct place *p) {
+    if (p->guest) close(p->dir);
+}
+
 static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
-    mkdir("/srv/parts", 0755);
-    report[0] = '\0';
-    size_t rlen = 0;
+    mkdir(STORAGE_ROOT, 0755);
+    /* This line tells the kernel that requests of guests stay in their folder. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n", GUEST_BASE_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -217,7 +286,7 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         char dev_path[300];
         snprintf(dev_path, sizeof(dev_path), "/dev/%s", de->d_name);
         char mp[96];
-        snprintf(mp, sizeof(mp), "/srv/parts/%s", vol);
+        snprintf(mp, sizeof(mp), STORAGE_ROOT "/%s", vol);
         mkdir(mp, 0755);
 
         unsigned long mflags = MS_NOATIME | MS_NODEV | MS_NOSUID | (want_rw ? 0UL : MS_RDONLY);
@@ -294,50 +363,35 @@ static int compare_dirent_names(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
-static int handle_rpc(uint8_t *buf) {
-    uint16_t op = rd_u16(buf + 4);
+/* Handles every request that names one file. `len` is the length of the path in the payload. */
+static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t len) {
     uint64_t arg0 = rd_u64(buf + 8);
     uint32_t arg1 = rd_u32(buf + 16);
     uint32_t pay_len = rd_u32(buf + 20);
     uint32_t aux0 = rd_u32(buf + 24);
     uint8_t *pay = buf + VFS_HEADER_BYTES;
-
-    if (op == OP_SYNC_UNMOUNT) {
-        sync_and_unmount_all();
-        write_reply_hdr(buf, op, 0, 0, 0, 0, 0, 0);
-        return 1; /* request clean exit after sending reply */
-    }
-
-    char path1[640];
-    char path2[640];
+    int fd = -1;
+    int rc = -1;
 
     switch (op) {
     case OP_STAT: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
         struct stat st;
-        if (lstat(path1, &st) != 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        if (fstatat(p->dir, p->name, &st, AT_SYMLINK_NOFOLLOW) != 0) break;
         uint32_t flags = 0;
         if (S_ISDIR(st.st_mode)) flags |= FLAG_IS_DIR;
         if (S_ISLNK(st.st_mode)) flags |= FLAG_IS_SYMLINK;
         uint32_t mtime_u32 = (st.st_mtime > 0) ? (uint32_t)st.st_mtime : 0U;
         write_reply_hdr(buf, op, 0, (uint64_t)st.st_size, flags, 0, (uint32_t)st.st_mode, mtime_u32);
-        return 0;
+        return;
     }
     case OP_READDIR: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        DIR *d = opendir(path1);
-        if (!d) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        fd = open_place(p, O_RDONLY | O_DIRECTORY, 0);
+        if (fd < 0) break;
+        DIR *d = fdopendir(fd);
+        if (!d) break;
         size_t cap = 64, cnt = 0;
         char **names = malloc(cap * sizeof(char *));
-        if (!names) { closedir(d); write_reply_hdr(buf, op, -ENOMEM, 0, 0, 0, 0, 0); return 0; }
+        if (!names) { closedir(d); write_reply_hdr(buf, op, -ENOMEM, 0, 0, 0, 0, 0); return; }
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
@@ -350,7 +404,6 @@ static int handle_rpc(uint8_t *buf) {
             names[cnt] = strdup(de->d_name);
             if (names[cnt]) cnt++;
         }
-        closedir(d);
         qsort(names, cnt, sizeof(char *), compare_dirent_names);
 
         uint32_t limit = arg1;
@@ -366,12 +419,10 @@ static int handle_rpc(uint8_t *buf) {
                 next_cursor = (uint32_t)i;
                 break;
             }
-            char child[1024];
-            snprintf(child, sizeof(child), "%.*s/%.*s", 640, path1, 380, names[i]);
             struct stat st;
             uint8_t is_dir = 0;
             uint64_t sz = 0;
-            if (lstat(child, &st) == 0) {
+            if (fstatat(dirfd(d), names[i], &st, AT_SYMLINK_NOFOLLOW) == 0) {
                 is_dir = S_ISDIR(st.st_mode) ? 1U : 0U;
                 sz = (uint64_t)st.st_size;
             }
@@ -384,163 +435,87 @@ static int handle_rpc(uint8_t *buf) {
         }
         for (size_t i = 0; i < cnt; i++) free(names[i]);
         free(names);
+        closedir(d);
         write_reply_hdr(buf, op, 0, 0, next_cursor, out_off, 0, 0);
-        return 0;
+        return;
     }
     case OP_READ: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
         uint32_t want = arg1;
         if (want > VFS_MAX_PAYLOAD) want = VFS_MAX_PAYLOAD;
-        int fd = open(path1, O_RDONLY);
-        if (fd < 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        fd = open_place(p, O_RDONLY, 0);
+        if (fd < 0) break;
         ssize_t n = pread(fd, pay, want, (off_t)arg0);
-        int saved_err = errno;
+        if (n < 0) break;
         close(fd);
-        if (n < 0) {
-            write_reply_hdr(buf, op, errno_to_status(saved_err), 0, 0, 0, 0, 0);
-            return 0;
-        }
         write_reply_hdr(buf, op, 0, (uint64_t)n, 0, (uint32_t)n, 0, 0);
-        return 0;
+        return;
     }
     case OP_WRITE: {
-        if (aux0 == 0 || aux0 > pay_len) {
-            write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
-            return 0;
-        }
-        int rc = build_local_path((const char *)pay, aux0, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        int fd = open(path1, O_WRONLY);
-        if (fd < 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
-        size_t wlen = pay_len - aux0;
-        ssize_t n = pwrite(fd, pay + aux0, wlen, (off_t)arg0);
-        int saved_err = errno;
+        fd = open_place(p, O_WRONLY, 0);
+        if (fd < 0) break;
+        ssize_t n = pwrite(fd, pay + len, pay_len - len, (off_t)arg0);
+        if (n < 0) break;
         close(fd);
-        if (n < 0) {
-            write_reply_hdr(buf, op, errno_to_status(saved_err), 0, 0, 0, 0, 0);
-            return 0;
-        }
         write_reply_hdr(buf, op, 0, (uint64_t)n, 0, 0, 0, 0);
-        return 0;
+        return;
     }
     case OP_CREATE: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
         int oflags = O_CREAT | O_RDWR;
         if (aux0 & O_EXCL) oflags |= O_EXCL;
         if (aux0 & O_TRUNC) oflags |= O_TRUNC;
         mode_t mode = (mode_t)(arg1 ? (arg1 & 07777U) : 0644U);
-        int fd = open(path1, oflags, mode);
-        if (fd < 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        fd = open_place(p, oflags, mode);
+        if (fd < 0) break;
         struct stat st;
         int st_rc = fstat(fd, &st);
         close(fd);
         if (st_rc != 0) {
             write_reply_hdr(buf, op, 0, 0, FLAG_WRITABLE, 0, (uint32_t)(S_IFREG | mode), 0);
-            return 0;
+            return;
         }
         write_reply_hdr(buf, op, 0, (uint64_t)st.st_size, FLAG_WRITABLE, 0,
                         (uint32_t)st.st_mode, (uint32_t)st.st_mtime);
-        return 0;
+        return;
     }
     case OP_MKDIR: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
         mode_t mode = (mode_t)(arg1 ? (arg1 & 07777U) : 0755U);
-        if (mkdir(path1, mode) != 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        if (mkdirat(p->dir, p->name, mode) != 0) break;
         write_reply_hdr(buf, op, 0, 0, FLAG_IS_DIR | FLAG_WRITABLE, 0, (uint32_t)(S_IFDIR | mode), 0);
-        return 0;
+        return;
     }
-    case OP_UNLINK: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        int err = (unlink(path1) == 0) ? 0 : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
-    }
-    case OP_RMDIR: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        int err = (rmdir(path1) == 0) ? 0 : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
-    }
-    case OP_RENAME: {
-        if (aux0 == 0 || aux0 >= pay_len) {
-            write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
-            return 0;
-        }
-        int r1 = build_local_path((const char *)pay, aux0, path1, sizeof(path1));
-        int r2 = build_local_path((const char *)(pay + aux0), pay_len - aux0, path2, sizeof(path2));
-        if (r1 < 0) { write_reply_hdr(buf, op, (int16_t)r1, 0, 0, 0, 0, 0); return 0; }
-        if (r2 < 0) { write_reply_hdr(buf, op, (int16_t)r2, 0, 0, 0, 0, 0); return 0; }
-        int err = (renameat2(AT_FDCWD, path1, AT_FDCWD, path2, arg1) == 0)
-                      ? 0
-                      : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
-    }
-    case OP_TRUNCATE: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        int err = (truncate(path1, (off_t)arg0) == 0) ? 0 : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
-    }
-    case OP_CHMOD: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        int err = (chmod(path1, (mode_t)(arg1 & 07777U)) == 0) ? 0 : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
-    }
+    case OP_UNLINK:
+        rc = unlinkat(p->dir, p->name, 0);
+        break;
+    case OP_RMDIR:
+        rc = unlinkat(p->dir, p->name, AT_REMOVEDIR);
+        break;
+    case OP_TRUNCATE:
+        fd = open_place(p, O_WRONLY, 0);
+        if (fd >= 0) rc = ftruncate(fd, (off_t)arg0);
+        break;
+    case OP_CHMOD:
+        rc = fchmodat(p->dir, p->name, (mode_t)(arg1 & 07777U), p->guest ? AT_SYMLINK_NOFOLLOW : 0);
+        break;
     case OP_SYMLINK: {
-        if (aux0 == 0 || aux0 >= pay_len) {
-            write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
-            return 0;
-        }
-        int r1 = build_local_path((const char *)pay, aux0, path1, sizeof(path1));
-        if (r1 < 0) { write_reply_hdr(buf, op, (int16_t)r1, 0, 0, 0, 0, 0); return 0; }
-        size_t tlen = pay_len - aux0;
-        if (tlen >= sizeof(path2)) { write_reply_hdr(buf, op, -ENAMETOOLONG, 0, 0, 0, 0, 0); return 0; }
-        memcpy(path2, pay + aux0, tlen);
-        path2[tlen] = '\0';
-        int err = (symlink(path2, path1) == 0) ? 0 : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
+        char target[640];
+        size_t tlen = pay_len - len;
+        if (tlen >= sizeof(target)) { errno = ENAMETOOLONG; break; }
+        memcpy(target, pay + len, tlen);
+        target[tlen] = '\0';
+        rc = symlinkat(target, p->dir, p->name);
+        break;
     }
     case OP_READLINK: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        ssize_t n = readlink(path1, (char *)pay, VFS_MAX_PAYLOAD);
-        if (n < 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        ssize_t n = readlinkat(p->dir, p->name, (char *)pay, VFS_MAX_PAYLOAD);
+        if (n < 0) break;
         write_reply_hdr(buf, op, 0, (uint64_t)n, 0, (uint32_t)n, 0, 0);
-        return 0;
+        return;
     }
     case OP_STATFS: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
         struct statvfs sv;
-        if (statvfs(path1, &sv) != 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
+        fd = open_place(p, O_PATH, 0);
+        if (fd < 0 || fstatvfs(fd, &sv) != 0) break;
+        close(fd);
         wr_u64(pay + 0, (uint64_t)sv.f_blocks);
         wr_u64(pay + 8, (uint64_t)sv.f_bfree);
         wr_u64(pay + 16, (uint64_t)sv.f_bavail);
@@ -548,59 +523,101 @@ static int handle_rpc(uint8_t *buf) {
         wr_u64(pay + 32, (uint64_t)sv.f_ffree);
         wr_u64(pay + 40, (uint64_t)(sv.f_frsize ? sv.f_frsize : sv.f_bsize));
         write_reply_hdr(buf, op, 0, 0, 0, 48U, 0, 0);
-        return 0;
+        return;
     }
-    case OP_FSYNC: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        int fd = open(path1, O_RDONLY);
-        if (fd < 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
-        }
-        int err = (fsync(fd) == 0) ? 0 : errno_to_status(errno);
-        close(fd);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
-    }
+    case OP_FSYNC:
+        fd = open_place(p, O_RDONLY, 0);
+        if (fd >= 0) rc = fsync(fd);
+        break;
     case OP_UTIMENS: {
-        int rc = build_local_path((const char *)pay, pay_len, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
         struct timespec ts[2];
         ts[0].tv_sec = (time_t)arg0;
         ts[0].tv_nsec = (long)arg1;
-        ts[1].tv_sec = (time_t)arg0;
-        ts[1].tv_nsec = (long)arg1;
-        int err = (utimensat(AT_FDCWD, path1, ts, AT_SYMLINK_NOFOLLOW) == 0)
-                      ? 0
-                      : errno_to_status(errno);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
-        return 0;
+        ts[1] = ts[0];
+        rc = utimensat(p->dir, p->name, ts, AT_SYMLINK_NOFOLLOW);
+        break;
     }
-    case OP_FALLOCATE: {
-        if (aux0 == 0 || aux0 + 8 != pay_len) {
+    case OP_FALLOCATE:
+        fd = open_place(p, O_WRONLY, 0);
+        if (fd >= 0) rc = fallocate(fd, (int)arg1, (off_t)arg0, (off_t)rd_u64(pay + len));
+        break;
+    }
+    int status = rc == 0 ? 0 : errno_to_status(errno);
+    if (fd >= 0) close(fd);
+    write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+}
+
+static int handle_rpc(uint8_t *buf) {
+    uint16_t op = rd_u16(buf + 4);
+    uint32_t arg1 = rd_u32(buf + 16);
+    uint32_t pay_len = rd_u32(buf + 20);
+    uint32_t aux0 = rd_u32(buf + 24);
+    /* The length of the granted folder. A rename holds two of them, each in 16 bits. */
+    uint32_t base = rd_u32(buf + 28);
+    uint8_t *pay = buf + VFS_HEADER_BYTES;
+    size_t len = pay_len;
+    struct place from, to;
+
+    switch (op) {
+    case OP_SYNC_UNMOUNT:
+        sync_and_unmount_all();
+        write_reply_hdr(buf, op, 0, 0, 0, 0, 0, 0);
+        return 1; /* request clean exit after sending reply */
+    case OP_RENAME: {
+        if (aux0 == 0 || aux0 >= pay_len) {
             write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
             return 0;
         }
-        int rc = build_local_path((const char *)pay, aux0, path1, sizeof(path1));
-        if (rc < 0) { write_reply_hdr(buf, op, (int16_t)rc, 0, 0, 0, 0, 0); return 0; }
-        uint64_t flen = rd_u64(pay + aux0);
-        int fd = open(path1, O_WRONLY);
-        if (fd < 0) {
-            write_reply_hdr(buf, op, errno_to_status(errno), 0, 0, 0, 0, 0);
-            return 0;
+        int status = find_place(pay, aux0, base & 0xFFFFU, &from);
+        if (status == 0) {
+            status = find_place(pay + aux0, pay_len - aux0, base >> 16, &to);
+            if (status == 0) {
+                if (renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) status = errno_to_status(errno);
+                leave_place(&to);
+            }
+            leave_place(&from);
         }
-        int err = (fallocate(fd, (int)arg1, (off_t)arg0, (off_t)flen) == 0)
-                      ? 0
-                      : errno_to_status(errno);
-        close(fd);
-        write_reply_hdr(buf, op, (int16_t)err, 0, 0, 0, 0, 0);
+        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
         return 0;
     }
+    case OP_WRITE:
+    case OP_SYMLINK:
+    case OP_FALLOCATE:
+        /* More data follows the path. */
+        len = aux0;
+        if (len == 0 || len > pay_len || (op == OP_SYMLINK && len == pay_len)
+            || (op == OP_FALLOCATE && len + 8 != pay_len)) {
+            write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
+            return 0;
+        }
+        break;
+    case OP_STAT:
+    case OP_READDIR:
+    case OP_READ:
+    case OP_CREATE:
+    case OP_MKDIR:
+    case OP_UNLINK:
+    case OP_RMDIR:
+    case OP_TRUNCATE:
+    case OP_CHMOD:
+    case OP_READLINK:
+    case OP_STATFS:
+    case OP_FSYNC:
+    case OP_UTIMENS:
+        break;
     default:
         write_reply_hdr(buf, op, -ENOSYS, 0, 0, 0, 0, 0);
         return 0;
     }
+
+    int status = find_place(pay, len, base, &from);
+    if (status < 0) {
+        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    handle_file(buf, op, &from, len);
+    leave_place(&from);
+    return 0;
 }
 
 int main(void) {

@@ -1556,6 +1556,23 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(f"ROOT={root / 'cranos'}", res.stdout)
 
+    def test_the_application_owns_the_config_folders_of_its_home(self) -> None:
+        launch = (HERE / "launch.sh").read_text(encoding="utf-8")
+        start = launch.index("    host_bookmarks=()")
+        block = launch[start:launch.index("\nfi\n", start)]
+        for alias in (None, "docs"):
+            with self.subTest(mount=alias), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "host/docs").mkdir(parents=True)
+                text = block.replace("/tmp/home", f"{td}/home").replace("/host/", f"{td}/host/")
+                script = 'set -euo pipefail\nchown() { shift; printf "%s\\n" "$@"; }\n' + text
+                env = {"PATH": "/usr/bin:/bin", **({"CRANOS_MOUNTS": f"{alias}:ro"} if alias else {})}
+                done = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True)
+                made = {str(p) for p in (root / "home").rglob("*") if not p.is_symlink()}
+                self.assertIn(f"{td}/home/config", made)
+                self.assertEqual(set(done.stdout.split()), made)
+                self.assertEqual((root / "home/Host/docs").is_symlink(), bool(alias))
+
     def test_open_file_staging_accepts_leading_underscore_and_chrome_encodes_file_url(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
         start = launch_src.index("if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then")

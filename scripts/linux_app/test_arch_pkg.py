@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-side integration tests for scripts/linux_app/arch_pkg.py."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -593,7 +594,56 @@ def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
             assert out_file.is_file() and os.access(out_file, os.X_OK), f"{out_file} must be executable"
 
 
+PACKAGE_ROOT = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from build import Image
+root, tree = Path(sys.argv[2]), Path(sys.argv[3])
+Image(tree, sysroot=root).binary(root / "opt/app/app", "opt/app/app")
+print(sorted(p.name for p in (tree / "usr/lib").iterdir()))
+"""
+
+
+def test_a_library_of_a_package_root_comes_from_its_private_folder():
+    # The loader needs the package root as its root. That takes a user namespace or the root user.
+    namespace = ["unshare", "--map-root-user"]
+    loader = Path("/lib64/ld-linux-x86-64.so.2")
+    if not loader.is_file() or subprocess.run([*namespace, "chroot", "/", "true"], capture_output=True).returncode:
+        print("SKIP test_a_library_of_a_package_root: it needs glibc on x86-64 and a user namespace")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root, tree = Path(tmp) / "root", Path(tmp) / "tree"
+        for name in ("usr/lib/private", "opt/app", "lib64"):
+            (root / name).mkdir(parents=True)
+        report = subprocess.run(["ldd", "/usr/bin/env"], check=True, capture_output=True, text=True).stdout
+        libc = next(line.split()[2] for line in report.splitlines() if "libc.so.6" in line)
+        shutil.copyfile(libc, root / "usr/lib/libc.so.6")
+        shutil.copy(loader, root / "lib64" / loader.name)
+
+        def link(out, source, *flags):
+            subprocess.run(["cc", "-x", "c", "-", "-o", root / out, "-Wl,--enable-new-dtags", *flags],
+                           input=source, text=True, check=True)
+        private = root / "usr/lib/private"
+        link("usr/lib/private/libinner.so", "int inner(void) { return 0; }", "-shared", "-fPIC")
+        link("usr/lib/libouter.so", "int inner(void); int outer(void) { return inner(); }", "-shared", "-fPIC",
+             "-Wl,-rpath,/usr/lib/private", f"-L{private}", "-Wl,--no-as-needed", "-linner")
+        link("opt/app/libown.so", "int own(void) { return 0; }", "-shared", "-fPIC")
+        link("opt/app/app", "int outer(void); int own(void); int main(void) { return outer() + own(); }",
+             f"-L{root / 'usr/lib'}", f"-L{root / 'opt/app'}", f"-Wl,-rpath-link,{private}", "-louter", "-lown")
+        run = lambda: subprocess.run([*namespace, sys.executable, "-B", "-c", PACKAGE_ROOT, HERE, root, tree],
+                                     capture_output=True, text=True)
+        done = run()
+        assert done.returncode == 0, done.stderr
+        for name in ("libinner.so", "libouter.so", "libown.so", "libc.so.6"):
+            assert repr(name) in done.stdout, (name, done.stdout)
+        (private / "libinner.so").unlink()
+        failed = run()
+        assert failed.returncode and "libinner.so" in failed.stderr, failed
+
+
 def main():
+    test_a_library_of_a_package_root_comes_from_its_private_folder()
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
     test_pacman_closure_with_virtual_provides()

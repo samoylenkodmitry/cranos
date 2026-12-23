@@ -339,15 +339,18 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
     // Keep low 2 MiB untouched for legacy/AP trampoline/ACPI tables.
     const MIN_HEAP_ADDR: u64 = 2 * 1024 * 1024;
     const SMALL: usize = 64 * 1024;
-    // A small piece between two bad pages joins its neighbors below.
-    let least = if regions.iter().any(|r| r.note == bad_memory::NOTE) { 0 } else { SMALL };
+    // A small piece at a bad page joins its neighbors below.
+    let at_bad_page = |r: &cranos_boot_info::MemoryRegion| {
+        let is_near = |bad: &cranos_boot_info::MemoryRegion| bad.start == r.start + r.len || bad.start + bad.len == r.start;
+        regions.iter().any(|bad| bad.note == bad_memory::NOTE && is_near(bad))
+    };
     for r in regions {
         if r.kind != MemoryKind::Usable {
             continue;
         }
         let start = r.start.max(MIN_HEAP_ADDR) as usize;
         let end = r.start.saturating_add(r.len) as usize;
-        if end > start + least {
+        if end > start + SMALL || (end > start && at_bad_page(r)) {
             inner.add_region(start, end);
         }
     }

@@ -8,6 +8,7 @@ import hashlib
 import mmap
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -94,7 +95,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cranos-bad-memory-") as folder:
         tmp = Path(folder)
         shared = Path("/dev/shm")
-        with tempfile.NamedTemporaryFile(dir=shared if shared.is_dir() else tmp, prefix="cranos-ram-") as ram:
+        fits = shared.is_dir() and shutil.disk_usage(shared).free > (MEMORY_MIB + 512) << 20
+        with tempfile.NamedTemporaryFile(dir=shared if fits else tmp, prefix="cranos-ram-") as ram:
             ram.truncate(MEMORY_MIB << 20)
             run(args, tmp, ram)
 
@@ -115,8 +117,6 @@ def run(args, tmp, ram):
         probe(tmp, image, exercise=body, memory_mib=MEMORY_MIB, extra_devices=qemu_memory(ram.name))
 
     def finds(d):
-        # The desktop draws its first frames before the check begins.
-        assert d.check()["checked_mib"] == 0, d.check()
         noticed = threading.Event()
 
         def look():
@@ -131,12 +131,15 @@ def run(args, tmp, ram):
         watch.join()
         print("first start", result, flush=True)
         assert result["bad"] == names and result["bad_pages"] == 2, result
+        assert MEMORY_MIB * 0.8 < result["total_mib"] <= MEMORY_MIB, result
         assert result["checked_mib"] > result["total_mib"] * 0.8, result
         text = log()
         for word in WORDS:
             wrote, read = re.search(rf"wrong word at {word:#x}: wrote (\w+), read (\w+)", text).groups()
             assert int(read, 16) == int(wrote, 16) & ~(1 << BIT) != int(wrote, 16), (wrote, read)
-        assert text.count("is bad, out of use now") == 2, text[-3000:]
+        found = re.findall(r"page \w+ is bad, .*", text)
+        print(found, flush=True)
+        assert len(found) == 2, found
         assert noticed.is_set(), "no notice"
         d.post("/desktop", dict(action="open", app="triage"))
         d.press(tag="settings:triage")

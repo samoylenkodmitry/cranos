@@ -39,6 +39,7 @@
 #include "frame_probe.h"
 #include "desktop_mirror.h"
 #include "clipboard_wire.h"
+#include "open_inbox.h"
 #include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
@@ -59,14 +60,9 @@
 #define HC_PRESENT_RGBA 0xc4a00004ULL
 #define HC_PRESENT_XRGB 0xc4a00008ULL
 #define HC_VENUS_PRESENT 0xc4a0000dULL
-#define HC_OPEN_INBOX_POLL 0xc4a00013ULL
-#define HC_OPEN_INBOX_READ 0xc4a00014ULL
 #define HC_SURFACE_META 0xc4a00021ULL
 #define SURFACE_META_CSD 1ULL
 #define SURFACE_META_START_MOVE 2ULL
-#define OPEN_INBOX_MAX_NAME 255
-#define OPEN_INBOX_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
-#define OPEN_INBOX_DIRECT_PATH_SENTINEL 0xFFFFFFFFULL
 
 struct dmabuf_format_entry {
     uint32_t format;
@@ -318,7 +314,6 @@ struct server_state {
     struct wl_list data_devices;
     uint64_t frame_count;
     uint64_t last_activity_ns;
-    const char *open_handler;
     struct frame_probe probe;
     struct desktop_mirror mirror;
     int canvas_pending;
@@ -2384,152 +2379,9 @@ static void retry_mirror(struct server_state *srv) {
         present_canvas(srv);
 }
 
-static int is_safe_open_name(const char *name, size_t len) {
-    if (len == 0 || len > OPEN_INBOX_MAX_NAME)
-        return 0;
-    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
-        return 0;
-    unsigned char c0 = (unsigned char)name[0];
-    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')))
-        return 0;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)name[i];
-        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-            || c == '.' || c == '_' || c == '-';
-        if (!ok)
-            return 0;
-    }
-    return 1;
-}
-
-static int is_safe_grant_path(const char *path, size_t len) {
-    static const char prefix[] = "/grants/";
-    size_t plen = sizeof(prefix) - 1;
-    if (len <= plen || len > OPEN_INBOX_MAX_NAME)
-        return 0;
-    if (memcmp(path, prefix, plen) != 0)
-        return 0;
-    const char *p = path + plen;
-    const char *slash = strchr(p, '/');
-    if (!slash || slash == p || slash[1] == '\0')
-        return 0;
-    for (const char *q = p; q < slash; ++q) {
-        if (*q < '0' || *q > '9')
-            return 0;
-    }
-    const char *name = slash + 1;
-    if (strchr(name, '/') != NULL || strstr(name, "..") != NULL)
-        return 0;
-    for (const char *q = name; *q; ++q) {
-        unsigned char c = (unsigned char)*q;
-        if (c < 0x20 || c == 0x7f || c == '\\' || c == '\'')
-            return 0;
-    }
-    return 1;
-}
-
-static void launch_open_handler(struct server_state *srv, const char *target_path) {
-    srv->last_activity_ns = monotonic_ns();
-    pid_t pid = fork();
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, 0);
-            (void)dup2(devnull, 1);
-            (void)dup2(devnull, 2);
-            if (devnull > 2)
-                close(devnull);
-        }
-        execl(srv->open_handler, srv->open_handler, target_path, (char *)NULL);
-        _exit(127);
-    }
-}
-
 static void poll_open_inbox(struct server_state *srv) {
-    if (!srv->hypercall || !srv->open_handler || !srv->open_handler[0])
-        return;
-    char name[OPEN_INBOX_MAX_NAME + 1];
-    for (size_t i = 0; i < sizeof(name); ++i)
-        ((volatile char *)name)[i] = 0;
-    uint64_t caps = (access("/grants", R_OK | X_OK) == 0) ? 1ULL : 0ULL;
-    uint64_t info = cranos_vmmcall(HC_OPEN_INBOX_POLL, (uint64_t)(uintptr_t)name, sizeof(name), caps);
-    if (!info || info == UINT64_MAX)
-        return;
-    size_t name_len = (size_t)(info & 0xFFFFFFFFULL);
-    uint64_t total_len = info >> 32;
-    if (name_len == 0 || name_len > OPEN_INBOX_MAX_NAME)
-        return;
-    name[name_len] = '\0';
-    if (total_len == OPEN_INBOX_DIRECT_PATH_SENTINEL) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        if (!is_safe_grant_path(name, name_len))
-            return;
-        launch_open_handler(srv, name);
-        return;
-    }
-    if (name_len > 96 || total_len > OPEN_INBOX_MAX_BYTES)
-        return;
-    if (!is_safe_open_name(name, name_len)) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        return;
-    }
-    (void)mkdir("/tmp/open", 0755);
-    char full_path[128];
-    int n = snprintf(full_path, sizeof(full_path), "/tmp/open/%s", name);
-    if (n <= 0 || (size_t)n >= sizeof(full_path)) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        return;
-    }
-    (void)unlink(full_path);
-    int fd = open(full_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        fprintf(stderr, "wl_headless: open-inbox create %s failed: %s\n", full_path, strerror(errno));
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        return;
-    }
-    static unsigned char buf[65536] __attribute__((aligned(4096)));
-    for (size_t p = 0; p < sizeof(buf); p += 4096)
-        ((volatile unsigned char *)buf)[p] = 0;
-    ((volatile unsigned char *)buf)[sizeof(buf) - 1] = 0;
-    uint64_t off = 0;
-    int ok = 1;
-    if (total_len == 0) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-    } else {
-        while (off < total_len) {
-            uint64_t want = total_len - off;
-            if (want > sizeof(buf))
-                want = sizeof(buf);
-            uint64_t got = cranos_vmmcall(HC_OPEN_INBOX_READ, (uint64_t)(uintptr_t)buf, off, want);
-            if (!got || got == UINT64_MAX || got > want) {
-                fprintf(stderr, "wl_headless: open-inbox read %s off=%llu got=%llu failed\n",
-                    name, (unsigned long long)off, (unsigned long long)got);
-                ok = 0;
-                break;
-            }
-            size_t written = 0;
-            while (written < (size_t)got) {
-                ssize_t w = write(fd, buf + written, (size_t)got - written);
-                if (w <= 0) {
-                    ok = 0;
-                    break;
-                }
-                written += (size_t)w;
-            }
-            if (!ok)
-                break;
-            off += got;
-        }
-    }
-    if (ok)
-        (void)fchmod(fd, 0444);
-    close(fd);
-    if (!ok) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        (void)unlink(full_path);
-        return;
-    }
-    launch_open_handler(srv, full_path);
+    if (srv->hypercall && cranos_inbox_poll(cranos_vmmcall))
+        srv->last_activity_ns = monotonic_ns();
 }
 
 static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
@@ -5786,7 +5638,6 @@ int main(int argc, char **argv) {
     /* Default 1280x720 keeps width 64-px / 256-byte aligned (5120 B/row) for linear dmabufs. */
     srv.width = 1280;
     srv.height = 720;
-    srv.open_handler = getenv("CRANOS_OPEN_HANDLER");
     srv.last_activity_ns = monotonic_ns();
     srv.format_table_fd = -1;
     srv.keymap_fd = -1;

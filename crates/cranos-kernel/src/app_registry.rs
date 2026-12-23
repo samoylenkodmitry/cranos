@@ -17,6 +17,7 @@ use cranos_runtime::app_model::{
     resolve_linux_placement, resolve_windows_placement, resolve_wine_placement, sanitize_id,
     synthesize_linux_catalog,
 };
+use cranos_runtime::program_types::ProgramTypes;
 use cranos_runtime::system_config::BuiltinBootApp;
 use cranos_runtime::win_lifecycle::{WindowsReuseDecision, check_running_windows_reuse};
 
@@ -31,6 +32,7 @@ struct RegistryCache {
     profiles: Vec<ContainerProfile>,
     apps: Vec<AppRecord>,
     win11_vm_available: bool,
+    program_types: Vec<ProgramTypes>,
 }
 
 static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
@@ -38,6 +40,7 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
     profiles: Vec::new(),
     apps: Vec::new(),
     win11_vm_available: false,
+    program_types: Vec::new(),
 });
 
 fn native_apps() -> Vec<AppRecord> {
@@ -425,7 +428,9 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
 
     // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
     // images while skipping unconfigured historical/test images and already-configured duplicates.
-    for img in ext4::discover_container_images() {
+    let mut program_types = Vec::new();
+    for mut img in ext4::discover_container_images() {
+        program_types.append(&mut img.program_types);
         let already_configured = profiles.iter().any(|p| p.image == img.image);
         if !already_configured && is_legacy_unconfigured_image(&img.image) {
             continue;
@@ -537,6 +542,7 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     cache.profiles = profiles.clone();
     cache.apps = merged_apps.clone();
     cache.win11_vm_available = win11_ok;
+    cache.program_types = program_types;
     (profiles, merged_apps, win11_ok)
 }
 
@@ -548,6 +554,15 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
         }
     }
     refresh()
+}
+
+/// Returns what the packages say about the files of the installed programs. The last scan of the
+/// images found it, so this reads no disk after the first call.
+pub fn program_types() -> Vec<ProgramTypes> {
+    if !CACHE.lock().scanned {
+        refresh();
+    }
+    CACHE.lock().program_types.clone()
 }
 
 /// Returns the host-authored display label for `profile_id` from the cached container catalog, if

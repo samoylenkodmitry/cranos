@@ -12,6 +12,7 @@ use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
 use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
 use cranos_shell::shell::*;
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
@@ -363,6 +364,29 @@ fn Desktop() {
     place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
 }
 
+#[composable]
+fn Link() {
+    Backdrop();
+    for (at, more) in [0, 40].into_iter().enumerate() {
+        place(80.0 + at as f32 * 560.0, 180.0, move || {
+            Box(
+                panel(Modifier::empty().size_points(link::WIDTH, link::HEIGHT), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || {
+                    let ask = LinkText {
+                        sender: "Text Editor".into(),
+                        program: "Google Chrome".into(),
+                        place: ["www.", &"long-name.".repeat(more / 4), "example.org"].concat(),
+                        address: format!("https://www.example.org/search?q=first+words&page=2{}", "&data=0123456789".repeat(more)),
+                    };
+                    let nothing = || Action::new(none);
+                    LinkQuestion(ask, LinkAnswers { cancel: nothing(), open: nothing(), allow: nothing() });
+                },
+            );
+        });
+    }
+}
+
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend((data.len() as u32).to_be_bytes());
     let start = out.len();
@@ -452,6 +476,9 @@ fn main() {
         });
         save(folder.join(format!("search-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch("c"));
+        });
+        save(folder.join(format!("link-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Link());
         });
         save(folder.join(format!("desktop-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());

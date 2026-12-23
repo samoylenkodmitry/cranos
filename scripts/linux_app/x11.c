@@ -26,6 +26,7 @@ static int is_app_window(const XWindowAttributes *attr) {
 
 #ifndef CRANOS_X11_TEST
 #include "clipboard_wire.h"
+#include "open_inbox.h"
 #define HC_SURFACE_META 0xc4a00021ULL
 #define SURFACE_META_CSD 1ULL
 static volatile sig_atomic_t g_force_present = 0;
@@ -39,6 +40,13 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     return op;
 }
 #endif
+
+/* The loop asks the host for input about every millisecond. Each hundredth turn also asks for a
+ * file or a link that the person opened in this program. This adds no wake of an idle guest. */
+static void x11_poll_inbox(void) {
+    static unsigned turns;
+    if (++turns % 100u == 0) (void)cranos_inbox_poll(call);
+}
 
 struct x11_clip_state {
     Window win;
@@ -560,6 +568,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         }
 #ifndef CRANOS_X11_TEST
         xclip_tick(d, &xclip);
+        x11_poll_inbox();
         if ((++meta_ticks % 20u) == 1u)
             x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);
 #endif

@@ -12,6 +12,8 @@ use cranos_runtime::intent::{
     IntentResolution, IntentTarget, IntentVerb, MAX_INTENT_FILE_BYTES, MediaType, NativeHandler,
     describe_binary_preview, resolve_intent_for_kind, sanitize_open_filename,
 };
+use cranos_runtime::linux_app::Entry;
+use cranos_runtime::program_types::{cannot_open_while_running, opens_of};
 use cranos_runtime::system_config::container_key;
 use cranos_runtime::vfs_bridge::parse_host_path;
 
@@ -39,7 +41,8 @@ pub fn resolve_for_path(path: &str, verb: Option<IntentVerb>) -> IntentResolutio
     };
     let cfg = system_config::snapshot();
     let catalog = live_window::catalog();
-    resolve_intent_for_kind(path, is_dir, head.as_deref(), verb, &cfg.intents, &catalog)
+    let programs = crate::app_registry::program_types();
+    resolve_intent_for_kind(path, is_dir, head.as_deref(), verb, &cfg.intents, &catalog, &programs)
 }
 
 /// Formats a full JSON intent resolution payload for `GET /intents?path=...`.
@@ -128,6 +131,16 @@ pub fn apply_default_json(body: &str) -> Result<String, String> {
         })?;
     }
     Ok(resolution_json(None, None))
+}
+
+/// Fails when the program runs with its saved home. The home belongs to the running session, so a
+/// second guest cannot start with it.
+pub fn check_not_running(index: usize, entry: &Entry) -> Result<(), String> {
+    if !live_window::is_app_running(index) || system_config::default_temporary(entry) {
+        return Ok(());
+    }
+    let programs = crate::app_registry::program_types();
+    Err(cannot_open_while_running(&entry.label, opens_of(&programs, entry)))
 }
 
 /// Dispatches an open intent for `path` to either the resolved default target or an
@@ -260,6 +273,7 @@ pub fn dispatch_open(
                 && let Ok((_binding, grant_path)) =
                     live_window::deliver_open_grant_to_running(idx, p, is_dir)
             {
+                live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
                 s.files.status = format!("Opened {grant_path} (live) in {}", entry.label);
                 s.desktop.open_or_focus(AppId::Guest);
@@ -283,6 +297,7 @@ pub fn dispatch_open(
                 s.notify();
                 format!("launched {} ({launch}) with live zero-copy grant for {p}", entry.label)
             } else if is_dir {
+                check_not_running(idx, entry)?;
                 return Err(format!(
                     "opening directories in '{}' requires /mnt/vfs_ro in the container image",
                     entry.label
@@ -292,6 +307,7 @@ pub fn dispatch_open(
                 let rel = sanitize_open_filename(p).map_err(String::from)?;
                 let (bytes, total) = desktop::read_any_bytes(p, MAX_INTENT_FILE_BYTES + 1)?;
                 if total as usize > MAX_INTENT_FILE_BYTES || bytes.len() > MAX_INTENT_FILE_BYTES {
+                    check_not_running(idx, entry)?;
                     return Err(format!(
                         "file exceeds {} MiB legacy handoff cap (update container image with /mnt/vfs_ro for unlimited zero-copy opens)",
                         MAX_INTENT_FILE_BYTES >> 20
@@ -299,6 +315,7 @@ pub fn dispatch_open(
                 }
                 match live_window::deliver_open_file_to_running(idx, &rel, bytes) {
                     Ok(_binding) => {
+                        live_window::raise_program(&entry.label);
                         let mut s = shared.borrow_mut();
                         s.files.status = format!("Opened {rel} in running {}", entry.label);
                         s.desktop.open_or_focus(AppId::Guest);
@@ -307,6 +324,7 @@ pub fn dispatch_open(
                         format!("opened /tmp/{rel} in running {}", entry.label)
                     }
                     Err(bytes) => {
+                        check_not_running(idx, entry)?;
                         let temporary = system_config::default_temporary(entry);
                         let launch = tools::start_guest_with_file(
                             Some(idx),

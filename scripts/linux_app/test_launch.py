@@ -1687,7 +1687,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "etc").mkdir()
-            handler_path = root / "open-handler.sh"
             chrome = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", td + "/")
             chrome = chrome.replace("/dev/dri/renderD128", "/dev/null")
             chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
@@ -1697,7 +1696,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                     "HOME": td,
                     "CRANOS_VENUS": "1",
                     "CRANOS_WAYLAND": "1",
-                    "CRANOS_OPEN_HANDLER": str(handler_path),
                 },
                 text=True,
                 capture_output=True,
@@ -1712,24 +1710,28 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                 "--no-pings",
             ):
                 self.assertIn(flag, args)
-            self.assertTrue(handler_path.is_file())
+            # A second start gives its page to the running browser. It must not touch the lock of
+            # a browser that still starts and has no socket yet.
             staged = root / "doc #2.pdf"
             staged.write_bytes(b"%PDF-1.4")
-            handler_out = subprocess.run(
-                ["bash", str(handler_path), str(staged)],
-                env={"HOME": td, "PATH": "/usr/bin:/bin", "WAYLAND_DISPLAY": "wayland-0"},
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            self.assertIn(f"--user-data-dir={td}/profile", handler_out.stdout)
-            self.assertIn("--ozone-platform=wayland", handler_out.stdout)
-            self.assertIn(f"file://{root}/doc%20%232.pdf", handler_out.stdout)
+            lock = root / "profile/SingletonLock"
+            lock.parent.mkdir()
+            for again, kept in (("1", True), ("0", False)):
+                lock.write_text("")
+                second = subprocess.run(
+                    ["bash", "-c", chrome],
+                    env={"HOME": td, "PATH": "/usr/bin:/bin", "CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1",
+                         "CRANOS_OPEN_FILE": str(staged), "CRANOS_OPEN_AGAIN": again},
+                    text=True, capture_output=True, check=True,
+                ).stdout
+                self.assertIn(f"--user-data-dir={td}/profile", second)
+                self.assertIn("--ozone-platform=wayland", second)
+                self.assertTrue(second.rstrip().endswith(f"file://{root}/doc%20%232.pdf"), second)
+                self.assertEqual(lock.exists(), kept)
 
-        # session.sh configures 1280x720 Wayland + CRANOS_OPEN_HANDLER for chrome.sh.
+        # session.sh configures 1280x720 Wayland.
         session_src = (HERE / "session.sh").read_text(encoding="utf-8")
         self.assertIn("--width 1280 --height 720", session_src)
-        self.assertIn("export CRANOS_OPEN_HANDLER=/tmp/cranos-chrome-open.sh", session_src)
 
         # launch.sh links /mnt/etc entries into /etc while leaving /etc/machine-id unique.
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
@@ -2080,12 +2082,10 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             )
             subprocess.run([str(tz)], check=True)
 
-            # 7. Zygote never arms wl_headless's global CRANOS_OPEN_HANDLER (avoiding empty-inbox
-            #    hypercall polling on shared leases without per-app routing), while chrome children
-            #    get atomic open-file staging + real SingletonSocket second-file handoff.
+            # 7. In a shared guest each further file is one more start of the program. The browser
+            #    gives it to the process that already uses the profile.
             zyg_src = (HERE / "cranos_zygote.c").read_text(encoding="utf-8")
-            self.assertIn('unsetenv("CRANOS_OPEN_HANDLER");', zyg_src)
-            self.assertNotIn('setenv("CRANOS_OPEN_HANDLER", "/tmp/cranos-chrome-open.sh", 1);', zyg_src)
+            self.assertNotIn('setenv("CRANOS_OPEN_HANDLER"', zyg_src)
 
             z_grants = root / "z_grants"
             z_tmp = root / "z_tmp"
@@ -2099,17 +2099,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             zf1.write_bytes(b"zygote-first-body")
             zf2.write_bytes(b"zygote-second-body")
 
-            # Non-chrome sibling with chrome.sh present gets no handler and creates no handler script.
-            r_other = subprocess.run(
-                [str(tz), "--spawn-open", "keepassxc", str(z_tmp), str(z_grants)],
-                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(zf1)},
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            self.assertIn("HANDLER=UNSET", r_other.stdout)
-            self.assertFalse((z_tmp / "cranos-chrome-open.sh").exists())
-
             # Chrome first + second same-basename open preserves first inode and forwards to SingletonSocket.
             r_c1 = subprocess.run(
                 [str(tz), "--spawn-open", "chrome", str(z_tmp), str(z_grants)],
@@ -2119,7 +2108,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                 check=True,
             )
             c1_map = dict(line.split("=", 1) for line in r_c1.stdout.strip().splitlines())
-            self.assertEqual(c1_map["HANDLER"], "/tmp/cranos-chrome-open.sh")
             z_staged1 = Path(c1_map["STAGED"])
             self.assertEqual(z_staged1, z_tmp / "open/doc.txt")
             z_ino1 = z_staged1.stat().st_ino
@@ -2153,7 +2141,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                         encoding="utf-8",
                     )
                     fake_chrome.chmod(0o755)
-                    z_handler = z_tmp / "cranos-chrome-open.sh"
                     chrome_src = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", str(root) + "/")
                     chrome_src = chrome_src.replace("/dev/dri/renderD128", "/dev/null")
                     chrome_src = chrome_src.replace("/opt/google/chrome/chrome", str(fake_chrome))
@@ -2164,7 +2151,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                             "HOME": str(z_home),
                             "WAYLAND_DISPLAY": "cranos-zygote-0",
                             "CRANOS_OPEN_FILE": str(z_staged2),
-                            "CRANOS_OPEN_HANDLER": str(z_handler),
                         },
                         text=True,
                         capture_output=True,
@@ -2769,7 +2755,7 @@ sys.exit(4)
 
             # Second file open with the SAME basename while an existing browser keeps the first
             # file open: atomic rename preserves the first open inode AND forwards the second
-            # file into the running browser via SingletonSocket + CRANOS_OPEN_HANDLER.
+            # file into the running browser via SingletonSocket.
             stage_tmp = root / "same_base_tmp"
             stage_tmp.mkdir()
             d1 = root / "d1"
@@ -2792,7 +2778,7 @@ sys.exit(4)
             self.assertEqual(staged, stage_tmp / "open/report.txt")
             first_ino = staged.stat().st_ino
             with staged.open("rb") as open_first_fd:
-                # Simulate existing browser with SingletonSocket and open handler.
+                # Simulate an existing browser with its SingletonSocket.
                 home = root / "chrome_home"
                 (home / "profile").mkdir(parents=True)
                 sock_path = home / "profile/SingletonSocket"
@@ -2828,7 +2814,6 @@ sys.exit(4)
                     encoding="utf-8",
                 )
                 fake_chrome.chmod(0o755)
-                handler = root / "cranos-chrome-open.sh"
                 chrome_src = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", td + "/")
                 chrome_src = chrome_src.replace("/dev/dri/renderD128", "/dev/null")
                 chrome_src = chrome_src.replace("/opt/google/chrome/chrome", str(fake_chrome))
@@ -2839,7 +2824,6 @@ sys.exit(4)
                         "HOME": str(home),
                         "WAYLAND_DISPLAY": "wayland-0",
                         "CRANOS_OPEN_FILE": str(staged2),
-                        "CRANOS_OPEN_HANDLER": str(handler),
                     },
                     text=True,
                     capture_output=True,
@@ -3086,9 +3070,9 @@ time.sleep(15)
         # 1. Dual-runner parity across Wayland env, opaque-fd, argv, keep-alive exits 12/13/14, and lazy Xwayland.
         env_probe = (
             "touch /tmp/cranos-first-present\n"
-            "printf 'VK=%s\\nGBM=%s\\nWL=%s\\nGDK=%s\\nMOZ=%s\\nDISP=%s\\nOPENH=%s\\nOPAQUE=%s\\nOPAQUEF=%s\\n' "
+            "printf 'VK=%s\\nGBM=%s\\nWL=%s\\nGDK=%s\\nMOZ=%s\\nDISP=%s\\nOPAQUE=%s\\nOPAQUEF=%s\\n' "
             "\"${VK_ICD_FILENAMES:-}\" \"${GBM_BACKEND:-}\" \"${WAYLAND_DISPLAY:-}\" \"${GDK_BACKEND:-}\" "
-            "\"${MOZ_ENABLE_WAYLAND:-}\" \"${DISPLAY:-UNSET}\" \"${CRANOS_OPEN_HANDLER:-UNSET}\" "
+            "\"${MOZ_ENABLE_WAYLAND:-}\" \"${DISPLAY:-UNSET}\" "
             "\"${CRANOS_VENUS_OPAQUE_FD:-UNSET}\" \"${CRANOS_WL_OPAQUE_FD_FILE:-UNSET}\" > /tmp/client_env.txt\n"
             "until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done\n"
             "echo 2 > /tmp/cranos-ctl.fifo\n"
@@ -3124,7 +3108,6 @@ time.sleep(15)
                         "GDK=wayland",
                         "MOZ=1",
                         "DISP=UNSET",
-                        f"OPENH={root / 'cranos-chrome-open.sh'}",
                         "OPAQUE=1",
                         "OPAQUEF=UNSET",
                     ],
@@ -3177,7 +3160,7 @@ time.sleep(15)
                     f"td = pathlib.Path({td!r})\n"
                     "assert sys.argv[1:3] == ['--live-session', '--'], sys.argv\n"
                     "os.fstat(197)\n"
-                    "(td / 'snap_saw.txt').write_text(os.environ.get('CRANOS_OPEN_HANDLER', '') + '\\n')\n"
+                    "(td / 'snap_saw.txt').write_text(os.environ.get('CRANOS_OPEN_HANDLER', '') + '|' + os.environ.get('CRANOS_OPEN_APP', ''))\n"
                     "rc = subprocess.run(sys.argv[3:], pass_fds=(197,)).returncode\n"
                     "os.close(197)\n"
                     "sys.exit(rc)\n",
@@ -3229,6 +3212,13 @@ time.sleep(15)
                     encoding="utf-8",
                 )
                 (root / "apps/chrome.sh").chmod(0o755)
+                # Only the second image says that the program takes files.
+                handler = ""
+                if venus_mode == "fallback":
+                    (root / "apps/chrome.open").write_text("text/html\n", encoding="utf-8")
+                    (root / "open_again.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+                    (root / "open_again.sh").chmod(0o755)
+                    handler = str(root / "open_again.sh")
                 obs = root / "obs.sh"
                 obs.write_text("#!/bin/bash\nsleep .5; exit 0\n", encoding="utf-8")
                 obs.chmod(0o755)
@@ -3250,7 +3240,8 @@ time.sleep(15)
                     timeout=15,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual((root / "snap_saw.txt").read_text().strip(), str(root / "cranos-chrome-open.sh"))
+                self.assertEqual((root / "snap_saw.txt").read_text(),
+                                 f"{handler}|{root / 'apps/chrome.sh' if handler else ''}")
                 self.assertEqual((root / "venus_output_ran.txt").read_text().strip(), venus_mode)
                 self.assertEqual(
                     (root / "wl_fd198.txt").read_text().strip(),
@@ -3258,7 +3249,7 @@ time.sleep(15)
                 )
                 self.assertEqual(
                     (root / "chrome_seen.txt").read_text().strip(),
-                    f"WL_OUT=UNSET|FD198=0|OPENH={root / 'cranos-chrome-open.sh'}",
+                    f"WL_OUT=UNSET|FD198=0|OPENH={handler}",
                 )
 
         # 3. Cancelled Wayland launch followed by retry gets a brand-new display and observer.
@@ -3395,6 +3386,65 @@ time.sleep(15)
                 self.assertLess(elapsed, 1.5, f"{mode} startup cancel blocked for {elapsed:.2f}s")
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
+
+
+class OpenAgainTests(unittest.TestCase):
+    """The desktop sends one more file to a program that already runs."""
+
+    def run_handler(self, td: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        script = (HERE / "open_again.sh").read_text(encoding="utf-8")
+        script = script.replace("/tmp/", f"{td}/").replace("/proc/", f"{td}/proc/").replace("/usr/bin/bash", "bash")
+        return subprocess.run(["bash", "-c", script, "open_again.sh", *args], text=True, capture_output=True,
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(td), **env}, timeout=10)
+
+    def test_the_start_script_of_the_program_runs_again_with_the_new_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            app = td / "editor.sh"
+            app.write_text(
+                'printf "%s|" "${CRANOS_OPEN_FILE:-}" "${CRANOS_OPEN_URL:-}" "${WAYLAND_DISPLAY:-}" "${DISPLAY:-}" '
+                '"${CRANOS_VENUS_OPAQUE_FD:-}" "${CRANOS_OPEN_AGAIN:-}" "${CRANOS_OPEN_HANDLER:-}" "$PWD"\n'
+                'echo; exit 3\n', encoding="utf-8")
+            document = td / "it's $(x) two.txt"
+            document.write_text("2")
+            # The first start had a file too. The second one must not open it again.
+            session = {"CRANOS_OPEN_APP": str(app), "CRANOS_OPEN_FILE": "/grants/1/first.txt",
+                       "CRANOS_OPEN_HANDLER": "/mnt/open_again.sh", "WAYLAND_DISPLAY": "wayland-0"}
+            home = str(td)
+            output = td / "output"
+            res = self.run_handler(td, str(document), **session)
+            self.assertEqual((res.returncode, res.stderr), (3, ""))
+            self.assertEqual(output.read_text(), f"{document}||wayland-0|||1||{home}|\n")
+
+            link = "https://example.org/?a=1&b=$(x)"
+            output.write_text("before\n")
+            self.assertEqual(self.run_handler(td, link, **session).returncode, 3)
+            self.assertEqual(output.read_text(), f"before\n|{link}|wayland-0|||1||{home}|\n")
+
+            output.unlink()
+            for bad in (str(td / "lost"), "relative.txt", "file:///etc/passwd", "--flag"):
+                self.assertEqual(self.run_handler(td, bad, **session).returncode, 2, bad)
+            self.assertNotEqual(self.run_handler(td, str(document)).returncode, 0)
+            self.assertNotEqual(self.run_handler(td, str(document), "more", **session).returncode, 0)
+            self.assertFalse(output.exists())
+
+    def test_a_restored_guest_takes_the_variables_of_its_display_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            app = td / "editor.sh"
+            app.write_text('echo "$CRANOS_OPEN_FILE|${DISPLAY:-}|${NAME:-}|${CRANOS_VENUS_OPAQUE_FD:-}"\n', encoding="utf-8")
+            document = td / "a.txt"
+            document.write_text("")
+            opaque = td / "venus-opaque-fd"
+            opaque.write_text("")
+            (td / "cranos-x11.pid").write_text("42\n")
+            (td / "proc/42").mkdir(parents=True)
+            (td / "proc/42/environ").write_bytes(b"\0".join([
+                f"CRANOS_OPEN_APP={app}".encode(), b"DISPLAY=:0", b"NAME=two\nlines", b"bad-name=1", b"",
+                b"CRANOS_OPEN_FILE=/grants/1/first.txt", f"CRANOS_WL_OPAQUE_FD_FILE={opaque}".encode(), b""]))
+            res = self.run_handler(td, str(document))
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            self.assertEqual((td / "output").read_text(), f"{document}|:0|two\nlines|1\n")
 
 
 class XkbcompCacheTests(unittest.TestCase):

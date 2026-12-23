@@ -643,6 +643,9 @@ pub(crate) unsafe fn handle_clipboard_put(
     unsafe {
         read_guest_user_bytes(mem, cr3, gva, &mut buf)?;
     }
+    if cranos_runtime::guest_request::is_frame(&buf) {
+        return Some(crate::guest_requests::receive(id, &buf));
+    }
     crate::clipboard::guest_put_bundle(id, &buf).ok()
 }
 
@@ -5444,12 +5447,14 @@ pub fn exec_workspace_in_linux_vm(
 /// The catalog supplies the only launch parameters. The temporary disk has
 /// no host inputs unless an explicit single-file intent handoff is supplied.
 /// Only an explicit volume grant outlives a session.
-/// Initial file or directory handoff attached when cold-launching a Linux container.
-pub enum OpenHandoff<'a> {
+/// What a program opens when it starts.
+pub enum OpenHandoff {
     /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
-    CopiedFile(&'a str, &'a [u8]),
+    CopiedFile(String, Vec<u8>),
     /// Zero-copy live VFS capability grant mounted at `/grants/1/<name>`.
-    LiveGrant { host_path: &'a str, is_dir: bool },
+    LiveGrant { host_path: String, is_dir: bool },
+    /// The address of a page or a mail.
+    Link(String),
 }
 
 pub async fn run_installed(
@@ -5462,7 +5467,7 @@ pub async fn run_installed(
 pub async fn run_installed_with_handoff(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
-    handoff: Option<OpenHandoff<'_>>,
+    handoff: Option<&OpenHandoff>,
 ) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
@@ -5474,8 +5479,8 @@ pub async fn run_installed_with_handoff(
     };
     let initial_grant = match handoff {
         Some(OpenHandoff::LiveGrant { host_path, is_dir }) => Some(crate::vfs_ro::PendingGrant {
-            host_path: String::from(host_path),
-            is_dir,
+            host_path: host_path.clone(),
+            is_dir: *is_dir,
         }),
         _ => None,
     };
@@ -5607,7 +5612,8 @@ pub async fn run_installed_with_handoff(
     let guest_mem_mib = sized.virtual_ram_mib;
     let open_path_arg = match (&initial_grant_path, &handoff) {
         (Some(p), _) => Some(p.as_str()),
-        (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(*rel),
+        (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(rel.as_str()),
+        (None, Some(OpenHandoff::Link(address))) => Some(address.as_str()),
         _ => None,
     };
     let script = target.script_with_open_file(open_path_arg);
@@ -5641,6 +5647,7 @@ pub async fn run_installed_with_handoff(
         0
     };
     let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
+    let opens_link = matches!(handoff, Some(OpenHandoff::Link(_)));
     let is_zygote = target.program() == "zygote";
     // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
     // instead of reusing or capturing `app:{app_key}`, because `app_key` does not capture per-run
@@ -5780,15 +5787,15 @@ pub async fn run_installed_with_handoff(
                         flags: &flags_str,
                         mounts: &base_mounts_str,
                         share_group: base_share_group.unwrap_or(""),
-                        open_url: "",
-                        open_file: base_open_file,
+                        open_url: if opens_link { base_open_file } else { "" },
+                        open_file: if opens_link { "" } else { base_open_file },
                     },
                 )
             } else {
                 crate::vm_snapshot_host::make_fresh_cookie(
                     restore_gen,
-                    "",
-                    open_path_arg.unwrap_or(""),
+                    if opens_link { base_open_file } else { "" },
+                    if opens_link { "" } else { open_path_arg.unwrap_or("") },
                 )
             };
             let t_restore0 = crate::cpu::now_nanos();

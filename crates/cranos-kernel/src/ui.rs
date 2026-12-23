@@ -167,6 +167,8 @@ pub enum UiAction {
         path: String,
         target: cranos_runtime::intent::IntentTarget,
     },
+    /// Opens the address of a question. `allow` stops the questions for this session.
+    OpenLink { question: crate::links::Question, allow: bool },
     FilesSetDefault {
         media: cranos_runtime::intent::MediaType,
         verb: cranos_runtime::intent::IntentVerb,

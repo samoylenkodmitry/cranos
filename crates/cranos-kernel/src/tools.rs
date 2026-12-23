@@ -29,6 +29,7 @@ use crate::power::{self, PowerProfile};
 use crate::ring0;
 use crate::sandbox;
 use crate::smp;
+use crate::svm::OpenHandoff;
 use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
@@ -2997,7 +2998,16 @@ pub fn start_guest_with_grant(
     host_path: String,
     is_dir: bool,
 ) -> String {
-    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)), Vec::new(), None)
+    start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant { host_path, is_dir }), Vec::new(), None)
+}
+
+/// Starts a program that opens this address first.
+pub fn start_guest_with_link(entry: usize, temporary: bool, address: String) -> String {
+    start_guest_inner(Some(entry), temporary, Some(OpenHandoff::Link(address)), Vec::new(), None)
+}
+
+fn copied(open_file: Option<(String, Vec<u8>)>) -> Option<OpenHandoff> {
+    open_file.map(|(rel, bytes)| OpenHandoff::CopiedFile(rel, bytes))
 }
 
 pub fn start_guest_with_file(
@@ -3005,7 +3015,7 @@ pub fn start_guest_with_file(
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, Vec::new(), None)
+    start_guest_inner(entry, temporary, copied(open_file), Vec::new(), None)
 }
 
 pub fn start_guest_with_file_for_profile(
@@ -3014,7 +3024,7 @@ pub fn start_guest_with_file_for_profile(
     open_file: Option<(String, Vec<u8>)>,
     profile_id: Option<String>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, Vec::new(), profile_id)
+    start_guest_inner(entry, temporary, copied(open_file), Vec::new(), profile_id)
 }
 
 pub fn start_guest_with_file_and_mounts(
@@ -3023,7 +3033,7 @@ pub fn start_guest_with_file_and_mounts(
     open_file: Option<(String, Vec<u8>)>,
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, extra_mounts, None)
+    start_guest_inner(entry, temporary, copied(open_file), extra_mounts, None)
 }
 
 /// Starts the package builder with its job. The guest holds `running` until it ends.
@@ -3032,7 +3042,7 @@ pub fn start_builder_guest(
     job: (String, Vec<u8>),
     running: crate::app_installer::BuilderRun,
 ) -> String {
-    start_entry(target, true, Some(job), None, Some(running))
+    start_entry(target, true, copied(Some(job)), None, Some(running))
 }
 
 /// Launches a synthesized [`cranos_runtime::linux_app::Entry`] tagged with its resolved
@@ -3043,7 +3053,7 @@ pub fn start_custom_guest_entry_for_profile(
     open_file: Option<(String, Vec<u8>)>,
     profile_id: Option<String>,
 ) -> String {
-    start_entry(target, temporary, open_file, profile_id, None)
+    start_entry(target, temporary, copied(open_file), profile_id, None)
 }
 
 /// An image with this file has a supervisor that uses the saved home of its container and waits for
@@ -3055,11 +3065,10 @@ const GROUP_HOME_MARKER: &str = "cran-group-home-v1";
 fn start_with_shared_home(
     target: cranos_runtime::linux_app::Entry,
     index: Option<usize>,
-    grant: Option<crate::vfs_ro::PendingGrant>,
-    copied_file: bool,
+    handoff: Option<OpenHandoff>,
     profile_id: Option<String>,
 ) -> Result<String, String> {
-    if copied_file {
+    if matches!(handoff, Some(OpenHandoff::CopiedFile(..))) {
         return Err(format!(
             "'{}' shares its container with other applications. It cannot open a copy of a file.",
             target.label
@@ -3067,20 +3076,17 @@ fn start_with_shared_home(
     }
     let mut jobs = guests();
     if let Some((host, running)) = crate::zygote_bridge::find_home_host(&target) {
-        if running && grant.is_none() {
+        if running && handoff.is_none() {
             let _ = crate::live_window::focus_surface(host.surface);
             return Ok(format!("focused surface_id={}", host.surface));
         }
-        let open_file = grant
-            .map(|g| crate::vfs_ro::add_live_grant(host, &g.host_path, g.is_dir))
-            .transpose()
-            .map_err(|reason| {
-                if reason.contains("no active VFS lease") {
-                    String::from("The container still starts. Open the file again in a few seconds.")
-                } else {
-                    reason
-                }
-            })?;
+        let open_file = add_to_running(host, handoff.as_ref()).map_err(|reason| {
+            if reason.contains("no active VFS lease") {
+                String::from("The container still starts. Open the file again in a few seconds.")
+            } else {
+                reason
+            }
+        })?;
         let (_, app_id) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
             host,
             index,
@@ -3108,7 +3114,13 @@ fn start_with_shared_home(
         cranos_runtime::zygote::ZygoteHostCaps::from_entry(&host),
         true,
     )?;
-    let open_file = grant.as_ref().map(crate::vfs_ro::PendingGrant::guest_path);
+    let open_file = match &handoff {
+        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => {
+            Some(crate::vfs_ro::PendingGrant { host_path: host_path.clone(), is_dir: *is_dir }.guest_path())
+        }
+        Some(OpenHandoff::Link(address)) => Some(address.clone()),
+        _ => None,
+    };
     let (_, app_id) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
         binding,
         index,
@@ -3117,14 +3129,13 @@ fn start_with_shared_home(
     )?;
     slot.start(|| {
         (id, async move {
-            let handoff = grant.as_ref().map(|g| crate::svm::OpenHandoff::LiveGrant {
-                host_path: &g.host_path,
-                is_dir: g.is_dir,
-            });
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
                 if crate::ext4::container_image_has_root_file(&target.disk(), GROUP_HOME_MARKER) {
-                    let result = crate::svm::run_installed_with_handoff(&host, binding, handoff).await;
+                    // The command for the application holds the link. The supervisor must not
+                    // give it to the next applications.
+                    let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
+                    let result = crate::svm::run_installed_with_handoff(&host, binding, first).await;
                     drop(group);
                     return result;
                 }
@@ -3133,7 +3144,7 @@ fn start_with_shared_home(
                 group.give_to(app_id, &target.label);
                 lease.set_application(index, &target, profile_id);
                 crate::clipboard::register_container(binding, target.label.clone(), target.clipboard_policy);
-                crate::svm::run_installed_with_handoff(&target, binding, handoff).await
+                crate::svm::run_installed_with_handoff(&target, binding, handoff.as_ref()).await
             }
             .await;
             if let Err(reason) = result {
@@ -3145,10 +3156,24 @@ fn start_with_shared_home(
     Ok(format!("session={id} queued app_id={app_id} surface_id={}", binding.surface))
 }
 
+/// Returns the name in a running guest for the file or the link that a program opens.
+fn add_to_running(
+    host: cranos_runtime::surface::Binding,
+    handoff: Option<&OpenHandoff>,
+) -> Result<Option<String>, String> {
+    match handoff {
+        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => {
+            crate::vfs_ro::add_live_grant(host, host_path, *is_dir).map(Some)
+        }
+        Some(OpenHandoff::Link(address)) => Ok(Some(address.clone())),
+        _ => Ok(None),
+    }
+}
+
 fn start_entry(
     mut target: cranos_runtime::linux_app::Entry,
     temporary: bool,
-    open_file: Option<(String, Vec<u8>)>,
+    handoff: Option<OpenHandoff>,
     profile_id: Option<String>,
     builder: Option<crate::app_installer::BuilderRun>,
 ) -> String {
@@ -3157,7 +3182,7 @@ fn start_entry(
         target.home_dir = None;
     }
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, None, None, open_file.is_some(), profile_id)
+        return start_with_shared_home(target, None, handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));
     }
     if let Some(ref group) = target.share_group
@@ -3165,7 +3190,7 @@ fn start_entry(
             group,
             target.image(),
             &target,
-            open_file.is_some(),
+            handoff.is_some(),
         )
         && let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
             host_binding,
@@ -3203,10 +3228,8 @@ fn start_entry(
     let result = slot.start(|| {
         (id, async move {
             let _builder = builder;
-            let handoff = open_file
-                .as_ref()
-                .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()));
-            if let Err(reason) = crate::svm::run_installed_with_handoff(&target, lease.0, handoff).await {
+            let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
+            if let Err(reason) = run.await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
                 lease.failed(&reason);
             }
@@ -3295,8 +3318,7 @@ pub fn start_zygote_group_vm(
 fn start_guest_inner(
     entry: Option<usize>,
     temporary: bool,
-    open_file: Option<(String, Vec<u8>)>,
-    live_grant: Option<(String, bool)>,
+    handoff: Option<OpenHandoff>,
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
     profile_id: Option<String>,
 ) -> String {
@@ -3323,9 +3345,7 @@ fn start_guest_inner(
         }
     }
     if crate::app_registry::shares_home(&target) {
-        let grant = live_grant
-            .map(|(host_path, is_dir)| crate::vfs_ro::PendingGrant { host_path, is_dir });
-        return start_with_shared_home(target, Some(index), grant, open_file.is_some(), profile_id)
+        return start_with_shared_home(target, Some(index), handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));
     }
     if let Some(ref group) = target.share_group
@@ -3333,16 +3353,10 @@ fn start_guest_inner(
             group,
             target.image(),
             &target,
-            open_file.is_some(),
+            matches!(handoff, Some(OpenHandoff::CopiedFile(..))),
         )
     {
-        let grant_result = match live_grant {
-            Some((ref host_path, is_dir)) => {
-                crate::vfs_ro::add_live_grant(host_binding, host_path, is_dir).map(Some)
-            }
-            None => Ok(None),
-        };
-        match grant_result {
+        match add_to_running(host_binding, handoff.as_ref()) {
             Ok(grant_path) => {
                 if let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
                     host_binding,
@@ -3383,17 +3397,8 @@ fn start_guest_inner(
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
-        let handoff = if let Some((ref host_path, is_dir)) = live_grant {
-            Some(crate::svm::OpenHandoff::LiveGrant {
-                host_path: host_path.as_str(),
-                is_dir,
-            })
-        } else {
-            open_file
-                .as_ref()
-                .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()))
-        };
-        if let Err(reason) = crate::svm::run_installed_with_handoff(&target, lease.0, handoff).await {
+        let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
+        if let Err(reason) = run.await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             lease.failed(&reason);
         }

@@ -210,6 +210,35 @@ pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
+    Link(String),
+}
+
+/// The last click or key of the person in a guest. The window can close before the guest answers,
+/// so this keeps the number of its program.
+#[derive(Clone, Copy)]
+pub struct PersonInput {
+    pub at_ns: u64,
+    pub launch_id: u32,
+}
+
+/// Returns the last click or key of the person in this guest.
+pub fn last_person_input(id: Binding) -> Option<PersonInput> {
+    windows().find(id)?.person_input
+}
+
+/// Names a program of a running guest. The name comes from the desktop. The guest cannot change it.
+pub fn trusted_label(id: Binding, launch_id: u32) -> String {
+    let session = {
+        let slot = windows();
+        slot.items.iter().find(|w| w.channel.id == id).and_then(|w| match w.app {
+            Some(app) => catalog().get(app).map(|e| e.label.clone()),
+            None => w.shared_title.clone(),
+        })
+    };
+    crate::zygote_bridge::app_label_for_launch(id, launch_id)
+        .or_else(|| crate::win_agent_host::app_label_for_launch(id, launch_id))
+        .or(session)
+        .unwrap_or_else(|| String::from("A program"))
 }
 
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
@@ -221,9 +250,11 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     if (caps & 1) != 0 {
         w.live_grants_supported = true;
     }
+    w.links_supported = (caps & 2) != 0;
     w.open_inbox.front().map(|item| match item {
         OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
+        OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
     })
 }
 
@@ -236,9 +267,13 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
         w.open_inbox.pop_front();
         return Some((Vec::new(), true));
     }
-    let OpenInboxItem::Copied { bytes, .. } = w.open_inbox.front()? else {
-        w.open_inbox.pop_front();
-        return Some((Vec::new(), true));
+    let bytes = match w.open_inbox.front()? {
+        OpenInboxItem::Copied { bytes, .. } => bytes.as_slice(),
+        OpenInboxItem::Link(address) => address.as_bytes(),
+        OpenInboxItem::DirectPath(_) => {
+            w.open_inbox.pop_front();
+            return Some((Vec::new(), true));
+        }
     };
     let total = bytes.len();
     if offset >= total {
@@ -254,13 +289,17 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
     Some((chunk, done))
 }
 
-fn push_inbox_item(app_index: usize, require_live_grants: bool, item: OpenInboxItem) -> Result<Binding, OpenInboxItem> {
+fn push_inbox_item(
+    app_index: usize,
+    fits: impl Fn(&Window) -> bool,
+    item: OpenInboxItem,
+) -> Result<Binding, OpenInboxItem> {
     let binding = {
         let mut slot = windows();
         let Some(pos) = slot.items.iter().rposition(|w| {
             w.app == Some(app_index)
                 && w.inbox_supported
-                && (!require_live_grants || w.live_grants_supported)
+                && fits(w)
                 && w.open_inbox.len() < 4
         }) else {
             return Err(item);
@@ -314,7 +353,7 @@ pub fn deliver_open_grant_to_running(
     }
     .ok_or_else(|| String::from("no running live-grant container"))?;
     let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
-    match push_inbox_item(app_index, true, OpenInboxItem::DirectPath(grant_path.clone())) {
+    match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),
     }
@@ -333,7 +372,7 @@ pub fn deliver_open_file_to_running(
     }
     match push_inbox_item(
         app_index,
-        false,
+        |_| true,
         OpenInboxItem::Copied {
             name: String::from(name),
             bytes,
@@ -341,8 +380,14 @@ pub fn deliver_open_file_to_running(
     ) {
         Ok(b) => Ok(b),
         Err(OpenInboxItem::Copied { bytes, .. }) => Err(bytes),
-        Err(OpenInboxItem::DirectPath(_)) => Err(Vec::new()),
+        Err(_) => Err(Vec::new()),
     }
+}
+
+/// Gives an address to a program that already runs. Returns `false` when its guest takes no links
+/// or still has older items to open.
+pub fn deliver_link_to_running(app_index: usize, address: &str) -> bool {
+    push_inbox_item(app_index, |w| w.links_supported, OpenInboxItem::Link(String::from(address))).is_ok()
 }
 
 struct Windows {
@@ -401,6 +446,8 @@ struct Window {
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
+    links_supported: bool,
+    person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
     /// Requests of the programs for the dock or for a new size, the newest last.
@@ -724,6 +771,9 @@ pub fn push_v2_event_by_host_id(
     let mut slot = windows();
     for w in &mut slot.items {
         if w.v2.by_host_id(host_id).is_some() {
+            if kind == BUTTON && b != 0 {
+                w.note_person(Some(host_id));
+            }
             let ok = w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
             drop(slot);
             if ok {
@@ -930,6 +980,21 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     }
     set_v2_focus(Some(eff));
     Some(eff)
+}
+
+/// Brings the last used window of a program to the front. The program got a file or an address, and
+/// the person wants to see it. Does nothing for a program without a window of its own.
+pub fn raise_program(label: &str) {
+    let last = V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .rev()
+        .find(|w| matches!(w.kind, WindowKind::Normal) && w.app_label == label)
+        .map(|w| w.host_id);
+    if let Some(host_id) = last {
+        let _ = activate_v2_dock_task(host_id);
+    }
 }
 
 /// Puts `host_id` with its owners and their windows back on the desktop.
@@ -1421,6 +1486,7 @@ pub fn keyboard_v2(host_id: HostWindowId, ev: InputEvent) -> bool {
             }
             w.v2_modifiers = mods;
             if down {
+                w.note_person(Some(host_id));
                 let _ = w.v2.push_event(host_id, KEY, code, 1, SCALE_1X_MILLI, 0);
             }
             drop(slot);
@@ -2189,6 +2255,12 @@ impl Window {
         self.app.is_some() || self.shared_title.is_some()
     }
 
+    /// Remembers a click or a key of the person. `window` is the host window that got it.
+    fn note_person(&mut self, window: Option<HostWindowId>) {
+        let launch_id = window.and_then(|w| self.v2.by_host_id(w)).map_or(0, |w| w.launch_id);
+        self.person_input = Some(PersonInput { at_ns: cpu::now_nanos(), launch_id });
+    }
+
     fn focus(&mut self, focused: bool, now: u64) {
         if self.focused == focused { return; }
         self.focused = focused;
@@ -2598,6 +2670,8 @@ impl Lease {
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
+            links_supported: false,
+            person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
@@ -2971,6 +3045,7 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
     }
     w.modifiers = mods;
     if down {
+        w.note_person(None);
         w.channel.push(id, KEY, code, 1, now);
     }
     drop(slot);
@@ -3133,6 +3208,9 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
             }
         }
     } else if let Some((btn_code, pressed)) = button {
+        if pressed != 0 {
+            w.note_person(None);
+        }
         w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);

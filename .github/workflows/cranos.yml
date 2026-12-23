@@ -410,12 +410,6 @@ jobs:
             python3 scripts/test_native_driver_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --scan-only
             python3 scripts/test_autonomous_drivers_boot.py --efi dist/cranos.efi --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
             python3 scripts/test_native_linker_boot.py --efi dist/cranos.efi --linker dist/cranos-ld.elf
-            python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
-              --capture "$RUNNER_TEMP/audio"
-            python3 scripts/test_audio_boot.py --efi dist/cranos.efi --stream --app dist/stream.elf \
-              --capture "$RUNNER_TEMP/streams"
-            python3 scripts/test_audio_loss_boot.py --efi dist/cranos.efi --app dist/stream.elf \
-              --capture "$RUNNER_TEMP/loss"
             python3 scripts/test_wifi_input_boot.py --efi dist/cranos.efi
             python3 scripts/test_persistent_captures_boot.py --efi dist/cranos.efi
             python3 scripts/test_fastboot_lazy_scan.py --efi dist/cranos.efi
@@ -428,3 +422,14 @@ jobs:
               --fault-rounds 10 --skip-timing
             echo "The timing and input boot tests run with KVM" >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record the sound of native processes with KVM
+        if: matrix.suite == 'workers'
+        run: |
+          # The runner has the device. Its user has no access right.
+          sudo chmod a+rw /dev/kvm
+          python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
+            --capture "$RUNNER_TEMP/audio"
+          python3 scripts/test_audio_boot.py --efi dist/cranos.efi --stream --app dist/stream.elf \
+            --capture "$RUNNER_TEMP/streams"
+          python3 scripts/test_audio_loss_boot.py --efi dist/cranos.efi --app dist/stream.elf \
+            --capture "$RUNNER_TEMP/loss"

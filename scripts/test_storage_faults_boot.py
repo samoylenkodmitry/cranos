@@ -163,9 +163,20 @@ def stop_a_slow_disk(client, disk):
     print(f"  the stop answered after {waited:.1f} s: {reply}", flush=True)
     # A second click must not end the guest in the middle of a write.
     again = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
-    wait_stopped(client, 180)
-    print(f"  the guest ended after {time.monotonic() - asked:.1f} s and "
-          f"{disk.count['write'] - before} writes, the disk lost {disk.cut_power()} sectors", flush=True)
+    # The number of writes differs from run to run. The stop goes on while the disk gets requests.
+    done, last, noted = disk.delayed, time.monotonic(), asked
+    while (state := json.loads(client.get("/storage/service")[0]))["state"] != "stopped":
+        now = time.monotonic()
+        if disk.delayed != done:
+            done, last = disk.delayed, now
+        if now - noted > 30:
+            noted = now
+            print(f"  {now - asked:.0f} s: {disk.count}", flush=True)
+        assert now - last < 30, f"no request for 30 s after {now - asked:.0f} s, {disk.count}, {state}"
+        assert now - asked < 600, f"no end after 600 s, {disk.count}, {state}"
+        time.sleep(0.2)
+    print(f"  the guest ended after {time.monotonic() - asked:.1f} s, {disk.count['write'] - before} writes and "
+          f"{disk.delayed} requests, the disk lost {disk.cut_power()} sectors", flush=True)
     for name in ("kept", "part-39"):
         assert read_ext4(disk.image.name, f"/{name}") == text, f"the disk lost {name}"
     assert waited > 14 and not reply["ok"] and "still saves" in reply["error"], (waited, reply)

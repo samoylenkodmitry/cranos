@@ -1,9 +1,10 @@
 use cranos_runtime::block_volume::{
     GPT_VOLUME_TYPE_GUID, HEADER, Id, crc32_ieee, discover_all_volumes,
 };
+use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::linux_app;
 use cranos_runtime::system_config::{
-    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAX_BOOT_APPS,
+    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAGIC, MAX_BOOT_APPS,
     MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key, stream_save_outcome,
 };
 use cranos_runtime::vr_bus::Codec;
@@ -24,6 +25,7 @@ fn system_config_roundtrip_and_corruption_rejection() {
             floor_offset_mm: -140,
         },
         audio: cranos_runtime::audio::AudioConfig::default(),
+        look: DesktopLook::default(),
         containers: Vec::new(),
         intents: Vec::new(),
         boot_apps: Vec::new(),
@@ -400,4 +402,24 @@ fn display_output_preferences_roundtrip_and_reject_invalid_connectors() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn desktop_look_roundtrip_keeps_old_files_readable() {
+    let usual = SystemConfig::default().encode().unwrap();
+    assert!(!String::from_utf8_lossy(&usual[12..]).contains("desktop."));
+    assert_eq!(SystemConfig::decode(&usual).unwrap().look, DesktopLook::default());
+
+    for appearance in Appearance::ALL {
+        for accent in Accent::ALL {
+            let cfg = SystemConfig { look: DesktopLook { appearance, accent }, ..SystemConfig::default() };
+            assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap().look, cfg.look);
+        }
+    }
+
+    let mut wrong = b"desktop.accent=plaid\n".to_vec();
+    let mut file = MAGIC.to_vec();
+    file.extend_from_slice(&crc32_ieee(&wrong).to_le_bytes());
+    file.append(&mut wrong);
+    assert_eq!(SystemConfig::decode(&file).unwrap_err(), "invalid desktop.accent");
 }

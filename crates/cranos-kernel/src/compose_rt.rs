@@ -28,7 +28,7 @@ use crate::cranscript::{
     invoke_closure_hosted, parse_program,
 };
 use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
-use cranos_shell::theme::{self, palette, radius, size, space, text};
+use cranos_shell::theme::{self, canvas, palette, radius, size, space, text};
 
 const APP_DIR_PREFIX: &str = "/ram/apps/";
 const APP_EXT: &str = ".cp.cs";
@@ -2353,7 +2353,11 @@ pub fn ComposeAppsView(host_rev: u64) {
             let store_box = Rc::clone(&store);
             let perr_box = parse_err.clone();
             Box(
-                Modifier::empty().fill_max_width().weight(1.0),
+                Modifier::empty()
+                    .fill_max_width()
+                    .weight(1.0)
+                    .background(canvas())
+                    .rounded_corners(radius::ROW),
                 BoxSpec {
                     content_alignment: Alignment::BOTTOM_CENTER,
                     propagate_min_constraints: false,

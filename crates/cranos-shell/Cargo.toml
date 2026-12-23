@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
 cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
+cranos-runtime = { path = "../cranos-runtime" }
 libm = "0.2"
 
 [dev-dependencies]

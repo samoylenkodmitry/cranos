@@ -12,6 +12,7 @@ use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
+    is_v2_dock_eligible, owned_windows,
     capture_focused_owner_chain, decide_targeted_window_button,
     is_v2_focus_eligible, purge_v2_session_windows, release_chord, resolve_blocking_modal,
     resolve_global_bar_app_label, resolve_v2_focus_after_sync,
@@ -424,6 +425,8 @@ struct V2HostWindow {
     rect: WinRect,
     saved_rect: Option<WinRect>,
     maximized: bool,
+    /// In the dock only. The window keeps its place and takes no new picture.
+    minimized: bool,
     bitmap: Option<ImageBitmap>,
     bitmap_seq: u64,
     frame_geom_w: u32,
@@ -462,20 +465,23 @@ pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
     ids
 }
 
+impl V2HostWindow {
+    fn entry(&self) -> V2WindowEntry {
+        V2WindowEntry {
+            host_id: self.host_id,
+            session_id: self.binding.surface,
+            run_id: cranos_runtime::focus_contract::RunId(u64::from(self.launch_id)),
+            parent_host_id: self.parent_host_id,
+            kind: self.kind,
+            modal_scope: self.modal_scope,
+            app_label: self.app_label.clone(),
+            title: self.title.clone(),
+        }
+    }
+}
+
 fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
-    st.windows
-        .iter()
-        .map(|w| V2WindowEntry {
-            host_id: w.host_id,
-            session_id: w.binding.surface,
-            run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
-            parent_host_id: w.parent_host_id,
-            kind: w.kind,
-            modal_scope: w.modal_scope,
-            app_label: w.app_label.clone(),
-            title: w.title.clone(),
-        })
-        .collect()
+    st.windows.iter().map(V2HostWindow::entry).collect()
 }
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
@@ -870,6 +876,7 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
         if hidden {
             st.saved_recovery_focus = Some(eff);
         }
+        restore_v2_windows_locked(&mut st, eff);
         st.pending_raise = Some(eff);
         hidden
     };
@@ -878,6 +885,50 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     }
     set_v2_focus(Some(eff));
     Some(eff)
+}
+
+/// Puts `eff`, its owners and all their windows back on the desktop.
+fn restore_v2_windows_locked(st: &mut V2HostWindowsState, eff: HostWindowId) {
+    if !st.windows.iter().any(|w| w.minimized) {
+        return;
+    }
+    let entries = v2_window_entries_locked(st);
+    let owner = capture_focused_owner_chain(&entries, Some(eff)).last().copied().unwrap_or(eff);
+    let back = owned_windows(&entries, owner);
+    for w in st.windows.iter_mut().filter(|w| back.contains(&w.host_id)) {
+        w.minimized = false;
+    }
+    st.layout_rev = st.layout_rev.wrapping_add(1);
+}
+
+/// Moves a guest window with its dialogs and menus into the dock. The window below it takes
+/// the focus. `None` moves all guest windows.
+pub fn minimize_v2_windows(only: Option<HostWindowId>) {
+    let _ = dismiss_grabbing_v2_popups(None);
+    let lost_focus = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let gone = only.map(|host| owned_windows(&v2_window_entries_locked(&st), host));
+        for w in &mut st.windows {
+            if gone.as_ref().is_none_or(|gone| gone.contains(&w.host_id)) {
+                w.minimized = true;
+                // The next frame draws a new surface when the window comes back.
+                w.window_state = None;
+            }
+        }
+        let focused = st.focused;
+        st.pending_raise = None;
+        st.layout_rev = st.layout_rev.wrapping_add(1);
+        st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id))
+    };
+    if lost_focus {
+        set_v2_focus(None);
+    }
+}
+
+/// Guest windows that are in the dock only.
+pub fn v2_minimized() -> Vec<HostWindowId> {
+    let st = V2_HOST_WINDOWS.lock();
+    st.windows.iter().filter(|w| w.minimized).map(|w| w.host_id).collect()
 }
 
 /// Consumes a pending programmatic Cranpose raise once the target window has a bound state.
@@ -946,6 +997,7 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 "csd": w.csd,
                 "focused": focused_id == Some(w.host_id.0),
                 "hidden_by_recovery": rec_binding == Some(w.binding),
+                "minimized": w.minimized,
                 "x": w.rect.x as i32,
                 "y": w.rect.y as i32,
                 "w": w.rect.w as i32,
@@ -1587,9 +1639,11 @@ fn sync_v2_windows(
         for (sn, app_label) in snaps.iter().zip(snap_labels.iter()) {
             let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
             let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
-            let parent_rect = sn
+            let parent = sn
                 .parent_host_id
-                .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid).map(|w| w.rect));
+                .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid));
+            let parent_rect = parent.map(|w| w.rect);
+            let minimized = parent.is_some_and(|w| w.minimized);
 
             if let Some(idx) = existing {
                 let hw = &mut st.windows[idx];
@@ -1685,6 +1739,7 @@ fn sync_v2_windows(
                     rect,
                     saved_rect: None,
                     maximized: false,
+                    minimized,
                     bitmap: None,
                     bitmap_seq: 0,
                     frame_geom_w: fw as u32,
@@ -1699,6 +1754,7 @@ fn sync_v2_windows(
 
             if let Some(frame) = sn.front.as_ref()
                 && let Some(hw) = st.windows.iter().find(|w| w.host_id == sn.host_id)
+                && !hw.minimized
                 && frame.commit_seq > hw.bitmap_seq
                 && let Some(cropped) = frame.crop_visible_geometry()
             {
@@ -1728,17 +1784,8 @@ fn sync_v2_windows(
         let cur_entries: Vec<V2WindowEntry> = st
             .windows
             .iter()
-            .filter(|w| rec_binding != Some(w.binding))
-            .map(|w| V2WindowEntry {
-                host_id: w.host_id,
-                session_id: w.binding.surface,
-                run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
-                parent_host_id: w.parent_host_id,
-                kind: w.kind,
-                modal_scope: w.modal_scope,
-                app_label: w.app_label.clone(),
-                title: w.title.clone(),
-            })
+            .filter(|w| rec_binding != Some(w.binding) && !w.minimized)
+            .map(V2HostWindow::entry)
             .collect();
         let visible_newly_mapped: Vec<HostWindowId> = newly_mapped
             .iter()
@@ -1746,7 +1793,7 @@ fn sync_v2_windows(
             .filter(|&hid| {
                 st.windows
                     .iter()
-                    .any(|w| w.host_id == hid && rec_binding != Some(w.binding))
+                    .any(|w| w.host_id == hid && rec_binding != Some(w.binding) && !w.minimized)
             })
             .collect();
         let next_focused = resolve_v2_focus_after_sync(
@@ -1848,7 +1895,7 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
         let visible: Vec<V2HostWindow> = st
             .windows
             .iter()
-            .filter(|w| rec_binding != Some(w.binding))
+            .filter(|w| rec_binding != Some(w.binding) && !w.minimized)
             .cloned()
             .collect();
         (visible, st.focused, st.layout_rev)
@@ -1928,6 +1975,13 @@ fn V2GuestWindowFrame(
         sh_max.borrow_mut().notify();
     });
     let active = shared.borrow().desktop.shows_active(win_state, focused);
+    let sh_min = Rc::clone(&shared);
+    let minimize = is_v2_dock_eligible(&win.entry()).then(|| {
+        Action::new(move || {
+            minimize_v2_windows(Some(hid));
+            sh_min.borrow_mut().notify();
+        })
+    });
     let bar = (!win.csd && !is_overlay).then(|| {
         let mut drag = Modifier::empty();
         if !maximized {
@@ -1944,7 +1998,7 @@ fn V2GuestWindowFrame(
                     request_v2_window_close(hid);
                     shared.borrow_mut().notify();
                 })),
-                minimize: None,
+                minimize,
                 zoom: Some(zoom),
             },
             drag: on_double_press(drag, hid.0, Rc::new(move || double.run())),
@@ -3375,6 +3429,7 @@ pub fn status_json() -> String {
                     "h": w.rect.h,
                     "commit_seq": w.bitmap_seq,
                     "focused": st.focused == Some(w.host_id),
+                    "minimized": w.minimized,
                 })
                 .to_string()
             })

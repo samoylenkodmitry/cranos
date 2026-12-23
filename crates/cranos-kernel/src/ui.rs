@@ -141,6 +141,8 @@ pub enum UiAction {
     WinMinimize(AppId),
     WinMaximize(AppId),
     WinMinimizeAll,
+    /// Moves a guest window into the dock.
+    MinimizeV2Window(cranos_runtime::focus_contract::HostWindowId),
     SwitchWorkspace(u8),
     ToggleLayout,
     OpenApplication(u64),
@@ -650,6 +652,7 @@ impl PartialEq for UiHandle {
 #[composable]
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
+    cranos_shell::theme::FollowLook();
     let rev = rememberMutableStateOf(|| 0u64);
     // Unconditional fixed slot order for per-window ScrollStates
     let sc0 = remember(|| ScrollState::new(0.0)).with(|s| *s);

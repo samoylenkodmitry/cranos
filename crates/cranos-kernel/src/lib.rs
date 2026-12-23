@@ -973,7 +973,7 @@ fn init_gpu_and_update_ui(
             };
             if record_error {
                 s.desktop
-                    .show_toast(format!("RTX GPU init failed (CPU fallback): {e}"), cpu::now_nanos());
+                    .show_toast(format!("The graphics card did not start. The processor does its work: {e}"), cpu::now_nanos());
                 s.load_error = Some(e);
             }
             s.notify();
@@ -1012,7 +1012,7 @@ fn ensure_gpu_compute_for_llm(
                 s.gpu_ready = false;
                 s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
                 s.desktop.show_toast(
-                    format!("LLM using CPU (RTX 2070 held by Venus display session: {reason})"),
+                    format!("The model runs on the processor. A Linux app uses the graphics card: {reason}"),
                     cpu::now_nanos(),
                 );
                 s.notify();
@@ -1313,7 +1313,7 @@ impl BootAutostart {
                         kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
                         let mut s = shared.borrow_mut();
                         s.desktop
-                            .show_toast(format!("Autostart '{}' failed: {res}", entry.label), now);
+                            .show_toast(format!("{} did not start: {res}", entry.label), now);
                         s.notify();
                     } else {
                         kprintln!(
@@ -3142,6 +3142,7 @@ fn kernel_main(
                             }
                             "minimize_all" => {
                                 let mut s = shared.borrow_mut();
+                                live_window::minimize_v2_windows(None);
                                 s.desktop.minimize_all();
                                 s.notify();
                             }
@@ -3163,7 +3164,7 @@ fn kernel_main(
                                     let mut s = shared.borrow_mut();
                                     s.desktop.snap_window(id, zone);
                                     s.desktop.show_toast(
-                                        format!("Snapped {} ({})", id.dock_label(), zone.label()),
+                                        format!("{}: {}", id.name(), zone.label()),
                                         cpu::now_nanos(),
                                     );
                                     s.notify();
@@ -3280,6 +3281,7 @@ fn kernel_main(
                                     .as_str()
                                 {
                                     "general" => system_ui::SystemTab::General,
+                                    "appearance" => system_ui::SystemTab::Appearance,
                                     "apps" => system_ui::SystemTab::Apps,
                                     "shortcuts" => system_ui::SystemTab::Shortcuts,
                                     "installer" => system_ui::SystemTab::Installer,
@@ -4948,7 +4950,10 @@ fn kernel_main(
                     if let Some((pol, label)) = clipboard::toggle_container_policy(binding) {
                         let mut sh = shared.borrow_mut();
                         sh.desktop.show_toast(
-                            format!("{label} clipboard policy: {}", pol.label()),
+                            match pol {
+                                cranos_runtime::clipboard::ClipboardPolicy::Auto => format!("{label} reads the clipboard without a question"),
+                                cranos_runtime::clipboard::ClipboardPolicy::Manual => format!("{label} gets the clipboard only from you"),
+                            },
                             now,
                         );
                         sh.notify();
@@ -4956,10 +4961,10 @@ fn kernel_main(
                 }
                 UiAction::SelectClipboardEntry(generation) => {
                     let now = cpu::now_nanos();
-                    if let Some(new_gen) = clipboard::select_history(generation) {
+                    if clipboard::select_history(generation).is_some() {
                         let mut sh = shared.borrow_mut();
                         sh.desktop.show_toast(
-                            format!("Active clipboard set to #{new_gen}"),
+                            String::from("The clipboard holds this text again"),
                             now,
                         );
                         sh.notify();
@@ -4996,7 +5001,7 @@ fn kernel_main(
                         }
                         Err(err) => {
                             let mut sh = shared.borrow_mut();
-                            sh.desktop.show_toast(format!("Audio update failed: {err}"), now);
+                            sh.desktop.show_toast(format!("The sound setting did not change: {err}"), now);
                             sh.notify();
                         }
                     }
@@ -5007,9 +5012,9 @@ fn kernel_main(
                     let mut sh = shared.borrow_mut();
                     sh.desktop.show_toast(
                         String::from(if ok {
-                            "Played audio test chime"
+                            "Played the test sound"
                         } else {
-                            "Audio muted or no active sink"
+                            "The sound is off or has no output"
                         }),
                         now,
                     );
@@ -5514,7 +5519,7 @@ fn kernel_main(
                     Ok(()) => {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(
-                            String::from("Starting Multi-FS Storage Service..."),
+                            String::from("The storage service starts"),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -5522,7 +5527,7 @@ fn kernel_main(
                     Err(err) => {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(
-                            format!("Storage Service start failed: {err}"),
+                            format!("The storage service did not start: {err}"),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -5532,7 +5537,7 @@ fn kernel_main(
                     storage_bridge::sync_and_unmount_all();
                     let mut s = shared.borrow_mut();
                     s.desktop.show_toast(
-                        String::from("Synced & unmounted Storage Service partitions"),
+                        String::from("All disks of the storage service are ejected"),
                         cpu::now_nanos(),
                     );
                     s.notify();
@@ -5614,7 +5619,7 @@ fn kernel_main(
                             s.desktop.active_input = desktop::InputTarget::None;
                         }
                         s.desktop.show_toast(
-                            String::from("Removed container from LINUX.CFG"),
+                            String::from("Removed the container"),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -5622,7 +5627,7 @@ fn kernel_main(
                     Err(err) => {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(
-                            format!("Remove container failed: {err}"),
+                            format!("The container was not removed: {err}"),
                             cpu::now_nanos(),
                         );
                         s.notify();
@@ -5812,7 +5817,12 @@ fn kernel_main(
                     }
                     let _ = raise_builtin_window(&mut ui, id);
                 }
+                UiAction::MinimizeV2Window(host_id) => {
+                    live_window::minimize_v2_windows(Some(host_id));
+                    shared.borrow_mut().notify();
+                }
                 UiAction::WinMinimizeAll => {
+                    live_window::minimize_v2_windows(None);
                     let mut s = shared.borrow_mut();
                     s.desktop.minimize_all();
                     s.notify();
@@ -5962,7 +5972,7 @@ fn kernel_main(
                     if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
                         let mut s = shared.borrow_mut();
                         s.files.status = format!("Open error: {}", e);
-                        s.desktop.show_toast(format!("Open failed: {e}"), cpu::now_nanos());
+                        s.desktop.show_toast(format!("The file did not open: {e}"), cpu::now_nanos());
                         s.notify();
                     }
                 }
@@ -5970,7 +5980,7 @@ fn kernel_main(
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
                         s.files.status = format!("Open With error: {}", e);
-                        s.desktop.show_toast(format!("Open failed: {e}"), cpu::now_nanos());
+                        s.desktop.show_toast(format!("The file did not open: {e}"), cpu::now_nanos());
                         s.notify();
                     }
                 }
@@ -6113,7 +6123,7 @@ fn kernel_main(
                             s.editor.last_error.clear();
                             s.editor.status = format!("Reloaded {} ({} B)", target, n);
                             s.desktop.show_toast(
-                                format!("Hot-reloaded {} ({} B)", target, n),
+                                format!("Loaded {target} again, {}", cranos_shell::files::bytes_text(n as u64)),
                                 cpu::now_nanos(),
                             );
                             s.notify();

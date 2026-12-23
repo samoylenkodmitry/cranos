@@ -3928,18 +3928,15 @@ async fn freeze_and_drain_pooled_vfs(
     }
     let home_write_seq = match bsp_vol {
         Some(vol) => vol.save_for_snapshot(ended).await,
-        None => (!ended()).then_some(0),
+        None => Some(0),
     };
     let Some(home_write_seq) = home_write_seq else {
         return (FreezeVfsAction::DeclineSnapshot, 0);
     };
     loop {
-        let action = shared.pooled_vfs.lock().finish_for_freeze();
+        let action = shared.pooled_vfs.lock().finish_for_freeze(ended());
         match action {
             FreezeVfsAction::NeedDrain => {
-                if ended() {
-                    return (FreezeVfsAction::DeclineSnapshot, 0);
-                }
                 let _ = STORAGE_PART_BLK_CHANNEL.service_once();
                 let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
                 cranos_runtime::checkpoint().await;

@@ -1091,12 +1091,22 @@ static void kill_all_session_procs(
     const pid_t *clients,
     size_t n_clients
 ) {
-    for (size_t i = 0; i < n_clients; i++) {
-        if (clients[i] > 1) (void)kill(clients[i], SIGTERM);
+    pid_t live[MAX_SPAWNED_PIDS + 4];
+    size_t n_live = 0;
+    for (size_t i = 0; i < n_clients && n_live < MAX_SPAWNED_PIDS; i++) {
+        if (clients[i] > 1) live[n_live++] = clients[i];
     }
-    if (bridge > 1) (void)kill(bridge, SIGTERM);
-    if (xwl_pid > 1) (void)kill(xwl_pid, SIGTERM);
-    if (primary > 1) (void)kill(primary, SIGTERM);
+    if (bridge > 1) live[n_live++] = bridge;
+    if (xwl_pid > 1) live[n_live++] = xwl_pid;
+    if (primary > 1) live[n_live++] = primary;
+
+    for (size_t i = 0; i < n_live; i++) {
+        if (waitpid(live[i], NULL, WNOHANG) == 0) {
+            (void)kill(live[i], SIGTERM);
+        } else {
+            live[i] = 0;
+        }
+    }
 
     int all_reaped = 0;
     int64_t deadline = init_mono_ms() + 250;
@@ -1106,18 +1116,23 @@ static void kill_all_session_procs(
             all_reaped = 1;
             break;
         }
-        if (w <= 0) {
-            struct timespec ts = {0, 2000000}; /* 2 ms */
-            nanosleep(&ts, NULL);
+        if (w > 0) {
+            for (size_t i = 0; i < n_live; i++) {
+                if (live[i] == w) live[i] = 0;
+            }
+            continue;
         }
+        struct timespec ts = {0, 2000000}; /* 2 ms */
+        nanosleep(&ts, NULL);
     }
     if (!all_reaped) {
-        for (size_t i = 0; i < n_clients; i++) {
-            if (clients[i] > 1) (void)kill(clients[i], SIGKILL);
+        for (size_t i = 0; i < n_live; i++) {
+            if (live[i] > 1 && waitpid(live[i], NULL, WNOHANG) == 0) {
+                (void)kill(live[i], SIGKILL);
+            } else {
+                live[i] = 0;
+            }
         }
-        if (bridge > 1) (void)kill(bridge, SIGKILL);
-        if (xwl_pid > 1) (void)kill(xwl_pid, SIGKILL);
-        if (primary > 1) (void)kill(primary, SIGKILL);
         int64_t kill_deadline = init_mono_ms() + 500;
         while (init_mono_ms() < kill_deadline) {
             pid_t w = waitpid(-1, NULL, WNOHANG);

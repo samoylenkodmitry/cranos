@@ -28,12 +28,12 @@ use crate::svm::{
 };
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
-use cranos_runtime::guest_memory::SLOTS;
+use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
-    SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot,
-    cache_name, decode_disk_header, decode_manifest, encode_disk_header, encode_manifest,
-    sha256_chunk, verify_disk_chunk,
+    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
+    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
+    cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
+    encode_manifest, sha256_chunk, verify_disk_chunk,
 };
 
 /// Immutable live VM snapshot holding dedicated 2 MiB physical frames mapped read-only into
@@ -178,6 +178,33 @@ impl LiveVmSnapshot {
             clones_spawned: AtomicU64::new(0),
             total_cow_faults: AtomicU64::new(0),
         }))
+    }
+
+    /// Reads the guest's `CRNSCKY1` cookie protocol version directly from the captured immutable
+    /// 2 MiB chunk containing `platform.cookie_gpa`. Returns `0` if this snapshot has no cookie
+    /// page, the page is unmapped, or the header magic does not match.
+    pub fn cookie_version(&self) -> u32 {
+        let Some(platform) = self.manifest.platform.as_ref() else {
+            return 0;
+        };
+        if platform.cookie_gpa == 0 {
+            return 0;
+        }
+        let layout = GuestRamLayout::new(self.guest_ram_bytes);
+        let Some(off) = layout.gpa_to_offset(platform.cookie_gpa, 12) else {
+            return 0;
+        };
+        let chunk_idx = off >> 21;
+        let chunk_off = off & ((PAGE_2M as usize) - 1);
+        if chunk_off + 12 > PAGE_2M as usize {
+            return 0;
+        }
+        let Some(&(_, hpa)) = self.chunk_frames.iter().find(|&&(idx, _)| idx == chunk_idx) else {
+            return 0;
+        };
+        let header =
+            unsafe { core::slice::from_raw_parts((hpa as usize + chunk_off) as *const u8, 12) };
+        cookie_version_from_header(header).unwrap_or(0)
     }
 
     /// Serializes this live snapshot into a portable, SHA-256-verified `CRANDSK2` container
@@ -733,33 +760,46 @@ pub(crate) fn make_fresh_cookie(
         launch_flags: String::new(),
         open_url: String::from(open_url),
         open_file: String::from(open_file),
+        launch_mounts: String::new(),
+        launch_share_group: String::new(),
     }
 }
 
+/// Launch payload injected into a generic `base:{image}` warm container snapshot on restore.
+pub(crate) struct BaseLaunchSpec<'a> {
+    pub program: &'a str,
+    pub home_mode: &'a str,
+    pub flags: &'a str,
+    pub mounts: &'a str,
+    pub share_group: &'a str,
+    pub open_url: &'a str,
+    pub open_file: &'a str,
+}
+
 /// Constructs a per-clone [`SnapshotCookie`] targeting a generic `base:{image}` warm container
-/// snapshot, injecting the concrete app program, home mode, and capability flags on restore.
+/// snapshot, injecting the concrete app program, home mode, capability flags, host mounts, and
+/// optional shared zygote group on restore.
 pub(crate) fn make_base_launch_cookie(
     restore_gen: u64,
-    program: &str,
-    home_mode: &str,
-    flags: &str,
-    open_url: &str,
-    open_file: &str,
+    spec: &BaseLaunchSpec<'_>,
 ) -> SnapshotCookie {
-    let mut c = make_fresh_cookie(restore_gen, open_url, open_file);
-    c.launch_program = String::from(program);
-    c.launch_home = String::from(home_mode);
-    c.launch_flags = String::from(flags);
+    let mut c = make_fresh_cookie(restore_gen, spec.open_url, spec.open_file);
+    c.launch_program = String::from(spec.program);
+    c.launch_home = String::from(spec.home_mode);
+    c.launch_flags = String::from(spec.flags);
+    c.launch_mounts = String::from(spec.mounts);
+    c.launch_share_group = String::from(spec.share_group);
     c
 }
 
-/// Privatizes the 2 MiB CoW chunk containing `cookie_gpa` and writes the encoded 1024-byte
-/// `CRNSCKY1` cookie into the clone's private guest RAM before `VMRUN`.
+/// Privatizes the 2 MiB CoW chunk containing `cookie_gpa` and writes the encoded v1 (1024 B) or
+/// v2 (2048 B) `CRNSCKY1` cookie matching `guest_cookie_version` into the clone's private RAM.
 pub(crate) fn inject_cookie(
     npt: &mut NptTable,
     mem_table: &GuestMemTable,
     sparse_vm_id: Option<SparseVmId>,
     cookie_gpa: u64,
+    guest_cookie_version: u32,
     cookie: &SnapshotCookie,
     flush_tlb: impl FnMut(),
 ) -> Result<(), String> {
@@ -767,11 +807,11 @@ pub(crate) fn inject_cookie(
         return Ok(());
     }
     let encoded = cookie
-        .encode()
+        .encode_for_version(guest_cookie_version)
         .map_err(|e| format!("encode snapshot cookie failed: {e}"))?;
     npt.ensure_ram_range_writable_with(
         cookie_gpa,
-        SNAPSHOT_COOKIE_BYTES,
+        encoded.len(),
         || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
         flush_tlb,
     )?;

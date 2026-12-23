@@ -625,10 +625,12 @@ pub fn window_state(handle: u64) -> Option<WindowState> {
         .and_then(|a| a.window)
 }
 
-pub fn owns_window_state(state: WindowState) -> bool {
+/// Surface ID of the app window with this state.
+pub fn surface_of(state: WindowState) -> Option<u64> {
     apps()
         .iter()
-        .any(|a| a.life.status().surface.is_some() && a.window == Some(state))
+        .filter(|a| a.window == Some(state))
+        .find_map(|a| a.life.status().surface)
 }
 
 fn bind_window(surface: u64, window: WindowState) {
@@ -771,7 +773,8 @@ pub fn Windows(revision: u64) {
                                 accent,
                                 move || click(surface, Control::Save),
                             );
-                            crate::desktop_apps::DeBtn(
+                            crate::desktop_apps::DeTagBtn(
+                                "window:close".into(),
                                 "Hide".into(),
                                 Color::from_rgb_u8(36, 51, 75),
                                 ink,
@@ -783,6 +786,7 @@ pub fn Windows(revision: u64) {
                         BasicTextField(
                             editor.clone(),
                             Modifier::empty()
+                                .test_tag("app:input")
                                 .fill_max_width()
                                 .height(124.0)
                                 .background(Color::from_rgb_u8(30, 45, 68))

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Boot a guest that opens two windows with the same title. Close one of them.
+
+The guest runs the display server of the Linux bundle and a small client. Both need no
+GPU. The test selects a window by its ID, clicks the real control of this window and
+proves with the title of the other window that the other window still takes input. It
+runs on Linux with KVM, a C compiler, wayland-scanner and debugfs."""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, wait_released
+from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "linux_app"))
+from build import build_compositor  # noqa: E402
+
+START = """#!/bin/bash
+set -euo pipefail
+/mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket twins-0 &
+for ((i = 0; i < 200; i++)); do
+    [[ ! -S $XDG_RUNTIME_DIR/twins-0 ]] || break
+    sleep .05
+done
+WAYLAND_DISPLAY=twins-0 /mnt/twins
+"""
+
+
+def build_client(build):
+    protocols = {
+        "xdg-shell": "stable/xdg-shell/xdg-shell.xml",
+        "xdg-decoration-unstable-v1":
+            "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
+    }
+    sources = []
+    for name, path in protocols.items():
+        xml = Path("/usr/share/wayland-protocols") / path
+        header, code = build / f"{name}-client-protocol.h", build / f"{name}-client.c"
+        subprocess.run(["wayland-scanner", "client-header", xml, header], check=True)
+        subprocess.run(["wayland-scanner", "private-code", xml, code], check=True)
+        sources.append(code)
+    client = build / "twins"
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
+                    HERE / "guest_windows" / "twins.c", *sources, "-o", client,
+                    "-lwayland-client"], check=True)
+    return client
+
+
+def add_files(image, files):
+    """Write files into an ext4 image without a mount. The key is the path in the image."""
+    for path, source in files.items():
+        for command in (f"rm {path}", f"write {source} {path}",
+                        f"set_inode_field {path} mode 0100755"):
+            subprocess.run(["debugfs", "-w", "-R", command, image],
+                           check=True, capture_output=True, text=True)
+        size = subprocess.run(["debugfs", "-R", f"stat {path}", image],
+                              check=True, capture_output=True, text=True).stdout
+        assert f"Size: {source.stat().st_size}" in size, (path, size)
+
+
+def libraries(binary, names):
+    """Return the files of the shared libraries that the bundle does not hold."""
+    found = {}
+    for line in subprocess.check_output(["ldd", binary], text=True).splitlines():
+        name = line.split()[0]
+        if name.startswith(names):
+            found[f"/usr/lib/{name}"] = Path(line.split("=>")[1].split()[0]).resolve()
+    assert len(found) == len(names), found
+    return found
+
+
+def exercise(client, capture):
+    d = Desktop(client, capture)
+
+    def windows():
+        return {w["host_id"]: w for w in d.get("/vm/window").get("v2_windows", [])}
+
+    def wait(label, ready, timeout=60):
+        end = time.monotonic() + timeout
+        while not (found := ready(windows())):
+            assert time.monotonic() < end, (label, d.get("/vm/window"))
+            time.sleep(0.05)
+        return found
+
+    session = start_entry(d, 0)
+    pair = wait("two windows", lambda ws: len(ws) == 2 and ws)
+    titles = {w["title"] for w in pair.values()}
+    assert titles == {"Twin keys 0 buttons 0"}, pair
+    # Move the windows apart. Both views and both title bars are then in reach.
+    for column, host in enumerate(sorted(pair)):
+        x, y = d.center(d.control(window_id=host, tag="window:title"))
+        target = 420 + 620 * column, 300
+        for action, point in (("down", (x, y)), ("move", target), ("up", target)):
+            d.post("/input", {"type": "mouse", "action": action, "x": point[0], "y": point[1]})
+            time.sleep(0.1)
+    d.screen("twins")
+    closes = d.controls(tag="window:close", window=titles.pop(), reachable=True)
+    assert {c["window_id"]: c["owner"] for c in closes} == {
+        host: f"guest:{host}" for host in pair}, closes
+    gone, kept = sorted(pair)
+
+    # Real input reaches only the window that the pointer selects.
+    for host, keys in ((gone, 1), (kept, 1), (kept, 2)):
+        d.click(d.center(d.control(window_id=host, tag="guest:view")))
+        d.post("/input", {"type": "key", "code": "a"})
+        wait("typed key", lambda ws: ws[host]["title"].startswith(f"Twin keys {keys} "))
+    counts = windows()
+    assert counts[gone]["title"] == "Twin keys 1 buttons 1", counts
+    assert counts[kept]["title"] == "Twin keys 2 buttons 2", counts
+    assert counts[kept]["focused"] and not counts[gone]["focused"], counts
+
+    # Both windows show the same title again before the close.
+    d.click(d.center(d.control(window_id=gone, tag="guest:view")))
+    d.post("/input", {"type": "key", "code": "a"})
+    wait("same titles", lambda ws: len({w["title"] for w in ws.values()}) == 1)
+    d.press(window_id=gone, tag="window:close")
+    left = wait("one window", lambda ws: len(ws) == 1 and ws)
+    assert list(left) == [kept] and left[kept]["title"] == "Twin keys 2 buttons 2", left
+    assert not d.controls(window_id=gone), "the closed window still has controls"
+    d.screen("one-twin")
+    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
+    d.post("/input", {"type": "key", "code": "b"})
+    wait("input after the close",
+         lambda ws: ws[kept]["title"] == "Twin keys 3 buttons 3")
+    print("PASS closed one of two guest windows with one title, the other took the input",
+          flush=True)
+    d.press(window_id=kept, tag="window:close")
+    wait("no window", lambda ws: not ws)
+    # The container stays ready for the next program until the user closes it.
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    print("PASS closed the empty container and released its memory", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("efi", "kernel", "initrd", "bundle", "capture"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cranos-twins-") as directory:
+        tmp = Path(directory)
+        server, client = build_compositor(tmp), build_client(tmp)
+        start = tmp / "twins.sh"
+        start.write_text(START)
+        image = tmp / "desktop.img"
+        shutil.copyfile(args.bundle / "desktop.img", image)
+        add_files(image, {
+            "/wl_headless": server, "/twins": client, "/apps/twins.sh": start,
+            **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+        })
+        cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
+        cfg.write_text("desktop twins Twins\n")
+        build_image(str(args.efi), str(esp), None,
+                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
+        build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
+        probe(tmp, esp, model_disk=disk,
+              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), args.capture))
+
+
+if __name__ == "__main__":
+    main()

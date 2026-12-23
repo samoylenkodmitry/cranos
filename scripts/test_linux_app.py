@@ -31,15 +31,8 @@ def region(bmp, x, y, w, h):
 
 
 def picker(desktop, state):
-    bmp = desktop.screen("apps-button")
-    # Find the blue Apps control beside the traffic buttons.
-    color = bytes((149, 88, 33))
-    for y in range(90, 160):
-        row = region(bmp, 1170, y, 212, 1)
-        pos = row.find(color * 24)
-        if pos >= 0:
-            desktop.click((1170 + pos // 3 + 14, y + 9))
-            break
+    """Open the start screen over the running guest with the title bar button."""
+    desktop.press(tag="guest:apps")
     assert state()["menu"], state()
     return desktop.screen("apps-menu")
 
@@ -80,17 +73,6 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
 
     def released():
         wait_released(desktop)
-
-    def menu_rows(bmp, color):
-        x = 264 + 31
-        column = region(bmp, x, 160, 1, 570)
-        bands = []
-        for y in range(len(column) // 3):
-            if column[3*y:3*y+3] == color:
-                if not bands or y > bands[-1][1] + 2:
-                    bands.append([y, y])
-                bands[-1][1] = y
-        return [(x + 20, 160 + sum(band) // 2) for band in bands]
 
     def start(index):
         if not surfaces(state()):
@@ -175,10 +157,11 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
             assert time.monotonic() < deadline, info
             time.sleep(.05)
 
-    def resume(index, expected):
-        rows = menu_rows(picker(desktop, state), bytes((86, 103, 24)))
+    def resume(expected):
+        picker(desktop, state)
+        rows = [c for c in desktop.controls(clickable=True) if c["tag"].startswith("guest:resume:")]
         assert len(rows) == 2, rows
-        desktop.click(rows[index])
+        desktop.press(tag=f"guest:resume:{expected}")
         info = state()
         assert info["surface_id"] == expected and info["focused"] and not info["menu"], info
 
@@ -238,12 +221,12 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         print("Memory with one, two, three and two guests (MiB)",
               [size >> 20 for size in (one, both, three, live())], flush=True)
         print("PASS two interactive guests survived cancellation and reuse of a third guest", flush=True)
-        resume(0, first)
+        resume(first)
         if web:
             assert state()["web"]["received"] > 5
-        resume(0, second)
+        resume(second)
         wait_for("resumed", lambda b: digits(b) == entered)
-        resume(0, first)
+        resume(first)
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=first))
         deadline = time.monotonic() + 15
         while len(state()["sessions"]) > 1 or live() > both - one + slack:
@@ -304,10 +287,10 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
             other, saved = dedicated
             group_value = display(updated, 242)
             assert session != other and group_value != saved
-            resume(0, other)
+            resume(other)
             assert state()["web"] is None
             wait_for("dedicated-resumed", lambda b: display(b) == saved)
-            resume(0, session)
+            resume(session)
             assert state()["web"]["received"] > 5
             wait_for("group-resumed", lambda b: calculator(b) and display(b, 242) == group_value)
             close(session, survivor=other)

@@ -34,21 +34,23 @@ def exercise(port, capture, phase):
         while not app("metrics", run)["published"]:
             assert time.monotonic() < end, "no playback acknowledgement"
 
-    def check_pixels(data, label, bgr, x):
+    def check_pixels(data, label, bgr, item, column):
+        left, top, _, _ = d.view(item["surface"])
+        x, y = left + column, top + 100
         off, _, width, height = struct.unpack_from("<IIii", data, 10)
         pitch = (width * 3 + 3) & ~3
-        row = height - 1 - 246 if height > 0 else 246
+        row = height - 1 - y if height > 0 else y
         start = off + row * pitch + x * 3
         assert data[start:start + 60] == bgr * 20, (label, x, data[start:start + 3])
 
-    def color(label, bgr):
-        check_pixels(d.screen(label), label, bgr, 260)
+    def color(label, bgr, item):
+        check_pixels(d.screen(label), label, bgr, item, 160)
 
     first, second, revoked = [a for a in app("list") if a["kind"] == "Process"]
     if phase == "denied":
         denied = app("open", revoked)
         presented(denied)
-        color("denied", bytes.fromhex("0000ff"))
+        color("denied", bytes.fromhex("0000ff"), denied)
         app("stop", denied)
         return
     run = app("open", first)
@@ -71,7 +73,7 @@ def exercise(port, capture, phase):
         time.sleep(0.4)
         return
     if phase == "unavailable":
-        color("unavailable", bytes.fromhex("00ffff"))
+        color("unavailable", bytes.fromhex("00ffff"), run)
     if phase == "cut":
         time.sleep(0.20)
         app("stop", run)
@@ -82,16 +84,17 @@ def exercise(port, capture, phase):
         presented(other)
         data = d.screen("busy")
         # Use a strip unique to each window. Their titles and center overlap.
-        check_pixels(data, "owner", bytes.fromhex("00ff00"), 116)
-        check_pixels(data, "busy", bytes.fromhex("ff0000"), 370)
+        check_pixels(data, "owner", bytes.fromhex("00ff00"), run, 16)
+        check_pixels(data, "busy", bytes.fromhex("ff0000"), other, 220)
         app("stop", other)
         time.sleep(1.4)
     if phase == "change":
-        color("note", bytes.fromhex("00ff00"))
-        d.click((228, 199))
+        color("note", bytes.fromhex("00ff00"), run)
+        left, top, _, _ = d.view(run["surface"])
+        d.click((left + 128, top + 53))
         time.sleep(0.5)
     if phase == "restart":
-        color("restart", bytes.fromhex("00ff00"))
+        color("restart", bytes.fromhex("00ff00"), run)
         time.sleep(1.4)
     app("stop", run)
 

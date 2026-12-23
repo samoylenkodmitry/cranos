@@ -3,12 +3,12 @@
 use crate::{
     applications::Entry,
     cpu,
-    desktop_apps::{DeBtn, de_txt},
+    desktop_apps::{DeBtn, DeTagBtn, de_txt},
     fat32,
     process::Process,
 };
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::{
     lifecycle::{Command, Lifecycle},
     scheduler::FrameClock,
@@ -26,6 +26,8 @@ static CURSOR: Mutex<cranos_runtime::scheduler::Cursor> =
     Mutex::new(cranos_runtime::scheduler::Cursor::new());
 static REV: AtomicU64 = AtomicU64::new(0);
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// A view drew a frame that does not count as presented yet.
+static SAMPLED: AtomicBool = AtomicBool::new(false);
 fn apps() -> MutexGuard<'static, Vec<App>> {
     APPS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -44,7 +46,6 @@ struct View {
     window: Option<WindowState>,
     focus_gen: u64,
     sampled: Option<(WindowState, u64)>,
-    composited: Option<u64>,
     front: Option<ImageBitmap>,
     width: u32,
     height: u32,
@@ -201,7 +202,6 @@ impl App {
                         window: None,
                         focus_gen: 1,
                         sampled: None,
-                        composited: None,
                         front: None,
                         width: 0,
                         height: 0,
@@ -330,10 +330,13 @@ pub fn window_state(handle: u64) -> Option<WindowState> {
         .and_then(|v| v.window)
 }
 
-pub fn owns_window_state(state: WindowState) -> bool {
+/// Surface ID of the app window with this state.
+pub fn surface_of(state: WindowState) -> Option<u64> {
     apps()
         .iter()
-        .any(|a| a.view.as_ref().is_some_and(|v| v.window == Some(state)))
+        .filter_map(|a| a.view.as_ref())
+        .find(|v| v.window == Some(state))
+        .map(|v| v.channel.id.surface)
 }
 
 fn bind_window(id: Binding, window: WindowState) {
@@ -375,28 +378,32 @@ fn sampled(id: Binding, window: WindowState, seq: u64) {
         .find(|v| v.channel.id == id)
     {
         v.sampled = Some((window, seq));
+        SAMPLED.store(true, Ordering::Release);
     }
 }
 
-pub fn composited(window: WindowState) {
-    for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
-        if let Some((source, seq)) = v.sampled
-            && source == window
-        {
-            v.composited = Some(seq);
-            v.sampled = None;
-        }
+/// Counts the sampled frames of the windows in `visible` as presented. The caller has put the
+/// pixels of each visible window on the screen. A frame with the pixels of the frame before it
+/// needs no new composition, so it is on the screen too.
+pub fn shown(visible: impl Iterator<Item = WindowState>) {
+    if !SAMPLED.swap(false, Ordering::AcqRel) {
+        return;
     }
-}
-
-pub fn presented() {
     let now = cpu::now_nanos();
+    let visible: Vec<WindowState> = visible.collect();
     for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
-        if let Some(seq) = v.composited.take() {
-            v.clock.present(seq, now);
-            if v.open_to_frame_ns.is_none() && v.clock.presented > 0 {
-                v.open_to_frame_ns = now.checked_sub(v.opened_ns);
-            }
+        let Some((window, seq)) = v.sampled else {
+            continue;
+        };
+        if !visible.contains(&window) {
+            // The window is minimized or on another workspace.
+            SAMPLED.store(true, Ordering::Release);
+            continue;
+        }
+        v.sampled = None;
+        v.clock.present(seq, now);
+        if v.open_to_frame_ns.is_none() && v.clock.presented > 0 {
+            v.open_to_frame_ns = now.checked_sub(v.opened_ns);
         }
     }
 }
@@ -544,15 +551,16 @@ pub fn Windows(revision: u64) {
                                 de_txt(ink, 17.),
                             );
                             if has_files {
-                                DeBtn(
+                                DeTagBtn(
+                                    "app:files".into(),
                                     "Files".into(),
                                     Color::from_rgb_u8(36, 84, 124),
                                     ink,
                                     move || documents::open(id),
                                 );
                             }
-                            DeBtn("Hide".into(), bg, ink, hide);
-                            DeBtn("Stop".into(), bg, ink, move || {
+                            DeTagBtn("window:close".into(), "Hide".into(), bg, ink, hide);
+                            DeTagBtn("app:stop".into(), "Stop".into(), bg, ink, move || {
                                 let _ = dispatch(handle, Command::Stop { run: id.instance });
                             });
                         },
@@ -566,6 +574,7 @@ pub fn Windows(revision: u64) {
                     let click_focus = focus.clone();
                     Box(
                         target
+                            .test_tag("app:view")
                             .size_points(w, h)
                             .clip_to_bounds()
                             .draw_behind(move |scope| {

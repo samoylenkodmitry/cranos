@@ -59,9 +59,14 @@ pub fn window_state(handle: u64) -> Option<cranpose::WindowState> {
 }
 
 pub fn owns_window_state(state: cranpose::WindowState) -> bool {
-    crate::interactive::owns_window_state(state)
-        || crate::native::owns_window_state(state)
-        || crate::tasks::owns_window_state(state)
+    surface_of(state).is_some()
+}
+
+/// Surface ID of the native app, Rust app or monitor window with this state.
+pub fn surface_of(state: cranpose::WindowState) -> Option<u64> {
+    crate::interactive::surface_of(state)
+        .or_else(|| crate::native::surface_of(state))
+        .or_else(|| crate::tasks::surface_of(state))
 }
 
 pub fn tool(json: &str) -> Result<String, String> {

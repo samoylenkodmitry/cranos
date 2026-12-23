@@ -203,6 +203,8 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
         launch_flags: String::from("web,audio,venus,keep_alive"),
         open_url: String::from("https://www.google.com"),
         open_file: String::from("/grants/doc.pdf"),
+        launch_mounts: String::new(),
+        launch_share_group: String::new(),
     };
     let raw = cookie.encode().unwrap();
     assert_eq!(raw.len(), SNAPSHOT_COOKIE_BYTES);
@@ -437,4 +439,81 @@ fn prefetch_does_not_retry_rejected_slots_or_use_replaced_extents() {
     assert_eq!(queue.next_slot(&index).unwrap().app_key, "old");
     assert_eq!(queue.next_slot(&index), None);
     assert_eq!(index.slots.len(), 4);
+}
+
+#[test]
+fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
+    use cranos_runtime::vm_snapshot::{
+        SNAPSHOT_COOKIE_BYTES, SNAPSHOT_COOKIE_BYTES_V2, SNAPSHOT_COOKIE_MOUNTS_BYTES,
+        SNAPSHOT_COOKIE_SHORT_BYTES, SNAPSHOT_COOKIE_VERSION, SNAPSHOT_COOKIE_VERSION_V2,
+        SnapshotCookie, can_restore_app_cookie, can_restore_base_cookie, cookie_version_from_header,
+    };
+
+    let base_v1 = SnapshotCookie {
+        flags: 0,
+        restore_gen: 3,
+        epoch_secs: 1_798_000_000,
+        rng64: [1, 2, 3, 4],
+        launch_program: String::from("calc"),
+        launch_home: String::from("dir"),
+        launch_flags: String::from("web,audio"),
+        open_url: String::new(),
+        open_file: String::from("/grants/1/report.pdf"),
+        launch_mounts: String::new(),
+        launch_share_group: String::new(),
+    };
+    let enc_v1 = base_v1.encode_for_version(SNAPSHOT_COOKIE_VERSION).unwrap();
+    assert_eq!(enc_v1.len(), SNAPSHOT_COOKIE_BYTES);
+    assert_eq!(cookie_version_from_header(&enc_v1), Some(SNAPSHOT_COOKIE_VERSION));
+    assert_eq!(SnapshotCookie::decode(&enc_v1).unwrap(), base_v1);
+
+    // Populating mounts or share_group fails closed on v1 encode and v1 capability check.
+    let mounted_group = SnapshotCookie {
+        launch_program: String::from("zygote"),
+        launch_mounts: String::from("alpha:ro,beta:rw"),
+        launch_share_group: String::from("group_a"),
+        open_file: String::new(),
+        ..base_v1.clone()
+    };
+    assert!(mounted_group.encode().is_err());
+    assert!(mounted_group.encode_for_version(SNAPSHOT_COOKIE_VERSION).is_err());
+    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION, "alpha:ro", None, ""));
+    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION, "", Some("group_a"), ""));
+    assert!(can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION, "", None, "/grants/1/a.txt"));
+
+    // v2 round-trips mounts and share_group cleanly inside the 2048-byte layout.
+    assert!(can_restore_base_cookie(
+        SNAPSHOT_COOKIE_VERSION_V2,
+        "alpha:ro,beta:rw",
+        Some("group_a"),
+        ""
+    ));
+    let enc_v2 = mounted_group.encode_for_version(SNAPSHOT_COOKIE_VERSION_V2).unwrap();
+    assert_eq!(enc_v2.len(), SNAPSHOT_COOKIE_BYTES_V2);
+    assert_eq!(cookie_version_from_header(&enc_v2), Some(SNAPSHOT_COOKIE_VERSION_V2));
+    assert_eq!(SnapshotCookie::decode(&enc_v2).unwrap(), mounted_group);
+    // Truncated v2 buffer is rejected.
+    assert!(SnapshotCookie::decode(&enc_v2[..SNAPSHOT_COOKIE_BYTES]).is_err());
+
+    // Overlong strings and interior NULs are rejected.
+    let too_long_mounts = "a".repeat(SNAPSHOT_COOKIE_MOUNTS_BYTES);
+    let too_long_group = "g".repeat(SNAPSHOT_COOKIE_SHORT_BYTES);
+    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, &too_long_mounts, None, ""));
+    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, "", Some(&too_long_group), ""));
+    assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, "a\0b", None, ""));
+
+    // Exact version matching: unsupported/future versions (0, 3, u32::MAX) must fail closed
+    // across base restore, fresh app snapshot restore, and cookie encoding.
+    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION, ""));
+    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION, "/grants/1/a.txt"));
+    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION_V2, "/grants/1/a.txt"));
+    assert!(!can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION_V2, "bad\0path"));
+    for unsupported in [0u32, 3u32, u32::MAX] {
+        assert!(!can_restore_base_cookie(unsupported, "", None, ""));
+        assert!(!can_restore_base_cookie(unsupported, "alpha:ro", Some("group_a"), ""));
+        assert!(!can_restore_app_cookie(unsupported, ""));
+        assert!(!can_restore_app_cookie(unsupported, "/grants/1/a.txt"));
+        assert!(base_v1.encode_for_version(unsupported).is_err());
+        assert!(mounted_group.encode_for_version(unsupported).is_err());
+    }
 }

@@ -41,8 +41,8 @@ def check(client, capture, name="Notes"):
             assert d.post("/desktop", {"action": "launcher"})["launcher"]
             if not index:
                 d.screen("same-name")
-            row = pinned.index(item["handle"])
-            d.click((85, 96 + 39 * row))
+            assert item["handle"] in pinned
+            d.press(tag=f"launcher:run:{item['handle']}")
             assert not d.get("/desktop")["launcher"]
             current = catalog()
             assert current[index]["surface"], current

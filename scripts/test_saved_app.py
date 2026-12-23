@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 
 from cranos_ctl import CranosClient
+from test_application import application
 from test_rust_app import Desktop, SOURCE, check_chat
 
 
@@ -75,7 +76,7 @@ def restore(client, capture):
     assert restored == dict(expected, surface=0), (expected, restored)
     assert d.post("/desktop", dict(action="launcher"))["launcher"]
     d.screen("launcher")
-    d.click((85, 96))
+    d.press(tag=f"launcher:run:{application(d, name)['handle']}")
     assert not d.get("/desktop")["launcher"]
     opened = d.app("query", name)
     assert opened["surface"] and opened["ms"] == expected["ms"], opened

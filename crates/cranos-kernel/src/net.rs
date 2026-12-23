@@ -1046,6 +1046,9 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    DesktopControls {
+        conn_idx: usize,
+    },
     VrPairApprove {
         conn_idx: usize,
         code: Option<u32>,
@@ -4220,6 +4223,9 @@ impl NetStack {
                     String::new()
                 },
             });
+        } else if method == "GET" && path_base == "/desktop/controls" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::DesktopControls { conn_idx });
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

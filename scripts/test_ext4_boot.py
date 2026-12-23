@@ -777,15 +777,22 @@ def main() -> None:
         post_json("/desktop", {"action": "float"})
         post_json("/desktop", {"action": "open", "app": "kiwix", "x": 90, "y": 50, "w": 620, "h": 400})
         time.sleep(0.15)
-        # Real mouse drag on Kiwix titlebar (workspace y starts at TOP_BAR_H=38)
-        post_json("/input", {"type": "mouse", "x": 220, "y": 38 + 50 + 16, "action": "down"})
-        post_json("/input", {"type": "mouse", "x": 320, "y": 38 + 100 + 16, "action": "up"})
+        # Real mouse drag on the Kiwix title bar and clicks on named controls
+        def middle(**want):
+            found = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop/controls", timeout=10).read())
+            hit, = [c for c in found["controls"] if c["reachable"] and all(c[k] == v for k, v in want.items())]
+            return round(hit["x"] + hit["w"] / 2), round(hit["y"] + hit["h"] / 2)
+
+        tx, ty = middle(tag="window:title", window="Kiwix Library")
+        post_json("/input", {"type": "mouse", "x": tx, "y": ty, "action": "down"})
+        post_json("/input", {"type": "mouse", "x": tx + 100, "y": ty + 50, "action": "up"})
         time.sleep(0.1)
         d_after_drag = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
         kw_rect = next(w for w in d_after_drag["windows"] if w["app"] == "kiwix")
         assert kw_rect["x"] >= 180 and kw_rect["y"] >= 90, f"titlebar drag did not move Kiwix window: {kw_rect}"
         # Real mouse click on top-left CranOS App Launcher button
-        post_json("/input", {"type": "mouse", "x": 45, "y": 19, "action": "click"})
+        bar_x, bar_y = middle(tag="bar:launcher")
+        post_json("/input", {"type": "mouse", "x": bar_x, "y": bar_y, "action": "click"})
         time.sleep(0.12)
         d_after_click = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
         assert d_after_click["launcher"] is True, f"clicking CranOS top-bar button did not open launcher: {d_after_click}"
@@ -793,13 +800,12 @@ def main() -> None:
             open(os.path.join(bmp_dir, "qemu_floating.bmp"), "wb").write(
                 urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=1", timeout=15).read()
             )
-        post_json("/input", {"type": "mouse", "x": 45, "y": 19, "action": "click"})
+        post_json("/input", {"type": "mouse", "x": bar_x, "y": bar_y, "action": "click"})
         time.sleep(0.1)
         d_closed = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
         assert d_closed["launcher"] is False, f"clicking CranOS button did not close launcher: {d_closed}"
         # Real mouse click on shifted Kiwix window close button (verifies absolute_offset hit-testing!)
-        close_x = kw_rect["x"] + kw_rect["w"] - 22
-        close_y = 38 + kw_rect["y"] + 17
+        close_x, close_y = middle(tag="window:close", window="Kiwix Library")
         post_json("/input", {"type": "mouse", "x": close_x, "y": close_y, "action": "click"})
         time.sleep(0.12)
         d_after_close = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))

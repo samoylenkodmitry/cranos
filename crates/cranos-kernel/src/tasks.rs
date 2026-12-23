@@ -1,7 +1,7 @@
 //! CranOS adapter for generated, read-only time series. The registry owns runtime
 //! state and scheduling. Cranpose only holds a snapshot for the current frame.
 use crate::applications::Entry;
-use crate::desktop_apps::{DeBtn, DeChip, de_txt};
+use crate::desktop_apps::{DeBtn, DeChip, DeTagBtn, de_txt};
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -160,12 +160,14 @@ pub fn window_state(handle: u64) -> Option<WindowState> {
         .map(|&(_, state)| state)
 }
 
-pub fn owns_window_state(state: WindowState) -> bool {
+/// Surface ID of the monitor window with this state.
+pub fn surface_of(state: WindowState) -> Option<u64> {
     WINDOW_STATES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|&(_, s)| s == state)
+        .find(|&&(_, s)| s == state)
+        .map(|&(surface, _)| surface)
 }
 
 fn bind_window(surface: u64, state: WindowState) {
@@ -410,7 +412,7 @@ pub fn TaskWindows(revision: u64) {
                         RowSpec::default()
                             .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
                         move || {
-                            DeBtn("Hide".into(), chip, ink, move || {
+                            DeTagBtn("window:close".into(), "Hide".into(), chip, ink, move || {
                                 view_action(id, Action::Close);
                             });
                             DeBtn("Stop".into(), chip, ink, move || {

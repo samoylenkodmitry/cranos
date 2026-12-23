@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,27 +46,34 @@
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
 #define SNAP_FLAG_BASE_TEMPLATE      (1ULL << 2)
 
-#define SNAPSHOT_COOKIE_VERSION 1U
+#define SNAPSHOT_COOKIE_VERSION 2U
 #define SNAPSHOT_COOKIE_SHORT_LEN 64U
 #define SNAPSHOT_COOKIE_STR_LEN 384U
+#define SNAPSHOT_COOKIE_MOUNTS_LEN 512U
+#define SNAPSHOT_COOKIE_RESERVED_LEN 448U
 
 #define MAX_SESSION_PIDS 1024
 
 struct cranos_snap_cookie {
     char     magic[8];       /* "CRNSCKY1" */
-    uint32_t version;        /* 1 */
+    uint32_t version;        /* 2 (v1 prefix 0..1024 unchanged) */
     uint32_t flags;
     uint64_t restore_gen;
     uint64_t epoch_secs;
     uint64_t rng64[4];
-    char     launch_program[SNAPSHOT_COOKIE_SHORT_LEN]; /* offsets 64..128 */
-    char     launch_home[SNAPSHOT_COOKIE_SHORT_LEN];    /* offsets 128..192 */
-    char     launch_flags[SNAPSHOT_COOKIE_SHORT_LEN];   /* offsets 192..256 */
-    char     open_url[SNAPSHOT_COOKIE_STR_LEN];         /* offsets 256..640 */
-    char     open_file[SNAPSHOT_COOKIE_STR_LEN];        /* offsets 640..1024 */
+    char     launch_program[SNAPSHOT_COOKIE_SHORT_LEN];     /* offsets 64..128 */
+    char     launch_home[SNAPSHOT_COOKIE_SHORT_LEN];        /* offsets 128..192 */
+    char     launch_flags[SNAPSHOT_COOKIE_SHORT_LEN];       /* offsets 192..256 */
+    char     open_url[SNAPSHOT_COOKIE_STR_LEN];             /* offsets 256..640 */
+    char     open_file[SNAPSHOT_COOKIE_STR_LEN];            /* offsets 640..1024 */
+    char     launch_mounts[SNAPSHOT_COOKIE_MOUNTS_LEN];     /* offsets 1024..1536 (v2) */
+    char     launch_share_group[SNAPSHOT_COOKIE_SHORT_LEN]; /* offsets 1536..1600 (v2) */
+    uint8_t  reserved[SNAPSHOT_COOKIE_RESERVED_LEN];        /* offsets 1600..2048 (v2) */
 };
 
-_Static_assert(sizeof(struct cranos_snap_cookie) == 1024, "cookie layout must match Rust");
+_Static_assert(offsetof(struct cranos_snap_cookie, launch_mounts) == 1024, "v1 prefix must stay 1024B");
+_Static_assert(offsetof(struct cranos_snap_cookie, launch_share_group) == 1536, "share_group offset mismatch");
+_Static_assert(sizeof(struct cranos_snap_cookie) == 2048, "cookie v2 layout must match Rust");
 
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
@@ -686,6 +694,18 @@ static int run_live_session(int argc, char **argv, int cmd_idx) {
 }
 
 static void export_base_launch_flags(const struct cranos_snap_cookie *c) {
+    unsetenv("CRANOS_WEB");
+    unsetenv("CRANOS_AUDIO");
+    unsetenv("CRANOS_VFS_RO");
+    unsetenv("CRANOS_GRANTS");
+    unsetenv("CRANOS_VENUS");
+    unsetenv("CRANOS_WAYLAND");
+    unsetenv("CRANOS_WL_DIRECT");
+    unsetenv("CRANOS_KEEP_ALIVE");
+    unsetenv("CRANOS_LIVE_SNAP");
+    unsetenv("CRANOS_MOUNTS");
+    unsetenv("CRANOS_SHARE_GROUP");
+
     if (strcmp(c->launch_home, "dir") == 0) {
         setenv("CRANOS_DIR_HOME", "1", 1);
         unsetenv("CRANOS_HOME");
@@ -710,6 +730,14 @@ static void export_base_launch_flags(const struct cranos_snap_cookie *c) {
             setenv("CRANOS_WL_DIRECT", "1", 1);
         } else if (strcmp(tok, "keep_alive") == 0) setenv("CRANOS_KEEP_ALIVE", "1", 1);
         else if (strcmp(tok, "live_snap") == 0) setenv("CRANOS_LIVE_SNAP", "1", 1);
+    }
+    if (c->version >= 2U) {
+        if (c->launch_mounts[0] != '\0') {
+            setenv("CRANOS_MOUNTS", c->launch_mounts, 1);
+        }
+        if (c->launch_share_group[0] != '\0') {
+            setenv("CRANOS_SHARE_GROUP", c->launch_share_group, 1);
+        }
     }
 }
 
@@ -805,6 +833,8 @@ static int run_base_template(void) {
     }
 
     int64_t t_wake0 = mono_ms();
+    unsetenv("CRANOS_OPEN_URL");
+    unsetenv("CRANOS_OPEN_FILE");
     apply_clone_cookie(cookie, 0);
     export_base_launch_flags(cookie);
 
@@ -836,10 +866,13 @@ static int run_base_template(void) {
         fprintf(stderr, "cranos_snap_wait --base-template: missing launch_program in cookie\n");
         return 64;
     }
-    char trace[384];
+    char trace[1024];
     snprintf(trace, sizeof(trace),
-             "[base-wake] prog=%s home=%s flags=%s vgpu=%s bind_rc=%d mmio_bound=%d dri_ok=%d vol_ok=%d bind_ms=%lld wake_ms=%lld\n",
+             "[base-wake] ver=%u prog=%s home=%s flags=%s mounts=%s group=%s vgpu=%s bind_rc=%d mmio_bound=%d dri_ok=%d vol_ok=%d bind_ms=%lld wake_ms=%lld\n",
+             (unsigned)cookie->version,
              prog, cookie->launch_home, cookie->launch_flags,
+             (cookie->version >= 2U && cookie->launch_mounts[0]) ? cookie->launch_mounts : "-",
+             (cookie->version >= 2U && cookie->launch_share_group[0]) ? cookie->launch_share_group : "-",
              vgpu_dev[0] ? vgpu_dev : "mmio", bind_rc, mmio_bound, dri_ok, vol_ok,
              (long long)bind_ms, (long long)(mono_ms() - t_wake0));
     log_serial_line(trace);

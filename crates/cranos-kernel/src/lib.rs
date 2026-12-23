@@ -37,6 +37,7 @@ mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
+mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
@@ -4591,6 +4592,7 @@ fn kernel_main(
                                 s.editor.move_up();
                                 s.caret_visible = true;
                                 s.notify();
+                            } else if files_ui::arrow(&shared, false) {
                             } else {
                                 shared.borrow_mut().scroll_by(-90.0);
                             }
@@ -4601,6 +4603,7 @@ fn kernel_main(
                                 s.editor.move_down();
                                 s.caret_visible = true;
                                 s.notify();
+                            } else if files_ui::arrow(&shared, true) {
                             } else {
                                 shared.borrow_mut().scroll_by(90.0);
                             }
@@ -4748,8 +4751,16 @@ fn kernel_main(
                             desktop::InputTarget::InstallerQuery => {
                                 shared.borrow_mut().actions.push(UiAction::InstallerSearch);
                             }
-                            desktop::InputTarget::None => {}
+                            desktop::InputTarget::None => {
+                                let mut s = shared.borrow_mut();
+                                if s.desktop.is_focused(desktop::AppId::Files)
+                                    && let Some(open) = s.files.open_selected()
+                                {
+                                    s.actions.push(open);
+                                }
+                            }
                         },
+                        KeyCode::Escape if files_ui::leave(&shared) => {}
                         KeyCode::Escape => {
                             let mut s = shared.borrow_mut();
                             if s.desktop.active_input == desktop::InputTarget::WifiPassphrase {
@@ -5866,10 +5877,7 @@ fn kernel_main(
                 UiAction::FilesNavigate(path) => match desktop::list_any_dir(&path) {
                     Ok(ents) => {
                         let mut s = shared.borrow_mut();
-                        s.files.status = format!("{} item(s)", ents.len());
-                        s.files.current_path = path;
-                        s.files.entries = ents;
-                        s.files.page = 0;
+                        s.files.enter(path, ents);
                         s.scroll_app_to_top(desktop::AppId::Files);
                         s.notify();
                     }
@@ -5882,16 +5890,11 @@ fn kernel_main(
                 UiAction::FilesToggleHidden => {
                     let mut s = shared.borrow_mut();
                     s.files.show_hidden = !s.files.show_hidden;
-                    s.files.page = 0;
                     s.scroll_app_to_top(desktop::AppId::Files);
                     s.notify();
                 }
-                UiAction::FilesSetPage(page) => {
-                    let mut s = shared.borrow_mut();
-                    s.files.page = page;
-                    s.scroll_app_to_top(desktop::AppId::Files);
-                    s.notify();
-                }
+                UiAction::FilesStep(step) => files_ui::step(&ui::UiHandle(Rc::clone(&shared)), step),
+                UiAction::FilesSelect(path) => files_ui::select(&path, &shared),
                 UiAction::FilesUp => {
                     let parent = desktop::parent_dir(&shared.borrow().files.current_path);
                     shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));
@@ -5962,13 +5965,8 @@ fn kernel_main(
                 UiAction::FilesBuildIndex(path) => match search_index::build_index(&path, 4000, 64) {
                     Ok(st) => {
                         let mut s = shared.borrow_mut();
-                        s.files.index_summary = format!(
-                            "{} docs ({} KiB, {} ms)",
-                            st.docs,
-                            st.bytes / 1024,
-                            st.elapsed_ms
-                        );
-                        s.files.status = format!("Indexed {}", st.root);
+                        s.files.status =
+                            format!("Indexed {} files of {} in {} ms", st.docs, st.root, st.elapsed_ms);
                         s.notify();
                     }
                     Err(e) => {
@@ -5982,14 +5980,22 @@ fn kernel_main(
                         let s = shared.borrow();
                         (s.files.search_query.clone(), s.files.search_mode.clone())
                     };
-                    if !q.trim().is_empty() {
+                    if q.trim().is_empty() {
+                        let mut s = shared.borrow_mut();
+                        s.files.search = None;
+                        s.notify();
+                    } else if search_index::stats().is_none() {
+                        let mut s = shared.borrow_mut();
+                        s.files.search = Some(files_ui::FilesSearch::NoIndex);
+                        s.files.reading = false;
+                        s.notify();
+                    } else {
                         match search_index::query(&q, &m, 20) {
                             Ok((hits, us)) => {
                                 let mut s = shared.borrow_mut();
-                                s.files.status = format!("{} hit(s) in {} us", hits.len(), us);
-                                s.files.search_hits = hits;
-                                s.files.preview_text.clear();
-                                s.files.preview_path.clear();
+                                s.files.status = format!("Searched in {us} us");
+                                s.files.search = Some(files_ui::FilesSearch::Hits(hits.into()));
+                                s.files.reading = false;
                                 s.notify();
                             }
                             Err(e) => {

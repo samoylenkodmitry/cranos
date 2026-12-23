@@ -56,6 +56,14 @@ pub struct Hit {
     pub open: Action,
 }
 
+/// Result of the last search.
+#[derive(Clone, PartialEq)]
+pub enum Search {
+    Hits(Rc<[Hit]>),
+    /// No folder has an index. The action builds one for this folder and searches again.
+    NoIndex(Action),
+}
+
 /// Everything that the window shows.
 #[derive(Clone, PartialEq)]
 pub struct Browser {
@@ -67,17 +75,18 @@ pub struct Browser {
     pub query: String,
     pub typing: bool,
     pub focus_query: Action,
-    pub hidden: bool,
-    pub toggle_hidden: Action,
     /// Menu with the actions of the folder.
     pub more: Action,
     pub items: Rc<[Item]>,
     /// Click on a row.
     pub pick: Pick,
     pub preview: Option<Preview>,
+    /// The preview takes the place of the list.
+    pub reading: bool,
+    pub stop_reading: Action,
     /// Matches replace the list while the search has a result.
-    pub hits: Option<Vec<Hit>>,
-    pub clear_hits: Action,
+    pub search: Option<Search>,
+    pub stop_search: Action,
     /// Folders from the disk down to this one.
     pub path: Vec<(String, Action)>,
     pub status: String,
@@ -106,6 +115,20 @@ const PREVIEW_W: f32 = 264.0;
 /// Below this width the preview leaves the window to the list.
 const WIDE: f32 = 720.0;
 
+/// Folders of `path` below the disk with the name `root`, each with its own path.
+///
+/// The first entry is the disk itself. Its name stays empty because the caller knows it.
+pub fn crumbs(path: &str, root: &str) -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), String::from(root))];
+    let mut full = String::from(root.trim_end_matches('/'));
+    for name in path.strip_prefix(root.trim_end_matches('/')).unwrap_or("").split('/').filter(|n| !n.is_empty()) {
+        full.push('/');
+        full.push_str(name);
+        out.push((name.into(), full.clone()));
+    }
+    out
+}
+
 /// Size of a file as people read it.
 pub fn bytes_text(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
@@ -121,7 +144,7 @@ pub fn bytes_text(bytes: u64) -> String {
 
 /// Files window. `width` is the width of its content.
 #[composable]
-pub fn BrowserView(state: Browser, width: f32, preview_scroll: ScrollState) {
+pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, preview_scroll: ScrollState) {
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let places = state.places.clone();
         Sidebar(move || {
@@ -143,14 +166,19 @@ pub fn BrowserView(state: Browser, width: f32, preview_scroll: ScrollState) {
             let body = state.clone();
             Row(Modifier::empty().fill_max_width().weight(1.0), RowSpec::default(), move || {
                 let list = Modifier::empty().weight(1.0).fill_max_height().background(palette().content);
-                match &body.hits {
-                    Some(hits) => HitList(hits.clone(), body.clear_hits.clone(), list),
-                    None => ItemList(Rc::clone(&body.items), body.pick.clone(), list),
-                }
-                if let Some(preview) = &body.preview
-                    && width >= WIDE
-                {
-                    PreviewPane(preview.clone(), preview_scroll);
+                let preview = body.preview.clone();
+                match (&body.search, preview) {
+                    (_, Some(preview)) if body.reading => {
+                        Reader(preview, body.stop_reading.clone(), list, preview_scroll);
+                        return;
+                    }
+                    (Some(search), _) => SearchResult(search.clone(), body.stop_search.clone(), list),
+                    (None, preview) => {
+                        ItemList(Rc::clone(&body.items), body.pick.clone(), list, list_scroll);
+                        if let Some(preview) = preview.filter(|_| width >= WIDE) {
+                            PreviewPane(preview, preview_scroll);
+                        }
+                    }
                 }
             });
             Separator(0.0);
@@ -183,10 +211,8 @@ fn Toolbar(state: Browser) {
                 strong(palette().label, size::HEADING),
                 Modifier::empty().weight(1.0).padding_symmetric(space::S, 0.0),
             );
-            let toggle = state.toggle_hidden.clone();
-            IconButton("files:hidden".into(), "Hidden files".into(), Symbol::Eye, state.hidden, true, move || toggle.run());
             let more = state.more.clone();
-            IconButton("files:more".into(), "Actions".into(), Symbol::Controls, false, true, move || more.run());
+            IconButton("files:more".into(), "Actions".into(), Symbol::More, false, true, move || more.run());
             let focus = state.focus_query.clone();
             TextField(
                 "files:query".into(),
@@ -218,15 +244,14 @@ fn ListHeader() {
 }
 
 #[composable]
-fn ItemList(items: Rc<[Item]>, pick: Pick, modifier: Modifier) {
+fn ItemList(items: Rc<[Item]>, pick: Pick, modifier: Modifier, scroll: LazyListState) {
     Column(modifier, ColumnSpec::default(), move || {
         ListHeader();
         Separator(space::M);
         if items.is_empty() {
-            Empty("This folder is empty.");
+            Empty("This folder shows no items.");
             return;
         }
-        let scroll = rememberLazyListState();
         let (items, pick) = (Rc::clone(&items), pick.clone());
         LazyColumn(
             Modifier::empty().fill_max_width().weight(1.0).padding_symmetric(space::S, space::XS),
@@ -298,40 +323,72 @@ fn Empty(message: &'static str) {
     );
 }
 
+/// Bar above a search result or a file, with the button that brings the list back.
 #[composable]
-fn HitList(hits: Vec<Hit>, clear: Action, modifier: Modifier) {
+fn ContentBar(title: String, tag: &'static str, button: &'static str, leave: Action, trailing: impl Fn() + 'static) {
+    let trailing = Rc::new(trailing);
+    Row(
+        Modifier::empty().fill_max_width().padding_symmetric(space::M, space::S),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            Label(title.clone(), strong(palette().label, size::BODY), Modifier::empty().weight(1.0));
+            trailing();
+            let leave = leave.clone();
+            PushButton(tag.into(), button.into(), ButtonKind::Normal, true, move || leave.run());
+        },
+    );
+}
+
+#[composable]
+fn SearchResult(search: Search, leave: Action, modifier: Modifier) {
     Column(modifier, ColumnSpec::default(), move || {
-        let (count, clear) = (hits.len(), clear.clone());
-        Row(
-            Modifier::empty().fill_max_width().padding_symmetric(space::M, space::XS),
-            RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-            move || {
-                let title = if count == 1 { "1 match".into() } else { format!("{count} matches") };
-                Label(title, strong(palette().label, size::BODY), Modifier::empty().weight(1.0));
-                let clear = clear.clone();
-                PushButton("files:clear".into(), "Show Folder".into(), ButtonKind::Normal, true, move || clear.run());
-            },
-        );
+        let title = match &search {
+            Search::Hits(hits) if hits.len() == 1 => "1 match".into(),
+            Search::Hits(hits) => format!("{} matches", hits.len()),
+            Search::NoIndex(_) => "Search".into(),
+        };
+        ContentBar(title, "files:list", "Show Folder", leave.clone(), || {});
         Separator(space::M);
-        if hits.is_empty() {
-            Empty("No file contains these words.");
-            return;
+        match &search {
+            Search::NoIndex(build) => NoIndex(build.clone()),
+            Search::Hits(hits) if hits.is_empty() => Empty("No indexed file contains these words."),
+            Search::Hits(hits) => {
+                let hits = Rc::clone(hits);
+                LazyColumn(
+                    Modifier::empty().fill_max_width().weight(1.0).padding_symmetric(space::S, space::XS),
+                    rememberLazyListState(),
+                    LazyColumnSpec::default(),
+                    move |list| {
+                        let rows = Rc::clone(&hits);
+                        list.items(LazyItems::new(hits.len()), move |index| {
+                            if let Some(hit) = rows.get(index) {
+                                HitRow(hit.clone(), index);
+                            }
+                        });
+                    },
+                );
+            }
         }
-        let hits: Rc<[Hit]> = hits.clone().into();
-        LazyColumn(
-            Modifier::empty().fill_max_width().weight(1.0).padding_symmetric(space::S, space::XS),
-            rememberLazyListState(),
-            LazyColumnSpec::default(),
-            move |list| {
-                let rows = Rc::clone(&hits);
-                list.items(LazyItems::new(hits.len()), move |index| {
-                    if let Some(hit) = rows.get(index) {
-                        HitRow(hit.clone(), index);
-                    }
-                });
-            },
-        );
     });
+}
+
+#[composable]
+fn NoIndex(build: Action) {
+    Column(
+        Modifier::empty().fill_max_size().padding(space::XL),
+        ColumnSpec::default()
+            .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
+            .vertical_arrangement(LinearArrangement::spaced_by(space::M)),
+        move || {
+            let p = palette();
+            Text("The search reads an index in memory.", Modifier::empty(), text(p.label, size::BODY));
+            Text("No folder has an index yet.", Modifier::empty(), text(p.label_secondary, size::CAPTION));
+            let build = build.clone();
+            PushButton("files:index".into(), "Index This Folder".into(), ButtonKind::Primary, true, move || build.run());
+        },
+    );
 }
 
 #[composable]
@@ -362,6 +419,40 @@ fn HitRow(hit: Hit, index: usize) {
     );
 }
 
+/// Buttons that open the file.
+#[composable]
+fn OpenButtons(preview: Preview) {
+    Row(
+        Modifier::empty(),
+        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+        move || {
+            let (open, other) = (preview.open.clone(), preview.other_apps.clone());
+            PushButton("files:open".into(), "Open".into(), ButtonKind::Primary, true, move || open.run());
+            PopUpButton("files:open-with".into(), "Open with".into(), preview.app.clone(), move || other.run());
+        },
+    );
+}
+
+/// A file over the full width of the window.
+#[composable]
+fn Reader(preview: Preview, leave: Action, modifier: Modifier, scroll: ScrollState) {
+    Column(modifier, ColumnSpec::default(), move || {
+        let file = preview.clone();
+        ContentBar(preview.name.clone(), "files:list", "Show Folder", leave.clone(), move || {
+            OpenButtons(file.clone());
+        });
+        Separator(space::M);
+        let body = preview.text.clone();
+        Column(
+            Modifier::empty().fill_max_width().weight(1.0).vertical_scroll(scroll, false).padding(space::L),
+            ColumnSpec::default(),
+            move || {
+                Text(body.clone(), Modifier::empty(), text(palette().label, size::BODY));
+            },
+        );
+    });
+}
+
 #[composable]
 fn PreviewPane(preview: Preview, scroll: ScrollState) {
     let p = palette();
@@ -386,16 +477,7 @@ fn PreviewPane(preview: Preview, scroll: ScrollState) {
             );
             Text(preview.name.clone(), Modifier::empty(), strong(p.label, size::HEADING));
             Text(preview.detail.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
-            let (open, other, app) = (preview.open.clone(), preview.other_apps.clone(), preview.app.clone());
-            Row(
-                Modifier::empty(),
-                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
-                move || {
-                    let (open, other) = (open.clone(), other.clone());
-                    PushButton("files:open".into(), "Open".into(), ButtonKind::Primary, true, move || open.run());
-                    PopUpButton("files:open-with".into(), "Open with".into(), app.clone(), move || other.run());
-                },
-            );
+            OpenButtons(preview.clone());
             if !preview.text.is_empty() {
                 Separator(0.0);
                 Text(preview.text.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
@@ -414,21 +496,29 @@ fn PathBar(path: Vec<(String, Action)>, status: String) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            for (index, (name, open)) in path.iter().enumerate() {
-                if index > 0 {
-                    SymbolView(Symbol::Right, 9.0, p.label_tertiary);
-                }
-                let (name, open) = (name.clone(), open.clone());
-                Button(
-                    Modifier::empty().test_tag(format!("files:path:{index}")),
-                    ButtonSpec::default(),
-                    move || open.run(),
-                    move || {
-                        Text(name.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
-                    },
-                );
-            }
-            Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+            let path = path.clone();
+            Row(
+                Modifier::empty().weight(1.0).clip_to_bounds(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    for (index, (name, open)) in path.iter().enumerate() {
+                        if index > 0 {
+                            SymbolView(Symbol::Right, 9.0, p.label_tertiary);
+                        }
+                        let (name, open) = (name.clone(), open.clone());
+                        Button(
+                            Modifier::empty().test_tag(format!("files:path:{index}")),
+                            ButtonSpec::default(),
+                            move || open.run(),
+                            move || {
+                                Text(name.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                            },
+                        );
+                    }
+                },
+            );
             Text(status.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
         },
     );
@@ -436,7 +526,17 @@ fn PathBar(path: Vec<(String, Action)>, status: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::bytes_text;
+    use super::{bytes_text, crumbs};
+
+    #[test]
+    fn a_path_splits_into_folders_that_open() {
+        let of = |path, root| crumbs(path, root).into_iter().map(|(_, full)| full).collect::<Vec<_>>();
+        assert_eq!(of("vol0:/", "vol0:/"), ["vol0:/"]);
+        assert_eq!(of("vol0:/home/me", "vol0:/"), ["vol0:/", "vol0:/home", "vol0:/home/me"]);
+        assert_eq!(of("/ntfs1/Users/", "/ntfs1/"), ["/ntfs1/", "/ntfs1/Users"]);
+        assert_eq!(of("/ram", "/ram"), ["/ram"]);
+        assert_eq!(crumbs("/data0/apps", "/data0/")[1].0, "apps");
+    }
 
     #[test]
     fn sizes_read_like_a_file_list() {

@@ -10,7 +10,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ext4::FsDirEntry;
-use crate::search_index::IndexHit;
 use crate::web::SearchResult;
 use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
@@ -1167,44 +1166,6 @@ impl EditorUiState {
     pub fn move_down(&mut self) {
         if self.cursor_line + 1 < self.lines.len() {
             self.cursor_line += 1;
-        }
-    }
-}
-
-/// Interactive state for the native File Explorer & RAM BM25/trigram search window.
-#[derive(Clone)]
-pub struct FilesUiState {
-    pub current_path: String,
-    pub entries: Vec<FsDirEntry>,
-    pub show_hidden: bool,
-    pub page: usize,
-    pub selected_path: String,
-    pub intent_resolution: Option<cranos_runtime::intent::IntentResolution>,
-    pub preview_path: String,
-    pub preview_text: String,
-    pub search_query: String,
-    pub search_mode: String, // "bm25" or "substr"
-    pub search_hits: Vec<IndexHit>,
-    pub index_summary: String,
-    pub status: String,
-}
-
-impl Default for FilesUiState {
-    fn default() -> Self {
-        Self {
-            current_path: String::from("vol0:/"),
-            entries: Vec::new(),
-            show_hidden: false,
-            page: 0,
-            selected_path: String::new(),
-            intent_resolution: None,
-            preview_path: String::new(),
-            preview_text: String::new(),
-            search_query: String::new(),
-            search_mode: String::from("bm25"),
-            search_hits: Vec::new(),
-            index_summary: String::from("No RAM index built yet"),
-            status: String::from("Click a volume chip to browse storage."),
         }
     }
 }

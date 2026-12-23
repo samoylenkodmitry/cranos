@@ -133,6 +133,7 @@ pub enum Symbol {
     Restart,
     Gear,
     Grid,
+    More,
     Folder,
     Document,
     Image,
@@ -242,6 +243,7 @@ impl Symbol {
                 Line("M 6 4.6 C 6 3.6 6.6 3 7.6 3 H 13.6 L 18 7.4 V 19.4 C 18 20.4 17.4 21 16.4 21 H 7.6 C 6.6 21 6 20.4 6 19.4 Z"),
                 Line("M 13.4 3.2 V 7.8 H 18"),
             ],
+            Self::More => &[Ring(12.0, 12.0, 8.8), Dot(8.0, 12.0, 1.25), Dot(12.0, 12.0, 1.25), Dot(16.0, 12.0, 1.25)],
             Self::Image => &[
                 Frame(3.2, 5.0, 17.6, 14.0, 2.2), Dot(8.0, 9.6, 1.6), Line("M 4 17 L 10 12.6 L 13.4 15.4 L 16.2 13 L 20.4 16.8"),
             ],
@@ -624,7 +626,8 @@ pub fn FileIconView(kind: FileKind, side: f32) {
 mod tests {
     use super::*;
 
-    const ALL: [Symbol; 50] = [
+    const ALL: [Symbol; 51] = [
+        Symbol::More,
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
         Symbol::Ethernet, Symbol::EthernetOff,
         Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,

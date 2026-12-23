@@ -131,21 +131,21 @@ fn FilesWindow() {
         title: "Home".into(),
         back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
         query: String::new(), typing: false, focus_query: Action::new(none),
-        hidden: false, toggle_hidden: Action::new(none), more: Action::new(none),
+        more: Action::new(none),
         items: items.into(), pick: Pick::new(|_| {}),
         preview: Some(Preview {
             name: "Notes about the boot order.md".into(), kind: FileKind::Text, detail: "Text, 6 KB".into(),
             text: "# Boot order\n\nThe loader reads the kernel from the boot volume.\nThe kernel then starts the other cores.".into(),
             app: "Files Preview".into(), open: Action::new(none), other_apps: Action::new(none),
         }),
-        hits: None, clear_hits: Action::new(none),
+        reading: false, stop_reading: Action::new(none), search: None, stop_search: Action::new(none),
         path: ["Linux Disk", "home"].map(|name| (name.into(), Action::new(none))).into(),
         status: "14 items".into(),
     };
     crate::place(140.0, 70.0, move || {
         let state = state.clone();
         Window("Files".into(), true, 1000.0, 620.0, move || {
-            BrowserView(state.clone(), 1000.0, remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
+            BrowserView(state.clone(), 1000.0, rememberLazyListState(), remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
         });
     });
 }

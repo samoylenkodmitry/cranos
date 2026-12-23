@@ -13,11 +13,11 @@ use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
     ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
-    FilesUiState, InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
+    InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
 };
 
 use crate::desktop_apps::{
-    DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
+    DeBtn, DeChip, DeInput, DePill, EditorView, KiwixView, TerminalView,
     WebView, WindowFrame, de_txt, fmt_size_compact,
 };
 use crate::desktop_md::MarkdownView;
@@ -156,7 +156,10 @@ pub enum UiAction {
     },
     FilesNavigate(String),
     FilesToggleHidden,
-    FilesSetPage(usize),
+    /// Selects a row and shows its preview.
+    FilesSelect(String),
+    /// Goes back or forward in the history of folders.
+    FilesStep(crate::files_ui::Step),
     FilesUp,
     FilesOpen(String),
     FilesOpenWith {
@@ -448,7 +451,7 @@ pub struct UiShared {
     pub caret_visible: bool,
     pub desktop: DesktopState,
     pub kiwix: KiwixUiState,
-    pub files: FilesUiState,
+    pub files: crate::files_ui::FilesUiState,
     pub editor: EditorUiState,
     pub web: WebUiState,
     pub terminal: TerminalUiState,
@@ -457,6 +460,7 @@ pub struct UiShared {
     pub win_scrolls: [Option<ScrollState>; APP_COUNT],
     pub kiwix_list_scroll: Option<ScrollState>,
     pub files_preview_scroll: Option<ScrollState>,
+    pub files_list_scroll: Option<LazyListState>,
     pub editor_list_scroll: Option<ScrollState>,
     pub auto_scroll_requested: bool,
     pub pin_to_bottom: bool,
@@ -519,7 +523,7 @@ impl UiShared {
             caret_visible: true,
             desktop: DesktopState::new(screen_w, screen_h, has_model),
             kiwix: KiwixUiState::new(zim_catalog),
-            files: FilesUiState::default(),
+            files: crate::files_ui::FilesUiState::default(),
             editor: EditorUiState::default(),
             web: WebUiState::default(),
             terminal: TerminalUiState::default(),
@@ -528,6 +532,7 @@ impl UiShared {
             win_scrolls: [None; APP_COUNT],
             kiwix_list_scroll: None,
             files_preview_scroll: None,
+            files_list_scroll: None,
             editor_list_scroll: None,
             auto_scroll_requested: false,
             pin_to_bottom: true,
@@ -557,6 +562,13 @@ impl UiShared {
     }
 
     pub fn scroll_app_by(&mut self, id: AppId, delta: f32) -> bool {
+        if id == AppId::Files {
+            return match (self.files.reading, self.files_preview_scroll, self.files_list_scroll) {
+                (true, Some(text), _) => text.dispatch_raw_delta(delta).abs() > 0.1,
+                (false, _, Some(list)) => list.dispatch_scroll_delta(-delta).abs() > 0.1,
+                _ => false,
+            };
+        }
         if let Some(st) = self.win_scrolls[id.index()] {
             let moved = st.dispatch_raw_delta(delta).abs() > 0.1;
             if id == AppId::Chat {
@@ -588,6 +600,10 @@ impl UiShared {
     }
 
     pub fn scroll_app_to_end(&mut self, id: AppId) {
+        if id == AppId::Files {
+            self.scroll_app_by(id, 1.0e6);
+            return;
+        }
         if let Some(st) = self.win_scrolls[id.index()] {
             let max = st.max_value();
             st.scroll_to(max);
@@ -595,12 +611,25 @@ impl UiShared {
     }
 
     pub fn scroll_app_to_top(&mut self, id: AppId) {
+        if id == AppId::Files {
+            if let Some(list) = self.files_list_scroll {
+                list.scroll_to_item(0, 0.0);
+            }
+            if let Some(text) = self.files_preview_scroll {
+                text.scroll_to(0.0);
+            }
+            return;
+        }
         if let Some(st) = self.win_scrolls[id.index()] {
             st.scroll_to(0.0);
         }
     }
 
     pub fn scroll_to_top(&mut self) -> bool {
+        if self.desktop.is_focused(AppId::Files) {
+            self.scroll_app_to_top(AppId::Files);
+            return true;
+        }
         if let Some(st) = self.active_scroll() {
             let cur = st.value_non_reactive();
             if cur > 0.5 {
@@ -1384,9 +1413,7 @@ pub fn CranosApp(handle: UiHandle) {
         active_model_idx,
         gpu_ready,
         gpu_status,
-        ext4_count,
-        ntfs_count,
-        esp_count,
+        disks,
         triage_report,
         loading_progress,
         load_error,
@@ -1425,9 +1452,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.active_model_idx,
             s.gpu_ready,
             s.gpu_status.clone(),
-            s.ext4_count,
-            s.ntfs_count,
-            s.esp_count,
+            crate::files_ui::disks(&s),
             s.triage_report.clone(),
             s.loading_progress.clone(),
             s.load_error.clone(),
@@ -1722,17 +1747,14 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        FilesView(
+                                        crate::files_ui::FilesView(
                                             fs.clone(),
-                                            ext4_count,
-                                            ntfs_count,
-                                            esp_count,
+                                            disks,
                                             is_foc && active_input == InputTarget::FilesSearch,
-                                            caret_visible,
                                             hm,
-                                            sc,
+                                            rect.w,
                                             sc_fs_prev,
-                                            Rc::clone(&sh),
+                                            UiHandle(Rc::clone(&sh)),
                                         );
                                     },
                                 );

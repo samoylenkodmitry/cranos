@@ -25,18 +25,18 @@ fn main() {
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::proto::{
         AGENT_STREAM_MAGIC, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES, EV_KEY,
-        GuestSessionState, HostFrame, HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE,
-        META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE, OutboundTxQueue, QueuedWinEvent,
-        WinEventQueue, WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8,
-        encode_heartbeat_ack, encode_hello, encode_launch_failed, encode_launch_started,
-        encode_run_exited, encode_session_state, encode_win_frame_header, encode_win_meta,
-        parse_cli_args,
+        EncodedFrame, FrameSignature, GuestSessionState, HostFrame, HostFrameDecoder,
+        META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE,
+        OutboundTxQueue, QueuedWinEvent, WinEventQueue, WindowContinuityProof, WindowMetaV2,
+        append_bounded_log, copy_c_utf8, encode_heartbeat_ack, encode_hello, encode_launch_failed,
+        encode_launch_started, encode_run_exited, encode_session_state, encode_win_frame_header,
+        encode_win_meta, parse_cli_args,
     };
 
     use win32::{
-        DiscoveredWin, EncodedCapture, RunTracker, SessionMonitor, SingleInstanceGuard,
-        attach_parent_console, capture_and_encode_window, dispatch_win_event,
-        enumerate_visible_windows, query_session_identity, release_modifier_keys,
+        DiscoveredWin, RunTracker, SessionMonitor, SingleInstanceGuard, attach_parent_console,
+        capture_and_encode_window, dispatch_win_event, enumerate_visible_windows,
+        query_session_identity, release_modifier_keys,
     };
 
     struct AgentLogger {
@@ -107,7 +107,7 @@ fn main() {
         epoch: u64,
         local_win_id: u32,
         host_token: u64,
-        frame: EncodedCapture,
+        frame: EncodedFrame,
     }
 
     let mut runs = RunTracker::new();
@@ -125,7 +125,7 @@ fn main() {
         run_id: u64,
         proof: WindowContinuityProof,
         commit_seq: u64,
-        last_frame_hash: Option<u64>,
+        last_frame_sig: Option<FrameSignature>,
         last_sent_w: u32,
         last_sent_h: u32,
         last_capture_submit: Instant,
@@ -171,7 +171,7 @@ fn main() {
                     run_id: d.run_id,
                     proof: d.proof,
                     commit_seq: 0,
-                    last_frame_hash: None,
+                    last_frame_sig: None,
                     last_sent_w: 0,
                     last_sent_h: 0,
                     last_capture_submit: Instant::now() - Duration::from_secs(1),
@@ -207,7 +207,7 @@ fn main() {
         for w in windows_by_hwnd.values_mut() {
             w.host_token = 0;
             w.map_sent = false;
-            w.last_frame_hash = None;
+            w.last_frame_sig = None;
         }
 
         let mut tx_queue = OutboundTxQueue::new();
@@ -269,7 +269,7 @@ fn main() {
                             // Resume commit_seq strictly past the host's last accepted seq so the
                             // first fresh paint after a helper restart is accepted immediately!
                             tw.commit_seq = tw.commit_seq.max(min_commit_seq);
-                            tw.last_frame_hash = None;
+                            tw.last_frame_sig = None;
                         }
                     }
                     HostFrame::WinEvent {
@@ -338,7 +338,7 @@ fn main() {
                     capture_pool.clear_completed();
                     tx_queue.clear_frames();
                     for tw in windows_by_hwnd.values_mut() {
-                        tw.last_frame_hash = None;
+                        tw.last_frame_sig = None;
                     }
                 }
                 tx_queue.push_control(encode_session_state(
@@ -526,7 +526,7 @@ fn main() {
                                     run_id: d.run_id,
                                     proof: d.proof,
                                     commit_seq: 0,
-                                    last_frame_hash: None,
+                                    last_frame_sig: None,
                                     last_sent_w: 0,
                                     last_sent_h: 0,
                                     last_capture_submit: Instant::now() - Duration::from_secs(1),
@@ -573,9 +573,9 @@ fn main() {
                             let epoch = capture_epoch;
                             let local_win_id = tw.local_win_id;
                             let host_token = tw.host_token;
-                            let prev_hash = tw.last_frame_hash;
+                            let prev_sig = tw.last_frame_sig;
                             if capture_pool.try_submit(hwnd, tw.commit_seq + 1, move || {
-                                capture_and_encode_window(hwnd, prev_hash).map(|frame| {
+                                capture_and_encode_window(hwnd, prev_sig).map(|frame| {
                                     CompletedCapture {
                                         epoch,
                                         local_win_id,
@@ -602,10 +602,11 @@ fn main() {
                     let Some(tw) = windows_by_hwnd.get_mut(&hwnd) else {
                         continue;
                     };
+                    let frame_sig = comp.frame.signature();
                     if tw.local_win_id != comp.local_win_id
                         || tw.host_token == 0
                         || tw.host_token != comp.host_token
-                        || tw.last_frame_hash == Some(comp.frame.hash)
+                        || tw.last_frame_sig == Some(frame_sig)
                     {
                         continue;
                     }
@@ -614,16 +615,17 @@ fn main() {
                         tw.local_win_id,
                         tw.host_token,
                         next_seq,
-                        comp.frame.width,
-                        comp.frame.height,
+                        comp.frame.wire_width,
+                        comp.frame.wire_height,
                         comp.frame.encoding,
                         comp.frame.data.len(),
                     );
                     if tx_queue.enqueue_win_frame(tw.local_win_id, hdr, comp.frame.data) {
-                        // Record hash/seq ONLY after acceptance so backpressure retries on idle.
-                        tw.last_frame_hash = Some(comp.frame.hash);
-                        tw.last_sent_w = comp.frame.width;
-                        tw.last_sent_h = comp.frame.height;
+                        // Record raw-dimension signature + wire dims ONLY after acceptance so
+                        // backpressure retries on idle and equal-area resizes never get skipped.
+                        tw.last_frame_sig = Some(frame_sig);
+                        tw.last_sent_w = comp.frame.wire_width;
+                        tw.last_sent_h = comp.frame.wire_height;
                         tw.commit_seq = next_seq;
                     }
                 }

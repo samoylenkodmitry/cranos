@@ -490,11 +490,14 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Word-chunked 64-bit pixel-buffer hash for fast unchanged-frame detection (~8× faster than
-/// byte-wise FNV-1a at `opt-level = "z"` while remaining sensitive to any single-byte edit or
-/// buffer-length change).
-pub fn hash_bgra_pixels(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+/// Word-chunked 64-bit pixel-buffer hash seeded with `(width, height, byte_len)` for fast
+/// unchanged-frame detection (~8× faster than byte-wise FNV-1a at `opt-level = "z"` while
+/// distinguishing equal-area aspect-ratio resizes like `800×600` vs `600×800` with identical bytes).
+pub fn hash_bgra_frame(width: u32, height: u32, bytes: &[u8]) -> u64 {
+    let dims = (u64::from(width) << 32) | u64::from(height);
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ dims;
+    h = h.wrapping_mul(0x0100_0000_01b3) ^ (bytes.len() as u64);
+    h = h.wrapping_mul(0x0100_0000_01b3);
     let (chunks, rem) = bytes.as_chunks::<8>();
     for &c in chunks {
         let word = u64::from_le_bytes(c);
@@ -509,6 +512,56 @@ pub fn hash_bgra_pixels(bytes: &[u8]) -> u64 {
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
     h
+}
+
+/// Exact raw-capture frame identity `(raw_width, raw_height, content_hash)` used to skip
+/// unchanged captures without suppressing equal-area resizes or downsampled repeats.
+pub type FrameSignature = (u32, u32, u64);
+
+/// Worker-encoded frame ready for zero-copy enqueue into [`OutboundTxQueue`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedFrame {
+    pub raw_width: u32,
+    pub raw_height: u32,
+    pub wire_width: u32,
+    pub wire_height: u32,
+    pub hash: u64,
+    pub encoding: FrameEncoding,
+    pub data: Vec<u8>,
+}
+
+impl EncodedFrame {
+    pub const fn signature(&self) -> FrameSignature {
+        (self.raw_width, self.raw_height, self.hash)
+    }
+}
+
+/// Hashes raw BGRA pixels with `(width, height)`, skips unchanged captures with zero allocation
+/// when `last_sig == Some((width, height, hash))`, and runs deterministic wire encoding otherwise.
+pub fn encode_changed_frame(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    last_sig: Option<FrameSignature>,
+) -> Option<EncodedFrame> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() != expected {
+        return None;
+    }
+    let hash = hash_bgra_frame(width, height, bgra);
+    if last_sig == Some((width, height, hash)) {
+        return None;
+    }
+    let (wire_width, wire_height, encoding, data) = select_wire_frame(width, height, bgra)?;
+    Some(EncodedFrame {
+        raw_width: width,
+        raw_height: height,
+        wire_width,
+        wire_height,
+        hash,
+        encoding,
+        data,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,10 +9,10 @@ use cranos_win_agent::proto::{
     MSG_SESSION_STATE, MSG_WIN_FRAME, MSG_WIN_META, OutboundTxQueue, QueuedWinEvent,
     WIN_FRAME_HEADER_BYTES, WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL,
     WIN32_MOUSEEVENTF_WHEEL, WinEventQueue, WindowContinuityProof, WindowMetaV2,
-    append_bounded_log, downsample_bgra_box2x2, encode_rle_bgra, encode_session_state,
-    encode_win_frame, encode_win_frame_header, encode_win_meta, fnv1a_64, hash_bgra_pixels,
-    is_modifier_evdev_key, map_motion_to_window_offset, parse_cli_args, select_wire_frame,
-    should_refocus_before_key, translate_wheel_event,
+    append_bounded_log, downsample_bgra_box2x2, encode_changed_frame, encode_rle_bgra,
+    encode_session_state, encode_win_frame, encode_win_frame_header, encode_win_meta, fnv1a_64,
+    hash_bgra_frame, is_modifier_evdev_key, map_motion_to_window_offset, parse_cli_args,
+    select_wire_frame, should_refocus_before_key, translate_wheel_event,
 };
 
 #[test]
@@ -900,21 +900,40 @@ fn outbound_tx_queue_zero_progress_would_block_keeps_unsent_frame_cancelable_and
 }
 
 #[test]
-fn fast_pixel_hash_detects_single_byte_changes_and_rle_early_bailout_matches_fallback() {
+fn fast_pixel_hash_detects_single_byte_changes_equal_area_resizes_and_rle_early_bailout() {
     let mut buf = vec![0x20u8; 64 * 16 * 4 + 3];
-    let h0 = hash_bgra_pixels(&buf);
+    let h0 = hash_bgra_frame(64, 16, &buf);
     buf[0] ^= 1;
-    assert_ne!(hash_bgra_pixels(&buf), h0);
+    assert_ne!(hash_bgra_frame(64, 16, &buf), h0);
     buf[0] ^= 1;
     let mid = buf.len() / 2;
     buf[mid] ^= 0x80;
-    assert_ne!(hash_bgra_pixels(&buf), h0);
+    assert_ne!(hash_bgra_frame(64, 16, &buf), h0);
     buf[mid] ^= 0x80;
     *buf.last_mut().unwrap() ^= 1;
-    assert_ne!(hash_bgra_pixels(&buf), h0);
+    assert_ne!(hash_bgra_frame(64, 16, &buf), h0);
     *buf.last_mut().unwrap() ^= 1;
-    assert_eq!(hash_bgra_pixels(&buf), h0);
-    assert_ne!(hash_bgra_pixels(&buf[..buf.len() - 1]), h0);
+    assert_eq!(hash_bgra_frame(64, 16, &buf), h0);
+    assert_ne!(hash_bgra_frame(64, 16, &buf[..buf.len() - 1]), h0);
+
+    // Equal-area resize with identical solid BGRA bytes (2x4 -> 4x2) MUST NOT be skipped by
+    // either `hash_bgra_frame` or `encode_changed_frame`!
+    let solid_8px = [0x33u8, 0x44, 0x55, 0xFF].repeat(8);
+    assert_ne!(
+        hash_bgra_frame(2, 4, &solid_8px),
+        hash_bgra_frame(4, 2, &solid_8px)
+    );
+    let f_2x4 = encode_changed_frame(2, 4, &solid_8px, None).expect("initial 2x4 frame");
+    assert_eq!((f_2x4.raw_width, f_2x4.raw_height, f_2x4.wire_width, f_2x4.wire_height), (2, 4, 2, 4));
+    // Unchanged 2x4 skips with None:
+    assert_eq!(encode_changed_frame(2, 4, &solid_8px, Some(f_2x4.signature())), None);
+    // Equal-area 4x2 with IDENTICAL bytes produces a new frame with updated signature:
+    let f_4x2 = encode_changed_frame(4, 2, &solid_8px, Some(f_2x4.signature()))
+        .expect("equal-area 4x2 resize must emit new frame");
+    assert_eq!((f_4x2.raw_width, f_4x2.raw_height, f_4x2.wire_width, f_4x2.wire_height), (4, 2, 4, 2));
+    assert_ne!(f_4x2.signature(), f_2x4.signature());
+    // Unchanged 4x2 skips cleanly:
+    assert_eq!(encode_changed_frame(4, 2, &solid_8px, Some(f_4x2.signature())), None);
 
     // Compressible frame selects RleBgra identical to `encode_rle_bgra`.
     let solid = [0x11u8, 0x22, 0x33, 0xFF].repeat(64 * 32);

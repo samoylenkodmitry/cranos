@@ -939,9 +939,7 @@ fn init_gpu_and_update_ui(
         s.gpu_ready = false;
         s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
         if record_error {
-            let msg = String::from(
-                "RTX GPU is currently assigned to the active Venus GPU-service micro-VM",
-            );
+            let msg = cranos_runtime::user_message::gpu_busy_notice();
             s.desktop.show_toast(msg.clone(), cpu::now_nanos());
             s.load_error = Some(msg);
         }
@@ -1340,8 +1338,10 @@ impl BootAutostart {
                     if res.starts_with("error:") {
                         kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
                         let mut s = shared.borrow_mut();
-                        s.desktop
-                            .show_toast(format!("{} did not start: {res}", entry.label), now);
+                        s.desktop.show_toast(
+                            cranos_runtime::user_message::app_launch_failure(&entry.label, &res),
+                            now,
+                        );
                         s.notify();
                     } else {
                         kprintln!(
@@ -2392,6 +2392,7 @@ fn kernel_main(
     let mut cursor_x = (boot_info.fb.width as f32) * 0.5;
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
+    let mut ring_field = desktop::InputTarget::None;
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
@@ -4561,6 +4562,13 @@ fn kernel_main(
                     continue;
                 }
             }
+            // Return and Space go to the newest of both, the ring or a text field.
+            let field = shared.borrow().desktop.active_input;
+            let new_field = field != ring_field && field != desktop::InputTarget::None;
+            if new_field || matches!(ev, InputEvent::MouseButton { pressed: true, .. }) {
+                ui.hide_ring();
+            }
+            ring_field = field;
             let reader = match ev {
                 InputEvent::KeyDown { key, .. } => key_reader(&ui, &shared.borrow(), key),
                 _ => KeyReader::Cranpose,
@@ -5454,7 +5462,10 @@ fn kernel_main(
                 UiAction::NetworkDhcpRefresh => {
                     let msg = match net::run_dhcp_refresh() {
                         Ok(ok) => ok,
-                        Err(err) => format!("DHCP refresh failed: {err}"),
+                        Err(err) => {
+                            kprintln!("[net] DHCP refresh failed: {err}");
+                            cranos_runtime::user_message::network_refresh_failure(&err)
+                        }
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());

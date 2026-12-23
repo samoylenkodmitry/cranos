@@ -1826,6 +1826,16 @@ impl CranposeHost {
         self.router.debug_summary()
     }
 
+    /// Hides the ring of the keyboard focus, as a press of the left button does.
+    pub fn hide_ring(&mut self) {
+        let context = self.shell.app_context().clone();
+        let _scope = context.enter_scope();
+        if cranpose_ui::set_keyboard_focus_visible(false) {
+            cranpose_ui::request_render_invalidation();
+            self.shell.mark_dirty();
+        }
+    }
+
     /// Lists the labelled controls of the desktop and of each visible window, front to back.
     /// Cranpose builds the semantics tree for this call only. Frames do not pay for it.
     pub fn controls(&mut self) -> Vec<ScreenControl> {

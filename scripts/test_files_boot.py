@@ -175,6 +175,9 @@ def exercise(port, capture):
 
     # Without an index the search offers to build one. Then it finds the text of the file.
     assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
+    # Return goes to the search field, because it is newer than the ring of this button.
+    key("Tab")
+    assert wait(lambda: next((c for c in d.controls() if c["focused"]), None), "the Tab key gives no focus")["clickable"]
     d.post("/input", dict(type="key", code="f", ctrl=True))
     wait(lambda: d.get("/desktop")["active_input"] == "files_search", "Ctrl+F does not start a search")
     d.post("/input", dict(type="text", text="walrus"))

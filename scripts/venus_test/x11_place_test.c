@@ -13,7 +13,10 @@ static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 struct test {
     const char *name;
     int x, y, w, h;
-    long flags;            // USPosition, or PMaxSize with the size of the window
+    long flags;            // PMaxSize has the size of the window
+    const char *option;    // the command line of the program has this option
+    unsigned border;
+    int alpha;             // the window has an alpha channel, like the windows of GTK
     int transient, splash; // a dialog of another window, a window with the type "splash"
     int below;             // another main window exists
     int managed;           // a window manager runs
@@ -21,24 +24,40 @@ struct test {
 };
 
 static const struct test tests[] = {
-    {"a large window gets the display", 0, 0, 200, 150, 0, 0, 0, 0, 0, {0, 0, 320, 200}},
-    {"a large window away from the corner too", 10, 10, 200, 150, 0, 0, 0, 0, 0, {0, 0, 320, 200}},
-    {"a small window goes to the center", 0, 0, 100, 80, 0, 0, 0, 0, 0, {110, 60, 100, 80}},
-    {"a small window with a place stays there", 30, 20, 100, 80, 0, 0, 0, 0, 0, {30, 20, 100, 80}},
-    {"a fixed size stays", 0, 0, 200, 150, PMaxSize, 0, 0, 0, 0, {60, 25, 200, 150}},
-    {"the place from the user stays", 30, 20, 200, 150, USPosition, 0, 0, 0, 0, {30, 20, 200, 150}},
-    {"a dialog stays", 0, 0, 200, 150, 0, 1, 0, 0, 0, {0, 0, 200, 150}},
-    {"a splash screen stays", 0, 0, 200, 150, 0, 0, 1, 0, 0, {0, 0, 200, 150}},
-    {"a second program stays", 0, 0, 200, 150, 0, 0, 0, 1, 0, {0, 0, 200, 150}},
-    {"a window manager decides", 0, 0, 200, 150, 0, 0, 0, 0, 1, {0, 0, 200, 150}},
+    {"a large window gets the display", 0, 0, 200, 150, .want = {0, 0, 320, 200}},
+    {"a large window away from the corner too", 10, 10, 200, 150, .want = {0, 0, 320, 200}},
+    {"a window with a border fits", 0, 0, 200, 150, .border = 3, .want = {0, 0, 314, 194}},
+    {"a border larger than the display", 0, 0, 200, 150, .border = 170, .want = {0, 0, 200, 150}},
+    {"a new window of Qt", 0, 0, 200, 150, USSize, .want = {0, 0, 320, 200}},
+    {"a restored window of Qt", 1, 25, 200, 150, USPosition | USSize, .want = {0, 0, 320, 200}},
+    {"a small window goes to the center", 0, 0, 100, 80, .want = {110, 60, 100, 80}},
+    {"a small window with an alpha channel", 0, 0, 100, 80, .alpha = 1, .want = {110, 60, 100, 80}},
+    {"a large window with an alpha channel", 0, 0, 200, 150, .alpha = 1, .want = {0, 0, 320, 200}},
+    {"a small restored window too", 111, 85, 100, 80, USPosition | USSize, .want = {110, 60, 100, 80}},
+    {"a fixed size stays", 0, 0, 200, 150, PMaxSize, .want = {60, 25, 200, 150}},
+    {"the user chose the place", 30, 20, 200, 150, USPosition | USSize, "-geometry", .want = {30, 20, 200, 150}},
+    {"the user chose the corner", 0, 0, 100, 80, USPosition, "-geom", .want = {0, 0, 100, 80}},
+    {"the user chose the size", 0, 0, 200, 150, USSize, "-geometry", .want = {0, 0, 200, 150}},
+    {"another option", 0, 0, 200, 150, 0, "-", .want = {0, 0, 320, 200}},
+    {"a dialog stays", 0, 0, 200, 150, .transient = 1, .want = {0, 0, 200, 150}},
+    {"a splash screen stays", 0, 0, 200, 150, .splash = 1, .want = {0, 0, 200, 150}},
+    {"a second program stays", 0, 0, 200, 150, .below = 1, .want = {0, 0, 200, 150}},
+    {"a window manager decides", 0, 0, 200, 150, .managed = 1, .want = {0, 0, 200, 150}},
 };
 
 static Display *client;
 static Window root, below, window;
-static unsigned polls, current, frames;
+static unsigned polls, current, frames, same_id;
 
-static Window create(int x, int y, int w, int h) {
-    return XCreateSimpleWindow(client, root, x, y, (unsigned)w, (unsigned)h, 0, 0, 0x1122cc);
+static Window create(int x, int y, int w, int h, unsigned border, int alpha) {
+    if (!alpha)
+        return XCreateSimpleWindow(client, root, x, y, (unsigned)w, (unsigned)h, border, 0, 0x1122cc);
+    XVisualInfo info;
+    assert(XMatchVisualInfo(client, DefaultScreen(client), 32, TrueColor, &info));
+    XSetWindowAttributes at = {.background_pixel = 0xff1122cc, .border_pixel = 0,
+                               .colormap = XCreateColormap(client, root, info.visual, AllocNone)};
+    return XCreateWindow(client, root, x, y, (unsigned)w, (unsigned)h, border, 32, InputOutput, info.visual,
+                         CWBackPixel | CWBorderPixel | CWColormap, &at);
 }
 
 static void check(Window w, const int *want, const char *name) {
@@ -54,13 +73,15 @@ static void check(Window w, const int *want, const char *name) {
 static void open_window(const struct test *t) {
     if (t->below) {
         static const int first[] = {40, 30, 100, 80};
-        below = create(first[0], first[1], first[2], first[3]);
+        below = create(first[0], first[1], first[2], first[3], 0, 0);
         XMapWindow(client, below);
     }
     Atom check_atom = XInternAtom(client, "_NET_SUPPORTING_WM_CHECK", False);
     if (t->managed)
         XChangeProperty(client, root, check_atom, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&root, 1);
-    window = create(t->x, t->y, t->w, t->h);
+    window = create(t->x, t->y, t->w, t->h, t->border, t->alpha);
+    if (t->option)
+        XSetCommand(client, window, (char *[]){"program", (char *)t->option}, 2);
     XSizeHints hints = {.flags = t->flags, .max_width = t->w, .max_height = t->h};
     XSetWMNormalHints(client, window, &hints);
     if (t->transient)
@@ -116,15 +137,20 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     }
     step = 0;
     printf("PASS %s\n", t->name);
-    XDestroyWindow(client, window);
     XDeleteProperty(client, root, XInternAtom(client, "_NET_SUPPORTING_WM_CHECK", False));
     XSync(client, False);
+    // The next program starts. The X server gives the free window ID away again.
+    XCloseDisplay(client);
+    client = XOpenDisplay(NULL);
+    assert(client);
     if (++current == sizeof(tests) / sizeof(*tests)) {
-        assert(frames && !access("first-frame", F_OK));
+        assert(frames && same_id && !access("first-frame", F_OK));
         unlink("first-frame");
         exit(0);
     }
+    Window last = window;
     open_window(&tests[current]);
+    same_id += window == last;
     return 0;
 }
 

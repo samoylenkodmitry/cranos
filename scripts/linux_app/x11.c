@@ -377,6 +377,19 @@ static int is_main_window(Display *d, Window w) {
             type == XInternAtom(d, "_NET_WM_WINDOW_TYPE_NORMAL", False));
 }
 
+// Returns true when the command line of a program has -geometry. The hints USPosition and USSize do
+// not tell this. Qt sets USSize for each window, and both when it restores a saved window.
+static int has_geometry_option(Display *d, Window w) {
+    char **args = NULL;
+    int count = 0, found = 0;
+    if (!XGetCommand(d, w, &args, &count))
+        return 0;
+    for (int i = 1; i < count; ++i) // X programs also accept a short form such as -geom.
+        found |= strlen(args[i]) > 1 && !strncmp("-geometry", args[i], strlen(args[i]));
+    XFreeStringList(args);
+    return found;
+}
+
 // Places the only program on the display, once. A large window gets the whole display. A small one,
 // or one with a fixed size, goes to the center. A window manager does this work itself.
 static void place_only_window(Display *d, Window root, int w, int h, Window *placed) {
@@ -398,16 +411,15 @@ static void place_only_window(Display *d, Window root, int w, int h, Window *pla
         return;
     *placed = only;
     int border = 2 * at.border_width;
+    if (border >= w || border >= h || has_geometry_option(d, only))
+        return;
     XSizeHints hints = {0};
     long supplied = 0;
     (void)XGetWMNormalHints(d, only, &hints, &supplied);
     int fixed = (hints.flags & PMaxSize) && (hints.max_width < w - border || hints.max_height < h - border);
-    int corner = at.x == 0 && at.y == 0;
-    if (!corner && (hints.flags & USPosition))
-        return; // The user chose this place, for example with -geometry.
     if (!fixed && at.width * 2 >= w && at.height * 2 >= h)
         XMoveResizeWindow(d, only, 0, 0, (unsigned)(w - border), (unsigned)(h - border));
-    else if (corner && at.width + border < w && at.height + border < h)
+    else if (at.width + border < w && at.height + border < h)
         XMoveWindow(d, only, (w - at.width - border) / 2, (h - at.height - border) / 2);
 }
 
@@ -447,6 +459,14 @@ static void next_window(Display *d, Window root) {
         XFree(children);
 }
 
+// Reads a copy of the display. The X server paints a window with an alpha channel at the moment of the
+// read. That sends an XDamageNotify event. In XGetImage of the display the event lands between the
+// pixels, and libX11 ends the program.
+static XImage *read_display(Display *d, Window root, Pixmap copy, GC gc, unsigned w, unsigned h) {
+    XCopyArea(d, root, copy, gc, 0, 0, w, h, 0, 0);
+    return XGetImage(d, copy, 0, 0, w, h, AllPlanes, ZPixmap);
+}
+
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
@@ -463,6 +483,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     unsigned w = DisplayWidth(d, 0), h = DisplayHeight(d, 0);
     if (!w || !h || w > 1920 || h > 1080)
         return 3;
+    Visual *colors = DefaultVisual(d, 0);
+    if (colors->red_mask != 0xff0000 || colors->green_mask != 0xff00 || colors->blue_mask != 0xff)
+        return 5;
     struct frame_probe probe = {0};
     if (probe_init(&probe, getenv("CRANOS_INPUT_PROBE"), w, h))
         return 3;
@@ -482,6 +505,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     int started = 0, dirty = 1, moved = 1;
     unsigned idle = 0;
     Window placed = None;
+    Pixmap copy = XCreatePixmap(d, root, w, h, (unsigned)DefaultDepth(d, 0));
+    XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
+    GC gc = XCreateGC(d, copy, GCSubwindowMode | GCGraphicsExposures, &all);
     XSetWindowBackground(d, root, BACKGROUND);
     XClearWindow(d, root);
     XSelectInput(d, root, SubstructureNotifyMask);
@@ -512,8 +538,12 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             XNextEvent(d, &ev);
             if (damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
-            else if (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == DestroyNotify)
+            else if (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == DestroyNotify) {
                 moved = 1;
+                // The next program can get the same window ID.
+                if (ev.type == DestroyNotify && ev.xdestroywindow.window == placed)
+                    placed = None;
+            }
 #ifndef CRANOS_X11_TEST
             else if (ev.type == SelectionRequest)
                 xclip_handle_selection_request(d, &xclip, &ev.xselectionrequest);
@@ -542,15 +572,15 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             XImage *x;
             XEvent map;
             // A window can open just before the server reads the display. Its event then comes before
-            // the image. Place the window and read again, so no frame shows it at the old place.
-            while ((x = XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap)) &&
+            // the image. Place the window and read again, so no frame shows it at the old place. A
+            // program that opens windows all the time must not hold up the frames.
+            int tries = 8;
+            while ((x = read_display(d, root, copy, gc, w, h)) && tries-- &&
                    XCheckTypedEvent(d, MapNotify, &map)) {
                 XDestroyImage(x);
                 place_only_window(d, root, (int)w, (int)h, &placed);
             }
-            if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 ||
-                x->red_mask != 0xff0000 || x->green_mask != 0xff00 ||
-                x->blue_mask != 0xff || x->byte_order != LSBFirst)
+            if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 || x->byte_order != LSBFirst)
                 return 5;
             uint64_t copied = probe.press ? probe_clock() : 0;
             const uint32_t *src = (const uint32_t *)x->data;

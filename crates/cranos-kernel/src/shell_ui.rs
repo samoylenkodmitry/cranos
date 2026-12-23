@@ -49,7 +49,7 @@ pub fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {
 }
 
 /// Callback that closes the open menu and changes the desktop state.
-fn change(shared: &Shared, run: impl Fn(&mut DesktopState) + 'static) -> impl Fn() + 'static {
+pub fn change(shared: &Shared, run: impl Fn(&mut DesktopState) + 'static) -> impl Fn() + 'static {
     let shared = Rc::clone(shared);
     move || {
         let mut s = shared.borrow_mut();
@@ -522,6 +522,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     }
     if d.restart_dialog {
         RestartDialog(&shared, screen);
+    }
+    if let Some(question) = &d.link_question {
+        crate::links::QuestionPanel(&shared, question, screen);
     }
     if !d.has_popover() || d.launcher.is_some() {
         Notifications(&shared, &s);

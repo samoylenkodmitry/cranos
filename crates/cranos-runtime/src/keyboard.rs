@@ -77,37 +77,45 @@ impl Layout {
         if let Some(c) = keypad(usage) {
             return Some(c);
         }
-        let row = self.rows.lines().find_map(|line| {
-            let (number, row) = line.split_once(' ')?;
-            (u8::from_str_radix(number, 16) == Ok(usage)).then_some(row)
-        })?;
+        let row = self.row(usage)?;
         // A row of two characters ignores AltGr.
         let level = usize::from(shift) + 2 * usize::from(alt_gr && row.split(' ').count() > 2);
         character(row.split(' ').nth(level)?)
     }
 
+    fn row(self, usage: u8) -> Option<&'static str> {
+        self.rows.lines().find_map(|line| {
+            let (number, row) = line.split_once(' ')?;
+            (u8::from_str_radix(number, 16) == Ok(usage)).then_some(row)
+        })
+    }
+
     /// Character of a key with the state of Caps Lock.
     pub fn typed(self, usage: u8, shift: bool, alt_gr: bool, caps: bool) -> Option<char> {
-        if caps && self.caps_turns_shift(usage, alt_gr) {
-            return self.key(usage, !shift, alt_gr);
+        if caps && alt_gr && let Some(row) = self.row(usage).filter(|row| row.split(' ').count() > 2) {
+            // The table has these characters, because the layouts have no common rule for them.
+            let level = usize::from(shift) + if row.split(' ').count() > 4 { 4 } else { 2 };
+            return character(row.split(' ').nth(level)?);
+        }
+        let (small, large) = (self.key(usage, false, false), self.key(usage, true, false));
+        if caps && small != large && small.map(upper) == large {
+            return self.key(usage, !shift, false);
         }
         self.key(usage, shift, alt_gr).map(|c| if caps { upper(c) } else { c })
     }
 
-    /// Caps Lock acts like Shift on the letters.
+    /// Caps Lock gives this key the character of the other Shift state.
     pub fn caps_turns_shift(self, usage: u8, alt_gr: bool) -> bool {
-        let is_letter = |alt_gr| match (self.key(usage, false, alt_gr), self.key(usage, true, alt_gr)) {
-            (Some(small), Some(large)) => small != large && upper(small) == large,
-            _ => false,
-        };
-        is_letter(false) && (!alt_gr || is_letter(true))
+        let key = |shift| self.key(usage, shift, alt_gr);
+        key(false) != key(true) && [false, true].iter().all(|&shift| self.typed(usage, shift, alt_gr, true) == key(!shift))
     }
 
     /// Key of a character with its Shift and AltGr.
     pub fn find_char(self, c: char) -> Option<(u8, bool, bool)> {
         self.rows.lines().find_map(|line| {
             let (number, row) = line.split_once(' ')?;
-            let level = row.split(' ').position(|token| character(token) == Some(c))?;
+            // The characters after the first four need Caps Lock.
+            let level = row.split(' ').take(4).position(|token| character(token) == Some(c))?;
             Some((u8::from_str_radix(number, 16).ok()?, level & 1 != 0, level & 2 != 0))
         })
     }

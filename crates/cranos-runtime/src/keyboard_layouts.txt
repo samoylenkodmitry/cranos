@@ -1,5 +1,6 @@
 # xkeyboard-config 2.49. scripts/make_keyboard_layouts.py writes this file.
 # A row has the USB usage of a key and its characters: plain, Shift, AltGr, AltGr with Shift.
+# Two more follow when Caps Lock changes the characters of AltGr.
 dead 0300 ` AÀ EÈ IÌ NǸ OÒ UÙ WẀ YỲ aà eè iì nǹ oò uù wẁ yỳ ÜǛ üǜ ΩῺ ЕЀ ИЍ еѐ иѝ
 dead 0301 ´ AÁ CĆ EÉ GǴ IÍ KḰ LĹ MḾ NŃ OÓ PṔ RŔ SŚ UÚ WẂ YÝ ZŹ aá cć eé gǵ ií kḱ lĺ mḿ nń oó pṕ rŕ sś uú wẃ yý zź ÆǼ ÇḈ ØǾ ÜǗ æǽ çḉ øǿ üǘ ΩΏ ГЃ КЌ гѓ кќ
 dead 0302 ^ AÂ CĈ EÊ GĜ HĤ IÎ JĴ OÔ SŜ UÛ WŴ YŶ ZẐ aâ cĉ eê gĝ hĥ iî jĵ oô sŝ uû wŵ yŷ zẑ
@@ -68,29 +69,29 @@ layout us US alt English (US)
 38 / ?
 64 < > | ¦
 layout gb UK altgr English (UK)
-04 a A æ Æ
+04 a A æ Æ Æ æ
 05 b B “ ‘
 06 c C ¢ ©
-07 d D ð Ð
+07 d D ð Ð Ð ð
 08 e E
-09 f F đ ª
-0a g G ŋ Ŋ
-0b h H ħ Ħ
-0c i I → ı
+09 f F đ ª Đ ª
+0a g G ŋ Ŋ Ŋ ŋ
+0b h H ħ Ħ Ħ ħ
+0c i I → ı → I
 0d j J +0309 +031b
 0e k K ĸ &
-0f l L ł Ł
-10 m M µ º
+0f l L ł Ł Ł ł
+10 m M µ º Μ º
 11 n N ” ’
-12 o O ø Ø
-13 p P þ Þ
+12 o O ø Ø Ø ø
+13 p P þ Þ Þ þ
 14 q Q @ Ω
 15 r R ¶ ®
-16 s S ß ẞ
-17 t T ŧ Ŧ
+16 s S ß ẞ ẞ ß
+17 t T ŧ Ŧ Ŧ ŧ
 18 u U ↓ ↑
 19 v V „ ‚
-1a w W ſ §
+1a w W ſ § S §
 1b x X » >
 1c y Y ← ¥
 1d z Z « <
@@ -118,29 +119,29 @@ layout gb UK altgr English (UK)
 38 / ? +0323 +0307
 64 \ | | ¦
 layout de DE altgr German
-04 a A æ Æ
+04 a A æ Æ Æ æ
 05 b B “ ‘
 06 c C ¢ ©
-07 d D ð Ð
+07 d D ð Ð Ð ð
 08 e E € €
-09 f F đ ª
-0a g G ŋ Ŋ
-0b h H ħ Ħ
-0c i I → ı
+09 f F đ ª Đ ª
+0a g G ŋ Ŋ Ŋ ŋ
+0b h H ħ Ħ Ħ ħ
+0c i I → ı → I
 0d j J +0323 +0307
 0e k K ĸ &
-0f l L ł Ł
-10 m M µ º
+0f l L ł Ł Ł ł
+10 m M µ º Μ º
 11 n N ” ’
-12 o O ø Ø
-13 p P þ Þ
+12 o O ø Ø Ø ø
+13 p P þ Þ Þ þ
 14 q Q @ Ω
 15 r R ¶ ®
-16 s S ſ ẞ
-17 t T ŧ Ŧ
+16 s S ſ ẞ ẞ ſ
+17 t T ŧ Ŧ Ŧ ŧ
 18 u U ↓ ↑
 19 v V „ ‚
-1a w W ſ §
+1a w W ſ § S §
 1b x X « ‹
 1c z Z ← ¥
 1d y Y » ›
@@ -171,29 +172,29 @@ layout fr FR altgr French
 04 q Q @ Ω
 05 b B “ ‘
 06 c C ¢ ©
-07 d D ð Ð
+07 d D ð Ð Ð ð
 08 e E € ¢
-09 f F đ ª
-0a g G ŋ Ŋ
-0b h H ħ Ħ
-0c i I → ı
+09 f F đ ª Đ ª
+0a g G ŋ Ŋ Ŋ ŋ
+0b h H ħ Ħ Ħ ħ
+0c i I → ı → I
 0d j J +0309 +031b
 0e k K ĸ &
-0f l L ł Ł
+0f l L ł Ł Ł ł
 10 , ? +0301 +030b
 11 n N ” ’
-12 o O ø Ø
-13 p P þ Þ
-14 a A æ Æ
+12 o O ø Ø Ø ø
+13 p P þ Þ Þ þ
+14 a A æ Æ Æ æ
 15 r R ¶ ®
-16 s S ß ẞ
-17 t T ŧ Ŧ
+16 s S ß ẞ ẞ ß
+17 t T ŧ Ŧ Ŧ ŧ
 18 u U ↓ ↑
 19 v V „ ‚
 1a z Z « <
 1b x X » >
 1c y Y ← ¥
-1d w W ł Ł
+1d w W ł Ł Ł ł
 1e & 1 ¹ ¡
 1f é 2 ~ ⅛
 20 " 3 # £
@@ -210,7 +211,7 @@ layout fr FR altgr French
 2f +0302 +0308 +0308 +030a
 30 $ £ ¤ +0304
 31 * µ +0300 +0306
-33 m M µ º
+33 m M µ º Μ º
 34 ù % +0302 +030c
 35 ² ~ ¬ ¬
 36 ; . • ×
@@ -218,29 +219,29 @@ layout fr FR altgr French
 38 ! § +0323 +0307
 64 < > | ¦
 layout es ES altgr Spanish
-04 a A æ Æ
+04 a A æ Æ Æ æ
 05 b B “ ‘
 06 c C ¢ ©
-07 d D ð Ð
+07 d D ð Ð Ð ð
 08 e E € ¢
-09 f F đ ª
-0a g G ŋ Ŋ
-0b h H ħ Ħ
-0c i I → ı
+09 f F đ ª Đ ª
+0a g G ŋ Ŋ Ŋ ŋ
+0b h H ħ Ħ Ħ ħ
+0c i I → ı → I
 0d j J +0309 +031b
 0e k K ĸ &
-0f l L ł Ł
-10 m M µ º
+0f l L ł Ł Ł ł
+10 m M µ º Μ º
 11 n N ” ’
-12 o O ø Ø
-13 p P þ Þ
+12 o O ø Ø Ø ø
+13 p P þ Þ Þ þ
 14 q Q @ Ω
 15 r R ¶ ®
-16 s S ß ẞ
-17 t T ŧ Ŧ
+16 s S ß ẞ ẞ ß
+17 t T ŧ Ŧ Ŧ ŧ
 18 u U ↓ ↑
 19 v V „ ‚
-1a w W ſ §
+1a w W ſ § S §
 1b x X » >
 1c y Y ← ¥
 1d z Z « <
@@ -268,32 +269,32 @@ layout es ES altgr Spanish
 38 - _ +0323 +0307
 64 < > | ¦
 layout pl PL altgr Polish
-04 a A ą Ą
+04 a A ą Ą Ą ą
 05 b B ” “
-06 c C ć Ć
-07 d D ð Ð
-08 e E ę Ę
-09 f F æ Æ
-0a g G ŋ Ŋ
+06 c C ć Ć Ć ć
+07 d D ð Ð Ð ð
+08 e E ę Ę Ę ę
+09 f F æ Æ Æ æ
+0a g G ŋ Ŋ Ŋ ŋ
 0b h H ’ •
 0c i I → ↔
-0d j J ə Ə
+0d j J ə Ə Ə ə
 0e k K … +0335
-0f l L ł Ł
-10 m M μ ∞
-11 n N ń Ń
-12 o O ó Ó
-13 p P þ Þ
-14 q Q π Ω
+0f l L ł Ł Ł ł
+10 m M μ ∞ Μ ∞
+11 n N ń Ń Ń ń
+12 o O ó Ó Ó ó
+13 p P þ Þ Þ þ
+14 q Q π Ω Ω π
 15 r R © ®
-16 s S ś Ś
-17 t T ß ™
+16 s S ś Ś Ś ś
+17 t T ß ™ ẞ ™
 18 u U ↓ ↑
 19 v V „ ‘
-1a w W œ Œ
-1b x X ź Ź
+1a w W œ Œ Œ œ
+1b x X ź Ź Ź ź
 1c y Y ← ¥
-1d z Z ż Ż
+1d z Z ż Ż Ż ż
 1e 1 ! ≠ ¡
 1f 2 @ ² ¿
 20 3 # ³ £
@@ -372,27 +373,27 @@ layout ua UA altgr Ukrainian
 05 и И
 06 с С © no
 07 в В
-08 у У ў Ў
+08 у У ў Ў Ў ў
 09 а А
 0a п П
 0b р Р
 0c ш Ш
 0d о О
-0e л Л љ Љ
-0f д Д ђ Ђ
+0e л Л љ Љ Љ љ
+0f д Д ђ Ђ Ђ ђ
 10 ь Ь
 11 т Т ™ no
 12 щ Щ
 13 з З
-14 й Й ј Ј
+14 й Й ј Ј Ј ј
 15 к К ® no
-16 і І ы Ы
-17 е Е ё Ё
-18 г Г ґ Ґ
+16 і І ы Ы Ы ы
+17 е Е ё Ё Ё ё
+18 г Г ґ Ґ Ґ ґ
 19 м М
-1a ц Ц џ Џ
-1b ч Ч ћ Ћ
-1c н Н њ Њ
+1a ц Ц џ Џ Џ џ
+1b ч Ч ћ Ћ Ћ ћ
+1c н Н њ Њ Њ њ
 1d я Я
 1e 1 ! ¹ no
 1f 2 " ² ’
@@ -408,10 +409,10 @@ layout ua UA altgr Ukrainian
 2d - _ — –
 2e = + ≠ ±
 2f х Х
-30 ї Ї ъ Ъ
+30 ї Ї ъ Ъ Ъ ъ
 31 ґ Ґ \ |
 33 ж Ж
-34 є Є э Э
+34 є Є э Э Э э
 35 ' ʼ ́ ~
 36 б Б « „
 37 ю Ю » “

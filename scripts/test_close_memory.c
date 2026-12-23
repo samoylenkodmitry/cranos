@@ -29,19 +29,34 @@ static void fill(size_t page) {
         words[i] = value += 0xd1b54a32d192ed03u;
 }
 
-static int whole(size_t page) {
-    uint64_t value = first(page), *words = memory + page * WORDS, wrong = 0;
-    for (int i = 0; i < WORDS; i++)
-        wrong |= words[i] ^ (value += 0xd1b54a32d192ed03u);
-    return !wrong;
+// One wrong bit in one word points to the memory of the computer. A whole wrong page is an old or a
+// foreign one.
+struct damage {
+    size_t pages, words, last_page;
+    uint64_t bits;
+};
+
+static void check(size_t page, struct damage *damage) {
+    uint64_t value = first(page), *words = memory + page * WORDS;
+    size_t before = damage->words;
+    for (int i = 0; i < WORDS; i++) {
+        uint64_t wrong = words[i] ^ (value += 0xd1b54a32d192ed03u);
+        damage->words += wrong != 0;
+        damage->bits |= wrong;
+    }
+    if (damage->words != before) {
+        damage->pages++;
+        damage->last_page = page;
+    }
 }
 
-static int report(int checks, int keys, size_t bad) {
+static int report(int checks, int keys, struct damage damage) {
     FILE *file = fopen("report.part", "w");
     if (!file)
         return 0;
-    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu\n", (unsigned long long)run, checks, keys,
-            pages, bad);
+    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu words=%zu bits=%016llx last_page=%zu\n",
+            (unsigned long long)run, checks, keys, pages, damage.pages, damage.words,
+            (unsigned long long)damage.bits, damage.last_page);
     return !fclose(file) && !rename("report.part", "report");
 }
 
@@ -66,7 +81,7 @@ int main(int argc, char **argv) {
         XNextEvent(display, &event);
         if (event.type == MapNotify) {
             XSetInputFocus(display, window, RevertToPointerRoot, CurrentTime);
-            if (!report(checks, keys, 0))
+            if (!report(checks, keys, (struct damage){0}))
                 return 5;
         } else if (event.type == KeyPress) {
             KeySym key = XLookupKeysym(&event.xkey, 0);
@@ -74,10 +89,10 @@ int main(int argc, char **argv) {
                 keys++;
             if (key != XK_F3)
                 continue;
-            size_t bad = 0;
+            struct damage damage = {0};
             for (size_t page = 0; page < pages; page++)
-                bad += !whole(page);
-            if (!report(++checks, keys, bad))
+                check(page, &damage);
+            if (!report(++checks, keys, damage))
                 return 5;
             for (size_t block = checks % 7; block * BLOCK < pages; block += 7) {
                 versions[block]++;

@@ -443,6 +443,18 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
     synced_layout_rev: 1,
 });
 
+/// Returns the non-zero `launch_id`s of currently mapped v2 windows belonging strictly to `binding`.
+pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
+    let st = V2_HOST_WINDOWS.lock();
+    let mut ids = Vec::new();
+    for w in &st.windows {
+        if w.binding == binding && w.launch_id != 0 && !ids.contains(&w.launch_id) {
+            ids.push(w.launch_id);
+        }
+    }
+    ids
+}
+
 fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
     st.windows
         .iter()

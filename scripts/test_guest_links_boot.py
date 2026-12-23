@@ -5,6 +5,7 @@ One guest sends an address for each key. Two other guests take addresses: one ha
 files, the other one keeps the old bundle and stands for an image from an older builder. A program
 writes what it got to its output. The kernel prints this output when the session ends. The test
 needs no GPU and no internet. It runs on Linux with KVM, a C compiler, wayland-scanner and debugfs.
+The app kernel comes from scripts/guest_kernel. It has the drivers for the network and for FUSE.
 With --old-desktop the test expects a desktop that knows no requests of guests."""
 import argparse
 from pathlib import Path
@@ -94,8 +95,9 @@ def images(tmp, bundle):
     subprocess.run([*flags, "-Wl,--as-needed", GUEST / "x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                    check=True)
     subprocess.run([*flags, GUEST / "xdg_open.c", "-o", link], check=True)
-    keeper = tmp / "cranos_snap_wait"
-    subprocess.run([*flags, "-static", GUEST / "cranos_snap_wait.c", "-o", keeper], check=True)
+    keeper, files, net = (tmp / name for name in ("cranos_snap_wait", "vfs_ro", "net"))
+    for program in (keeper, files, net):
+        subprocess.run([*flags, "-static", GUEST / f"{program.name}.c", "-o", program], check=True)
 
     def file(name, text):
         path = tmp / name
@@ -107,13 +109,15 @@ def images(tmp, bundle):
     receiver = file("receiver.sh", RECEIVER)
     web = file("web.open", "x-scheme-handler/http\nx-scheme-handler/https\ntext/html\n")
     text = file("text.open", "text/plain\n")
-    programs = {"/twins": client, "/wl_headless": server,
+    one = file("one", "1\n")
+    programs = {"/twins": client, "/wl_headless": server, "/net": net,
                 **libraries(server, ("libwayland-server.so", "libvulkan.so"))}
     new, old = tmp / "desktop.img", tmp / "older.img"
     for image in (new, old):
         shutil.copyfile(bundle / "desktop.img", image)
     add_files(new, {
-        **programs, "/x11": bridge, "/usr/bin/xdg-open": link, "/cranos_snap_wait": keeper, "/cran-open-v1": file("one", "1\n"),
+        **programs, "/x11": bridge, "/usr/bin/xdg-open": link, "/cranos_snap_wait": keeper, "/cran-open-v1": one,
+        "/vfs_ro": files, "/etc/cran-vfs-ro-v1": one, "/etc/cran-vfs-daemon-v1": one,
         **{f"/{name}": GUEST / name for name in ("launch.sh", "session.sh", "open_again.sh")},
         "/apps/sender.sh": sender, "/apps/reader.sh": receiver, "/apps/letters.sh": receiver,
         "/apps/reader.open": web, "/apps/letters.open": text,
@@ -344,7 +348,7 @@ def old_desktop(run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("efi", "kernel", "initrd", "bundle", "capture"):
+    for key in ("efi", "kernel", "app-kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--old-desktop", action="store_true")
     args = parser.parse_args()
@@ -359,7 +363,8 @@ def main():
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(new), str(disk), str(tmp / "root"), kernel=str(args.kernel),
-                            others={"cranos/older.img": old, "home/s/note.txt": note})
+                            others={"cranos/older.img": old, "cranos/vmlinuz-cranos-app": args.app_kernel,
+                                    "home/s/note.txt": note})
         exercise = old_desktop if args.old_desktop else current
         probe(tmp, esp, model_disk=disk, memory_mib=8192, cpus=4,
               exercise=lambda port: exercise(Links(CranosClient("127.0.0.1", port), tmp / "serial.log",

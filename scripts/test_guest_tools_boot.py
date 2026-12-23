@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "linux_app"))
 from build import build_compositor  # noqa: E402
 
-STORE_BYTES = 3 << 30
+STORE_BYTES = 3 << 29
 FILES = ("x11", "wl_headless", "launch.sh", "session.sh", "cranos_snap_wait", "cranos_init", "cranos_zygote")
 # A small image has no program for checksums. This one prints the real path and the checksum of a file.
 LOOK = r"""#include <stdio.h>
@@ -345,8 +345,10 @@ def main():
         assert not {"x11", "wl_headless", "launch.sh", "session.sh"} & set(same), same
         cfg, store, disk = tmp / "LINUX.CFG", tmp / "snapshots.img", tmp / "disk.img"
         cfg.write_text(CATALOG)
+        # The store needs real blocks. mke2fs leaves a hole for each block of zeros.
         with store.open("wb") as file:
-            file.truncate(STORE_BYTES)
+            for _ in range(STORE_BYTES >> 20):
+                file.write(b"\xff" * (1 << 20))
         build_gpt_ext4_disk(str(system), str(disk), str(tmp / "root"), kernel=str(args.kernel),
                             others={"cranos/own.img": own, "cranos/vmlinuz-cranos-app": args.app_kernel,
                                     "cranos/snapshots.img": store})

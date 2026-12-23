@@ -83,7 +83,11 @@ def first_boot(session, wrong):
     check_desktop(session, 1 if wrong else 0.0002)
     surface, report = session.start("first")
     check_program(session, "first", 1 if wrong else LIMIT)
-    return close(session, surface)
+    report = close(session, surface)
+    # After a power cut the home can lack the mark that belongs to the copy.
+    session.desktop.post("/reboot", {})
+    wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 60)
+    return report
 
 
 def close(session, surface):

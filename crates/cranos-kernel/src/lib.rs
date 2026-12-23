@@ -116,6 +116,7 @@ mod native;
 mod private_volume;
 mod guest_volume;
 mod services;
+mod session_end;
 mod process;
 mod worker;
 mod dev_loop;
@@ -154,6 +155,7 @@ use core::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
+use cranos_runtime::session_end::{Goal, Origin};
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
 
@@ -2503,6 +2505,8 @@ fn kernel_main(
     let mut last_stream_render_ns = cpu::now_nanos();
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
+    // The panel of a restart on the screen.
+    let mut end_view = None;
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
@@ -3668,6 +3672,10 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::EndSession { conn_idx, request } => {
+                    let body = session_end::remote(request);
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
                 net::PendingHttpAction::ContainersConfig { conn_idx, payload } => {
                     match system_config::apply_container_json(&payload) {
                         Ok(json_body) => {
@@ -4084,14 +4092,15 @@ fn kernel_main(
                 let elapsed_s = (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
                 match hw_watchdog::check_elapsed(elapsed_s) {
                     cranos_boot_info::watchdog::WatchdogDeadline::Expired => {
-                        kprintln!(
-                            "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
-                            active_watchdog_secs
-                        );
-                        interactive::checkpoint();
-                        hda::stop();
-                        power::restore_auto_fans();
-                        cpu::reboot();
+                        if !session_end::is_active() {
+                            kprintln!(
+                                "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
+                                active_watchdog_secs
+                            );
+                            hda::stop();
+                            let _ = session_end::request(Goal::Restart { entry: None }, Origin::Watchdog);
+                        }
+                        hw_watchdog::pet();
                     }
                     cranos_boot_info::watchdog::WatchdogDeadline::Remaining(left) => {
                         net::set_watchdog_left_s(left);
@@ -4253,19 +4262,22 @@ fn kernel_main(
                 _ => {}
             }
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
-                let asked = shared.borrow().desktop.restart_dialog;
+                let asked = shared.borrow().desktop.end_dialog;
                 if key == KeyCode::Delete && ctrl && alt {
-                    // A second press restarts, so a computer without a pointer can do it. A held
-                    // key repeats its down event. Such a repeat confirms nothing.
-                    if !asked {
-                        shared.borrow_mut().actions.push(UiAction::AskRestart);
-                    } else if !delete_was_held {
-                        shared.borrow_mut().actions.push(UiAction::Reboot);
-                    }
+                    // Each new press goes one step on, so a computer without a pointer can do it. A
+                    // held key repeats its down event. Such a repeat confirms nothing.
+                    let next = match asked {
+                        Some(goal) => Some(UiAction::EndSession(goal)).filter(|_| !delete_was_held),
+                        None if session_end::is_active() => {
+                            Some(UiAction::EndAnyway).filter(|_| !delete_was_held && session_end::panel_was_read())
+                        }
+                        None => Some(UiAction::AskEnd(Goal::Restart { entry: None })),
+                    };
+                    shared.borrow_mut().actions.extend(next);
                     input_triggered_render = true;
                     continue;
                 }
-                if asked || shared.borrow().desktop.link_question.is_some() {
+                if asked.is_some() || shared.borrow().desktop.link_question.is_some() {
                     // Only Escape has a meaning here. No other key reaches a program.
                     if key == KeyCode::Escape {
                         let mut s = shared.borrow_mut();
@@ -6435,20 +6447,22 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::AskRestart => {
+                UiAction::AskEnd(goal) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close_popovers();
-                    s.desktop.restart_dialog = true;
+                    s.desktop.end_dialog = Some(goal);
                     s.notify();
                 }
-                UiAction::Reboot => {
-                    kprintln!("[cranos] Clean teardown and reboot...");
-                    interactive::checkpoint();
-                    if session.take().is_some() {
-                        mem::release_model_arena();
+                UiAction::EndSession(goal) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close_popovers();
+                    if let Err(why) = session_end::request(goal, Origin::Person) {
+                        s.desktop.show_toast(why.into(), cpu::now_nanos());
                     }
-                    cpu::reboot();
+                    s.notify();
                 }
+                UiAction::CancelEnd => session_end::cancel(),
+                UiAction::EndAnyway => session_end::anyway(),
             }
         }
 
@@ -7015,6 +7029,20 @@ fn kernel_main(
 
         // Only a completed input pass after startup may certify this boot.
         live_window::poll_pending_closes(cpu::now_nanos());
+        if let Some(goal) = session_end::poll() {
+            let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
+            kprintln!("[cranos] Clean teardown and {how}...");
+            interactive::checkpoint();
+            if session.take().is_some() {
+                mem::release_model_arena();
+            }
+            cpu::finish(goal);
+        }
+        let view = session_end::view();
+        if view != end_view {
+            end_view = view;
+            shared.borrow().notify();
+        }
         if certify_trial && deferred.is_none() {
             certify_trial = false;
             boot_slots::record_health();

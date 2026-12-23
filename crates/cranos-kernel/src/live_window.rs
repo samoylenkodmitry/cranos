@@ -533,6 +533,12 @@ struct Window {
     /// Requests of the programs for the dock or for a new size, the newest last.
     pending_v2_state: Vec<MetaResultV2>,
     v2_keys: GuestKeyboard,
+    /// The last poll of the display program in the guest, or the start.
+    alive_ns: u64,
+    /// The display program sends each window on its own, so CranOS can ask each one to close.
+    asks_windows: bool,
+    /// The display program ends at its next poll.
+    ending: bool,
 }
 
 #[derive(Clone)]
@@ -824,6 +830,11 @@ pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     let mut slot = windows();
     let w = slot.find(id)?;
+    w.alive_ns = cpu::now_nanos();
+    w.asks_windows = true;
+    if w.ending && !w.v2.has_pending_events() {
+        return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
+    }
     Some(w.v2.poll_event())
 }
 
@@ -2569,6 +2580,77 @@ pub fn focused_container_info() -> Option<FocusedContainerInfo> {
     })
 }
 
+impl Window {
+    fn label(&self, catalog: &[linux_app::Entry]) -> String {
+        self.shared_title
+            .clone()
+            .or_else(|| self.app.and_then(|idx| catalog.get(idx)).map(|e| e.label.clone()))
+            .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
+    }
+
+    /// The windows that take a request. A popup closes with its window.
+    fn asked_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ {
+        self.v2
+            .windows()
+            .iter()
+            .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+            .map(|w| w.host_id)
+    }
+}
+
+/// A guest with a window or with a place for one.
+pub struct Running {
+    pub id: Binding,
+    pub name: String,
+    /// An installed program. Otherwise the output of a build.
+    pub app: bool,
+    /// See [`ask_to_close`].
+    pub asks_windows: bool,
+    pub open: bool,
+    pub alive_ns: u64,
+}
+
+/// Lists the guests that run programs. The Windows guest and a remote desktop are no part of it.
+pub fn running() -> Vec<Running> {
+    let slot = windows();
+    let cat = catalog();
+    slot.items
+        .iter()
+        .filter(|w| w.channel.id.instance != 0 && !w.fixed_mode)
+        .map(|w| Running {
+            id: w.channel.id,
+            name: w.label(&cat),
+            app: w.is_app_window(),
+            asks_windows: w.asks_windows,
+            open: if w.asks_windows { w.asked_windows().next().is_some() } else { w.channel.frames > 0 },
+            alive_ns: w.alive_ns,
+        })
+        .collect()
+}
+
+/// Asks each window of a guest to close. The program can show a question and stay.
+pub fn ask_to_close(id: Binding) {
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return };
+    let ids: Vec<HostWindowId> = w.asked_windows().collect();
+    for host_id in ids {
+        w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
+    }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+}
+
+/// The display program of the guest ends at its next poll. The guest then ends its programs and saves.
+/// Returns false for a guest without such a display program.
+pub fn end_display(id: Binding) -> bool {
+    let mut slot = windows();
+    let Some(w) = slot.find(id).filter(|w| w.asks_windows) else { return false };
+    w.ending = true;
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    true
+}
+
 /// Lists all currently active running container sessions `(surface_id, label, is_foreground)`.
 pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
     let slot = windows();
@@ -2577,14 +2659,7 @@ pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
     slot.items
         .iter()
         .enumerate()
-        .map(|(i, w)| {
-            let lbl = w
-                .shared_title
-                .clone()
-                .or_else(|| w.app.and_then(|idx| cat.get(idx)).map(|e| e.label.clone()))
-                .unwrap_or_else(|| format!("Container #{}", w.channel.id.surface));
-            (w.channel.id.surface, lbl, !slot.menu && i == last_idx)
-        })
+        .map(|(i, w)| (w.channel.id.surface, w.label(&cat), !slot.menu && i == last_idx))
         .collect()
 }
 
@@ -3039,6 +3114,9 @@ impl Lease {
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
+            alive_ns: cpu::now_nanos(),
+            asks_windows: false,
+            ending: false,
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -3272,6 +3350,7 @@ pub fn poll(id: Binding) -> Option<u64> {
     let mut slot = windows();
     let w = slot.find(id)?;
     let now = cpu::now_nanos();
+    w.alive_ns = now;
     let ev = w.channel.poll(id, now);
     // Polling an empty input queue only means the bridge is idle. Give
     // the X server and client time to handle a delivered event on this

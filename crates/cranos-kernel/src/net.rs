@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use cranos_runtime::process::is_device_range;
+use cranos_runtime::session_end::Goal;
 
 use crate::cpu;
 use crate::fb;
@@ -957,7 +958,17 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
 // Pure Ring-0 IPv4 / ARP / ICMP / UDP / DHCP / DNS / TCP / HTTP Stack
 // ============================================================================
 
+/// See [`crate::session_end::remote`].
+pub enum RemoteEnd {
+    Begin(Goal),
+    Cancel,
+}
+
 pub enum PendingHttpAction {
+    EndSession {
+        conn_idx: usize,
+        request: RemoteEnd,
+    },
     Tool {
         conn_idx: usize,
         name: String,
@@ -1212,8 +1223,8 @@ struct NetStack {
     inference: Option<crate::llm_session::InferenceInfo>,
     api_requests_served: u64,
     receive: listener::ReceiveStats,
-    pending_reboot_at_ns: u64,
-    pending_reboot_entry: Option<u16>,
+    /// A forced end of the session and its time. The answer leaves the computer first.
+    pending_end: Option<(u64, Goal)>,
     deferred_host_rx: DeferredHostRx,
     client: client::ClientPool,
     next_vr_conn_id: u32,
@@ -1814,6 +1825,12 @@ impl NetStack {
         }
         out.push(']');
         out
+    }
+
+    /// The desktop knows the programs, so it writes the answer.
+    fn end_session(&mut self, conn_idx: usize, request: RemoteEnd) {
+        self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+        self.pending_http_actions.push(PendingHttpAction::EndSession { conn_idx, request });
     }
 
     fn send_api_http_response(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &str) {
@@ -2637,8 +2654,7 @@ impl NetStack {
             match crate::kvm::handle_input_json(body_part) {
                 Ok(want_reboot) => {
                     if want_reboot {
-                        self.pending_reboot_at_ns = cpu::now_nanos() + 250_000_000;
-                        self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true,\"rebooting\":true}\n");
+                        self.end_session(conn_idx, RemoteEnd::Begin(Goal::Restart { entry: None }));
                     } else {
                         self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true}\n");
                     }
@@ -4034,17 +4050,27 @@ impl NetStack {
                     );
                 }
             }
-        } else if method == "POST" && path_base == "/reboot" {
-            let entry_raw = query_param(path, "entry")
-                .or_else(|| crate::tools::extract_json_str(body_part, "entry"));
-            self.pending_reboot_entry = entry_raw.as_deref().and_then(parse_hex_u16);
-            self.pending_reboot_at_ns = cpu::now_nanos() + 250_000_000;
-            let body = if let Some(id) = self.pending_reboot_entry {
-                format!("{{\"ok\":true,\"rebooting\":true,\"boot_next\":\"{:04X}\"}}\n", id)
-            } else {
-                String::from("{\"ok\":true,\"rebooting\":true}\n")
-            };
+        } else if method == "GET" && path_base == "/reboot" {
+            let body = crate::session_end::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && (path_base == "/reboot" || path_base == "/poweroff") {
+            let goal = if path_base == "/poweroff" {
+                Goal::PowerOff
+            } else {
+                let entry = query_param(path, "entry")
+                    .or_else(|| crate::tools::extract_json_str(body_part, "entry"));
+                Goal::Restart { entry: entry.as_deref().and_then(parse_hex_u16) }
+            };
+            let wants = |key| crate::tools::extract_json_bool(body_part, key) == Some(true);
+            if wants("force") {
+                self.pending_end = Some((cpu::now_nanos() + 250_000_000, goal));
+                let body = crate::session_end::remote_answer(goal, Vec::new());
+                self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            } else if wants("cancel") {
+                self.end_session(conn_idx, RemoteEnd::Cancel);
+            } else {
+                self.end_session(conn_idx, RemoteEnd::Begin(goal));
+            }
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
             body.push_str("CranOS v0.22 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
@@ -5366,8 +5392,7 @@ pub fn init_stack(boot_info: &cranos_boot_info::BootInfo) -> bool {
             inference: None,
             api_requests_served: 0,
             receive: listener::ReceiveStats::default(),
-            pending_reboot_at_ns: 0,
-            pending_reboot_entry: None,
+            pending_end: None,
             deferred_host_rx: DeferredHostRx::new(),
             client: client::ClientPool::new(),
             next_vr_conn_id: 1,
@@ -5612,7 +5637,7 @@ pub fn has_pending_tx() -> bool {
         return false;
     }
     if let Some(st) = NET_STATE.lock().as_ref() {
-        if st.pending_reboot_at_ns != 0 {
+        if st.pending_end.is_some() {
             return true;
         }
         return st.api_conns.iter().any(ApiConn::has_unsent_or_inflight);
@@ -5664,8 +5689,7 @@ pub fn poll() {
     if !is_ready() {
         return;
     }
-    let mut trigger_reboot = false;
-    let mut reboot_entry: Option<u16> = None;
+    let forced;
     {
         let mut guard = NET_STATE.lock();
         let Some(st) = guard.as_mut() else {
@@ -5707,22 +5731,13 @@ pub fn poll() {
                 st.pump_tx(i);
             }
         }
-        if st.pending_reboot_at_ns != 0 && now >= st.pending_reboot_at_ns {
-            st.pending_reboot_at_ns = 0;
-            reboot_entry = st.pending_reboot_entry.take();
-            trigger_reboot = true;
-        }
+        forced = st.pending_end.take_if(|(at, _)| now >= *at);
     }
-    if trigger_reboot {
-        if let Some(entry_id) = reboot_entry {
-            match crate::forensics::set_uefi_boot_next(entry_id) {
-                Ok(()) => kprintln!("[net] UEFI BootNext={:04X} programmed", entry_id),
-                Err(e) => kprintln!("[net] UEFI BootNext={:04X} skipped ({})", entry_id, e),
-            }
-        }
+    if let Some((_, goal)) = forced {
+        kprintln!("[net] {} without the programs, for a remote caller", goal.verb());
         crate::interactive::checkpoint();
-        kprintln!("[net] Executing remote KVM reboot request...");
-        cpu::reboot();
+        crate::storage_bridge::unmount_before_restart();
+        cpu::finish(goal);
     }
 }
 

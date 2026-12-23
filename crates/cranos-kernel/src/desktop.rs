@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::session_end::Goal;
 use cranos_runtime::volume_path::volume_kind;
 
 use crate::ext4::FsDirEntry;
@@ -358,7 +359,8 @@ pub struct DesktopState {
     pub clipboard_open: bool,
     /// Container that was in front when the clipboard opened. The panel sends to this one.
     pub clipboard_target: Option<cranos_runtime::surface::Binding>,
-    pub restart_dialog: bool,
+    /// The question before a restart or a power off.
+    pub end_dialog: Option<Goal>,
     pub link_question: Option<crate::links::Question>,
     pub dock_overflow_open: bool,
     pub bar_menu: Option<BarMenu>,
@@ -443,7 +445,7 @@ impl DesktopState {
             power_menu_open: false,
             calendar: None,
             clipboard_target: None,
-            restart_dialog: false,
+            end_dialog: None,
             link_question: None,
             clipboard_open: false,
             dock_overflow_open: false,
@@ -586,7 +588,7 @@ impl DesktopState {
         self.launcher.is_some()
             || self.power_menu_open
             || self.calendar.is_some()
-            || self.restart_dialog
+            || self.end_dialog.is_some()
             || self.link_question.is_some()
             || self.clipboard_open
             || self.dock_overflow_open
@@ -601,7 +603,7 @@ impl DesktopState {
         self.launcher = None;
         self.power_menu_open = false;
         self.calendar = None;
-        self.restart_dialog = false;
+        self.end_dialog = None;
         self.link_question = None;
         self.clipboard_open = false;
         self.dock_overflow_open = false;

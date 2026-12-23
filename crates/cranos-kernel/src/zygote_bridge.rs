@@ -292,6 +292,7 @@ pub fn enqueue_spawn_entry_on_binding(
     entry: &Entry,
     open_file: Option<&str>,
 ) -> Result<(Binding, u32), String> {
+    crate::session_end::may_start()?;
     let mut flags = 0u32;
     if entry.render == Some(Backend::Venus) {
         flags |= SPAWN_FLAG_WAYLAND | SPAWN_FLAG_VENUS;
@@ -403,6 +404,7 @@ pub fn enqueue_spawn_raw_with_wine(
     wine_workdir: &str,
     wine_args: &str,
 ) -> Result<(Binding, u32), String> {
+    crate::session_end::may_start()?;
     let mut guard = GROUPS.lock();
     let slot = by_name(&mut guard, group)?;
     if !slot.table.ready {

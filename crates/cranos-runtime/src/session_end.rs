@@ -12,6 +12,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const SECOND: u64 = 1_000_000_000;
+/// The time for a guest to save its files and to stand still for the copy of its memory.
+pub const SAVE_NS: u64 = 10 * SECOND;
 /// From here on the panel says that a guest does not answer.
 pub const SILENT_NS: u64 = 10 * SECOND;
 /// A guest that has not answered for this time cannot save anything. It ends without a click.
@@ -58,8 +60,9 @@ pub enum Way {
     /// It takes a request and may refuse it. After its last window or after the consent it gets
     /// `end_ns` to end.
     Request { end_ns: u64 },
-    /// It takes no request, so its whole state goes to the disk and comes back at the next start.
-    Snapshot,
+    /// It takes no request, but CranOS can copy its memory. It saves its files first. `kept`: the copy
+    /// reaches the disk, so the program comes back at the next start. Otherwise the person decides.
+    Snapshot { kept: bool },
     /// It takes no request and has no snapshot. It ends by itself or by force.
     Nothing,
 }
@@ -75,8 +78,6 @@ pub struct Program {
     pub alive_ns: u64,
     /// A window is open. The guest can run on after the last one.
     pub open: bool,
-    /// Its snapshot is on the way to the disk.
-    pub saving: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +97,7 @@ pub enum Step {
     Ask(u64),
     /// Take back the request.
     GoOn(u64),
-    /// Write the snapshot, then end the guest.
+    /// Let the guest save its files, copy its memory, then end the guest.
     Save(u64),
     /// Signal the program to end, wait for it and sync.
     End(u64),
@@ -111,7 +112,7 @@ pub enum Step {
 enum Stage {
     New,
     Asked,
-    Saving,
+    Saving { since: u64 },
     Ending { since: u64 },
     Stopped,
 }
@@ -133,49 +134,45 @@ impl Member {
 
     fn advance(&mut self, now: u64) -> Option<Step> {
         let id = self.program.id;
-        if self.stage == Stage::Stopped || self.program.saving {
-            return None;
-        }
-        // A guest without a sign of life has no use for a request.
-        let gone = self.silent_ns(now) >= SILENT_STOP_NS;
-        let out_of_time = match (self.stage, self.program.way) {
-            (Stage::Ending { since }, Way::Request { end_ns }) => {
-                self.consent && now.saturating_sub(since) >= end_ns
-            }
-            (_, Way::Request { .. }) => self.consent && self.silent_ns(now) >= SILENT_NS,
-            (_, Way::Snapshot | Way::Nothing) => self.consent,
-        };
-        if gone || out_of_time {
-            self.stage = Stage::Stopped;
-            return Some(Step::Stop(id));
-        }
+        let consent = self.consent;
+        let silent = self.silent_ns(now);
+        let late = |since: u64, limit: u64| consent && now.saturating_sub(since) >= limit;
         let closed = self.stage == Stage::Asked && now.saturating_sub(self.open_ns) >= CLOSED_NS;
-        match (self.stage, self.program.way) {
-            (Stage::New | Stage::Asked, Way::Request { .. }) if self.consent || closed => {
-                self.stage = Stage::Ending { since: now };
-                Some(Step::End(id))
+        let (stage, step) = match (self.stage, self.program.way) {
+            (Stage::Stopped, _) => return None,
+            // A guest without a sign of life has no use for a request.
+            _ if silent >= SILENT_STOP_NS => (Stage::Stopped, Step::Stop(id)),
+            (_, Way::Request { .. }) if consent && silent >= SILENT_NS => (Stage::Stopped, Step::Stop(id)),
+            (Stage::Ending { since }, Way::Request { end_ns }) if late(since, end_ns) => {
+                (Stage::Stopped, Step::Stop(id))
             }
-            (Stage::New, Way::Request { .. }) => {
-                self.stage = Stage::Asked;
-                Some(Step::Ask(id))
+            (Stage::Saving { since }, _) if late(since, SAVE_NS) => (Stage::Stopped, Step::Stop(id)),
+            (_, Way::Nothing) if consent => (Stage::Stopped, Step::Stop(id)),
+            (Stage::New | Stage::Asked, Way::Request { .. }) if consent || closed => {
+                (Stage::Ending { since: now }, Step::End(id))
             }
-            (Stage::New, Way::Snapshot) => {
-                self.stage = Stage::Saving;
-                Some(Step::Save(id))
+            (Stage::New, Way::Request { .. }) => (Stage::Asked, Step::Ask(id)),
+            (Stage::New | Stage::Asked, Way::Snapshot { kept }) if kept || consent => {
+                (Stage::Saving { since: now }, Step::Save(id))
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        self.stage = stage;
+        Some(step)
     }
 
     fn status(&self, now: u64) -> &'static str {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "ends now",
-            _ if self.program.saving => "is being saved and comes back at the next start",
             _ if self.silent_ns(now) >= SILENT_NS => "does not answer",
             (Stage::Ending { .. }, _) => "saves its work and ends",
+            (Stage::Saving { since }, way) if now.saturating_sub(since) < SAVE_NS => match way {
+                Way::Snapshot { kept: true } => "is being saved and comes back at the next start",
+                _ => "saves its files and ends",
+            },
+            (Stage::Saving { .. }, _) => "takes long to save its files",
             (_, Way::Request { .. }) => "has not closed yet",
-            (_, Way::Snapshot) => "is being saved and comes back at the next start",
-            (_, Way::Nothing) => "still works. CranOS cannot ask it to end",
+            (_, Way::Snapshot { .. } | Way::Nothing) => "still runs. CranOS cannot ask it to end",
         }
     }
 }
@@ -210,6 +207,7 @@ pub enum Outcome {
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
+    pub goal: Goal,
     pub title: &'static str,
     /// Each line starts with the name of the program.
     pub lines: Vec<String>,
@@ -395,6 +393,7 @@ impl Run {
         let restart = matches!(self.goal, Goal::Restart { .. });
         let force = if restart { "Restart Anyway" } else { "Shut Down Anyway" };
         let mut view = View {
+            goal: self.goal,
             title: if restart { "The computer restarts" } else { "The computer shuts down" },
             lines: Vec::new(),
             cancel: self.can_cancel(),

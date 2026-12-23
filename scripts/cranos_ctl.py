@@ -41,6 +41,29 @@ class CranosClient:
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace")
 
+    def end_session(self, path: str, payload: dict, seconds: float = 90) -> dict:
+        """Restart the computer with /reboot or turn it off with /poweroff.
+
+        CranOS asks the open programs to end first. Without an end in one minute it keeps running.
+        The result has `done` and the names in `waiting_for`.
+        """
+        _, body = self.post_json(path, payload)
+        state = json.loads(body)
+        if not state.get("waiting_for"):
+            return state | {"done": bool(state.get("ok"))}
+        deadline, silent = time.monotonic() + seconds, 0
+        while time.monotonic() < deadline:
+            try:
+                state, silent = json.loads(self.get("/reboot", timeout=5)[0]), 0
+            except (OSError, ValueError):
+                silent += 1
+                if silent == 3:
+                    return {"ok": True, "done": True}
+            if not state.get("active", True):
+                break
+            time.sleep(0.5)
+        return state | {"ok": False, "done": False}
+
     def delete(self, path: str, timeout: int = 20) -> bytes:
         req = urllib.request.Request(self.base + path, headers=self._headers(), method="DELETE")
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -184,6 +207,9 @@ def main() -> None:
 
     rb = sub.add_parser("reboot", help="Cleanly reboot target (optional UEFI BootNext hex id)")
     rb.add_argument("--entry", default=None)
+    po = sub.add_parser("poweroff", help="Save everything and turn the target off")
+    for end in (rb, po):
+        end.add_argument("--force", action="store_true", help="do not wait for open programs")
 
     args = p.parse_args()
     if args.cmd == "discover":
@@ -280,10 +306,14 @@ def main() -> None:
             timeout=15,
         )
         print(f"HTTP {st}: {body.strip()}")
-    elif args.cmd == "reboot":
-        payload = {"entry": args.entry} if args.entry else {}
-        st, body = c.post_json("/reboot", payload)
-        print(f"HTTP {st}: {body.strip()}")
+    elif args.cmd in ("reboot", "poweroff"):
+        payload = {"force": True} if args.force else {}
+        if args.cmd == "reboot" and args.entry:
+            payload["entry"] = args.entry
+        state = c.end_session("/" + args.cmd, payload)
+        print(json.dumps(state))
+        if not state["done"]:
+            sys.exit("CranOS still runs. Close these programs or use --force: " + ", ".join(state.get("waiting_for", [])))
 
 
 if __name__ == "__main__":

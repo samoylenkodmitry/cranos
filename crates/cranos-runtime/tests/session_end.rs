@@ -22,7 +22,7 @@ impl Desk {
     }
 
     fn start(&mut self, id: u64, name: &str, way: Way) {
-        self.programs.push(Program { id, name: name.into(), way, alive_ns: self.now, open: true, saving: false });
+        self.programs.push(Program { id, name: name.into(), way, alive_ns: self.now, open: true });
     }
 
     fn program(&mut self, id: u64) -> &mut Program {
@@ -227,25 +227,39 @@ fn another_run_of_a_program_is_another_program() {
 }
 
 #[test]
-fn a_snapshot_is_never_cut_off() {
-    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot)]);
+fn a_program_that_comes_back_needs_no_click() {
+    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot { kept: true })]);
     assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Save(1)]);
-    desk.program(1).saving = true;
+    assert!(desk.view().lines[0].contains("comes back at the next start"));
+    // Its files go to a slow disk. No force ends it without a click.
+    assert_eq!(desk.wait(300, 0), []);
+    assert!(desk.view().lines[0].contains("takes long"));
+    assert_eq!(desk.view().anyway, Some("Restart Anyway"));
     desk.end.anyway();
-    // The guest stands still while its memory goes to the disk.
-    assert_eq!(desk.wait(300, 1), []);
-    assert!(desk.view().lines[0].contains("is being saved"));
-    // The snapshot failed and the guest still runs.
-    desk.program(1).saving = false;
     assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
 
 #[test]
-fn a_failed_snapshot_without_consent_keeps_the_program() {
-    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot)]);
-    desk.begin(RESTART, Origin::Person);
+fn a_program_that_shows_its_first_window_after_the_request_is_saved() {
+    let mut desk = Desk::new(&[(1, "Old", ASKS)]);
+    desk.program(1).open = false;
+    assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Ask(1)]);
+    desk.program(1).open = true;
+    desk.program(1).way = Way::Snapshot { kept: true };
+    assert_eq!(desk.wait(1, 0), [Step::Save(1)]);
+}
+
+#[test]
+fn a_program_that_does_not_come_back_needs_a_click_and_saves_its_files() {
+    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot { kept: false })]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), []);
     assert_eq!(desk.wait(100, 0), []);
-    assert_eq!(desk.end.cancel(), []);
+    assert!(desk.view().lines[0].contains("cannot ask it to end"));
+    desk.end.anyway();
+    assert_eq!(desk.wait(1, 0), [Step::Save(1)]);
+    assert!(desk.view().lines[0].contains("saves its files"));
+    assert_eq!(desk.wait(9, 0), []);
+    assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
 
 #[test]

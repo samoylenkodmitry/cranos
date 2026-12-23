@@ -16,6 +16,7 @@ use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{
     DockLayoutPlan, HostWindowId, V2DockTask, compute_dock_layout,
 };
+use cranos_runtime::session_end::{Goal, View};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
@@ -531,15 +532,13 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);
     }
-    if d.restart_dialog {
-        RestartDialog(&shared, screen);
+    if let Some(goal) = d.end_dialog {
+        EndDialog(&shared, screen, goal);
     }
     if let Some(question) = &d.link_question {
         crate::links::QuestionPanel(&shared, question, screen);
     }
-    if !d.has_popover() || d.launcher.is_some() {
-        Notifications(&shared, &s);
-    }
+    Notifications(&shared, &s);
     if let Some(zone) = d.snap_preview {
         SnapPreview(zone, d);
     }
@@ -569,7 +568,10 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         workspace_command(shared, d, 0).into(),
         workspace_command(shared, d, 1).into(),
         MenuItem::Separator,
-        Command::new("Restart…", act(shared, UiAction::AskRestart)).tag("menu:restart").into(),
+        Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).tag("menu:restart").into(),
+        Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff)))
+            .tag("menu:shutdown")
+            .into(),
     ]
 }
 
@@ -768,7 +770,8 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         )
         .into(),
         MenuItem::Separator,
-        Command::new("Restart…", act(shared, UiAction::AskRestart)).into(),
+        Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).into(),
+        Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff))).into(),
     ]
 }
 
@@ -1011,10 +1014,13 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     });
                 });
                 let facts = facts.clone();
-                let restart = Rc::new(act(&shared, UiAction::AskRestart));
+                let restart = Rc::new(act(&shared, UiAction::AskEnd(RESTART)));
+                let shut_down = Rc::new(act(&shared, UiAction::AskEnd(Goal::PowerOff)));
                 Row(
                     Modifier::empty().fill_max_width(),
-                    RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
                     move || {
                         Label(
                             facts.clone(),
@@ -1025,6 +1031,14 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         PushButton(
                             "control:restart".into(),
                             "Restart…".into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || run(),
+                        );
+                        let run = Rc::clone(&shut_down);
+                        PushButton(
+                            "control:shutdown".into(),
+                            "Shut Down…".into(),
                             ButtonKind::Normal,
                             true,
                             move || run(),
@@ -1124,10 +1138,16 @@ const CLIPBOARD_W: f32 = 400.0;
 const CLIPBOARD_ROWS: usize = 8;
 const CLIPBOARD_ROW_H: f32 = 46.0;
 
-/// Question before a restart. No key confirms it.
+const RESTART: Goal = Goal::Restart { entry: None };
+
+fn end_symbol(goal: Goal) -> Symbol {
+    if goal == Goal::PowerOff { Symbol::Power } else { Symbol::Restart }
+}
+
+/// Question before a restart or a power off. No key confirms it.
 #[composable(no_skip)]
-fn RestartDialog(shared: &Shared, screen: Size) {
-    let (width, height) = (260.0, 156.0);
+fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
+    let (width, height) = (300.0, 172.0);
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
         y: libm::roundf((screen.height - height) * 0.38),
@@ -1144,10 +1164,10 @@ fn RestartDialog(shared: &Shared, screen: Size) {
                 .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
             move || {
                 let p = palette();
-                SymbolView(Symbol::Restart, 36.0, p.label);
-                Label("Restart the computer?".into(), strong(p.label, size::BODY), Modifier::empty());
+                SymbolView(end_symbol(goal), 36.0, p.label);
+                Label(format!("{} the computer?", goal.verb()), strong(p.label, size::BODY), Modifier::empty());
                 Label(
-                    "Open programs will close.".into(),
+                    "Open programs can save their work first.".into(),
                     text(p.label_secondary, size::CAPTION),
                     Modifier::empty(),
                 );
@@ -1160,10 +1180,10 @@ fn RestartDialog(shared: &Shared, screen: Size) {
                         PushButton("restart:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, cancel);
                         PushButton(
                             "restart:confirm".into(),
-                            "Restart".into(),
+                            goal.verb().into(),
                             ButtonKind::Destructive,
                             true,
-                            act(&shared, UiAction::Reboot),
+                            act(&shared, UiAction::EndSession(goal)),
                         );
                     },
                 );
@@ -1341,10 +1361,21 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         y += height + 2.0 * GAP;
         rect
     };
+    // This panel stays beside each window, so a program can still show its own question.
+    if let Some(view) = crate::session_end::view() {
+        let lines = end_lines(&view.lines);
+        let rows: usize = lines.iter().map(|line| banner_rows(line)).sum();
+        let shared = Rc::clone(shared);
+        Banner("__session_end", place(64.0 + 17.0 * rows as f32 + 34.0), move || {
+            EndPanel(&shared, view.clone(), lines.clone());
+        });
+    }
+    if s.desktop.has_popover() && s.desktop.launcher.is_none() {
+        return;
+    }
     let toast = s.desktop.toast_text.clone();
     if !toast.is_empty() {
-        let lines = (parts::text_width(&toast, size::BODY) / (BANNER_W - 80.0)) as usize + 1;
-        let height = 42.0 + 17.0 * lines.min(5) as f32;
+        let height = 42.0 + 17.0 * banner_rows(&toast).min(5) as f32;
         Banner("__toast", place(height), move || {
             Message(Symbol::Info, "CranOS".into(), toast.clone());
         });
@@ -1382,6 +1413,50 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
+}
+
+fn banner_rows(line: &str) -> usize {
+    (parts::text_width(line, size::BODY) / (BANNER_W - 80.0)) as usize + 1
+}
+
+/// Many programs do not push the buttons off the screen.
+fn end_lines(lines: &[String]) -> Vec<String> {
+    const SHOWN: usize = 6;
+    let mut out: Vec<String> = lines.iter().take(SHOWN).cloned().collect();
+    if lines.len() > SHOWN {
+        out.push(format!("{} more programs still run.", lines.len() - SHOWN));
+    }
+    out
+}
+
+/// The programs and the disks that hold a restart.
+#[composable(no_skip)]
+fn EndPanel(shared: &Shared, view: View, lines: Vec<String>) {
+    let shared = Rc::clone(shared);
+    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
+        let (title, text) = (String::from(view.title), lines.join("\n"));
+        let symbol = end_symbol(view.goal);
+        Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
+            Message(symbol, title.clone(), text.clone());
+        });
+        let shared = Rc::clone(&shared);
+        let (cancel, anyway) = (view.cancel, view.anyway);
+        Row(
+            Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
+            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+            move || {
+                Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                if cancel {
+                    let cancel = act(&shared, UiAction::CancelEnd);
+                    PushButton("session-end:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, cancel);
+                }
+                if let Some(label) = anyway {
+                    let anyway = act(&shared, UiAction::EndAnyway);
+                    PushButton("session-end:anyway".into(), label.into(), ButtonKind::Destructive, true, anyway);
+                }
+            },
+        );
+    });
 }
 
 #[composable]

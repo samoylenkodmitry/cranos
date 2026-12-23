@@ -222,10 +222,16 @@ def main() -> None:
             # 0. Sanity-check hardware 2 MiB CoW snapshot bench first.
             bench = request("/vm/snapshot/bench", {"keep": False}, timeout=30.0)
             assert bench.get("ok") is True, f"CoW bench failed: {bench}"
+            pcow = bench.get("parallel_cow") or {}
+            assert pcow.get("ok") is True and pcow.get("workers") == 2, f"Parallel CoW race check failed: {pcow}"
+            assert pcow.get("same_cow_exact_frame") is True and pcow.get("span_detected") is True, pcow
+            assert pcow.get("span_cleared") is True and pcow.get("span_private_kept") is True, pcow
+            assert pcow.get("same_demand_exact_frame") is True, pcow
             print(
                 f"[bench] ok capture_us={bench['capture_us']} "
                 f"c1_fork_us={bench['clones'][0]['fork_us']} "
-                f"c2_fork_us={bench['clones'][1]['fork_us']}",
+                f"c2_fork_us={bench['clones'][1]['fork_us']} "
+                f"parallel_cow=workers:{pcow.get('workers')},ok:{pcow.get('ok')}",
                 flush=True,
             )
 

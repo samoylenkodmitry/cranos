@@ -660,6 +660,21 @@ pub fn v2_newest_commit_seq(id: Binding, host_id: HostWindowId) -> u64 {
         .map_or(0, |s| s.newest_accepted_seq)
 }
 
+/// Configures whether `(id, host_id)` reports numbered resize replies and retires open or queued
+/// resize requests from any earlier agent connection.
+pub fn set_v2_window_numbered_resizes(id: Binding, host_id: HostWindowId, numbered: bool) -> bool {
+    let mut slot = windows();
+    slot.find(id)
+        .is_some_and(|w| w.v2.set_window_numbered_resizes(host_id, numbered))
+}
+
+/// Retires an open resize request that was discarded before reaching the guest.
+pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32) -> bool {
+    let mut slot = windows();
+    slot.find(id)
+        .is_some_and(|w| w.v2.retire_resize_request(host_id, request))
+}
+
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
 /// Returns `None` if the session has been retired so the guest exits cleanly.
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
@@ -2754,9 +2769,13 @@ fn close_after(id: Binding, app: bool, wait_ns: u64) {
 /// Force-closes any guest that did not end by its deadline: an app without its
 /// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
+    let cannot_save = crate::home_mark::poll(now_ns);
     let mut expired = Vec::new();
     {
         let mut q = PENDING_CLOSES.lock();
+        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
+            entry.3 = now_ns;
+        }
         let mut i = 0;
         while i < q.len() {
             let (surface, instance, app, deadline) = q[i];
@@ -2790,10 +2809,9 @@ pub fn close(surface: u64) {
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
-            && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
-                || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
+            && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000);
+            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
         } else {
             crate::tools::close_guest(id.instance, app);
         }

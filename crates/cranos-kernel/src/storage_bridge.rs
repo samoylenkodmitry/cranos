@@ -47,8 +47,10 @@ static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 /// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
+const HOME_MARK_FEATURE: &str = "home-mark-v1";
 static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static NEW_ENTRIES_TAKE_OWNER: AtomicBool = AtomicBool::new(false);
+static MARKS_HOMES: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
 /// The service took an eject. It ends by itself when everything is saved.
 static EJECT_RECEIVED: AtomicBool = AtomicBool::new(false);
@@ -358,6 +360,11 @@ pub fn new_entries_take_owner() -> bool {
     NEW_ENTRIES_TAKE_OWNER.load(Ordering::Acquire)
 }
 
+/// Returns true when the service knows [`cranos_runtime::home_mark`].
+pub fn marks_homes() -> bool {
+    MARKS_HOMES.load(Ordering::Acquire)
+}
+
 /// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
 /// and the names of features).
 pub(crate) fn handle_hello(report: &[u8]) -> u64 {
@@ -391,6 +398,11 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
     GUESTS_STAY_IN_FOLDER.store(confined, Ordering::Release);
     let owner = text.lines().any(|line| line.trim() == FOLDER_OWNER_FEATURE);
     NEW_ENTRIES_TAKE_OWNER.store(owner, Ordering::Release);
+    let marks = text.lines().any(|line| line.trim() == HOME_MARK_FEATURE);
+    if !marks {
+        crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
+    }
+    MARKS_HOMES.store(marks, Ordering::Release);
     SERVICE_READY.store(true, Ordering::Release);
     crate::smp::wake_bsp();
     confirmed
@@ -409,7 +421,7 @@ pub(crate) fn handle_recv<E>(
             cranos_runtime::vfs_bridge::VfsReplyHeader {
                 magic: VFS2_MAGIC,
                 op,
-                status: STATUS_OK,
+                status: frame.status,
                 arg0: frame.arg0,
                 arg1: frame.arg1,
                 payload_len: payload.len(),
@@ -494,6 +506,18 @@ pub fn submit_vfs2_rpc(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<RpcTicket, i16> {
+    let request = VfsMessage { status: STATUS_OK, arg0, arg1, aux0, aux1, payload };
+    submit_message(vol_name, require_rw, op, request)
+}
+
+/// Like [`submit_vfs2_rpc`]. The status of a request names the guest behind it, see
+/// [`cranos_runtime::home_mark::origin`]. An older service ignores it.
+pub fn submit_message(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    request: VfsMessage,
+) -> Result<RpcTicket, i16> {
     let generation = if op == OP_SYNC_UNMOUNT {
         if !SERVICE_READY.load(Ordering::Acquire) {
             return Err(STATUS_EIO);
@@ -507,14 +531,6 @@ pub fn submit_vfs2_rpc(
             return Err(STATUS_EROFS);
         }
         generation
-    };
-    let request = VfsMessage {
-        status: STATUS_OK,
-        arg0,
-        arg1,
-        aux0,
-        aux1,
-        payload,
     };
     let now = crate::cpu::now_nanos();
     let deadline_ns = now.saturating_add(VFS2_RPC_TIMEOUT_NS);
@@ -540,6 +556,18 @@ pub fn poll_vfs2_rpc(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
 /// Cancels a pending or completed non-blocking storage RPC ticket without corrupting the mailbox.
 pub fn cancel_vfs2_rpc(ticket: RpcTicket) {
     RPC_BROKER.lock().cancel(ticket);
+}
+
+/// The service gets the request and nobody waits for the reply.
+pub fn leave_rpc(ticket: RpcTicket) {
+    RPC_BROKER.lock().leave(ticket);
+}
+
+/// Sends the next request when nobody waits for one.
+pub fn pump_left_rpcs() {
+    if RPC_BROKER.lock().has_pending() {
+        pump_rpc_broker();
+    }
 }
 
 struct PendingRpcTicket {
@@ -568,10 +596,12 @@ pub async fn execute_vfs2_rpc_async(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<VfsMessage, i16> {
-    let mut guard = PendingRpcTicket {
-        ticket: submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?,
-        completed: false,
-    };
+    wait_for_rpc_async(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?).await
+}
+
+/// Lets the desktop run while it waits. See [`execute_vfs2_rpc_async`].
+pub async fn wait_for_rpc_async(ticket: RpcTicket) -> Result<VfsMessage, i16> {
+    let mut guard = PendingRpcTicket { ticket, completed: false };
     loop {
         if let Some(result) = poll_vfs2_rpc(guard.ticket) {
             guard.completed = true;
@@ -595,10 +625,12 @@ pub fn execute_vfs2_rpc(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<VfsMessage, i16> {
-    let mut guard = PendingRpcTicket {
-        ticket: submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?,
-        completed: false,
-    };
+    wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
+}
+
+/// Waits on the desktop core. See [`execute_vfs2_rpc`].
+pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
+    let mut guard = PendingRpcTicket { ticket, completed: false };
     let mut last_power_ns = crate::cpu::now_nanos();
     loop {
         if let Some(result) = poll_vfs2_rpc(guard.ticket) {

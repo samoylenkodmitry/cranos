@@ -18,6 +18,7 @@ mod build_service;
 mod clipboard;
 mod launcher;
 mod live_window;
+mod local_time;
 mod compose_rt;
 mod core_tls;
 mod cpu;
@@ -45,6 +46,7 @@ mod vr_games;
 mod gpu_hal;
 mod gpu_status;
 mod hda;
+mod home_mark;
 mod hw_watchdog;
 mod hwids;
 mod idt;
@@ -937,9 +939,7 @@ fn init_gpu_and_update_ui(
         s.gpu_ready = false;
         s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
         if record_error {
-            let msg = String::from(
-                "RTX GPU is currently assigned to the active Venus GPU-service micro-VM",
-            );
+            let msg = cranos_runtime::user_message::gpu_busy_notice();
             s.desktop.show_toast(msg.clone(), cpu::now_nanos());
             s.load_error = Some(msg);
         }
@@ -1314,8 +1314,10 @@ impl BootAutostart {
                     if res.starts_with("error:") {
                         kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
                         let mut s = shared.borrow_mut();
-                        s.desktop
-                            .show_toast(format!("{} did not start: {res}", entry.label), now);
+                        s.desktop.show_toast(
+                            cranos_runtime::user_message::app_launch_failure(&entry.label, &res),
+                            now,
+                        );
                         s.notify();
                     } else {
                         kprintln!(
@@ -2307,10 +2309,11 @@ fn kernel_main(
         s.models_scanned = startup.models_scanned;
         s.thermal_pill = power::format_header_pill();
         s.airgap_mode = net::is_airgap();
-        s.desktop.clock_text = desktop::format_clock_utc();
         if !startup.pending() {
             startup::Startup::load_root(&mut s);
+            local_time::find_zone();
         }
+        s.desktop.clock_text = local_time::clock_text();
     }
     let shared_for_ui = Rc::clone(&shared);
     let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
@@ -2564,6 +2567,8 @@ fn kernel_main(
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
+            } else if app_installer::poll_progress_ui_tick(cpu::now_nanos()) {
+                shared.borrow_mut().notify();
             }
             net_tasks.poll(&shared);
         }
@@ -3802,6 +3807,60 @@ fn kernel_main(
                             net::finish_http_response(
                                 conn_idx,
                                 "400 Bad Request",
+                                "application/json",
+                                b.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
+                    let res: Result<String, (&'static str, String)> = (|| {
+                        let val: serde_json::Value = serde_json::from_str(&payload)
+                            .map_err(|_| ("400 Bad Request", String::from("invalid JSON")))?;
+                        let job_id = match val.get("job_id") {
+                            Some(serde_json::Value::Number(n)) => n
+                                .as_u64()
+                                .filter(|&id| id != 0)
+                                .ok_or_else(|| {
+                                    (
+                                        "400 Bad Request",
+                                        String::from("invalid job_id: expected non-zero u64"),
+                                    )
+                                })?,
+                            Some(serde_json::Value::String(s)) => {
+                                cranos_runtime::installer::parse_job_id_str(s)
+                                    .map_err(|e| ("400 Bad Request", e))?
+                            }
+                            _ => {
+                                return Err((
+                                    "400 Bad Request",
+                                    String::from("missing or invalid required job_id"),
+                                ));
+                            }
+                        };
+                        let msg = app_installer::cancel_install(job_id)
+                            .map_err(|e| ("409 Conflict", e))?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"job_id\":{job_id},\"job_id_str\":\"{job_id}\",\"message\":\"{}\"}}\n",
+                            tools::json_escape(&msg)
+                        ))
+                    })();
+                    shared.borrow_mut().notify();
+                    match res {
+                        Ok(b) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            b.as_bytes(),
+                        ),
+                        Err((status, e)) => {
+                            let b = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                status,
                                 "application/json",
                                 b.as_bytes(),
                             );
@@ -5312,6 +5371,18 @@ fn kernel_main(
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
+                UiAction::InstallerCancel(job_id) => {
+                    let msg = match app_installer::cancel_install(job_id) {
+                        Ok(m) | Err(m) => m,
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::InstallerRescan => {
+                    app_installer::rescan_builder();
+                    shared.borrow_mut().notify();
+                }
                 UiAction::RefreshVrMenu => {
                     let menu = Rc::new(vr_host::local_menu_snapshot());
                     let mut s = shared.borrow_mut();
@@ -5333,7 +5404,10 @@ fn kernel_main(
                 UiAction::NetworkDhcpRefresh => {
                     let msg = match net::run_dhcp_refresh() {
                         Ok(ok) => ok,
-                        Err(err) => format!("DHCP refresh failed: {err}"),
+                        Err(err) => {
+                            kprintln!("[net] DHCP refresh failed: {err}");
+                            cranos_runtime::user_message::network_refresh_failure(&err)
+                        }
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
@@ -6658,7 +6732,7 @@ fn kernel_main(
                 if now.saturating_sub(last_stream_render_ns) >= cadence_ns || input::has_pending() {
                     // Throttle streaming UI redraws (~15 Hz interactive, ~4 Hz headless API)
                     // and record timestamp AFTER render so desktop painting never stalls GPU decode.
-                    let clk = desktop::format_clock_utc();
+                    let clk = local_time::clock_text();
                     if s.desktop.clock_text != clk {
                         s.desktop.clock_text = clk;
                     }
@@ -6670,11 +6744,11 @@ fn kernel_main(
                 }
             }
         } else {
-            // Caret blink + UTC clock & GPU status sync every 550ms while idle
+            // Caret blink + clock & GPU status sync every 550ms while idle
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
-                let clk = desktop::format_clock_utc();
+                let clk = local_time::clock_text();
                 let gr = nvgpu::is_ready();
                 let mut s = shared.borrow_mut();
                 let mut changed = false;
@@ -6972,6 +7046,7 @@ fn kernel_main(
                     s.kiwix.catalog = archives.catalog;
                 }
                 startup::Startup::load_root(&mut s);
+                local_time::find_zone();
                 s.notify();
             }
             deferred = None;

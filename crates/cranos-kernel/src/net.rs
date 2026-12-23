@@ -1098,6 +1098,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppInstallCancel {
+        conn_idx: usize,
+        payload: String,
+    },
     DisplaySetMode {
         conn_idx: usize,
         payload: String,
@@ -3108,6 +3112,16 @@ impl NetStack {
         } else if method == "GET" && path_base == "/apps/install/status" {
             let body = crate::app_installer::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/install/rescan" {
+            crate::app_installer::rescan_builder();
+            let body = crate::app_installer::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/install/cancel" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "POST" && path_base == "/apps/install" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::AppInstall {
@@ -4509,14 +4523,10 @@ impl NetStack {
             let surface_req = parsed
                 .as_ref()
                 .and_then(|v| v.get("surface_id").and_then(|x| x.as_u64()));
-            let triggered = if let Some(sid) = surface_req {
-                (crate::svm_smp::request_app_snapshot_by_surface(sid, exit_after)
-                    || crate::svm::request_single_vcpu_snapshot_by_surface(sid, exit_after))
-                    .then_some(sid)
-            } else {
-                crate::svm_smp::request_active_app_snapshot(exit_after)
-                    .or_else(|| crate::svm::request_active_single_vcpu_snapshot(exit_after))
-            };
+            let triggered = surface_req
+                .or_else(crate::svm_smp::active_app_surface)
+                .or_else(crate::svm::active_single_vcpu_surface)
+                .filter(|sid| crate::home_mark::save(*sid, exit_after));
             let reply = match triggered {
                 Some(sid) => format!(
                     "{{\"ok\":true,\"surface_id\":{},\"exit\":{}}}\n",

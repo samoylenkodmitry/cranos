@@ -131,17 +131,162 @@ impl Drop for ImageReplacement {
 impl GuestDiskFile {
     /// Opens a guest container image path, falling back to `storage-service` `/<vol>/cranos/images/`.
     pub fn open(path: &str) -> Result<Self, alloc::string::String> {
-        if let Ok(file) = crate::ext4::OpenFile::open(path) {
-            return Ok(Self::Ext4(file));
+        Self::open_checked(path, None)
+    }
+
+    /// Opens a guest container image path while preserving ext4 I/O errors, `storage-service`
+    /// `OP_STAT` failures, and unavailable-storage diagnostics instead of misreporting them as a
+    /// confirmed missing image.
+    pub fn open_checked(
+        path: &str,
+        storage_err: Option<&str>,
+    ) -> Result<Self, alloc::string::String> {
+        let ext4_err = match crate::ext4::OpenFile::open(path) {
+            Ok(file) => return Ok(Self::Ext4(file)),
+            Err(err) => err,
+        };
+        let ext4_confirmed_absent = matches!(
+            ext4_err,
+            "path not found" | "path not found on any mounted ext4 volume"
+        );
+        let no_ext4_volumes = ext4_err == "no ext4 NVMe volumes mounted";
+        if !ext4_confirmed_absent && !no_ext4_volumes {
+            return Err(alloc::format!("cannot open container image {path}: {ext4_err}"));
         }
         let img_name = path
             .rsplit('/')
             .next()
             .and_then(|f| f.strip_suffix(".img"))
             .unwrap_or("");
-        if let Some((vol, svc_path, len)) = crate::storage_bridge::find_live_container_image(img_name)
-        {
-            return Ok(Self::Storage { vol, image: OpenImage::new(svc_path)?, len });
+        let valid_img_name =
+            !img_name.is_empty() && !img_name.contains('/') && !img_name.contains("..");
+        let snap = crate::storage_bridge::snapshot_status();
+        let mut storage_uncertain: Option<alloc::string::String> = None;
+        let mut probed_any_storage_partition = false;
+
+        for p in &snap.partitions {
+            if p.esp {
+                continue;
+            }
+            match p.owner {
+                "storage_service" => {
+                    if !valid_img_name {
+                        continue;
+                    }
+                    if !crate::storage_bridge::is_service_ready() {
+                        if storage_uncertain.is_none() {
+                            storage_uncertain = Some(alloc::format!(
+                                "storage-service not ready for volume '{}'",
+                                p.vol
+                            ));
+                        }
+                        continue;
+                    }
+                    probed_any_storage_partition = true;
+                    let svc_path = alloc::format!("/{}/cranos/images/{img_name}.img", p.vol);
+                    match crate::storage_bridge::execute_vfs2_rpc(
+                        &p.vol,
+                        false,
+                        cranos_runtime::vfs_bridge::OP_STAT,
+                        0,
+                        0,
+                        0,
+                        0,
+                        svc_path.as_bytes().to_vec(),
+                    ) {
+                        Ok(rep)
+                            if rep.status == cranos_runtime::vfs_bridge::STATUS_OK
+                                && (rep.arg1 & cranos_runtime::vfs_bridge::FLAG_IS_DIR) == 0
+                                && rep.arg0 > 0 =>
+                        {
+                            return Ok(Self::Storage {
+                                vol: p.vol.clone(),
+                                image: OpenImage::new(svc_path)?,
+                                len: rep.arg0,
+                            });
+                        }
+                        Ok(rep)
+                            if rep.status == cranos_runtime::vfs_bridge::STATUS_ENOENT
+                                || rep.status == cranos_runtime::vfs_bridge::STATUS_ENOTDIR => {}
+                        Ok(rep) if rep.status == cranos_runtime::vfs_bridge::STATUS_OK => {
+                            if storage_uncertain.is_none() {
+                                storage_uncertain = Some(alloc::format!(
+                                    "storage-service path '{svc_path}' is not a regular non-empty image"
+                                ));
+                            }
+                        }
+                        Ok(rep) => {
+                            if storage_uncertain.is_none() {
+                                storage_uncertain = Some(alloc::format!(
+                                    "storage-service OP_STAT on '{svc_path}' returned status {}",
+                                    rep.status
+                                ));
+                            }
+                        }
+                        Err(st) => {
+                            if storage_uncertain.is_none() {
+                                storage_uncertain = Some(alloc::format!(
+                                    "storage-service OP_STAT on '{svc_path}' failed ({st})"
+                                ));
+                            }
+                        }
+                    }
+                }
+                "storage_mounting" | "unmounting" => {
+                    if storage_uncertain.is_none() {
+                        storage_uncertain = Some(alloc::format!("volume '{}' is {}", p.vol, p.owner));
+                    }
+                }
+                _ => {
+                    if p.fs != "ext4" {
+                        if storage_uncertain.is_none() {
+                            storage_uncertain = Some(alloc::format!(
+                                "volume '{}' ({}) is not mounted by storage-service",
+                                p.vol, p.fs
+                            ));
+                        }
+                    } else if valid_img_name {
+                        let alt_path = alloc::format!("{}:/cranos/images/{img_name}.img", p.vol);
+                        match crate::ext4::OpenFile::open(&alt_path) {
+                            Ok(_) => {
+                                if storage_uncertain.is_none() {
+                                    storage_uncertain = Some(alloc::format!(
+                                        "storage-service is unavailable for '/{}/cranos/images/{img_name}.img'",
+                                        p.vol
+                                    ));
+                                }
+                            }
+                            Err("path not found") | Err("path not found on any mounted ext4 volume") => {}
+                            Err(err) => {
+                                if storage_uncertain.is_none() {
+                                    storage_uncertain = Some(alloc::format!(
+                                        "cannot probe '{alt_path}': {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = storage_uncertain {
+            if let Some(svc_err) = storage_err {
+                return Err(alloc::format!(
+                    "container image unavailable for {path}: {reason}; {svc_err}"
+                ));
+            }
+            return Err(alloc::format!("container image unavailable for {path}: {reason}"));
+        }
+        if no_ext4_volumes && !probed_any_storage_partition {
+            if let Some(svc_err) = storage_err {
+                return Err(alloc::format!(
+                    "container image lookup unavailable for {path}: {ext4_err}; {svc_err}"
+                ));
+            }
+            return Err(alloc::format!(
+                "container image lookup unavailable for {path}: {ext4_err}"
+            ));
         }
         Err(alloc::format!("container image not found: {path}"))
     }

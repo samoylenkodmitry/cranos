@@ -98,7 +98,8 @@ class Image:
         # Use the dynamic loader directly when present so packaging works both on
         # Arch hosts and inside minimal CranOS guests lacking /usr/lib64.
         self.put(src, dst)
-        env = {"PATH": "/usr/bin", "LC_ALL": "C"}
+        # Debian keeps chroot in /usr/sbin.
+        env = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"}
         root, command, path = Path("/"), [], Path(src)
         if self.sysroot and path.resolve().is_relative_to(self.sysroot):
             # A library can name the full path of a private folder, such as /usr/lib/libproxy.

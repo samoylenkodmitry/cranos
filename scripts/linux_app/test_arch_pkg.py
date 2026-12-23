@@ -608,9 +608,9 @@ print(sorted(p.name for p in (tree / "usr/lib").iterdir()))
 def test_a_library_of_a_package_root_comes_from_its_private_folder():
     # The loader needs the package root as its root. That takes a user namespace or the root user.
     namespace = ["unshare", "--map-root-user"]
-    if not sys.platform.startswith("linux") or subprocess.run([*namespace, "chroot", "/", "true"],
-                                                              capture_output=True).returncode:
-        print("SKIP test_a_library_of_a_package_root: no user namespace")
+    loader = Path("/lib64/ld-linux-x86-64.so.2")
+    if not loader.is_file() or subprocess.run([*namespace, "chroot", "/", "true"], capture_output=True).returncode:
+        print("SKIP test_a_library_of_a_package_root: it needs glibc on x86-64 and a user namespace")
         return
     with tempfile.TemporaryDirectory() as tmp:
         root, tree = Path(tmp) / "root", Path(tmp) / "tree"
@@ -619,7 +619,7 @@ def test_a_library_of_a_package_root_comes_from_its_private_folder():
         report = subprocess.run(["ldd", "/usr/bin/env"], check=True, capture_output=True, text=True).stdout
         libc = next(line.split()[2] for line in report.splitlines() if "libc.so.6" in line)
         shutil.copyfile(libc, root / "usr/lib/libc.so.6")
-        shutil.copy("/lib64/ld-linux-x86-64.so.2", root / "lib64/ld-linux-x86-64.so.2")
+        shutil.copy(loader, root / "lib64" / loader.name)
 
         def link(out, source, *flags):
             subprocess.run(["cc", "-x", "c", "-", "-o", root / out, "-Wl,--enable-new-dtags", *flags],

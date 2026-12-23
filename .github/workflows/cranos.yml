@@ -310,7 +310,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, updates, storage, workers, devices, programs]
+        suite: [desktop, updates, storage, workers, devices, programs, toolchain]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -375,9 +375,6 @@ jobs:
           python3 -B scripts/build_macro_worker.py --fetch \
             --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
           python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
-      - name: Check devices, drivers and the toolchain with KVM
-        if: matrix.suite == 'devices'
-        run: bash .github/scripts/kvm-boot-tests.sh devices toolchain
-      - name: Check native programs, input, scheduling and audio with KVM
-        if: matrix.suite == 'programs'
-        run: bash .github/scripts/kvm-boot-tests.sh programs
+      - name: Run the boot tests that need KVM
+        if: contains(fromJSON('["devices", "programs", "toolchain"]'), matrix.suite)
+        run: bash .github/scripts/kvm-boot-tests.sh ${{ matrix.suite }}

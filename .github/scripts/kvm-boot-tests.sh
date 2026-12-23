@@ -1,5 +1,5 @@
 #!/bin/bash
-# kvm-boot-tests.sh devices|programs: run the boot tests that need the speed of KVM.
+# kvm-boot-tests.sh devices|programs|toolchain: run the boot tests that need the speed of KVM.
 # Each test runs, also after a failure. The summary lists the time and the result of each one.
 # Exit code 77 of a test means that this machine cannot run it.
 set -uo pipefail
@@ -41,16 +41,16 @@ devices() {
   boot virtio_blk "${driver[@]}" --iommu both
   boot virtio_gpu "${driver[@]}" --iommu both
   boot dev_loop "${driver[@]}"
-  check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --ten-gen-only
 }
 
 toolchain() {
-  boot native_linker "${efi[@]}" --linker dist/cranos-ld.elf
   local volume=$tmp/toolchain.img worker=$tmp/toolchain.elf pin
   # check_toolchain runs its Cargo example offline on a fresh runner.
   rustup toolchain install nightly --profile minimal --component rust-src \
     && cargo +nightly fetch --locked \
-    && pin=$(python3 scripts/pack_toolchain.py "$volume") \
+    || { echo "FAIL: the compiler setup" | tee -a "$summary"; failed=1; return; }
+  boot native_linker "${efi[@]}" --linker dist/cranos-ld.elf
+  pin=$(python3 scripts/pack_toolchain.py "$volume") \
     || { echo "FAIL: the toolchain volume" | tee -a "$summary"; failed=1; return; }
   check python3 scripts/check_toolchain.py "$volume" "$pin" "$worker"
   boot toolchain "${efi[@]}" --volume "$volume" --pin "$pin" --worker "$worker"
@@ -72,6 +72,7 @@ programs() {
   check python3 scripts/test_fastboot_lazy_scan.py "${efi[@]}"
   boot cranvr_displays "${efi[@]}"
   boot candidate_guest "${efi[@]}" --kernel-elf "$kernel"
+  check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --ten-gen-only
 }
 
 for group in "$@"; do "$group"; done

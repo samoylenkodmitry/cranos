@@ -397,7 +397,7 @@ fn lock_page(shared: &Shared) {
         let idle = crate::system_config::idle();
         let set = |idle| UiAction::UpdateConfig(ConfigChange::SetIdle(idle));
         let sh2 = Rc::clone(&sh);
-        rows.row("Turn the display off", "Music and films keep it on.", move || {
+        rows.row("Turn the display off", "Sound keeps it on. CranOS does not see a film or a full screen program without sound.", move || {
             let choices = IdleConfig::MINUTES.into_iter().map(|display_minutes| {
                 let name = display_minutes.map_or_else(|| "Never".into(), |minutes| format!("After {minutes} minutes"));
                 choice(name, idle.display_minutes == display_minutes, act(&sh2, set(IdleConfig { display_minutes, ..idle })))

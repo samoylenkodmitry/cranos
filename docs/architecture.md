@@ -231,7 +231,7 @@ flowchart LR
   - A locked computer answers a remote caller only with its token. Without a configured token only `/health` and `GET /reboot` answer.
   - `EFI/cranos/LOCK.KEY` holds a salt and the result of PBKDF2 with HMAC-SHA256. One check takes about 0.3 seconds. `LOCKTRY.DAT` counts the wrong attempts before each check, so a restart gives no new attempt. After five wrong attempts the wait grows from 30 seconds to 15 minutes.
   - A damaged password file uses its copy `LOCK.BAK`. Without a good copy the computer stays locked. The person starts another system and removes `LOCK.KEY`.
-  - The display can turn off after 2 to 30 minutes without a key or a movement of the mouse. This is a black picture with the lowest brightness. The desktop locks then. Sound and an active headset keep the display on. The first key or click only turns it on. A new installation has this setting on **Never**.
+  - The display can turn off after 2 to 30 minutes without a key or a movement of the mouse. This is a black picture with the lowest brightness. The desktop locks then. Sound and an active headset keep the display on. CranOS cannot recognize a film without sound or a program in the whole screen, so a new installation has this setting on **Never**. Programs, installs and copies of memory go on behind the black picture. The first key or click only turns the display on. The [boot test](../scripts/test_idle_boot.py) closes a program behind it.
   - The password does not encrypt the disk. Another system on this computer can read the files.
   - The [boot test](../scripts/test_lock_boot.py) presses real keys in QEMU.
 

@@ -849,13 +849,14 @@ def exercise(client, log_path, capture):
 
 
 def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
-        x11=False, own_tools=True, **machine):
+        x11=False, own_tools=True, settings=None, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
     `programs` is only in the image. A mode with "-old" at the end uses another display server.
     `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
-    the programs of a shared guest use X11. Without `own_tools` a guest takes the tools of the EFI."""
+    the programs of a shared guest use X11. Without `own_tools` a guest takes the tools of the EFI.
+    `settings`: the bytes of the settings file."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -901,8 +902,11 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))
-        build_image(str(args.efi), str(esp), None,
-                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
+        files = [("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))]
+        if settings:
+            (tmp / "CRANCFG.DAT").write_bytes(settings)
+            files.append(("CRANCFG.DAT", str(tmp / "CRANCFG.DAT")))
+        build_image(str(args.efi), str(esp), None, extra_esp_files=files)
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         probe(tmp, esp, model_disk=disk, **machine,
               exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log",

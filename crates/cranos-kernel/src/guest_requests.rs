@@ -42,12 +42,12 @@ fn receive_link(id: Binding, frame: &Frame) -> u64 {
     answer
 }
 
-/// Returns the next link that waits for the desktop.
+/// Returns the next link that waits for the desktop. An old one ends here.
 pub fn take_link() -> Option<LinkRequest> {
     if !LINK_WAITS.swap(false, Ordering::AcqRel) {
         return None;
     }
-    let next = LINKS.lock().take();
+    let next = LINKS.lock().take(now_nanos());
     if next.is_some() {
         LINK_WAITS.store(true, Ordering::Release);
     }

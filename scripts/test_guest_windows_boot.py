@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot a guest that opens two windows with the same title. Close one of them.
+"""Boot a guest that opens three windows with the same title. Use and close them.
 
 The guest runs the display server of the Linux bundle and a small client. Both need no
 GPU. The test selects a window by its ID, clicks the real control of this window and
@@ -99,23 +99,22 @@ def exercise(client, capture):
         wait(f"{host} shows {counts}", lambda ws: ws[host]["title"] == title(*counts))
 
     session = start_entry(d, 0)
-    pair = wait("two windows", lambda ws: len(ws) == 2 and ws)
-    titles = {w["title"] for w in pair.values()}
-    assert titles == {title(0, 0, 0)}, pair
-    # Move the windows apart. Both views and both title bars are then in reach.
-    for column, host in enumerate(sorted(pair)):
+    twins = wait("three windows", lambda ws: len(ws) == 3 and ws)
+    titles = {w["title"] for w in twins.values()}
+    assert titles == {title(0, 0, 0)}, twins
+    # Move the windows apart. Each view and each title bar is then in reach.
+    for host, target in zip(sorted(twins), ((420, 300), (1040, 300), (420, 680))):
         x, y = d.center(d.control(window_id=host, tag="window:title"))
-        target = 420 + 620 * column, 300
         for action, point in (("down", (x, y)), ("move", target), ("up", target)):
             d.post("/input", {"type": "mouse", "action": action, "x": point[0], "y": point[1]})
             time.sleep(0.1)
     d.screen("twins")
     closes = d.controls(tag="window:close", window=titles.pop(), reachable=True)
     assert {c["window_id"]: c["owner"] for c in closes} == {
-        host: f"guest:{host}" for host in pair}, closes
-    gone, kept = sorted(pair)
+        host: f"guest:{host}" for host in twins}, closes
+    gone, kept, spare = sorted(twins)
 
-    # A desktop window covers both. The dock brings one guest window to the front again.
+    # A desktop window covers them. The dock brings one guest window to the front again.
     d.post("/desktop", {"action": "open", "app": "files"})
     files = d.control(tag="window:title", owner="desktop:files")
     covered = d.controls(tag="window:title", window_id=kept, reachable=True)
@@ -193,16 +192,49 @@ def exercise(client, capture):
     print("PASS a drag across the other window released the button of the first window once",
           flush=True)
 
+    # The question of a restart opens during a drag. It takes the keys.
+    mouse("down", start)
+    shows(gone, 4, 5, 4)
+    d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True})
+    d.control(tag="restart:cancel")
+    d.post("/input", {"type": "key", "code": "a"})
+    time.sleep(0.5)
+    shows(gone, 4, 5, 4)
+    d.post("/input", {"type": "key", "code": "Escape"})
+    end = time.monotonic() + 10
+    while d.controls(tag="restart:cancel"):
+        assert time.monotonic() < end, "Escape did not close the question"
+        time.sleep(0.05)
+    mouse("up", start)
+    shows(gone, 4, 5, 5)
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(gone, 5, 5, 5)
+    print("PASS the question of a restart took the keys during a drag", flush=True)
+
+    # The program closes a window during its drag. The next window gets the keys at once, before
+    # the button goes up. A later click there works as before.
+    use(kept, 3)
+    point = d.center(d.control(window_id=spare, tag="guest:view"))
+    mouse("down", point)
+    shows(spare, 0, 1, 0)
+    d.post("/input", {"type": "key", "code": "q"})
+    wait("the next window", lambda ws: spare not in ws and ws[kept]["focused"])
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(kept, 4, 3, 3)
+    mouse("up", point)
+    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
+    shows(kept, 4, 4, 4)
+    print("PASS a window closed during its drag, and the next window got the keys", flush=True)
+
     # Both windows show the same title again before the close.
-    for count in (3, 4):
-        use(kept, count)
-    assert {w["title"] for w in windows().values()} == {title(4, 4, 4)}, windows()
+    use(kept, 5)
+    assert {w["title"] for w in windows().values()} == {title(5, 5, 5)}, windows()
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)
-    assert list(left) == [kept] and left[kept]["title"] == title(4, 4, 4), left
+    assert list(left) == [kept] and left[kept]["title"] == title(5, 5, 5), left
     assert not d.controls(window_id=gone), "the closed window still has controls"
     d.screen("one-twin")
-    use(kept, 5)
+    use(kept, 6)
     print("PASS closed one of two guest windows with one title, the other took the input",
           flush=True)
     d.press(window_id=kept, tag="window:close")
@@ -211,6 +243,23 @@ def exercise(client, capture):
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
     wait_released(d)
     print("PASS closed the empty container and released its memory", flush=True)
+
+    # The container ends during a drag. The desktop takes the keys and the pointer back.
+    session = start_entry(d, 0)
+    front = max(wait("three windows", lambda ws: len(ws) == 3 and ws))
+    point = d.center(d.control(window_id=front, tag="guest:view"))
+    mouse("down", point)
+    shows(front, 0, 1, 0)
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    assert not windows(), windows()
+    d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True})
+    d.control(tag="restart:cancel")
+    mouse("up", point)
+    d.press(tag="restart:cancel")
+    d.press(tag="bar:control")
+    d.control(tag="control:network", reachable=True)
+    print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
 
 
 def main():

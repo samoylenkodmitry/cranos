@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-import struct
 import time
 
 from cranos_ctl import CranosClient
@@ -46,28 +45,56 @@ class Desktop:
         assert bmp[:2] == b"BM" and bmp[28:30] == b"\x18\x00"
         return bmp
 
+    def controls(self, **want):
+        """List the labelled controls on the screen, front to back.
+
+        Each key in `want` is a field of `GET /desktop/controls`, such as
+        `window`, `tag`, `label` or `clickable`.
+        """
+        found = self.get("/desktop/controls")["controls"]
+        return [c for c in found if all(c[key] == value for key, value in want.items())]
+
+    def control(self, timeout=15, **want):
+        """Wait for one named control that a click can reach."""
+        end = time.monotonic() + timeout
+        while True:
+            found = self.controls(**want)
+            ready = [c for c in found if c["reachable"] and c["enabled"]]
+            if ready:
+                assert len(ready) == 1, (want, ready)
+                return ready[0]
+            if time.monotonic() >= end:
+                raise AssertionError((want, found or self.controls(clickable=True)))
+            time.sleep(0.05)
+
+    @staticmethod
+    def center(control):
+        return round(control["x"] + control["w"] / 2), round(control["y"] + control["h"] / 2)
+
+    def press(self, timeout=15, **want):
+        """Click a named control with the real pointer. Return its screen position."""
+        point = self.center(self.control(timeout, clickable=True, **want))
+        self.click(point)
+        return point
+
+    def view(self, surface):
+        """Return the screen rectangle of the content of a native app window."""
+        found = self.controls(tag="app:view", owner=f"app:{surface}")
+        assert len(found) == 1, (surface, found)
+        return tuple(round(found[0][key]) for key in ("x", "y", "w", "h"))
+
     def buttons(self, label, number):
-        # Locate the rendered first control in the BGR image. Verify each
-        # additional button has a background in the same row before clicking.
-        # The hover tint changes the fill of a button under the pointer.
-        self.post("/input", dict(type="mouse", action="move", x=4, y=4))
-        bmp = self.screen(label)
-        offset, _, width, height = struct.unpack_from("<IIii", bmp, 10)
-        pitch = (width * 3 + 3) & ~3
-        mint = bytes((189, 224, 87))
-        slate = bytes((95, 64, 42))
-        rows = []
-        for y in range(abs(height)):
-            start = offset + pitch * (height - 1 - y if height > 0 else y)
-            row = bmp[start:start + width * 3]
-            x = row.find(mint * 70)
-            if x >= 0 and row.count(slate * 70) >= number - 1:
-                rows.append((x // 3, y))
-        assert len(rows) >= 3, (label, number, rows)
-        x = min(pos for pos, _ in rows)
-        y = (rows[0][1] + rows[-1][1]) // 2
-        print("buttons", x, y, number, flush=True)
-        return [(x + 54 + i * 121, y) for i in range(number)]
+        """Return the screen position of each action button of the front Rust app, in order."""
+        self.screen(label)
+        front = next(c["window"] for c in self.controls(clickable=True)
+                     if c["window"].startswith("Rust / "))
+        rows = {}
+        for c in self.controls(window=front, clickable=True, reachable=True):
+            rows.setdefault(round(c["y"]), []).append(c)
+        actions = rows[max(rows)]
+        print("buttons", [c["label"] for c in actions], flush=True)
+        assert len(actions) == number, (label, number, actions)
+        return [self.center(c) for c in actions]
 
     def click(self, point):
         x, y = point

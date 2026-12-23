@@ -386,6 +386,36 @@ fn render_cranpose_frame(
     painted
 }
 
+/// `GET /desktop/controls`: the visible controls, front to back, in desktop units.
+fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
+    let flag = |v: Option<bool>| v.map_or("null", |on| if on { "true" } else { "false" });
+    let mut out = String::from("{\"controls\":[");
+    for (i, c) in controls.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"reachable\":{}}}",
+            tools::json_escape(&c.window),
+            c.window_id,
+            c.owner,
+            tools::json_escape(&c.label),
+            tools::json_escape(&c.tag),
+            c.x,
+            c.y,
+            c.w,
+            c.h,
+            c.clickable,
+            c.enabled,
+            flag(c.selected),
+            flag(c.toggled),
+            c.reachable,
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
 fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
     let w = hw_fb.width as i64;
     let h = hw_fb.height as i64;
@@ -3217,6 +3247,9 @@ fn kernel_main(
                                     .to_ascii_lowercase()
                                     .as_str()
                                 {
+                                    "apps" => system_ui::SystemTab::Apps,
+                                    "shortcuts" => system_ui::SystemTab::Shortcuts,
+                                    "installer" => system_ui::SystemTab::Installer,
                                     "audio" | "sound" => system_ui::SystemTab::Audio,
                                     "network" | "wifi" => system_ui::SystemTab::Network,
                                     "vr" | "display" | "displays" => system_ui::SystemTab::Displays,
@@ -3280,6 +3313,12 @@ fn kernel_main(
                         input_triggered_render = true;
                     }
                     let body = desktop::format_desktop_state_json(&shared.borrow());
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::DesktopControls { conn_idx } => {
+                    // List what is on the screen, not what the last request changed.
+                    render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
+                    let body = controls_json(&ui.controls());
                     net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                 }
                 net::PendingHttpAction::VrPairApprove { conn_idx, code } => {

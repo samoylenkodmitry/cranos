@@ -62,11 +62,13 @@ def check(port, log, cpus=None):
     assert int(boot["frame"]) < int(boot["usb"]), boot
     assert int(boot["ethernet"]) <= int(boot["usb"]), boot
     assert "[BOOT_INPUT_US]" not in text
-    d.click((40, 18))
+    # Send the click without a request before it. The lookup of the control draws a frame.
+    launcher = d.center(d.control(tag="bar:launcher"))
+    d.click(launcher)
     opened = launcher_pixels(d.screen("open"))
     assert sum(a != b for a, b in zip(initial, opened)) > len(initial) // 2
     assert '"__launcher"@(' in log.read_text(errors="replace")
-    d.click((40, 18))
+    d.click(launcher)
     closed = launcher_pixels(d.screen("closed"))
     assert closed == initial
     reply = record(log.read_text(errors="replace"), "BOOT_INPUT_US")

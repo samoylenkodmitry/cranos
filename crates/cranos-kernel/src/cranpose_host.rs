@@ -25,11 +25,11 @@ use cranpose_app_shell::{AppShell, RootId, WheelScroll, default_root_key};
 use cranpose_core::NodeId;
 pub use cranpose_foundation::PointerButton;
 use cranpose_foundation::PointerSource;
-use cranpose_render_common::{Renderer, text_fonts::TextFonts};
+use cranpose_render_common::{HitTestTarget, RenderScene, Renderer, text_fonts::TextFonts};
 use cranpose_render_pixels::{Picture, PixelRect, PixelsRenderer};
 use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
-use cranpose_ui::{Point, PointerIcon, Size};
+use cranpose_ui::{Point, PointerIcon, SemanticsAction, SemanticsNode, Size};
 
 use crate::fb;
 use crate::input::KeyCode;
@@ -56,6 +56,116 @@ pub struct VisibleWindow {
     pub content_w_px: u32,
     pub content_h_px: u32,
     pub transparent: bool,
+}
+
+/// One labelled element of a visible surface with its place on the screen, in desktop units.
+/// Boot tests and remote clients find a control by name with it and then send real input.
+pub struct ScreenControl {
+    /// Window title. Empty for the desktop surface. Two windows can have the same title.
+    pub window: String,
+    /// Host window ID. It stays the same for the life of the window. 0 for the desktop surface.
+    pub window_id: u64,
+    /// `app:<surface>`, `guest:<host window>`, `desktop:<app>` or `shell`.
+    pub owner: String,
+    pub label: String,
+    pub tag: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub clickable: bool,
+    pub enabled: bool,
+    pub selected: Option<bool>,
+    pub toggled: Option<bool>,
+    /// A click at the center of the visible part reaches this element. Nothing covers it.
+    pub reachable: bool,
+}
+
+/// Left, top, right and bottom edge of the part of a surface where a node can show.
+type ClipBounds = (f32, f32, f32, f32);
+
+/// The window that shows a control.
+struct ControlWindow {
+    root: RootId,
+    title: String,
+    id: u64,
+    owner: String,
+    origin: (f32, f32),
+    size: (f32, f32),
+}
+
+impl ControlWindow {
+    fn new(win: &ManagedWindow) -> Self {
+        let state = win.window.state();
+        let guest = state.and_then(crate::live_window::v2_host_id_for_state);
+        let owner = if let Some(id) = guest {
+            format!("guest:{}", id.0)
+        } else if let Some(surface) = state.and_then(crate::applications::surface_of) {
+            format!("app:{surface}")
+        } else if let Some(app) = state.and_then(crate::desktop_apps::builtin_app_of) {
+            format!("desktop:{}", app.dock_label().to_ascii_lowercase())
+        } else {
+            String::from("shell")
+        };
+        Self {
+            root: RootId::Window(win.id),
+            title: win.title.clone(),
+            id: guest.unwrap_or(win.native_host_id).0,
+            owner,
+            origin: win.content_origin(),
+            size: (win.content_w, win.content_h),
+        }
+    }
+}
+
+fn collect_controls(
+    node: &SemanticsNode,
+    window: &ControlWindow,
+    clip: ClipBounds,
+    out: &mut Vec<(NodeId, ScreenControl)>,
+) {
+    if node.hidden {
+        return;
+    }
+    let b = node.bounds;
+    let visible = (
+        b.x.max(clip.0),
+        b.y.max(clip.1),
+        (b.x + b.width).min(clip.2),
+        (b.y + b.height).min(clip.3),
+    );
+    let details = node.details();
+    let clickable = node.actions.iter().any(|a| matches!(a, SemanticsAction::Click { .. }));
+    let label = node.accessibility_label().map(|l| l.into_owned()).unwrap_or_default();
+    let tag = details.test_tag.clone().unwrap_or_default();
+    let named = clickable || !label.is_empty() || !tag.is_empty();
+    if named && visible.2 > visible.0 && visible.3 > visible.1 {
+        out.push((
+            node.node_id,
+            ScreenControl {
+                window: window.title.clone(),
+                window_id: window.id,
+                owner: window.owner.clone(),
+                label,
+                tag,
+                x: visible.0,
+                y: visible.1,
+                w: visible.2 - visible.0,
+                h: visible.3 - visible.1,
+                clickable,
+                enabled: node.enabled,
+                selected: node.selected,
+                toggled: node.toggled.map(|t| t == cranpose_ui::ToggleableState::On),
+                reachable: false,
+            },
+        ));
+    }
+    // A scroll container hides the rows outside its own box.
+    let scrolls = details.vertical_scroll.is_some() || details.horizontal_scroll.is_some();
+    let child_clip = if scrolls { visible } else { clip };
+    for child in &node.children {
+        collect_controls(child, window, child_clip, out);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1687,6 +1797,54 @@ impl CranposeHost {
         self.router.debug_summary()
     }
 
+    /// Lists the labelled controls of the desktop and of each visible window, front to back.
+    /// Cranpose builds the semantics tree for this call only. Frames do not pay for it.
+    pub fn controls(&mut self) -> Vec<ScreenControl> {
+        let visible = self.router.windows.iter().rev().filter(|w| w.visible);
+        let mut windows: Vec<ControlWindow> = visible.map(ControlWindow::new).collect();
+        let scale = self.router.scale;
+        windows.push(ControlWindow {
+            root: RootId::Primary,
+            title: String::new(),
+            id: 0,
+            owner: String::from("shell"),
+            origin: (0.0, 0.0),
+            size: (self.width_px as f32 / scale, self.height_px as f32 / scale),
+        });
+
+        let mut out = Vec::new();
+        self.shell.set_semantics_enabled(true);
+        for window in windows {
+            let shell = &mut self.shell;
+            let router = &self.router;
+            router.window_host.in_scope(|| {
+                let Some(mut surface) = shell.surface(window.root) else {
+                    return;
+                };
+                let mut found = Vec::new();
+                surface.with_semantics_tree(|tree| {
+                    if let Some(tree) = tree {
+                        let (w, h) = window.size;
+                        collect_controls(tree.root(), &window, (0.0, 0.0, w, h), &mut found);
+                    }
+                });
+                let origin = window.origin;
+                for (node, mut c) in found {
+                    let (cx, cy) = (c.x + c.w * 0.5, c.y + c.h * 0.5);
+                    let on_top = router.hit_test(origin.0 + cx, origin.1 + cy) == window.root;
+                    let hits = surface.scene().hit_test(cx, cy);
+                    c.reachable = on_top
+                        && (!c.clickable || hits.iter().any(|hit| hit.node_id() == node));
+                    c.x += origin.0;
+                    c.y += origin.1;
+                    out.push(c);
+                }
+            });
+        }
+        self.shell.set_semantics_enabled(false);
+        out
+    }
+
     fn sync_window_surfaces(&mut self) -> bool {
         let fonts = &self.text_fonts;
         let sync = self.router.sync_windows(
@@ -1780,14 +1938,7 @@ impl CranposeHost {
             crate::gpu_compositor::GpuComposeOutcome::Presented {
                 skipped_busy: false,
             } => {
-                for win in &self.router.windows {
-                    if win.visible
-                        && let Some(state) = win.window.state()
-                    {
-                        crate::native::composited(state);
-                    }
-                }
-                crate::native::presented();
+                self.windows_shown();
                 if had_cursor {
                     let (cx, cy) = fb::live_cursor_pos();
                     hw_fb.draw_cursor_direct(cx, cy, false);
@@ -1805,7 +1956,32 @@ impl CranposeHost {
         outcome
     }
 
+    /// Composes, lays out, rasterizes and presents one frame. Returns `false` when nothing changed.
     pub fn tick_and_present(
+        &mut self,
+        now_nanos: u64,
+        hw_fb: &mut fb::Framebuffer,
+        force_full: bool,
+        show_cursor: bool,
+    ) -> bool {
+        let frame_t0 = crate::cpu::now_nanos();
+        let painted = self.tick_and_present_inner(now_nanos, hw_fb, force_full, show_cursor);
+        if painted {
+            crate::gpu_compositor::record_ui_frame_us(
+                crate::cpu::now_nanos().saturating_sub(frame_t0) / 1000,
+            );
+        }
+        painted
+    }
+
+    /// Tells the native apps that the screen shows the current pixels of every visible window.
+    fn windows_shown(&self) {
+        crate::native::shown(
+            self.router.windows.iter().filter(|win| win.visible).filter_map(|win| win.window.state()),
+        );
+    }
+
+    fn tick_and_present_inner(
         &mut self,
         now_nanos: u64,
         hw_fb: &mut fb::Framebuffer,
@@ -1904,6 +2080,7 @@ impl CranposeHost {
         let cpu_takeover_pending = crate::gpu_compositor::needs_cpu_full_redraw()
             && !crate::gpu_compositor::prefers_gpu();
         if damage.is_none() && !gpu_retry && !cpu_takeover_pending {
+            self.windows_shown();
             return false;
         }
 
@@ -2090,9 +2267,6 @@ impl CranposeHost {
                     &cached.rgba,
                     win.transparent,
                 );
-                if let Some(state) = win.window.state() {
-                    crate::native::composited(state);
-                }
             }
         }
 
@@ -2100,7 +2274,7 @@ impl CranposeHost {
         crate::gpu_compositor::record_cpu_frame_us(
             crate::cpu::now_nanos().saturating_sub(cpu_t0) / 1000,
         );
-        crate::native::presented();
+        self.windows_shown();
         if show_cursor || fb::is_live_cursor_active() {
             let (cx, cy) = fb::live_cursor_pos();
             hw_fb.draw_cursor(cx, cy);

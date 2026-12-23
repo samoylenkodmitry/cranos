@@ -1440,6 +1440,7 @@ pub fn CranosApp(handle: UiHandle) {
         }
     }
     let _ = rev.get();
+    crate::gpu_compositor::count_ui_composition();
     cranpose::remember(|| {
         crate::clipboard::install_cranpose_clipboard();
     });
@@ -1809,6 +1810,7 @@ pub fn CranosApp(handle: UiHandle) {
                             let s_app = Rc::clone(&s_l);
                             Button(
                                 Modifier::empty()
+                                    .test_tag("bar:launcher")
                                     .background(if launcher_open {
                                         accent_cyan.with_alpha(0.28)
                                     } else {
@@ -2830,6 +2832,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let kind = item.kind;
                                     Button(
                                         Modifier::empty()
+                                            .test_tag(format!("launcher:run:{target}"))
                                             .fill_max_width()
                                             .background(Color::from_rgb_u8(23, 52, 63))
                                             .rounded_corners(8.0)
@@ -2886,6 +2889,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     };
                                     Button(
                                         Modifier::empty()
+                                            .test_tag("launcher:containers")
                                             .fill_max_width()
                                             .background(Color::from_rgb_u8(19, 28, 46))
                                             .rounded_corners(8.0)
@@ -4150,6 +4154,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     };
                                     Button(
                                         Modifier::empty()
+                                            .test_tag(format!("more:{}", id.dock_label().to_ascii_lowercase()))
                                             .fill_max_width()
                                             .background(Color::from_rgb_u8(19, 28, 46))
                                             .rounded_corners(8.0)
@@ -4200,6 +4205,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let ac = Color::from_rgb_u8(96, 165, 250);
                                     Button(
                                         Modifier::empty()
+                                            .test_tag(format!("more:run:{target}"))
                                             .fill_max_width()
                                             .background(Color::from_rgb_u8(20, 30, 50))
                                             .rounded_corners(8.0)
@@ -4264,6 +4270,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     };
                                     Button(
                                         Modifier::empty()
+                                            .test_tag(format!("more:window:{}", host_id.0))
                                             .fill_max_width()
                                             .background(Color::from_rgb_u8(20, 30, 50))
                                             .rounded_corners(8.0)
@@ -4383,6 +4390,7 @@ pub fn CranosApp(handle: UiHandle) {
                             let s_al = Rc::clone(&sd);
                             Button(
                                 Modifier::empty()
+                                    .test_tag("dock:launcher")
                                     .width(dock_btn_w)
                                     .background(if launcher_open {
                                         accent_cyan.with_alpha(0.22)
@@ -4482,6 +4490,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let sdi = Rc::clone(&sd);
                                     Button(
                                         Modifier::empty()
+                                            .test_tag(format!("dock:{}", id.dock_label().to_ascii_lowercase()))
                                             .width(dock_btn_w)
                                             .background(if is_foc {
                                                 ac.with_alpha(0.22)
@@ -4573,6 +4582,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let ac = Color::from_rgb_u8(96, 165, 250);
                                 Button(
                                     Modifier::empty()
+                                        .test_tag(format!("dock:run:{target}"))
                                         .width(dock_btn_w)
                                         .background(Color::from_rgb_u8(20, 30, 50))
                                         .rounded_corners(10.0)
@@ -4636,6 +4646,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let ac = if blocked { accent_amber } else { accent_green };
                                 Button(
                                     Modifier::empty()
+                                        .test_tag(format!("dock:window:{}", host_id.0))
                                         .width(dock_btn_w)
                                         .background(if is_foc {
                                             ac.with_alpha(0.22)
@@ -4716,6 +4727,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let badge = format!("+{overflow_count}");
                                 Button(
                                     Modifier::empty()
+                                        .test_tag("dock:more")
                                         .width(dock_btn_w)
                                         .background(if dock_overflow_open {
                                             accent_cyan.with_alpha(0.22)

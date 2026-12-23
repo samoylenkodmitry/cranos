@@ -13,14 +13,15 @@ from test_rust_app import Desktop
 from test_task_boot import probe
 
 
-def counter(bitmap, displacement=0):
+def counter(bitmap, view):
     # Only the digit in the counter label changes here. The surrounding
     # example also renders random values and the desktop draws a clock.
     off, _, width, height = struct.unpack_from("<IIii", bitmap, 10)
     pitch = (width * 3 + 3) & ~3
+    left, top, _, _ = view
     rows = []
-    for y in range(262 + displacement, 288 + displacement):
-        start = off + pitch * (height - 1 - y if height > 0 else y) + (158 + displacement) * 3
+    for y in range(top + 116, top + 142):
+        start = off + pitch * (height - 1 - y if height > 0 else y) + (left + 58) * 3
         rows.append(bitmap[start:start + 72 * 3])
     return b"".join(rows)
 
@@ -42,13 +43,13 @@ def check(client, capture):
                 raise AssertionError(f"no first frame for {item}")
             time.sleep(0.01)
 
-    def wait_pixels(label, predicate, offset=0):
+    def wait_pixels(label, predicate, item):
         # A single click includes a press and a release. The desktop can
         # process these in different frames under software emulation.
         end = time.monotonic() + 50
         while True:
             bmp = d.screen(label)
-            if predicate(counter(bmp, offset)):
+            if predicate(counter(bmp, d.view(item["surface"]))):
                 return bmp
             if time.monotonic() >= end:
                 raise AssertionError(f"no matching counter in {label}")
@@ -59,55 +60,74 @@ def check(client, capture):
         return [a for a in app("list") if a["kind"] == "Process"]
 
     first, second, stalled = catalog()
-    row = [a for a in app("list") if a["pinned"]].index(first)
     assert all(a["kind"] == "Process" and not a["run"] for a in [first, second, stalled])
     assert first["name"] == second["name"]
     assert d.post("/desktop", {"action": "launcher"})["launcher"]
     d.screen("launcher")
-    d.click((85, 96 + row * 39))
+    d.press(tag=f"launcher:run:{first['handle']}")
     one = catalog()[0]
     presented(one)
-    before = d.screen("first")
     assert one["surface"], one
-    d.click((188, 345))
-    after = wait_pixels("clicked", lambda pixels: pixels != counter(before))
+    left, top, _, _ = d.view(one["surface"])
+    before = counter(d.screen("first"), d.view(one["surface"]))
+    increment = (left + 88, top + 199)
+    d.click(increment)
+    after = counter(wait_pixels("clicked", lambda pixels: pixels != before, one), d.view(one["surface"]))
     two = app("open", second)
     presented(two)
     assert two["run"] != one["run"] and two["surface"] != one["surface"]
-    assert counter(after) != counter(before)
-    wait_pixels("two", lambda pixels: pixels == counter(before), 50)
-    two = app("close", two)
+    assert after != before
+    wait_pixels("two", lambda pixels: pixels == before, two)
+    # Both windows have one title. Close the second by its ID with a real click.
+    # The first must stay and take the next click.
+    both = {c["owner"]: c for c in d.controls(tag="window:close", window=two["name"])}
+    assert set(both) == {f"app:{item['surface']}" for item in (one, two)}, both
+    assert len({c["window_id"] for c in both.values()}) == 2, both
+    d.press(tag="window:close", owner=f"app:{two['surface']}")
+    assert not d.controls(owner=f"app:{two['surface']}")
+    left = d.controls(tag="window:close", window=one["name"])
+    assert [c["window_id"] for c in left] == [both[f"app:{one['surface']}"]["window_id"]], left
+    d.click(increment)
+    before_close, after = after, counter(
+        wait_pixels("after-close", lambda pixels: pixels != after, one), d.view(one["surface"]))
+    assert after not in (before, before_close)
+    closed = catalog()[1]
+    assert closed["run"] == two["run"] and not closed["surface"], closed
+    two = closed
+    print("PASS a real click closed one of two windows with the same title", flush=True)
     reported = catalog()
     assert reported == [one, two, stalled]
     frozen = app("open", stalled)
     presented(frozen)
     assert frozen["surface"]
     d.screen("stalled")
-    d.click((240, 280))
+    left, top, _, _ = d.view(frozen["surface"])
+    d.click((left + 40, top + 34))
     end = time.monotonic() + 45
     while time.monotonic() < end:
         if not catalog()[2]["run"]:
             break
         time.sleep(0.1)
     assert catalog() == reported
-    wait_pixels("survivor", lambda pixels: pixels == counter(after))
-    d.click((188, 345))
-    alive = counter(wait_pixels("second-click", lambda pixels: pixels not in (counter(before), counter(after))))
-    assert alive not in [counter(before), counter(after)]
+    wait_pixels("survivor", lambda pixels: pixels == after, one)
+    d.click(increment)
+    alive = counter(wait_pixels("second-click", lambda pixels: pixels not in (before, after), one),
+                    d.view(one["surface"]))
+    assert alive not in [before, after]
     assert "retired" in app("close", frozen, fail=True)
     hidden = app("close", one)
     reopened = app("open", hidden)
     presented(reopened)
     assert reopened["run"] == one["run"] and reopened["surface"] != one["surface"]
     assert "retired" in app("close", one, fail=True)
-    wait_pixels("reopened", lambda pixels: pixels == alive)
+    wait_pixels("reopened", lambda pixels: pixels == alive, reopened)
     assert not app("stop", reopened)["run"]
     assert not app("stop", two)["run"]
     assert catalog() == [first, second, stalled]
     fresh = app("open", first)
     presented(fresh)
     assert fresh["run"] != one["run"]
-    wait_pixels("restart", lambda pixels: pixels == counter(before))
+    wait_pixels("restart", lambda pixels: pixels == before, fresh)
     app("stop", fresh)
     logs = client.get("/logs")[0].decode(errors="replace")
     assert "[process] STALL.ELF user fault 64" in logs

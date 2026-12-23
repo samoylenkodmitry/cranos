@@ -1898,6 +1898,7 @@ fn run_external_app(
     };
     kprintln!("[CRANOS_READY] boot={}ms app={}", cpu::now_nanos() / 1_000_000, app.name);
     loop {
+        i2c_hid::poll();
         input::poll_serial();
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {

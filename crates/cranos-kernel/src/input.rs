@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use alloc::vec::Vec;
-use cranos_runtime::keyboard::{Keyboard, Layout, Modifiers, us_key};
+use cranos_runtime::guest_keyboard::{GuestKey, Layouts, linux_code};
+use cranos_runtime::keyboard::{Keyboard, LEFT_DEAD_KEY, Layout, Modifiers, us_key};
 use cranos_runtime::surface::MAX_TEXT_CHARS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub enum KeyCode {
     F12,
     F13,
     PrintScreen,
+    /// A key without a character or a name in the desktop: a dead key, Insert or Menu. A guest gets it.
+    Other,
 }
 
 impl KeyCode {
@@ -73,16 +76,6 @@ impl KeyCode {
             _ => return None,
         };
         Some(alloc::string::String::from(s))
-    }
-}
-
-impl InputEvent {
-    /// Key of a press or a release.
-    pub fn key(self) -> Option<KeyCode> {
-        match self {
-            Self::KeyDown { key, .. } | Self::KeyUp { key } => Some(key),
-            _ => None,
-        }
     }
 }
 
@@ -223,7 +216,7 @@ impl RingQueue {
             }
             Entry::Key { usage, down: false } => {
                 let released = self.keyboard.release(usage).map(KeyCode::Char);
-                let key = named_key(usage).or(released);
+                let key = named_key(usage).or(released).or_else(|| other_key(usage));
                 [key.map(|key| (InputEvent::KeyUp { key }, usage)), None, None]
             }
             Entry::Key { usage, down: true } => {
@@ -231,10 +224,10 @@ impl RingQueue {
                 let (shift, ctrl, alt) = (self.modifiers.shift(), self.modifiers.ctrl(), self.alt());
                 let press = |key| InputEvent::KeyDown { key, shift, ctrl, alt };
                 let before = typed.before.map(KeyCode::Char);
-                let key = named_key(usage).or(typed.key.map(KeyCode::Char));
+                let key = named_key(usage).or(typed.key.map(KeyCode::Char)).or_else(|| other_key(usage));
                 [
-                    before.map(|key| (press(key), 0)),
-                    before.map(|key| (InputEvent::KeyUp { key }, 0)),
+                    before.map(|key| (press(key), LEFT_DEAD_KEY)),
+                    before.map(|key| (InputEvent::KeyUp { key }, LEFT_DEAD_KEY)),
                     key.map(|key| (press(key), usage)),
                 ]
             }
@@ -367,24 +360,48 @@ pub struct KeyboardStatus {
 pub fn keyboard_status() -> KeyboardStatus {
     with_queue(|RingQueue { keyboard, .. }| KeyboardStatus {
         layout: keyboard.layout(),
-        can_switch: keyboard.layout_count() > 1,
+        can_switch: keyboard.layouts().len() > 1,
         caps_lock: keyboard.caps_lock(),
     })
 }
 
-/// The event for a guest that has only the US layout.
-pub fn for_us_guest(event: InputEvent, usage: u8) -> InputEvent {
-    match event {
-        InputEvent::KeyDown { key: KeyCode::Char(c), shift, ctrl, alt } if usage != 0 => match us_key(usage, c, shift) {
-            Some((c, shift)) => InputEvent::KeyDown { key: KeyCode::Char(c), shift, ctrl, alt },
-            None => event,
-        },
-        InputEvent::KeyUp { key: KeyCode::Char(c) } if usage != 0 => match us_key(usage, c, false) {
-            Some((c, _)) => InputEvent::KeyUp { key: KeyCode::Char(c) },
-            None => event,
-        },
-        _ => event,
-    }
+/// Layouts for the guests.
+pub fn layouts() -> Layouts {
+    with_queue(|RingQueue { keyboard, .. }| Layouts::new(keyboard.layouts(), keyboard.layout(), keyboard.caps_lock()))
+}
+
+/// The key of the event from [`pop_key`] for a guest.
+pub fn guest_key(event: InputEvent, usage: u8) -> Option<GuestKey> {
+    let (key, [shift, ctrl, alt]) = match event {
+        InputEvent::KeyDown { key, shift, ctrl, alt } => (key, [shift, ctrl, alt]),
+        InputEvent::KeyUp { key } => (key, [false; 3]),
+        _ => return None,
+    };
+    let text = if let KeyCode::Char(c) = key { Some(c) } else { None };
+    let us = match text {
+        Some(c) if usage != 0 => us_key(usage, c, shift),
+        // Text gives the character without its Shift.
+        Some(c) => Some((c, shift || "!@#$%^&*()_+{}:\"~|<>?".contains(c) || c.is_ascii_uppercase())),
+        None => None,
+    };
+    let (key, shift) = us.map_or((key, shift), |(c, shift)| (KeyCode::Char(c), shift));
+    Some(GuestKey {
+        usage,
+        modifiers: if usage == 0 { Modifiers(0) } else { with_queue(|queue| queue.modifiers) },
+        text,
+        us_code: us_linux_code(key),
+        us_modifiers: [shift, ctrl, alt],
+        layouts: layouts(),
+    })
+}
+
+/// Linux code of a key by its character in the US layout or by its name.
+fn us_linux_code(key: KeyCode) -> Option<u32> {
+    let usage = match key {
+        KeyCode::Char(c) => Layout::us().find_char(c).map(|(usage, ..)| usage),
+        key => (0x28..=0x68).find(|&usage| named_key(usage) == Some(key)),
+    };
+    usage.and_then(linux_code)
 }
 
 /// Queue complete key taps together. A rejected request leaves earlier input
@@ -509,6 +526,11 @@ fn named_key(usage: u8) -> Option<KeyCode> {
         0x52 => Some(KeyCode::Up),
         _ => None,
     }
+}
+
+/// Key that only a guest can use.
+fn other_key(usage: u8) -> Option<KeyCode> {
+    linux_code(usage).map(|_| KeyCode::Other)
 }
 
 /// Polls COM1 serial input so headless QEMU testing or serial terminals can type into CranOS.

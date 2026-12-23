@@ -12,6 +12,10 @@ pub const MAX_LAYOUTS: usize = 4;
 
 pub const CAPS_LOCK: u8 = 0x39;
 
+/// Usage number for the character of an earlier dead key that does not join the next letter. No key of
+/// a USB keyboard has this number.
+pub const LEFT_DEAD_KEY: u8 = 1;
+
 /// One layout of the table.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -84,14 +88,28 @@ impl Layout {
 
     /// Character of a key with the state of Caps Lock.
     pub fn typed(self, usage: u8, shift: bool, alt_gr: bool, caps: bool) -> Option<char> {
+        if caps && self.caps_turns_shift(usage, alt_gr) {
+            return self.key(usage, !shift, alt_gr);
+        }
+        self.key(usage, shift, alt_gr).map(|c| if caps { upper(c) } else { c })
+    }
+
+    /// Caps Lock acts like Shift on the letters.
+    pub fn caps_turns_shift(self, usage: u8, alt_gr: bool) -> bool {
         let is_letter = |alt_gr| match (self.key(usage, false, alt_gr), self.key(usage, true, alt_gr)) {
             (Some(small), Some(large)) => small != large && upper(small) == large,
             _ => false,
         };
-        if caps && is_letter(false) && (!alt_gr || is_letter(true)) {
-            return self.key(usage, !shift, alt_gr);
-        }
-        self.key(usage, shift, alt_gr).map(|c| if caps { upper(c) } else { c })
+        is_letter(false) && (!alt_gr || is_letter(true))
+    }
+
+    /// Key of a character with its Shift and AltGr.
+    pub fn find_char(self, c: char) -> Option<(u8, bool, bool)> {
+        self.rows.lines().find_map(|line| {
+            let (number, row) = line.split_once(' ')?;
+            let level = row.split(' ').position(|token| character(token) == Some(c))?;
+            Some((u8::from_str_radix(number, 16).ok()?, level & 1 != 0, level & 2 != 0))
+        })
     }
 
     /// Layouts in the keyboard settings of a Linux system: `/etc/vconsole.conf`,
@@ -217,13 +235,17 @@ impl Modifiers {
         self.0 & 0x88 != 0
     }
 
-    fn right_alt(self) -> bool {
+    pub fn left_alt(self) -> bool {
+        self.0 & 0x04 != 0
+    }
+
+    pub fn right_alt(self) -> bool {
         self.0 & 0x40 != 0
     }
 
     /// Alt for shortcuts: the left key, or the right one in a layout without AltGr.
     pub fn alt(self, layout: Layout) -> bool {
-        self.0 & 0x04 != 0 || self.right_alt() && !layout.alt_gr()
+        self.left_alt() || self.right_alt() && !layout.alt_gr()
     }
 }
 
@@ -270,8 +292,9 @@ impl Keyboard {
         self.layouts.get(self.active).copied().unwrap_or_else(Layout::us)
     }
 
-    pub fn layout_count(&self) -> usize {
-        self.layouts.len()
+    /// The list of the person. It can be empty.
+    pub fn layouts(&self) -> &[Layout] {
+        &self.layouts
     }
 
     pub fn next_layout(&mut self) {
@@ -387,9 +410,11 @@ pub fn ps2_usage(code: u8, extended: bool) -> Option<u8> {
         0x4F => 0x4D,
         0x50 => 0x51,
         0x51 => 0x4E,
+        0x52 => 0x49,
         0x53 => 0x4C,
         0x5B => 0xE3,
         0x5C => 0xE7,
+        0x5D => 0x65,
         _ => return None,
     })
 }

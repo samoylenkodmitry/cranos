@@ -4121,11 +4121,11 @@ fn kernel_main(
         let dragged = ui.pressed_window_state().and_then(live_window::v2_host_id_for_state);
         if was_guest_target != now_guest_target && (dragged.is_none() || dragged != was_guest_target) {
             if let Some(old_wid) = was_guest_target {
-                for (evdev_code, _) in key_tracker.release_for_blur(old_wid) {
+                for (key, _) in key_tracker.release_for_blur(old_wid) {
                     if old_wid.0 >= 1000 {
-                        live_window::release_v2_evdev_key(old_wid, evdev_code);
+                        live_window::release_v2_key(old_wid, key);
                     } else {
-                        live_window::release_guest_evdev_key(evdev_code);
+                        live_window::release_guest_key(key);
                     }
                 }
             }
@@ -4135,9 +4135,8 @@ fn kernel_main(
         let mut first_action = None;
         let mut pointer_dirty = false;
         while let Some((ev, usage)) = input::pop_key() {
-            // A guest knows only the US layout.
-            let guest_ev = input::for_us_guest(ev, usage);
-            let evdev_code = guest_ev.key().and_then(live_window::keycode_to_linux_evdev).unwrap_or(0);
+            let guest_key = input::guest_key(ev, usage);
+            let key_code = guest_key.as_ref().map_or(0, |key| key.id());
             if first_action.is_none()
                 && matches!(
                     ev,
@@ -4295,8 +4294,8 @@ fn kernel_main(
                     if let Some(binding) = matched {
                         let decision = key_tracker.on_key_down(
                             cranos_runtime::focus_contract::KeyDownInput {
-                                key_code: evdev_code,
-                                is_repeat: evdev_code != 0 && key_tracker.is_held(evdev_code),
+                                key_code,
+                                is_repeat: key_code != 0 && key_tracker.is_held(key_code),
                                 matches_host_global: true,
                                 one_shot_global: true,
                                 intercept_in_guest: binding.intercept_in_guest,
@@ -4357,8 +4356,8 @@ fn kernel_main(
                         let intercept_guest = matches!(key, KeyCode::PrintScreen);
                         let decision = key_tracker.on_key_down(
                             cranos_runtime::focus_contract::KeyDownInput {
-                                key_code: evdev_code,
-                                is_repeat: evdev_code != 0 && key_tracker.is_held(evdev_code),
+                                key_code,
+                                is_repeat: key_code != 0 && key_tracker.is_held(key_code),
                                 matches_host_global: true,
                                 one_shot_global: true,
                                 intercept_in_guest: intercept_guest,
@@ -4377,11 +4376,11 @@ fn kernel_main(
                         }
                     }
                 }
-                if evdev_code != 0 {
+                if key_code != 0 {
                     let _ = key_tracker.on_key_down(
                         cranos_runtime::focus_contract::KeyDownInput {
-                            key_code: evdev_code,
-                            is_repeat: key_tracker.is_held(evdev_code),
+                            key_code,
+                            is_repeat: key_tracker.is_held(key_code),
                             matches_host_global: false,
                             one_shot_global: false,
                             intercept_in_guest: false,
@@ -4392,14 +4391,14 @@ fn kernel_main(
                 }
             }
             if let InputEvent::KeyUp { .. } = ev {
-                if evdev_code != 0 {
-                    match key_tracker.on_key_up(evdev_code) {
+                if key_code != 0 {
+                    match key_tracker.on_key_up(key_code) {
                         cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
                         cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(wid) => {
                             if wid.0 >= 1000 {
-                                live_window::release_v2_evdev_key(wid, evdev_code);
+                                live_window::release_v2_key(wid, key_code);
                             } else {
-                                live_window::release_guest_evdev_key(evdev_code);
+                                live_window::release_guest_key(key_code);
                             }
                             continue;
                         }
@@ -4414,7 +4413,8 @@ fn kernel_main(
                 input_triggered_render = true;
                 continue;
             }
-            if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
+            if let Some(guest_key) = &guest_key {
+                let pressed = matches!(ev, InputEvent::KeyDown { .. });
                 let v2_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
                         .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
@@ -4423,14 +4423,22 @@ fn kernel_main(
                     None
                 };
                 if let Some(wid) = v2_wid
-                    && live_window::keyboard_v2(wid, guest_ev)
+                    && if pressed {
+                        live_window::press_v2_key(wid, guest_key)
+                    } else {
+                        live_window::release_v2_key(wid, key_code)
+                    }
                 {
                     continue;
                 }
                 if ui
                     .active_window_state()
                     .is_some_and(live_window::is_dedicated_guest_window)
-                    && live_window::keyboard(&shared.borrow().desktop, guest_ev)
+                    && if pressed {
+                        live_window::press_guest_key(&shared.borrow().desktop, guest_key)
+                    } else {
+                        live_window::release_guest_key(key_code)
+                    }
                 {
                     continue;
                 }

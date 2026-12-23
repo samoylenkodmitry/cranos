@@ -21,6 +21,7 @@ use cranos_runtime::block_volume::Id;
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
+use cranos_runtime::guest_keyboard::GuestLayouts;
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
@@ -589,9 +590,15 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
     if crate::keyboard::is_found() {
         Note("From your Linux system. A change here replaces the list.".into(), palette().label_secondary);
     }
-    // The text changes with the first Linux image that takes the layout from the desktop.
     if layouts.iter().any(|layout| *layout != Layout::us()) {
-        Note("Linux programs still use the English (US) layout.".into(), palette().label_secondary);
+        for (guest, text) in [
+            (GuestLayouts::Us, "Some open Linux programs use the English (US) layout. They come from an older Linux image."),
+            (GuestLayouts::Own, "Windows uses the layout of its own settings."),
+        ] {
+            if crate::live_window::has_guest(guest) {
+                Note(text.into(), palette().label_secondary);
+            }
+        }
     }
     if layouts.len() < 2 {
         return;

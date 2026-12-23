@@ -2078,5 +2078,412 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             subprocess.run([str(tz)], check=True)
 
 
+class CranosInitParityTests(unittest.TestCase):
+    """Verify `cranos_init.c` parity against reference `launch.sh` and `session.sh`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory(dir="/tmp", prefix="cranos-init-test-")
+        cls._bin = Path(cls._td.name) / "test_cranos_init"
+        cflags = ["-O2", "-Wall", "-Wextra", "-Werror"]
+        if sys.platform == "linux":
+            cflags.insert(0, "-D_FORTIFY_SOURCE=3")
+        subprocess.run(
+            ["cc", *cflags, str(HERE / "test_cranos_init.c"), "-o", str(cls._bin)],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def test_self_tests_and_linux_fortify_production_build(self) -> None:
+        res = subprocess.run([str(self._bin), "--self-test"], check=True, text=True, capture_output=True)
+        self.assertIn("TEST_CRANOS_INIT_SELF_OK", res.stdout)
+
+        # Verify cranos_snap_wait.c prewarms /mnt/cranos_init and marker-gates execution.
+        snap_src = (HERE / "cranos_snap_wait.c").read_text(encoding="utf-8")
+        self.assertIn('"/mnt/cranos_init"', snap_src)
+        self.assertIn('access("/mnt/cranos_init", X_OK) == 0 && access("/mnt/etc/cran-init-v1", F_OK) == 0', snap_src)
+        build_src = (HERE / "build.py").read_text(encoding="utf-8")
+        self.assertIn('if b"cran-init-v1" in Path(cranos_init).read_bytes():', build_src)
+        self.assertIn('self.write("etc/cran-init-v1", "1\\n")', build_src)
+
+        if sys.platform == "linux":
+            with tempfile.TemporaryDirectory(dir="/tmp") as td:
+                prod = Path(td) / "cranos_init"
+                subprocess.run(
+                    [
+                        "cc", "-D_FORTIFY_SOURCE=3", "-O2", "-Wall", "-Wextra", "-Werror",
+                        str(HERE / "cranos_init.c"), "-o", str(prod),
+                    ],
+                    check=True,
+                )
+                self.assertIn(b"cran-init-v1", prod.read_bytes())
+                bad = subprocess.run([str(prod)], check=False, capture_output=True, text=True)
+                self.assertEqual(bad.returncode, 64)
+
+    def test_eligibility_fallback_and_fail_closed_matrix(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            mnt = Path(td) / "mnt"
+            (mnt / "etc").mkdir(parents=True)
+            (mnt / "apps").mkdir()
+            (mnt / "etc/cran-guest").write_text("1\n", encoding="utf-8")
+            (mnt / "etc/cran-vfs-daemon-v1").write_text("1\n", encoding="utf-8")
+            for helper in ("cranos_zygote", "vfs_ro"):
+                p = mnt / helper
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+            for app in ("app_a", "shared", "pkgbuilder", "wine", "steam"):
+                (mnt / f"apps/{app}.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            def check(prog: str, extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+                env = {"PATH": "/usr/bin:/bin", "CRANOS_SKIP_BASE_INIT": "1"}
+                if extra_env:
+                    env.update(extra_env)
+                env = {k: v for k, v in env.items() if v is not None}
+                r = subprocess.run(
+                    [str(self._bin), "--check-elig", str(mnt), prog],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                return r.returncode, r.stdout.strip()
+
+            # Native eligible cases.
+            for prog, extra in (
+                ("zygote", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro"}),
+                ("zygote", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro,beta:rw"}),
+                ("app_a", {"CRANOS_DIR_HOME": "1", "CRANOS_MOUNTS": "alpha:ro"}),
+                ("app_a", {"CRANOS_GRANTS": "0"}),
+            ):
+                with self.subTest(native=(prog, extra)):
+                    rc, out = check(prog, extra)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn("ELIG=NATIVE", out)
+
+            # Every fallback trigger must fall back to launch.sh before starting VFS or touching home.
+            fallbacks = [
+                ("app_a", {"CRANOS_SKIP_BASE_INIT": "0"}),
+                ("base", {}),
+                ("shared", {}),
+                ("pkgbuilder", {}),
+                ("wine", {}),
+                ("steam", {}),
+                ("app_a", {"CRANOS_HOME": "1"}),
+                ("app_a", {"CRANOS_AUDIO": "1"}),
+                ("app_a", {"CRANOS_VR_PORT": "9950"}),
+                ("app_a", {"CRANOS_VR_BUS": "1"}),
+                ("app_a", {"CRANOS_VR_AUDIO": "1"}),
+                ("app_a", {"CRANOS_DIRECT_GPU": "1"}),
+                ("app_a", {"CRANOS_NVENC": "1"}),
+                ("app_a", {"CRANOS_WEB": "1"}),
+                ("app_a", {"CRANOS_VFS_RO": "1"}),
+                ("app_a", {"CRANOS_VENUS": "1"}),
+                ("app_a", {"CRANOS_WAYLAND": "1"}),
+                ("app_a", {"CRANOS_LIVE_SNAP": "1"}),
+                ("app_a", {"CRANOS_SNAPSHOT_PREPARE": "1"}),
+                ("app_a", {"CRANOS_OPEN_FILE": "/grants/doc.pdf"}),
+                ("app_a", {"WINEPREFIX": "/tmp/home/prefix"}),
+                ("app_a", {"CRANOS_MOUNTS": "alpha:cow"}),
+            ]
+            for prog, extra in fallbacks:
+                with self.subTest(fallback=(prog, extra)):
+                    rc, out = check(prog, extra)
+                    self.assertEqual(rc, 1, (prog, extra, out))
+                    self.assertIn("ELIG=FALLBACK", out)
+
+            # Fail-closed exit codes match launch.sh (64 for bad/missing prog, 79 for bad mounts).
+            for prog, extra, expected in (
+                ("../escape", {}, 64),
+                ("missing_app", {}, 64),
+                ("app_a", {"CRANOS_MOUNTS": "bad:mode"}, 79),
+                ("app_a", {"CRANOS_MOUNTS": "../x:ro"}, 79),
+            ):
+                with self.subTest(fail_closed=(prog, extra, expected)):
+                    rc, out = check(prog, extra)
+                    self.assertEqual(rc, expected, out)
+                    if expected == 64:
+                        # Reference launch.sh head produces the exact same 64 exit code.
+                        head = LAUNCH_SH[: LAUNCH_SH.index("if [[ ${CRANOS_SKIP_BASE_INIT:-0}")].replace("/mnt", str(mnt))
+                        sh_res = subprocess.run(
+                            ["bash", "-c", head, "launch.sh", prog],
+                            env={"PATH": "/usr/bin:/bin"},
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(sh_res.returncode, 64, sh_res.stderr)
+
+            # Missing etc/cran-vfs-daemon-v1 forces shell fallback when scoped VFS is needed.
+            (mnt / "etc/cran-vfs-daemon-v1").unlink()
+            rc, out = check("app_a", {"CRANOS_DIR_HOME": "1"})
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ELIG=FALLBACK", out)
+
+            # Missing vfs_ro with CRANOS_DIR_HOME=1 or CRANOS_MOUNTS fails closed with 79.
+            (mnt / "vfs_ro").unlink()
+            for extra in ({"CRANOS_DIR_HOME": "1"}, {"CRANOS_MOUNTS": "alpha:ro"}, {"CRANOS_MOUNTS": ","}):
+                rc, out = check("app_a", extra)
+                self.assertEqual(rc, 79, (extra, out))
+
+    def _snapshot_tree(self, root: Path) -> dict[str, tuple[str, bytes | str]]:
+        out: dict[str, tuple[str, bytes | str]] = {}
+        for p in sorted(root.rglob("*")):
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                out[rel] = ("link", os.readlink(p))
+            elif p.is_dir():
+                out[rel] = ("dir", "")
+            else:
+                out[rel] = ("file", p.read_bytes())
+        return out
+
+    def _run_shell_bookmarks(self, root: Path, mounts_csv: str) -> None:
+        start = LAUNCH_SH.index("    host_bookmarks=()")
+        block = LAUNCH_SH[start : LAUNCH_SH.index("\nfi\n", start)]
+        text = block.replace("/tmp/home", f"{root}/home").replace("/host/", f"{root}/host/")
+        script = 'set -euo pipefail\nchown() { :; }\n' + text
+        env = {"PATH": "/usr/bin:/bin"}
+        if mounts_csv:
+            env["CRANOS_MOUNTS"] = mounts_csv
+        subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True)
+
+    def _run_native_bookmarks(self, root: Path, mounts_csv: str) -> None:
+        env = {"PATH": "/usr/bin:/bin"}
+        if mounts_csv:
+            env["CRANOS_MOUNTS"] = mounts_csv
+        subprocess.run(
+            [str(self._bin), "--seed-home", str(root / "home"), str(root / "host")],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+
+    def test_bookmark_seeding_byte_parity_with_launch_sh(self) -> None:
+        def normalize(tree: dict[str, tuple[str, bytes | str]], root: Path) -> dict[str, tuple[str, bytes | str]]:
+            s = str(root)
+            b = s.encode()
+            out: dict[str, tuple[str, bytes | str]] = {}
+            for k, (kind, val) in tree.items():
+                if isinstance(val, bytes):
+                    out[k] = (kind, val.replace(b, b"<ROOT>"))
+                else:
+                    out[k] = (kind, val.replace(s, "<ROOT>"))
+            return out
+
+        for label, mounts_csv, host_dirs, pre_files in (
+            ("no mounts", "", [], {}),
+            ("single mount", "docs:ro", ["docs"], {}),
+            ("multi mount", "alpha:ro,beta:rw", ["alpha", "beta"], {}),
+            ("preserve empty gtk + custom qt", "photos:ro", ["photos"], {
+                ".config/gtk-3.0/bookmarks": b"",
+                "config/QtProject.conf": b"[Other]\nmode=dark\n",
+            }),
+            ("preserve dangling symlink", "docs:ro", ["docs"], {
+                "config/gtk-3.0/bookmarks": ("symlink", "/nonexistent/user-target"),
+            }),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                sh_root = Path(td) / "sh"
+                na_root = Path(td) / "na"
+                for root in (sh_root, na_root):
+                    (root / "home").mkdir(parents=True)
+                    (root / "host").mkdir(parents=True)
+                    for d in host_dirs:
+                        (root / "host" / d).mkdir(parents=True)
+                    for rel, payload in pre_files.items():
+                        dst = root / "home" / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        if isinstance(payload, tuple) and payload[0] == "symlink":
+                            dst.symlink_to(payload[1])
+                        else:
+                            dst.write_bytes(payload)
+                self._run_shell_bookmarks(sh_root, mounts_csv)
+                self._run_native_bookmarks(na_root, mounts_csv)
+                self.assertEqual(
+                    normalize(self._snapshot_tree(sh_root / "home"), sh_root),
+                    normalize(self._snapshot_tree(na_root / "home"), na_root),
+                )
+
+    def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str], extra_env: dict[str, str] | None = None):
+        server = f"#!{sys.executable}\n" + """
+import os, socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[0] + ".socket")
+s.listen(1)
+time.sleep(float(os.environ["SERVER_SECONDS"]))
+sys.exit(4)
+"""
+        directory = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        td = directory.name
+        root = Path(td)
+        for name, text in (("Xvfb", server), ("x11", f"#!/bin/bash\n{bridge}\n")):
+            (root / name).write_text(text, encoding="utf-8")
+            (root / name).chmod(0o755)
+        (root / "apps").mkdir()
+        for name, text in clients.items():
+            (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
+            (root / f"apps/{name}.sh").chmod(0o755)
+
+        first_name = next(iter(clients))
+        env = {
+            "HOME": td,
+            "XDG_RUNTIME_DIR": td,
+            "PATH": f"{td}:/usr/bin:/bin",
+            "CRANOS_KEEP_ALIVE": "1",
+            "SERVER_SECONDS": seconds,
+            **(extra_env or {}),
+        }
+
+        if runner == "session.sh":
+            session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
+            session = session.replace("/usr/bin/bash", "/bin/bash")
+            if sys.platform == "darwin":
+                session = session.replace("read -r -t 0.25", "read -r -t 1")
+            script = (
+                session.replace("/tmp/", td + "/")
+                .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                .replace("/mnt/", td + "/")
+            )
+            cmd = ["bash", "-c", script, "session", f"{td}/apps/{first_name}.sh"]
+        else:
+            cmd = [str(self._bin), "--session", td, first_name]
+
+        def run():
+            result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=30)
+            return result.returncode, result.stdout.splitlines(), result.stderr, root
+
+        return run
+
+    def test_keep_alive_session_parity_with_session_sh(self) -> None:
+        until_control = (
+            "until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done; "
+            "echo 1 >/tmp/cranos-ctl.fifo; sleep .6; "
+        )
+        cases = []
+        # 1. Display process failures and clean exit with silent ctl FIFO.
+        for label, bridge, seconds, expected in (
+            ("bridge fail", "sleep .3; exit 7", "20", [13, ["client output", "X11 bridge ended with status 7"]]),
+            ("server fail", "exec sleep 5", ".3", [13, ["client output", "X server ended with status 4"]]),
+            ("bridge clean 0", "sleep .3; exit 0", "20", [0, ["client output"]]),
+        ):
+            for runner in ("session.sh", "cranos_init"):
+                cases.append((
+                    f"{label} ({runner})",
+                    expected,
+                    self._prepare_dual_keep_alive(runner, bridge, seconds, {"client": "echo client output"}),
+                ))
+
+        # 2. Client failure before first present (silent ctl FIFO + second client handoff).
+        failed = [14, ["no library", "client ended with status 137 before a frame"]]
+        stays = [13, ["no library", "X server ended with status 4"]]
+        for label, expected, clients in (
+            ("silent fifo client fail", failed, {"client": "echo no library; exit 137"}),
+            ("clean client end stays", stays, {"client": "echo no library"}),
+            ("fail after first present stays", stays, {
+                "client": "echo no library; touch /tmp/cranos-first-present; exit 137",
+            }),
+            ("second client keeps session alive", stays, {
+                "client": f"echo no library; {until_control} exit 137",
+                "second": "exec sleep 5",
+            }),
+            ("both clients fail before frame", failed, {
+                "first": f"{until_control} exit 1",
+                "client": "sleep 1; echo no library; exit 137",
+            }),
+        ):
+            for runner in ("session.sh", "cranos_init"):
+                cases.append((
+                    f"{label} ({runner})",
+                    expected,
+                    self._prepare_dual_keep_alive(
+                        runner,
+                        "exec sleep 25",
+                        "20" if expected is failed else "2.5",
+                        clients,
+                        {"CRANOS_CTL_APPS": [*clients][-1]},
+                    ),
+                ))
+
+        with ThreadPoolExecutor(min(8, len(cases))) as pool:
+            futs = [(name, expected, pool.submit(run)) for name, expected, run in cases]
+            for name, expected, fut in futs:
+                with self.subTest(name):
+                    rc, lines, err, _ = fut.result()
+                    self.assertEqual([rc, lines], expected, err)
+
+        # 3. Early-exiting Xvfb fails with exit 10 promptly on both session.sh and cranos_init.
+        for runner in ("session.sh", "cranos_init"):
+            with self.subTest(early_xvfb=runner), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                root = Path(td)
+                (root / "apps").mkdir()
+                (root / "Xvfb").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+                (root / "Xvfb").chmod(0o755)
+                (root / "x11").write_text("#!/bin/bash\nexec sleep 5\n", encoding="utf-8")
+                (root / "x11").chmod(0o755)
+                (root / "apps/client.sh").write_text("#!/bin/bash\necho never\n", encoding="utf-8")
+                env = {"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin", "CRANOS_KEEP_ALIVE": "1"}
+                if runner == "session.sh":
+                    session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
+                    session = session.replace("/usr/bin/bash", "/bin/bash").replace("/tmp/", td + "/")
+                    session = session.replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket").replace("/mnt/", td + "/")
+                    cmd = ["bash", "-c", session, "session", f"{td}/apps/client.sh"]
+                else:
+                    cmd = [str(self._bin), "--session", td, "client"]
+                r = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=5)
+                self.assertEqual(r.returncode, 10, r.stderr)
+
+    def test_ctl_fifo_app_order_and_pid_updates_parity_with_session_sh(self) -> None:
+        # Both session.sh and cranos_init must exclude internal scripts, sort remaining apps
+        # lexicographically (1=aapp, 2=mapp, 3=zapp; 0=initial mapp), ignore invalid ctl lines,
+        # and update cranos-app.pid across every reopen.
+        results: dict[str, tuple[list[str], list[str], bool]] = {}
+        driver_script = (
+            "touch /tmp/cranos-first-present\n"
+            "printf 'mapp:%s\\n' \"$$\" >> /tmp/launch.log\n"
+            "if [[ ! -f /tmp/sent ]]; then\n"
+            "  : > /tmp/sent\n"
+            "  until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done\n"
+            "  for cmd in 1 foo -1 99 2 3 0; do\n"
+            "    printf '%s\\n' \"$cmd\" > /tmp/cranos-ctl.fifo\n"
+            "    sleep .12\n"
+            "    cat /tmp/cranos-app.pid >> /tmp/pids.log 2>/dev/null || true\n"
+            "  done\n"
+            "fi\n"
+        )
+        clients = {
+            "mapp": driver_script,
+            "zapp": "printf 'zapp:%s\\n' \"$$\" >> /tmp/launch.log\n",
+            "aapp": "printf 'aapp:%s\\n' \"$$\" >> /tmp/launch.log\n",
+            "shared": "printf 'BAD_SHARED\\n' >> /tmp/launch.log\n",
+            "calc": "printf 'BAD_CALC\\n' >> /tmp/launch.log\n",
+            "wine": "printf 'BAD_WINE\\n' >> /tmp/launch.log\n",
+            "beatsaber": "printf 'BAD_BS\\n' >> /tmp/launch.log\n",
+            "venuscheck": "printf 'BAD_VC\\n' >> /tmp/launch.log\n",
+            "nvencprobe": "printf 'BAD_NP\\n' >> /tmp/launch.log\n",
+        }
+        for runner in ("session.sh", "cranos_init"):
+            run = self._prepare_dual_keep_alive(runner, "exec sleep 15", "2.2", clients)
+            rc, _lines, err, root = run()
+            self.assertEqual(rc, 13, err)
+            entries = (root / "launch.log").read_text(encoding="utf-8").splitlines()
+            names = [e.split(":", 1)[0] for e in entries]
+            spawned_pids = [e.split(":", 1)[1] for e in entries]
+            pid_file_seen = (root / "pids.log").read_text(encoding="utf-8").splitlines()
+            x11_pid_ok = (root / "cranos-x11.pid").read_text(encoding="utf-8").strip().isdigit()
+            results[runner] = (names, spawned_pids, x11_pid_ok)
+            self.assertEqual(names, ["mapp", "aapp", "mapp", "zapp", "mapp"], (runner, entries))
+            # Every reopened app's PID must have been written to cranos-app.pid.
+            for p in spawned_pids[1:]:
+                self.assertIn(p, pid_file_seen, (runner, spawned_pids, pid_file_seen))
+            self.assertTrue(x11_pid_ok, runner)
+
+        self.assertEqual(results["cranos_init"][0], results["session.sh"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,16 +7,16 @@ use alloc::vec::Vec;
 
 use cranos_shell::controls::{
     Badge, ButtonKind, ContentBar, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle, PushButton,
-    ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, TextArea, TextField,
-    ToggleButton, Toolbar,
+    ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, Switch, TextArea,
+    TextField, ToggleButton, Toolbar,
 };
+use cranos_shell::document::{CodeActions, Document, Snippet, code_color};
 use cranos_shell::files::bytes_text;
 use cranos_shell::icons::Symbol;
-use cranos_shell::theme::{palette, radius, size, space, strong, text};
+use cranos_shell::theme::{code, palette, radius, size, space, strong, text};
 use cranpose::prelude::*;
 
 use crate::desktop::{AppId, EDITOR_TEMPLATES, EditorUiState, InputTarget, KiwixUiState, TerminalUiState, WebUiState};
-use crate::desktop_md::{MarkdownView, code_line_color};
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::SessionPhase;
 use crate::ui::{ChatMessage, ModelLoadProgress, SystemSummary, UiAction, UiShared};
@@ -46,6 +46,23 @@ fn page(modifier: Modifier, fill: Color, scroll: ScrollState, gap: f32, content:
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(gap)),
         content,
     );
+}
+
+/// Text of an article, a page or an answer. Its code cards run or open in the editor.
+fn document(source: String, shared: &Shared) {
+    let (run, open) = (Rc::clone(shared), Rc::clone(shared));
+    let actions = CodeActions {
+        run: Rc::new(move |snippet: &Snippet| {
+            let action = UiAction::RunCodeSnippet { code: snippet.code.clone(), is_asm: snippet.is_asm };
+            act(&run, action)();
+        }),
+        open: Rc::new(move |snippet: &Snippet| {
+            let name = format!("snippet.{}", snippet.ending);
+            let action = UiAction::OpenSnippetInEditor { name, code: snippet.code.clone(), is_asm: snippet.is_asm };
+            act(&open, action)();
+        }),
+    };
+    Document(source, size::BODY + 1.0, actions);
 }
 
 /// Offline archives in the sidebar, with a search and a reader.
@@ -88,7 +105,7 @@ pub fn KiwixView(state: KiwixUiState, typing: bool, has_model: bool, scroll: Scr
         }
         page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, space::XS, move || {
             if reading {
-                MarkdownView(st.article_text.clone(), palette().accent, size::BODY + 1.0, Rc::clone(&sh));
+                document(st.article_text.clone(), &sh);
             } else if st.hits.is_empty() {
                 let help = "Choose an archive, type some words and press Return.";
                 EmptyState(Symbol::Search, "Offline Library".into(), help.into(), || {});
@@ -197,7 +214,7 @@ pub fn WebView(state: WebUiState, typing: bool, has_model: bool, scroll: ScrollS
         }
         page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, space::XS, move || {
             if reading {
-                MarkdownView(st.page_text.clone(), palette().accent, size::BODY + 1.0, Rc::clone(&sh));
+                document(st.page_text.clone(), &sh);
             } else if st.results.is_empty() {
                 let help = "TLS 1.3 checks each server against the root certificates of Mozilla.";
                 EmptyState(Symbol::Globe, "Web Search".into(), help.into(), || {});
@@ -239,7 +256,7 @@ pub fn TerminalView(state: TerminalUiState, typing: bool, scroll: ScrollState, s
             let p = palette();
             for line in &st.lines {
                 let ink = [p.label, p.blue, p.green, p.red].get(usize::from(line.kind)).copied().unwrap_or(p.label);
-                Text(line.text.clone(), Modifier::empty(), text(ink, size::BODY));
+                Text(line.text.clone(), Modifier::empty(), code(ink, size::BODY));
             }
         });
         Separator(0.0);
@@ -328,7 +345,7 @@ pub fn EditorView(
                     Text(status.clone(), Modifier::empty(), text(p.label_secondary, size::SMALL));
                 });
                 let ink = if st.output_ok { p.label } else { p.red };
-                Text(st.output.clone(), Modifier::empty(), text(ink, size::CAPTION));
+                Text(st.output.clone(), Modifier::empty(), code(ink, size::CAPTION));
             },
         );
     });
@@ -362,7 +379,7 @@ fn code_line(state: &Rc<EditorUiState>, index: usize, caret: bool, shared: &Shar
         (false, true) => String::from(" "),
         (false, false) => line.clone(),
     };
-    let ink = code_line_color(line, state.is_asm);
+    let ink = code_color(line, state.is_asm);
     let select = edit(shared, move |s| {
         s.editor.cursor_line = index;
         s.desktop.active_input = InputTarget::EditorBody;
@@ -379,8 +396,8 @@ fn code_line(state: &Rc<EditorUiState>, index: usize, caret: bool, shared: &Shar
             let shown = shown.clone();
             Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
                 let number = if here { p.label } else { p.label_tertiary };
-                Text(format!("{}", index + 1), Modifier::empty().width(34.0), text(number, size::CAPTION));
-                Text(shown.clone(), Modifier::empty(), text(ink, size::BODY));
+                Text(format!("{}", index + 1), Modifier::empty().width(34.0), code(number, size::CAPTION));
+                Text(shown.clone(), Modifier::empty(), code(ink, size::BODY));
             });
         },
     );
@@ -503,7 +520,7 @@ fn bubble(message: &ChatMessage, shared: &Shared) {
                     if mine {
                         Text(body.clone(), Modifier::empty(), text(p.on_accent, size::BODY + 1.0));
                     } else {
-                        MarkdownView(body.clone(), p.accent, size::BODY + 1.0, Rc::clone(&sh));
+                        document(body.clone(), &sh);
                     }
                     if !meta.is_empty() {
                         let ink = if mine { p.on_accent } else { p.label_secondary };
@@ -706,4 +723,155 @@ fn PageRow(title: &'static str, trailing: impl Fn() + 'static) {
             trailing();
         },
     );
+}
+
+/// A Linux session that runs in the background.
+#[derive(Clone)]
+pub struct Session {
+    /// Position of its container in the catalog.
+    pub index: usize,
+    pub surface: u64,
+    /// Its home stays on the disk.
+    pub saved: bool,
+    /// Session that this window showed before.
+    pub from: u64,
+}
+
+/// A container of the catalog.
+#[derive(Clone)]
+pub struct Container {
+    pub index: usize,
+    pub name: String,
+    pub key: String,
+    pub at_start: bool,
+    /// It has a home on a disk.
+    pub saved: bool,
+    pub prefer_temporary: bool,
+    /// A running session writes to its home.
+    pub home_taken: bool,
+}
+
+/// What the Containers window shows while no container is in front.
+#[derive(Clone)]
+pub struct ContainersState {
+    pub busy: bool,
+    /// Another session can start.
+    pub free: bool,
+    /// Names of the whole catalog.
+    pub names: Vec<String>,
+    pub sessions: Vec<Session>,
+    pub containers: Vec<Container>,
+}
+
+/// Linux containers: the running sessions and the catalog.
+#[composable(no_skip)]
+pub fn ContainersView(state: ContainersState, scroll: ScrollState, shared: Shared) {
+    let state = Rc::new(state);
+    page(Modifier::empty().fill_max_size(), palette().window, scroll, space::XS, move || {
+        if state.busy {
+            let help = "The application appears here. Close the window to cancel the start.";
+            EmptyState(Symbol::Box, "Starting Linux".into(), help.into(), || {});
+            return;
+        }
+        let sh = Rc::clone(&shared);
+        PageTitle("Containers".into(), move || {
+            let manage = act(&sh, UiAction::OpenContainerEditor(None));
+            PushButton("guest:manage".into(), "Manage & Add Containers".into(), ButtonKind::Normal, true, manage);
+        });
+        let failed = crate::svm_uefi::last_error();
+        if !failed.is_empty() {
+            Note(format!("Windows and UEFI: {failed}"), palette().orange);
+        }
+        if state.names.is_empty() {
+            let sh = Rc::clone(&shared);
+            let help = "Manage & Add Containers takes an image from /cranos. The sketch pad needs no image.";
+            EmptyState(Symbol::Box, "No Containers".into(), help.into(), move || {
+                let sketch = act(&sh, UiAction::StartGuest(None, true));
+                PushButton("guest:sketch".into(), "Start Linux".into(), ButtonKind::Primary, true, sketch);
+            });
+            return;
+        }
+        if !state.sessions.is_empty() {
+            sessions(&state, &shared);
+        }
+        if !state.free {
+            Note("Close a container before you start another one.".into(), palette().label_secondary);
+        }
+        if !state.containers.is_empty() {
+            catalog(&state, &shared);
+            Note(
+                "A saved container keeps its home after the close. A temporary one starts with an empty home.".into(),
+                palette().label_secondary,
+            );
+        }
+    });
+}
+
+fn sessions(state: &Rc<ContainersState>, shared: &Shared) {
+    SectionTitle("Running".into());
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+    Group(move || {
+        for (row, session) in st.sessions.iter().enumerate() {
+            if row > 0 {
+                Separator(0.0);
+            }
+            let name = st.names.get(session.index).map_or("Linux", String::as_str);
+            let kind = if session.saved { "Saved" } else { "Temporary" };
+            let (sh, session) = (Rc::clone(&sh), session.clone());
+            GroupRow(name.into(), format!("{kind}, session {}", session.surface), move || {
+                let resume = act(&sh, UiAction::SelectGuest(session.from, session.surface));
+                let tag = format!("guest:resume:{}", session.surface);
+                PushButton(tag, "Show".into(), ButtonKind::Primary, true, resume);
+            });
+        }
+    });
+}
+
+fn catalog(state: &Rc<ContainersState>, shared: &Shared) {
+    SectionTitle("Available".into());
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+    Group(move || {
+        for (row, container) in st.containers.iter().enumerate() {
+            if row > 0 {
+                Separator(0.0);
+            }
+            let (c, sh) = (container.clone(), Rc::clone(&sh));
+            let detail = match (c.home_taken, c.saved) {
+                (true, _) => "A running session uses the saved home",
+                (false, true) => "Saved home",
+                (false, false) => "Temporary",
+            };
+            GroupRow(c.name.clone(), detail.into(), move || {
+                let (key, enabled) = (c.key.clone(), !c.at_start);
+                let at_start = crate::system_config::ConfigChange::SetBootOnStart {
+                    app: cranos_runtime::system_config::BootApp::Container(key),
+                    enabled,
+                };
+                Text("Boot on start", Modifier::empty(), text(palette().label_secondary, size::CAPTION));
+                let toggle = act(&sh, UiAction::UpdateConfig(at_start));
+                Switch(format!("guest:boot:{}", c.index), format!("Start {} with CranOS", c.name), c.at_start, toggle);
+                let configure = act(&sh, UiAction::OpenContainerEditor(Some(c.index)));
+                PushButton(format!("guest:configure:{}", c.index), "Configure".into(), ButtonKind::Normal, true, configure);
+                let start = |temporary: bool, main: bool| {
+                    let kind = if temporary { "temporary" } else { "saved" };
+                    let label = match (main, temporary) {
+                        (true, _) => "Open",
+                        (false, true) => "Open Temporary",
+                        (false, false) => "Open Saved",
+                    };
+                    let look = if main { ButtonKind::Primary } else { ButtonKind::Normal };
+                    let open = act(&sh, UiAction::StartGuest(Some(c.index), temporary));
+                    PushButton(format!("guest:{kind}:{}", c.index), label.into(), look, true, open);
+                };
+                match (c.home_taken, c.saved) {
+                    (true, _) => start(true, false),
+                    (false, true) => {
+                        start(!c.prefer_temporary, false);
+                        start(c.prefer_temporary, true);
+                    }
+                    (false, false) => start(true, true),
+                }
+            });
+        }
+    });
 }

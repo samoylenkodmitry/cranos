@@ -29,7 +29,6 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
-mod desktop_md;
 mod elf_loader;
 mod elf_store;
 pub mod embedded_apps;
@@ -2301,6 +2300,7 @@ fn kernel_main(
     let ui_fonts = [
         cranos_shell::FONTS[0],
         cranos_shell::FONTS[1],
+        cranos_shell::FONTS[2],
         cranpose_render_common::text_fonts::DEFAULT_FONT_BYTES,
     ];
     let mut ui = CranposeHost::new(

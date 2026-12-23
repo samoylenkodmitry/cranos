@@ -904,42 +904,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 WindowFrame(
                                     id, rect, subtitle, is_foc, floating, is_max, s_win,
                                     move || {
-                                        let controls = Rc::clone(&controls);
-                                        let select = Rc::clone(&controls);
-                                        let toggle_boot = Rc::clone(&controls);
-                                        let configure = Rc::clone(&controls);
-                                        crate::live_window::GuestView(
-                                            rev.get(),
-                                            sc,
-                                            move |entry, temporary| {
-                                                controls
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::StartGuest(entry, temporary));
-                                            },
-                                            move |from, to| {
-                                                select
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SelectGuest(from, to));
-                                            },
-                                            move |key, enabled| {
-                                                toggle_boot.borrow_mut().actions.push(
-                                                    UiAction::UpdateConfig(
-                                                        crate::system_config::ConfigChange::SetBootOnStart {
-                                                            app: cranos_runtime::system_config::BootApp::Container(key),
-                                                            enabled,
-                                                        },
-                                                    ),
-                                                );
-                                            },
-                                            move |idx| {
-                                                configure
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::OpenContainerEditor(idx));
-                                            },
-                                        );
+                                        crate::live_window::GuestView(rev.get(), sc, Rc::clone(&controls));
                                     },
                                 );
                             }
@@ -1187,8 +1152,6 @@ pub fn CranosApp(handle: UiHandle) {
                                 );
                             }
                             AppId::ComposeApp => {
-                                let (ar, ag, ab) = id.accent_rgb();
-                                let win_accent = Color::from_rgb_u8(ar, ag, ab);
                                 WindowFrame(
                                     id,
                                     rect,
@@ -1198,7 +1161,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        crate::compose_rt::ComposeAppsView(win_accent, rev.get());
+                                        crate::compose_rt::ComposeAppsView(rev.get());
                                     },
                                 );
                             }

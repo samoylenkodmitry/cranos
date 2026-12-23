@@ -127,39 +127,6 @@ impl AppId {
         }
     }
 
-    /// Short name that the launcher finds as well.
-    pub const fn shell_label(self) -> &'static str {
-        match self {
-            Self::Chat => "AI Chat",
-            Self::Kiwix => "Kiwix",
-            Self::Files => "Files",
-            Self::Editor => "Code",
-            Self::Web => "Web",
-            Self::Models => "Models",
-            Self::Triage => "System",
-            Self::Terminal => "Terminal",
-            Self::ComposeApp => "Scripts",
-            Self::Guest => "Containers",
-            Self::CranVr => "CranVR",
-        }
-    }
-
-    pub const fn badge(self) -> &'static str {
-        match self {
-            Self::Chat => "AI",
-            Self::Kiwix => "KW",
-            Self::Files => "FS",
-            Self::Editor => "ED",
-            Self::Web => "WB",
-            Self::Models => "MD",
-            Self::Triage => "HW",
-            Self::Terminal => ">_",
-            Self::ComposeApp => "CP",
-            Self::Guest => "VM",
-            Self::CranVr => "VR",
-        }
-    }
-
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Chat => "Local LLM assistant with tool calling",
@@ -173,22 +140,6 @@ impl AppId {
             Self::Guest => "Interactive Linux and remote windows",
             Self::ComposeApp => "Live Jetpack-Compose-style Cranpose apps",
             Self::CranVr => "Quest 3 streaming, OpenXR Direct, floor & captures",
-        }
-    }
-
-    pub const fn accent_rgb(self) -> (u8, u8, u8) {
-        match self {
-            Self::Chat => (56, 189, 248),     // sky cyan
-            Self::Kiwix => (52, 211, 153),    // emerald
-            Self::Files => (251, 191, 36),    // amber
-            Self::Editor => (244, 114, 182),  // coral pink
-            Self::Web => (129, 140, 248),     // indigo
-            Self::Models => (192, 132, 252),  // violet
-            Self::Triage => (251, 113, 133),  // rose
-            Self::Terminal => (45, 212, 191), // teal
-            Self::Guest => (88, 208, 181),
-            Self::ComposeApp => (96, 165, 250), // bright azure
-            Self::CranVr => (56, 189, 248),     // VR cyan
         }
     }
 

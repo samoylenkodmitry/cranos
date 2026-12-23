@@ -5,7 +5,7 @@ use std::boxed::Box;
 use std::sync::RwLock;
 
 use cranpose::prelude::*;
-use cranpose::text::{FontWeight, SpanStyle, TextUnit};
+use cranpose::text::{FontFamily, FontWeight, SpanStyle, TextUnit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -285,6 +285,13 @@ pub fn text(color: Color, size: f32) -> TextStyle {
 /// Semibold weight for titles and the name of the active app.
 pub fn strong(color: Color, size: f32) -> TextStyle {
     styled(color, size, FontWeight::SEMI_BOLD)
+}
+
+/// Fixed pitch for code and for the terminal.
+pub fn code(color: Color, size: f32) -> TextStyle {
+    let mut style = styled(color, size, FontWeight::NORMAL);
+    style.span_style.font_family = Some(FontFamily::Named("JetBrains Mono NL".into()));
+    style
 }
 
 fn styled(color: Color, size: f32, weight: FontWeight) -> TextStyle {

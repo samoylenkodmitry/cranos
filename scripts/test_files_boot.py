@@ -84,6 +84,21 @@ def exercise(port, capture):
     wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not bring the list back")
     print("PASS A file opens with the keyboard and closes with Escape", flush=True)
 
+    # The menu of a row belongs to this row, and it opens at the pointer.
+    other = next(name for name in names() if name != "NOTE.TXT")
+    d.press(tag=f"files:item:{other}")
+    wait(lambda: shown()[f"files:item:{other}"]["selected"], "a click selects no row")
+    point = d.center(d.control(tag="files:item:NOTE.TXT", clickable=True))
+    d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1], button=1))
+    wait(lambda: "files:menu:open" in shown(), "the menu has no Open")
+    row = shown()["files:menu:open"]
+    assert abs(row["x"] - point[0]) < 40 and 0 <= row["y"] - point[1] < 40, (point, row)
+    d.press(tag="files:menu:open")
+    wait(lambda: "files:list" in shown() and any("walrus" in c["label"] for c in d.controls()), "Open shows another file")
+    key("Escape")
+    wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not bring the list back")
+    print("PASS The menu of a row opens at the pointer and opens the file of this row", flush=True)
+
     # The app for a kind of file is a choice of the user, and the standard app returns.
     def default():
         return d.get("/intents?path=" + quote(path, safe=""))["default"]

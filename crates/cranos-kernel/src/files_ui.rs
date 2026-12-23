@@ -342,8 +342,10 @@ impl FilesUiState {
 
     /// Action that opens the selected row.
     pub fn open_selected(&self) -> Option<UiAction> {
-        let entry = self.visible().find(|e| self.path_of(e) == self.selected_path)?;
-        Some(open_action(self.selected_path.clone(), entry.is_dir))
+        // The preview and its path follow the selection one step later.
+        let one = self.selection.names().len() == 1;
+        let entry = self.visible().find(|e| if one { self.selection.has(&e.name) } else { self.path_of(e) == self.selected_path })?;
+        Some(open_action(self.path_of(entry), entry.is_dir))
     }
 
     /// True when this click is the second one on the row.

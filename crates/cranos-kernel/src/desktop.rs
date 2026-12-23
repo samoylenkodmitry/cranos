@@ -128,39 +128,6 @@ impl AppId {
         }
     }
 
-    /// Short name that the launcher finds as well.
-    pub const fn shell_label(self) -> &'static str {
-        match self {
-            Self::Chat => "AI Chat",
-            Self::Kiwix => "Kiwix",
-            Self::Files => "Files",
-            Self::Editor => "Code",
-            Self::Web => "Web",
-            Self::Models => "Models",
-            Self::Triage => "System",
-            Self::Terminal => "Terminal",
-            Self::ComposeApp => "Scripts",
-            Self::Guest => "Containers",
-            Self::CranVr => "CranVR",
-        }
-    }
-
-    pub const fn badge(self) -> &'static str {
-        match self {
-            Self::Chat => "AI",
-            Self::Kiwix => "KW",
-            Self::Files => "FS",
-            Self::Editor => "ED",
-            Self::Web => "WB",
-            Self::Models => "MD",
-            Self::Triage => "HW",
-            Self::Terminal => ">_",
-            Self::ComposeApp => "CP",
-            Self::Guest => "VM",
-            Self::CranVr => "VR",
-        }
-    }
-
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Chat => "Local LLM assistant with tool calling",

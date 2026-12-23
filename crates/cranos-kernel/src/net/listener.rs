@@ -37,6 +37,7 @@ pub(super) enum ApiConnState {
 }
 
 pub(super) struct ApiConn {
+    pub(super) generation: u64,
     pub(super) build: Option<crate::tools::BuildReceipt>,
     pub(super) kind: ConnKind,
     pub(super) state: ApiConnState,
@@ -60,6 +61,7 @@ pub(super) struct ApiConn {
 impl ApiConn {
     pub(super) fn new() -> Self {
         Self {
+            generation: 1,
             build: None,
             kind: ConnKind::Http,
             state: ApiConnState::Free,
@@ -85,6 +87,7 @@ impl ApiConn {
     }
 
     pub(super) fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
         self.build = None;
         self.state = ApiConnState::Free;
         self.tuple = TcpTuple::default();
@@ -312,7 +315,9 @@ impl NetStack {
             } else {
                 ConnKind::Http
             };
+            let next_generation = self.api_conns[idx].generation.wrapping_add(1).max(1);
             self.api_conns[idx] = ApiConn {
+                generation: next_generation,
                 build: None,
                 kind,
                 state: ApiConnState::SynRecvd,

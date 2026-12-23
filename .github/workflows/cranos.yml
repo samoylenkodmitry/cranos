@@ -383,6 +383,7 @@ jobs:
           name: user-apps
           path: dist
       - name: Install QEMU and firmware
+        id: qemu
         run: |
           bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf e2fsprogs
       - name: Verify task windows, inference and process recovery
@@ -436,5 +437,8 @@ jobs:
             --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
           python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
       - name: Run the boot tests that need KVM
-        if: contains(fromJSON('["devices", "programs", "toolchain"]'), matrix.suite)
+        # Keep the audio checks independent of the earlier workers tests.
+        if: >-
+          ${{ !cancelled() && steps.qemu.outcome == 'success' &&
+              contains(fromJSON('["devices", "programs", "toolchain", "workers"]'), matrix.suite) }}
         run: bash .github/scripts/kvm-boot-tests.sh ${{ matrix.suite }}

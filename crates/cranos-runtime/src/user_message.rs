@@ -1,0 +1,350 @@
+//! Plain-language user-facing notices for desktop toasts and status lines.
+//!
+//! Kernel logs (`kprintln!`) and machine IPC replies (`session=...`, `error: ...`) retain full
+//! technical diagnostics; this module translates raw subsystem errors into concise, single-line
+//! messages that name the affected application, explain how to recover, and fit within
+//! `live_window::Lease::failed`'s [`MAX_TOAST_CHARS`] budget without truncating mid-word.
+//!
+//! Unknown raw errors fail closed to a neutral notice so internal volume names, device paths,
+//! HTTP routes, and VM details never leak into user-facing desktop banners.
+
+use alloc::format;
+use alloc::string::String;
+
+/// Maximum character count kept by `live_window::Lease::failed` for desktop closed notices.
+pub const MAX_TOAST_CHARS: usize = 115;
+
+const MAX_LABEL_CHARS: usize = 28;
+const MAX_FILE_CHARS: usize = 36;
+
+/// Formats a plain-language launch or runtime failure notice for `app_label` from a raw internal
+/// `reason` string (which may begin with `"error: "` and contain multiple lines or internal paths).
+///
+/// Guarantees:
+/// - Single line (no `\n` or `\r`), at most [`MAX_TOAST_CHARS`] characters.
+/// - Names `app_label` (falling back to `"The program"` if empty).
+/// - Explains how to recover without echoing arbitrary raw internal strings, paths, or VM jargon.
+pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
+    let name = sanitize_short(app_label, MAX_LABEL_CHARS, "The program");
+    let stripped = strip_error_prefix(raw_reason);
+    let lower = stripped.to_ascii_lowercase();
+    let exit_code = parse_exit_status(&lower);
+
+    let msg = if is_windows_already_running(&lower) {
+        format!("{name} cannot start: Windows 11 is already running. Close it first.")
+    } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
+        format!("{name} cannot start: Windows 11 is not set up yet. Import Windows in Settings.")
+    } else if lower.contains("desktop-only") || lower.contains("agent mode is disabled") {
+        format!("{name} cannot open in desktop-only Windows mode. Restart Windows in Apps.")
+    } else if lower.contains("no windows 11 vm is currently running") {
+        format!("{name} could not open: Windows 11 is not running. Start it again.")
+    } else if lower.contains("exe_path must not be empty") {
+        format!("{name} has no program path configured. Check its settings in Apps.")
+    } else if is_missing_windows_disk(&lower) {
+        format!("{name} cannot start: no Windows drive or image was found. Check Storage in Settings.")
+    } else if is_invalid_windows_firmware(&lower) {
+        format!("{name} cannot start: Windows firmware (OVMF.fd) is invalid. Replace it.")
+    } else if lower.contains("ovmf") || lower.contains("uefi firmware") {
+        format!("{name} cannot start: Windows firmware is missing. Add OVMF.fd to the cranos folder.")
+    } else if is_image_open_error(&lower) {
+        format!("{name} could not open its program image. Check the drive or Storage in Settings.")
+    } else if is_confirmed_missing_app_image(&lower) {
+        format!("{name} cannot start: its program image is missing. Reinstall it in App Installer.")
+    } else if is_missing_boot_assets(&lower) {
+        format!("{name} cannot start: Linux boot files are missing. Reinstall CranOS boot files.")
+    } else if is_storage_busy(&lower) {
+        format!("{name} could not open its saved files: the drive is busy. Close other apps or retry.")
+    } else if is_storage_unavailable(&lower) {
+        format!("{name} could not open its saved files. Check storage in Settings or start temporarily.")
+    } else if is_slots_busy(&lower) {
+        format!("{name} cannot start: too many programs are open. Close another program and retry.")
+    } else if lower.contains("startup budget") || lower.contains("without a frame") {
+        format!("{name} took too long to open and was stopped. Try opening it again.")
+    } else if exit_code == Some(14) || lower.contains("before a frame") {
+        format!("{name} closed before its window opened. Reinstall it in App Installer or check Settings.")
+    } else if exit_code == Some(13)
+        || lower.contains("wl_headless ended")
+        || lower.contains("x11 ended")
+    {
+        format!("{name} stopped because its display closed unexpectedly. Try opening it again.")
+    } else if exit_code.is_some() {
+        format!("{name} closed unexpectedly. Try opening it again.")
+    } else if is_gpu_failure(&lower) {
+        format!("{name} could not use graphics acceleration. Switch to software graphics or restart.")
+    } else if is_network_failure(&lower) {
+        format!("{name} cannot start: network access is unavailable. Check Network in Settings.")
+    } else if is_audio_failure(&lower) {
+        format!("{name} cannot start: sound output is unavailable. Check Sound in Settings.")
+    } else if is_virtualization_failure(&lower) {
+        format!("{name} cannot run: hardware virtualization is unavailable. Enable it in BIOS.")
+    } else if is_memory_failure(&lower) {
+        format!("{name} cannot start: memory is low. Close another program and try again.")
+    } else if lower.contains("handoff limit")
+        || lower.contains("handoff cap")
+        || lower.contains("too large")
+    {
+        format!("{name} cannot open that file: it is too large for this image. Update the app image.")
+    } else if lower.contains("grants disabled")
+        || lower.contains("permission denied")
+        || lower.contains("not allowed")
+    {
+        format!("{name} is not allowed to open that file. Check its Files access in Settings.")
+    } else if lower.contains("unknown linux application")
+        || lower.contains("unknown application")
+        || lower.contains("unknown native app")
+        || lower.contains("not installed")
+    {
+        format!("{name} is not installed. Install it in App Installer or refresh Apps.")
+    } else {
+        format!("{name} could not start. Check its files and settings, or try opening it again.")
+    };
+
+    cap_single_line(&msg, MAX_TOAST_CHARS)
+}
+
+/// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
+pub fn windows_vm_failure(raw_reason: &str) -> String {
+    app_launch_failure("Windows 11", raw_reason)
+}
+
+/// Formats a plain-language toast when renewing the network address fails.
+pub fn network_refresh_failure(raw_reason: &str) -> String {
+    let lower = raw_reason.to_ascii_lowercase();
+    let msg = if lower.contains("air-gap") || lower.contains("airgap") {
+        String::from("Network refresh is disabled while Air-Gap mode is on.")
+    } else if lower.contains("no link") || lower.contains("disconnected") || lower.contains("down") {
+        String::from("Could not renew the network address: no cable or Wi-Fi connection.")
+    } else {
+        String::from("Could not renew the network address. Check Network in Settings.")
+    };
+    cap_single_line(&msg, MAX_TOAST_CHARS)
+}
+
+/// Plain-language toast when local GPU activation is blocked by a running graphics app.
+pub fn gpu_busy_notice() -> String {
+    String::from("The graphics card is in use by a running program. Close it to use the GPU here.")
+}
+
+/// Formats a plain-language Files status line after opening a document in an application.
+///
+/// Hides internal transport details (`session=...`, `live grant`, `/tmp/...`) while explicitly
+/// informing the user when an older program image received a copy so edits will not change the
+/// original file.
+pub fn file_open_status(
+    app_label: &str,
+    file_name: &str,
+    live: bool,
+    already_running: bool,
+) -> String {
+    let app = sanitize_short(app_label, MAX_LABEL_CHARS, "the program");
+    let file = sanitize_short(file_name, MAX_FILE_CHARS, "file");
+    let msg = match (live, already_running) {
+        (true, true) => format!("Opened {file} in {app}"),
+        (true, false) => format!("Opening {file} in {app}"),
+        (false, true) => format!("Opened a copy of {file} in {app}; edits only change the copy"),
+        (false, false) => format!("Opening a copy of {file} in {app}; edits only change the copy"),
+    };
+    cap_single_line(&msg, MAX_TOAST_CHARS)
+}
+
+fn strip_error_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("error:")
+            .or_else(|| s.strip_prefix("Error:"))
+            .or_else(|| s.strip_prefix("ERROR:"))
+        {
+            s = rest.trim_start();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn parse_exit_status(lower: &str) -> Option<u32> {
+    const NEEDLE: &str = "exited with status ";
+    let mut rest = lower;
+    while let Some(idx) = rest.find(NEEDLE) {
+        let after = &rest[idx + NEEDLE.len()..];
+        let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0
+            && let Ok(code) = after[..digits_len].parse::<u32>()
+        {
+            return Some(code);
+        }
+        rest = after;
+    }
+    None
+}
+
+fn sanitize_short(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let cleaned = cap_single_line(raw, max_chars);
+    if cleaned.is_empty() {
+        String::from(fallback)
+    } else {
+        cleaned
+    }
+}
+
+fn cap_single_line(s: &str, max_chars: usize) -> String {
+    let mut flat = String::with_capacity(s.len().min(max_chars));
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                flat.push(' ');
+                prev_space = true;
+            }
+        } else {
+            flat.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= max_chars {
+        return String::from(trimmed);
+    }
+    let budget = max_chars.saturating_sub(3);
+    let prefix: String = trimmed.chars().take(budget).collect();
+    let cut = prefix
+        .rfind(' ')
+        .filter(|&idx| idx >= budget / 2)
+        .unwrap_or(prefix.len());
+    let mut out = String::from(prefix[..cut].trim_end());
+    out.push_str("...");
+    out
+}
+
+fn is_windows_already_running(lower: &str) -> bool {
+    (lower.contains("uefi") || lower.contains("windows"))
+        && (lower.contains("already running") || lower.contains("already open"))
+}
+
+fn is_missing_windows_disk(lower: &str) -> bool {
+    lower.contains("no nvme disks")
+        || lower.contains("windows image found")
+        || lower.contains("disk:auto")
+}
+
+fn is_invalid_windows_firmware(lower: &str) -> bool {
+    (lower.contains("ovmf") || lower.contains("uefi firmware"))
+        && (lower.contains("invalid")
+            || lower.contains("corrupt")
+            || lower.contains("aligned")
+            || lower.contains("truncated")
+            || lower.contains("firmware size"))
+}
+
+fn is_io_or_fs_error(lower: &str) -> bool {
+    lower.contains("i/o")
+        || lower.contains("io error")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("extent")
+        || lower.contains("inode")
+        || lower.contains("corrupt")
+        || lower.contains("not a regular file")
+        || lower.contains("not a directory")
+        || lower.contains("symlink")
+        || lower.contains("read failed")
+        || lower.contains("read status")
+        || lower.contains("stat failed")
+        || lower.contains("stat status")
+        || lower.contains("op_stat")
+        || lower.contains("storage-service")
+        || lower.contains("unmount")
+        || lower.contains("busy")
+        || lower.contains("eio")
+}
+
+fn is_image_open_error(lower: &str) -> bool {
+    lower.contains("container image unavailable")
+        || lower.contains("container image lookup unavailable")
+        || lower.contains("cannot open container image")
+        || lower.contains("no ext4 nvme volumes mounted")
+        || (lower.contains(".img")
+            && !lower.contains("legacy .img")
+            && is_io_or_fs_error(lower))
+}
+
+fn is_confirmed_missing_app_image(lower: &str) -> bool {
+    lower.contains("container image not found")
+        || lower.contains("image not found")
+        || (lower.contains(".img")
+            && (lower.contains("not found")
+                || lower.contains("notfound")
+                || lower.contains("no such file")
+                || lower.contains("missing"))
+            && !is_io_or_fs_error(lower))
+}
+
+fn is_missing_boot_assets(lower: &str) -> bool {
+    lower.contains("vmlinuz")
+        || lower.contains("cranosbl.cpo")
+        || lower.contains("bzimage")
+        || (lower.contains("fat32 read") && !lower.contains("storage.cpo"))
+}
+
+fn is_storage_busy(lower: &str) -> bool {
+    (lower.contains("not mounted read-write")
+        || lower.contains("storage-service")
+        || lower.contains("home"))
+        && (lower.contains("busy")
+            || lower.contains("already open")
+            || lower.contains("in use")
+            || lower.contains("legacy .img"))
+}
+
+fn is_storage_unavailable(lower: &str) -> bool {
+    lower.contains("not mounted read-write")
+        || lower.contains("storage-service")
+        || lower.contains("storage.cpo")
+        || lower.contains("native home directory")
+        || lower.contains("home volume")
+        || lower.contains("home write failed")
+}
+
+fn is_slots_busy(lower: &str) -> bool {
+    lower.contains("application slots")
+        || lower.contains("smp pool slots")
+        || lower.contains("control page slots")
+        || (lower.contains("already running") && lower.contains("slot"))
+}
+
+fn is_gpu_failure(lower: &str) -> bool {
+    lower.contains("gpu")
+        || lower.contains("venus")
+        || lower.contains("amd-vi")
+        || lower.contains("iommu")
+        || lower.contains("nvenc")
+        || lower.contains("directgpu")
+}
+
+fn is_network_failure(lower: &str) -> bool {
+    lower.contains("air-gap")
+        || lower.contains("airgap")
+        || lower.contains("network")
+        || lower.contains("dhcp")
+}
+
+fn is_audio_failure(lower: &str) -> bool {
+    lower.contains("audio") || lower.contains("sound") || lower.contains("hda")
+}
+
+fn is_virtualization_failure(lower: &str) -> bool {
+    lower.contains("amd svm")
+        || lower.contains("svmdis")
+        || lower.contains("virtualization")
+        || lower.contains("preemption timer")
+        || lower.contains("lapic")
+}
+
+fn is_memory_failure(lower: &str) -> bool {
+    lower.contains("out of memory")
+        || lower.contains("out of disposable ram")
+        || lower.contains("insufficient contiguous arena")
+        || lower.contains("no physical arena")
+        || lower.contains("out of 2 mib frames")
+        || lower.contains("ram bounds")
+}

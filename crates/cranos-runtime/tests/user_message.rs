@@ -1,0 +1,316 @@
+use cranos_runtime::user_message::{
+    MAX_TOAST_CHARS, app_launch_failure, file_open_status, gpu_busy_notice,
+    network_refresh_failure, windows_vm_failure,
+};
+
+const FORBIDDEN_JARGON: &[&str] = &[
+    "vol0:",
+    "ntfs2:",
+    "ext4",
+    "fat32",
+    "bzImage",
+    "SVM",
+    "micro-VM",
+    "hypercall",
+    "session=",
+    "surface_id",
+    "app_id=",
+    "host_token",
+    "storage-service",
+    "gpu-service",
+    "LAPIC",
+    "AMD-Vi",
+    "IOMMU",
+    "VM_CR",
+    "CRANOSBL.CPO",
+    "STORAGE.CPO",
+    "live grant",
+    "POST /vm/",
+    "disk:auto",
+    "nvme",
+    "error:",
+    "0x",
+    "/mnt/",
+];
+
+fn assert_clean_toast(msg: &str) {
+    assert!(!msg.is_empty(), "notice must not be empty");
+    assert!(!msg.contains('\n') && !msg.contains('\r'), "must be single line: {msg:?}");
+    assert!(
+        msg.chars().count() <= MAX_TOAST_CHARS,
+        "exceeds Lease::failed 115-char budget ({} chars): {msg:?}",
+        msg.chars().count()
+    );
+    let lower = msg.to_ascii_lowercase();
+    for bad in FORBIDDEN_JARGON {
+        assert!(
+            !lower.contains(&bad.to_ascii_lowercase()),
+            "notice leaked technical jargon '{bad}': {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
+    let cases = [
+        (
+            "Missing Reader",
+            "container image not found: vol0:/cranos/missing_reader.img",
+            "Missing Reader",
+            "App Installer",
+        ),
+        (
+            "Firefox",
+            "error: ext4 open vol0:/cranos/firefox.img: NotFound",
+            "Firefox",
+            "App Installer",
+        ),
+        (
+            "Chrome",
+            "ext4 open vol0:/boot/vmlinuz-linux-lts: NotFound",
+            "Chrome",
+            "boot files",
+        ),
+        (
+            "Chrome",
+            "fat32 read /EFI/cranos/CRANOSBL.CPO: NotFound",
+            "Chrome",
+            "boot files",
+        ),
+        (
+            "Chrome",
+            "invalid Linux bzImage (missing HdrS signature at 0x202)",
+            "Chrome",
+            "boot files",
+        ),
+        (
+            "Mousepad",
+            "volume 'vol0' is not mounted read-write by storage-service (close legacy .img containers on vol0 or choose another volume)",
+            "Mousepad",
+            "busy",
+        ),
+        (
+            "Mousepad",
+            "native home directory '/ram/home' is not on a physical filesystem",
+            "Mousepad",
+            "Settings",
+        ),
+        (
+            "Galculator",
+            "error: all Linux application slots are in use",
+            "Galculator",
+            "Close another program",
+        ),
+        (
+            "Busy",
+            "Linux container 'Busy' used its startup budget of 45 s without a frame",
+            "Busy",
+            "too long",
+        ),
+        (
+            "Broken",
+            "Linux container 'Broken' exited with status 14: broken ended with status 137 before a frame",
+            "Broken",
+            "before its window opened",
+        ),
+        (
+            "Chrome",
+            "Linux container 'Chrome' exited with status 13: wl_headless ended with status 1",
+            "Chrome",
+            "display closed",
+        ),
+        (
+            "Chrome",
+            "AMD-Vi GPU domain is quarantined until reboot",
+            "Chrome",
+            "graphics",
+        ),
+        (
+            "Chrome",
+            "GPU-service micro-VM exited before handshake",
+            "Chrome",
+            "graphics",
+        ),
+        (
+            "Firefox",
+            "error: network blocked in air-gap mode",
+            "Firefox",
+            "Network",
+        ),
+        (
+            "Audacious",
+            "Audio output unavailable",
+            "Audacious",
+            "Sound",
+        ),
+        (
+            "Chrome",
+            "AMD SVM disabled in BIOS (VM_CR.SVMDIS=1)",
+            "Chrome",
+            "virtualization",
+        ),
+        (
+            "Chrome",
+            "Linux applications need the host preemption timer",
+            "Chrome",
+            "virtualization",
+        ),
+        (
+            "Chrome",
+            "64-bit guest image out of disposable RAM bounds",
+            "Chrome",
+            "memory",
+        ),
+        (
+            "Viewer",
+            "open file exceeds 64 MiB container handoff limit",
+            "Viewer",
+            "too large",
+        ),
+        (
+            "Viewer",
+            "container 'Viewer' has Files open grants disabled in policy",
+            "Viewer",
+            "Files access",
+        ),
+        (
+            "OldApp",
+            "error: unknown Linux application",
+            "OldApp",
+            "not installed",
+        ),
+        (
+            "Mystery",
+            "unexpected SVM exit 0x7f info1=0x0 RIP=0xffffffff81001234\nsecond line",
+            "Mystery",
+            "could not start",
+        ),
+    ];
+
+    for (label, raw, expect_name, expect_hint) in cases {
+        let msg = app_launch_failure(label, raw);
+        assert_clean_toast(&msg);
+        assert!(msg.contains(expect_name), "missing app name '{expect_name}' in {msg:?}");
+        assert!(
+            msg.to_ascii_lowercase().contains(&expect_hint.to_ascii_lowercase()),
+            "missing recovery hint '{expect_hint}' in {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn exit_codes_parse_exact_numbers_and_storage_errors_never_claim_missing() {
+    // 139 (SIGSEGV) and 143 (SIGTERM) must NOT prefix-match status 13 or 14.
+    let segv = app_launch_failure("Editor", "Linux container 'Editor' exited with status 139");
+    assert_clean_toast(&segv);
+    assert!(segv.contains("closed unexpectedly"), "{segv:?}");
+    assert!(!segv.contains("display closed"), "{segv:?}");
+
+    let term = app_launch_failure("Editor", "Linux container 'Editor' exited with status 143");
+    assert_clean_toast(&term);
+    assert!(term.contains("closed unexpectedly"), "{term:?}");
+    assert!(!term.contains("Reinstall"), "{term:?}");
+    assert!(!term.contains("before its window opened"), "{term:?}");
+
+    // Ext4 I/O / corruption and storage-service failures must NOT claim the image is missing.
+    let storage_cases = [
+        "cannot open container image vol0:/cranos/firefox.img: bad ext4 extent header",
+        "ext4 open vol0:/cranos/firefox.img: I/O error",
+        "container image unavailable for vol0:/cranos/firefox.img: storage-service OP_STAT on '/ntfs2/cranos/images/firefox.img' failed (-110)",
+        "container image lookup unavailable for vol0:/cranos/firefox.img: no ext4 NVMe volumes mounted; storage-service exited before becoming ready",
+    ];
+    for raw in storage_cases {
+        let msg = app_launch_failure("Firefox", raw);
+        assert_clean_toast(&msg);
+        assert!(msg.contains("Firefox"), "{msg:?}");
+        assert!(msg.contains("could not open its program image"), "{msg:?}");
+        assert!(!msg.contains("missing"), "uncertain storage error must not claim missing: {msg:?}");
+        assert!(!msg.contains("Reinstall"), "uncertain storage error must not advise reinstall: {msg:?}");
+        assert!(!msg.contains("App Installer"), "{msg:?}");
+    }
+}
+
+#[test]
+fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
+    // Real svm_uefi.rs and win_agent_host.rs strings.
+    let running = windows_vm_failure(
+        "A UEFI / Windows VM is already running (POST /vm/uefi/stop first).",
+    );
+    assert_clean_toast(&running);
+    assert!(running.contains("already running"), "{running:?}");
+
+    let no_disk = windows_vm_failure("no NVMe disks or Windows image found for disk:auto");
+    assert_clean_toast(&no_disk);
+    assert!(no_disk.contains("no Windows drive or image"), "{no_disk:?}");
+
+    let bad_fw = windows_vm_failure(
+        "invalid OVMF firmware size 1234 B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
+    );
+    assert_clean_toast(&bad_fw);
+    assert!(bad_fw.contains("invalid"), "{bad_fw:?}");
+    assert!(!bad_fw.contains("missing"), "corrupt firmware must not say missing: {bad_fw:?}");
+
+    let missing_fw = app_launch_failure(
+        "Notepad",
+        "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
+    );
+    assert_clean_toast(&missing_fw);
+    assert!(missing_fw.contains("Notepad"));
+    assert!(missing_fw.contains("OVMF.fd"));
+    assert!(missing_fw.contains("missing"));
+
+    let unprovisioned = app_launch_failure(
+        "Notepad",
+        "Windows 11 managed image (vol0:/cranos/win11.img) is not provisioned. Import Windows into vol0:/cranos/win11.img.",
+    );
+    assert_clean_toast(&unprovisioned);
+    assert!(unprovisioned.contains("not set up"), "{unprovisioned:?}");
+
+    let win_exit = windows_vm_failure("unexpected SVM exit 0x400 info1=0x1 info2=0x2 RIP=0x1000");
+    assert_clean_toast(&win_exit);
+    assert!(win_exit.contains("Windows 11"));
+
+    // Arbitrary unknown raw strings (including arbitrary volume numbers like ntfs2:) fail closed.
+    let unknown_vol = app_launch_failure("Reader", "ntfs2:/games/archive.img");
+    assert_clean_toast(&unknown_vol);
+    assert!(unknown_vol.contains("Reader"));
+    assert!(unknown_vol.contains("could not start"));
+    assert!(!unknown_vol.contains("archive.img"), "{unknown_vol:?}");
+
+    let dhcp = network_refresh_failure("DHCP timeout on r8169");
+    assert_clean_toast(&dhcp);
+    assert!(!dhcp.contains("DHCP"));
+
+    let airgap = network_refresh_failure("air-gap mode enabled");
+    assert_clean_toast(&airgap);
+    assert!(airgap.contains("Air-Gap"));
+
+    let gpu = gpu_busy_notice();
+    assert_clean_toast(&gpu);
+
+    // Very long app label still stays inside 115 chars with zero newlines.
+    let long_label = "A Very Long Application Display Name That Exceeds Normal Width\nExtra";
+    let capped = app_launch_failure(long_label, "container image not found: vol0:/cranos/x.img");
+    assert_clean_toast(&capped);
+}
+
+#[test]
+fn file_open_status_hides_transport_and_distinguishes_live_file_from_copy() {
+    let live_cold = file_open_status("Mousepad", "notes.txt", true, false);
+    assert_clean_toast(&live_cold);
+    assert_eq!(live_cold, "Opening notes.txt in Mousepad");
+
+    let live_running = file_open_status("Mousepad", "notes.txt", true, true);
+    assert_clean_toast(&live_running);
+    assert_eq!(live_running, "Opened notes.txt in Mousepad");
+
+    let copy_cold = file_open_status("Legacy Editor", "notes.txt", false, false);
+    assert_clean_toast(&copy_cold);
+    assert!(copy_cold.contains("copy"));
+    assert!(copy_cold.contains("edits only change the copy"));
+
+    let copy_running = file_open_status("Legacy Editor", "notes.txt", false, true);
+    assert_clean_toast(&copy_running);
+    assert!(copy_running.contains("copy"));
+    assert!(copy_running.contains("edits only change the copy"));
+}

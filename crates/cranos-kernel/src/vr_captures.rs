@@ -26,7 +26,7 @@ use cranvr_proto::identity::{Identity, KEY_LEN, from_hex, to_hex};
 use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureEvent};
 use cranvr_proto::wire::Codec;
 
-use crate::{cpu, fat32, fb, kprintln, power};
+use crate::{cpu, fat32, fb, kprintln};
 
 const IDENTITY_ESP_PATH: &str = "/esp/CRANVR.ID";
 const PAIRED_ESP_PATH: &str = "/esp/CRANVR.KEY";
@@ -168,11 +168,10 @@ fn store_lock() -> MutexGuard<'static, CaptureStoreState> {
 }
 
 fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
-    let rtc = power::rtc_utc();
-    if rtc.year >= 2020 && (1..=12).contains(&rtc.month) && (1..=31).contains(&rtc.day) {
+    if let Some(at) = crate::local_time::now().filter(|at| at.year >= 2020) {
         format!(
             "{prefix}-{:04}-{:02}-{:02}-{:02}{:02}{:02}-{seq:03}.{ext}",
-            rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second
+            at.year, at.month, at.day, at.hour, at.minute, at.second
         )
     } else {
         let secs = cpu::now_nanos() / 1_000_000_000;

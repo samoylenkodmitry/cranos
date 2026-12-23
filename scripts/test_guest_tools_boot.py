@@ -259,6 +259,7 @@ def first(boot, tools, image):
     lines, text = boot.report(0)
     assert "forked" not in text, text[-3000:]
     expect(lines[0], {name: tools.sum(name) for name in image})
+    assert lines[0]["link"] == "/mnt/cranos/bin/xdg-open", lines
     print(f"PASS a cold start took the tools of the EFI, first window after {boot.took:.2f} s", flush=True)
 
     d.post("/vm/warm_base", {"image": "desktop"})

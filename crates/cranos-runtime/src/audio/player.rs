@@ -11,6 +11,8 @@ use alloc::collections::VecDeque;
 const PACKET_FRAMES: usize = PACKET_BYTES / FRAME_BYTES;
 const PACKET_NS: u64 = PACKET_FRAMES as u64 * 1_000_000_000 / RATE as u64;
 const QUEUE_FRAMES: usize = CAPACITY / FRAME_BYTES;
+/// A device that stops the position for longer than this time is lost.
+pub const STALL_NS: u64 = 250_000_000;
 /// The clock runs through short gaps of a client with bursty output.
 const PARK_NS: u64 = 200_000_000;
 
@@ -41,6 +43,7 @@ pub enum Action {
     Keep,
     Start,
     Stop,
+    Lost,
 }
 
 /// Return the position of a running device in frames. A device that lost its
@@ -57,6 +60,8 @@ pub struct Player {
     cursor: Cursor,
     /// The time of the last step with a device position.
     polled_ns: u64,
+    /// The time of the last step with a new device position.
+    moved_ns: u64,
     /// The real time up to which a route without speakers consumed the queues.
     drained_ns: u64,
     idle_since: Option<u64>,
@@ -74,6 +79,7 @@ impl Player {
                 queued: 0,
             },
             polled_ns: 0,
+            moved_ns: 0,
             drained_ns: 0,
             idle_since: None,
             flush: false,
@@ -121,6 +127,11 @@ impl Player {
             }
             let old = self.cursor.position;
             let played = self.cursor.advance(position, size);
+            if played != 0 {
+                self.moved_ns = now;
+            } else if now.saturating_sub(self.moved_ns) >= STALL_NS {
+                return Action::Lost;
+            }
             if self.cursor.queued < GUARD {
                 // Restore the whole lead with one gap instead of many short ones.
                 self.mixer.starved();
@@ -143,6 +154,7 @@ impl Player {
             }
             buffer.fill([0; 2]);
             self.cursor = Cursor::default();
+            self.moved_ns = now;
         }
         self.polled_ns = now;
         if core::mem::take(&mut self.flush) {

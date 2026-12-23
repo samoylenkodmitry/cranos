@@ -2578,8 +2578,13 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         dispatch_button_event(srv, a, !!b, t);
         break;
     case 3: /* KEY */
-        if (srv->focused_surface != target)
+        if (srv->focused_surface != target) {
+            // Blur already released this window's keys. A late key-up must
+            // leave the new window's focus and pressed keys intact.
+            if (!b)
+                break;
             set_focused_surface(srv, target);
+        }
         dispatch_key_event(srv, a, !!b, t);
         break;
     case 4: { /* WHEEL */

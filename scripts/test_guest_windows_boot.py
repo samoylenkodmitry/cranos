@@ -165,6 +165,8 @@ def exercise(client, capture):
     d.post("/desktop", {"action": "power_menu"})
     above = d.center(d.control(tag="control:network", reachable=True))
     mouse("move", above)
+    time.sleep(0.5)
+    shows(gone, 2, 3, 2)
     mouse("up", above)
     shows(gone, 2, 3, 3)
     d.control(tag="control:network", reachable=True)

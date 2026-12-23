@@ -441,6 +441,8 @@ fn a_late_guest_alone_is_late_for_the_poll_and_for_its_own_packet() {
     for blocked in [false, true] {
         let mut m = playing(1);
         let packet = m.now - 5 * MS;
+        m.wait(2 * MS);
+        m.poll();
         while !blocked && m.player.mixer.underruns == 0 {
             m.wait(5 * MS);
             m.poll();
@@ -464,8 +466,8 @@ fn a_late_guest_alone_is_late_for_the_poll_and_for_its_own_packet() {
         } else {
             assert_eq!((guest.queued_frames, guest.pause_ns), (0, None));
             assert_eq!(guest.since_packet_ns, Some(m.now - packet));
-            assert!(gap.moment.lead.unwrap() < PERIOD);
-            assert_eq!(gap.moment.since_step_ns, Some(5 * MS));
+            // 47 of the 50 ms are gone.
+            assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (Some(144), Some(5 * MS)));
         }
     }
 }

@@ -67,12 +67,20 @@ def fixture(tmp, source, bridge):
 def exercise(port, args, record):
     d = Desktop(CranosClient("127.0.0.1", port), args.capture)
     names = list(APPS)
+    seen = 0
 
     def note(text):
+        nonlocal seen
         state = d.get("/audio")
         streams = [(s["id"], s.get("underruns"), s.get("dropped_frames")) for s in state["active_streams"]]
         print(f"{text}: output {state.get('output')}, underruns {state['underruns']}, "
-              f"streams (id, underruns, dropped) {streams}", flush=True)
+              f"streams (id, underruns, dropped) {streams}, causes {state['causes']}", flush=True)
+        for gap in state["gaps"]:
+            if gap["number"] > seen:
+                print(f"gap {json.dumps(gap)}", flush=True)
+        seen = state["gaps"][-1]["number"] if state["gaps"] else 0
+        for counted in (state, *state["active_streams"]):
+            assert sum(counted["causes"].values()) == counted["underruns"], state
         return state
 
     def tones():

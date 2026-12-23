@@ -60,6 +60,29 @@ python3 scripts/test_audio_boot.py --efi dist/cranos.efi \
 
 `GET /audio` and the `system` tools report the output. `output` is `none` without a device, `idle`, `playing` or `lost`. `output_restarts` counts the restorations of a lost device. `underruns` counts the interruptions of all sources since the boot. `dropped_frames` counts the frames of guests that met a full queue. Each entry of `active_streams` has its own `underruns` and `dropped_frames`. The settings window shows the same values in the device line.
 
+`causes` splits `underruns`, for each stream and in total. Its three counts add up to `underruns`.
+
+| Cause | Meaning |
+| --- | --- |
+| `late_alone` | The source had no samples when the device ran empty. No other source had any, so the output became silent. |
+| `late_in_mix` | The source had no samples in time. Another source had some, so the late one left the mix. |
+| `device_empty` | The source had samples in time. No step of the player moved them into the device buffer. |
+
+The time of the packet decides between the first and the last cause. A step often follows a packet at once, so the packet that finds a gap is already in the queue. It came after the device ran empty. Its source is late. The device counts as empty with less than 5 ms of audio left. The end of a sound looks like a late source and counts as one. A route without speakers has no device that runs empty. It counts only `late_in_mix`.
+
+`gaps` holds the last 16 gaps since the boot in memory. The oldest one comes first. The kernel log has no line for a gap. All times are in microseconds. The values that end in `frames` count stereo frames at 48 kHz.
+
+| Field | Meaning |
+| --- | --- |
+| `number` | The first gap has the number 1. A jump between two replies means that older gaps are lost. |
+| `at_us` | The time of the count on the clock of `now_us` in the same reply. |
+| `lead_frames` | The audio left in the device buffer at that time. A route without speakers has `null`. |
+| `since_step_us` | The time since the previous step of the player. A long time shows that neither the desktop poll nor a packet moved the clock. |
+| `device_ahead_frames` | The frames taken by the device since its start beyond 48 kHz. A fast device uses up the lead of a source that is in time. It then counts as a late source. The value also contains the difference between the clock of the device and the clock of the processor. |
+| `sources` | All open sources. `cause` is `null` for a source without an interruption. |
+
+Each source of a gap has `queued_frames` and `since_packet_us`, the time since its last packet. A packet that finds the gap has a time near zero. `pause_us` then holds the pause before the packet that filled the empty queue. It is `null` without such a packet since the previous step.
+
 ## Loss of the output
 
 The driver gives up the device in four cases. The stream does not start. The stream does not stop. The device reports no running stream, or it answers no access. The position stands still for 250 ms during playback. The driver then clears the DMA buffer. The state becomes `lost`.

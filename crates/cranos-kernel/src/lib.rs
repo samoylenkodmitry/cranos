@@ -17,6 +17,7 @@ mod build_service;
 mod clipboard;
 mod launcher;
 mod live_window;
+mod local_time;
 mod compose_rt;
 mod core_tls;
 mod cpu;
@@ -2306,10 +2307,11 @@ fn kernel_main(
         s.models_scanned = startup.models_scanned;
         s.thermal_pill = power::format_header_pill();
         s.airgap_mode = net::is_airgap();
-        s.desktop.clock_text = desktop::format_clock_utc();
         if !startup.pending() {
             startup::Startup::load_root(&mut s);
+            local_time::find_zone();
         }
+        s.desktop.clock_text = local_time::clock_text();
     }
     let shared_for_ui = Rc::clone(&shared);
     let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
@@ -6725,7 +6727,7 @@ fn kernel_main(
                 if now.saturating_sub(last_stream_render_ns) >= cadence_ns || input::has_pending() {
                     // Throttle streaming UI redraws (~15 Hz interactive, ~4 Hz headless API)
                     // and record timestamp AFTER render so desktop painting never stalls GPU decode.
-                    let clk = desktop::format_clock_utc();
+                    let clk = local_time::clock_text();
                     if s.desktop.clock_text != clk {
                         s.desktop.clock_text = clk;
                     }
@@ -6737,11 +6739,11 @@ fn kernel_main(
                 }
             }
         } else {
-            // Caret blink + UTC clock & GPU status sync every 550ms while idle
+            // Caret blink + clock & GPU status sync every 550ms while idle
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
-                let clk = desktop::format_clock_utc();
+                let clk = local_time::clock_text();
                 let gr = nvgpu::is_ready();
                 let mut s = shared.borrow_mut();
                 let mut changed = false;
@@ -7039,6 +7041,7 @@ fn kernel_main(
                     s.kiwix.catalog = archives.catalog;
                 }
                 startup::Startup::load_root(&mut s);
+                local_time::find_zone();
                 s.notify();
             }
             deferred = None;

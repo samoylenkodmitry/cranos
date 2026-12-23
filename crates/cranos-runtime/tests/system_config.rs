@@ -7,6 +7,7 @@ use cranos_runtime::system_config::{
     BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAGIC, MAX_BOOT_APPS,
     MAX_BYTES, MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key, stream_save_outcome,
 };
+use cranos_runtime::time_zone::{ClockStyle, Zone};
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::StreamPreferences;
 
@@ -408,6 +409,32 @@ fn desktop_look_roundtrip_keeps_old_files_readable() {
         }
     }
 
+}
+
+#[test]
+fn the_clock_settings_keep_old_files_and_later_zones() {
+    // A file from before the clock settings loads. A file without a change has no new key.
+    let usual = SystemConfig::default().encode().unwrap();
+    assert!(!String::from_utf8_lossy(&usual[12..]).contains("time."));
+    assert_eq!(SystemConfig::decode(&usual).unwrap().time.zone, None);
+
+    let mut cfg = SystemConfig::default();
+    cfg.set_zone(Zone::find("Asia/Kolkata"));
+    cfg.set_clock(ClockStyle::Hours12);
+    assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
+
+    // A zone that this version does not know leaves the other settings alone and stays in the file.
+    let later = "vr.fps=90\ntime.zone=Mars/Base\ntime.clock=decimal\n";
+    let mut cfg = SystemConfig::decode(&file(later)).unwrap();
+    assert_eq!((cfg.vr.stream.refresh_hz, cfg.time), (90, Default::default()));
+    assert_eq!(cfg.unknown, ["time.zone=Mars/Base", "time.clock=decimal"]);
+    // Each choice of the user replaces its own line.
+    cfg.set_clock(ClockStyle::Hours12);
+    assert_eq!(cfg.unknown, ["time.zone=Mars/Base"]);
+    cfg.set_zone(None);
+    assert!(cfg.unknown.is_empty());
+    let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
+    assert!(saved.contains("time.clock=12h\n") && !saved.contains("time.zone"), "{saved}");
 }
 
 fn file(body: &str) -> Vec<u8> {

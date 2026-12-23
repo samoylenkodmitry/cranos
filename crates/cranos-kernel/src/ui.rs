@@ -139,8 +139,6 @@ pub enum UiAction {
     StartGuest(Option<usize>, bool),
     OpenOrResumeContainer(usize),
     CloseGuest(u64),
-    /// Closes a guest without its kept memory. The next start is a fresh one.
-    CloseGuestFresh(u64),
     SelectGuest(u64, u64),
     WinMinimize(AppId),
     WinMaximize(AppId),

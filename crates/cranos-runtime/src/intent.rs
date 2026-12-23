@@ -972,48 +972,46 @@ fn looks_like_utf8_text(bytes: &[u8]) -> bool {
     core::str::from_utf8(sample).is_ok()
 }
 
-/// A program from kept memory has this time to ask for the item that it has to open.
+/// A program from kept memory has this time to ask for its item. The time starts when the guest runs
+/// again.
 pub const KEPT_OPEN_NS: u64 = 5_000_000_000;
 
-/// A file or an address for a program that came back from its kept memory. A guest that can open
+/// A file or an address for a program that comes back from its kept memory. A guest that can open
 /// one more item asks the desktop for items all the time. An older guest never asks. It would lose
 /// the item without a word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeptOpen {
-    what: String,
-    needs_grants: bool,
-    until_ns: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeptOpenState {
-    Waits,
-    Taken,
-    Lost,
+    name: Option<String>,
+    until_ns: Option<u64>,
 }
 
 impl KeptOpen {
-    /// `needs_grants` is set for a file that the guest reads through its folder for grants.
-    pub fn new(what: &str, needs_grants: bool, now_ns: u64) -> Self {
-        Self { what: what.into(), needs_grants, until_ns: now_ns.saturating_add(KEPT_OPEN_NS) }
+    pub fn file(name: &str) -> Self {
+        Self { name: Some(name.into()), until_ns: None }
     }
 
-    /// `asks` says that the guest asked for items after its return. `has_grants` says that it has
-    /// the folder for grants.
-    pub fn state(&self, asks: bool, has_grants: bool, now_ns: u64) -> KeptOpenState {
-        if asks && (has_grants || !self.needs_grants) {
-            KeptOpenState::Taken
-        } else if now_ns >= self.until_ns {
-            KeptOpenState::Lost
-        } else {
-            KeptOpenState::Waits
-        }
+    pub fn address() -> Self {
+        Self { name: None, until_ns: None }
+    }
+
+    /// The guest runs again. Before this moment its programs stand still and have no GPU.
+    pub fn wake(&mut self, now_ns: u64) {
+        self.until_ns.get_or_insert(now_ns.saturating_add(KEPT_OPEN_NS));
+    }
+
+    pub fn is_awake(&self) -> bool {
+        self.until_ns.is_some()
+    }
+
+    pub fn is_lost(&self, now_ns: u64) -> bool {
+        self.until_ns.is_some_and(|until| now_ns >= until)
     }
 
     pub fn lost_text(&self, program: &str) -> String {
-        format!(
-            "{program} came back as you left it and cannot open {}. Choose Close and Start Fresh in its menu, then open it again.",
-            self.what
-        )
+        let (what, again) = match &self.name {
+            Some(name) => (name.as_str(), "file"),
+            None => ("the address", "address"),
+        };
+        format!("{program} came back as you left it and cannot open {what}. Quit it, then open the {again} again.")
     }
 }

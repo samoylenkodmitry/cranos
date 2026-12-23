@@ -3223,6 +3223,9 @@ impl VmExecState<'_> {
                         }
                     }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL => {
+                        if let Some(Window::Application(id, ..)) = self.window {
+                            crate::live_window::note_snapshot_poll(id);
+                        }
                         let val = if let Some(Window::Application(id, ..)) = self.window
                             && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
                         {
@@ -5817,14 +5820,11 @@ pub async fn run_installed_with_handoff(
                     },
                 )
             } else {
-                if let Some(handoff) = handoff {
-                    crate::live_window::expect_kept_open(id, handoff);
+                // The item goes through the inbox. Then the desktop knows if the program took it.
+                if let Some((handoff, path)) = handoff.zip(open_path_arg) {
+                    crate::live_window::expect_kept_open(id, handoff, path);
                 }
-                crate::vm_snapshot_host::make_fresh_cookie(
-                    restore_gen,
-                    if opens_link { base_open_file } else { "" },
-                    if opens_link || has_copied_file { "" } else { open_path_arg.unwrap_or("") },
-                )
+                crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "")
             };
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {

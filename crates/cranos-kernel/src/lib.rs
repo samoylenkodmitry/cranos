@@ -5820,10 +5820,6 @@ fn kernel_main(
                         s.notify();
                     }
                 }
-                UiAction::CloseGuestFresh(surface) => {
-                    live_window::start_fresh_after_close(surface);
-                    shared.borrow_mut().actions.push(UiAction::CloseGuest(surface));
-                }
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close(id);

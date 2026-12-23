@@ -3115,6 +3115,9 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                         }
                         HC_SNAPSHOT_POLL => {
+                            if let Some(Window::Application(id, ..)) = shared.window {
+                                crate::live_window::note_snapshot_poll(id);
+                            }
                             let val = match shared.pooled_slot {
                                 Some(slot_idx) if slot_idx < MAX_SMP_APP_SLOTS => {
                                     SMP_APP_SNAPSHOT_CMD[slot_idx].load(Ordering::Acquire) as u64

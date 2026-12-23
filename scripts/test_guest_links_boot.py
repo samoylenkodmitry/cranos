@@ -185,11 +185,11 @@ class Links:
     def kept(self, program):
         return any(program in s["name"] for s in self.d.get("/vm/snapshots")["snapshots"])
 
-    def close(self, program, host, menu="menu:close-container"):
+    def close(self, program, host):
         """Close the container of a program with its menu."""
         self.focus(host)
         self.d.press(tag="bar:container")
-        self.d.press(tag=menu)
+        self.d.press(tag="menu:close-container")
         self.wait(f"the end of {program}", lambda: not self.of(program))
 
     def leave(self, program, host):
@@ -221,8 +221,10 @@ def kept_memory(run, letters, old):
     text = " ".join(c["label"] for c in shown)
     assert "Older reader came back as you left it and cannot open note.txt" in text, shown
     d.screen("kept-older-image")
-    run.close("Older reader", list(old)[0], "menu:close-fresh")
-    run.wait("no kept memory", lambda: not run.kept("older/webview"))
+    run.close("Older reader", list(old)[0])
+    run.wait("kept memory again", lambda: run.kept("older/webview"))
+    d.client.delete("/vm/snapshots")
+    assert not run.kept("older/webview")
     run.open_file("older/webview")
     print("PASS an older program told that it cannot open the file, and started fresh with it", flush=True)
     return letters, run.shows("Older reader", 1)

@@ -728,10 +728,6 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
     items.push(MenuItem::Separator);
     let close = act(shared, UiAction::CloseGuest(surface));
     items.push(Command::new("Close Container", close).tag("menu:close-container").into());
-    if info.app_index.is_some() {
-        let fresh = act(shared, UiAction::CloseGuestFresh(surface));
-        items.push(Command::new("Close and Start Fresh", fresh).tag("menu:close-fresh").into());
-    }
     items
 }
 

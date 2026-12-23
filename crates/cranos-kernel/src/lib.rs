@@ -101,6 +101,7 @@ mod cranvr_ui;
 mod tls;
 mod tasks;
 mod interactive;
+mod app_window;
 mod applications;
 mod native;
 mod private_volume;
@@ -113,6 +114,7 @@ mod driver_host;
 mod driver_service;
 mod toolchain;
 mod tools;
+mod shell_ui;
 mod ui;
 mod remote_window;
 #[cfg(feature = "wgpu-custom")]
@@ -2290,12 +2292,18 @@ fn kernel_main(
         run_external_app(app, &mut hw_fb, ui_scale, cx, cy, moved);
     }
     cranpose_services_host::install(logical_w, logical_h, ui_scale);
+    // The library's own face follows, for the characters that Inter does not have.
+    let ui_fonts = [
+        cranos_shell::FONTS[0],
+        cranos_shell::FONTS[1],
+        cranpose_render_common::text_fonts::DEFAULT_FONT_BYTES,
+    ];
     let mut ui = CranposeHost::new(
         boot_info.fb.width,
         boot_info.fb.height,
         ui_scale,
         SystemTheme::Dark,
-        &[],
+        &ui_fonts,
         move || CranosApp(UiHandle(Rc::clone(&shared_for_ui))),
     );
     ui.set_work_area(desktop::TOP_BAR_H, desktop::DOCK_AREA_H);

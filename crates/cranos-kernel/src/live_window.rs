@@ -1,7 +1,8 @@
 //! Independent Linux sessions share a foreground viewport. Only the desktop thread
 //! consumes pixels. Dropping the producer retires its input and pending frame.
 use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
-use crate::desktop_apps::{DeBtn, DeCheckbox, DeTagBtn, TrafficDot, de_txt};
+use crate::app_window::on_double_press;
+use crate::desktop_apps::{DeBtn, DeCheckbox, DeTagBtn, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
@@ -20,6 +21,9 @@ use cranos_runtime::window_protocol_v2::{
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
     WindowMetaV2, WindowSurfaceTableV2,
 };
+use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
+use cranos_shell::controls::Action;
+use cranos_shell::theme::palette;
 use alloc::rc::Rc;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1543,7 +1547,7 @@ fn sync_v2_windows(
         .map(|sn| resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id))
         .collect();
     let work_w = s.desktop.screen_w.max(640.0);
-    let work_h = (s.desktop.screen_h - TOP_BAR_H - 56.0).max(400.0);
+    let work_h = s.desktop.workspace_h().max(400.0);
 
     let work_rect = LogicalRect {
         x: 0,
@@ -1788,14 +1792,11 @@ fn sync_v2_windows(
 
     for (hid, seq, gw, gh, pixels, csd, can_fb) in frames_to_build {
         let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
-        let corner_r = if csd { 10 } else { 14 };
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
                 ws,
                 top_chrome_px,
-                if csd { 1 } else { 2 },
-                corner_r,
                 gw,
                 gh,
                 &pixels,
@@ -1871,14 +1872,6 @@ fn V2GuestWindowFrame(
 ) {
     let hid = win.host_id;
     let is_overlay = matches!(win.kind, WindowKind::Popup | WindowKind::Tooltip);
-    let is_csd = win.csd || is_overlay;
-    let corner_r = if is_overlay {
-        8.0
-    } else if is_csd {
-        10.0
-    } else {
-        14.0
-    };
     let display_title = if !win.title.is_empty() {
         win.title.clone()
     } else if !win.app_id.is_empty() {
@@ -1894,194 +1887,115 @@ fn V2GuestWindowFrame(
         win_state.set_position(Some(Point::new(win.rect.x, TOP_BAR_H + win.rect.y)));
         win_state.set_size(Size::new(win.rect.w, win.rect.h));
     }
-    let cur_size = win_state.size();
-    let cur_w = cur_size.width;
-    let cur_h = cur_size.height;
 
-    let can_resize = !is_overlay && win.resizable && !win.maximized;
-    let sh_res = Rc::clone(&shared);
-    let mut win_cfg = WindowConfig::borderless_for_state(&display_title, win_state)
-        .with_transparent(true)
-        .with_shadow(!is_overlay && !win.maximized)
-        .with_resizable(can_resize)
-        .with_min_size(
-            if is_overlay { 16.0 } else { MIN_WIN_W },
-            if is_overlay { 16.0 } else { MIN_WIN_H },
-        )
-        .on_moved(move |sx, sy| {
-            sync_v2_window_moved(hid, sx, sy);
-        })
-        .on_resized(move |w, h| {
-            if sync_v2_window_resized(hid, w, h) {
-                sh_res.borrow_mut().notify();
-            }
-        })
-        .on_close_requested(move || {
-            request_v2_window_close(hid);
-        });
-    if is_overlay {
-        win_cfg = win_cfg.with_level(WindowLevel::AlwaysOnTop);
-    }
-
-    let border_col = if is_overlay {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)
-    } else if is_csd {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(if focused { 0.18 } else { 0.08 })
-    } else if focused {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(0.28)
-    } else {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
-    };
-    let title_bg = if focused {
-        Color::from_rgb_u8(24, 34, 56).with_alpha(0.80)
-    } else {
-        Color::from_rgb_u8(16, 23, 38).with_alpha(0.70)
-    };
-    let body_bg = if is_overlay {
-        Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
-    } else {
-        Color::from_rgb_u8(12, 18, 30).with_alpha(0.92)
-    };
-    let bitmap = win.bitmap.clone();
     let maximized = win.maximized;
-    let sh_max = Rc::clone(&shared);
-    let sh_foc = Rc::clone(&shared);
+    let can_resize = !is_overlay && win.resizable && !maximized;
+    let sh_res = Rc::clone(&shared);
+    let setup = WindowSetup::new(move |config| {
+        let sh_res = Rc::clone(&sh_res);
+        let (min_w, min_h) = if is_overlay { (16.0, 16.0) } else { (MIN_WIN_W, MIN_WIN_H) };
+        let config = config
+            .with_shadow(!is_overlay && !maximized)
+            .with_resizable(can_resize)
+            .with_min_size(min_w, min_h)
+            .on_moved(move |sx, sy| {
+                sync_v2_window_moved(hid, sx, sy);
+            })
+            .on_resized(move |w, h| {
+                if sync_v2_window_resized(hid, w, h) {
+                    sh_res.borrow_mut().notify();
+                }
+            })
+            .on_close_requested(move || {
+                request_v2_window_close(hid);
+            });
+        if is_overlay {
+            // A menu of a guest draws its own shape.
+            config.with_transparent(true).with_level(WindowLevel::AlwaysOnTop)
+        } else {
+            config
+        }
+    });
 
+    let sh_max = Rc::clone(&shared);
+    let zoom = Action::new(move || {
+        let (w, h) = {
+            let s = sh_max.borrow();
+            (s.desktop.workspace_w(), s.desktop.workspace_h())
+        };
+        toggle_v2_window_maximize(hid, w, h);
+        sh_max.borrow_mut().notify();
+    });
+    let bar = (!win.csd && !is_overlay).then(|| {
+        let mut drag = Modifier::empty();
+        if !maximized {
+            drag = drag.window_drag_area(|| {}, || {});
+        }
+        let double = zoom.clone();
+        Bar {
+            title: display_title.clone(),
+            detail: String::new(),
+            active: focused,
+            maximized,
+            actions: LightActions {
+                close: Some(Action::new(move || {
+                    request_v2_window_close(hid);
+                    shared.borrow_mut().notify();
+                })),
+                minimize: None,
+                zoom: Some(zoom),
+            },
+            drag: on_double_press(drag, hid.0, Rc::new(move || double.run())),
+            inset: 80.0,
+        }
+    });
+    let bitmap = win.bitmap.clone();
+    let body = Action::new(move || {
+        if is_overlay {
+            GuestPicture(hid, bitmap.clone());
+            return;
+        }
+        let bitmap = bitmap.clone();
+        FramedBody(
+            TITLE_BAR_H,
+            bar.clone(),
+            palette().content,
+            Modifier::empty(),
+            || {},
+            move || GuestPicture(hid, bitmap.clone()),
+        );
+        if can_resize {
+            ResizeEdges(win_state);
+        }
+    });
+    WindowSurface(display_title, win_state, setup, body);
+}
+
+/// Last frame of a guest window. The pointer input over it goes to the guest.
+#[allow(non_snake_case)]
+#[composable(no_skip)]
+fn GuestPicture(hid: HostWindowId, bitmap: Option<ImageBitmap>) {
     Box(
-        Modifier::empty().window(win_cfg).size_points(cur_w, cur_h),
+        Modifier::empty()
+            .test_tag("guest:view")
+            .fill_max_size()
+            .draw_behind(move |scope| {
+                if let Some(ref img) = bitmap {
+                    scope.draw_image(img.clone());
+                }
+            })
+            .pointer_input(hid.0, move |scope| async move {
+                scope
+                    .await_pointer_event_scope(|events| async move {
+                        loop {
+                            let ev = events.await_pointer_event().await;
+                            pointer_v2(hid, ev.kind, ev.position, ev.scroll_delta);
+                        }
+                    })
+                    .await;
+            }),
         BoxSpec::default(),
-        move || {
-            let bmp = bitmap.clone();
-            let ttl = display_title.clone();
-            let sh_m = Rc::clone(&sh_max);
-            let sh_f = Rc::clone(&sh_foc);
-            Column(
-                Modifier::empty()
-                    .fill_max_size()
-                    .background(body_bg)
-                    .rounded_corners(corner_r)
-                    .border(1.0, border_col, RoundedCornerShape::uniform(corner_r))
-                    .clip_to_bounds(),
-                ColumnSpec::default(),
-                move || {
-                    if !is_csd {
-                        let ttl_inner = ttl.clone();
-                        let sh_m2 = Rc::clone(&sh_m);
-                        let sh_f2 = Rc::clone(&sh_f);
-                        Row(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .height(TITLE_BAR_H)
-                                .background(title_bg)
-                                .padding_symmetric(12.0, 0.0),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            move || {
-                                let ttl_drag = ttl_inner.clone();
-                                let mut drag_mod = Modifier::empty()
-                                    .test_tag("window:title")
-                                    .weight(1.0)
-                                    .fill_max_height();
-                                if !maximized {
-                                    drag_mod = drag_mod.window_drag_area(|| {}, || {});
-                                }
-                                Row(
-                                    drag_mod,
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                                    move || {
-                                        Text(
-                                            ttl_drag.clone(),
-                                            Modifier::empty(),
-                                            de_txt(
-                                                if focused {
-                                                    Color::from_rgb_u8(241, 245, 249)
-                                                } else {
-                                                    Color::from_rgb_u8(164, 178, 200)
-                                                },
-                                                12.5,
-                                            ),
-                                        );
-                                    },
-                                );
-                                let sh_m3 = Rc::clone(&sh_m2);
-                                let sh_f3 = Rc::clone(&sh_f2);
-                                Row(
-                                    Modifier::empty(),
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
-                                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                                    move || {
-                                        let sh_mx = Rc::clone(&sh_m3);
-                                        TrafficDot(
-                                            "window:zoom",
-                                            if maximized { "=" } else { "+" },
-                                            Color::from_rgb_u8(40, 200, 64),
-                                            move || {
-                                                let (ww, wh) = {
-                                                    let s = sh_mx.borrow();
-                                                    (
-                                                        s.desktop.screen_w,
-                                                        (s.desktop.screen_h - TOP_BAR_H - 56.0)
-                                                            .max(MIN_WIN_H),
-                                                    )
-                                                };
-                                                toggle_v2_window_maximize(hid, ww, wh);
-                                                sh_mx.borrow_mut().notify();
-                                            },
-                                        );
-                                        let sh_cl = Rc::clone(&sh_f3);
-                                        TrafficDot(
-                                            "window:close",
-                                            "x",
-                                            Color::from_rgb_u8(255, 95, 87),
-                                            move || {
-                                                request_v2_window_close(hid);
-                                                sh_cl.borrow_mut().notify();
-                                            },
-                                        );
-                                    },
-                                );
-                            },
-                        );
-                        Box(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .height(1.0)
-                                .background(Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)),
-                            BoxSpec::default(),
-                            || {},
-                        );
-                    }
-                    let img_opt = bmp.clone();
-                    Box(
-                        Modifier::empty()
-                            .test_tag("guest:view")
-                            .fill_max_width()
-                            .weight(1.0)
-                            .draw_behind(move |scope| {
-                                if let Some(ref img) = img_opt {
-                                    scope.draw_image(img.clone());
-                                }
-                            })
-                            .pointer_input(hid.0, move |scope| async move {
-                                scope
-                                    .await_pointer_event_scope(|events| async move {
-                                        loop {
-                                            let ev = events.await_pointer_event().await;
-                                            pointer_v2(hid, ev.kind, ev.position, ev.scroll_delta);
-                                        }
-                                    })
-                                    .await;
-                            }),
-                        BoxSpec::default(),
-                        || {},
-                    );
-                },
-            );
-        },
+        || {},
     );
 }
 
@@ -3182,7 +3096,7 @@ pub fn sync(
     let mut pending_frame = None;
     let mut can_fast_blit = false;
     let prev_size = w.size;
-    let top_chrome_meta = if !menu && !fg_uses_v2 && d.is_visible(AppId::Guest) {
+    let top_chrome_px = if !menu && !fg_uses_v2 && d.is_visible(AppId::Guest) {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
             host.rect
@@ -3205,7 +3119,6 @@ pub fn sync(
             && !host.maximized;
         let title_h = if csd_active { 0.0 } else { TITLE_BAR_H + 1.0 };
         let top_chrome = title_h + strip_h;
-        let corner_r = if csd_active { 10 } else { 14 };
         let size = (
             rect.w as u32,
             (rect.h - top_chrome).max(64.0) as u32,
@@ -3226,11 +3139,10 @@ pub fn sync(
             && !d.has_popover()
             && d.toast_text.is_empty();
         pending_frame = w.channel.take();
-        (top_chrome, corner_r)
+        top_chrome
     } else {
-        (TITLE_BAR_H + 1.0, 14)
+        TITLE_BAR_H + 1.0
     };
-    let (top_chrome_px, corner_r) = (top_chrome_meta.0 as u32, top_chrome_meta.1);
     drop(slot);
     if let Some(frame) = pending_frame {
         if can_fast_blit
@@ -3238,9 +3150,7 @@ pub fn sync(
             && let Some(ws) = dedicated_guest_window_state()
             && ui.fast_blit_window_body_by_state(
                 ws,
-                top_chrome_px,
-                if corner_r == 10 { 1 } else { 2 },
-                corner_r,
+                top_chrome_px as u32,
                 frame.width,
                 frame.height,
                 &frame.pixels,
@@ -3273,7 +3183,7 @@ pub fn sync(
                         x as f32,
                         y as f32,
                         frame.width as f32,
-                        frame.height as f32 + top_chrome_meta.0,
+                        frame.height as f32 + top_chrome_px,
                     );
                 } else if w.fixed_mode {
                     let host = s.desktop.windows[AppId::Guest.index()];
@@ -3289,7 +3199,7 @@ pub fn sync(
                             w: host.rect.w,
                             h: host.rect.h,
                         },
-                        top_chrome: top_chrome_meta.0,
+                        top_chrome: top_chrome_px,
                         ws_w: s.desktop.workspace_w(),
                         ws_h: s.desktop.workspace_h(),
                         min_w: MIN_WIN_W,

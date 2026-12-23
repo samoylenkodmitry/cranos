@@ -10,9 +10,12 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 
+use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
+use cranos_shell::controls::{Action, IconButton};
+use cranos_shell::icons::Symbol;
+use cranos_shell::theme::palette;
 use cranpose::{
-    CornerRadii, Stroke, WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*,
-    rememberWindowStateAt, text::TextUnit,
+    CornerRadii, Stroke, WindowModifierExt, prelude::*, rememberWindowStateAt, text::TextUnit,
 };
 use cranpose_foundation::PointerButton;
 use cranpose_ui::{Point, Rect, Size};
@@ -315,8 +318,107 @@ pub fn TrafficDot(
     );
 }
 
-/// Renders a positioned macOS-style Liquid Glass desktop window with frosted backdrop blur,
-/// specular rim border, traffic-light window controls, and clipped interior body.
+/// Lets the bar of a built-in window move it, snap it to a screen edge and zoom it with a
+/// double click.
+fn title_drag(
+    id: AppId,
+    movable: bool,
+    floating: bool,
+    dragging: MutableState<bool>,
+    current: impl Fn() -> bool + Copy + 'static,
+    shared: &Rc<RefCell<UiShared>>,
+) -> Modifier {
+    let mut drag = Modifier::empty();
+    if movable {
+        let shared = Rc::clone(shared);
+        drag = drag.window_drag_area(
+            move || dragging.set(true),
+            move || {
+                dragging.set(false);
+                if !current() {
+                    return;
+                }
+                let mut s = shared.borrow_mut();
+                if let Some(zone) = s.desktop.snap_preview.take() {
+                    s.desktop.snap_window(id, zone);
+                    s.notify();
+                }
+            },
+        );
+    }
+    if floating {
+        let shared = Rc::clone(shared);
+        drag = drag.pointer_input(id, move |scope| {
+            let shared = Rc::clone(&shared);
+            async move {
+                scope
+                    .await_pointer_event_scope(|events| async move {
+                        loop {
+                            let ev = events.await_pointer_event().await;
+                            if ev.kind == PointerEventKind::Down
+                                && ev.buttons.contains(PointerButton::Primary)
+                            {
+                                if !current() {
+                                    break;
+                                }
+                                let now = crate::cpu::now_nanos();
+                                let mut s = shared.borrow_mut();
+                                if s.desktop.record_title_click_is_double(id, now) {
+                                    s.actions.push(UiAction::WinMaximize(id));
+                                }
+                            }
+                        }
+                    })
+                    .await;
+            }
+        });
+    }
+    drag
+}
+
+/// Brings a window to the front when the user presses a button over it.
+pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: impl Fn() -> bool + 'static) -> Modifier {
+    let focus = Rc::new(focus);
+    Modifier::empty().pointer_input(key, move |scope| {
+        let focus = Rc::clone(&focus);
+        async move {
+            scope
+                .await_pointer_event_scope(|events| async move {
+                    loop {
+                        let ev = events.await_pointer_event().await;
+                        let pressed =
+                            matches!(ev.kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_));
+                        if pressed && !focus() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+        }
+    })
+}
+
+/// Clipboard and app list of the guest window in its title bar.
+#[composable(no_skip)]
+fn GuestControls(surface: Option<u64>, shared: &Rc<RefCell<UiShared>>) {
+    if let Some(binding) = crate::live_window::active_binding() {
+        let needs = crate::clipboard::ui_snapshot(Some(binding)).focused_needs_approval;
+        let shared = Rc::clone(shared);
+        IconButton("guest:paste".into(), "Paste Clip".into(), Symbol::Clipboard, needs, true, move || {
+            shared.borrow_mut().actions.push(UiAction::ApproveClipboard(binding));
+        });
+    }
+    if let Some(from) = surface
+        && crate::live_window::has_apps()
+    {
+        let shared = Rc::clone(shared);
+        IconButton("guest:apps".into(), "Apps".into(), Symbol::Grid, false, true, move || {
+            shared.borrow_mut().actions.push(UiAction::SelectGuest(from, 0));
+        });
+    }
+}
+
+/// Window of a built-in app: surface, title bar with its controls, and the content.
 #[composable(no_skip)]
 pub fn WindowFrame(
     id: AppId,
@@ -328,31 +430,10 @@ pub fn WindowFrame(
     shared: Rc<RefCell<UiShared>>,
     content: impl Fn() + 'static,
 ) {
-    let (ar, ag, ab) = id.accent_rgb();
-    let accent = Color::from_rgb_u8(ar, ag, ab);
     let is_csd = id == AppId::Guest
         && floating
         && !maximized
         && crate::live_window::is_client_decorated();
-    let corner_r = if is_csd { 10.0 } else { 14.0 };
-    let border_col = if is_csd {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(if focused { 0.16 } else { 0.08 })
-    } else if focused {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(0.26)
-    } else {
-        Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
-    };
-    let title_bg = if focused {
-        Color::from_rgb_u8(24, 34, 56).with_alpha(0.76)
-    } else {
-        Color::from_rgb_u8(16, 23, 38).with_alpha(0.68)
-    };
-    let body_bg = if id == AppId::Guest {
-        Color::from_rgb_u8(12, 18, 30).with_alpha(0.88)
-    } else {
-        Color::from_rgb_u8(14, 21, 36).with_alpha(0.74)
-    };
-
     let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
     bind_builtin_window_state(id, win_state);
     let layout_rev = shared.borrow().desktop.layout_rev;
@@ -362,410 +443,104 @@ pub fn WindowFrame(
         win_state.set_position(Some(Point::new(rect.x, TOP_BAR_H + rect.y)));
         win_state.set_size(Size::new(rect.w, rect.h));
     }
-    let cur_size = win_state.size();
-    let cur_w = cur_size.width;
-    let cur_h = cur_size.height;
-    let drag_active = cranpose::rememberMutableStateOf(|| false);
+    let dragging = cranpose::rememberMutableStateOf(|| false);
 
     let surface = (id == AppId::Guest).then(crate::live_window::surface);
     let current = move || surface.is_none_or(|old| old == crate::live_window::surface());
     let close = move || surface.map_or(UiAction::WinClose(id), UiAction::CloseGuest);
-    let s_min = Rc::clone(&shared);
-    let s_max = Rc::clone(&shared);
-    let s_cls = Rc::clone(&shared);
-    let s_dbl = Rc::clone(&shared);
-    let s_drop = Rc::clone(&shared);
-    let s_focus = Rc::clone(&shared);
-    let s_move = Rc::clone(&shared);
-    let s_res = Rc::clone(&shared);
-    let s_req_close = Rc::clone(&shared);
-    let content_rc = Rc::new(content);
-    let can_float_edit = floating && !maximized;
-    let win_cfg = WindowConfig::borderless_for_state(id.title(), win_state)
-        .with_transparent(true)
-        .with_shadow(can_float_edit)
-        .with_resizable(can_float_edit)
-        .with_min_size(MIN_WIN_W, MIN_WIN_H)
-        .on_moved(move |sx, sy| {
-            if !current() { return; }
-            let mut s = s_move.borrow_mut();
-            // Record the new floating coordinates without triggering a full-desktop
-            // Cranpose recomposition on every pointer move pixel: CranposeHost already
-            // composites cached window surfaces with damage rects at full 60+ FPS.
-            let _ = s.desktop.sync_window_moved(id, sx, sy);
-            let mut preview_changed = false;
-            if drag_active.get_non_reactive() {
-                let (cx, cy) = crate::fb::live_cursor_pos();
-                let (sw, _) = crate::fb::screen_dims();
-                let scale = (sw as f32 / s.desktop.screen_w).max(0.5);
-                let zone = s
-                    .desktop
-                    .snap_zone_for(cx as f32 / scale, cy as f32 / scale);
-                if s.desktop.snap_preview != zone {
-                    s.desktop.snap_preview = zone;
-                    preview_changed = true;
+    let movable = floating && !maximized;
+
+    let (moved, resized, closed) = (Rc::clone(&shared), Rc::clone(&shared), Rc::clone(&shared));
+    let setup = WindowSetup::new(move |config| {
+        let (moved, resized, closed) = (Rc::clone(&moved), Rc::clone(&resized), Rc::clone(&closed));
+        config
+            .with_shadow(!maximized)
+            .with_resizable(movable)
+            .with_min_size(MIN_WIN_W, MIN_WIN_H)
+            .on_moved(move |sx, sy| {
+                if !current() {
+                    return;
                 }
-            }
-            if preview_changed {
-                s.notify();
-            }
-        })
-        .on_resized(move |w, h| {
-            if !current() { return; }
-            let mut s = s_res.borrow_mut();
-            if s.desktop.sync_window_resized(id, w, h) {
-                s.notify();
-            }
-        })
-        .on_close_requested(move || {
-            s_req_close.borrow_mut().actions.push(close());
-        });
-
-    Box(
-        Modifier::empty().window(win_cfg).size_points(cur_w, cur_h),
-        BoxSpec::default(),
-        move || {
-            let s_min = Rc::clone(&s_min);
-            let s_max = Rc::clone(&s_max);
-            let s_cls = Rc::clone(&s_cls);
-            let s_dbl = Rc::clone(&s_dbl);
-            let s_drop = Rc::clone(&s_drop);
-            let s_foc = Rc::clone(&s_focus);
-            let sub_outer = subtitle.clone();
-            let content_inner = Rc::clone(&content_rc);
-            Column(
-                Modifier::empty()
-                    .fill_max_size()
-                    .background(body_bg)
-                    .rounded_corners(corner_r)
-                    .border(
-                        1.0,
-                        border_col,
-                        RoundedCornerShape::uniform(corner_r),
-                    )
-                    .clip_to_bounds()
-                    .pointer_input(("win_focus", id), move |scope| {
-                        let s_foc = Rc::clone(&s_foc);
-                        async move {
-                            scope
-                                .await_pointer_event_scope(|await_scope| async move {
-                                    loop {
-                                        let ev = await_scope.await_pointer_event().await;
-                                        if matches!(
-                                            ev.kind,
-                                            PointerEventKind::Down | PointerEventKind::ButtonDown(_)
-                                        ) {
-                                            if !current() { break; }
-                                            let mut st = s_foc.borrow_mut();
-                                            if st.desktop.focus_and_dismiss_popovers(id) {
-                                                st.notify();
-                                            }
-                                        }
-                                    }
-                                })
-                                .await;
-                        }
-                    }),
-                ColumnSpec::default(),
-                move || {
-                    let s_min2 = Rc::clone(&s_min);
-                    let s_max2 = Rc::clone(&s_max);
-                    let s_cls2 = Rc::clone(&s_cls);
-                    let s_dbl2 = Rc::clone(&s_dbl);
-                    let s_drop2 = Rc::clone(&s_drop);
-                    let sub = sub_outer.clone();
-                    if !is_csd {
-                        Row(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .height(TITLE_BAR_H)
-                                .background(title_bg)
-                                .padding_symmetric(12.0, 0.0),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            let sub_l = sub.clone();
-                            let mut drag_mod = Modifier::empty()
-                                .test_tag("window:title")
-                                .weight(1.0)
-                                .fill_max_height();
-                            if can_float_edit {
-                                let s_fin = Rc::clone(&s_drop2);
-                                drag_mod = drag_mod.window_drag_area(
-                                    move || drag_active.set(true),
-                                    move || {
-                                        drag_active.set(false);
-                                        if !current() { return; }
-                                        let mut s = s_fin.borrow_mut();
-                                        if let Some(zone) = s.desktop.snap_preview.take() {
-                                            s.desktop.snap_window(id, zone);
-                                            s.desktop.show_toast(
-                                                format!("Snapped: {}", zone.label()),
-                                                crate::cpu::now_nanos(),
-                                            );
-                                            s.notify();
-                                        }
-                                    },
-                                );
-                            }
-                            if floating {
-                                let sd = Rc::clone(&s_dbl2);
-                                drag_mod = drag_mod.pointer_input(id, move |scope| {
-                                    let sd = Rc::clone(&sd);
-                                    async move {
-                                        scope
-                                            .await_pointer_event_scope(|await_scope| async move {
-                                                loop {
-                                                    let ev = await_scope.await_pointer_event().await;
-                                                    if ev.kind == PointerEventKind::Down
-                                                        && ev.buttons.contains(PointerButton::Primary)
-                                                    {
-                                                        if !current() { break; }
-                                                        let now = crate::cpu::now_nanos();
-                                                        let mut st = sd.borrow_mut();
-                                                        if st.desktop.record_title_click_is_double(id, now) {
-                                                            st.actions.push(UiAction::WinMaximize(id));
-                                                        }
-                                                    }
-                                                }
-                                            })
-                                            .await;
-                                    }
-                                });
-                            }
-                            Row(
-                                drag_mod,
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                move || {
-                                    Box(
-                                        Modifier::empty()
-                                            .background(accent.with_alpha(0.22))
-                                            .rounded_corners(5.0)
-                                            .border(
-                                                1.0,
-                                                accent.with_alpha(0.6),
-                                                RoundedCornerShape::uniform(5.0),
-                                            )
-                                            .padding_symmetric(6.0, 2.0),
-                                        BoxSpec::default(),
-                                        move || {
-                                            Text(id.badge(), Modifier::empty(), de_txt(accent, 10.5));
-                                        },
-                                    );
-                                    Text(
-                                        id.title(),
-                                        Modifier::empty(),
-                                        de_txt(
-                                            if focused {
-                                                Color::from_rgb_u8(241, 245, 249)
-                                            } else {
-                                                Color::from_rgb_u8(164, 178, 200)
-                                            },
-                                            13.0,
-                                        ),
-                                    );
-                                    if !sub_l.is_empty() {
-                                        Text(
-                                            sub_l.clone(),
-                                            Modifier::empty(),
-                                            de_txt(Color::from_rgb_u8(116, 134, 162), 11.5),
-                                        );
-                                    }
-                                },
-                            );
-                            let sm = Rc::clone(&s_min2);
-                            let sx = Rc::clone(&s_max2);
-                            let sc = Rc::clone(&s_cls2);
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                move || {
-                                    if id == AppId::Guest
-                                        && let Some(binding) = crate::live_window::active_binding()
-                                    {
-                                        let clip = crate::clipboard::ui_snapshot(Some(binding));
-                                        let s_paste = Rc::clone(&sm);
-                                        let needs = clip.focused_needs_approval;
-                                        let has_clip = clip.current_gen > 0;
-                                        let paste_lbl = if needs {
-                                            String::from("Paste Clip *")
-                                        } else {
-                                            String::from("Paste Clip")
-                                        };
-                                        let (pbg, pfg) = if needs {
-                                            (
-                                                Color::from_rgb_u8(120, 72, 16),
-                                                Color::from_rgb_u8(254, 240, 138),
-                                            )
-                                        } else if has_clip {
-                                            (
-                                                Color::from_rgb_u8(26, 42, 68),
-                                                Color::from_rgb_u8(186, 230, 253),
-                                            )
-                                        } else {
-                                            (
-                                                Color::from_rgb_u8(20, 30, 48),
-                                                Color::from_rgb_u8(116, 134, 162),
-                                            )
-                                        };
-                                        DeBtn(paste_lbl, pbg, pfg, move || {
-                                            s_paste
-                                                .borrow_mut()
-                                                .actions
-                                                .push(UiAction::ApproveClipboard(binding));
-                                        });
-                                        let s_pol = Rc::clone(&sm);
-                                        let is_auto = clip.focused_policy
-                                            == cranos_runtime::clipboard::ClipboardPolicy::Auto;
-                                        DeBtn(
-                                            if is_auto {
-                                                String::from("Clip: Auto")
-                                            } else {
-                                                String::from("Clip: Manual")
-                                            },
-                                            if is_auto {
-                                                Color::from_rgb_u8(18, 72, 48)
-                                            } else {
-                                                Color::from_rgb_u8(24, 34, 52)
-                                            },
-                                            if is_auto {
-                                                Color::from_rgb_u8(134, 239, 172)
-                                            } else {
-                                                Color::from_rgb_u8(164, 178, 200)
-                                            },
-                                            move || {
-                                                s_pol.borrow_mut().actions.push(
-                                                    UiAction::ToggleContainerClipboardPolicy(
-                                                        binding,
-                                                    ),
-                                                );
-                                            },
-                                        );
-                                    }
-                                    if let Some(from) = surface && crate::live_window::has_apps() {
-                                        let picker = Rc::clone(&sm);
-                                        DeTagBtn("guest:apps".into(), "Apps".into(), Color::from_rgb_u8(33, 88, 149),
-                                            Color::from_rgb_u8(219, 236, 253), move || {
-                                                picker.borrow_mut().actions.push(UiAction::SelectGuest(from, 0));
-                                            });
-                                    }
-                                    let sm_c = Rc::clone(&sm);
-                                    let sx_c = Rc::clone(&sx);
-                                    let sc_c = Rc::clone(&sc);
-                                    TrafficDot("window:minimize", "-", Color::from_rgb_u8(254, 188, 46), move || {
-                                        if current() { sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id)); }
-                                    });
-                                    TrafficDot(
-                                        "window:zoom",
-                                        if maximized { "=" } else { "+" },
-                                        Color::from_rgb_u8(40, 200, 64),
-                                        move || {
-                                            if current() { sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id)); }
-                                        },
-                                    );
-                                    TrafficDot("window:close", "x", Color::from_rgb_u8(255, 95, 87), move || {
-                                        sc_c.borrow_mut().actions.push(close());
-                                    });
-                                },
-                            );
-                        },
-                        );
-                    }
-
-                    Box(
-                        Modifier::empty()
-                            .fill_max_width()
-                            .height(1.0)
-                            .background(Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)),
-                        BoxSpec::default(),
-                        || {},
-                    );
-
-                    let body_content = Rc::clone(&content_inner);
-                    Box(
-                        Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
-                        BoxSpec::default(),
-                        move || {
-                            let inner_body = Rc::clone(&body_content);
-                            cranpose_ui::widgets::PopupHost(move || {
-                                inner_body();
-                            });
-                            if can_float_edit {
-                                let grip_col = if focused {
-                                    accent.with_alpha(0.55)
-                                } else {
-                                    Color::from_rgb_u8(90, 108, 138).with_alpha(0.35)
-                                };
-                                let gw = (cur_w - 14.0).max(0.0);
-                                let gh = (cur_h - TITLE_BAR_H - 14.0).max(0.0);
-                                Box(
-                                    Modifier::empty()
-                                        .absolute_offset(gw + 6.0, gh + 9.0)
-                                        .size_points(6.0, 2.0)
-                                        .background(grip_col)
-                                        .rounded_corners(1.0),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                                Box(
-                                    Modifier::empty()
-                                        .absolute_offset(gw + 10.0, gh + 5.0)
-                                        .size_points(2.0, 6.0)
-                                        .background(grip_col)
-                                        .rounded_corners(1.0),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                            }
-                        },
-                    );
-                },
-            );
-
-            if can_float_edit {
-                const EDGE: f32 = 4.0;
-                const CORNER: f32 = 10.0;
-                const SE_CORNER: f32 = 18.0;
-                let h_span = (cur_w - CORNER * 2.0).max(0.0);
-                let b_span = (cur_w - CORNER - SE_CORNER).max(0.0);
-                let l_span = (cur_h - CORNER * 2.0).max(0.0);
-                let r_span = (cur_h - CORNER - SE_CORNER).max(0.0);
-                let zones = [
-                    (CORNER, 0.0, h_span, EDGE, WindowResizeDirection::North),
-                    (CORNER, cur_h - EDGE, b_span, EDGE, WindowResizeDirection::South),
-                    (0.0, CORNER, EDGE, l_span, WindowResizeDirection::West),
-                    (cur_w - EDGE, CORNER, EDGE, r_span, WindowResizeDirection::East),
-                    (0.0, 0.0, CORNER, CORNER, WindowResizeDirection::NorthWest),
-                    (cur_w - 8.0, 0.0, 8.0, 8.0, WindowResizeDirection::NorthEast),
-                    (0.0, cur_h - CORNER, CORNER, CORNER, WindowResizeDirection::SouthWest),
-                    (
-                        cur_w - SE_CORNER,
-                        cur_h - SE_CORNER,
-                        SE_CORNER,
-                        SE_CORNER,
-                        WindowResizeDirection::SouthEast,
-                    ),
-                ];
-                for (zx, zy, zw, zh, dir) in zones {
-                    if zw > 0.0 && zh > 0.0 {
-                        Box(
-                            Modifier::empty()
-                                .absolute_offset(zx, zy)
-                                .size_points(zw, zh)
-                                .window_resize_area(dir),
-                            BoxSpec::default(),
-                            || {},
-                        );
+                let mut s = moved.borrow_mut();
+                // The host moves the finished picture of the window. Only a change of the snap
+                // preview composes the desktop.
+                let _ = s.desktop.sync_window_moved(id, sx, sy);
+                if dragging.get_non_reactive() {
+                    let (cx, cy) = crate::fb::live_cursor_pos();
+                    let (sw, _) = crate::fb::screen_dims();
+                    let scale = (sw as f32 / s.desktop.screen_w).max(0.5);
+                    let zone = s.desktop.snap_zone_for(cx as f32 / scale, cy as f32 / scale);
+                    if s.desktop.snap_preview != zone {
+                        s.desktop.snap_preview = zone;
+                        s.notify();
                     }
                 }
+            })
+            .on_resized(move |w, h| {
+                if current() && resized.borrow_mut().desktop.sync_window_resized(id, w, h) {
+                    resized.borrow_mut().notify();
+                }
+            })
+            .on_close_requested(move || closed.borrow_mut().actions.push(close()))
+    });
+
+    let push = |action: Rc<dyn Fn() -> Option<UiAction>>| {
+        let shared = Rc::clone(&shared);
+        Some(Action::new(move || {
+            if let Some(action) = action() {
+                shared.borrow_mut().actions.push(action);
             }
+        }))
+    };
+    let bar = (!is_csd).then(|| Bar {
+        title: String::from(id.name()),
+        detail: subtitle,
+        active: focused,
+        maximized,
+        actions: LightActions {
+            close: push(Rc::new(move || Some(close()))),
+            minimize: push(Rc::new(move || current().then_some(UiAction::WinMinimize(id)))),
+            zoom: push(Rc::new(move || current().then_some(UiAction::WinMaximize(id)))),
         },
-    );
+        drag: title_drag(id, movable, floating, dragging, current, &shared),
+        inset: if id == AppId::Guest { 96.0 } else { 80.0 },
+    });
+    let fill = if id == AppId::Guest { palette().content } else { palette().window };
+    let content = Rc::new(content);
+    let body = Action::new(move || {
+        let focus = Rc::clone(&shared);
+        let focus = focus_on_press(("win_focus", id), move || {
+            if !current() {
+                return false;
+            }
+            let mut s = focus.borrow_mut();
+            if s.desktop.focus_and_dismiss_popovers(id) {
+                s.notify();
+            }
+            true
+        });
+        let controls = Rc::clone(&shared);
+        let content = Rc::clone(&content);
+        FramedBody(
+            TITLE_BAR_H,
+            bar.clone(),
+            fill,
+            focus,
+            move || {
+                if id == AppId::Guest {
+                    GuestControls(surface, &controls);
+                }
+            },
+            move || {
+                let content = Rc::clone(&content);
+                cranpose_ui::widgets::PopupHost(move || content());
+            },
+        );
+        if movable {
+            ResizeEdges(win_state);
+        }
+    });
+    WindowSurface(String::from(id.title()), win_state, setup, body);
 }
 
 fn short_zim_label(filename: &str) -> String {

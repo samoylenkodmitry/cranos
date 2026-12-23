@@ -1,13 +1,17 @@
 //! CranOS adapter for generated, read-only time series. The registry owns runtime
 //! state and scheduling. Cranpose only holds a snapshot for the current frame.
 use crate::applications::Entry;
-use crate::desktop_apps::{DeBtn, DeChip, DeTagBtn, de_txt};
+use crate::app_window::AppWindow;
+use crate::desktop_apps::DeChip;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::lifecycle::Command;
 use cranos_runtime::tasks::{Action, Plot, Registry, Sensor, Task};
-use cranpose::{Stroke, WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateAt};
+use cranos_shell::controls::{Action as Click, IconButton};
+use cranos_shell::icons::Symbol;
+use cranos_shell::theme::{palette, radius, size, space, strong};
+use cranpose::{Stroke, prelude::*, rememberWindowStateAt};
 use std::sync::{Mutex, MutexGuard};
 
 static TASKS: Mutex<Registry> = Mutex::new(Registry::new());
@@ -301,7 +305,7 @@ pub fn TaskLauncher(accent: Color, revision: u64) {
 }
 
 #[composable]
-pub fn TaskWindows(revision: u64) {
+pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
     let views: Vec<_> = registry()
         .tasks()
@@ -326,18 +330,9 @@ pub fn TaskWindows(revision: u64) {
             let pos = 70.0 + (id % 8) as f32 * 28.0;
             let state = rememberWindowStateAt(pos, pos, 430.0, 256.0);
             bind_window(id, state);
-            let cfg = WindowConfig::borderless_for_state(name.clone(), state)
-                .with_shadow(true)
-                .with_resizable(false)
-                .on_close_requested(move || {
-                    view_action(id, Action::Close);
-                });
             let series = Rc::clone(&series);
-            let ink = Color::from_rgb_u8(228, 237, 250);
-            let muted = Color::from_rgb_u8(151, 171, 198);
-            let accent = Color::from_rgb_u8(66, 211, 184);
-            let bg = Color::from_rgb_u8(16, 26, 43);
-            let chip = Color::from_rgb_u8(39, 57, 79);
+            let p = palette();
+            let accent = p.teal;
             let value = |v: Option<u32>| {
                 v.map_or_else(
                     || String::from("—"),
@@ -345,82 +340,79 @@ pub fn TaskWindows(revision: u64) {
                 )
             };
             let numbers = format!("Raw {}     Peak {}", value(latest), value(peak));
-            let label = format!(
-                "{}     {}     mean {}",
-                name,
-                program.sensor.key(),
-                program.mean
-            );
-            Column(
-                Modifier::empty()
-                    .window(cfg)
-                    .size_points(430.0, 256.0)
-                    .background(bg)
-                    .padding(14.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+            let stop = Rc::new(move || view_action(id, Action::Stop));
+            let window = AppWindow {
+                id: name.clone(),
+                title: name.clone(),
+                detail: format!("{}, mean of {}", program.sensor.key(), program.mean),
+                state,
+                active: front == Some(state),
+                limits: None,
+                on_close: Click::new(move || {
+                    view_action(id, Action::Close);
+                }),
+                on_resized: Rc::new(|_, _| {}),
+                inset: 80.0,
+            };
+            AppWindow(
+                window,
+                Modifier::empty(),
                 move || {
-                    Text(
-                        label.clone(),
-                        Modifier::empty()
-                            .fill_max_width()
-                            .window_drag_area(|| {}, || {}),
-                        de_txt(muted, 13.0),
-                    );
-                    Text(numbers.clone(), Modifier::empty(), de_txt(ink, 19.0));
-                    let points = Rc::clone(&series);
-                    Box(
-                        Modifier::empty()
-                            .fill_max_width()
-                            .height(114.0)
-                            .background(Color::from_rgb_u8(9, 17, 30))
-                            .draw_behind(move |scope| {
-                                let size = scope.size();
-                                let bottom = size.height - 5.0;
-                                let max = points.iter().flatten().copied().fold(1.0f32, f32::max);
-                                let dx = (size.width - 12.0)
-                                    / points.len().saturating_sub(1).max(1) as f32;
-                                let mut prev = None;
-                                for (idx, v) in points.iter().enumerate() {
-                                    let Some(v) = v else {
-                                        prev = None;
-                                        continue;
-                                    };
-                                    let x = 6.0 + idx as f32 * dx;
-                                    let pt = Point::new(x, bottom - *v / max * (bottom - 6.0));
-                                    let brush = Brush::solid(accent);
-                                    match (program.plot, prev) {
-                                        (Plot::Bars, _) => scope.draw_line(
-                                            brush,
-                                            Point::new(x, bottom),
-                                            pt,
-                                            Stroke::new((dx * 0.75).clamp(1.0, 9.0)),
-                                        ),
-                                        (Plot::Line, Some(a)) => {
-                                            scope.draw_line(brush, a, pt, Stroke::new(2.0))
-                                        }
-                                        (Plot::Line, None) => scope.draw_circle(brush, pt, 2.0),
-                                    }
-                                    prev = Some(pt);
-                                }
-                            }),
-                        BoxSpec::default(),
-                        || {},
-                    );
-
-                    Row(
-                        Modifier::empty().fill_max_width(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
+                    let stop = Rc::clone(&stop);
+                    IconButton("app:stop".into(), "Stop".into(), Symbol::Power, false, true, move || {
+                        stop();
+                    });
+                },
+                move || {
+                    let numbers = numbers.clone();
+                    let series = Rc::clone(&series);
+                    Column(
+                        Modifier::empty().fill_max_size().padding(space::M),
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                         move || {
-                            DeTagBtn("window:close".into(), "Hide".into(), chip, ink, move || {
-                                view_action(id, Action::Close);
-                            });
-                            DeBtn("Stop".into(), chip, ink, move || {
-                                view_action(id, Action::Stop);
-                            });
-                            if latest.is_none() {
-                                Text("Sensor unavailable", Modifier::empty(), de_txt(muted, 12.0));
-                            }
+                            let numbers =
+                                if latest.is_none() { "Sensor unavailable".into() } else { numbers.clone() };
+                            Text(numbers, Modifier::empty(), strong(p.label, size::HEADING));
+                            let points = Rc::clone(&series);
+                            Box(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .weight(1.0)
+                                    .background(p.content)
+                                    .rounded_corners(radius::CONTROL)
+                                    .draw_behind(move |scope| {
+                                        let size = scope.size();
+                                        let bottom = size.height - 5.0;
+                                        let max = points.iter().flatten().copied().fold(1.0f32, f32::max);
+                                        let dx = (size.width - 12.0)
+                                            / points.len().saturating_sub(1).max(1) as f32;
+                                        let mut prev = None;
+                                        for (idx, v) in points.iter().enumerate() {
+                                            let Some(v) = v else {
+                                                prev = None;
+                                                continue;
+                                            };
+                                            let x = 6.0 + idx as f32 * dx;
+                                            let pt = Point::new(x, bottom - *v / max * (bottom - 6.0));
+                                            let brush = Brush::solid(accent);
+                                            match (program.plot, prev) {
+                                                (Plot::Bars, _) => scope.draw_line(
+                                                    brush,
+                                                    Point::new(x, bottom),
+                                                    pt,
+                                                    Stroke::new((dx * 0.75).clamp(1.0, 9.0)),
+                                                ),
+                                                (Plot::Line, Some(a)) => {
+                                                    scope.draw_line(brush, a, pt, Stroke::new(2.0))
+                                                }
+                                                (Plot::Line, None) => scope.draw_circle(brush, pt, 2.0),
+                                            }
+                                            prev = Some(pt);
+                                        }
+                                    }),
+                                BoxSpec::default(),
+                                || {},
+                            );
                         },
                     );
                 },

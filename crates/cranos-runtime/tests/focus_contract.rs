@@ -584,28 +584,21 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 }
 
 #[test]
-fn v2_dock_layout_preserves_legacy_geometry_and_handles_v2_overflow() {
-    // With 0 v2 tasks on 1024px (4 anchors + 7 dyn + 2 native), layout matches legacy exactly.
-    let legacy = compute_dock_layout(1024.0, 4, 7, 2, 0);
-    assert_eq!(legacy.vis_dynamic_apps, 7);
-    assert_eq!(legacy.vis_running_native, 0);
-    assert_eq!(legacy.vis_v2_tasks, 0);
+fn dock_layout_keeps_one_place_for_the_overflow_list() {
+    let shown = |p: cranos_runtime::focus_contract::DockLayoutPlan| {
+        (p.vis_dynamic_apps, p.vis_running_native, p.vis_v2_tasks)
+    };
+    // Everything fits, also when the dock is exactly full.
+    assert_eq!(shown(compute_dock_layout(17, 4, 7, 2, 0)), (7, 2, 0));
+    assert_eq!(shown(compute_dock_layout(17, 4, 7, 2, 4)), (7, 2, 4));
 
-    // Wide 1920px desktop fits all 4 anchors + 2 v2 tasks without overflow.
-    let wide = compute_dock_layout(1920.0, 4, 0, 0, 2);
-    assert_eq!(wide.vis_v2_tasks, 2);
-    assert_eq!(wide.btn_w, 76.0);
-    assert_eq!(wide.gap, 8.0);
+    // One more window than places: the last place opens the list with the two hidden windows.
+    assert_eq!(shown(compute_dock_layout(17, 4, 7, 2, 5)), (7, 2, 3));
 
-    // Narrow 800px desktop overflows excess v2 tasks cleanly without exceeding screen width.
-    let narrow = compute_dock_layout(800.0, 4, 4, 2, 3);
-    let shown = 4 + narrow.vis_dynamic_apps + narrow.vis_running_native + narrow.vis_v2_tasks + 1;
-    let total_w = shown as f32 * narrow.btn_w
-        + (shown.saturating_sub(1)) as f32 * narrow.gap
-        + (1.0 + narrow.gap)
-        + 24.0;
-    assert!(total_w <= 800.0, "dock width {total_w} exceeded 800px");
-    assert!(narrow.vis_v2_tasks < 3);
+    // Built-in apps go first, native processes second, guest windows last.
+    assert_eq!(shown(compute_dock_layout(10, 4, 4, 2, 3)), (4, 1, 0));
+    assert_eq!(shown(compute_dock_layout(5, 4, 1, 1, 1)), (0, 0, 0));
+    assert_eq!(shown(compute_dock_layout(2, 4, 1, 0, 0)), (0, 0, 0));
 }
 
 #[test]

@@ -31,6 +31,8 @@ use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 use cranpose_ui::{Point, PointerIcon, SemanticsAction, SemanticsNode, Size};
 
+use cranos_shell::edge;
+
 use crate::fb;
 use crate::input::KeyCode;
 
@@ -41,10 +43,8 @@ const DECOR_BORDER: f32 = 1.0;
 const DECOR_RESIZE_EDGE: f32 = 6.0;
 const DECOR_CLOSE_W: f32 = 24.0;
 const MIN_SURFACE_DIM: f32 = 32.0;
-const SHADOW_PAD_LEFT: i32 = 4;
-const SHADOW_PAD_TOP: i32 = 2;
-const SHADOW_PAD_RIGHT: i32 = 10;
-const SHADOW_PAD_BOTTOM: i32 = 12;
+/// Width of the line at the edge of a window. The window content draws it.
+const EDGE_LINE: u32 = 1;
 
 /// Geometry snapshot of one visible declarative window surface in back-to-front order.
 #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
@@ -216,6 +216,8 @@ struct ManagedWindow {
     host_position: Option<(f32, f32)>,
     host_size: Option<(f32, f32)>,
     prev_damage: Option<PixelRect>,
+    /// The shadow on the screen belongs to the active window.
+    prev_active: bool,
     presented: bool,
 }
 
@@ -226,6 +228,11 @@ impl ManagedWindow {
         } else {
             (0.0, 0.0, 0.0, 0.0)
         }
+    }
+
+    fn corner_px(&self, scale: f32) -> u32 {
+        let corner = edge::corner(self.shadow, self.level, self.content_h);
+        libm::roundf(corner * scale) as u32
     }
 
     fn outer_size(&self) -> (f32, f32) {
@@ -270,10 +277,10 @@ impl ManagedWindow {
         let mut x1 = libm::ceilf((self.outer_x + ow) * scale) as i32;
         let mut y1 = libm::ceilf((self.outer_y + oh) * scale) as i32;
         if self.shadow {
-            x0 -= SHADOW_PAD_LEFT;
-            y0 -= SHADOW_PAD_TOP;
-            x1 += SHADOW_PAD_RIGHT;
-            y1 += SHADOW_PAD_BOTTOM;
+            x0 -= libm::ceilf(edge::LEFT * scale) as i32;
+            y0 -= libm::ceilf(edge::TOP * scale) as i32;
+            x1 += libm::ceilf(edge::RIGHT * scale) as i32;
+            y1 += libm::ceilf(edge::BOTTOM * scale) as i32;
         }
         clip_rect(x0, y0, x1, y1, screen_px_w, screen_px_h)
     }
@@ -1315,6 +1322,7 @@ impl WindowRouter {
                 host_position: Some((ox, oy)),
                 host_size: None,
                 prev_damage: None,
+                prev_active: false,
                 presented: false,
             };
             managed.sync_bounds_from_host_window(&req);
@@ -1402,6 +1410,7 @@ struct CachedSurface {
     height: u32,
     rgba: Vec<u8>,
     content_rev: u64,
+    corners: edge::Corners,
 }
 
 impl CachedSurface {
@@ -1412,6 +1421,14 @@ impl CachedSurface {
             height,
             rgba: vec![0u8; width as usize * height as usize * 4],
             content_rev: 1,
+            corners: edge::Corners::default(),
+        }
+    }
+
+    /// Sets the corner radius. The next update draws the whole surface again.
+    fn set_corner(&mut self, radius: u32) {
+        if self.corners.set(radius) {
+            self.picture = Picture::default();
         }
     }
 
@@ -1445,6 +1462,7 @@ impl CachedSurface {
             renderer.draw_picture_area_in_frame(&self.picture, area, &mut self.rgba, self.width);
         }
         if changed.is_some() {
+            self.corners.cut(&mut self.rgba, self.width, self.height);
             self.content_rev = self.content_rev.wrapping_add(1).max(1);
         }
         changed
@@ -1468,6 +1486,7 @@ pub struct CranposeHost {
     primary: CachedSurface,
     window_surfaces: Vec<(NodeId, CachedSurface)>,
     areas_scratch: Vec<PixelRect>,
+    shade: ShadePainter,
     needs_initial_paint: bool,
 }
 
@@ -1518,7 +1537,9 @@ impl CranposeHost {
         );
         for w in &router.windows {
             let (cw, ch) = w.content_pixel_size(scale);
-            window_surfaces.push((w.id, CachedSurface::new(cw, ch)));
+            let mut cached = CachedSurface::new(cw, ch);
+            cached.set_corner(w.corner_px(scale));
+            window_surfaces.push((w.id, cached));
         }
         if sync.layout_changed {
             router.in_scope(|| {
@@ -1534,6 +1555,7 @@ impl CranposeHost {
             primary: CachedSurface::new(width_px, height_px),
             window_surfaces,
             areas_scratch: Vec::new(),
+            shade: ShadePainter::default(),
             needs_initial_paint: true,
         }
     }
@@ -1618,7 +1640,7 @@ impl CranposeHost {
         true
     }
 
-    /// Fast-blits a 1:1 RGBA8 body frame straight into the window's cached surface,
+    /// Fast-blits a 1:1 RGBA8 body frame below `body_top_px` straight into the window's cached surface,
     /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window matching `state` is
     /// unobstructed, skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
     #[allow(clippy::too_many_arguments)]
@@ -1626,8 +1648,6 @@ impl CranposeHost {
         &mut self,
         state: cranpose::WindowState,
         body_top_px: u32,
-        border_inset_px: u32,
-        corner_radius_px: u32,
         frame_w: u32,
         frame_h: u32,
         rgba: &[u8],
@@ -1646,12 +1666,6 @@ impl CranposeHost {
             .checked_mul(frame_h as usize)
             .and_then(|px| px.checked_mul(4));
         if expected_bytes != Some(rgba.len()) {
-            return false;
-        }
-        if frame_w <= border_inset_px.saturating_mul(2)
-            || frame_w <= corner_radius_px.saturating_mul(2)
-            || frame_h <= border_inset_px.max(corner_radius_px)
-        {
             return false;
         }
         let Some(idx) = self.router.windows.iter().position(|w| {
@@ -1701,29 +1715,26 @@ impl CranposeHost {
             return false;
         }
 
-        // Preserve the window's 1.5 px border and rounded bottom corners cleanly by updating
-        // two horizontal bands: the main body above the bottom corner arc, and the bottom strip
-        // between the left and right corner arcs.
-        let main_h = frame_h - corner_radius_px;
-        let bottom_h = corner_radius_px - border_inset_px;
-        let stride_bytes = (frame_w as usize) * 4;
-        let main_x = border_inset_px as usize;
-        let main_w = (frame_w - border_inset_px * 2) as usize;
-        for row in 0..main_h as usize {
-            let src_off = row * stride_bytes + main_x * 4;
-            let dst_off = (body_top_px as usize + row) * stride_bytes + main_x * 4;
-            cached.rgba[dst_off..dst_off + main_w * 4]
-                .copy_from_slice(&rgba[src_off..src_off + main_w * 4]);
+        // The edge line and the round corners keep their pixels. A row near a corner is shorter.
+        let corner = cached.corners.radius();
+        if frame_w <= 2 * corner.max(EDGE_LINE) || frame_h <= 2 * corner.max(EDGE_LINE) {
+            return false;
         }
-        if bottom_h > 0 {
-            let bot_x = corner_radius_px as usize;
-            let bot_w = (frame_w - corner_radius_px * 2) as usize;
-            for row in main_h as usize..(frame_h - border_inset_px) as usize {
-                let src_off = row * stride_bytes + bot_x * 4;
-                let dst_off = (body_top_px as usize + row) * stride_bytes + bot_x * 4;
-                cached.rgba[dst_off..dst_off + bot_w * 4]
-                    .copy_from_slice(&rgba[src_off..src_off + bot_w * 4]);
-            }
+        let stride_bytes = (frame_w as usize) * 4;
+        let mut inset_of = |row: u32| {
+            let from_top = body_top_px + row;
+            let from_bottom = frame_h - 1 - row;
+            cached.corners.inset(from_top.min(from_bottom), EDGE_LINE)
+        };
+        let insets: Vec<u32> = (0..frame_h).map(&mut inset_of).collect();
+        let first = if body_top_px == 0 { EDGE_LINE } else { 0 };
+        let rows = first..frame_h - EDGE_LINE;
+        for row in rows.clone() {
+            let inset = insets[row as usize] as usize * 4;
+            let src = row as usize * stride_bytes;
+            let dst = (body_top_px + row) as usize * stride_bytes;
+            cached.rgba[dst + inset..dst + stride_bytes - inset]
+                .copy_from_slice(&rgba[src + inset..src + stride_bytes - inset]);
         }
         cached.content_rev = cached.content_rev.wrapping_add(1).max(1);
 
@@ -1740,35 +1751,31 @@ impl CranposeHost {
         }
 
         hw_fb.hide_cursor();
-        hw_fb.composite_rgba_rect(
-            cx_px + border_inset_px as i32,
-            body_y_px,
-            frame_w - border_inset_px * 2,
-            main_h,
-            border_inset_px,
-            0,
-            frame_w,
-            rgba,
-            false,
-        );
-        if bottom_h > 0 {
+        let mut row = rows.start;
+        while row < rows.end {
+            let inset = insets[row as usize];
+            let mut last = row + 1;
+            while last < rows.end && insets[last as usize] == inset {
+                last += 1;
+            }
             hw_fb.composite_rgba_rect(
-                cx_px + corner_radius_px as i32,
-                body_y_px + main_h as i32,
-                frame_w - corner_radius_px * 2,
-                bottom_h,
-                corner_radius_px,
-                main_h,
+                cx_px + inset as i32,
+                body_y_px + row as i32,
+                frame_w - inset * 2,
+                last - row,
+                inset,
+                row,
                 frame_w,
                 rgba,
                 false,
             );
+            row = last;
         }
         if let Some(flush) = clip_rect(
-            cx_px + border_inset_px as i32,
-            body_y_px,
-            cx_px + (frame_w - border_inset_px) as i32,
-            body_y_px + (frame_h - border_inset_px) as i32,
+            cx_px + EDGE_LINE as i32,
+            body_y_px + rows.start as i32,
+            cx_px + (frame_w - EDGE_LINE) as i32,
+            body_y_px + rows.end as i32,
             self.width_px,
             self.height_px,
         ) {
@@ -1870,10 +1877,14 @@ impl CranposeHost {
         let scale = self.router.scale;
         for w in &self.router.windows {
             let (cw, ch) = w.content_pixel_size(scale);
+            let corner = w.corner_px(scale);
             if let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == w.id) {
                 cached.ensure_size(cw, ch);
+                cached.set_corner(corner);
             } else {
-                self.window_surfaces.push((w.id, CachedSurface::new(cw, ch)));
+                let mut cached = CachedSurface::new(cw, ch);
+                cached.set_corner(corner);
+                self.window_surfaces.push((w.id, cached));
             }
         }
         sync.layout_changed
@@ -1886,7 +1897,6 @@ impl CranposeHost {
         show_cursor: bool,
         pace_vsync: bool,
     ) -> crate::gpu_compositor::GpuComposeOutcome {
-        const GPU_FROST_RADIUS: u8 = 7;
         let scale = self.router.scale;
         let active_root = self.router.active_root;
         let mut focused_host_id = None;
@@ -1915,8 +1925,8 @@ impl CranposeHost {
                 height: cached.height,
                 content_rev: cached.content_rev,
                 visible: win.visible,
-                translucent: win.transparent,
-                backdrop_blur_radius: if win.transparent { GPU_FROST_RADIUS } else { 0 },
+                translucent: win.transparent || cached.corners.radius() > 0,
+                backdrop_blur_radius: 0,
                 rgba: &cached.rgba,
             });
         }
@@ -2028,12 +2038,16 @@ impl CranposeHost {
         }
 
         let z_dirty = core::mem::take(&mut self.router.z_dirty);
+        let active_root = self.router.active_root;
         for win in &mut self.router.windows {
             if !win.visible {
                 continue;
             }
             let cur_dmg = win.damage_rect(scale, sw, sh);
-            if win.prev_damage != cur_dmg || z_dirty {
+            let active = active_root == RootId::Window(win.id);
+            let faded = win.shadow && win.prev_active != active;
+            win.prev_active = active;
+            if win.prev_damage != cur_dmg || z_dirty || faded {
                 if let Some(prev) = win.prev_damage {
                     damage = union_rect(damage, prev);
                 }
@@ -2098,7 +2112,7 @@ impl CranposeHost {
         }
 
         let cpu_takeover_full = crate::gpu_compositor::take_cpu_full_redraw_needed();
-        let Some(mut d) = (if cpu_takeover_full {
+        let Some(d) = (if cpu_takeover_full {
             Some(PixelRect {
                 x: 0,
                 y: 0,
@@ -2111,36 +2125,6 @@ impl CranposeHost {
             return false;
         };
         let cpu_t0 = crate::cpu::now_nanos();
-        // Expand partial damage by frosted-glass halo radius when intersecting a transparent
-        // window's blur influence neighborhood (including changes just outside the glass edge!)
-        // so blurred backdrop edges stay completely seamless when underlying content changes.
-        const FROST_RADIUS: u32 = 7;
-        const FROST_HALO: i32 = (FROST_RADIUS * 2) as i32;
-        if self.router.windows.iter().any(|w| {
-            w.visible
-                && w.transparent
-                && w.damage_rect(scale, sw, sh)
-                    .and_then(|wd| {
-                        clip_rect(
-                            wd.x as i32 - FROST_HALO,
-                            wd.y as i32 - FROST_HALO,
-                            (wd.x + wd.width) as i32 + FROST_HALO,
-                            (wd.y + wd.height) as i32 + FROST_HALO,
-                            sw,
-                            sh,
-                        )
-                    })
-                    .is_some_and(|influence| intersect_rect(influence, d).is_some())
-        }) && let Some(expanded) = clip_rect(
-            d.x as i32 - FROST_HALO,
-            d.y as i32 - FROST_HALO,
-            (d.x + d.width) as i32 + FROST_HALO,
-            (d.y + d.height) as i32 + FROST_HALO,
-            sw,
-            sh,
-        ) {
-            d = expanded;
-        }
         crate::gpu_compositor::count_cpu_redrawn_px(u64::from(d.width) * u64::from(d.height));
 
         hw_fb.hide_cursor();
@@ -2156,7 +2140,6 @@ impl CranposeHost {
             false,
         );
 
-        let active_root = self.router.active_root;
         for win in &self.router.windows {
             if !win.visible {
                 continue;
@@ -2173,19 +2156,9 @@ impl CranposeHost {
             let ow = libm::roundf(ow_f * scale) as i32;
             let oh = libm::roundf(oh_f * scale) as i32;
             if win.shadow {
-                if !win.transparent {
-                    // Opaque windows overwrite their entire outer rect below, so only
-                    // paint the protruding right and bottom drop-shadow strips.
-                    fill_clipped(hw_fb, ox + ow, oy + 4, 6, oh + 6, d, 0, 0, 0, 44);
-                    fill_clipped(hw_fb, ox, oy + oh, ow, 10, d, 0, 0, 0, 44);
-                    fill_clipped(hw_fb, ox + ow, oy + 8, 4, oh, d, 0, 0, 0, 88);
-                    fill_clipped(hw_fb, ox + 4, oy + oh, ow - 4, 8, d, 0, 0, 0, 88);
-                } else {
-                    // Inset ambient shadow beneath rounded translucent glass windows so
-                    // rectangular shadow corners never protrude past the curved glass edges.
-                    fill_clipped(hw_fb, ox + 10, oy + oh - 4, (ow - 20).max(0), 14, d, 0, 0, 0, 42);
-                    fill_clipped(hw_fb, ox + 16, oy + oh + 2, (ow - 32).max(0), 10, d, 0, 0, 0, 26);
-                }
+                let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
+                let body = (ox, oy, ox + ow, oy + oh);
+                self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
             }
             if win.decorations {
                 let focused = active_root == RootId::Window(win.id);
@@ -2243,30 +2216,31 @@ impl CranposeHost {
             ) else {
                 continue;
             };
-            if let Some(vis) = intersect_rect(crect, d) {
-                if win.transparent {
-                    hw_fb.frost_shadow_behind_rgba_rect(
-                        vis.x as i32,
-                        vis.y as i32,
-                        vis.width,
-                        vis.height,
-                        (vis.x as i32 - cx_px) as u32,
-                        (vis.y as i32 - cy_px) as u32,
-                        cached.width,
-                        &cached.rgba,
-                        FROST_RADIUS,
-                    );
+            let Some(vis) = intersect_rect(crect, d) else {
+                continue;
+            };
+            // Only the corner rows of an opaque window need the slower blend.
+            let corner = cached.corners.radius() as i32;
+            let bottom = cy_px + cached.height as i32;
+            for (y0, y1, blend) in [
+                (cy_px, cy_px + corner, true),
+                (cy_px + corner, bottom - corner, win.transparent),
+                (bottom - corner, bottom, true),
+            ] {
+                let (y0, y1) = (y0.max(vis.y as i32), y1.min((vis.y + vis.height) as i32));
+                if y1 <= y0 {
+                    continue;
                 }
                 hw_fb.composite_rgba_rect(
                     vis.x as i32,
-                    vis.y as i32,
+                    y0,
                     vis.width,
-                    vis.height,
+                    (y1 - y0) as u32,
                     (vis.x as i32 - cx_px) as u32,
-                    (vis.y as i32 - cy_px) as u32,
+                    (y0 - cy_px) as u32,
                     cached.width,
                     &cached.rgba,
-                    win.transparent,
+                    blend,
                 );
             }
         }
@@ -2281,6 +2255,62 @@ impl CranposeHost {
             hw_fb.draw_cursor(cx, cy);
         }
         true
+    }
+}
+
+/// Paints window shadows. It keeps the two density rows between frames.
+#[derive(Default)]
+struct ShadePainter {
+    across: Vec<u8>,
+    down: Vec<u8>,
+}
+
+impl ShadePainter {
+    /// Darkens the pixels of `clip` around the window `body` (left, top, right, bottom).
+    /// `reach` is the window with its shadow. The body stays free, except for its corners.
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        hw_fb: &mut fb::Framebuffer,
+        body: (i32, i32, i32, i32),
+        corner: i32,
+        reach: PixelRect,
+        clip: PixelRect,
+        scale: f32,
+        strength: u32,
+    ) {
+        let Some(area) = intersect_rect(reach, clip) else {
+            return;
+        };
+        let (left, top, right, bottom) = body;
+        let (x0, x1) = (area.x as i32, (area.x + area.width) as i32);
+        let (y0, y1) = (area.y as i32, (area.y + area.height) as i32);
+        if x0 >= left && x1 <= right && y0 >= top + corner && y1 <= bottom - corner {
+            return;
+        }
+        let drop = edge::drop_px(scale);
+        edge::density(left, right, x0..x1, scale, &mut self.across);
+        edge::density(top + drop, bottom + drop, y0..y1, scale, &mut self.down);
+        for y in y0..y1 {
+            let row = u32::from(self.down[(y - y0) as usize]) * strength / 255;
+            if row == 0 {
+                continue;
+            }
+            let mut dark = |from: i32, to: i32| {
+                let (from, to) = (from.max(x0), to.min(x1));
+                if from < to {
+                    let cover = &self.across[(from - x0) as usize..(to - x0) as usize];
+                    hw_fb.darken_shadow_row(from as u32, y as u32, cover, row);
+                }
+            };
+            if y < top || y >= bottom {
+                dark(x0, x1);
+            } else {
+                let inside = if y < top + corner || y >= bottom - corner { corner } else { 0 };
+                dark(x0, left + inside);
+                dark(right - inside, x1);
+            }
+        }
     }
 }
 

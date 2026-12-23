@@ -14,8 +14,8 @@ use crate::search_index::IndexHit;
 use crate::web::SearchResult;
 use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
-pub const TOP_BAR_H: f32 = 38.0;
-pub const DOCK_AREA_H: f32 = 66.0;
+pub const TOP_BAR_H: f32 = 30.0;
+pub const DOCK_AREA_H: f32 = 74.0;
 pub const TITLE_BAR_H: f32 = 34.0;
 pub const MIN_WIN_W: f32 = 460.0;
 pub const MIN_WIN_H: f32 = 300.0;
@@ -95,6 +95,23 @@ impl AppId {
         }
     }
 
+    /// Name for window titles, the menu bar, menus and the dock.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Chat => "AI Chat",
+            Self::Kiwix => "Kiwix",
+            Self::Files => "Files",
+            Self::Editor => "Code Studio",
+            Self::Web => "Web Search",
+            Self::Models => "Models",
+            Self::Triage => "System Settings",
+            Self::Terminal => "Terminal",
+            Self::ComposeApp => "Scripts",
+            Self::Guest => "Containers",
+            Self::CranVr => "CranVR",
+        }
+    }
+
     pub const fn dock_label(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
@@ -111,7 +128,7 @@ impl AppId {
         }
     }
 
-    /// Clean user-facing label shown in the daily dock.
+    /// Short name that the launcher finds as well.
     pub const fn shell_label(self) -> &'static str {
         match self {
             Self::Chat => "AI Chat",
@@ -294,7 +311,7 @@ impl SnapZone {
         match self {
             Self::Left => WinRect { x: p, y: p, w: hw, h: ah },
             Self::Right => WinRect { x: p + hw + g, y: p, w: aw - hw - g, h: ah },
-            Self::Maximize => WinRect { x: p, y: p, w: aw, h: ah },
+            Self::Maximize => WinRect { x: 0.0, y: 0.0, w: ws_w, h: ws_h },
             Self::TopLeft => WinRect { x: p, y: p, w: hw, h: hh },
             Self::TopRight => WinRect { x: p + hw + g, y: p, w: aw - hw - g, h: hh },
             Self::BottomLeft => WinRect { x: p, y: p + hh + g, w: hw, h: ah - hh - g },
@@ -357,6 +374,15 @@ pub struct WindowState {
     pub saved_rect: WinRect,
 }
 
+/// Menus of the menu bar that the desktop provides itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarMenu {
+    System,
+    App,
+    Window,
+    Container,
+}
+
 pub struct DesktopState {
     pub screen_w: f32,
     pub screen_h: f32,
@@ -369,7 +395,7 @@ pub struct DesktopState {
     pub power_menu_open: bool,
     pub clipboard_open: bool,
     pub dock_overflow_open: bool,
-    pub container_menu_open: bool,
+    pub bar_menu: Option<BarMenu>,
     pub open_tray_id: Option<u64>,
     pub open_menubar_menu: Option<(u64, usize, u64, u64)>,
     pub active_native_window: Option<cranpose::WindowState>,
@@ -449,7 +475,7 @@ impl DesktopState {
             power_menu_open: false,
             clipboard_open: false,
             dock_overflow_open: false,
-            container_menu_open: false,
+            bar_menu: None,
             open_tray_id: None,
             open_menubar_menu: None,
             active_native_window: None,
@@ -575,7 +601,7 @@ impl DesktopState {
             || self.power_menu_open
             || self.clipboard_open
             || self.dock_overflow_open
-            || self.container_menu_open
+            || self.bar_menu.is_some()
             || self.open_tray_id.is_some()
             || self.open_menubar_menu.is_some()
             || self.context_menu.is_some()
@@ -586,7 +612,7 @@ impl DesktopState {
         self.power_menu_open = false;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
-        self.container_menu_open = false;
+        self.bar_menu = None;
         self.open_tray_id = None;
         self.open_menubar_menu = None;
         self.context_menu = None;
@@ -605,10 +631,7 @@ impl DesktopState {
     }
 
     pub fn open_context_menu(&mut self, sx: f32, sy: f32) {
-        self.launcher_open = false;
-        self.power_menu_open = false;
-        self.clipboard_open = false;
-        self.dock_overflow_open = false;
+        self.close_popovers();
         let wx = sx.clamp(8.0, (self.workspace_w() - 246.0).max(8.0));
         let wy = (sy - TOP_BAR_H).clamp(8.0, (self.workspace_h() - 320.0).max(8.0));
         self.context_menu = Some((wx, wy));
@@ -699,12 +722,7 @@ impl DesktopState {
             w.maximized = false;
         } else {
             w.saved_rect = w.rect;
-            w.rect = WinRect {
-                x: WORKSPACE_PAD,
-                y: WORKSPACE_PAD,
-                w: (ws_w - WORKSPACE_PAD * 2.0).max(MIN_WIN_W),
-                h: (ws_h - WORKSPACE_PAD * 2.0).max(MIN_WIN_H),
-            };
+            w.rect = SnapZone::Maximize.rect_for(ws_w, ws_h);
             w.maximized = true;
         }
         self.layout_rev = self.layout_rev.wrapping_add(1);
@@ -789,12 +807,7 @@ impl DesktopState {
                 .map(|id| {
                     let w = self.windows[id.index()];
                     let r = if w.maximized {
-                        WinRect {
-                            x: WORKSPACE_PAD,
-                            y: WORKSPACE_PAD,
-                            w: (ws_w - WORKSPACE_PAD * 2.0).max(MIN_WIN_W),
-                            h: (ws_h - WORKSPACE_PAD * 2.0).max(MIN_WIN_H),
-                        }
+                        SnapZone::Maximize.rect_for(ws_w, ws_h)
                     } else {
                         w.rect
                     };

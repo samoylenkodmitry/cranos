@@ -43,6 +43,12 @@ pub fn update_primary_screen(logical_w: f32, logical_h: f32, scale: f32) {
 }
 
 /// Returns and clears any pending save notification toast produced by `CranosFilePicker`.
+/// Size of the primary screen in points.
+pub fn screen_size() -> (f32, f32) {
+    let (w, h, _) = *SCREEN_METRICS.lock();
+    (w, h)
+}
+
 pub fn take_toast() -> Option<String> {
     LAST_SAVED_TOAST.lock().take()
 }

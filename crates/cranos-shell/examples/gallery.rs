@@ -1,0 +1,279 @@
+//! Draws the desktop parts into PNG files on the host.
+//!
+//! `cargo run -p cranos-shell --example gallery -- <folder>`
+use std::io::Write;
+use std::rc::Rc;
+
+use cranos_shell::chrome::{Bar, FramedBody, LightActions};
+use cranos_shell::controls::*;
+use cranos_shell::menu::{Command, Menu, MenuItem};
+use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use cranos_shell::shell::*;
+use cranos_shell::theme::{self, Appearance, palette, radius, size, space, strong, text};
+use cranos_shell::{FONTS, wallpaper};
+use cranpose::LayerShape;
+use cranpose::prelude::*;
+use cranpose_app_shell::{AppShell, default_root_key};
+use cranpose_render_common::text_fonts::TextFonts;
+use cranpose_render_pixels::PixelsRenderer;
+
+const W: u32 = 1280;
+const H: u32 = 800;
+
+fn none() {}
+
+fn place(x: f32, y: f32, content: impl Fn() + 'static) {
+    Box(Modifier::empty().absolute_offset(x, y), BoxSpec::default(), move || content());
+}
+
+#[composable]
+fn Icons() {
+    let icons = [
+        AppIcon::Launcher, AppIcon::Files, AppIcon::Chat, AppIcon::Models, AppIcon::Settings, AppIcon::Terminal,
+        AppIcon::Editor, AppIcon::Web, AppIcon::Library, AppIcon::Scripts, AppIcon::Containers, AppIcon::Headset,
+        AppIcon::Program, AppIcon::Monitor, AppIcon::Letter("Google Chrome".into()), AppIcon::Letter("Calculator".into()),
+    ];
+    for (i, icon) in icons.into_iter().enumerate() {
+        let (col, row) = ((i % 8) as f32, (i / 8) as f32);
+        place(30.0 + col * 150.0, 40.0 + row * 150.0, move || AppIconView(icon.clone(), 128.0, String::new()));
+    }
+    let symbols = [
+        Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
+        Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,
+        Symbol::Power, Symbol::Restart, Symbol::Gear, Symbol::Grid, Symbol::Folder, Symbol::Document,
+        Symbol::Image, Symbol::Drive, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
+        Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
+        Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
+        Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
+        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info,
+    ];
+    for (i, symbol) in symbols.into_iter().enumerate() {
+        let (col, row) = ((i % 16) as f32, (i / 16) as f32);
+        place(40.0 + col * 76.0, 380.0 + row * 90.0, move || SymbolView(symbol, 44.0, palette().label));
+        place(88.0 + col * 76.0, 400.0 + row * 90.0, move || SymbolView(symbol, 16.0, palette().label));
+    }
+}
+
+#[composable]
+fn Window(title: String, active: bool, w: f32, h: f32, body: impl Fn() + 'static) {
+    let body = Rc::new(body);
+    let lights = LightActions { close: Some(Action::new(none)), minimize: Some(Action::new(none)), zoom: Some(Action::new(none)) };
+    let shape = Modifier::empty()
+        .size_points(w, h)
+        .drop_shadow(
+            LayerShape::Rounded(RoundedCornerShape::uniform(radius::WINDOW)),
+            move |s| { s.radius = if active { 26.0 } else { 14.0 }; s.offset.y = 10.0; s.alpha = 0.45; },
+        )
+        .rounded_corners(radius::WINDOW)
+        .clip_to_bounds();
+    Box(shape, BoxSpec::default(), move || {
+        let bar = Bar {
+            title: title.clone(),
+            detail: String::new(),
+            active,
+            maximized: false,
+            actions: lights.clone(),
+            drag: Modifier::empty(),
+            inset: 90.0,
+        };
+        let body = Rc::clone(&body);
+        let search = || IconButton(String::new(), "Search".into(), Symbol::Search, false, true, none);
+        FramedBody(34.0, Some(bar), palette().window, Modifier::empty(), search, move || {
+            let body = Rc::clone(&body);
+            Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || body());
+        });
+    });
+}
+
+#[composable]
+fn Desktop() {
+    let p = palette();
+    let pixels = wallpaper::render(theme::appearance(), W, H);
+    let image = ImageBitmap::from_rgba8(W, H, pixels).expect("wallpaper");
+    Box(
+        Modifier::empty().fill_max_size().draw_behind(move |scope| scope.draw_image(image.clone())),
+        BoxSpec::default(),
+        || {},
+    );
+    place(0.0, 0.0, move || {
+        Row(
+            Modifier::empty().size_points(W as f32, 30.0).background(p.menu_bar).padding_symmetric(space::S, 0.0),
+            RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+            || {
+                BarSymbol(String::new(), "System".into(), Symbol::Logo, None, String::new(), false, false, none);
+                BarText(String::new(), "Settings".into(), true, false, false, none);
+                for name in ["File", "Edit", "View", "Window"] {
+                    BarText(String::new(), name.into(), false, name == "View", false, none);
+                }
+                Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                BarSymbol(String::new(), "Model".into(), Symbol::Chip, None, "42 tok/s".into(), false, false, none);
+                for s in [Symbol::Clipboard, Symbol::Speaker, Symbol::Wifi, Symbol::Search, Symbol::Controls] {
+                    BarSymbol(String::new(), "x".into(), s, None, String::new(), false, false, none);
+                }
+                BarText(String::new(), "Wed Dec 23  09:41".into(), false, false, false, none);
+            },
+        );
+    });
+    place(560.0, 90.0, || {
+        Window("Files".into(), false, 520.0, 340.0, || {});
+    });
+    place(90.0, 120.0, move || {
+        Window("Settings".into(), true, 760.0, 500.0, move || {
+            Sidebar(move || {
+                let rows = [
+                    (Symbol::Wifi, p.blue, "Network"), (Symbol::Speaker, p.pink, "Sound"), (Symbol::Display, p.blue, "Displays"),
+                    (Symbol::Drive, p.gray, "Storage"), (Symbol::Grid, p.purple, "Applications"), (Symbol::Download, p.teal, "App Installer"),
+                    (Symbol::Keyboard, p.gray, "Keyboard"), (Symbol::Pulse, p.green, "Diagnostics"),
+                ];
+                for (i, (s, c, name)) in rows.into_iter().enumerate() {
+                    SidebarRow(String::new(), s, Some(c), name.into(), i == 1, none);
+                }
+            });
+            Column(
+                Modifier::empty().weight(1.0).fill_max_height().padding(space::L),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::M)),
+                move || {
+                    Text("Sound", Modifier::empty(), strong(p.label, size::TITLE));
+                    Group(|| {
+                        GroupRow("Output".into(), "HDMI, 48 kHz stereo".into(), || {
+                            Badge("Playing".into(), palette().green);
+                        });
+                        Separator(0.0);
+                        GroupRow("Play sound effects".into(), String::new(), || Switch(String::new(), "Effects".into(), true, none));
+                        Separator(0.0);
+                        GroupRow("Mute".into(), String::new(), || Switch(String::new(), "Mute".into(), false, none));
+                        Separator(0.0);
+                        GroupRow("Channels".into(), String::new(), || {
+                            Segments(String::new(), vec!["Stereo".into(), "Mono".into()], 0, |_| {});
+                        });
+                    });
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+                        || {
+                            PushButton(String::new(), "Test tone".into(), ButtonKind::Normal, true, none);
+                            PushButton(String::new(), "Apply".into(), ButtonKind::Primary, true, none);
+                            PushButton(String::new(), "Reset".into(), ButtonKind::Destructive, true, none);
+                            PushButton(String::new(), "Unavailable".into(), ButtonKind::Normal, false, none);
+                        },
+                    );
+                    Text("Second line of explanation", Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                },
+            );
+        });
+    });
+    place(930.0, 36.0, || {
+        Column(
+            panel(Modifier::empty().width(320.0), radius::PANEL).rounded_corners(radius::PANEL).padding(space::M),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
+            || {
+                ControlTile(String::new(), Symbol::Wifi, true, "Network".into(), "Ethernet, 10.0.2.15".into(), none);
+                ControlTile(String::new(), Symbol::SpeakerOff, false, "Sound".into(), "Muted".into(), none);
+            },
+        );
+    });
+    place(930.0, 200.0, || {
+        Column(panel(Modifier::empty().size_points(240.0, 117.0), radius::PANEL).rounded_corners(radius::PANEL), ColumnSpec::default(), || {
+            Menu(vec![
+                Command::new("About CranOS", || {}).into(),
+                MenuItem::Separator,
+                Command::new("Settings...", || {}).symbol(Symbol::Gear).hint("Alt+,").into(),
+                Command::new("Tile Windows", || {}).checked(true).into(),
+                Command::new("Unavailable", || {}).enabled(false).into(),
+            ]);
+        });
+    });
+    let item = |name: &str, icon: AppIcon, running: bool| DockItem {
+        tag: name.into(), name: name.into(), icon, badge: String::new(), running, open: false, on_click: Action::new(none),
+    };
+    let mut two = item("Example 2", AppIcon::Program, true);
+    two.badge = "2".into();
+    let groups = vec![
+        vec![item("Launcher", AppIcon::Launcher, false), item("Files", AppIcon::Files, true), item("Chat", AppIcon::Chat, false),
+             item("Models", AppIcon::Models, false), item("Settings", AppIcon::Settings, true)],
+        vec![item("Terminal", AppIcon::Terminal, true), two, item("Chrome", AppIcon::Letter("Google Chrome".into()), true)],
+    ];
+    let width = dock_width(8, 1);
+    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _, _| {})));
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend((data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend(kind);
+    out.extend(data);
+    let mut crc = u32::MAX;
+    for &b in &out[start..] {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    out.extend((!crc).to_be_bytes());
+}
+
+/// PNG with stored blocks. The gallery needs no compression crate for it.
+fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for row in rgba.chunks_exact(width as usize * 4) {
+        raw.push(0);
+        raw.extend(row);
+    }
+    let mut z = vec![0x78, 1];
+    let blocks = raw.chunks(65535).count();
+    for (i, block) in raw.chunks(65535).enumerate() {
+        z.push(u8::from(i + 1 == blocks));
+        z.extend((block.len() as u16).to_le_bytes());
+        z.extend((!(block.len() as u16)).to_le_bytes());
+        z.extend(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in &raw {
+        a = (a + u32::from(v)) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut head = Vec::new();
+    head.extend(width.to_be_bytes());
+    head.extend(height.to_be_bytes());
+    head.extend([8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &head);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn save(path: std::path::PathBuf, content: fn()) {
+    let fonts = TextFonts::from_fonts_or_default(&FONTS);
+    let size = (W as f32, H as f32);
+    let started = std::time::Instant::now();
+    let mut shell = AppShell::new_with_size_and_density(
+        PixelsRenderer::with_text_fonts(fonts), default_root_key(), content, (W, H), size, 1.0);
+    let mut frame = vec![0u8; (W * H * 4) as usize];
+    let composed = started.elapsed();
+    let mut times: Vec<_> = (0..40)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            shell.renderer().draw(&mut frame, W, H);
+            started.elapsed()
+        })
+        .collect();
+    times.sort();
+    std::fs::File::create(&path).and_then(|mut f| f.write_all(&png(W, H, &frame))).expect("write");
+    println!("{} compose {composed:?} draw {:?}", path.display(), times[times.len() / 2]);
+}
+
+fn main() {
+    let folder = std::path::PathBuf::from(std::env::args().nth(1).expect("output folder"));
+    std::fs::create_dir_all(&folder).expect("folder");
+    for look in [Appearance::Dark, Appearance::Light] {
+        theme::set_appearance(look);
+        save(folder.join(format!("icons-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
+        });
+        save(folder.join(format!("desktop-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());
+        });
+    }
+}

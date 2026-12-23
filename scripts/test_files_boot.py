@@ -93,6 +93,11 @@ def exercise(port, capture):
     wait(lambda: "files:menu:open" in shown(), "the menu has no Open")
     row = shown()["files:menu:open"]
     assert abs(row["x"] - point[0]) < 40 and 0 <= row["y"] - point[1] < 40, (point, row)
+    # Return and Space do not reach the list behind the menu.
+    for code in ("Enter", " "):
+        key(code)
+        time.sleep(1)
+        assert "files:menu:open" in shown() and "files:list" not in shown(), f"{code!r} went to the list behind the menu"
     d.press(tag="files:menu:open")
     wait(lambda: "files:list" in shown() and any("walrus" in c["label"] for c in d.controls()), "Open shows another file")
     key("Escape")

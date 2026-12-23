@@ -217,6 +217,15 @@ class Files:
 
 def use_window(f):
     f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
+    # The menu knows the folders of the programs before anybody looked at the disk.
+    f.open("vol0:/", "cranos")
+    f.click("cranos", button=1)
+    f.wait(lambda: "files:menu:trash" in f.shown(), "a right click opens no menu")
+    f.d.screen("files-programs")
+    menu = f.shown()
+    assert not menu["files:menu:trash"]["enabled"] and not menu["files:menu:rename"]["enabled"], menu
+    assert any(c["label"] == "CranOS keeps its programs here." for c in f.d.controls()), "the menu gives no reason"
+    f.key("Escape")
     f.open("vol0:/docs", "report.txt")
     assert json.loads(f.client.get("/storage/service")[0])["state"] == "stopped"
     f.click("report.txt", button=1)

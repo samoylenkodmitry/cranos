@@ -388,17 +388,18 @@ pub fn closed(vol: &str) -> Option<String> {
     }
 }
 
-/// Reason why nobody can rename or move one of these items, as far as CranOS knows it now.
+/// Reason why nobody can rename or move one of these items, as far as CranOS knows it now. Before the
+/// first look at a volume only an installed system on it is unknown.
 pub fn refusal(places: &[Place]) -> Option<String> {
     let first = places.first()?;
-    let survey = known(first.vol())?;
+    let survey = known(first.vol()).unwrap_or_default();
     let claims = claims();
     places.iter().find_map(|place| rules::refusal(&survey, &claims, place))
 }
 
 /// Reason why nobody can make an entry in this folder.
 pub fn refuses_new(folder: &Place) -> Option<String> {
-    rules::refuses_new(&known(folder.vol())?, folder)
+    rules::refuses_new(&known(folder.vol()).unwrap_or_default(), folder)
 }
 
 fn known(vol: &str) -> Option<Survey> {

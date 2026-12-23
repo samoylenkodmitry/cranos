@@ -140,6 +140,8 @@ pub fn finish() {
     let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
     // The storage service stands still now, so a store that waits for it does not open.
     while step() && now_nanos() < limit && !STORE_COMES.load(Ordering::Acquire) {
+        // The main loop stands still too, and it is the one that takes the answers of the drive.
+        let _ = nvme::background::poll();
         core::hint::spin_loop();
     }
 }

@@ -1,12 +1,14 @@
 //! Play numbered frames through a model of the cyclic device buffer.
 use cranos_runtime::audio::{
     AudioConfig, FRAME_BYTES, OutputSink, PACKET_BYTES, PLAYBACK_BYTES, RATE,
-    mixer::Source,
+    gaps::{Cause, Causes, Gap, GapSource, KEPT},
+    mixer::{LEAD, LOW, Source},
     player::{Action, Frame, Player, Route, STALL_NS, position},
 };
 
 const MS: u64 = 1_000_000;
 const SOURCE: Source = Source::Process(1);
+const OTHER: Source = Source::Process(2);
 const PERIOD: usize = PACKET_BYTES / FRAME_BYTES;
 
 struct Machine {
@@ -74,7 +76,7 @@ impl Machine {
             .flat_map(|n| frame(n).into_iter().flat_map(i16::to_le_bytes))
             .collect();
         self.next += PERIOD;
-        self.rejected += usize::from(self.player.mixer.write_or_drop(SOURCE, &pcm) == Some(0));
+        self.rejected += usize::from(self.player.mixer.write_or_drop(self.now, SOURCE, &pcm) == Some(0));
     }
 
     fn wait(&mut self, ns: u64) {
@@ -98,7 +100,11 @@ impl Machine {
     }
 
     fn step(&mut self) -> Action {
-        self.player.step(self.now, self.route, self.position, &mut self.buffer)
+        let action = self.player.step(self.now, self.route, self.position, &mut self.buffer);
+        let mixer = &self.player.mixer;
+        assert_eq!(mixer.causes.total(), mixer.underruns);
+        assert!(mixer.active_sources().iter().all(|s| s.causes.total() == s.underruns));
+        action
     }
 
     /// Another core takes a packet. It cannot start the device.
@@ -143,6 +149,14 @@ impl Machine {
                 poll += poll_ns;
             }
             self.wait(write.min(poll).min(end) - self.now);
+        }
+    }
+
+    /// Another source writes periods that take part in the mix without sound.
+    fn other(&mut self, periods: usize) {
+        for _ in 0..periods {
+            let written = self.player.mixer.write(self.now, OTHER, &[1; PACKET_BYTES]);
+            assert_eq!(written, Some(PACKET_BYTES));
         }
     }
 
@@ -233,7 +247,6 @@ fn a_step_after_each_packet_covers_a_blocked_desktop() {
 
 #[test]
 fn bursty_guests_mix_without_gaps_and_end_alone() {
-    const OTHER: Source = Source::Process(2);
     let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
     assert!(m.player.open(OTHER));
     // Its samples take part in the mix without a change of the numbers.
@@ -253,7 +266,7 @@ fn bursty_guests_mix_without_gaps_and_end_alone() {
         }
         if ms >= 1_000 && ms < 4_000 && ms % 16 == 9 {
             while second < (ms - 1_000) / 5 {
-                assert_eq!(m.player.mixer.write(OTHER, &samples), Some(PACKET_BYTES));
+                assert_eq!(m.player.mixer.write(m.now, OTHER, &samples), Some(PACKET_BYTES));
                 second += 1;
             }
             m.packet_step();
@@ -271,7 +284,6 @@ fn bursty_guests_mix_without_gaps_and_end_alone() {
 
 #[test]
 fn a_new_source_costs_a_late_one_at_most_one_gap() {
-    const OTHER: Source = Source::Process(2);
     for late in [0, 4, 8, 10, 12, 14] {
         let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
         assert!(m.player.open(OTHER));
@@ -288,7 +300,7 @@ fn a_new_source_costs_a_late_one_at_most_one_gap() {
             if ms >= 1_000 && ms % 16 == 9 {
                 // The new source starts with 25 ms of samples in its queue.
                 while other < 5 + (ms - 1_000) / 5 {
-                    assert_eq!(m.player.mixer.write(OTHER, &[1; PACKET_BYTES]), Some(PACKET_BYTES));
+                    assert_eq!(m.player.mixer.write(m.now, OTHER, &[1; PACKET_BYTES]), Some(PACKET_BYTES));
                     other += 1;
                 }
                 m.packet_step();
@@ -379,4 +391,212 @@ fn a_device_without_a_buffer_does_not_hold_the_client() {
     m.pause(300);
     assert_eq!((m.rejected, m.position), (0, None));
     assert_eq!(m.player.mixer.active_sources()[0].queued_frames, 0);
+}
+
+/// Play for one second. The last step leaves a full lead and an empty queue.
+fn playing(sources: usize) -> Machine {
+    let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
+    if sources == 2 {
+        assert!(m.player.open(OTHER));
+        assert!(m.player.mixer.set_source_gain(OTHER, 100, true));
+    }
+    for period in 0..200 {
+        for _ in 0..if period == 0 { 10 } else { 1 } {
+            m.period();
+            if sources == 2 {
+                m.other(1);
+            }
+        }
+        m.poll();
+        m.wait(5 * MS);
+    }
+    m.poll();
+    assert_eq!((m.gaps, m.player.mixer.causes), (0, Causes::default()));
+    m
+}
+
+fn causes(late_alone: u64, late_in_mix: u64, device_empty: u64) -> Causes {
+    Causes { late_alone, late_in_mix, device_empty }
+}
+
+/// Compare the counters of the mixer and of each source with the only gap.
+fn only_gap(m: &Machine, total: Causes, each: &[Causes]) -> Gap {
+    let mixer = &m.player.mixer;
+    assert_eq!((mixer.causes, mixer.underruns), (total, total.total()));
+    let sources = mixer.active_sources();
+    assert_eq!(sources.iter().map(|s| s.causes).collect::<Vec<_>>(), each);
+    assert!(sources.iter().all(|s| s.underruns == s.causes.total()));
+    let gaps: Vec<Gap> = mixer.gaps.iter().copied().collect();
+    assert_eq!((gaps.len(), gaps[0].number, gaps[0].moment.now), (1, 1, m.now));
+    gaps[0]
+}
+
+fn source(gap: &Gap, owner: Source) -> GapSource {
+    *gap.sources.iter().flatten().find(|s| s.owner == owner).unwrap()
+}
+
+#[test]
+fn a_late_guest_alone_is_late_for_the_poll_and_for_its_own_packet() {
+    // The desktop polls each five ms, or it is blocked until the packet comes.
+    for blocked in [false, true] {
+        let mut m = playing(1);
+        let packet = m.now - 5 * MS;
+        while !blocked && m.player.mixer.underruns == 0 {
+            m.wait(5 * MS);
+            m.poll();
+        }
+        if blocked {
+            // The guest writes three periods at once. Each one moves the clock.
+            m.wait(60 * MS);
+            for _ in 0..3 {
+                m.period();
+                m.packet_step();
+            }
+        }
+        let gap = only_gap(&m, causes(1, 0, 0), &[causes(1, 0, 0)]);
+        let guest = source(&gap, SOURCE);
+        assert_eq!((guest.cause, gap.moment.device_ahead), (Some(Cause::LateAlone), Some(0)));
+        if blocked {
+            // The packet that found the gap is in the queue already.
+            assert_eq!((guest.queued_frames, guest.since_packet_ns), (PERIOD, Some(0)));
+            assert_eq!(guest.pause_ns, Some(m.now - packet));
+            assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (Some(0), Some(60 * MS)));
+        } else {
+            assert_eq!((guest.queued_frames, guest.pause_ns), (0, None));
+            assert_eq!(guest.since_packet_ns, Some(m.now - packet));
+            assert!(gap.moment.lead.unwrap() < PERIOD);
+            assert_eq!(gap.moment.since_step_ns, Some(5 * MS));
+        }
+    }
+}
+
+#[test]
+fn a_late_guest_leaves_the_mix_of_another_one() {
+    let mut m = playing(2);
+    while m.player.mixer.underruns == 0 {
+        m.wait(5 * MS);
+        m.period();
+        m.packet_step();
+    }
+    let gap = only_gap(&m, causes(0, 1, 0), &[causes(0, 0, 0), causes(0, 1, 0)]);
+    let (first, late) = (source(&gap, SOURCE), source(&gap, OTHER));
+    assert_eq!((first.cause, late.cause), (None, Some(Cause::LateInMix)));
+    assert_eq!((first.since_packet_ns, late.queued_frames), (Some(0), 0));
+    assert!(first.queued_frames >= PERIOD && late.since_packet_ns >= Some(30 * MS));
+    // The mixer decided before the device was empty.
+    assert!((1..LOW).contains(&gap.moment.lead.unwrap()));
+    m.run(100, 5 * MS);
+    assert_eq!(m.gaps, 0);
+}
+
+#[test]
+fn a_source_in_time_without_a_step_shows_an_empty_device() {
+    // The samples wait in the queue since the last step, or they come after it.
+    for after in [false, true] {
+        let mut m = playing(1);
+        if after {
+            m.wait(20 * MS);
+        }
+        for _ in 0..4 {
+            m.period();
+        }
+        if !after {
+            m.packet_step();
+        }
+        m.wait(80 * MS);
+        // Its next packet is late, but the device was empty before.
+        m.period();
+        m.poll();
+        let gap = only_gap(&m, causes(0, 0, 1), &[causes(0, 0, 1)]);
+        let guest = source(&gap, SOURCE);
+        assert_eq!(guest.cause, Some(Cause::DeviceEmpty));
+        assert_eq!((guest.queued_frames, guest.since_packet_ns), (5 * PERIOD, Some(0)));
+        let wait = if after { 100 } else { 80 };
+        assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (Some(0), Some(wait * MS)));
+    }
+}
+
+#[test]
+fn one_empty_device_can_have_a_late_source_and_one_in_time() {
+    let mut m = playing(2);
+    m.wait(20 * MS);
+    m.other(4);
+    m.wait(60 * MS);
+    m.period();
+    m.packet_step();
+    let gap = only_gap(&m, causes(0, 1, 1), &[causes(0, 1, 0), causes(0, 0, 1)]);
+    assert_eq!(source(&gap, SOURCE).cause, Some(Cause::LateInMix));
+    assert_eq!(source(&gap, OTHER).cause, Some(Cause::DeviceEmpty));
+}
+
+#[test]
+fn a_fast_device_shows_its_own_frames() {
+    let mut m = playing(1);
+    // The device takes 40 ms more. The next packet comes 15 ms after the last one.
+    m.position = m.position.map(|at| (at + 40 * RATE / 1_000) % m.buffer.len());
+    m.wait(10 * MS);
+    m.period();
+    m.packet_step();
+    // At the nominal rate this packet would be in time.
+    let gap = only_gap(&m, causes(1, 0, 0), &[causes(1, 0, 0)]);
+    assert_eq!(gap.moment.device_ahead, Some(40 * RATE as i64 / 1_000));
+    assert_eq!(source(&gap, SOURCE).pause_ns, Some(15 * MS));
+}
+
+#[test]
+fn a_lost_lap_has_the_causes_of_its_sources() {
+    // A lap is 2.73 s. No step comes for three seconds.
+    for (periods, total) in [(0, causes(1, 0, 0)), (4, causes(0, 0, 1))] {
+        let mut m = playing(1);
+        for _ in 0..periods {
+            m.period();
+        }
+        m.wait(3_000 * MS);
+        for _ in 0..2 {
+            // The driver can repeat the step until it stops the device.
+            assert_eq!(m.step(), Action::Stop);
+            let gap = only_gap(&m, total, &[total]);
+            assert_eq!((gap.moment.lead, gap.moment.device_ahead), (Some(0), None));
+        }
+    }
+}
+
+#[test]
+fn the_last_gaps_stay_in_order_and_keep_a_closed_source() {
+    let mut m = playing(1);
+    let mut last = 0;
+    for gap in 1..=KEPT + 4 {
+        while m.player.mixer.underruns < gap as u64 {
+            m.wait(5 * MS);
+            m.poll();
+        }
+        last = m.now;
+        for _ in 0..LEAD / PERIOD {
+            m.period();
+        }
+        m.poll();
+    }
+    m.player.close(SOURCE);
+    let gaps: Vec<Gap> = m.player.mixer.gaps.iter().copied().collect();
+    assert_eq!(gaps.iter().map(|g| g.number).collect::<Vec<_>>(), (5..=20).collect::<Vec<_>>());
+    assert!(gaps.is_sorted_by(|a, b| a.moment.now < b.moment.now));
+    assert_eq!(gaps[KEPT - 1].moment.now, last);
+    assert_eq!(source(&gaps[KEPT - 1], SOURCE).cause, Some(Cause::LateAlone));
+    // The counters of the output outlive the source.
+    assert_eq!(m.player.mixer.causes, causes(20, 0, 0));
+}
+
+#[test]
+fn a_route_without_speakers_counts_a_late_source_without_a_lead() {
+    let mut m = Machine::new(route(OutputSink::Headset, false, true, true));
+    assert!(m.player.open(OTHER));
+    for period in 0..11 {
+        m.wait(5 * MS);
+        m.period();
+        m.other(usize::from(period < 10));
+        m.poll();
+    }
+    let gap = only_gap(&m, causes(0, 1, 0), &[causes(0, 0, 0), causes(0, 1, 0)]);
+    assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (None, None));
+    assert_eq!(source(&gap, OTHER).since_packet_ns, Some(5 * MS));
 }

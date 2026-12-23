@@ -1,9 +1,12 @@
 //! Fixed-format output. A handle names one lifetime, never a reusable slot.
-use super::{FRAME_BYTES, PACKET_BYTES, RATE};
+use super::{
+    FRAME_BYTES, PACKET_BYTES, RATE,
+    gaps::{Cause, Causes, GapSource, Gaps, Moment},
+};
 use crate::{guest_memory, surface::Binding};
 use alloc::collections::VecDeque;
 
-const SLOTS: usize = guest_memory::SLOTS + 4;
+pub(super) const SLOTS: usize = guest_memory::SLOTS + 4;
 pub const CAPACITY: usize = PACKET_BYTES * 32;
 pub const CHUNK_FRAMES: usize = RATE / 20;
 pub const LEAD: usize = RATE / 20;
@@ -27,9 +30,16 @@ struct Queue {
     samples: VecDeque<u8>,
     started: bool,
     waits_since: Option<u64>,
+    /// The time of the last packet.
+    packet_ns: Option<u64>,
+    /// The time of the packet that filled the empty queue.
+    filled_ns: u64,
+    /// The time between that packet and the one before it.
+    pause_ns: Option<u64>,
     gain_pct: u8,
     muted: bool,
     underruns: u64,
+    causes: Causes,
     dropped: u64,
 }
 
@@ -38,10 +48,28 @@ impl Queue {
         self.samples.len() / FRAME_BYTES
     }
 
-    fn starve(&mut self) -> u64 {
-        let gap = u64::from(core::mem::take(&mut self.started));
-        self.underruns += gap;
-        gap
+    fn arrive(&mut self, now: u64) {
+        if self.samples.is_empty() {
+            self.pause_ns = self.packet_ns.map(|last| now.saturating_sub(last));
+            self.filled_ns = now;
+        }
+        self.packet_ns = Some(now);
+    }
+
+    /// The source had samples at this time. A packet that came later is late.
+    fn was_ready(&self, time: u64) -> bool {
+        !self.samples.is_empty() && self.filled_ns <= time
+    }
+
+    fn describe(&self, moment: &Moment, cause: Option<Cause>) -> GapSource {
+        let new = |step: u64| !self.samples.is_empty() && self.filled_ns > moment.now - step;
+        GapSource {
+            owner: self.owner,
+            cause,
+            queued_frames: self.frames(),
+            since_packet_ns: self.packet_ns.map(|last| moment.now.saturating_sub(last)),
+            pause_ns: self.pause_ns.filter(|_| moment.since_step_ns.is_some_and(new)),
+        }
     }
 }
 
@@ -52,12 +80,18 @@ pub struct ActiveSource {
     pub muted: bool,
     pub queued_frames: usize,
     pub underruns: u64,
+    pub causes: Causes,
     pub dropped_frames: u64,
 }
 
 pub struct Mixer {
     streams: [Option<Queue>; SLOTS],
+    /// The player sets the clocks at each step. A gap keeps a copy of them.
+    pub(super) moment: Moment,
     pub underruns: u64,
+    /// The sum of the causes equals the underruns.
+    pub causes: Causes,
+    pub gaps: Gaps,
     pub dropped_frames: u64,
 }
 
@@ -65,7 +99,10 @@ impl Mixer {
     pub const fn new() -> Self {
         Self {
             streams: [const { None }; SLOTS],
+            moment: Moment::without_device(0),
             underruns: 0,
+            causes: Causes::NONE,
+            gaps: Gaps::new(),
             dropped_frames: 0,
         }
     }
@@ -82,9 +119,13 @@ impl Mixer {
             samples: VecDeque::with_capacity(CAPACITY),
             started: false,
             waits_since: None,
+            packet_ns: None,
+            filled_ns: 0,
+            pause_ns: None,
             gain_pct: 100,
             muted: false,
             underruns: 0,
+            causes: Causes::NONE,
             dropped: 0,
         });
         true
@@ -109,6 +150,7 @@ impl Mixer {
                 muted: q.muted,
                 queued_frames: q.frames(),
                 underruns: q.underruns,
+                causes: q.causes,
                 dropped_frames: q.dropped,
             })
             .collect()
@@ -125,7 +167,7 @@ impl Mixer {
     }
 
     /// None means invalid or revoked. A full queue rejects the whole chunk.
-    pub fn write(&mut self, owner: Source, pcm: &[u8]) -> Option<usize> {
+    pub fn write(&mut self, now: u64, owner: Source, pcm: &[u8]) -> Option<usize> {
         if pcm.is_empty() || pcm.len() % FRAME_BYTES != 0 || pcm.len() > CHUNK_FRAMES * FRAME_BYTES
         {
             return None;
@@ -135,6 +177,7 @@ impl Mixer {
             .iter_mut()
             .flatten()
             .find(|q| q.owner == owner)?;
+        q.arrive(now);
         if pcm.len() > CAPACITY - q.samples.len() {
             return Some(0);
         }
@@ -143,8 +186,8 @@ impl Mixer {
     }
 
     /// A guest cannot wait for space, so it loses a chunk that the full queue rejects.
-    pub fn write_or_drop(&mut self, owner: Source, pcm: &[u8]) -> Option<usize> {
-        let written = self.write(owner, pcm)?;
+    pub fn write_or_drop(&mut self, now: u64, owner: Source, pcm: &[u8]) -> Option<usize> {
+        let written = self.write(now, owner, pcm)?;
         if written == 0
             && let Some(q) = self.streams.iter_mut().flatten().find(|q| q.owner == owner)
         {
@@ -194,9 +237,43 @@ impl Mixer {
     }
 
     /// Count one gap per active producer, not one per silent frame or poll.
-    pub fn starved(&mut self) {
+    ///
+    /// The device ran empty at the time `empty_ns`. The packet that wakes the
+    /// player is already in its queue, so only its time shows a late source.
+    pub fn starved(&mut self, empty_ns: u64) {
+        let ready = |q: &Queue| q.started && q.was_ready(empty_ns);
+        let others = self.streams.iter().flatten().any(ready);
+        self.interrupt(|q| {
+            Some(if ready(q) {
+                Cause::DeviceEmpty
+            } else if others {
+                Cause::LateInMix
+            } else {
+                Cause::LateAlone
+            })
+        });
         for q in self.streams.iter_mut().flatten() {
-            self.underruns += q.starve();
+            q.started = false;
+        }
+    }
+
+    /// Count an underrun of each playing source with a cause. Keep the state of all sources.
+    fn interrupt(&mut self, cause: impl Fn(&Queue) -> Option<Cause>) {
+        let mut sources = [None; SLOTS];
+        let mut gap = false;
+        for (source, q) in sources.iter_mut().zip(self.streams.iter_mut().flatten()) {
+            let cause = if q.started { cause(q) } else { None };
+            if let Some(cause) = cause {
+                gap = true;
+                self.underruns += 1;
+                self.causes.add(cause);
+                q.underruns += 1;
+                q.causes.add(cause);
+            }
+            *source = Some(q.describe(&self.moment, cause));
+        }
+        if gap {
+            self.gaps.push(self.moment, sources);
         }
     }
 
@@ -227,11 +304,15 @@ impl Mixer {
             master_vol_pct.min(100) as i32
         };
         let mut peak = 0u16;
+        let late = |q: &Queue| q.started && q.frames() < frames.len();
+        if self.streams.iter().flatten().any(late) {
+            self.interrupt(|q| late(q).then_some(Cause::LateInMix));
+        }
         for frame in frames {
             let mut sum = [0i32; 2];
             for q in self.streams.iter_mut().flatten().filter(|q| q.started) {
                 if q.samples.is_empty() {
-                    self.underruns += q.starve();
+                    q.started = false;
                     continue;
                 }
                 let src_gain = if q.muted { 0i32 } else { q.gain_pct as i32 };
@@ -327,9 +408,9 @@ mod tests {
             assert!(!m.open(source));
         }
         let pcm = stereo(30_000, -30_000);
-        assert_eq!(m.write(native, &pcm.repeat(3)), Some(12));
-        assert_eq!(m.write(guest(1), &pcm.repeat(2)), Some(8));
-        assert_eq!(m.write(guest(2), &stereo(-31_000, 31_000)), Some(4));
+        assert_eq!(m.write(0, native, &pcm.repeat(3)), Some(12));
+        assert_eq!(m.write(0, guest(1), &pcm.repeat(2)), Some(8));
+        assert_eq!(m.write(0, guest(2), &stereo(-31_000, 31_000)), Some(4));
         let mut frames = [[0; 2]; 2];
         m.admit(0, 0);
         m.render(&mut frames);
@@ -338,9 +419,9 @@ mod tests {
         m.close(guest(1));
         m.close(guest(2));
         assert!(m.open(guest(3)));
-        assert_eq!(m.write(guest(1), &pcm), None);
+        assert_eq!(m.write(0, guest(1), &pcm), None);
         m.close(guest(1));
-        assert_eq!(m.write(guest(3), &stereo(1, -2)), Some(4));
+        assert_eq!(m.write(0, guest(3), &stereo(1, -2)), Some(4));
         m.admit(0, 0);
         m.render(&mut frames);
         assert_eq!(frames, [[30_001, -30_002], [0, 0]]);
@@ -357,28 +438,28 @@ mod tests {
         }
         assert!(!m.open(guest(100)));
         for n in [0, 1, 5, CHUNK_FRAMES * FRAME_BYTES + 4] {
-            assert_eq!(m.write(guest(0), &vec![1; n]), None);
+            assert_eq!(m.write(0, guest(0), &vec![1; n]), None);
         }
         let bytes = [1; PACKET_BYTES];
         for _ in 0..CAPACITY / PACKET_BYTES {
-            assert_eq!(m.write(guest(0), &bytes), Some(bytes.len()));
+            assert_eq!(m.write(0, guest(0), &bytes), Some(bytes.len()));
         }
         m.admit(0, 0);
         m.render(&mut [[0; 2]; 1]);
-        assert_eq!(m.write(guest(0), &bytes), Some(0));
+        assert_eq!(m.write(0, guest(0), &bytes), Some(0));
         assert_eq!(m.dropped_frames, 0);
-        assert_eq!(m.write_or_drop(guest(0), &bytes), Some(0));
+        assert_eq!(m.write_or_drop(0, guest(0), &bytes), Some(0));
         assert_eq!(m.dropped_frames, (PACKET_BYTES / FRAME_BYTES) as u64);
         assert_eq!(m.active_sources()[0].dropped_frames, m.dropped_frames);
         assert_eq!(m.pending(), CAPACITY / FRAME_BYTES - 1);
         m.close(guest(0));
         assert!(m.open(guest(100)));
         assert_eq!(m.pending(), 0);
-        assert_eq!(m.write(guest(100), &bytes), Some(PACKET_BYTES));
+        assert_eq!(m.write(0, guest(100), &bytes), Some(PACKET_BYTES));
         m.admit(0, 0);
         m.render(&mut [[0; 2]; PACKET_BYTES / FRAME_BYTES]);
-        m.starved();
-        m.starved();
+        m.starved(0);
+        m.starved(0);
         assert_eq!(m.underruns, 1);
     }
 
@@ -397,21 +478,21 @@ mod tests {
         let mut m = Mixer::new();
         assert!(m.open(guest(0)) && m.open(guest(1)));
         let period = [1; PACKET_BYTES];
-        m.write(guest(0), &[0; PACKET_BYTES]);
+        m.write(0, guest(0), &[0; PACKET_BYTES]);
         for _ in 0..RESERVE * FRAME_BYTES / PACKET_BYTES - 1 {
-            m.write(guest(0), &period);
+            m.write(0, guest(0), &period);
         }
         m.admit(1, RESERVE);
         assert_eq!((m.pending(), m.ready()), (0, 0));
-        m.write(guest(0), &period);
-        m.write(guest(1), &period);
+        m.write(0, guest(0), &period);
+        m.write(0, guest(1), &period);
         m.admit(2, RESERVE);
         assert_eq!((m.pending(), m.ready()), (RESERVE, RESERVE));
         m.admit(2 + RESERVE_NS, RESERVE);
         assert_eq!(m.ready(), PACKET_BYTES / FRAME_BYTES);
         m.render(&mut [[0; 2]; RESERVE]);
         // The interrupted source waits again.
-        m.write(guest(1), &period);
+        m.write(0, guest(1), &period);
         m.admit(3 + RESERVE_NS, RESERVE);
         assert_eq!(m.underruns, 1);
         assert_eq!((m.pending(), m.active_sources()[1].underruns), (0, 1));

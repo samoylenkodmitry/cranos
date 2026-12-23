@@ -87,7 +87,7 @@ def exercise(port, capture):
     d.post("/input", dict(type="text", text=" Two"))
     d.screen("settings-container")
     d.press(tag="container:save")
-    saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Calculator Two"), None), "not saved")
+    saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Notes Two"), None), "not saved")
     assert saved["memory_mib"] != memory, saved
     assert "container:edit:0" in [c["tag"] for c in d.controls()], "the list does not come back"
     print("PASS The container editor cancels and saves a draft", flush=True)
@@ -95,9 +95,9 @@ def exercise(port, capture):
     # The field of the installer takes the keyboard. Another page releases it.
     page("installer")
     d.press(tag="installer:query")
-    d.post("/input", dict(type="text", text="abc"))
+    d.post("/input", dict(type="text", text="a bc"))
     assert d.get("/desktop")["active_input"] == "installer_query", d.get("/desktop")
-    assert "abc" in labels(), labels()
+    wait(lambda: "a bc" in labels(), labels())
     page("network")
     assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
     print("PASS A page change releases the keyboard", flush=True)
@@ -113,7 +113,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         catalog, image = tmp / "LINUX.CFG", tmp / "esp.img"
-        catalog.write_text("desktop calc Calculator\ndesktop notes Notes\n")
+        catalog.write_text("desktop notes Notes\ndesktop draw Drawing\n")
         build_image(str(args.efi), str(image), None, extra_esp_files=[("LINUX.CFG", str(catalog))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         for name, vga in (("wide", "std"), ("narrow", "cirrus")):

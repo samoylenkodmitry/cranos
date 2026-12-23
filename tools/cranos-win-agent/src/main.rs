@@ -378,11 +378,13 @@ fn main() {
                             tw.last_sent_h,
                         );
                         if ev.kind == EV_KEY {
-                            event_queue.record_modifier_dispatch(
+                            event_queue.record_key_dispatch_at(
                                 ev.local_win_id,
+                                ev.host_token,
                                 ev.a,
                                 ev.b != 0,
-                                out.send_input_err.is_none(),
+                                out.dispatched,
+                                Instant::now(),
                             );
                         }
                         if out.refocused {

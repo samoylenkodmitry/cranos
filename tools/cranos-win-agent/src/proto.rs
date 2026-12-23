@@ -923,6 +923,41 @@ impl WinEventQueue {
         self.queue.len()
     }
 
+    /// Records the outcome of an actually-attempted `SendInput` for a key event on
+    /// `(local_win_id, host_token)` at completion timestamp `completed_at`.
+    /// - Failed or skipped dispatches (`!succeeded`) never alter held modifier state and never
+    ///   arm or extend `last_non_mod_key_dispatch`.
+    /// - Successful modifier presses/releases update `dispatched_mods` (and a successful release
+    ///   clears any pending dwell anchor for that target).
+    /// - Successful non-modifier key dispatches anchor `last_non_mod_key_dispatch` to
+    ///   `completed_at` so any opt-in modifier-release dwell measures real post-`SendInput` hold
+    ///   time rather than batch dequeue time.
+    pub fn record_key_dispatch_at(
+        &mut self,
+        local_win_id: u32,
+        host_token: u64,
+        evdev_code: u32,
+        pressed: bool,
+        succeeded: bool,
+        completed_at: Instant,
+    ) {
+        if !succeeded {
+            return;
+        }
+        if is_modifier_evdev_key(evdev_code) {
+            self.record_modifier_dispatch(local_win_id, evdev_code, pressed, true);
+            if !pressed
+                && self
+                    .last_non_mod_key_dispatch
+                    .is_some_and(|(w, t, _)| (w, t) == (local_win_id, host_token))
+            {
+                self.last_non_mod_key_dispatch = None;
+            }
+        } else {
+            self.last_non_mod_key_dispatch = Some((local_win_id, host_token, completed_at));
+        }
+    }
+
     /// Records the outcome of an actually-attempted `SendInput` for a modifier key on
     /// `local_win_id`. Only a confirmed successful `SendInput` updates the held modifier set:
     /// - Successful key-down (`pressed && succeeded`) adds `(local_win_id, evdev_code)`.
@@ -1150,7 +1185,6 @@ impl WinEventQueue {
                 dispatched_any_key = true;
                 if !is_mod {
                     dispatched_non_mod_key = true;
-                    self.last_non_mod_key_dispatch = Some((ev.local_win_id, ev.host_token, now));
                 } else if ev.b == 0
                     && self
                         .last_non_mod_key_dispatch

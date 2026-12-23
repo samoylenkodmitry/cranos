@@ -141,6 +141,7 @@ def main() -> int:
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--min-cores", type=int, default=2)
     parser.add_argument("--require-svm", action="store_true")
+    parser.add_argument("--tcg", action="store_true", help="force QEMU TCG emulation instead of KVM")
     parser.add_argument("--host", default=None, help="Run directly against an already-booted CranOS host IP")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
@@ -182,6 +183,7 @@ def main() -> int:
             image,
             cpus=args.cpus,
             memory_mib=1024,
+            force_tcg=args.tcg,
             exercise=lambda port: exercise(port, args.min_cores, args.require_svm, has_worker, has_stalled),
         )
     return 0

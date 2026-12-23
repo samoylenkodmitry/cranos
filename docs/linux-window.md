@@ -36,6 +36,8 @@ python3 scripts/linux_app/arch_pkg.py \
 
 The packager reads the package's `.desktop` metadata for the default display name and executable (overridable via `--label` and `--exec`), walks the transitive `pacman` runtime closure (including virtual `Provides` providers), strips host state (`/etc`, `/home`, `/root`, `/var`, docs, locales, and any symlink chain resolving outside allowed paths), and writes an isolated per-app ext4 image. Pass `--web <kernel-release>`, `--venus <mesa-dir>`, `--home <32-hex-uuid>`, `--ram <MiB>`, `--vcpus <1..8>`, or `--x11` to grant explicit capabilities per container. Use `--replace` to update an existing entry with the same `(image, program, render, vrbus, openvr)` identity; an existing `+home=<id>` binding is preserved on `--replace` unless explicitly changed with `--home` or removed with `--clear-home`.
 
+GTK programs and Chrome draw their own title bar. The GNOME default shows only the close button there. Both builders add defaults to the image, so such a title bar has the three buttons of the desktop at its left end. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 gets the value from `/etc/gtk-4.0/settings.ini`. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
+
 The builder needs `update-mime-database` from the shared-mime-info package when an image contains MIME definitions. pacman creates `mime.cache` in a hook, so no package contains the file. GTK applications cannot load images without it. The build stops when the tool is missing or fails.
 
 The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with a tmpfs root before it starts the application. The new root mounts `/usr` from the image. `/bin` and `/lib64` are relative links into `/usr`. The bwrap sandbox needs this layout. GTK starts bwrap for each image.
@@ -258,6 +260,8 @@ Each input event uses the high 16 bits for the kind. The next 24 bits hold A. Th
 | 6 | 1 for focus or 0 for blur | 0 |
 
 The host handles window controls. Closing the foreground surface cancels Linux even when the program has stopped polling. The runtime retains the existing guest execution limits.
+
+A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 

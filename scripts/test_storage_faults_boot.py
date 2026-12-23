@@ -4,7 +4,9 @@
 Linux can move a page of the buffer while the storage program is in a hypercall. The first boot does
 that for every page of every frame. The second boot stops the guest while CranOS waits for a reply.
 The third boot uses a disk with a write cache. The disk loses the cache after CranOS reports a clean
-stop. In the fourth boot the disk reports an error for each flush.
+stop. In the fourth boot the disk reports an error for each flush, and the stop must report it. In
+the fifth boot the disk writes so slowly that the stop gets no answer in time. The power goes away
+when the storage guest has ended.
 
 The host needs KVM with nested AMD SVM and a C compiler with a static libc. Pass the CranOS guest
 kernel. Its virtio_mmio driver is built in.
@@ -44,8 +46,8 @@ def start(client):
     return state["generation"]
 
 
-def wait_stopped(client):
-    deadline = time.monotonic() + 10
+def wait_stopped(client, seconds=10):
+    deadline = time.monotonic() + seconds
     while (state := json.loads(client.get("/storage/service")[0]))["state"] != "stopped":
         assert time.monotonic() < deadline, state
         time.sleep(0.2)
@@ -89,8 +91,12 @@ def stop_in_a_request(client):
     assert vfs(client, "read", "/vol0/kept")["text"] == "before the stop"
 
 
-def restart(client):
-    client.post_json("/storage/service/stop", {}, timeout=60)
+def restart(client, saved=True):
+    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    assert reply["ok"] == saved, reply
+    if not saved:
+        print(f"  the stop reported: {reply['error']}", flush=True)
+        assert "vol0" in reply["error"], reply
     wait_stopped(client)
     start(client)
 
@@ -121,16 +127,48 @@ def fail_flushes(client, disk):
         time.sleep(0.2)
     print(f"  the disk refused a flush, then write {written} failed: {reply['error']}", flush=True)
     disk.fail.clear()
-    restart(client)
+    restart(client, saved=False)
     assert vfs(client, "read", "/vol0/early")["text"] == "before the fault"
     assert vfs(client, "write", "/vol0/later", "after the fault")["ok"]
+    restart(client)
+    # Linux keeps this write in memory, so only the stop can report the fault.
+    assert vfs(client, "write", "/vol0/last", "before the last stop")["ok"]
+    disk.fail.add("flush")
+    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    print(f"  the stop with a write in memory reported: {reply}", flush=True)
+    assert not reply["ok"] and "vol0" in reply["error"], reply
+    disk.fail.clear()
+    wait_stopped(client)
+    start(client)
+    assert vfs(client, "read", "/vol0/later")["text"] == "after the fault"
+
+
+def stop_a_slow_disk(client, disk):
+    start(client)
+    text = "a file on a slow disk " * 2700
+    for name in ("kept", *(f"part-{i}" for i in range(40))):
+        assert vfs(client, "write", f"/vol0/{name}", text)["ok"]
+    disk.delay = 1
+    before, asked = disk.count["write"], time.monotonic()
+    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    waited = time.monotonic() - asked
+    print(f"  the stop answered after {waited:.1f} s: {reply}", flush=True)
+    # A second click must not end the guest in the middle of a write.
+    again = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    wait_stopped(client, 180)
+    print(f"  the guest ended after {time.monotonic() - asked:.1f} s and "
+          f"{disk.count['write'] - before} writes, the disk lost {disk.cut_power()} sectors", flush=True)
+    for name in ("kept", "part-39"):
+        assert read_ext4(disk.image.name, f"/{name}") == text, f"the disk lost {name}"
+    assert waited > 14 and not reply["ok"] and "still saves" in reply["error"], (waited, reply)
+    assert reply["storage_service"]["state"] == "unmounting" and again["error"] == reply["error"], (reply, again)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--case", choices=("pages", "stop", "power", "flush"), help="run one case")
+    parser.add_argument("--case", choices=("pages", "stop", "power", "flush", "slow"), help="run one case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
 
@@ -169,7 +207,9 @@ def main():
     if boot("power", lose_power, faults=True):
         print("PASS a file survives a power cut after a clean stop of the storage guest")
     if boot("flush", fail_flushes, faults=True):
-        print("PASS a failed flush ends the writes of the storage guest with an error")
+        print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
+    if boot("slow", stop_a_slow_disk, faults=True):
+        print("PASS a slow disk gets all files after a stop without an answer in time")
 
 
 if __name__ == "__main__":

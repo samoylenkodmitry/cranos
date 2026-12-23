@@ -127,6 +127,18 @@ int main(void) {
     assert(guest(OP_READ, HOME "/") < 0 && guest(OP_READ, HOME "/../../private/key") < 0);
     assert(send(OP_RENAME, BASE, HOME "/g", NULL, 0, 0) < 0 && guest(99, HOME "/g") == -ENOSYS);
 
+    /* Eject reports each volume with an error. These folders are not mounted, so both fail. */
+    strcpy(g_parts[0].vol, "vol0");
+    strcpy(g_parts[0].mp, "parts/vol0");
+    strcpy(g_parts[1].vol, "vol1");
+    strcpy(g_parts[1].mp, "parts/missing");
+    g_part_count = 2;
+    assert(host(OP_SYNC_UNMOUNT, "") < 0 && reply_is("vol1, vol0") && g_part_count == 0);
+    assert(host(OP_SYNC_UNMOUNT, "") == 0 && reply_is(""));
+    char few[6];
+    g_part_count = 2;
+    assert(sync_and_unmount_all(few, sizeof(few)) != 0 && strlen(few) < sizeof(few));
+
     /* No request leaves a file open. */
     int next = open("/dev/null", O_RDONLY);
     assert(next == 3);

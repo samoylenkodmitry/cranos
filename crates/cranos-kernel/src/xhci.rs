@@ -1,4 +1,3 @@
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
@@ -14,6 +13,10 @@ use cranos_runtime::usb_generic::{
     run_ep0_control, run_quiesce_ep, run_reset_ep,
 };
 use cranos_runtime::worker::{EACCES, EIO, EINVAL, ENOENT};
+use cranos_runtime::xhci_init::{
+    ControllerFailReason, ControllerStart, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, ParallelXhciInit,
+    StepOutcome, XhciInitOps,
+};
 use cranos_runtime::xhci_quirks::{should_route_intel_xhci_ports, XhciPciId, PCI_VENDOR_INTEL};
 
 use crate::cpu;
@@ -854,9 +857,9 @@ impl XhciController {
         self.op_base + 0x400 + ((port as u64 - 1) * 0x10)
     }
 
-    fn bios_handoff(&self, xecp_dwords: u32) {
+    fn find_bios_handoff_cap(&self, xecp_dwords: u32) -> Option<u64> {
         if xecp_dwords == 0 {
-            return;
+            return None;
         }
         let mut off = (xecp_dwords as u64) * 4;
         for _ in 0..32 {
@@ -866,20 +869,7 @@ impl XhciController {
             }
             let cap_id = (reg & 0xFF) as u8;
             if cap_id == 1 {
-                // USBLEGSUP: claim OS ownership (bit 24) and wait for BIOS (bit 16) to clear.
-                self.wr32(self.cap_base + off, reg | (1 << 24));
-                let deadline = cpu::now_nanos() + 500_000_000;
-                while cpu::now_nanos() < deadline {
-                    let cur = self.rd32(self.cap_base + off);
-                    if (cur & (1 << 16)) == 0 {
-                        break;
-                    }
-                    cpu::busy_wait_us(1000);
-                }
-                // Clear legacy SMI enables in USBLEGCTLSTS (offset + 4).
-                let ctl = self.rd32(self.cap_base + off + 4);
-                self.wr32(self.cap_base + off + 4, (ctl & 0x000E_0000) | 0xE000_0000);
-                return;
+                return Some(off);
             }
             let next = ((reg >> 8) & 0xFF) as u64;
             if next == 0 {
@@ -887,6 +877,16 @@ impl XhciController {
             }
             off += next * 4;
         }
+        None
+    }
+
+    fn clear_bios_legacy_smi(&self, cap_off: u64) {
+        // Clear legacy SMI enables in USBLEGCTLSTS (offset + 4).
+        let ctl = self.rd32(self.cap_base + cap_off + 4);
+        self.wr32(
+            self.cap_base + cap_off + 4,
+            (ctl & 0x000E_0000) | 0xE000_0000,
+        );
     }
 
     fn pop_event(&mut self) -> Option<Trb> {
@@ -3245,6 +3245,32 @@ impl XhciController {
         Ok(())
     }
 
+    fn probe_enabled_port(&mut self, port: u8) -> ProbeOutcome {
+        let sc = self.rd32(self.portsc_addr(port));
+        if (sc & PORTSC_CCS) == 0 {
+            return ProbeOutcome::Empty;
+        }
+        if (sc & PORTSC_PED) == 0 || (sc & PORTSC_CSC) != 0 {
+            return ProbeOutcome::Retryable;
+        }
+        let Some(dev_ctx) = mem::alloc_dma_zeroed(32 * self.ctx_size, 4096) else {
+            return ProbeOutcome::Retryable;
+        };
+        let Some(in_ctx) = mem::alloc_dma_zeroed(33 * self.ctx_size, 4096) else {
+            return ProbeOutcome::Retryable;
+        };
+        let Some(ep0_phys) = mem::alloc_dma_zeroed(RING_LEN * 16, 4096) else {
+            return ProbeOutcome::Retryable;
+        };
+        let speed = (sc >> 10) & 0xF;
+        let Ok((slot_id, ep0_ring)) =
+            self.address_slot(UsbRoute::root(port), speed, dev_ctx, in_ctx, ep0_phys)
+        else {
+            return ProbeOutcome::Retryable;
+        };
+        self.probe_addressed(UsbRoute::root(port), speed, dev_ctx, in_ctx, slot_id, ep0_ring)
+    }
+
     fn probe_port(&mut self, port: u8) -> ProbeOutcome {
         let sc = self.rd32(self.portsc_addr(port));
         if (sc & 1) == 0 {
@@ -4280,175 +4306,222 @@ impl XhciController {
 
 static mut XHCI_CONTROLLERS: Vec<XhciController> = Vec::new();
 
-struct PendingController {
-    ctrl: XhciController,
-    settle_until_ns: u64,
-    next_port: u8,
-    max_port: u8,
+struct ControllerSlot {
+    pci: PciXhci,
+    ctrl: Option<XhciController>,
+    max_slots: u8,
+    max_scratchpads: usize,
+    bios_cap_off: Option<u64>,
+    erst_phys: u64,
+    evt_ring_phys: u64,
 }
 
 struct XhciInit {
-    controllers: Vec<PciXhci>,
-    next_idx: usize,
+    scheduler: ParallelXhciInit,
+    slots: Vec<ControllerSlot>,
     has_intel_ehci: bool,
-    pending: VecDeque<PendingController>,
 }
 
 static mut XHCI_INIT: Option<XhciInit> = None;
 
-fn start_controller(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciController> {
-    kprintln!(
-        "[xhci] PCI {:02x}:{:02x}.{} [{:04x}:{:04x}] BAR0={:#x}",
-        pci.bus,
-        pci.dev,
-        pci.func,
-        pci.id.vendor,
-        pci.id.device,
-        pci.bar0
-    );
+struct KernelXhciInitOps<'a> {
+    slots: &'a mut [ControllerSlot],
+    has_intel_ehci: bool,
+    pml4_phys: u64,
+}
 
-    // Map 1 MiB of BAR0 as Uncacheable (PAT UC) before touching MMIO registers
-    // (AMD Matisse xHCI uses a 1 MiB BAR0 region).
-    cpu::set_identity_range_cache_attr(pml4_phys, pci.bar0, 0x10_0000, cpu::PAT_UC_BITS);
-
-    let cap_base = pci.bar0;
-    let cap_len = unsafe { (cap_base as *const u8).read_volatile() } as u64;
-    let hcsparams1 = unsafe { ((cap_base + 0x04) as *const u32).read_volatile() };
-    if cap_len < 0x20 || cap_len == 0xFF || hcsparams1 == 0xFFFF_FFFF || hcsparams1 == 0 {
+impl XhciInitOps for KernelXhciInitOps<'_> {
+    fn begin_controller(&mut self, idx: usize) -> ControllerStart {
+        let slot = &mut self.slots[idx];
+        let pci = slot.pci;
         kprintln!(
-            "[xhci] Skipping PCI {:02x}:{:02x}.{} (unresponsive/D3: cap_len={:#x})",
+            "[xhci] PCI {:02x}:{:02x}.{} [{:04x}:{:04x}] BAR0={:#x}",
             pci.bus,
             pci.dev,
             pci.func,
-            cap_len
+            pci.id.vendor,
+            pci.id.device,
+            pci.bar0
         );
-        return None;
-    }
-    let hcsparams2 = unsafe { ((cap_base + 0x08) as *const u32).read_volatile() };
-    let hccparams1 = unsafe { ((cap_base + 0x10) as *const u32).read_volatile() };
-    let dboff = unsafe { ((cap_base + 0x14) as *const u32).read_volatile() } & !0x3;
-    let rtsoff = unsafe { ((cap_base + 0x18) as *const u32).read_volatile() } & !0x1F;
-    if dboff == 0 || rtsoff == 0 || dboff >= 0x10_0000 || rtsoff >= 0x10_0000 {
-        kprintln!(
-            "[xhci] Skipping PCI {:02x}:{:02x}.{} (invalid offsets db={:#x} rt={:#x})",
-            pci.bus,
-            pci.dev,
-            pci.func,
-            dboff,
-            rtsoff
-        );
-        return None;
-    }
 
-    let max_slots = (hcsparams1 & 0xFF).min(64) as u8;
-    let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
-    if max_slots == 0 || max_ports == 0 {
-        return None;
-    }
-    let max_scratch_hi = (hcsparams2 >> 21) & 0x1F;
-    let max_scratch_lo = (hcsparams2 >> 27) & 0x1F;
-    let max_scratchpads = ((max_scratch_hi << 5) | max_scratch_lo) as usize;
-    let ctx_size = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
-    let xecp = (hccparams1 >> 16) & 0xFFFF;
+        // Map 1 MiB of BAR0 as Uncacheable (PAT UC) before touching MMIO registers
+        // (AMD Matisse xHCI uses a 1 MiB BAR0 region).
+        cpu::set_identity_range_cache_attr(self.pml4_phys, pci.bar0, 0x10_0000, cpu::PAT_UC_BITS);
 
-    let op_base = cap_base + cap_len;
-    let db_base = cap_base + dboff as u64;
-    let rt_base = cap_base + rtsoff as u64;
-
-    let dcbaa = mem::alloc_dma_zeroed(4096, 4096)?;
-    let cmd_ring = TrbRing::new()?;
-    let evt_ring_phys = mem::alloc_dma_zeroed(EVENT_RING_LEN * 16, 4096)?;
-    let erst_phys = mem::alloc_dma_zeroed(4096, 4096)?;
-
-    let ctrl = XhciController {
-        pci_loc: (pci.bus, pci.dev, pci.func),
-        cap_base,
-        op_base,
-        db_base,
-        rt_base,
-        ctx_size,
-        max_ports,
-        dcbaa,
-        cmd_ring,
-        evt_ring_phys,
-        evt_deq: 0,
-        evt_cycle: true,
-        hid_devices: Vec::new(),
-        msc_devices: Vec::new(),
-        ncm_device: None,
-        adb_device: None,
-        generic_usb_devices: Vec::new(),
-        generic_dma_pool: GenericDmaPool::default(),
-        usb_devices: Vec::new(),
-        port_bound_slot: [0; MAX_PORTS_TRACKED],
-        port_child_slots: Vec::new(),
-        port_probe_attempts: [0; MAX_PORTS_TRACKED],
-        port_next_retry_ns: [0; MAX_PORTS_TRACKED],
-        last_port_scan_ns: cpu::now_nanos(),
-        pending_hotplug: Vec::new(),
-        raw_dev_ctx: 0,
-        raw_in_ctx: 0,
-        raw_ep0_phys: 0,
-        raw_buf: 0,
-    };
-
-    ctrl.bios_handoff(xecp);
-
-    // Halt controller
-    let cmd = ctrl.rd32(op_base);
-    ctrl.wr32(op_base, cmd & !1);
-    let mut halted = false;
-    for _ in 0..100 {
-        if (ctrl.rd32(op_base + 0x04) & 1) != 0 {
-            halted = true;
-            break;
+        let cap_base = pci.bar0;
+        let cap_len = unsafe { (cap_base as *const u8).read_volatile() } as u64;
+        let hcsparams1 = unsafe { ((cap_base + 0x04) as *const u32).read_volatile() };
+        if cap_len < 0x20 || cap_len == 0xFF || hcsparams1 == 0xFFFF_FFFF || hcsparams1 == 0 {
+            kprintln!(
+                "[xhci] Skipping PCI {:02x}:{:02x}.{} (unresponsive/D3: cap_len={:#x})",
+                pci.bus,
+                pci.dev,
+                pci.func,
+                cap_len
+            );
+            return ControllerStart::Skip;
         }
-        cpu::busy_wait_us(1000);
-    }
-    if !halted {
-        kprintln!(
-            "[xhci] Skipping PCI {:02x}:{:02x}.{} (halt timeout)",
-            pci.bus,
-            pci.dev,
-            pci.func
-        );
-        return None;
-    }
-
-    // Reset controller (HCRST)
-    ctrl.wr32(op_base, 1 << 1);
-    let mut reset_ok = false;
-    for _ in 0..500 {
-        let c = ctrl.rd32(op_base);
-        let s = ctrl.rd32(op_base + 0x04);
-        if (c & (1 << 1)) == 0 && (s & (1 << 11)) == 0 {
-            reset_ok = true;
-            break;
+        let hcsparams2 = unsafe { ((cap_base + 0x08) as *const u32).read_volatile() };
+        let hccparams1 = unsafe { ((cap_base + 0x10) as *const u32).read_volatile() };
+        let dboff = unsafe { ((cap_base + 0x14) as *const u32).read_volatile() } & !0x3;
+        let rtsoff = unsafe { ((cap_base + 0x18) as *const u32).read_volatile() } & !0x1F;
+        if dboff == 0 || rtsoff == 0 || dboff >= 0x10_0000 || rtsoff >= 0x10_0000 {
+            kprintln!(
+                "[xhci] Skipping PCI {:02x}:{:02x}.{} (invalid offsets db={:#x} rt={:#x})",
+                pci.bus,
+                pci.dev,
+                pci.func,
+                dboff,
+                rtsoff
+            );
+            return ControllerStart::Skip;
         }
-        cpu::busy_wait_us(1000);
+
+        let max_slots = (hcsparams1 & 0xFF).min(64) as u8;
+        let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
+        if max_slots == 0 || max_ports == 0 {
+            return ControllerStart::Skip;
+        }
+        let max_scratch_hi = (hcsparams2 >> 21) & 0x1F;
+        let max_scratch_lo = (hcsparams2 >> 27) & 0x1F;
+        let max_scratchpads = ((max_scratch_hi << 5) | max_scratch_lo) as usize;
+        let ctx_size = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
+        let xecp = (hccparams1 >> 16) & 0xFFFF;
+
+        let op_base = cap_base + cap_len;
+        let db_base = cap_base + dboff as u64;
+        let rt_base = cap_base + rtsoff as u64;
+
+        let Some(dcbaa) = mem::alloc_dma_zeroed(4096, 4096) else {
+            return ControllerStart::Skip;
+        };
+        let Some(cmd_ring) = TrbRing::new() else {
+            return ControllerStart::Skip;
+        };
+        let Some(evt_ring_phys) = mem::alloc_dma_zeroed(EVENT_RING_LEN * 16, 4096) else {
+            return ControllerStart::Skip;
+        };
+        let Some(erst_phys) = mem::alloc_dma_zeroed(4096, 4096) else {
+            return ControllerStart::Skip;
+        };
+
+        let ctrl = XhciController {
+            pci_loc: (pci.bus, pci.dev, pci.func),
+            cap_base,
+            op_base,
+            db_base,
+            rt_base,
+            ctx_size,
+            max_ports,
+            dcbaa,
+            cmd_ring,
+            evt_ring_phys,
+            evt_deq: 0,
+            evt_cycle: true,
+            hid_devices: Vec::new(),
+            msc_devices: Vec::new(),
+            ncm_device: None,
+            adb_device: None,
+            generic_usb_devices: Vec::new(),
+            generic_dma_pool: GenericDmaPool::default(),
+            usb_devices: Vec::new(),
+            port_bound_slot: [0; MAX_PORTS_TRACKED],
+            port_child_slots: Vec::new(),
+            port_probe_attempts: [0; MAX_PORTS_TRACKED],
+            port_next_retry_ns: [0; MAX_PORTS_TRACKED],
+            last_port_scan_ns: cpu::now_nanos(),
+            pending_hotplug: Vec::new(),
+            raw_dev_ctx: 0,
+            raw_in_ctx: 0,
+            raw_ep0_phys: 0,
+            raw_buf: 0,
+        };
+
+        let bios_cap_off = ctrl.find_bios_handoff_cap(xecp);
+        let start = if let Some(off) = bios_cap_off {
+            // USBLEGSUP: claim OS ownership (bit 24) and check BIOS ownership (bit 16).
+            let reg = ctrl.rd32(cap_base + off);
+            ctrl.wr32(cap_base + off, reg | (1 << 24));
+            if (ctrl.rd32(cap_base + off) & (1 << 16)) == 0 {
+                ctrl.clear_bios_legacy_smi(off);
+                ControllerStart::ReadyToHalt
+            } else {
+                ControllerStart::WaitBiosHandoff
+            }
+        } else {
+            ControllerStart::ReadyToHalt
+        };
+
+        slot.max_slots = max_slots;
+        slot.max_scratchpads = max_scratchpads;
+        slot.bios_cap_off = bios_cap_off;
+        slot.erst_phys = erst_phys;
+        slot.evt_ring_phys = evt_ring_phys;
+        slot.ctrl = Some(ctrl);
+        start
     }
-    if !reset_ok {
-        kprintln!(
-            "[xhci] Skipping PCI {:02x}:{:02x}.{} (reset timeout)",
-            pci.bus,
-            pci.dev,
-            pci.func
-        );
-        return None;
+
+    fn poll_bios_handoff(&mut self, idx: usize) -> bool {
+        let slot = &self.slots[idx];
+        let (Some(ctrl), Some(off)) = (slot.ctrl.as_ref(), slot.bios_cap_off) else {
+            return true;
+        };
+        (ctrl.rd32(ctrl.cap_base + off) & (1 << 16)) == 0
     }
 
-    // Route Intel 7/8/9-series PCH switchable USB2/USB3 ports only after BAR0
-    // validation, BIOS handoff, and controller reset succeed so a dead controller
-    // cannot steal input devices from the companion EHCI controller.
-    route_intel_xhci_ports(&pci, has_intel_ehci);
+    fn finish_bios_handoff(&mut self, idx: usize) {
+        let slot = &self.slots[idx];
+        if let (Some(ctrl), Some(off)) = (slot.ctrl.as_ref(), slot.bios_cap_off) {
+            ctrl.clear_bios_legacy_smi(off);
+        }
+    }
 
-    // MaxSlotsEn
-    ctrl.wr32(op_base + 0x38, max_slots as u32);
+    fn start_halt(&mut self, idx: usize) {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_ref() {
+            let cmd = ctrl.rd32(ctrl.op_base);
+            ctrl.wr32(ctrl.op_base, cmd & !1);
+        }
+    }
 
-    // Scratchpad buffers (required on Intel 600-series and AMD xHCI)
-    if max_scratchpads > 0 {
-        if let Some(sp_arr) = mem::alloc_dma_zeroed((max_scratchpads * 8).max(4096), 4096) {
-            for i in 0..max_scratchpads {
+    fn is_halted(&mut self, idx: usize) -> bool {
+        self.slots[idx]
+            .ctrl
+            .as_ref()
+            .is_some_and(|ctrl| (ctrl.rd32(ctrl.op_base + 0x04) & 1) != 0)
+    }
+
+    fn start_reset(&mut self, idx: usize) {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_ref() {
+            ctrl.wr32(ctrl.op_base, 1 << 1);
+        }
+    }
+
+    fn is_reset_done(&mut self, idx: usize) -> bool {
+        self.slots[idx].ctrl.as_ref().is_some_and(|ctrl| {
+            let c = ctrl.rd32(ctrl.op_base);
+            let s = ctrl.rd32(ctrl.op_base + 0x04);
+            (c & (1 << 1)) == 0 && (s & (1 << 11)) == 0
+        })
+    }
+
+    fn configure_and_start(&mut self, idx: usize) {
+        let slot = &self.slots[idx];
+        let Some(ctrl) = slot.ctrl.as_ref() else {
+            return;
+        };
+        // Route Intel 7/8/9-series PCH switchable USB2/USB3 ports only after BAR0
+        // validation, BIOS handoff, and controller reset succeed so a dead controller
+        // cannot steal input devices from the companion EHCI controller.
+        route_intel_xhci_ports(&slot.pci, self.has_intel_ehci);
+
+        // MaxSlotsEn
+        ctrl.wr32(ctrl.op_base + 0x38, slot.max_slots as u32);
+
+        // Scratchpad buffers (required on Intel 600-series and AMD xHCI)
+        if slot.max_scratchpads > 0
+            && let Some(sp_arr) = mem::alloc_dma_zeroed((slot.max_scratchpads * 8).max(4096), 4096)
+        {
+            for i in 0..slot.max_scratchpads {
                 if let Some(page) = mem::alloc_dma_zeroed(4096, 4096) {
                     unsafe {
                         ((sp_arr + (i as u64) * 8) as *mut u64).write_volatile(page);
@@ -4456,61 +4529,110 @@ fn start_controller(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Optio
                 }
             }
             unsafe {
-                (dcbaa as *mut u64).write_volatile(sp_arr);
+                (ctrl.dcbaa as *mut u64).write_volatile(sp_arr);
             }
         }
-    }
 
-    // DCBAAP + CRCR
-    ctrl.wr64(op_base + 0x30, dcbaa);
-    ctrl.wr64(op_base + 0x18, ctrl.cmd_ring.phys | 1);
+        // DCBAAP + CRCR
+        ctrl.wr64(ctrl.op_base + 0x30, ctrl.dcbaa);
+        ctrl.wr64(ctrl.op_base + 0x18, ctrl.cmd_ring.phys | 1);
 
-    // Event Ring Segment Table + Interrupter 0
-    unsafe {
-        (erst_phys as *mut ErstEntry).write_volatile(ErstEntry {
-            base: evt_ring_phys,
-            size: EVENT_RING_LEN as u32,
-            reserved: 0,
-        });
-    }
-    let ir0 = rt_base + 0x20;
-    ctrl.wr32(ir0 + 0x08, 1); // ERSTSZ = 1
-    ctrl.wr64(ir0 + 0x18, evt_ring_phys); // ERDP
-    ctrl.wr64(ir0 + 0x10, erst_phys); // ERSTBA
-    ctrl.wr32(ir0 + 0x00, 0); // IMAN polling mode
-
-    // Run controller (RS = 1)
-    ctrl.wr32(op_base, 1);
-    let mut running = false;
-    for _ in 0..200 {
-        if (ctrl.rd32(op_base + 0x04) & 1) == 0 {
-            running = true;
-            break;
+        // Event Ring Segment Table + Interrupter 0
+        unsafe {
+            (slot.erst_phys as *mut ErstEntry).write_volatile(ErstEntry {
+                base: slot.evt_ring_phys,
+                size: EVENT_RING_LEN as u32,
+                reserved: 0,
+            });
         }
-        cpu::busy_wait_us(1000);
+        let ir0 = ctrl.rt_base + 0x20;
+        ctrl.wr32(ir0 + 0x08, 1); // ERSTSZ = 1
+        ctrl.wr64(ir0 + 0x18, slot.evt_ring_phys); // ERDP
+        ctrl.wr64(ir0 + 0x10, slot.erst_phys); // ERSTBA
+        ctrl.wr32(ir0 + 0x00, 0); // IMAN polling mode
+
+        // Run controller (RS = 1)
+        ctrl.wr32(ctrl.op_base, 1);
     }
-    if !running {
+
+    fn is_running(&mut self, idx: usize) -> bool {
+        self.slots[idx]
+            .ctrl
+            .as_ref()
+            .is_some_and(|ctrl| (ctrl.rd32(ctrl.op_base + 0x04) & 1) == 0)
+    }
+
+    fn on_controller_running(&mut self, idx: usize) -> u8 {
+        let slot = &self.slots[idx];
+        let Some(ctrl) = slot.ctrl.as_ref() else {
+            return 0;
+        };
         kprintln!(
-            "[xhci] Skipping PCI {:02x}:{:02x}.{} (run timeout)",
-            pci.bus,
-            pci.dev,
-            pci.func
+            "[xhci] Running {:02x}:{:02x}.{} (ports={}, slots={}, ctx={}B, scratch={})",
+            slot.pci.bus,
+            slot.pci.dev,
+            slot.pci.func,
+            ctrl.max_ports,
+            slot.max_slots,
+            ctrl.ctx_size,
+            slot.max_scratchpads
         );
-        return None;
+        ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8)
     }
 
-    kprintln!(
-        "[xhci] Running {:02x}:{:02x}.{} (ports={}, slots={}, ctx={}B, scratch={})",
-        pci.bus,
-        pci.dev,
-        pci.func,
-        max_ports,
-        max_slots,
-        ctx_size,
-        max_scratchpads
-    );
+    fn on_controller_failed(&mut self, idx: usize, reason: ControllerFailReason) {
+        let slot = &mut self.slots[idx];
+        kprintln!(
+            "[xhci] Skipping PCI {:02x}:{:02x}.{} ({})",
+            slot.pci.bus,
+            slot.pci.dev,
+            slot.pci.func,
+            reason.as_str()
+        );
+        slot.ctrl = None;
+    }
 
-    Some(ctrl)
+    fn drain_events(&mut self, idx: usize) {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
+            // Dispatch live interrupt transfers for already-bound ports and stash
+            // port-status changes for runtime hotplug without running a hotplug scan.
+            ctrl.poll_transfers_only();
+        }
+    }
+
+    fn read_portsc(&mut self, idx: usize, port: u8) -> u32 {
+        self.slots[idx]
+            .ctrl
+            .as_ref()
+            .map_or(0, |ctrl| ctrl.rd32(ctrl.portsc_addr(port)))
+    }
+
+    fn write_portsc(&mut self, idx: usize, port: u8, val: u32) {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_ref() {
+            ctrl.wr32(ctrl.portsc_addr(port), val);
+        }
+    }
+
+    fn address_port(&mut self, idx: usize, port: u8) {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_mut()
+            && ctrl.probe_enabled_port(port) == ProbeOutcome::NonHid
+        {
+            ctrl.port_probe_attempts[port as usize] = 255;
+        }
+    }
+
+    fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
+            ctrl.last_port_scan_ns = now_ns;
+            kprintln!(
+                "[xhci] {:02x}:{:02x}.{} bound {} HID device(s)",
+                ctrl.pci_loc.0,
+                ctrl.pci_loc.1,
+                ctrl.pci_loc.2,
+                ctrl.hid_devices.len()
+            );
+        }
+    }
 }
 
 fn finish_init() {
@@ -4526,7 +4648,7 @@ fn finish_init() {
     }
 }
 
-/// Discovers PCI xHCI controllers and prepares incremental startup.
+/// Discovers PCI xHCI controllers and prepares incremental parallel startup.
 /// Returns `true` immediately when no xHCI controller is present.
 pub fn begin_init(devices: &[pci::Device]) -> bool {
     let (controllers, has_intel_ehci) = find_all_xhci_pci(devices);
@@ -4537,74 +4659,73 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
         }
         return true;
     }
+    let slots: Vec<ControllerSlot> = controllers
+        .into_iter()
+        .map(|pci| ControllerSlot {
+            pci,
+            ctrl: None,
+            max_slots: 0,
+            max_scratchpads: 0,
+            bios_cap_off: None,
+            erst_phys: 0,
+            evt_ring_phys: 0,
+        })
+        .collect();
+    let scheduler = ParallelXhciInit::new(slots.len());
     unsafe {
         XHCI_INIT = Some(XhciInit {
-            controllers,
-            next_idx: 0,
+            scheduler,
+            slots,
             has_intel_ehci,
-            pending: VecDeque::new(),
         });
     }
     false
 }
 
-/// Advances incremental xHCI startup by one bounded unit (either starting one
-/// controller or probing one connected root port) so desktop input stays live.
+/// Advances parallel non-blocking xHCI startup across all controllers and connected
+/// root ports so desktop input stays live while hardware resets and settles.
 /// Returns `true` once all controllers have been initialized and published.
 pub fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
     let done = {
         let Some(state) = (unsafe { (*(&raw mut XHCI_INIT)).as_mut() }) else {
             return true;
         };
-        if state.next_idx < state.controllers.len() {
-            let pci = state.controllers[state.next_idx];
-            state.next_idx += 1;
-            if let Some(ctrl) = start_controller(pci, state.has_intel_ehci, pml4_phys) {
-                let max_port = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
-                state.pending.push_back(PendingController {
-                    ctrl,
-                    settle_until_ns: cpu::now_nanos().saturating_add(30_000_000),
-                    next_port: 1,
-                    max_port,
-                });
+        let now_ns = cpu::now_nanos();
+        let outcome = {
+            let mut ops = KernelXhciInitOps {
+                slots: &mut state.slots,
+                has_intel_ehci: state.has_intel_ehci,
+                pml4_phys,
+            };
+            state.scheduler.step(now_ns, &mut ops)
+        };
+        match outcome {
+            StepOutcome::Done => {
+                // Publish ready controllers in deterministic PCI discovery order.
+                for (idx, slot) in state.slots.iter_mut().enumerate() {
+                    if state.scheduler.is_controller_ready(idx)
+                        && let Some(ctrl) = slot.ctrl.take()
+                    {
+                        unsafe {
+                            (*(&raw mut XHCI_CONTROLLERS)).push(ctrl);
+                        }
+                    }
+                }
+                true
             }
-            state.next_idx >= state.controllers.len() && state.pending.is_empty()
-        } else if let Some(front) = state.pending.front_mut() {
-            let now = cpu::now_nanos();
-            if now < front.settle_until_ns {
+            StepOutcome::Progressed => false,
+            StepOutcome::Waiting {
+                earliest_deadline_ns,
+            } => {
                 if blocking_settle {
-                    let rem_us = ((front.settle_until_ns - now) / 1000).clamp(1, 30_000);
-                    cpu::busy_wait_us(rem_us);
-                } else {
-                    return false;
+                    let wait_us = earliest_deadline_ns
+                        .map(|dl| dl.saturating_sub(now_ns) / 1000)
+                        .unwrap_or(500)
+                        .clamp(1, 500);
+                    cpu::busy_wait_us(wait_us);
                 }
+                false
             }
-            while front.next_port <= front.max_port {
-                let port = front.next_port;
-                front.next_port += 1;
-                if (front.ctrl.rd32(front.ctrl.portsc_addr(port)) & 1) == 0 {
-                    continue;
-                }
-                if front.ctrl.probe_port(port) == ProbeOutcome::NonHid {
-                    front.ctrl.port_probe_attempts[port as usize] = 255;
-                }
-                return false;
-            }
-            let mut finished = state.pending.pop_front().unwrap().ctrl;
-            finished.last_port_scan_ns = cpu::now_nanos();
-            kprintln!(
-                "[xhci] {:02x}:{:02x}.{} bound {} HID device(s)",
-                finished.pci_loc.0,
-                finished.pci_loc.1,
-                finished.pci_loc.2,
-                finished.hid_devices.len()
-            );
-            unsafe {
-                (*(&raw mut XHCI_CONTROLLERS)).push(finished);
-            }
-            state.pending.is_empty()
-        } else {
-            true
         }
     };
     if done {
@@ -4617,6 +4738,15 @@ pub fn poll() {
     unsafe {
         for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
             ctrl.poll();
+        }
+        if let Some(init) = (*(&raw mut XHCI_INIT)).as_mut() {
+            for (idx, slot) in init.slots.iter_mut().enumerate() {
+                if init.scheduler.is_controller_ready(idx)
+                    && let Some(ctrl) = slot.ctrl.as_mut()
+                {
+                    ctrl.poll();
+                }
+            }
         }
     }
 }
@@ -4642,8 +4772,10 @@ pub fn shutdown() {
             halt_controller(ctrl);
         }
         if let Some(init) = &*(&raw const XHCI_INIT) {
-            for p in &init.pending {
-                halt_controller(&p.ctrl);
+            for slot in &init.slots {
+                if let Some(ctrl) = slot.ctrl.as_ref() {
+                    halt_controller(ctrl);
+                }
             }
         }
     }

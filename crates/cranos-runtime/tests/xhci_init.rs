@@ -1,0 +1,546 @@
+use cranos_runtime::xhci_init::{
+    BIOS_HANDOFF_TIMEOUT_NS, CONTROLLER_SETTLE_NS, ControllerFailReason, ControllerStart,
+    HALT_TIMEOUT_NS, PORT_RESET_TIMEOUT_NS, PORT_SETTLE_NS, PORTSC_CCS, PORTSC_CHANGE_BITS,
+    PORTSC_CSC, PORTSC_PED, PORTSC_PR, PORTSC_PRC, PORTSC_PRESERVE_MASK, ParallelXhciInit,
+    RESET_TIMEOUT_NS, RUN_TIMEOUT_NS, StepOutcome, XhciInitOps, portsc_clear_changes_value,
+    portsc_reset_value,
+};
+
+#[derive(Default)]
+struct MockPort {
+    sc: u32,
+    reset_duration_ns: Option<u64>,
+    reset_started_at: Option<u64>,
+    disconnect_after_reset_ns: Option<u64>,
+    reset_writes: usize,
+    clear_writes: usize,
+}
+
+struct MockController {
+    start_mode: ControllerStart,
+    bios_done_at: Option<u64>,
+    halt_done_at: Option<u64>,
+    reset_done_at: Option<u64>,
+    run_done_at: Option<u64>,
+    bios_finished: bool,
+    configured: bool,
+    running_logged: bool,
+    ready_at: Option<u64>,
+    failed: Option<ControllerFailReason>,
+    drained_events: usize,
+    ports: Vec<MockPort>,
+}
+
+impl MockController {
+    fn fast(ports: Vec<MockPort>) -> Self {
+        Self {
+            start_mode: ControllerStart::ReadyToHalt,
+            bios_done_at: Some(0),
+            halt_done_at: Some(0),
+            reset_done_at: Some(0),
+            run_done_at: Some(0),
+            bios_finished: false,
+            configured: false,
+            running_logged: false,
+            ready_at: None,
+            failed: None,
+            drained_events: 0,
+            ports,
+        }
+    }
+}
+
+struct MockBus {
+    now_ns: u64,
+    ctrls: Vec<MockController>,
+    addressed: Vec<(u64, usize, u8)>,
+    addressed_this_tick: usize,
+    max_addressed_per_tick: usize,
+    pending_input_events: Vec<(usize, u8, u64)>,
+    dispatched_input_events: Vec<(u64, usize, u8)>,
+}
+
+impl MockBus {
+    fn new(ctrls: Vec<MockController>) -> Self {
+        Self {
+            now_ns: 0,
+            ctrls,
+            addressed: Vec::new(),
+            addressed_this_tick: 0,
+            max_addressed_per_tick: 0,
+            pending_input_events: Vec::new(),
+            dispatched_input_events: Vec::new(),
+        }
+    }
+
+    fn step_init(&mut self, init: &mut ParallelXhciInit, now_ns: u64) -> StepOutcome {
+        self.now_ns = now_ns;
+        self.addressed_this_tick = 0;
+        let out = init.step(now_ns, self);
+        self.max_addressed_per_tick = self.max_addressed_per_tick.max(self.addressed_this_tick);
+        out
+    }
+}
+
+impl XhciInitOps for MockBus {
+    fn begin_controller(&mut self, idx: usize) -> ControllerStart {
+        self.ctrls[idx].start_mode
+    }
+
+    fn poll_bios_handoff(&mut self, idx: usize) -> bool {
+        self.ctrls[idx]
+            .bios_done_at
+            .is_some_and(|t| self.now_ns >= t)
+    }
+
+    fn finish_bios_handoff(&mut self, idx: usize) {
+        self.ctrls[idx].bios_finished = true;
+    }
+
+    fn start_halt(&mut self, _idx: usize) {}
+
+    fn is_halted(&mut self, idx: usize) -> bool {
+        self.ctrls[idx]
+            .halt_done_at
+            .is_some_and(|t| self.now_ns >= t)
+    }
+
+    fn start_reset(&mut self, _idx: usize) {}
+
+    fn is_reset_done(&mut self, idx: usize) -> bool {
+        self.ctrls[idx]
+            .reset_done_at
+            .is_some_and(|t| self.now_ns >= t)
+    }
+
+    fn configure_and_start(&mut self, idx: usize) {
+        self.ctrls[idx].configured = true;
+    }
+
+    fn is_running(&mut self, idx: usize) -> bool {
+        self.ctrls[idx]
+            .run_done_at
+            .is_some_and(|t| self.now_ns >= t)
+    }
+
+    fn on_controller_running(&mut self, idx: usize) -> u8 {
+        self.ctrls[idx].running_logged = true;
+        self.ctrls[idx].ports.len() as u8
+    }
+
+    fn on_controller_failed(&mut self, idx: usize, reason: ControllerFailReason) {
+        self.ctrls[idx].failed = Some(reason);
+    }
+
+    fn drain_events(&mut self, idx: usize) {
+        self.ctrls[idx].drained_events += 1;
+        let now = self.now_ns;
+        let mut remaining = Vec::new();
+        for (c_idx, port, ready_at) in self.pending_input_events.drain(..) {
+            if c_idx == idx && now >= ready_at {
+                self.dispatched_input_events.push((now, c_idx, port));
+            } else {
+                remaining.push((c_idx, port, ready_at));
+            }
+        }
+        self.pending_input_events = remaining;
+    }
+
+    fn read_portsc(&mut self, idx: usize, port: u8) -> u32 {
+        let p = &mut self.ctrls[idx].ports[(port - 1) as usize];
+        if let Some(started) = p.reset_started_at {
+            if let Some(disc_after) = p.disconnect_after_reset_ns
+                && self.now_ns >= started + disc_after
+            {
+                p.sc &= !(PORTSC_CCS | PORTSC_PED | PORTSC_PR);
+                p.reset_started_at = None;
+            } else if let Some(dur) = p.reset_duration_ns
+                && self.now_ns >= started + dur
+            {
+                p.sc = (p.sc & !PORTSC_PR) | PORTSC_PED | PORTSC_PRC;
+                p.reset_started_at = None;
+            }
+        }
+        p.sc
+    }
+
+    fn write_portsc(&mut self, idx: usize, port: u8, val: u32) {
+        let p = &mut self.ctrls[idx].ports[(port - 1) as usize];
+        if (val & PORTSC_PR) != 0 {
+            p.reset_writes += 1;
+            p.sc = (p.sc & !PORTSC_PED) | PORTSC_PR;
+            p.reset_started_at = Some(self.now_ns);
+        } else {
+            p.clear_writes += 1;
+            p.sc &= !(val & PORTSC_CHANGE_BITS);
+        }
+    }
+
+    fn address_port(&mut self, idx: usize, port: u8) {
+        self.addressed_this_tick += 1;
+        self.addressed.push((self.now_ns, idx, port));
+    }
+
+    fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
+        self.ctrls[idx].ready_at = Some(now_ns);
+    }
+}
+
+#[test]
+fn three_controllers_and_multiple_ports_reset_in_parallel_with_bounded_addressing() {
+    let ms = 1_000_000u64;
+    let usb2_port = || MockPort {
+        sc: PORTSC_CCS | (1 << 9), // connected, PP=1, PED=0
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+    let usb3_port = MockPort {
+        sc: PORTSC_CCS | PORTSC_PED | (4 << 10) | (1 << 9) | (1 << 17), // already enabled + CSC
+        ..MockPort::default()
+    };
+    let hung_port = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: None, // never finishes PR
+        ..MockPort::default()
+    };
+    let empty_port = MockPort::default();
+
+    // ctrl 0: 3 USB2 ports + 1 USB3 port; ctrl 1: empty; ctrl 2: 1 USB2 port + 1 hung port.
+    let mut bus = MockBus::new(vec![
+        MockController::fast(vec![
+            usb2_port(),
+            empty_port,
+            usb2_port(),
+            usb3_port,
+            usb2_port(),
+        ]),
+        MockController::fast(vec![MockPort::default(), MockPort::default()]),
+        MockController::fast(vec![usb2_port(), hung_port]),
+    ]);
+    let mut init = ParallelXhciInit::new(3);
+
+    // Tick 0 (t=0): all 3 controllers start and enter Settling(30ms) in one tick.
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    for c in &bus.ctrls {
+        assert!(c.configured && c.running_logged);
+    }
+
+    // t=29ms: still settling; non-blocking step returns Waiting with 30ms deadline.
+    assert_eq!(
+        bus.step_init(&mut init, 29 * ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(CONTROLLER_SETTLE_NS),
+        }
+    );
+    assert!(!init.is_controller_ready(1));
+
+    // t=30ms: ctrl 1 (empty) becomes Ready immediately; ctrl 0 & ctrl 2 start ALL connected
+    // port resets in parallel and clear change bits on ctrl 0's already-enabled USB3 port 4.
+    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    assert!(init.is_controller_ready(1));
+    assert_eq!(bus.ctrls[1].ready_at, Some(30 * ms));
+    assert_eq!(bus.ctrls[0].ports[0].reset_writes, 1);
+    assert_eq!(bus.ctrls[0].ports[2].reset_writes, 1);
+    assert_eq!(bus.ctrls[0].ports[4].reset_writes, 1);
+    assert_eq!(bus.ctrls[0].ports[3].clear_writes, 1);
+    assert_eq!(bus.ctrls[2].ports[0].reset_writes, 1);
+    assert_eq!(bus.ctrls[2].ports[1].reset_writes, 1);
+
+    // t=50ms: USB3 port 4 (already enabled at 30ms + 20ms settle) addresses at 50ms!
+    assert_eq!(bus.step_init(&mut init, 50 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.addressed, vec![(50 * ms, 0, 4)]);
+
+    // t=80ms: all 4 healthy USB2 ports finish 50ms PR simultaneously and enter 20ms settle.
+    assert_eq!(bus.step_init(&mut init, 80 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.addressed.len(), 1);
+
+    // t=100ms: all 4 USB2 ports are Ready simultaneously, but bounded addressing handles AT MOST
+    // ONE port per tick so the desktop stays responsive between devices!
+    for expected in [(0, 1), (0, 3), (0, 5), (2, 1)] {
+        assert_eq!(bus.step_init(&mut init, 100 * ms), StepOutcome::Progressed);
+        assert_eq!(
+            bus.addressed.last(),
+            Some(&(100 * ms, expected.0, expected.1))
+        );
+    }
+    assert_eq!(bus.max_addressed_per_tick, 1);
+    // ctrl 0 finished at 100ms (single 30+50+20ms window for 3 USB2 + 1 USB3 ports!),
+    // while ctrl 2 still waits only on its hung port 2!
+    assert!(init.is_controller_ready(0));
+    assert_eq!(bus.ctrls[0].ready_at, Some(100 * ms));
+    assert!(!init.is_controller_ready(2));
+
+    // t=329ms: hung port on ctrl 2 still waiting up to 30ms + 300ms = 330ms.
+    assert_eq!(
+        bus.step_init(&mut init, 329 * ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(30 * ms + PORT_RESET_TIMEOUT_NS),
+        }
+    );
+
+    // t=330ms: hung port times out cleanly and entire init completes!
+    assert_eq!(bus.step_init(&mut init, 330 * ms), StepOutcome::Done);
+    assert!(init.is_done());
+    assert!(init.is_controller_ready(2));
+    assert_eq!(bus.ctrls[2].ready_at, Some(330 * ms));
+    assert_eq!(bus.addressed.len(), 5);
+    assert!(bus.ctrls[0].drained_events > 0);
+}
+
+#[test]
+fn bios_handoff_clears_legacy_smi_both_on_release_and_on_timeout() {
+    let ms = 1_000_000u64;
+    let mut c0 = MockController::fast(vec![]);
+    c0.start_mode = ControllerStart::WaitBiosHandoff;
+    c0.bios_done_at = Some(10 * ms);
+
+    let mut c1 = MockController::fast(vec![]);
+    c1.start_mode = ControllerStart::WaitBiosHandoff;
+    c1.bios_done_at = None; // BIOS never clears bit 16 -> expires at 500ms and proceeds.
+
+    let mut bus = MockBus::new(vec![c0, c1]);
+    let mut init = ParallelXhciInit::new(2);
+
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    assert!(!bus.ctrls[0].bios_finished && !bus.ctrls[1].bios_finished);
+
+    // c0 finishes BIOS handoff at 10ms, enters Running + Settling(40ms), ready at 40ms.
+    assert_eq!(bus.step_init(&mut init, 10 * ms), StepOutcome::Progressed);
+    assert!(bus.ctrls[0].bios_finished && bus.ctrls[0].configured);
+    assert!(!bus.ctrls[1].bios_finished);
+
+    assert_eq!(bus.step_init(&mut init, 40 * ms), StepOutcome::Progressed);
+    assert!(init.is_controller_ready(0));
+    assert!(!bus.ctrls[1].bios_finished);
+
+    // c1 times out BIOS handoff at 500ms, still clears legacy SMI and proceeds through startup.
+    assert_eq!(
+        bus.step_init(&mut init, BIOS_HANDOFF_TIMEOUT_NS),
+        StepOutcome::Progressed
+    );
+    assert!(bus.ctrls[1].bios_finished && bus.ctrls[1].configured);
+
+    assert_eq!(
+        bus.step_init(&mut init, BIOS_HANDOFF_TIMEOUT_NS + CONTROLLER_SETTLE_NS),
+        StepOutcome::Done
+    );
+    assert!(init.is_controller_ready(1));
+}
+
+#[test]
+fn controller_timeouts_fail_isolated_without_routing_dead_controllers() {
+    let ms = 1_000_000u64;
+    let mut skip = MockController::fast(vec![]);
+    skip.start_mode = ControllerStart::Skip;
+
+    let mut halt_fail = MockController::fast(vec![]);
+    halt_fail.halt_done_at = None;
+
+    let mut reset_fail = MockController::fast(vec![]);
+    reset_fail.reset_done_at = None;
+
+    let mut run_fail = MockController::fast(vec![]);
+    run_fail.run_done_at = None;
+
+    let healthy = MockController::fast(vec![]);
+
+    let mut bus = MockBus::new(vec![skip, halt_fail, reset_fail, run_fail, healthy]);
+    let mut init = ParallelXhciInit::new(5);
+
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    assert_eq!(
+        bus.step_init(&mut init, CONTROLLER_SETTLE_NS),
+        StepOutcome::Progressed
+    );
+    assert!(init.is_controller_ready(4));
+
+    assert_eq!(
+        bus.step_init(&mut init, HALT_TIMEOUT_NS),
+        StepOutcome::Progressed
+    );
+    assert_eq!(bus.ctrls[1].failed, Some(ControllerFailReason::HaltTimeout));
+    assert!(!bus.ctrls[1].configured);
+
+    assert_eq!(
+        bus.step_init(&mut init, RUN_TIMEOUT_NS),
+        StepOutcome::Progressed
+    );
+    assert_eq!(bus.ctrls[3].failed, Some(ControllerFailReason::RunTimeout));
+    assert!(bus.ctrls[3].configured);
+
+    assert_eq!(
+        bus.step_init(&mut init, RESET_TIMEOUT_NS - ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(RESET_TIMEOUT_NS),
+        }
+    );
+    assert_eq!(
+        bus.step_init(&mut init, RESET_TIMEOUT_NS),
+        StepOutcome::Done
+    );
+    assert_eq!(
+        bus.ctrls[2].failed,
+        Some(ControllerFailReason::ResetTimeout)
+    );
+    assert!(!bus.ctrls[2].configured);
+    assert!(init.is_controller_ready(4));
+    assert!(!init.is_controller_ready(0));
+}
+
+#[test]
+fn port_disconnect_during_reset_skips_settle_and_addressing() {
+    let ms = 1_000_000u64;
+    let flaking = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        disconnect_after_reset_ns: Some(15 * ms),
+        ..MockPort::default()
+    };
+    let mut bus = MockBus::new(vec![MockController::fast(vec![flaking])]);
+    let mut init = ParallelXhciInit::new(1);
+
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.ctrls[0].ports[0].reset_writes, 1);
+    assert_eq!(bus.step_init(&mut init, 45 * ms), StepOutcome::Done);
+    assert!(bus.addressed.is_empty());
+    assert_eq!(bus.ctrls[0].ports[0].clear_writes, 0);
+}
+
+#[test]
+fn keyboard_plugged_in_during_controller_settle_is_detected_and_addressed() {
+    let ms = 1_000_000u64;
+    // Port 1 starts empty at t=0; a USB2 keyboard is plugged in at t=15ms during the 30ms
+    // controller settle window.
+    let mut bus = MockBus::new(vec![MockController::fast(vec![
+        MockPort::default(),
+        MockPort::default(),
+    ])]);
+    let mut init = ParallelXhciInit::new(1);
+
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    assert_eq!(
+        bus.step_init(&mut init, 15 * ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(CONTROLLER_SETTLE_NS),
+        }
+    );
+
+    // Keyboard connects on port 1 mid-settle (CCS=1, PP=1, PED=0).
+    bus.ctrls[0].ports[0] = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+
+    // At 30ms settle completes, scans PORTSC, and begins resetting port 1.
+    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    assert!(!init.is_controller_ready(0));
+    assert_eq!(bus.ctrls[0].ports[0].reset_writes, 1);
+
+    // At 80ms reset completes and enters 20ms recovery settle; at 100ms keyboard is addressed.
+    assert_eq!(bus.step_init(&mut init, 80 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, 100 * ms), StepOutcome::Done);
+    assert_eq!(bus.addressed, vec![(100 * ms, 0, 1)]);
+    assert!(init.is_controller_ready(0));
+}
+
+#[test]
+fn unplug_and_replug_csc_while_waiting_in_ready_skip_addressing_and_preserve_csc() {
+    let ms = 1_000_000u64;
+    let enabled_port = || MockPort {
+        sc: PORTSC_CCS | PORTSC_PED | (4 << 10) | (1 << 9),
+        ..MockPort::default()
+    };
+    // Three already-enabled ports all finish settling at t=50ms.
+    let mut bus = MockBus::new(vec![MockController::fast(vec![
+        enabled_port(),
+        enabled_port(),
+        enabled_port(),
+    ])]);
+    let mut init = ParallelXhciInit::new(1);
+
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    // Tick at 50ms: all 3 ports enter Ready; port 1 consumes the single addressing slot.
+    assert_eq!(bus.step_init(&mut init, 50 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.addressed, vec![(50 * ms, 0, 1)]);
+
+    // Before the next tick: port 2 is unplugged (CCS=0, PED=0), and port 3 is unplugged &
+    // replugged (CCS=1, PED=1, CSC=1).
+    bus.ctrls[0].ports[1].sc &= !(PORTSC_CCS | PORTSC_PED);
+    bus.ctrls[0].ports[2].sc |= PORTSC_CSC;
+    let clear_writes_before = bus.ctrls[0].ports[2].clear_writes;
+
+    // Next tick: port 2 and port 3 must NOT be addressed, and port 3's CSC must remain set so
+    // the runtime hotplug scanner sees the new connection.
+    assert_eq!(bus.step_init(&mut init, 51 * ms), StepOutcome::Done);
+    assert_eq!(bus.addressed, vec![(50 * ms, 0, 1)]);
+    assert_ne!(bus.ctrls[0].ports[2].sc & PORTSC_CSC, 0);
+    assert_eq!(bus.ctrls[0].ports[2].clear_writes, clear_writes_before);
+}
+
+#[test]
+fn bound_port_input_completion_dispatches_while_sibling_port_stays_stuck() {
+    let ms = 1_000_000u64;
+    let healthy_kbd = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+    let stuck_port = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: None, // remains stuck until 300ms timeout
+        ..MockPort::default()
+    };
+    let mut bus = MockBus::new(vec![MockController::fast(vec![healthy_kbd, stuck_port])]);
+    let mut init = ParallelXhciInit::new(1);
+
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, 80 * ms), StepOutcome::Progressed);
+    // At t=100ms port 1 (keyboard) is addressed while port 2 is still stuck resetting.
+    assert_eq!(bus.step_init(&mut init, 100 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.addressed, vec![(100 * ms, 0, 1)]);
+    assert!(!init.is_controller_ready(0));
+
+    // A keystroke completion arrives on port 1 at t=120ms while port 2 is still stuck.
+    bus.pending_input_events.push((0, 1, 120 * ms));
+    assert_eq!(
+        bus.step_init(&mut init, 120 * ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(30 * ms + PORT_RESET_TIMEOUT_NS),
+        }
+    );
+    // drain_events dispatched port 1's completion immediately without waiting for port 2's 330ms timeout.
+    assert_eq!(bus.dispatched_input_events, vec![(120 * ms, 0, 1)]);
+    assert!(!init.is_controller_ready(0));
+
+    // Port 2 finally times out at 330ms and controller becomes Ready.
+    assert_eq!(bus.step_init(&mut init, 330 * ms), StepOutcome::Done);
+    assert!(init.is_controller_ready(0));
+}
+
+#[test]
+fn zero_controllers_and_portsc_masks() {
+    let mut bus = MockBus::new(vec![]);
+    let mut init = ParallelXhciInit::new(0);
+    assert!(init.is_done());
+    assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Done);
+
+    // Preserve PP (bit 9) and speed/owner bits; do NOT accidentally clear CSC (bit 17) on reset.
+    let sc = PORTSC_CCS | (1 << 9) | (1 << 17) | (1 << 18);
+    let rst = portsc_reset_value(sc);
+    assert_eq!(rst & PORTSC_PRESERVE_MASK, sc & PORTSC_PRESERVE_MASK);
+    assert_ne!(rst & PORTSC_PR, 0);
+    assert_ne!(rst & PORTSC_PRC, 0);
+    assert_eq!(rst & (1 << 17), 0);
+
+    let clr = portsc_clear_changes_value(sc | PORTSC_PRC);
+    assert_eq!(clr & PORTSC_PRESERVE_MASK, sc & PORTSC_PRESERVE_MASK);
+    assert_eq!(clr & PORTSC_CHANGE_BITS, (1 << 17) | (1 << 18) | PORTSC_PRC);
+    assert_eq!(clr & PORTSC_PR, 0);
+
+    // Ensure PORT_SETTLE_NS constant matches 20 ms recovery time.
+    assert_eq!(PORT_SETTLE_NS, 20_000_000);
+}

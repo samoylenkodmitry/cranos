@@ -3,7 +3,12 @@
  * Each window counts the keys, the button presses and the button releases that it
  * receives. It shows the counts in its title. The host test can thus prove which window
  * took an input and how often. A close request or the key Q ends one window. The program
- * ends with its last window. */
+ * ends with its last window.
+ *
+ * With the argument "own" the program opens one window and draws the title bar itself. The
+ * two buttons at the right end of this bar ask the desktop for the dock and for the whole
+ * screen. The key D opens a dialog that blocks the window. The title shows the keys, the
+ * states from the desktop and the size of the last frame. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -15,17 +20,20 @@
 #include <wayland-client.h>
 
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "xdg-dialog-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
-enum { TWINS = 3, WIDTH = 480, HEIGHT = 300 };
+enum { TWINS = 3, WIDTH = 480, HEIGHT = 300, BAR = 32 };
 
 struct twin {
     struct wl_surface *surface;
     struct xdg_surface *xdg;
     struct xdg_toplevel *toplevel;
     struct zxdg_toplevel_decoration_v1 *decoration;
+    struct xdg_dialog_v1 *dialog;
     uint32_t color;
     int keys, presses, releases, drawn;
+    int width, height, active, maximized;
 };
 
 static struct wl_compositor *compositor;
@@ -33,9 +41,11 @@ static struct wl_shm *shm;
 static struct wl_seat *seat;
 static struct xdg_wm_base *shell;
 static struct zxdg_decoration_manager_v1 *decorations;
+static struct xdg_wm_dialog_v1 *dialogs;
 static struct twin twins[TWINS] = {
     {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
+static int own_bar, pointer_x, pointer_y;
 
 static struct twin *twin_of(struct wl_surface *surface) {
     for (int i = 0; i < TWINS; i++)
@@ -46,38 +56,50 @@ static struct twin *twin_of(struct wl_surface *surface) {
 
 static void show_counts(struct twin *t) {
     char title[96];
-    snprintf(title, sizeof title, "Twin keys %d presses %d releases %d", t->keys, t->presses,
-             t->releases);
+    if (own_bar)
+        snprintf(title, sizeof title, "Own keys %d active %d maximized %d size %dx%d", t->keys,
+                 t->active, t->maximized, t->width, t->height);
+    else
+        snprintf(title, sizeof title, "Twin keys %d presses %d releases %d", t->keys, t->presses,
+                 t->releases);
     xdg_toplevel_set_title(t->toplevel, title);
     wl_surface_commit(t->surface);
 }
 
 static void draw(struct twin *t) {
-    size_t size = (size_t)WIDTH * HEIGHT * 4;
+    size_t size = (size_t)t->width * (size_t)t->height * 4;
     int fd = memfd_create("twin", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)size) != 0)
         exit(3);
     uint32_t *pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (pixels == MAP_FAILED)
         exit(4);
-    for (int i = 0; i < WIDTH * HEIGHT; i++)
-        pixels[i] = t->color;
+    for (int i = 0; i < t->width * t->height; i++) {
+        int row = i / t->width, right = t->width - i % t->width;
+        pixels[i] = !own_bar || row >= BAR ? t->color
+                    : right <= BAR         ? 0xff28c840u
+                    : right <= 2 * BAR     ? 0xfffebc2eu
+                    : t->active            ? 0xffd0d0d8u
+                                           : 0xff80808cu;
+    }
     munmap(pixels, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
     struct wl_buffer *buffer = wl_shm_pool_create_buffer(
-        pool, 0, WIDTH, HEIGHT, WIDTH * 4, WL_SHM_FORMAT_XRGB8888);
+        pool, 0, t->width, t->height, t->width * 4, WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
     wl_surface_attach(t->surface, buffer, 0, 0);
-    wl_surface_damage(t->surface, 0, 0, WIDTH, HEIGHT);
+    wl_surface_damage(t->surface, 0, 0, t->width, t->height);
     wl_surface_commit(t->surface);
 }
 
 static void xdg_configure(void *data, struct xdg_surface *xdg, uint32_t serial) {
     struct twin *t = data;
     xdg_surface_ack_configure(xdg, serial);
-    if (!t->drawn) {
+    if (!t->drawn || own_bar) {
         t->drawn = 1;
+        if (own_bar)
+            show_counts(t);
         draw(t);
     }
 }
@@ -85,7 +107,20 @@ static const struct xdg_surface_listener xdg_listener = {.configure = xdg_config
 
 static void top_configure(void *data, struct xdg_toplevel *top, int32_t w, int32_t h,
                           struct wl_array *states) {
-    (void)data, (void)top, (void)w, (void)h, (void)states;
+    struct twin *t = data;
+    (void)top;
+    if (!own_bar)
+        return;
+    if (w > 0 && h > 0) {
+        t->width = w;
+        t->height = h;
+    }
+    t->active = t->maximized = 0;
+    uint32_t *state;
+    wl_array_for_each(state, states) {
+        t->active |= *state == XDG_TOPLEVEL_STATE_ACTIVATED;
+        t->maximized |= *state == XDG_TOPLEVEL_STATE_MAXIMIZED;
+    }
 }
 static void top_close(void *data, struct xdg_toplevel *top) {
     struct twin *t = data;
@@ -94,7 +129,10 @@ static void top_close(void *data, struct xdg_toplevel *top) {
         keyboard_twin = NULL;
     if (pointer_twin == t)
         pointer_twin = NULL;
-    zxdg_toplevel_decoration_v1_destroy(t->decoration);
+    if (t->decoration)
+        zxdg_toplevel_decoration_v1_destroy(t->decoration);
+    if (t->dialog)
+        xdg_dialog_v1_destroy(t->dialog);
     xdg_toplevel_destroy(t->toplevel);
     xdg_surface_destroy(t->xdg);
     wl_surface_destroy(t->surface);
@@ -102,6 +140,30 @@ static void top_close(void *data, struct xdg_toplevel *top) {
 }
 static const struct xdg_toplevel_listener top_listener = {
     .configure = top_configure, .close = top_close};
+
+static void open_window(struct twin *t, struct twin *owner) {
+    t->width = WIDTH;
+    t->height = HEIGHT;
+    t->surface = wl_compositor_create_surface(compositor);
+    t->xdg = xdg_wm_base_get_xdg_surface(shell, t->surface);
+    xdg_surface_add_listener(t->xdg, &xdg_listener, t);
+    t->toplevel = xdg_surface_get_toplevel(t->xdg);
+    xdg_toplevel_add_listener(t->toplevel, &top_listener, t);
+    xdg_toplevel_set_app_id(t->toplevel, "twins");
+    if (owner) {
+        xdg_toplevel_set_parent(t->toplevel, owner->toplevel);
+        t->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dialogs, t->toplevel);
+        xdg_dialog_v1_set_modal(t->dialog);
+    }
+    if (!own_bar) {
+        /* The host draws the title bar of a window with server side decoration. */
+        t->decoration =
+            zxdg_decoration_manager_v1_get_toplevel_decoration(decorations, t->toplevel);
+        zxdg_toplevel_decoration_v1_set_mode(t->decoration,
+                                             ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+    show_counts(t);
+}
 
 static void ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
     (void)data;
@@ -131,6 +193,11 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
         top_close(keyboard_twin, keyboard_twin->toplevel);
         return;
     }
+    if (own_bar && code == KEY_D && !twins[1].surface) {
+        twins[1].color = 0xff2e9e6bu;
+        open_window(&twins[1], keyboard_twin);
+        return;
+    }
     keyboard_twin->keys++;
     show_counts(keyboard_twin);
 }
@@ -147,8 +214,10 @@ static const struct wl_keyboard_listener keyboard_listener = {
 
 static void pointer_enter(void *d, struct wl_pointer *p, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
-    (void)d, (void)p, (void)serial, (void)x, (void)y;
+    (void)d, (void)p, (void)serial;
     pointer_twin = twin_of(surface);
+    pointer_x = wl_fixed_to_int(x);
+    pointer_y = wl_fixed_to_int(y);
 }
 static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial,
                           struct wl_surface *surface) {
@@ -156,7 +225,20 @@ static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial,
     pointer_twin = NULL;
 }
 static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
-    (void)d, (void)p, (void)time, (void)x, (void)y;
+    (void)d, (void)p, (void)time;
+    pointer_x = wl_fixed_to_int(x);
+    pointer_y = wl_fixed_to_int(y);
+}
+static void use_bar(struct twin *t) {
+    int right = t->width - pointer_x;
+    if (pointer_y >= BAR || right > 2 * BAR)
+        return;
+    if (right > BAR)
+        xdg_toplevel_set_minimized(t->toplevel);
+    else if (t->maximized)
+        xdg_toplevel_unset_maximized(t->toplevel);
+    else
+        xdg_toplevel_set_maximized(t->toplevel);
 }
 static void button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t code,
                    uint32_t state) {
@@ -168,6 +250,8 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time
     else
         pointer_twin->releases++;
     show_counts(pointer_twin);
+    if (own_bar && state == WL_POINTER_BUTTON_STATE_RELEASED)
+        use_bar(pointer_twin);
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t which, wl_fixed_t value) {
     (void)d, (void)p, (void)time, (void)which, (void)value;
@@ -199,37 +283,27 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *ki
         shell = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
     else if (!strcmp(kind, zxdg_decoration_manager_v1_interface.name))
         decorations = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
+    else if (!strcmp(kind, xdg_wm_dialog_v1_interface.name))
+        dialogs = wl_registry_bind(r, name, &xdg_wm_dialog_v1_interface, 1);
 }
 static void gone(void *d, struct wl_registry *r, uint32_t name) { (void)d, (void)r, (void)name; }
 static const struct wl_registry_listener registry_listener = {.global = global,
                                                               .global_remove = gone};
 
-int main(void) {
+int main(int argc, char **argv) {
     struct wl_display *display = wl_display_connect(NULL);
+    own_bar = argc > 1 && !strcmp(argv[1], "own");
     if (!display)
         return 1;
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
     wl_display_roundtrip(display);
-    if (!compositor || !shm || !seat || !shell || !decorations)
+    if (!compositor || !shm || !seat || !shell || !decorations || (own_bar && !dialogs))
         return 2;
     xdg_wm_base_add_listener(shell, &shell_listener, NULL);
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &keyboard_listener, NULL);
     wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
-    for (int i = 0; i < TWINS; i++) {
-        struct twin *t = &twins[i];
-        t->surface = wl_compositor_create_surface(compositor);
-        t->xdg = xdg_wm_base_get_xdg_surface(shell, t->surface);
-        xdg_surface_add_listener(t->xdg, &xdg_listener, t);
-        t->toplevel = xdg_surface_get_toplevel(t->xdg);
-        xdg_toplevel_add_listener(t->toplevel, &top_listener, t);
-        xdg_toplevel_set_app_id(t->toplevel, "twins");
-        /* The host draws the title bar of a window with server side decoration. */
-        t->decoration =
-            zxdg_decoration_manager_v1_get_toplevel_decoration(decorations, t->toplevel);
-        zxdg_toplevel_decoration_v1_set_mode(t->decoration,
-                                             ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-        show_counts(t);
-    }
+    for (int i = 0; i < (own_bar ? 1 : TWINS); i++)
+        open_window(&twins[i], NULL);
     while (twins[0].surface || twins[1].surface || twins[2].surface)
         if (wl_display_dispatch(display) < 0)
             return 5;

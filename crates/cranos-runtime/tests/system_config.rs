@@ -1,10 +1,11 @@
 use cranos_runtime::block_volume::{
     GPT_VOLUME_TYPE_GUID, HEADER, Id, crc32_ieee, discover_all_volumes,
 };
+use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::linux_app;
 use cranos_runtime::system_config::{
-    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAX_BOOT_APPS,
-    MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key, stream_save_outcome,
+    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAGIC, MAX_BOOT_APPS,
+    MAX_BYTES, MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key, stream_save_outcome,
 };
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::StreamPreferences;
@@ -23,15 +24,7 @@ fn system_config_roundtrip_and_corruption_rejection() {
             },
             floor_offset_mm: -140,
         },
-        audio: cranos_runtime::audio::AudioConfig::default(),
-        containers: Vec::new(),
-        intents: Vec::new(),
-        boot_apps: Vec::new(),
-        displays: Vec::new(),
-        hotkeys: Vec::new(),
-        hotkeys_custom: false,
-        profiles: Vec::new(),
-        apps: Vec::new(),
+        ..SystemConfig::default()
     };
     cfg.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Files), true)
         .unwrap();
@@ -400,4 +393,81 @@ fn display_output_preferences_roundtrip_and_reject_invalid_connectors() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn desktop_look_roundtrip_keeps_old_files_readable() {
+    let usual = SystemConfig::default().encode().unwrap();
+    assert!(!String::from_utf8_lossy(&usual[12..]).contains("desktop."));
+    assert_eq!(SystemConfig::decode(&usual).unwrap().look, DesktopLook::default());
+
+    for appearance in Appearance::ALL {
+        for accent in Accent::ALL {
+            let cfg = SystemConfig { look: DesktopLook { appearance, accent }, ..SystemConfig::default() };
+            assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap().look, cfg.look);
+        }
+    }
+
+}
+
+fn file(body: &str) -> Vec<u8> {
+    let mut file = MAGIC.to_vec();
+    file.extend_from_slice(&crc32_ieee(body.as_bytes()).to_le_bytes());
+    file.extend_from_slice(body.as_bytes());
+    file
+}
+
+/// Lines that a later version may write.
+const LATER: [&str; 7] = [
+    "network.proxy = http://10.0.2.2:3128?a=b",
+    "vr.foveation=high",
+    "profile.work.color=teal",
+    "app.notes.icon=pencil",
+    "boot_app.builtin.weather=on",
+    "boot_app.script.tidy=daily",
+    "intent.application/x-later.open=native:files",
+];
+
+#[test]
+fn keys_of_a_later_version_go_back_into_the_file_unchanged() {
+    let known = "vr.fps=90\ndesktop.accent=pink\nprofile.work.label=Work\napp.notes.label=Notes\n";
+    let mut cfg = SystemConfig::decode(&file(&format!("{}\n{known}", LATER.join("\n")))).unwrap();
+    assert_eq!(cfg.unknown, LATER);
+    assert_eq!(cfg.look.accent, Accent::Pink);
+    assert_eq!((cfg.profiles.len(), cfg.apps.len()), (1, 1));
+
+    // A change of a known setting keeps every other line.
+    cfg.look.appearance = Appearance::Light;
+    let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
+    for line in LATER {
+        assert_eq!(saved.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+    assert_eq!(SystemConfig::decode(&file(&saved)).unwrap(), cfg);
+
+    // A field alone does not make a record. A removed record takes its fields along.
+    let alone = SystemConfig::decode(&file("profile.work.color=teal\napp.notes.icon=pencil\n")).unwrap();
+    assert!(alone.profiles.is_empty() && alone.apps.is_empty());
+    assert!(cfg.remove_profile("work"));
+    assert!(cfg.remove_app("notes"));
+    assert_eq!(cfg.unknown, [&LATER[..2], &LATER[4..]].concat());
+}
+
+#[test]
+fn a_known_key_with_a_bad_value_is_an_error() {
+    for (line, error) in [
+        ("vr.fps=fast", "invalid vr.fps"),
+        ("desktop.accent=plaid", "invalid desktop.accent"),
+        ("audio.muted=maybe", "invalid audio.muted"),
+        ("boot_app.builtin.files=later", "invalid boot_app value"),
+        ("profile.work.ram=much", "invalid profile ram"),
+        ("app.notes.source=nowhere", "invalid app source"),
+        ("a line without a value", "malformed system config line"),
+    ] {
+        assert_eq!(SystemConfig::decode(&file(&format!("{}\n{line}\n", LATER[0]))), Err(error), "{line}");
+    }
+
+    // The lines of a later version count for the size of the file.
+    let mut cfg = SystemConfig::default();
+    cfg.unknown.push("x".repeat(MAX_BYTES));
+    assert_eq!(cfg.encode(), Err("the settings file is full"));
 }

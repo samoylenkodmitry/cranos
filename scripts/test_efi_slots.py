@@ -596,7 +596,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     if args.ten_gen_only:
-        watchdog_explicit_policy(args.efi, args.kernel)
         ten_consecutive_generations(args.efi, args.kernel)
     else:
         if args.group in ("all", "updates"):

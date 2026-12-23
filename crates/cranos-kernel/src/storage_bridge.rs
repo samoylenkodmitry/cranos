@@ -13,7 +13,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
-use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
+use cranos_runtime::storage_rpc::{
+    EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
+};
 use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
     StorageLeaseTable,
@@ -46,6 +48,8 @@ static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
+/// The service took an eject. It ends by itself when everything is saved.
+static EJECT_RECEIVED: AtomicBool = AtomicBool::new(false);
 static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SERVICE_POOLED_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -313,6 +317,7 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
     SERVICE_READY.store(false, Ordering::Release);
     SERVICE_STOPPING.store(false, Ordering::Release);
+    EJECT_RECEIVED.store(false, Ordering::Release);
     let (generation, slots) = LEASES.lock().claim_partitions_for_service();
     STORAGE_PART_BLK_CHANNEL.open(generation, &slots);
     RPC.start(generation);
@@ -402,7 +407,12 @@ pub(crate) fn handle_recv<E>(
                 aux1: frame.aux1,
             },
         );
-        deliver(&hdr, payload).map(|()| HEADER_BYTES + payload.len())
+        deliver(&hdr, payload)?;
+        // The mailbox is locked here, so a request that is out of time is never marked.
+        if op == OP_SYNC_UNMOUNT {
+            EJECT_RECEIVED.store(true, Ordering::Release);
+        }
+        Ok(HEADER_BYTES + payload.len())
     })?;
     Ok(received.unwrap_or(0))
 }
@@ -585,26 +595,75 @@ pub fn execute_vfs2_rpc(
             guard.completed = true;
             return result;
         }
-        let now = crate::cpu::now_nanos();
-        if now.saturating_sub(last_power_ns) >= 250_000_000 {
-            let _ = crate::power::tick(true);
-            last_power_ns = now;
-        }
+        keep_power(&mut last_power_ns);
         core::hint::spin_loop();
     }
 }
 
-/// Flushes all dirty caches and cleanly unmounts every RW filesystem owned by `storage-service`
-/// prior to reboot or shutdown.
-pub fn sync_and_unmount_all() {
+/// Flushes all dirty caches and cleanly unmounts every RW filesystem owned by `storage-service`.
+/// The service stops also when a volume did not save every change. A service that does not answer in
+/// time keeps running, because `SERVICE_STOPPING` ends its VM in the middle of a write. The error is
+/// a text for the person.
+pub fn sync_and_unmount_all() -> Result<(), String> {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    if generation == 0 || !SERVICE_READY.load(Ordering::Acquire) {
-        return;
+    if generation == 0 {
+        return Ok(());
+    }
+    if SERVICE_STOPPING.load(Ordering::Acquire) {
+        return Err(String::from("The storage service is stopping already."));
+    }
+    if !SERVICE_READY.load(Ordering::Acquire) {
+        return Err(String::from("The storage service is not ready. Try again in a moment."));
+    }
+    if EJECT_RECEIVED.load(Ordering::Acquire) {
+        return Err(String::from(EJECT_STILL_SAVES));
     }
     let _ = LEASES.lock().begin_unmount(generation);
-    let _ = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
-    SERVICE_STOPPING.store(true, Ordering::Release);
-    wake_service_vcpu0();
+    let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
+    let runs = SERVICE_READY.load(Ordering::Acquire);
+    let received = EJECT_RECEIVED.load(Ordering::Acquire);
+    let result = match eject_result(reply, runs, received) {
+        Eject::Pending(why) => {
+            if !received {
+                LEASES.lock().cancel_unmount(generation);
+            }
+            Err(String::from(why))
+        }
+        Eject::Ended(result) => {
+            SERVICE_STOPPING.store(true, Ordering::Release);
+            wake_service_vcpu0();
+            result
+        }
+    };
+    if let Err(ref why) = result {
+        crate::kprintln!("[storage] {why}");
+    }
+    result
+}
+
+/// Ejects all volumes before a restart. A slow disk gets more time than one request, but the
+/// computer restarts in every case.
+pub fn unmount_before_restart() {
+    let deadline = crate::cpu::now_nanos().saturating_add(2 * VFS2_RPC_TIMEOUT_NS);
+    let mut last_power_ns = crate::cpu::now_nanos();
+    while sync_and_unmount_all().is_err()
+        && SERVICE_READY.load(Ordering::Acquire)
+        && !SERVICE_STOPPING.load(Ordering::Acquire)
+        && crate::cpu::now_nanos() < deadline
+    {
+        pump_rpc_broker();
+        keep_power(&mut last_power_ns);
+        core::hint::spin_loop();
+    }
+}
+
+/// Keeps the fans and the power limits right while the desktop core waits.
+fn keep_power(last_ns: &mut u64) {
+    let now = crate::cpu::now_nanos();
+    if now.saturating_sub(*last_ns) >= 250_000_000 {
+        let _ = crate::power::tick(true);
+        *last_ns = now;
+    }
 }
 
 /// Live snapshot of one physical partition tracked by [`StorageLeaseTable`].
@@ -631,7 +690,9 @@ pub struct StorageServiceSnapshot {
 /// Captures a structured snapshot of `storage-service` state and every discovered partition.
 pub fn snapshot_status() -> StorageServiceSnapshot {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    let state = if SERVICE_STOPPING.load(Ordering::Acquire) {
+    let state = if generation != 0
+        && (SERVICE_STOPPING.load(Ordering::Acquire) || EJECT_RECEIVED.load(Ordering::Acquire))
+    {
         "unmounting"
     } else if SERVICE_READY.load(Ordering::Acquire) {
         "ready"

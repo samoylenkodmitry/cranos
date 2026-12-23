@@ -568,6 +568,14 @@ impl<'a> MmioBus<'a> {
         self.volume = Some(BlkDevice::new(BlkBacking::Volume(volume), "cranos-volume"));
     }
 
+    /// See [`crate::guest_volume::Volume::superblock_fingerprint`]. Returns 0 without an open home.
+    pub fn home_fingerprint(&mut self) -> u64 {
+        match self.volume.as_mut().map(|device| &mut device.backing) {
+            Some(BlkBacking::Volume(volume)) => volume.superblock_fingerprint(),
+            _ => 0,
+        }
+    }
+
     pub fn attach_volume_proxy(&mut self, len: u64, channel: &'a ApBlkChannel) {
         let backing = BlkBacking::ApVolumeProxy { len, channel };
         self.volume = Some(BlkDevice::new(backing, "cranos-volume"));

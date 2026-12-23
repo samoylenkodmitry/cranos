@@ -74,8 +74,14 @@ class FaultDisk:
         self.image.close()
 
     def _store(self):
+        # Neighbours go together. CranOS gives up a flush after some seconds.
+        first, run = 0, []
         for sector, data in self.cache:
-            os.pwrite(self.image.fileno(), data, sector * SECTOR)
+            if sector != first + len(run):
+                os.pwrite(self.image.fileno(), b"".join(run), first * SECTOR)
+                first, run = sector, []
+            run.append(data)
+        os.pwrite(self.image.fileno(), b"".join(run), first * SECTOR)
         self.cache, self.newest = [], {}
 
     def _serve(self, kind, offset, length, data):

@@ -176,6 +176,8 @@ pub enum HotkeyAction {
     OpenLauncher,
     ToggleLayout,
     ToggleClipboard,
+    /// Goes to the next keyboard layout. Only the binding [`KEYBOARD_SWITCH`] has this action.
+    SwitchKeyboard,
     OpenBuiltin(BuiltinBootApp),
     LaunchApp(String),
 }
@@ -187,6 +189,7 @@ impl HotkeyAction {
             Self::OpenLauncher => Ok(String::from("system:launcher")),
             Self::ToggleLayout => Ok(String::from("system:layout")),
             Self::ToggleClipboard => Ok(String::from("system:clipboard")),
+            Self::SwitchKeyboard => Ok(String::from("system:keyboard")),
             Self::OpenBuiltin(app) => Ok(format!("builtin:{}", app.id())),
             Self::LaunchApp(id) => {
                 if !valid_hotkey_ident(id) {
@@ -203,6 +206,7 @@ impl HotkeyAction {
             "system:launcher" => Ok(Self::OpenLauncher),
             "system:layout" => Ok(Self::ToggleLayout),
             "system:clipboard" => Ok(Self::ToggleClipboard),
+            "system:keyboard" => Ok(Self::SwitchKeyboard),
             other => {
                 if let Some(id) = other.strip_prefix("builtin:") {
                     return BuiltinBootApp::parse(id)
@@ -226,6 +230,7 @@ impl HotkeyAction {
             Self::OpenLauncher => String::from("Open App Launcher"),
             Self::ToggleLayout => String::from("Toggle Tiled / Floating Layout"),
             Self::ToggleClipboard => String::from("Open Clipboard Manager"),
+            Self::SwitchKeyboard => String::from("Next Keyboard Layout"),
             Self::OpenBuiltin(app) => format!("Open {}", app.id()),
             Self::LaunchApp(id) => format!("Launch app '{id}'"),
         }
@@ -282,6 +287,44 @@ pub fn valid_hotkey_ident(id: &str) -> bool {
         && id.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/')
         })
+}
+
+/// Id of the shortcut for the next keyboard layout.
+pub const KEYBOARD_SWITCH: &str = "keyboard";
+
+/// Shortcut for the next keyboard layout. It has its own key in the settings file. An older desktop
+/// refuses a file with an unknown action in the list of shortcuts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KeyboardSwitch {
+    /// Super+Space.
+    #[default]
+    Standard,
+    Off,
+    Keys(HotkeyBinding),
+}
+
+impl KeyboardSwitch {
+    pub fn binding(&self) -> Option<HotkeyBinding> {
+        match self {
+            Self::Standard => Some(HotkeyBinding {
+                id: String::from(KEYBOARD_SWITCH),
+                chord: HotkeyChord {
+                    mods: HotkeyModifiers { meta: true, ..HotkeyModifiers::none() },
+                    key: String::from("space"),
+                },
+                action: HotkeyAction::SwitchKeyboard,
+                intercept_in_guest: true,
+            }),
+            Self::Off => None,
+            Self::Keys(binding) => Some(binding.clone()),
+        }
+    }
+}
+
+/// The binding that gets the keys of `id`, when an earlier one in the list has the same keys.
+pub fn earlier_binding<'a>(all: &'a [HotkeyBinding], id: &str) -> Option<&'a HotkeyBinding> {
+    let own = all.iter().find(|binding| binding.id == id)?;
+    all.iter().find(|binding| binding.chord == own.chord).filter(|first| first.id != id)
 }
 
 /// Default global system shortcuts used until the user customizes bindings in Settings -> Shortcuts.

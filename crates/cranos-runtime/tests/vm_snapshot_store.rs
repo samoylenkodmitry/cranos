@@ -1,11 +1,12 @@
 //! Runs the snapshot store of the kernel on a model of a disk. The model fails chosen reads after a
-//! controller reset. The store must not write before it knows its index again.
+//! controller reset. The store must not write before it knows its index again. A model of a power cut
+//! loses any part of the writes since the last flush. No index may then name a half copy.
 #![allow(dead_code)] // The kernel uses the rest.
 extern crate alloc;
 
 use cranos_runtime::vm_snapshot::{
-    DeviceSnapshot, PlatformSnapshot, SnapshotChunkDesc, SnapshotImage, SnapshotManifest, VcpuSnapshot,
-    sha256_chunk,
+    DeviceSnapshot, PlatformSnapshot, SnapshotChunkDesc, SnapshotImage, SnapshotManifest,
+    SnapshotStoreSlot, VcpuSnapshot, encode_store_index, newest_store_index,
 };
 use std::sync::Mutex;
 use vm_snapshot_host::LiveVmSnapshot;
@@ -19,7 +20,7 @@ pub(crate) use kprintln;
 mod sync;
 #[path = "../../cranos-kernel/src/vm_snapshot_store.rs"]
 mod vm_snapshot_store;
-use vm_snapshot_store::{delete_slot, forget, load_snapshot, reset_probe, save_snapshot, step_prefetch};
+use vm_snapshot_store::{delete_slot, forget, load_snapshot, reset_probe, save, step_prefetch};
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 64 * MIB;
@@ -30,6 +31,15 @@ const BANK_B: u64 = START + 4096;
 
 struct Disk {
     data: Vec<u8>,
+    /// A power cut can lose these writes.
+    unflushed: Vec<(u64, Vec<u8>)>,
+    flushed: Vec<u8>,
+    /// The one command that the drive has now. It ends before the next command, also when nobody waits
+    /// for its answer.
+    in_flight: Option<Command>,
+    /// This write and all later ones fail.
+    failing_write: usize,
+    flushes_fail: bool,
     resets: usize,
     /// No read of these offsets gets an answer.
     broken: Vec<u64>,
@@ -44,14 +54,21 @@ struct Disk {
     /// The storage service has not answered yet.
     service_thinks: bool,
     service_starts: usize,
-    write_error: Option<&'static str>,
     /// The first byte of each program in the memory cache.
     cached: Vec<(String, u8)>,
     now: u64,
 }
 
+/// The parts of a write. A flush has none.
+type Command = Option<Vec<(u64, Vec<u8>)>>;
+
 static DISK: Mutex<Disk> = Mutex::new(Disk {
     data: Vec::new(),
+    unflushed: Vec::new(),
+    flushed: Vec::new(),
+    in_flight: None,
+    failing_write: usize::MAX,
+    flushes_fail: false,
     resets: 0,
     broken: Vec::new(),
     broken_resets: false,
@@ -63,7 +80,6 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     claim_error: None,
     service_thinks: false,
     service_starts: 0,
-    write_error: None,
     cached: Vec::new(),
     now: 0,
 });
@@ -91,11 +107,17 @@ mod smp {
 
 mod mem {
     use cranos_runtime::frame_pool::SparseVmId;
+    use std::sync::Mutex;
     pub fn next_sparse_vm_id() -> SparseVmId {
         SparseVmId(1)
     }
     pub fn alloc_sparse_guest_frame(_: SparseVmId) -> Option<u64> {
-        Some(vec![0u8; 2 * super::MIB].leak().as_ptr() as u64)
+        // A test looks at a copy at once, so a few buffers are enough.
+        static BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        let mut buffers = BUFFERS.lock().unwrap();
+        let buffer = if buffers.len() < 32 { vec![0u8; 2 * super::MIB] } else { buffers.remove(0) };
+        buffers.push(buffer);
+        buffers.last().map(|buffer| buffer.as_ptr() as u64)
     }
     pub fn release_all_sparse_guest_frames(_: SparseVmId) -> usize {
         0
@@ -157,6 +179,7 @@ mod ext4 {
 mod nvme {
     use super::disk;
     type Result<T> = core::result::Result<T, &'static str>;
+    #[derive(Clone, Copy)]
     pub struct OpenDisk(usize);
     impl OpenDisk {
         pub fn new(_: usize) -> Result<Self> {
@@ -168,6 +191,7 @@ mod nvme {
         pub fn read(&self, at: u64, dst: &mut [u8]) -> Result<()> {
             self.check()?;
             let mut disk = disk();
+            disk.end_command();
             if disk.broken.contains(&at) {
                 disk.resets += disk.broken_resets as usize;
                 return Err("the NVMe controller is in recovery");
@@ -179,17 +203,83 @@ mod nvme {
             self.read(at, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, len) })
         }
         pub fn write(&mut self, at: u64, src: &[u8]) -> Result<()> {
-            self.check()?;
-            let mut disk = disk();
-            disk.writes += 1;
-            if let Some(error) = disk.write_error {
-                return Err(error);
-            }
-            disk.data[at as usize..at as usize + src.len()].copy_from_slice(src);
+            self.submit(Some(vec![(at, src.to_vec())]))?;
+            disk().end_command();
             Ok(())
         }
         pub fn flush(&mut self) -> Result<()> {
-            self.check()
+            self.submit(None)?;
+            disk().end_command();
+            Ok(())
+        }
+        fn submit(&self, command: super::Command) -> Result<()> {
+            self.check()?;
+            let mut disk = disk();
+            disk.end_command();
+            disk.writes += command.is_some() as usize;
+            if command.is_none() && disk.flushes_fail || disk.writes > disk.failing_write {
+                return Err("the NVMe command failed");
+            }
+            disk.in_flight = Some(command);
+            Ok(())
+        }
+    }
+
+    impl super::Disk {
+        pub fn end_command(&mut self) {
+            match self.in_flight.take() {
+                None => {}
+                Some(None) => {
+                    self.unflushed.clear();
+                    self.flushed.copy_from_slice(&self.data);
+                }
+                Some(Some(parts)) => {
+                    for (at, data) in parts {
+                        self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
+                        self.unflushed.push((at, data));
+                    }
+                }
+            }
+        }
+    }
+
+    pub mod background {
+        /// The driver takes the answer of the drive.
+        pub fn poll() -> bool {
+            crate::disk().end_command();
+            true
+        }
+    }
+
+    /// The first poll gives the command to the drive. The answer comes after a poll of the driver.
+    pub struct Job(OpenDisk, super::Command, Option<Result<()>>);
+    impl Job {
+        pub fn write(disk: OpenDisk, ranges: Vec<(u64, usize)>, mut data: &[u8]) -> Self {
+            let mut parts = Vec::new();
+            for (at, len) in ranges {
+                let (part, rest) = data.split_at(len);
+                parts.push((at, part.to_vec()));
+                data = rest;
+            }
+            Self(disk, Some(parts), None)
+        }
+        pub fn flush(disk: OpenDisk) -> Self {
+            Self(disk, None, None)
+        }
+        pub fn without_wait(self) -> Self {
+            self
+        }
+        pub fn poll(&mut self) -> Option<(OpenDisk, Result<Vec<u8>>)> {
+            let Some(submitted) = self.2.take() else {
+                self.2 = Some(self.0.submit(self.1.take()));
+                return None;
+            };
+            let result = submitted.and_then(|()| self.0.check()).map(|()| Vec::new());
+            if result.is_ok() && disk().in_flight.is_some() {
+                self.2 = Some(submitted);
+                return None;
+            }
+            Some((self.0, result))
         }
     }
 }
@@ -197,6 +287,9 @@ mod nvme {
 mod vm_snapshot_host {
     use cranos_runtime::{frame_pool::SparseVmId, vm_snapshot::SnapshotManifest};
     use std::sync::Arc;
+    pub fn program_label(key: &str) -> Option<String> {
+        Some(key.to_uppercase())
+    }
     pub struct LiveVmSnapshot {
         pub manifest: SnapshotManifest,
         pub chunk_frames: Vec<(usize, u64)>,
@@ -222,33 +315,57 @@ mod vm_snapshot_host {
     }
 }
 
-/// A program with a memory of 12 MiB. One turn of the desktop loads 8 MiB of it.
-fn save(key: &str, fill: u8) -> Result<(u64, u64), String> {
-    const CHUNKS: usize = 6;
-    let memory = vec![fill; 2 * MIB];
+fn manifest_of(key: &str, chunks: usize) -> SnapshotManifest {
     let platform = PlatformSnapshot {
         app_key: key.into(),
         image: SnapshotImage { size: 1, superblock_sha256: [1; 32] },
         ..Default::default()
     };
-    let manifest = SnapshotManifest {
+    let chunk = |i| SnapshotChunkDesc { chunk_idx: i, gpa: 0, byte_len: 2 << 20, sha256: [0; 32] };
+    SnapshotManifest {
         name: key.into(),
-        mem_mib: 2 * CHUNKS as u32,
+        mem_mib: 2 * chunks as u32,
         tsc_hz: 1,
         vcpus: vec![VcpuSnapshot::default()],
         device: DeviceSnapshot::default(),
-        chunks: (0..CHUNKS)
-            .map(|i| SnapshotChunkDesc {
-                chunk_idx: i as u32,
-                gpa: (i * 2 * MIB) as u64,
-                byte_len: 2 * MIB as u32,
-                sha256: sha256_chunk(&memory),
-            })
-            .collect(),
+        chunks: (0..chunks as u32).map(chunk).collect(),
         platform: Some(platform),
-    };
-    let chunk_frames = (0..CHUNKS).map(|i| (i, memory.as_ptr() as u64)).collect();
-    save_snapshot(&LiveVmSnapshot { manifest, chunk_frames }, key, 0, 0)
+    }
+}
+
+/// The memory of a closed program. All chunks have the same pattern.
+fn start_large(key: &str, fill: u8, chunks: usize) {
+    let memory: &[u8] = (0..2 * MIB).map(|i| (i >> 12) as u8 ^ fill).collect::<Vec<_>>().leak();
+    let chunk_frames = (0..chunks).map(|i| (i, memory.as_ptr() as u64)).collect();
+    let snap = LiveVmSnapshot { manifest: manifest_of(key, chunks), chunk_frames };
+    save::start(save::Copy {
+        snap: snap.into(),
+        key: key.into(),
+        image_size: 0,
+        home_write_seq: 0,
+    });
+}
+
+fn start(key: &str, fill: u8) {
+    start_large(key, fill, 1);
+}
+
+/// One pass of the main loop.
+fn pass() -> bool {
+    disk().now += 1_000_000;
+    nvme::background::poll();
+    save::step()
+}
+
+fn save(key: &str, fill: u8) -> Result<(), ()> {
+    save_large(key, fill, 1)
+}
+
+/// One turn of the desktop loads 4 chunks.
+fn save_large(key: &str, fill: u8, chunks: usize) -> Result<(), ()> {
+    start_large(key, fill, chunks);
+    while pass() {}
+    save::is_saved(key).then_some(()).ok_or(())
 }
 
 /// The first byte of a saved snapshot. The store has checked its SHA-256.
@@ -261,12 +378,16 @@ fn load(key: &str) -> Option<u8> {
 fn boot() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    save::abandon();
     reset_probe();
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
+    disk.flushed = disk.data.clone();
+    (disk.unflushed, disk.in_flight) = (Vec::new(), None);
+    (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
-    (disk.write_error, disk.broken_resets) = (None, false);
+    disk.broken_resets = false;
     disk.cached.clear();
     lock
 }
@@ -299,14 +420,17 @@ fn a_failed_open_is_tried_again() {
     save("one", 1).unwrap();
     disk().resets += 1;
     disk().open_error = Some("NVMe command timeout");
-    assert!(save("two", 2).is_err());
-    // The store does not ask the disk again in each call.
     let opens = disk().opens;
     assert!(save("two", 2).is_err());
-    assert_eq!(disk().opens, opens);
+    // The store does not ask the disk again in each pass.
+    assert!(disk().opens <= opens + 31);
+    // The disk answers while the job waits.
+    start("two", 2);
+    for _ in 0..500 {
+        assert!(pass());
+    }
     disk().open_error = None;
-    disk().now += 2_000_000_000;
-    save("two", 2).unwrap();
+    while pass() {}
     assert_eq!((load("one"), load("two")), (Some(1), Some(2)));
 }
 
@@ -331,6 +455,241 @@ fn an_invalid_bank_is_not_an_error() {
     disk().data[BANK_A as usize] ^= 1;
     disk().resets += 1;
     assert_eq!((load("one"), load("two")), (Some(1), None));
+}
+
+/// The entries of the index in `data`.
+fn entries_in(data: &[u8]) -> Vec<SnapshotStoreSlot> {
+    let bank = |at: u64| data[at as usize..at as usize + 4096].try_into().unwrap();
+    newest_store_index(&[bank(BANK_A), bank(BANK_B)]).slots
+}
+
+/// The entries that the next boot reads.
+fn entries() -> Vec<SnapshotStoreSlot> {
+    entries_in(&disk().data)
+}
+
+/// The power fails and comes back. `kept` chooses the writes since the last flush that reached the disk.
+fn power_cut(kept: impl Fn(usize, usize) -> bool) {
+    save::abandon();
+    let mut disk = disk();
+    // A write can still reach the disk. A flush without an answer means nothing.
+    disk.in_flight.take_if(|command| command.is_none());
+    disk.end_command();
+    disk.data = disk.flushed.clone();
+    let writes = std::mem::take(&mut disk.unflushed);
+    for (i, (at, data)) in writes.iter().enumerate() {
+        if kept(i, writes.len()) {
+            disk.data[*at as usize..*at as usize + data.len()].copy_from_slice(data);
+        }
+    }
+    disk.flushed = disk.data.clone();
+    (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
+    disk.now += 2_000_000_000;
+    drop(disk);
+    reset_probe();
+}
+
+/// Two copies, then an entry that fills the store. The next copy takes the place of "old".
+fn full_store() {
+    save("old", 1).unwrap();
+    save("other", 2).unwrap();
+    let mut index = {
+        let disk = disk();
+        let bank = |at: u64| disk.data[at as usize..at as usize + 4096].try_into().unwrap();
+        newest_store_index(&[bank(BANK_A), bank(BANK_B)])
+    };
+    let offset = index.slots.iter().map(|s| s.offset + s.byte_len.next_multiple_of(2 << 20)).max().unwrap();
+    index.seq += 1;
+    index.add(SnapshotStoreSlot {
+        app_key: "filler".into(),
+        offset,
+        byte_len: CAPACITY as u64 - offset,
+        ..Default::default()
+    });
+    let page = encode_store_index(&index).unwrap();
+    let at = if index.seq & 1 == 0 { BANK_A } else { BANK_B } as usize;
+    let mut disk = disk();
+    disk.data[at..at + 4096].copy_from_slice(&page);
+    disk.flushed = disk.data.clone();
+    disk.unflushed.clear();
+    drop(disk);
+    reset_probe();
+}
+
+/// Every named copy must be whole. `new` can be there or not.
+fn check_entries(at: &str) {
+    for slot in entries() {
+        let expected = match slot.app_key.as_str() {
+            "old" => 1,
+            "other" => 2,
+            "new" => 3,
+            _ => continue,
+        };
+        assert_eq!(load(&slot.app_key), Some(expected), "{at}: the entry of {:?}", slot.app_key);
+    }
+    assert_eq!(load("other"), Some(2), "{at}: the save touched another copy");
+}
+
+#[test]
+fn a_power_cut_at_any_step_leaves_no_half_copy() {
+    let lost: [(&str, fn(usize, usize) -> bool); 4] = [
+        ("no write", |_, _| false),
+        ("all writes", |_, _| true),
+        ("the last write", |i, len| i + 1 == len),
+        ("all but the last", |i, len| i + 1 < len),
+    ];
+    let mut complete = 0;
+    for (name, kept) in lost {
+        for steps in 1.. {
+            let _lock = boot();
+            full_store();
+            start("new", 3);
+            let running = (0..steps).all(|_| pass());
+            power_cut(kept);
+            check_entries(&format!("{name} after {steps} steps"));
+            complete += usize::from(load("new").is_some());
+            if !running {
+                assert_eq!((load("new"), load("old")), (Some(3), None));
+                break;
+            }
+            assert!(steps < 100, "the job does not end");
+        }
+    }
+    assert!(complete > 4);
+}
+
+#[test]
+fn a_disk_fault_at_any_step_leaves_no_half_copy() {
+    for fault in ["write", "flush", "reset", "store opens again"] {
+        for step in 0.. {
+            let _lock = boot();
+            full_store();
+            start("new", 3);
+            let running = (0..step).all(|_| pass());
+            {
+                let mut disk = disk();
+                match fault {
+                    "write" => disk.failing_write = disk.writes,
+                    "flush" => disk.flushes_fail = true,
+                    "reset" => {
+                        // The drive forgets its command.
+                        disk.in_flight = None;
+                        disk.resets += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if fault == "store opens again" {
+                reset_probe();
+            }
+            while pass() {}
+            let saved = save::is_saved("new");
+            power_cut(|_, _| true);
+            check_entries(&format!("{fault} fails at step {step}"));
+            if saved {
+                assert_eq!(load("new"), Some(3));
+            }
+            if step == 5 {
+                // The index can be another one now, so the place of the copy is unknown.
+                assert!(!saved, "{fault}");
+            }
+            save("new", 3).unwrap();
+            assert_eq!(load("new"), Some(3));
+            if !running {
+                assert!(saved);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deleted_copy_never_comes_back() {
+    for steps in 0.. {
+        let _lock = boot();
+        // The disk has a copy from an earlier close too.
+        save("new", 9).unwrap();
+        start("new", 3);
+        let running = (0..steps).all(|_| pass());
+        // The program starts again with its home. The old memory must not continue later.
+        assert!(forget("new"));
+        assert!(!pass(), "the job goes on after a delete");
+        assert_eq!(load("new"), None, "after {steps} steps");
+        power_cut(|_, _| false);
+        assert_eq!(load("new"), None, "after {steps} steps and a power cut");
+        if !running {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_newer_copy_replaces_a_running_one() {
+    for steps in 0.. {
+        let _lock = boot();
+        save("new", 9).unwrap();
+        start("new", 8);
+        start("other", 2);
+        let running = (0..steps).all(|_| pass());
+        start("new", 3);
+        assert_eq!(save::busy().iter().filter(|copy| copy.label == "NEW").count(), 1);
+        while pass() {}
+        power_cut(|_, _| false);
+        assert_eq!((load("new"), load("other")), (Some(3), Some(2)), "after {steps} steps");
+        assert_eq!(entries().len(), 2);
+        if !running {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_restart_sees_each_copy_until_it_is_on_the_disk() {
+    let _lock = boot();
+    start("one", 1);
+    start("two", 2);
+    let names = || save::busy().into_iter().map(|copy| copy.label).collect::<Vec<_>>();
+    assert_eq!(names(), ["ONE", "TWO"]);
+    assert!(save::time_left_ns("two") > save::time_left_ns("one"));
+    assert_eq!(save::time_left_ns("three"), None);
+    let mut last = 2;
+    while pass() {
+        let copies = save::busy();
+        assert!(copies.len() <= last);
+        assert!(copies.iter().all(|copy| copy.done_mib <= copy.total_mib && copy.total_mib == 2));
+        last = copies.len();
+        // A copy without a job must stay after a power cut.
+        for (key, fill) in [("one", 1), ("two", 2)] {
+            if save::time_left_ns(key).is_none() {
+                assert!(entries_in(&disk().flushed).iter().any(|slot| slot.app_key == key));
+                assert_eq!(load(key), Some(fill));
+            }
+        }
+    }
+    assert_eq!(last, 0);
+    start("one", 4);
+    start("two", 5);
+    while save::holds_eject(true) {
+        pass();
+    }
+    assert!(names().is_empty());
+    power_cut(|_, _| false);
+    assert_eq!((load("one"), load("two")), (Some(4), Some(5)));
+    start("three", 3);
+    pass();
+    save::abandon();
+    assert!(names().is_empty() && !pass());
+    assert_eq!(load("three"), None);
+}
+
+#[test]
+fn a_copy_that_can_never_fit_keeps_the_others() {
+    let _lock = boot();
+    full_store();
+    start_large("big", 4, 40);
+    while pass() {}
+    assert!(!save::is_saved("big"));
+    assert_eq!(entries().len(), 3);
 }
 
 /// Runs the idle loop of the desktop for some seconds.
@@ -427,7 +786,7 @@ fn other_errors_do_not_occupy_the_idle_loop() {
 #[test]
 fn a_failed_read_ends_the_preparation() {
     let _lock = boot();
-    save("one", 1).unwrap();
+    save_large("one", 1, 6).unwrap();
     restart();
     // Only the header of the program is readable. A read of the rest resets the controller.
     let header = START + 2 * MIB as u64;
@@ -444,11 +803,11 @@ fn a_failed_read_ends_the_preparation() {
 #[test]
 fn a_reset_between_two_reads_starts_the_preparation_again() {
     let _lock = boot();
-    save("one", 1).unwrap();
+    save_large("one", 1, 6).unwrap();
     restart();
     idle(1);
     // Another program has the same place now.
-    save("one", 7).unwrap();
+    save_large("one", 7, 6).unwrap();
     disk().resets += 1;
     idle(20);
     assert!(cached().iter().all(|entry| entry == &("one".into(), 7)));
@@ -463,9 +822,9 @@ fn a_program_continues_only_after_the_disk_lost_its_copy() {
     assert!(forget("none") && forget("one") && forget("one"));
     assert!(delete_slot("two") && !delete_slot("two"));
     save("one", 1).unwrap();
-    disk().write_error = Some("the disk is full of errors");
+    disk().failing_write = 0;
     assert!(!forget("one"));
-    disk().write_error = None;
+    disk().failing_write = usize::MAX;
     // The store read its index again, so the next start can delete the copy.
     assert_eq!(load("one"), Some(1));
     assert!(forget("one"));
@@ -499,4 +858,28 @@ fn a_program_continues_only_after_the_disk_lost_its_copy() {
     reset_probe();
     disk().open_error = Some("NVMe command timeout");
     assert!(!forget("one"));
+}
+
+#[test]
+fn a_damaged_copy_does_not_continue() {
+    for damaged in [0, 5] {
+        let _lock = boot();
+        save_large("one", 1, 6).unwrap();
+        let slot = entries()[0].offset + (damaged + 1) * 2 * MIB as u64 - 9;
+        disk().data[(START + slot) as usize] ^= 1;
+        restart();
+        idle(20);
+        assert!(cached().is_empty());
+        assert_eq!(load("one"), None);
+    }
+}
+
+#[test]
+fn a_restart_waits_only_for_a_storage_service_that_runs() {
+    let _lock = boot();
+    start("one", 1);
+    assert!(save::holds_eject(false));
+    disk().service_thinks = true;
+    assert!(pass());
+    assert!(save::holds_eject(true) && !save::holds_eject(false));
 }

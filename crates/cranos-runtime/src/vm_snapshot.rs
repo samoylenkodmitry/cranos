@@ -1503,6 +1503,52 @@ impl SnapshotStoreIndex {
             None
         }
     }
+
+    /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
+    /// place. The caller must not write there before this index is on the disk. A request that can
+    /// never fit removes only the entry of `key`, because it is older than the request.
+    pub fn make_room(&mut self, capacity_bytes: u64, need_bytes: u64, key: &str) -> Option<u64> {
+        self.slots.retain(|s| s.app_key != key);
+        Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
+        self.slots.sort_by_key(|s| s.generation);
+        loop {
+            let place = self.find_free_region(capacity_bytes, need_bytes, None);
+            if place.is_some() && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
+                return place;
+            }
+            self.slots.remove(0);
+        }
+    }
+
+    /// Adds the entry of a finished copy as the newest one.
+    pub fn add(&mut self, mut slot: SnapshotStoreSlot) {
+        slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        self.slots.push(slot);
+    }
+}
+
+/// A guest needs the memory of a closed program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryNeed {
+    /// The copy with this number leaves the RAM.
+    Take(usize),
+    /// A copy is on the disk soon.
+    Wait,
+    /// No copy is in the RAM.
+    Nothing,
+}
+
+/// `copies` has the time until each copy is on the disk, the oldest copy first. A copy on the disk has
+/// zero. A copy without a place on a disk has none. Its program starts new after it leaves the RAM.
+pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: u64) -> MemoryNeed {
+    if let Some(saved) = copies.iter().position(|left| *left == Some(0)) {
+        return MemoryNeed::Take(saved);
+    }
+    match copies {
+        [] => MemoryNeed::Nothing,
+        _ if copies.iter().flatten().any(|left| *left <= patience_ns) => MemoryNeed::Wait,
+        _ => MemoryNeed::Take(0),
+    }
 }
 
 /// Encodes a [`SnapshotStoreIndex`] into a fixed 4096-byte `CRANIDX1` sector with SHA-256.

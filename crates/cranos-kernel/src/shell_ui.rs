@@ -1147,7 +1147,15 @@ fn end_symbol(goal: Goal) -> Symbol {
 /// Question before a restart or a power off. No key confirms it.
 #[composable(no_skip)]
 fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
-    let (width, height) = (300.0, 172.0);
+    let mut about = String::from("Open programs can save their work first.");
+    let (width, mut height) = (300.0, 172.0);
+    let lost = crate::vm_snapshot_host::only_in_ram();
+    if !lost.is_empty() {
+        let names = lost.join(", ");
+        let line = format!("{names} will start new, because no disk has a place for the memory.");
+        height += 16.0 * (1.0 + libm::floorf(parts::text_width(&line, size::CAPTION) / (width - 3.0 * space::L)));
+        about = format!("{about}\n{line}");
+    }
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
         y: libm::roundf((screen.height - height) * 0.38),
@@ -1156,7 +1164,7 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
     };
     let shared = Rc::clone(shared);
     Popover("__restart", place, move || {
-        let shared = Rc::clone(&shared);
+        let (shared, about) = (Rc::clone(&shared), about.clone());
         Column(
             Modifier::empty().fill_max_size().padding(space::L),
             ColumnSpec::default()
@@ -1166,11 +1174,7 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
                 let p = palette();
                 SymbolView(end_symbol(goal), 36.0, p.label);
                 Label(format!("{} the computer?", goal.verb()), strong(p.label, size::BODY), Modifier::empty());
-                Label(
-                    "Open programs can save their work first.".into(),
-                    text(p.label_secondary, size::CAPTION),
-                    Modifier::empty(),
-                );
+                Text(about.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
                 let shared = Rc::clone(&shared);
                 Row(
                     Modifier::empty().padding_each(0.0, space::S, 0.0, 0.0),

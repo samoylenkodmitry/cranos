@@ -32,6 +32,7 @@ use cranos_runtime::vfs_bridge::{
 use crate::file_claim::Opening;
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
+use crate::vm_snapshot_store::save;
 
 mod rpc;
 use rpc::RpcMailbox;
@@ -862,6 +863,10 @@ pub fn poll_last_eject() -> Disks {
     let Some(eject) = guard.as_mut() else {
         return if generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
     };
+    // The memory of a closed program can go into a file of a volume, so the eject comes after it.
+    if (eject.ticket.is_none() || generation == 0) && save::holds_eject(generation != 0) {
+        return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
+    }
     if generation == 0 {
         if saves_home {
             return Disks::Saving;

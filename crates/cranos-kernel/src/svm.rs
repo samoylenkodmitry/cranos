@@ -3328,6 +3328,11 @@ impl VmExecState<'_> {
                                 home_write_seq,
                                 ..Default::default()
                             };
+                            // See the capture in svm_smp.rs. This processor does not run the guest again.
+                            let ended = self.sparse_vm_id.filter(|_| {
+                                flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE != 0
+                                    && self.pci_rt.is_none()
+                            });
                             let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
                                 snap_name,
                                 npt,
@@ -3335,6 +3340,7 @@ impl VmExecState<'_> {
                                 alloc::vec![vcpu_snap],
                                 dev_snap,
                                 Some(platform_snap),
+                                ended,
                             )?;
                             let dt_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0)
                                 as u128)
@@ -3353,23 +3359,15 @@ impl VmExecState<'_> {
                             if home == Some(0) {
                                 return Ok(dt_us);
                             }
-                            crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                            if let Some(ref cfg) = self.snapshot_app_cfg
-                                && (cfg.persist_to_store
-                                    || (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_LIVE_SESSION)
-                                        != 0)
-                            {
-                                if let Err(err) = crate::vm_snapshot_store::save_snapshot(
-                                    &snap,
-                                    &cfg.app_key,
-                                    cfg.image.size,
+                            if let Some(ref cfg) = self.snapshot_app_cfg {
+                                crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
+                                    snap,
+                                    key: cfg.app_key.clone(),
+                                    image_size: cfg.image.size,
                                     home_write_seq,
-                                ) {
-                                    crate::kprintln!(
-                                        "[vm-snapshot-store] persist '{}' skipped: {err}",
-                                        cfg.app_key
-                                    );
-                                }
+                                });
+                            } else {
+                                crate::vm_snapshot_host::insert_snapshot(snap);
                             }
                             Ok(dt_us)
                         })();
@@ -5749,6 +5747,7 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
+    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {
@@ -5893,7 +5892,6 @@ pub async fn run_installed_with_handoff(
                             crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
-                                persist_to_store: true,
                                 copies: allow_app_snap,
                             }
                         }),
@@ -6015,7 +6013,6 @@ pub async fn run_installed_with_handoff(
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,
-            persist_to_store: true,
             copies: allow_app_snap,
         });
     let res = workspace_job_ex(
@@ -7955,7 +7952,6 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
     let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
         app_key: format!("base:{image}"),
         image: snapshot_image,
-        persist_to_store: true,
         copies: true,
     });
     let _ = workspace_job_ex(
@@ -8204,6 +8200,8 @@ pub async fn restore_linux_snapshot_http(
         Arc::clone(&orig_snap)
     };
 
+    // The clone must change no chunk of the snapshot.
+    let chunks_before = orig_snap.manifest_with_hashes().chunks;
     let restore_gen = orig_snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
     let blk_ro = match blk_ro_path {
@@ -8261,20 +8259,7 @@ pub async fn restore_linux_snapshot_http(
         orig_snap.clones_spawned.fetch_add(1, Ordering::Relaxed);
         orig_snap.record_cow_faults(res.cow_faults);
     }
-    // Verify original immutable snapshot's cookie chunk SHA-256 was untouched by the clone.
-    let cookie_gpa = orig_snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
-    let cookie_chunk = (cookie_gpa >> 21) as usize;
-    let snapshot_intact = orig_snap
-        .manifest
-        .chunks
-        .iter()
-        .zip(orig_snap.chunk_frames.iter())
-        .find(|(desc, _)| desc.chunk_idx as usize == cookie_chunk)
-        .is_none_or(|(desc, &(_, hpa))| {
-            let slice =
-                unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
-            cranos_runtime::vm_snapshot::sha256_chunk(slice) == desc.sha256
-        });
+    let snapshot_intact = orig_snap.manifest_with_hashes().chunks == chunks_before;
 
     let serial_s = res.serial_out.len().saturating_sub(2048);
     let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);

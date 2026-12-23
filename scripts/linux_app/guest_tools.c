@@ -132,11 +132,21 @@ static int set_up(const struct place *at) {
     return bad;
 }
 
+/* The package builder copies its scripts and tools into the images that it makes. They belong
+ * together, so it keeps all of them. A test or a developer can keep the tools of another image. */
+static int keeps_own_tools(const char *image) {
+    const char *signs[] = {"etc/cran-own-tools", "arch_pkg.py"};
+    char path[PATH_MAX];
+    if (join(path, image, "etc/cran-guest") || access(path, F_OK)) return 1;
+    for (size_t i = 0; i < sizeof(signs) / sizeof(signs[0]); i++)
+        if (join(path, image, signs[i]) || !access(path, F_OK)) return 1;
+    return 0;
+}
+
 #ifndef CRANOS_TEST
 int main(void) {
     const struct place at = {"/image", "/tools", "/mnt"};
-    /* A test or a developer can keep the tools of an image. */
-    if (access("/mnt/etc/cran-guest", F_OK) || !access("/mnt/etc/cran-own-tools", F_OK)) return 0;
+    if (keeps_own_tools(at.out)) return 0;
     if (mkdir(at.image, 0755) || mount(at.out, at.image, NULL, MS_MOVE, NULL)) {
         perror("CranOS cannot move the image");
         return 0;

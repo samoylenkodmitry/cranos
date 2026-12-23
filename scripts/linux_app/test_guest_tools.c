@@ -115,6 +115,16 @@ int main(void) {
         fresh();
     }
 
+    /* The package builder and a marked image keep their own tools. */
+    const char *signs[] = {"image/arch_pkg.py", "image/etc/cran-own-tools"};
+    for (size_t i = 0; i < sizeof(signs) / sizeof(*signs); i++) {
+        assert(!keeps_own_tools(in("image")));
+        file(signs[i], "1");
+        assert(keeps_own_tools(in("image")));
+        assert(!unlink(in(signs[i])));
+    }
+    assert(keeps_own_tools(in("mnt")));
+
     /* Without a list nothing is right. The caller then uses the image alone. */
     assert(!unlink(in("tools/list")) && run() != 0);
     fresh();

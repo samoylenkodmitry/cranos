@@ -2,7 +2,7 @@
 //! between probes. A configured boot can drain the same sequence before use.
 
 use crate::{
-    ahci, block, boot_trace::Trace, desktop, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
+    ahci, block, boot_trace::Trace, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
     ui::UiShared, xhci,
 };
 use cranos_boot_info::BootInfo;
@@ -179,12 +179,6 @@ impl Startup {
     }
 
     pub fn load_root(s: &mut UiShared) {
-        if s.files.current_path == "vol0:/"
-            && s.files.search_query.is_empty()
-            && let Ok(entries) = desktop::list_any_dir("vol0:/")
-        {
-            s.files.entries = entries;
-            s.files.status = format!("{} item(s)", s.files.entries.len());
-        }
+        crate::files_ui::load_first(s);
     }
 }

@@ -32,7 +32,7 @@ Any CranScript program can query `task_value("heat", "peak")` or `task_value("he
 
 Use `list` to find existing definitions. Names have 1 to 32 ASCII letters, digits, underscores or hyphens. Up to eight definitions can coexist. Repeating `run` reuses the sampler. Changing the source, period or capacity requires another name. Invalid edits leave the current definition and readings intact. Undo swaps the two most recent revisions.
 
-- `open` starts the sampler if needed and attaches one graph. Select the task in **Cranpose Apps** to reopen it without a model.
+- `open` starts the sampler if needed and attaches one graph. Select the task in the window **Scripts** to reopen it without a model.
 - `close` detaches the view. `stop` also drops samples and peak. `start` starts a fresh instance after a stop. `remove` forgets the definition.
 - `pin` writes the definition to `/esp/CRANTASK.DAT`. Changes to a pinned definition require a successful save. The loader checks the CRC and tries `CRANTASK.BAK` on failure. The next boot restores definitions in a stopped state. Readings, peak and undo history stay in RAM. `unpin` removes the saved copy from the active catalog.
 

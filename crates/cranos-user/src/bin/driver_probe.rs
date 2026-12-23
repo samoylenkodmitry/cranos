@@ -347,23 +347,31 @@ fn ftdi_echo_roundtrip(
     out_ep: u8,
     in_mps: usize,
     payload: &[u8],
-) -> Result<usize, i32> {
+) -> Result<usize, (i32, usize)> {
     let sent = usb_bulk_out_req(handle, out_ep, payload, 25);
     if sent != payload.len() as i64 {
         eprintln!("usb_bulk_out failed: sent={sent} expected={}", payload.len());
-        return Err(70);
+        return Err((70, 0));
     }
     let pkt_mps = in_mps.clamp(8, 512);
     let mut rx = vec![0u8; pkt_mps];
     let mut collected = Vec::with_capacity(payload.len());
-    for _ in 0..120 {
-        let got = usb_bulk_in_req(handle, in_ep, &mut rx, 15);
+    // The echo peer runs on the host. Give it one deadline across short packets
+    // and empty reads. Keep each USB poll short and never resend the payload.
+    let deadline = sys::clock_nanos().saturating_add(3_000_000_000);
+    loop {
+        let left = deadline.saturating_sub(sys::clock_nanos());
+        if left == 0 {
+            break;
+        }
+        let timeout_ms = left.div_ceil(1_000_000).min(15) as u32;
+        let got = usb_bulk_in_req(handle, in_ep, &mut rx, timeout_ms);
         if got == sys::EAGAIN || got == 0 {
             continue;
         }
         if got < 0 {
             eprintln!("usb_bulk_in failed: {got}");
-            return Err(71);
+            return Err((71, collected.len()));
         }
         let n = got as usize;
         // FTDI FT232BM prepends a 2-byte modem/line status header to each USB Bulk IN packet.
@@ -372,7 +380,7 @@ fn ftdi_echo_roundtrip(
                 collected.extend_from_slice(&pkt[2..]);
             }
         }
-        if collected.len() >= payload.len() {
+        if collected.len() >= payload.len() || !payload.starts_with(&collected) {
             break;
         }
     }
@@ -384,7 +392,7 @@ fn ftdi_echo_roundtrip(
             payload.len(),
             String::from_utf8_lossy(payload)
         );
-        return Err(72);
+        return Err((72, collected.len()));
     }
     Ok(collected.len())
 }
@@ -554,7 +562,7 @@ fn run_usb_serial() -> i32 {
         b"CRANOS-RING3-FTDI-SERIAL-ECHO-1\n",
     ) {
         Ok(n) => n,
-        Err(rc) => return rc,
+        Err((rc, _)) => return rc,
     };
 
     if sys::drv_usb_reset_ep(h, in_ep.ep_addr) != 0
@@ -572,7 +580,7 @@ fn run_usb_serial() -> i32 {
         b"CRANOS-POST-RESET-ECHO-2\n",
     ) {
         Ok(n) => n,
-        Err(rc) => return rc,
+        Err((rc, _)) => return rc,
     };
 
     println!(
@@ -1271,6 +1279,7 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
         } else if let Some(body) = cmd.strip_prefix("echo:") {
             let mut wire = body.as_bytes().to_vec();
             wire.push(b'\n');
+            let start = sys::clock_nanos();
             match ftdi_echo_roundtrip(h, in_ep, out_ep, in_mps, &wire) {
                 Ok(n) => {
                     let msg = format!("USB_ECHO_OK bytes={n} text={body}");
@@ -1278,8 +1287,12 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
                         return rc;
                     }
                 }
-                Err(rc) => {
-                    let msg = format!("USB_ECHO_ERR rc={rc}");
+                Err((rc, received)) => {
+                    let elapsed_ms = sys::clock_nanos().saturating_sub(start) / 1_000_000;
+                    let msg = format!(
+                        "USB_ECHO_ERR rc={rc} received={received} expected={} elapsed_ms={elapsed_ms}",
+                        wire.len()
+                    );
                     if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
                         return r;
                     }

@@ -9,8 +9,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::volume_path::volume_kind;
+
 use crate::ext4::FsDirEntry;
-use crate::search_index::IndexHit;
 use crate::web::SearchResult;
 use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
@@ -144,22 +145,6 @@ impl AppId {
         }
     }
 
-    pub const fn accent_rgb(self) -> (u8, u8, u8) {
-        match self {
-            Self::Chat => (56, 189, 248),     // sky cyan
-            Self::Kiwix => (52, 211, 153),    // emerald
-            Self::Files => (251, 191, 36),    // amber
-            Self::Editor => (244, 114, 182),  // coral pink
-            Self::Web => (129, 140, 248),     // indigo
-            Self::Models => (192, 132, 252),  // violet
-            Self::Triage => (251, 113, 133),  // rose
-            Self::Terminal => (45, 212, 191), // teal
-            Self::Guest => (88, 208, 181),
-            Self::ComposeApp => (96, 165, 250), // bright azure
-            Self::CranVr => (56, 189, 248),     // VR cyan
-        }
-    }
-
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "chat" | "ai" => Some(Self::Chat),
@@ -181,11 +166,11 @@ impl AppId {
         match self {
             Self::Chat => InputTarget::ChatDraft,
             Self::Kiwix => InputTarget::KiwixQuery,
-            Self::Files => InputTarget::FilesSearch,
             Self::Editor => InputTarget::EditorBody,
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
-            Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
+            // The list of Files has the keyboard. Ctrl+F or a click starts a search.
+            Self::Files | Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
                 InputTarget::None
             }
         }
@@ -783,11 +768,16 @@ impl DesktopState {
     }
 
     pub fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
+        self.set_layout(match self.layout {
             LayoutMode::Floating => LayoutMode::Tiled,
             LayoutMode::Tiled => LayoutMode::Floating,
-        };
-        self.ws_layouts[self.active_ws as usize] = self.layout;
+        });
+    }
+
+    /// Each window takes the place given by the layout.
+    pub fn set_layout(&mut self, layout: LayoutMode) {
+        self.layout = layout;
+        self.ws_layouts[self.active_ws as usize] = layout;
         self.layout_rev = self.layout_rev.wrapping_add(1);
         self.snap_preview = None;
         self.close_popovers();
@@ -1152,44 +1142,6 @@ impl EditorUiState {
     }
 }
 
-/// Interactive state for the native File Explorer & RAM BM25/trigram search window.
-#[derive(Clone)]
-pub struct FilesUiState {
-    pub current_path: String,
-    pub entries: Vec<FsDirEntry>,
-    pub show_hidden: bool,
-    pub page: usize,
-    pub selected_path: String,
-    pub intent_resolution: Option<cranos_runtime::intent::IntentResolution>,
-    pub preview_path: String,
-    pub preview_text: String,
-    pub search_query: String,
-    pub search_mode: String, // "bm25" or "substr"
-    pub search_hits: Vec<IndexHit>,
-    pub index_summary: String,
-    pub status: String,
-}
-
-impl Default for FilesUiState {
-    fn default() -> Self {
-        Self {
-            current_path: String::from("vol0:/"),
-            entries: Vec::new(),
-            show_hidden: false,
-            page: 0,
-            selected_path: String::new(),
-            intent_resolution: None,
-            preview_path: String::new(),
-            preview_text: String::new(),
-            search_query: String::new(),
-            search_mode: String::from("bm25"),
-            search_hits: Vec::new(),
-            index_summary: String::from("No RAM index built yet"),
-            status: String::from("Click a volume chip to browse storage."),
-        }
-    }
-}
-
 /// Interactive state for the verified pure-Rust TLS 1.3 Web Search & Reader window.
 #[derive(Clone)]
 pub struct WebUiState {
@@ -1312,7 +1264,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: sz as u64,
             })
             .collect()
-    } else if p.starts_with("/ntfs") {
+    } else if volume_kind(p) == Some("ntfs") {
         let list = crate::ntfs::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|e| FsDirEntry {
@@ -1322,7 +1274,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: e.size,
             })
             .collect()
-    } else if p.starts_with("/data") {
+    } else if volume_kind(p) == Some("data") {
         let list = crate::fat32::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|(name, is_dir, sz)| FsDirEntry {
@@ -1332,7 +1284,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: sz as u64,
             })
             .collect()
-    } else if p.starts_with("/exfat") {
+    } else if volume_kind(p) == Some("exfat") {
         let list = crate::exfat::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|e| FsDirEntry {
@@ -1342,7 +1294,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: e.size,
             })
             .collect()
-    } else if p.starts_with("/iso") {
+    } else if volume_kind(p) == Some("iso") {
         let list = crate::iso9660::list_dir(p).map_err(String::from)?;
         list.into_iter()
             .map(|e| FsDirEntry {
@@ -1352,7 +1304,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 size: e.size,
             })
             .collect()
-    } else if p.starts_with("/esp") {
+    } else if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))
@@ -1380,9 +1332,7 @@ pub fn parent_dir(path: &str) -> String {
     if trimmed.is_empty() || trimmed == "/ram" || trimmed == "/esp0" || trimmed == "/data" {
         return String::from(path);
     }
-    if (trimmed.starts_with("/data") || trimmed.starts_with("/esp"))
-        && trimmed.matches('/').count() <= 1
-    {
+    if matches!(volume_kind(trimmed), Some("data" | "esp")) && trimmed.matches('/').count() <= 1 {
         return alloc::format!("{}/", trimmed);
     }
     if let Some((vol, rel)) = trimmed.split_once(':') {
@@ -1395,7 +1345,7 @@ pub fn parent_dir(path: &str) -> String {
             Some(i) => alloc::format!("{}:{}", vol, &r[..i]),
         };
     }
-    if trimmed.starts_with("/ntfs") && trimmed.matches('/').count() <= 1 {
+    if volume_kind(trimmed) == Some("ntfs") && trimmed.matches('/').count() <= 1 {
         return alloc::format!("{}/", trimmed);
     }
     match trimmed.rfind('/') {
@@ -1413,16 +1363,16 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
         return crate::cranscript::ram_read(p)
             .ok_or_else(|| String::from("file not found in /ram"));
     }
-    if p.starts_with("/ntfs") {
+    if volume_kind(p) == Some("ntfs") {
         return crate::ntfs::read_text_file(p, 1, 160, 12_000).map_err(String::from);
     }
-    if p.starts_with("/data") {
+    if volume_kind(p) == Some("data") {
         let bytes = crate::fat32::read_file(p, 12_000).map_err(String::from)?;
         return core::str::from_utf8(&bytes)
             .map(String::from)
             .map_err(|_| String::from("binary file on CranOS storage"));
     }
-    if p.starts_with("/esp") {
+    if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))
@@ -1456,24 +1406,24 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let take = raw.len().min(max_bytes);
         return Ok((raw[..take].to_vec(), total));
     }
-    if p.starts_with("/ntfs") {
+    if volume_kind(p) == Some("ntfs") {
         if max_bytes <= 4 * 1024 * 1024 {
             return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);
         }
         return crate::ntfs::read_file_all(p, max_bytes).map_err(String::from);
     }
-    if p.starts_with("/data") {
+    if volume_kind(p) == Some("data") {
         let bytes = crate::fat32::read_file(p, max_bytes).map_err(String::from)?;
         let total = bytes.len() as u64;
         return Ok((bytes, total));
     }
-    if p.starts_with("/exfat") {
+    if volume_kind(p) == Some("exfat") {
         return crate::exfat::read_file_range(p, 0, max_bytes).map_err(String::from);
     }
-    if p.starts_with("/iso") {
+    if volume_kind(p) == Some("iso") {
         return crate::iso9660::read_file_range(p, 0, max_bytes).map_err(String::from);
     }
-    if p.starts_with("/esp") {
+    if volume_kind(p) == Some("esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))

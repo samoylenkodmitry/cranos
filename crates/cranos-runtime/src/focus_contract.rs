@@ -855,6 +855,18 @@ pub fn capture_focused_owner_chain(
     chain
 }
 
+/// Returns `owner` and every window that belongs to it: dialogs, menus and their children.
+/// These windows leave the desktop and come back together.
+pub fn owned_windows(windows: &[V2WindowEntry], owner: HostWindowId) -> Vec<HostWindowId> {
+    windows
+        .iter()
+        .map(|w| w.host_id)
+        .filter(|&id| {
+            id == owner || capture_focused_owner_chain(windows, Some(id)).contains(&owner)
+        })
+        .collect()
+}
+
 /// Resolves the topmost active modal dialog blocking `target`, handling both window-scoped
 /// (`ModalScope::Window`) and session-isolated run-scoped (`ModalScope::Run`) modals while
 /// walking nested modal chains back-to-front in `windows` z-order with cycle protection.

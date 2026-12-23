@@ -13,7 +13,9 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::clipboard::ClipboardPolicy;
-use cranos_runtime::focus_contract::{DockLayoutPlan, V2DockTask, compute_dock_layout};
+use cranos_runtime::focus_contract::{
+    DockLayoutPlan, HostWindowId, V2DockTask, compute_dock_layout,
+};
 use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
 };
@@ -124,7 +126,7 @@ pub fn MenuPopover(name: &'static str, x: f32, y: f32, screen: Size, items: Vec<
 enum Front {
     Desktop,
     Builtin(AppId),
-    Guest(String),
+    Guest(HostWindowId, String),
     Native(String),
 }
 
@@ -134,9 +136,9 @@ impl Front {
         let guest = d
             .active_native_window
             .and_then(crate::live_window::v2_host_id_for_state)
-            .and_then(crate::live_window::v2_app_label);
-        if let Some((label, _)) = guest {
-            return Self::Guest(label);
+            .and_then(|host| Some((host, crate::live_window::v2_app_label(host)?.0)));
+        if let Some((host, label)) = guest {
+            return Self::Guest(host, label);
         }
         let top_builtin = d
             .active_native_window
@@ -154,7 +156,7 @@ impl Front {
             Self::Builtin(AppId::Guest) => crate::live_window::focused_container_info()
                 .map_or_else(|| String::from(AppId::Guest.name()), |c| c.label),
             Self::Builtin(id) => String::from(id.name()),
-            Self::Guest(name) | Self::Native(name) => name.clone(),
+            Self::Guest(_, name) | Self::Native(name) => name.clone(),
         }
     }
 }
@@ -192,7 +194,7 @@ fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
         name.push('…');
     }
     add(Slot::Own(BarMenu::App), name);
-    let guest = matches!(front, Front::Guest(_) | Front::Builtin(AppId::Guest));
+    let guest = matches!(front, Front::Guest(..) | Front::Builtin(AppId::Guest));
     if !guest
         && let Some(state) = s.desktop.active_native_window
         && let Some(bar) =
@@ -629,6 +631,14 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
             MenuItem::Separator,
         ]);
     }
+    if let Front::Guest(host, _) = *front {
+        items.extend([
+            Command::new("Minimize", act(shared, UiAction::MinimizeV2Window(host)))
+                .tag("menu:minimize")
+                .into(),
+            MenuItem::Separator,
+        ]);
+    }
     items.push(tile_command(shared, d));
     let mut windows = Vec::new();
     for id in ALL_APPS {
@@ -644,7 +654,7 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
             .checked(task.focused);
         windows.push(command.into());
     }
-    for (entry, name) in named_programs() {
+    for (entry, name) in running_programs() {
         let run = act(shared, UiAction::OpenApplication(entry.status.handle));
         let checked = matches!(front, Front::Native(f) if *f == entry.name);
         windows.push(Command::new(name, run).checked(checked).into());
@@ -1431,12 +1441,9 @@ fn guest_name(task: &V2DockTask) -> String {
     }
 }
 
-/// Running programs with names that are unique in the dock.
-fn named_programs() -> Vec<(Entry, String)> {
-    let programs: Vec<Entry> = crate::applications::entries()
-        .into_iter()
-        .filter(|item| item.status.run.is_some())
-        .collect();
+/// Programs with a unique name for each one.
+pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
+    let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
     let names: Vec<String> = programs
         .iter()
         .map(|item| {
@@ -1448,6 +1455,10 @@ fn named_programs() -> Vec<(Entry, String)> {
         })
         .collect();
     programs.into_iter().zip(names).collect()
+}
+
+fn running_programs() -> Vec<(Entry, String)> {
+    named_programs(|item| item.status.run.is_some())
 }
 
 pub fn program_icon(entry: &Entry) -> AppIcon {
@@ -1487,7 +1498,7 @@ impl DockPlan {
     fn of(s: &UiShared) -> Self {
         let d = &s.desktop;
         let mut apps = d.dynamic_dock_apps();
-        let programs = named_programs();
+        let programs = running_programs();
         let guests = crate::live_window::v2_dock_tasks(48);
         let capacity = parts::dock_capacity(d.screen_w - 2.0 * DOCK_MARGIN);
         let anchors = 1 + DAILY_DOCK_APPS.len();
@@ -1527,7 +1538,8 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
     }
 }
 
-/// Dock at the bottom of the screen with the label of the icon under the pointer.
+/// Dock at the bottom of the screen with the label of the icon under the pointer. A window that
+/// reaches the bottom of the screen stays behind it.
 #[composable]
 pub fn DockArea(rev: u64, handle: UiHandle) {
     let _ = rev;
@@ -1540,10 +1552,18 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
     };
     let icons = groups.iter().map(Vec::len).sum();
     let lines = groups.iter().filter(|g| !g.is_empty()).count() - 1;
-    let left = (screen.width - parts::dock_width(icons, lines)) * 0.5;
+    let width = parts::dock_width(icons, lines);
+    let left = libm::roundf((screen.width - width) * 0.5);
+    let top = screen.height - DOCK_AREA_H + (DOCK_AREA_H - parts::DOCK_H) * 0.5;
+    let config = WindowConfig::borderless("__dock", width, parts::DOCK_H)
+        .with_position(left, top)
+        .with_transparent(true)
+        .with_shadow(false)
+        .with_level(WindowLevel::AlwaysOnTop)
+        .with_focus(WindowFocus::Never);
     Box(
-        Modifier::empty().fill_max_width().height(DOCK_AREA_H),
-        BoxSpec::default().content_alignment(Alignment::CENTER),
+        Modifier::empty().window(config).size_points(width, parts::DOCK_H),
+        BoxSpec::default(),
         move || {
             let sink = HoverSink::new(move |name, center, on| {
                 let same = hovered
@@ -1623,33 +1643,29 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         });
     }
     for task in &plan.guests[..plan.layout.vis_v2_tasks] {
-        let host = task.host_id;
-        let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
-        running.push(DockItem {
-            tag: format!("dock:window:{}", host.0),
-            name: guest_name(task),
-            icon: AppIcon::Letter(label.clone()),
-            badge: String::new(),
-            running: true,
-            open: false,
-            on_click: Action::new(act(shared, UiAction::FocusV2Window(host))),
-        });
+        running.push(guest_item(shared, task));
     }
 
-    let mut last: Vec<DockItem> = ALL_APPS
+    let apps = ALL_APPS
         .into_iter()
         .filter(|id| {
             let w = d.windows[id.index()];
             w.open && w.minimized && w.workspace == d.active_ws
         })
-        .take(plan.free)
         .map(|id| DockItem {
             tag: format!("dock:minimized:{}", id.dock_label().to_ascii_lowercase()),
             name: format!("{} (minimized)", id.name()),
             running: false,
             ..builtin_item(shared, d, id)
-        })
-        .collect();
+        });
+    let minimized = crate::live_window::v2_minimized();
+    let guests = plan.guests.iter().filter(|t| minimized.contains(&t.host_id)).map(|task| DockItem {
+        tag: format!("dock:minimized:window:{}", task.host_id.0),
+        name: format!("{} (minimized)", guest_name(task)),
+        running: false,
+        ..guest_item(shared, task)
+    });
+    let mut last: Vec<DockItem> = apps.chain(guests).take(plan.free).collect();
     let hidden = plan.hidden();
     if hidden > 0 {
         let shared = Rc::clone(shared);
@@ -1670,6 +1686,19 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         });
     }
     vec![pinned, running, last]
+}
+
+fn guest_item(shared: &Shared, task: &V2DockTask) -> DockItem {
+    let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
+    DockItem {
+        tag: format!("dock:window:{}", task.host_id.0),
+        name: guest_name(task),
+        icon: AppIcon::Letter(label.clone()),
+        badge: String::new(),
+        running: true,
+        open: false,
+        on_click: cranos_shell::controls::Action::new(act(shared, UiAction::FocusV2Window(task.host_id))),
+    }
 }
 
 /// Running windows that have no place in the dock.
@@ -1699,9 +1728,16 @@ fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<Menu
         let run = act(shared, UiAction::OpenApplication(handle));
         items.push(Command::new(name.clone(), run).tag(format!("more:run:{handle}")).into());
     }
+    let minimized = crate::live_window::v2_minimized();
     for task in &plan.guests[plan.layout.vis_v2_tasks..] {
         let run = act(shared, UiAction::FocusV2Window(task.host_id));
-        let state = if task.blocked_by_modal { "Dialog" } else { "" };
+        let state = if minimized.contains(&task.host_id) {
+            "Minimized"
+        } else if task.blocked_by_modal {
+            "Dialog"
+        } else {
+            ""
+        };
         items.push(
             Command::new(guest_name(task), run)
                 .tag(format!("more:window:{}", task.host_id.0))
@@ -1741,10 +1777,12 @@ fn wallpaper_pixels(look: cranos_shell::theme::Appearance, (width, height): (u32
 pub fn Wallpaper(width: f32, height: f32) {
     let look = cranos_shell::theme::appearance();
     let size = crate::cranpose_services_host::screen_pixels();
-    let picture = cranpose::rememberMutableStateOf(|| {
-        ImageBitmap::from_rgba8(size.0, size.1, wallpaper_pixels(look, size)).ok()
-    });
-    let picture = picture.get_non_reactive();
+    let draw = move || ImageBitmap::from_rgba8(size.0, size.1, wallpaper_pixels(look, size)).ok();
+    let shown = cranpose::rememberMutableStateOf(|| (look, draw()));
+    if shown.get_non_reactive().0 != look {
+        shown.set((look, draw()));
+    }
+    let picture = shown.get_non_reactive().1;
     Box(
         Modifier::empty().fill_max_size().draw_behind(move |scope| {
             if let Some(picture) = picture.clone() {

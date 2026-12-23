@@ -2,13 +2,17 @@
 //! consumes pixels. Dropping the producer retires its input and pending frame.
 use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
 use crate::app_window::on_double_press;
-use crate::desktop_apps::{DeBtn, DeCheckbox, DeTagBtn, de_txt};
+use crate::app_views::{Container, ContainersState, ContainersView, Session};
+use crate::ui_kit::Shared;
+use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
+use cranos_shell::theme::space;
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
+    is_v2_dock_eligible, owned_windows,
     capture_focused_owner_chain, decide_targeted_window_button,
     is_v2_focus_eligible, purge_v2_session_windows, release_chord, resolve_blocking_modal,
     resolve_global_bar_app_label, resolve_v2_focus_after_sync,
@@ -421,6 +425,8 @@ struct V2HostWindow {
     rect: WinRect,
     saved_rect: Option<WinRect>,
     maximized: bool,
+    /// In the dock only. The window keeps its place and takes no new picture.
+    minimized: bool,
     bitmap: Option<ImageBitmap>,
     bitmap_seq: u64,
     frame_geom_w: u32,
@@ -459,20 +465,23 @@ pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
     ids
 }
 
+impl V2HostWindow {
+    fn entry(&self) -> V2WindowEntry {
+        V2WindowEntry {
+            host_id: self.host_id,
+            session_id: self.binding.surface,
+            run_id: cranos_runtime::focus_contract::RunId(u64::from(self.launch_id)),
+            parent_host_id: self.parent_host_id,
+            kind: self.kind,
+            modal_scope: self.modal_scope,
+            app_label: self.app_label.clone(),
+            title: self.title.clone(),
+        }
+    }
+}
+
 fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
-    st.windows
-        .iter()
-        .map(|w| V2WindowEntry {
-            host_id: w.host_id,
-            session_id: w.binding.surface,
-            run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
-            parent_host_id: w.parent_host_id,
-            kind: w.kind,
-            modal_scope: w.modal_scope,
-            app_label: w.app_label.clone(),
-            title: w.title.clone(),
-        })
-        .collect()
+    st.windows.iter().map(V2HostWindow::entry).collect()
 }
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
@@ -867,6 +876,7 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
         if hidden {
             st.saved_recovery_focus = Some(eff);
         }
+        restore_v2_windows_locked(&mut st, eff);
         st.pending_raise = Some(eff);
         hidden
     };
@@ -875,6 +885,50 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     }
     set_v2_focus(Some(eff));
     Some(eff)
+}
+
+/// Puts `eff`, its owners and all their windows back on the desktop.
+fn restore_v2_windows_locked(st: &mut V2HostWindowsState, eff: HostWindowId) {
+    if !st.windows.iter().any(|w| w.minimized) {
+        return;
+    }
+    let entries = v2_window_entries_locked(st);
+    let owner = capture_focused_owner_chain(&entries, Some(eff)).last().copied().unwrap_or(eff);
+    let back = owned_windows(&entries, owner);
+    for w in st.windows.iter_mut().filter(|w| back.contains(&w.host_id)) {
+        w.minimized = false;
+    }
+    st.layout_rev = st.layout_rev.wrapping_add(1);
+}
+
+/// Moves a guest window with its dialogs and menus into the dock. The window below it takes
+/// the focus. `None` moves all guest windows.
+pub fn minimize_v2_windows(only: Option<HostWindowId>) {
+    let _ = dismiss_grabbing_v2_popups(None);
+    let lost_focus = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let gone = only.map(|host| owned_windows(&v2_window_entries_locked(&st), host));
+        for w in &mut st.windows {
+            if gone.as_ref().is_none_or(|gone| gone.contains(&w.host_id)) {
+                w.minimized = true;
+                // The next frame draws a new surface when the window comes back.
+                w.window_state = None;
+            }
+        }
+        let focused = st.focused;
+        st.pending_raise = None;
+        st.layout_rev = st.layout_rev.wrapping_add(1);
+        st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id))
+    };
+    if lost_focus {
+        set_v2_focus(None);
+    }
+}
+
+/// Guest windows that are in the dock only.
+pub fn v2_minimized() -> Vec<HostWindowId> {
+    let st = V2_HOST_WINDOWS.lock();
+    st.windows.iter().filter(|w| w.minimized).map(|w| w.host_id).collect()
 }
 
 /// Consumes a pending programmatic Cranpose raise once the target window has a bound state.
@@ -943,6 +997,7 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 "csd": w.csd,
                 "focused": focused_id == Some(w.host_id.0),
                 "hidden_by_recovery": rec_binding == Some(w.binding),
+                "minimized": w.minimized,
                 "x": w.rect.x as i32,
                 "y": w.rect.y as i32,
                 "w": w.rect.w as i32,
@@ -1584,9 +1639,11 @@ fn sync_v2_windows(
         for (sn, app_label) in snaps.iter().zip(snap_labels.iter()) {
             let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
             let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
-            let parent_rect = sn
+            let parent = sn
                 .parent_host_id
-                .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid).map(|w| w.rect));
+                .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid));
+            let parent_rect = parent.map(|w| w.rect);
+            let minimized = parent.is_some_and(|w| w.minimized);
 
             if let Some(idx) = existing {
                 let hw = &mut st.windows[idx];
@@ -1682,6 +1739,7 @@ fn sync_v2_windows(
                     rect,
                     saved_rect: None,
                     maximized: false,
+                    minimized,
                     bitmap: None,
                     bitmap_seq: 0,
                     frame_geom_w: fw as u32,
@@ -1696,6 +1754,7 @@ fn sync_v2_windows(
 
             if let Some(frame) = sn.front.as_ref()
                 && let Some(hw) = st.windows.iter().find(|w| w.host_id == sn.host_id)
+                && !hw.minimized
                 && frame.commit_seq > hw.bitmap_seq
                 && let Some(cropped) = frame.crop_visible_geometry()
             {
@@ -1725,17 +1784,8 @@ fn sync_v2_windows(
         let cur_entries: Vec<V2WindowEntry> = st
             .windows
             .iter()
-            .filter(|w| rec_binding != Some(w.binding))
-            .map(|w| V2WindowEntry {
-                host_id: w.host_id,
-                session_id: w.binding.surface,
-                run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
-                parent_host_id: w.parent_host_id,
-                kind: w.kind,
-                modal_scope: w.modal_scope,
-                app_label: w.app_label.clone(),
-                title: w.title.clone(),
-            })
+            .filter(|w| rec_binding != Some(w.binding) && !w.minimized)
+            .map(V2HostWindow::entry)
             .collect();
         let visible_newly_mapped: Vec<HostWindowId> = newly_mapped
             .iter()
@@ -1743,7 +1793,7 @@ fn sync_v2_windows(
             .filter(|&hid| {
                 st.windows
                     .iter()
-                    .any(|w| w.host_id == hid && rec_binding != Some(w.binding))
+                    .any(|w| w.host_id == hid && rec_binding != Some(w.binding) && !w.minimized)
             })
             .collect();
         let next_focused = resolve_v2_focus_after_sync(
@@ -1845,7 +1895,7 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
         let visible: Vec<V2HostWindow> = st
             .windows
             .iter()
-            .filter(|w| rec_binding != Some(w.binding))
+            .filter(|w| rec_binding != Some(w.binding) && !w.minimized)
             .cloned()
             .collect();
         (visible, st.focused, st.layout_rev)
@@ -1925,6 +1975,13 @@ fn V2GuestWindowFrame(
         sh_max.borrow_mut().notify();
     });
     let active = shared.borrow().desktop.shows_active(win_state, focused);
+    let sh_min = Rc::clone(&shared);
+    let minimize = is_v2_dock_eligible(&win.entry()).then(|| {
+        Action::new(move || {
+            minimize_v2_windows(Some(hid));
+            sh_min.borrow_mut().notify();
+        })
+    });
     let bar = (!win.csd && !is_overlay).then(|| {
         let mut drag = Modifier::empty();
         if !maximized {
@@ -1941,7 +1998,7 @@ fn V2GuestWindowFrame(
                     request_v2_window_close(hid);
                     shared.borrow_mut().notify();
                 })),
-                minimize: None,
+                minimize,
                 zoom: Some(zoom),
             },
             drag: on_double_press(drag, hid.0, Rc::new(move || double.run())),
@@ -3372,6 +3429,7 @@ pub fn status_json() -> String {
                     "h": w.rect.h,
                     "commit_seq": w.bitmap_seq,
                     "focused": st.focused == Some(w.host_id),
+                    "minimized": w.minimized,
                 })
                 .to_string()
             })
@@ -3440,10 +3498,7 @@ pub fn subtitle() -> String {
 pub fn GuestView(
     revision: u64,
     scroll: ScrollState,
-    start: impl Fn(Option<usize>, bool) + Clone + 'static,
-    resume: impl Fn(u64, u64) + Clone + 'static,
-    toggle_boot: impl Fn(String, bool) + Clone + 'static,
-    configure: impl Fn(Option<usize>) + Clone + 'static,
+    shared: Shared,
 ) {
     let _ = revision;
     let (mut view, running, from, stale_raw) = {
@@ -3482,55 +3537,29 @@ pub fn GuestView(
                 // Show an active-only window/session strip ONLY when 2+ windows or sessions are
                 // actually running — never list unlaunched installed apps inside container chrome.
                 if show_active_strip {
-                    let sessions_bar = active_sessions.clone();
+                    let sessions = active_sessions.clone();
                     Row(
                         Modifier::empty()
                             .fill_max_width()
                             .height(ACTIVE_STRIP_H)
-                            .background(Color::from_rgb_u8(16, 24, 40).with_alpha(0.78))
-                            .padding_symmetric(8.0, 3.0),
+                            .background(palette().window)
+                            .padding_symmetric(space::S, 0.0),
                         RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
-                            let sbar = sessions_bar.clone();
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                move || {
-                                    for (surf_id, lbl, is_cur) in &sbar {
-                                        let sid = *surf_id;
-                                        let active = *is_cur;
-                                        DeBtn(
-                                            lbl.clone(),
-                                            if active {
-                                                Color::from_rgb_u8(22, 62, 86)
-                                            } else {
-                                                Color::from_rgb_u8(24, 34, 52)
-                                            },
-                                            if active {
-                                                Color::from_rgb_u8(125, 211, 252)
-                                            } else {
-                                                Color::from_rgb_u8(216, 228, 246)
-                                            },
-                                            move || {
-                                                select(from, sid);
-                                            },
-                                        );
-                                    }
-                                },
-                            );
+                            for (surface, name, active) in &sessions {
+                                let surface = *surface;
+                                ToggleButton(format!("guest:session:{surface}"), name.clone(), *active, move || {
+                                    select(from, surface);
+                                });
+                            }
+                            Spacer(Modifier::empty().weight(1.0));
                             if active_wins >= 2 {
-                                DeBtn(
-                                    format!("Next Window ({active_wins})"),
-                                    Color::from_rgb_u8(26, 36, 56),
-                                    Color::from_rgb_u8(190, 210, 238),
-                                    move || {
-                                        send_container_ctl(id, 0, true);
-                                    },
-                                );
+                                let next = format!("Next Window ({active_wins})");
+                                PushButton("guest:next".into(), next, ButtonKind::Normal, true, move || {
+                                    send_container_ctl(id, 0, true);
+                                });
                             }
                         },
                     );
@@ -3564,194 +3593,36 @@ pub fn GuestView(
         );
         return;
     }
-    let ink = Color::from_rgb_u8(219, 236, 253);
     let busy = view.is_some();
-    Column(
-        Modifier::empty()
-            .fill_max_size()
-            .vertical_scroll(scroll, false)
-            .padding(24.0),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(12.)),
-        move || {
-            let entries = catalog();
-            let title = if busy {
-                "Starting Linux"
-            } else if entries.is_empty() {
-                "Linux sketch pad"
-            } else {
-                "Linux applications"
-            };
-            let cfg_hdr = configure.clone();
-            Row(
-                Modifier::empty().fill_max_width(),
-                RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                move || {
-                    Text(title.to_owned(), Modifier::empty(), de_txt(ink, 20.));
-                    if !busy {
-                        let ch = cfg_hdr.clone();
-                        DeBtn(
-                            String::from("Manage & Add Containers"),
-                            Color::from_rgb_u8(28, 42, 66),
-                            Color::from_rgb_u8(56, 189, 248),
-                            move || ch(None),
-                        );
-                    }
-                },
-            );
-            let help = if busy {
-                "The application will appear here. Close the window to cancel."
-            } else if entries.is_empty() {
-                "No Linux containers configured yet. Click Manage & Add Containers to add apps from /cranos/*.img, or start the sketch pad."
-            } else {
-                "Saved homes persist files after close; click Configure to bind host folders, GPU, RAM, or vCPUs."
-            };
-            Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
-            let uefi_err = crate::svm_uefi::last_error();
-            if !uefi_err.is_empty() && !busy {
-                Text(
-                    format!("Windows 11 / UEFI notice: {uefi_err}"),
-                    Modifier::empty(),
-                    de_txt(Color::from_rgb_u8(251, 191, 36), 12.5),
-                );
+    let entries = catalog();
+    let sessions = running
+        .iter()
+        .map(|&(index, surface, saved)| Session { index, surface, saved, from })
+        .collect();
+    let free = running.len() < crate::tools::APP_SLOTS;
+    let containers = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| free && !cranos_runtime::app_model::is_demo_or_combo_entry(entry))
+        .map(|(index, entry)| {
+            let saved = entry.has_persistent_home();
+            let key = container_key(entry);
+            Container {
+                index,
+                name: entry.label.clone(),
+                at_start: crate::system_config::boot_on_start(&BootApp::Container(key.clone())),
+                key,
+                saved,
+                prefer_temporary: saved && crate::system_config::default_temporary(entry),
+                // A running session owns the saved home, also for the other GPU modes of the same
+                // installation. The list offers a fresh session until its writer closes.
+                home_taken: saved
+                    && running
+                        .iter()
+                        .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(&entries, app, index)),
             }
-            if !busy {
-                for &(index, surface, saved) in &running {
-                    let select = resume.clone();
-                    let run_lbl = entries
-                        .get(index)
-                        .map_or("Linux", |e| e.label.as_str());
-                    DeTagBtn(
-                        format!("guest:resume:{surface}"),
-                        format!("Resume {}  #{}  {}", run_lbl, surface, if saved { "Saved" } else { "Temporary" }),
-                        Color::from_rgb_u8(24, 103, 86),
-                        ink,
-                        move || select(from, surface),
-                    );
-                }
-                if running.len() >= crate::tools::APP_SLOTS { return; }
-                for (index, entry) in entries.iter().enumerate() {
-                    if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
-                        continue;
-                    }
-                    let launch = start.clone();
-                    let saved = entry.has_persistent_home();
-                    let label = entry.label.clone();
-                    let boot_key = container_key(entry);
-                    let boot_checked =
-                        crate::system_config::boot_on_start(&BootApp::Container(boot_key.clone()));
-                    let boot_cb = toggle_boot.clone();
-                    let cfg_cb = configure.clone();
-                    let boot_accent = Color::from_rgb_u8(56, 189, 248);
-                    // Resume already owns the saved home (including sibling GPU modes of the same
-                    // installation). Only offer a fresh session until its writer has closed.
-                    if saved
-                        && running
-                            .iter()
-                            .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(&entries, app, index))
-                    {
-                        Row(
-                            Modifier::empty(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            move || {
-                                let open = launch.clone();
-                                DeTagBtn(
-                                    format!("guest:temporary:{index}"),
-                                    format!("{label}    Temporary"),
-                                    Color::from_rgb_u8(67, 78, 98),
-                                    ink,
-                                    move || open(Some(index), true),
-                                );
-                                let tb = boot_cb.clone();
-                                let bk = boot_key.clone();
-                                DeCheckbox(
-                                    String::from("Boot on start"),
-                                    boot_checked,
-                                    boot_accent,
-                                    move || tb(bk.clone(), !boot_checked),
-                                );
-                                let cc = cfg_cb.clone();
-                                DeBtn(
-                                    String::from("Configure"),
-                                    Color::from_rgb_u8(28, 42, 66),
-                                    boot_accent,
-                                    move || cc(Some(index)),
-                                );
-                            },
-                        );
-                        continue;
-                    }
-                    let prefer_temp = saved && crate::system_config::default_temporary(entry);
-                    Row(
-                        Modifier::empty(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(10.))
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            let open = launch.clone();
-                            let primary_label = if saved {
-                                if prefer_temp {
-                                    format!("{label}    Temporary")
-                                } else {
-                                    format!("{label}    Saved")
-                                }
-                            } else {
-                                label.clone()
-                            };
-                            DeTagBtn(
-                                format!(
-                                    "guest:{}:{index}",
-                                    if saved && !prefer_temp { "saved" } else { "temporary" }
-                                ),
-                                primary_label,
-                                Color::from_rgb_u8(33, 88, 149),
-                                ink,
-                                move || open(Some(index), if saved { prefer_temp } else { false }),
-                            );
-                            if saved {
-                                let alt = launch.clone();
-                                DeTagBtn(
-                                    format!(
-                                        "guest:{}:{index}",
-                                        if prefer_temp { "saved" } else { "temporary" }
-                                    ),
-                                    if prefer_temp { "Saved".into() } else { "Temporary".into() },
-                                    Color::from_rgb_u8(67, 78, 98),
-                                    ink,
-                                    move || alt(Some(index), !prefer_temp),
-                                );
-                            }
-                            let tb = boot_cb.clone();
-                            let bk = boot_key.clone();
-                            DeCheckbox(
-                                String::from("Boot on start"),
-                                boot_checked,
-                                boot_accent,
-                                move || tb(bk.clone(), !boot_checked),
-                            );
-                            let cc = cfg_cb.clone();
-                            DeBtn(
-                                String::from("Configure"),
-                                Color::from_rgb_u8(28, 42, 66),
-                                boot_accent,
-                                move || cc(Some(index)),
-                            );
-                        },
-                    );
-                }
-                if entries.is_empty() {
-                    let sketch = start.clone();
-                    DeBtn(
-                        "Start Linux".into(),
-                        Color::from_rgb_u8(33, 88, 149),
-                        ink,
-                        move || sketch(None, true),
-                    );
-                }
-            }
-        },
-    );
+        })
+        .collect();
+    let names = entries.iter().map(|entry| entry.label.clone()).collect();
+    ContainersView(ContainersState { busy, free, names, sessions, containers }, scroll, shared);
 }

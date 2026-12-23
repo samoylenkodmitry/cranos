@@ -228,15 +228,48 @@ def exercise(client, log_path, capture):
     shows(kept, 4, 4, 4)
     print("PASS a window closed during its drag, and the next window got the keys", flush=True)
 
+    # The yellow light moves one window into the dock. The other window takes the keyboard.
+    before = windows()[kept]
+    d.click(d.center(d.control(window_id=kept, tag="window:title")))
+    d.press(window_id=kept, tag="window:minimize")
+    wait("minimized window", lambda ws: ws[kept]["minimized"] and not ws[kept]["focused"])
+    end = time.monotonic() + 10
+    while d.controls(window_id=kept):
+        assert time.monotonic() < end, "the minimized window is still on the desktop"
+        time.sleep(0.05)
+    d.control(tag=f"dock:minimized:window:{kept}")
+    d.screen("minimized")
+    use(gone, 6)
+    shows(kept, 4, 4, 4)
+    # The dock brings it back to its place, in front and with the keyboard.
+    d.press(tag=f"dock:minimized:window:{kept}")
+    wait("restored window", lambda ws: ws[kept]["focused"] and not ws[kept]["minimized"])
+    d.control(window_id=kept, tag="window:title", reachable=True)
+    after = windows()[kept]
+    assert [after[key] for key in "xywh"] == [before[key] for key in "xywh"], (before, after)
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(kept, 5, 4, 4)
+    assert not d.controls(tag=f"dock:minimized:window:{kept}")
+    # Show Desktop moves both windows away.
+    d.post("/desktop", {"action": "minimize_all"})
+    wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
+    for host in (gone, kept):
+        d.press(tag=f"dock:minimized:window:{host}")
+        wait("restored window", lambda ws: ws[host]["focused"])
+    print("PASS a guest window went into the dock and came back with its place and input",
+          flush=True)
+
     # Both windows show the same title again before the close.
-    use(kept, 5)
-    assert {w["title"] for w in windows().values()} == {title(5, 5, 5)}, windows()
+    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
+    shows(kept, 5, 5, 5)
+    use(kept, 6)
+    assert {w["title"] for w in windows().values()} == {title(6, 6, 6)}, windows()
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)
-    assert list(left) == [kept] and left[kept]["title"] == title(5, 5, 5), left
+    assert list(left) == [kept] and left[kept]["title"] == title(6, 6, 6), left
     assert not d.controls(window_id=gone), "the closed window still has controls"
     d.screen("one-twin")
-    use(kept, 6)
+    use(kept, 7)
     print("PASS closed one of two guest windows with one title, the other took the input",
           flush=True)
     d.press(window_id=kept, tag="window:close")

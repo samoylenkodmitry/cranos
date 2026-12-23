@@ -13,14 +13,13 @@ use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
     ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
-    FilesUiState, InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
+    InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
 };
 
-use crate::desktop_apps::{
-    DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
-    WebView, WindowFrame, de_txt, fmt_size_compact,
-};
-use crate::desktop_md::MarkdownView;
+use cranos_shell::files::bytes_text;
+
+use crate::app_views::{ChatState, ChatView, EditorView, KiwixView, ModelsState, ModelsView, TerminalView, WebView};
+use crate::desktop_apps::WindowFrame;
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::{PerfMetrics, SessionPhase};
 use crate::shell_ui;
@@ -142,6 +141,8 @@ pub enum UiAction {
     WinMinimize(AppId),
     WinMaximize(AppId),
     WinMinimizeAll,
+    /// Moves a guest window into the dock.
+    MinimizeV2Window(cranos_runtime::focus_contract::HostWindowId),
     SwitchWorkspace(u8),
     ToggleLayout,
     OpenApplication(u64),
@@ -156,7 +157,10 @@ pub enum UiAction {
     },
     FilesNavigate(String),
     FilesToggleHidden,
-    FilesSetPage(usize),
+    /// Selects a row and shows its preview.
+    FilesSelect(String),
+    /// Goes back or forward in the history of folders.
+    FilesStep(crate::files_ui::Step),
     FilesUp,
     FilesOpen(String),
     FilesOpenWith {
@@ -205,7 +209,8 @@ pub enum UiAction {
     SetAudioConfig(cranos_runtime::audio::AudioConfig),
     PlayAudioTestChime,
     LaunchAppRecord(String),
-    RefreshApps,
+    /// Reads the installed programs again. `true` also shows the number of them.
+    RefreshApps(bool),
     CancelWindowsLaunch(cranos_runtime::win_lifecycle::RunId),
     DismissWindowsTempDiskWarning(cranos_runtime::win_lifecycle::TempDiskOverlayId),
     SetWinRecoveryDesktop(bool),
@@ -441,7 +446,6 @@ pub struct UiShared {
     pub thinking: bool,
     pub tools_enabled: bool,
     pub ring0_unlocked: bool,
-    pub accent_rgb: (u8, u8, u8),
     pub max_gen_tokens: usize,
     pub loopcd_label: &'static str,
     pub power_label: String,
@@ -451,16 +455,15 @@ pub struct UiShared {
     pub caret_visible: bool,
     pub desktop: DesktopState,
     pub kiwix: KiwixUiState,
-    pub files: FilesUiState,
+    pub files: crate::files_ui::FilesUiState,
     pub editor: EditorUiState,
     pub web: WebUiState,
     pub terminal: TerminalUiState,
     pub actions: Vec<UiAction>,
     pub rev_state: Option<MutableState<u64>>,
     pub win_scrolls: [Option<ScrollState>; APP_COUNT],
-    pub kiwix_list_scroll: Option<ScrollState>,
     pub files_preview_scroll: Option<ScrollState>,
-    pub editor_list_scroll: Option<ScrollState>,
+    pub files_list_scroll: Option<LazyListState>,
     pub auto_scroll_requested: bool,
     pub pin_to_bottom: bool,
     pub rev_counter: u64,
@@ -512,7 +515,6 @@ impl UiShared {
             thinking: false,
             tools_enabled: default_tools,
             ring0_unlocked: false,
-            accent_rgb: (56, 189, 248),
             max_gen_tokens: 1536,
             loopcd_label: "OFF",
             power_label: String::from("Auto"),
@@ -522,16 +524,15 @@ impl UiShared {
             caret_visible: true,
             desktop: DesktopState::new(screen_w, screen_h, has_model),
             kiwix: KiwixUiState::new(zim_catalog),
-            files: FilesUiState::default(),
+            files: crate::files_ui::FilesUiState::default(),
             editor: EditorUiState::default(),
             web: WebUiState::default(),
             terminal: TerminalUiState::default(),
             actions: Vec::new(),
             rev_state: None,
             win_scrolls: [None; APP_COUNT],
-            kiwix_list_scroll: None,
             files_preview_scroll: None,
-            editor_list_scroll: None,
+            files_list_scroll: None,
             auto_scroll_requested: false,
             pin_to_bottom: true,
             rev_counter: 0,
@@ -560,6 +561,13 @@ impl UiShared {
     }
 
     pub fn scroll_app_by(&mut self, id: AppId, delta: f32) -> bool {
+        if id == AppId::Files {
+            return match (self.files.reading, self.files_preview_scroll, self.files_list_scroll) {
+                (true, Some(text), _) => text.dispatch_raw_delta(delta).abs() > 0.1,
+                (false, _, Some(list)) => list.dispatch_scroll_delta(-delta).abs() > 0.1,
+                _ => false,
+            };
+        }
         if let Some(st) = self.win_scrolls[id.index()] {
             let moved = st.dispatch_raw_delta(delta).abs() > 0.1;
             if id == AppId::Chat {
@@ -591,6 +599,10 @@ impl UiShared {
     }
 
     pub fn scroll_app_to_end(&mut self, id: AppId) {
+        if id == AppId::Files {
+            self.scroll_app_by(id, 1.0e6);
+            return;
+        }
         if let Some(st) = self.win_scrolls[id.index()] {
             let max = st.max_value();
             st.scroll_to(max);
@@ -598,12 +610,25 @@ impl UiShared {
     }
 
     pub fn scroll_app_to_top(&mut self, id: AppId) {
+        if id == AppId::Files {
+            if let Some(list) = self.files_list_scroll {
+                list.scroll_to_item(0, 0.0);
+            }
+            if let Some(text) = self.files_preview_scroll {
+                text.scroll_to(0.0);
+            }
+            return;
+        }
         if let Some(st) = self.win_scrolls[id.index()] {
             st.scroll_to(0.0);
         }
     }
 
     pub fn scroll_to_top(&mut self) -> bool {
+        if self.desktop.is_focused(AppId::Files) {
+            self.scroll_app_to_top(AppId::Files);
+            return true;
+        }
         if let Some(st) = self.active_scroll() {
             let cur = st.value_non_reactive();
             if cur > 0.5 {
@@ -612,16 +637,6 @@ impl UiShared {
             }
         }
         false
-    }
-}
-
-fn fmt_size_gib(bytes: u64) -> String {
-    let mib = bytes / (1024 * 1024);
-    if mib >= 1024 {
-        let gib_x100 = (bytes * 100) / (1024 * 1024 * 1024);
-        format!("{}.{:02} GiB", gib_x100 / 100, gib_x100 % 100)
-    } else {
-        format!("{} MiB", mib)
     }
 }
 
@@ -634,705 +649,10 @@ impl PartialEq for UiHandle {
     }
 }
 
-#[composable(no_skip)]
-fn ChatWindowView(
-    messages: Vec<ChatMessage>,
-    ai_scripts: Vec<String>,
-    draft: String,
-    phase: SessionPhase,
-    thinking: bool,
-    tools_enabled: bool,
-    has_model: bool,
-    has_tools: bool,
-    is_looped: bool,
-    loopcd_label: &'static str,
-    model_name: String,
-    model_detail: String,
-    input_focused: bool,
-    caret_visible: bool,
-    accent: Color,
-    scroll: ScrollState,
-    shared: Rc<RefCell<UiShared>>,
-) {
-    let text_primary = Color::from_rgb_u8(238, 244, 252);
-    let text_muted = Color::from_rgb_u8(138, 154, 180);
-    let accent_green = Color::from_rgb_u8(74, 222, 128);
-    let accent_amber = Color::from_rgb_u8(251, 191, 36);
-
-    Column(
-        Modifier::empty().fill_max_size().padding(12.0),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
-        move || {
-            let msgs = messages.clone();
-            let scripts = ai_scripts.clone();
-            let s_body = Rc::clone(&shared);
-            let mname = model_name.clone();
-            let mdet = model_detail.clone();
-
-            // Scrollable chat transcript
-            Column(
-                Modifier::empty()
-                    .fill_max_width()
-                    .weight(1.0)
-                    .vertical_scroll(scroll, false)
-                    .padding_symmetric(6.0, 4.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
-                move || {
-                    if !has_model {
-                        let s_open = Rc::clone(&s_body);
-                        Column(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .background(Color::from_rgb_u8(20, 30, 50).with_alpha(0.56))
-                                .rounded_corners(12.0)
-                                .border(
-                                    1.0,
-                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.13),
-                                    RoundedCornerShape::uniform(12.0),
-                                )
-                                .padding(18.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
-                            move || {
-                                Text(
-                                    "No model loaded yet",
-                                    Modifier::empty(),
-                                    de_txt(text_primary, 16.0),
-                                );
-                                Text(
-                                    "Open Models & GPU to load a local GGUF model directly from NVMe into bare-metal RAM / VRAM.",
-                                    Modifier::empty(),
-                                    de_txt(text_muted, 12.5),
-                                );
-                                let so = Rc::clone(&s_open);
-                                DeBtn(
-                                    String::from("Open Models & GPU"),
-                                    Color::from_rgb_u8(109, 40, 217),
-                                    text_primary,
-                                    move || {
-                                        so.borrow_mut().actions.push(UiAction::WinOpen(AppId::Models));
-                                    },
-                                );
-                            },
-                        );
-                    } else if msgs.is_empty() {
-                        let s_sug = Rc::clone(&s_body);
-                        let mn = mname.clone();
-                        let md = mdet.clone();
-                        Column(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .background(Color::from_rgb_u8(20, 30, 50).with_alpha(0.56))
-                                .rounded_corners(12.0)
-                                .border(
-                                    1.0,
-                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.13),
-                                    RoundedCornerShape::uniform(12.0),
-                                )
-                                .padding(18.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
-                            move || {
-                                Text(mn.clone(), Modifier::empty(), de_txt(text_primary, 17.0));
-                                if !md.is_empty() {
-                                    Text(md.clone(), Modifier::empty(), de_txt(text_muted, 12.0));
-                                }
-                                Text(
-                                    "Quick prompts:",
-                                    Modifier::empty(),
-                                    de_txt(accent, 11.5),
-                                );
-                                let ss = Rc::clone(&s_sug);
-                                Row(
-                                    Modifier::empty().fill_max_width(),
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                                    move || {
-                                        for (lbl, prompt) in [
-                                            (
-                                                "Search Offline Wiki",
-                                                "Call zim_search on wikipedia for Turing architecture and summarize the top result.",
-                                            ),
-                                            (
-                                                "Hardware Triage",
-                                                "Call triage and summarize disk health, temperatures, and any warnings.",
-                                            ),
-                                            (
-                                                "Ring-3 x86 Sandbox",
-                                                "Use exec_sandbox to compute 21 * 2 in x86_64 assembly.",
-                                            ),
-                                            (
-                                                "Rust Code",
-                                                "Write a concise zero-copy power-of-two ring buffer in Rust.",
-                                            ),
-                                        ] {
-                                            let ssi = Rc::clone(&ss);
-                                            DeChip(String::from(lbl), false, accent, move || {
-                                                ssi.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendPrompt(String::from(prompt)));
-                                            });
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                    }
-
-                    for m in &msgs {
-                        let is_u = m.is_user;
-                        let bg = if is_u {
-                            Color::from_rgb_u8(26, 42, 72).with_alpha(0.62)
-                        } else {
-                            Color::from_rgb_u8(18, 28, 46).with_alpha(0.56)
-                        };
-                        let border = if is_u {
-                            accent_amber.with_alpha(0.38)
-                        } else {
-                            Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
-                        };
-                        let role_lbl = if is_u { "YOU" } else { "CRANOS" };
-                        let role_col = if is_u { accent_amber } else { accent };
-                        let body = m.text.clone();
-                        let meta = m.meta.clone();
-                        let s_msg = Rc::clone(&s_body);
-                        Column(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .background(bg)
-                                .rounded_corners(9.0)
-                                .border(1.0, border, RoundedCornerShape::uniform(9.0))
-                                .padding_symmetric(14.0, 10.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(5.0)),
-                            move || {
-                                let meta_c = meta.clone();
-                                Row(
-                                    Modifier::empty().fill_max_width(),
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::SpaceBetween),
-                                    move || {
-                                        Text(role_lbl, Modifier::empty(), de_txt(role_col, 10.5));
-                                        if !meta_c.is_empty() {
-                                            Text(
-                                                meta_c.clone(),
-                                                Modifier::empty(),
-                                                de_txt(text_muted, 10.5),
-                                            );
-                                        }
-                                    },
-                                );
-                                if is_u {
-                                    Text(body.clone(), Modifier::empty(), de_txt(text_primary, 13.5));
-                                } else {
-                                    MarkdownView(body.clone(), accent, 13.2, Rc::clone(&s_msg));
-                                }
-                            },
-                        );
-                    }
-
-                    if !scripts.is_empty() {
-                        let s_sc = Rc::clone(&s_body);
-                        let scripts_row = scripts.clone();
-                        Row(
-                            Modifier::empty().fill_max_width(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                            move || {
-                                Text("Saved scripts:", Modifier::empty(), de_txt(text_muted, 11.0));
-                                for p in &scripts_row {
-                                    let pc = p.clone();
-                                    let ssc = Rc::clone(&s_sc);
-                                    DeChip(format!("Run {}", p), false, accent_green, move || {
-                                        ssc.borrow_mut()
-                                            .actions
-                                            .push(UiAction::RunRamScript(pc.clone()));
-                                    });
-                                }
-                            },
-                        );
-                    }
-                },
-            );
-
-            // Composer bar
-            let d_in = draft.clone();
-            let d_send = draft.clone();
-            let s_bar = Rc::clone(&shared);
-            Row(
-                Modifier::empty()
-                    .fill_max_width()
-                    .background(Color::from_rgb_u8(18, 28, 46).with_alpha(0.60))
-                    .rounded_corners(11.0)
-                    .border(
-                        1.0,
-                        Color::from_rgb_u8(255, 255, 255).with_alpha(0.14),
-                        RoundedCornerShape::uniform(11.0),
-                    )
-                    .padding(7.0),
-                RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                move || {
-                    let s_f = Rc::clone(&s_bar);
-                    let di = d_in.clone();
-                    Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
-                        let sf2 = Rc::clone(&s_f);
-                        DeInput(
-                            di.clone(),
-                            "Ask anything...",
-                            input_focused,
-                            caret_visible,
-                            accent,
-                            move || {
-                                let mut sh = sf2.borrow_mut();
-                                sh.desktop.active_input = InputTarget::ChatDraft;
-                                sh.notify();
-                            },
-                        );
-                    });
-
-                    if phase != SessionPhase::Idle {
-                        let ss = Rc::clone(&s_bar);
-                        DeBtn(
-                            String::from("Stop"),
-                            Color::from_rgb_u8(136, 24, 48),
-                            text_primary,
-                            move || {
-                                ss.borrow_mut().actions.push(UiAction::StopGeneration);
-                            },
-                        );
-                    } else {
-                        let ss = Rc::clone(&s_bar);
-                        let ds = d_send.clone();
-                        DeBtn(
-                            String::from("Send"),
-                            Color::from_rgb_u8(14, 116, 144),
-                            text_primary,
-                            move || {
-                                if !ds.trim().is_empty() {
-                                    ss.borrow_mut().actions.push(UiAction::SendPrompt(ds.clone()));
-                                }
-                            },
-                        );
-                    }
-
-                    let st = Rc::clone(&s_bar);
-                    DeChip(
-                        if thinking {
-                            String::from("Think: ON")
-                        } else {
-                            String::from("Think")
-                        },
-                        thinking,
-                        Color::from_rgb_u8(167, 139, 250),
-                        move || {
-                            st.borrow_mut().actions.push(UiAction::ToggleThinking);
-                        },
-                    );
-                    if has_tools {
-                        let stl = Rc::clone(&s_bar);
-                        DeChip(
-                            if tools_enabled {
-                                String::from("Tools: ON")
-                            } else {
-                                String::from("Tools")
-                            },
-                            tools_enabled,
-                            accent_green,
-                            move || {
-                                stl.borrow_mut().actions.push(UiAction::ToggleTools);
-                            },
-                        );
-                    }
-                    if is_looped {
-                        let sl = Rc::clone(&s_bar);
-                        DeChip(
-                            format!("Loop: {}", loopcd_label),
-                            loopcd_label != "OFF",
-                            accent_green,
-                            move || {
-                                sl.borrow_mut().actions.push(UiAction::CycleLoopCd);
-                            },
-                        );
-                    }
-                    if has_model && phase == SessionPhase::Idle {
-                        let sb = Rc::clone(&s_bar);
-                        DeBtn(
-                            String::from("Bench"),
-                            Color::from_rgb_u8(24, 34, 52),
-                            text_muted,
-                            move || {
-                                sb.borrow_mut().actions.push(UiAction::RunBenchmark);
-                            },
-                        );
-                    }
-                    let sc = Rc::clone(&s_bar);
-                    DeBtn(
-                        String::from("Clear"),
-                        Color::from_rgb_u8(24, 34, 52),
-                        text_muted,
-                        move || {
-                            sc.borrow_mut().actions.push(UiAction::ClearChat);
-                        },
-                    );
-                },
-            );
-        },
-    );
-}
-
-#[composable(no_skip)]
-fn ModelsWindowView(
-    sys: SystemSummary,
-    models: Vec<DiscoveredModel>,
-    active_idx: Option<usize>,
-    gpu_ready: bool,
-    gpu_status: String,
-    loading_progress: Option<ModelLoadProgress>,
-    load_error: Option<String>,
-    scroll: ScrollState,
-    shared: Rc<RefCell<UiShared>>,
-) {
-    let accent = Color::from_rgb_u8(192, 132, 252);
-    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
-    let accent_green = Color::from_rgb_u8(74, 222, 128);
-    let accent_rose = Color::from_rgb_u8(251, 113, 133);
-    let text_primary = Color::from_rgb_u8(238, 244, 252);
-    let text_muted = Color::from_rgb_u8(138, 154, 180);
-
-    Column(
-        Modifier::empty()
-            .fill_max_size()
-            .vertical_scroll(scroll, false)
-            .padding(14.0),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(12.0)),
-        move || {
-            // Hardware overview + bare-metal GPU control strip
-            let sys_c = sys.clone();
-            let gs = gpu_status.clone();
-            let s_gpu = Rc::clone(&shared);
-            Column(
-                Modifier::empty()
-                    .fill_max_width()
-                    .background(Color::from_rgb_u8(20, 30, 50).with_alpha(0.56))
-                    .rounded_corners(12.0)
-                    .border(
-                        1.0,
-                        Color::from_rgb_u8(34, 48, 72),
-                        RoundedCornerShape::uniform(10.0),
-                    )
-                    .padding(14.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(6.0)),
-                move || {
-                    let gs2 = gs.clone();
-                    let sg = Rc::clone(&s_gpu);
-                    Row(
-                        Modifier::empty().fill_max_width(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            Text(
-                                "Bare-Metal Compute & Storage",
-                                Modifier::empty(),
-                                de_txt(text_primary, 15.0),
-                            );
-                            let sg3 = Rc::clone(&sg);
-                            let gs3 = gs2.clone();
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                move || {
-                                    let is_gpu_active = gpu_ready || gs3.starts_with("RTX");
-                                    DePill(
-                                        gs3.clone(),
-                                        if gpu_ready {
-                                            Color::from_rgb_u8(16, 56, 36)
-                                        } else if is_gpu_active {
-                                            Color::from_rgb_u8(16, 44, 62)
-                                        } else {
-                                            Color::from_rgb_u8(26, 36, 56)
-                                        },
-                                        if gpu_ready {
-                                            accent_green
-                                        } else if is_gpu_active {
-                                            accent_cyan
-                                        } else {
-                                            text_muted
-                                        },
-                                    );
-                                    let sr = Rc::clone(&sg3);
-                                    let scanned = sr.borrow().models_scanned;
-                                    DeBtn(
-                                        String::from(if scanned { "Rescan Disks" } else { "Scan Disks" }),
-                                        Color::from_rgb_u8(24, 34, 52),
-                                        accent_cyan,
-                                        move || {
-                                            sr.borrow_mut().actions.push(UiAction::RescanModels);
-                                        },
-                                    );
-                                    let sdg = Rc::clone(&sg3);
-                                    DeBtn(
-                                        String::from("Diagnostics"),
-                                        Color::from_rgb_u8(24, 34, 52),
-                                        text_primary,
-                                        move || {
-                                            sdg.borrow_mut()
-                                                .actions
-                                                .push(UiAction::WinOpen(AppId::Triage));
-                                        },
-                                    );
-                                },
-                            );
-                        },
-                    );
-                    Text(
-                        format!(
-                            "CPU: {}  |  {} logical / {} physical  |  SIMD: {}  |  SMP: {} ns  |  Boot: {} ms",
-                            sys_c.cpu_brand,
-                            sys_c.logical_cores,
-                            sys_c.physical_cores,
-                            sys_c.simd_label,
-                            sys_c.barrier_ns,
-                            sys_c.boot_ms
-                        ),
-                        Modifier::empty(),
-                        de_txt(text_muted, 12.0),
-                    );
-                    Text(
-                        format!(
-                            "RAM: {} MiB{} (Arena: {} MiB)  |  Display: {}  |  Storage: {}  |  Input: {}",
-                            sys_c.ram_mib,
-                            if sys_c.huge_pages_1g { " 1GiB" } else { "" },
-                            sys_c.arena_mib,
-                            sys_c.gop_res,
-                            sys_c.storage_summary,
-                            sys_c.input_summary
-                        ),
-                        Modifier::empty(),
-                        de_txt(text_muted, 12.0),
-                    );
-                    let ps = crate::fb::ui_present_stats();
-                    Text(
-                        format!(
-                            "UI Present: {}  |  last {} us  |  avg {} us  |  GPU {} / CPU {} blits  |  {} MiB",
-                            ps.mode,
-                            ps.last_us,
-                            ps.avg_us,
-                            ps.gpu_blits,
-                            ps.cpu_blits,
-                            ps.total_bytes >> 20,
-                        ),
-                        Modifier::empty(),
-                        de_txt(if ps.gpu_blits > 0 { accent_cyan } else { text_muted }, 12.0),
-                    );
-                    Text(
-                        format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
-                        Modifier::empty(),
-                        de_txt(cranos_shell::theme::palette().green, 12.0),
-                    );
-                },
-            );
-
-            // Live DMA progress bar
-            if let Some(ref lp) = loading_progress {
-                let pct = if lp.total_bytes > 0 {
-                    ((lp.done_bytes as f32) / (lp.total_bytes as f32)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let lp_c = lp.clone();
-                Column(
-                    Modifier::empty()
-                        .fill_max_width()
-                        .background(Color::from_rgb_u8(14, 28, 46))
-                        .rounded_corners(10.0)
-                        .border(1.0, accent_cyan, RoundedCornerShape::uniform(10.0))
-                        .padding(14.0),
-                    ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
-                    move || {
-                        Text(
-                            format!("Loading {} ({}%)", lp_c.title, (pct * 100.0) as u32),
-                            Modifier::empty(),
-                            de_txt(text_primary, 15.0),
-                        );
-                        Text(
-                            format!(
-                                "{}  |  {} / {}  |  {} MB/s  |  {}",
-                                lp_c.path,
-                                fmt_size_gib(lp_c.done_bytes),
-                                fmt_size_gib(lp_c.total_bytes),
-                                lp_c.mb_per_sec,
-                                lp_c.stage
-                            ),
-                            Modifier::empty(),
-                            de_txt(accent_cyan, 12.0),
-                        );
-                        Row(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .height(12.0)
-                                .background(Color::from_rgb_u8(20, 30, 48))
-                                .rounded_corners(6.0),
-                            RowSpec::default(),
-                            move || {
-                                Box(
-                                    Modifier::empty()
-                                        .weight(pct.max(0.01) * 100.0)
-                                        .height(12.0)
-                                        .background(accent_cyan)
-                                        .rounded_corners(6.0),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                                if pct < 0.999 {
-                                    Box(
-                                        Modifier::empty()
-                                            .weight((1.0 - pct).max(0.001) * 100.0)
-                                            .height(12.0),
-                                        BoxSpec::default(),
-                                        || {},
-                                    );
-                                }
-                            },
-                        );
-                    },
-                );
-            }
-
-            if let Some(ref err) = load_error {
-                let es = err.clone();
-                Box(
-                    Modifier::empty()
-                        .fill_max_width()
-                        .background(Color::from_rgb_u8(69, 18, 30))
-                        .rounded_corners(8.0)
-                        .padding(10.0),
-                    BoxSpec::default(),
-                    move || {
-                        Text(format!("Load error: {}", es), Modifier::empty(), de_txt(accent_rose, 12.5));
-                    },
-                );
-            }
-
-            let models_scanned = shared.borrow().models_scanned;
-            Text(
-                if !models_scanned && models.is_empty() {
-                    String::from(
-                        "Models not scanned at boot (0 ms) — click Scan Disks to discover .gguf files",
-                    )
-                } else {
-                    format!("Discovered GGUF Models ({})", models.len())
-                },
-                Modifier::empty(),
-                de_txt(text_primary, 13.5),
-            );
-
-            for (idx, m) in models.iter().enumerate() {
-                let is_active = active_idx == Some(idx);
-                let title = if m.title.is_empty() {
-                    m.filename.clone()
-                } else {
-                    m.title.clone()
-                };
-                let meta = format!(
-                    "{}  |  {}  |  arch: {}",
-                    m.display_path(),
-                    fmt_size_gib(m.size_bytes),
-                    if m.arch.is_empty() { "unknown" } else { &m.arch }
-                );
-                let s_m = Rc::clone(&shared);
-                Row(
-                    Modifier::empty()
-                        .fill_max_width()
-                        .background(if is_active {
-                            Color::from_rgb_u8(20, 52, 54).with_alpha(0.64)
-                        } else {
-                            Color::from_rgb_u8(20, 30, 50).with_alpha(0.54)
-                        })
-                        .rounded_corners(11.0)
-                        .border(
-                            1.0,
-                            if is_active {
-                                accent_green.with_alpha(0.75)
-                            } else {
-                                Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
-                            },
-                            RoundedCornerShape::uniform(11.0),
-                        )
-                        .padding_symmetric(14.0, 10.0),
-                    RowSpec::default()
-                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                    move || {
-                        let t_l = title.clone();
-                        let mt_l = meta.clone();
-                        Column(
-                            Modifier::empty().weight(1.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
-                            move || {
-                                Text(
-                                    format!("{}. {}", idx + 1, t_l),
-                                    Modifier::empty(),
-                                    de_txt(text_primary, 13.5),
-                                );
-                                Text(mt_l.clone(), Modifier::empty(), de_txt(text_muted, 11.5));
-                            },
-                        );
-                        let sm = Rc::clone(&s_m);
-                        if is_active {
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    let sm_chat = Rc::clone(&sm);
-                                    let sm_ul = Rc::clone(&sm);
-                                    DeBtn(
-                                        String::from("Open Chat"),
-                                        Color::from_rgb_u8(14, 116, 144),
-                                        text_primary,
-                                        move || {
-                                            sm_chat
-                                                .borrow_mut()
-                                                .actions
-                                                .push(UiAction::WinOpen(AppId::Chat));
-                                        },
-                                    );
-                                    DeBtn(
-                                        String::from("Unload"),
-                                        Color::from_rgb_u8(62, 24, 38),
-                                        accent_rose,
-                                        move || {
-                                            sm_ul.borrow_mut().actions.push(UiAction::UnloadModel);
-                                        },
-                                    );
-                                },
-                            );
-                        } else {
-                            DeBtn(
-                                String::from("Load Model"),
-                                accent.with_alpha(0.28),
-                                text_primary,
-                                move || {
-                                    sm.borrow_mut().actions.push(UiAction::LoadModel(idx));
-                                },
-                            );
-                        }
-                    },
-                );
-            }
-        },
-    );
-}
-
 #[composable]
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
+    cranos_shell::theme::FollowLook();
     let rev = rememberMutableStateOf(|| 0u64);
     // Unconditional fixed slot order for per-window ScrollStates
     let sc0 = remember(|| ScrollState::new(0.0)).with(|s| *s);
@@ -1346,9 +666,7 @@ pub fn CranosApp(handle: UiHandle) {
     let sc8 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc9 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc10 = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let sc_kw_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let sc_ed_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let win_scrolls: [ScrollState; APP_COUNT] = [
         sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9, sc10,
     ];
@@ -1363,14 +681,8 @@ pub fn CranosApp(handle: UiHandle) {
                 s.win_scrolls[i] = Some(win_scrolls[i]);
             }
         }
-        if s.kiwix_list_scroll.is_none() {
-            s.kiwix_list_scroll = Some(sc_kw_list);
-        }
         if s.files_preview_scroll.is_none() {
             s.files_preview_scroll = Some(sc_fs_prev);
-        }
-        if s.editor_list_scroll.is_none() {
-            s.editor_list_scroll = Some(sc_ed_list);
         }
     }
     let _ = rev.get();
@@ -1387,9 +699,7 @@ pub fn CranosApp(handle: UiHandle) {
         active_model_idx,
         gpu_ready,
         gpu_status,
-        ext4_count,
-        ntfs_count,
-        esp_count,
+        disks,
         triage_report,
         loading_progress,
         load_error,
@@ -1400,7 +710,6 @@ pub fn CranosApp(handle: UiHandle) {
         thinking,
         tools_enabled,
         ring0_unlocked,
-        accent_rgb,
         loopcd_label,
         power_label,
         caret_visible,
@@ -1428,9 +737,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.active_model_idx,
             s.gpu_ready,
             s.gpu_status.clone(),
-            s.ext4_count,
-            s.ntfs_count,
-            s.esp_count,
+            crate::files_ui::disks(&s),
             s.triage_report.clone(),
             s.loading_progress.clone(),
             s.load_error.clone(),
@@ -1441,7 +748,6 @@ pub fn CranosApp(handle: UiHandle) {
             s.thinking,
             s.tools_enabled,
             s.ring0_unlocked,
-            s.accent_rgb,
             s.loopcd_label,
             s.power_label.clone(),
             s.caret_visible,
@@ -1460,13 +766,11 @@ pub fn CranosApp(handle: UiHandle) {
         )
     };
 
-    let accent_cyan = Color::from_rgb_u8(accent_rgb.0, accent_rgb.1, accent_rgb.2);
-
     let kiwix_total_bytes: u64 = kiwix_state.catalog.iter().map(|z| z.size_bytes).sum();
     let kiwix_size_label = if kiwix_total_bytes >= 1024 * 1024 * 1024 {
         format!("{} GiB", kiwix_total_bytes / (1024 * 1024 * 1024))
     } else {
-        fmt_size_compact(kiwix_total_bytes)
+        bytes_text(kiwix_total_bytes)
     };
 
     let screen_h = ws_h + TOP_BAR_H + DOCK_AREA_H;
@@ -1559,13 +863,8 @@ pub fn CranosApp(handle: UiHandle) {
                         let is_foc = focused_app == Some(id);
                         let is_max = win_flags[id.index()].2;
                         let subtitle = match id {
-                            AppId::Chat => {
-                                if sys_ws.has_model {
-                                    sys_ws.model_name.clone()
-                                } else {
-                                    String::from("No model loaded")
-                                }
-                            }
+                            // The toolbar of the chat names the model.
+                            AppId::Chat => String::new(),
                             AppId::Kiwix => format!(
                                 "{} {} | {} offline",
                                 kw_ws.catalog.len(),
@@ -1607,42 +906,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 WindowFrame(
                                     id, rect, subtitle, is_foc, floating, is_max, s_win,
                                     move || {
-                                        let controls = Rc::clone(&controls);
-                                        let select = Rc::clone(&controls);
-                                        let toggle_boot = Rc::clone(&controls);
-                                        let configure = Rc::clone(&controls);
-                                        crate::live_window::GuestView(
-                                            rev.get(),
-                                            sc,
-                                            move |entry, temporary| {
-                                                controls
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::StartGuest(entry, temporary));
-                                            },
-                                            move |from, to| {
-                                                select
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SelectGuest(from, to));
-                                            },
-                                            move |key, enabled| {
-                                                toggle_boot.borrow_mut().actions.push(
-                                                    UiAction::UpdateConfig(
-                                                        crate::system_config::ConfigChange::SetBootOnStart {
-                                                            app: cranos_runtime::system_config::BootApp::Container(key),
-                                                            enabled,
-                                                        },
-                                                    ),
-                                                );
-                                            },
-                                            move |idx| {
-                                                configure
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::OpenContainerEditor(idx));
-                                            },
-                                        );
+                                        crate::live_window::GuestView(rev.get(), sc, Rc::clone(&controls));
                                     },
                                 );
                             }
@@ -1650,11 +914,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let mc = msgs_ws.clone();
                                 let scc = scr_ws.clone();
                                 let dr = drf_ws.clone();
-                                let mn = sys_ws.model_name.clone();
-                                let md = sys_ws.model_detail.clone();
-                                let hm = sys_ws.has_model;
-                                let ht = sys_ws.has_tools;
-                                let il = sys_ws.is_looped;
+                                let sy = sys_ws.clone();
                                 let sh = Rc::clone(&s_ws);
                                 WindowFrame(
                                     id,
@@ -1665,22 +925,18 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        ChatWindowView(
-                                            mc.clone(),
-                                            scc.clone(),
-                                            dr.clone(),
-                                            phase,
-                                            thinking,
-                                            tools_enabled,
-                                            hm,
-                                            ht,
-                                            il,
-                                            loopcd_label,
-                                            mn.clone(),
-                                            md.clone(),
-                                            is_foc && active_input == InputTarget::ChatDraft,
-                                            caret_visible,
-                                            accent_cyan,
+                                        ChatView(
+                                            ChatState {
+                                                messages: mc.clone(),
+                                                scripts: scc.clone(),
+                                                draft: dr.clone(),
+                                                phase,
+                                                thinking,
+                                                tools_enabled,
+                                                loop_label: loopcd_label,
+                                                sys: sy.clone(),
+                                                typing: is_foc && active_input == InputTarget::ChatDraft,
+                                            },
                                             sc,
                                             Rc::clone(&sh),
                                         );
@@ -1703,9 +959,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         KiwixView(
                                             kw.clone(),
                                             is_foc && active_input == InputTarget::KiwixQuery,
-                                            caret_visible,
                                             hm,
-                                            sc_kw_list,
                                             sc,
                                             Rc::clone(&sh),
                                         );
@@ -1725,17 +979,14 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        FilesView(
+                                        crate::files_ui::FilesView(
                                             fs.clone(),
-                                            ext4_count,
-                                            ntfs_count,
-                                            esp_count,
+                                            disks,
                                             is_foc && active_input == InputTarget::FilesSearch,
-                                            caret_visible,
                                             hm,
-                                            sc,
+                                            rect.w,
                                             sc_fs_prev,
-                                            Rc::clone(&sh),
+                                            UiHandle(Rc::clone(&sh)),
                                         );
                                     },
                                 );
@@ -1759,7 +1010,6 @@ pub fn CranosApp(handle: UiHandle) {
                                             is_foc && active_input == InputTarget::EditorBody,
                                             caret_visible,
                                             hm,
-                                            sc_ed_list,
                                             sc,
                                             Rc::clone(&sh),
                                         );
@@ -1782,7 +1032,6 @@ pub fn CranosApp(handle: UiHandle) {
                                         WebView(
                                             wb.clone(),
                                             is_foc && active_input == InputTarget::WebQuery,
-                                            caret_visible,
                                             hm,
                                             sc,
                                             Rc::clone(&sh),
@@ -1806,14 +1055,17 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        ModelsWindowView(
-                                            sy.clone(),
-                                            md.clone(),
-                                            active_model_idx,
-                                            gpu_ready,
-                                            gs.clone(),
-                                            lp.clone(),
-                                            er.clone(),
+                                        ModelsView(
+                                            ModelsState {
+                                                sys: sy.clone(),
+                                                models: md.clone(),
+                                                active: active_model_idx,
+                                                gpu_ready,
+                                                gpu_status: gs.clone(),
+                                                loading: lp.clone(),
+                                                error: er.clone(),
+                                                scanned: sh.borrow().models_scanned,
+                                            },
                                             sc,
                                             Rc::clone(&sh),
                                         );
@@ -1895,7 +1147,6 @@ pub fn CranosApp(handle: UiHandle) {
                                         TerminalView(
                                             tm.clone(),
                                             is_foc && active_input == InputTarget::TerminalCmd,
-                                            caret_visible,
                                             sc,
                                             Rc::clone(&sh),
                                         );
@@ -1903,8 +1154,6 @@ pub fn CranosApp(handle: UiHandle) {
                                 );
                             }
                             AppId::ComposeApp => {
-                                let (ar, ag, ab) = id.accent_rgb();
-                                let win_accent = Color::from_rgb_u8(ar, ag, ab);
                                 WindowFrame(
                                     id,
                                     rect,
@@ -1914,7 +1163,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        crate::compose_rt::ComposeAppsView(win_accent, rev.get());
+                                        crate::compose_rt::ComposeAppsView(rev.get());
                                     },
                                 );
                             }

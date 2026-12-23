@@ -763,7 +763,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
 
     # 4. Dedicated container mount transitions edited IN PLACE on ONE catalog row (index 4,
     #    container_key `btst/app_ded`): no-mounts -> add alpha:ro -> change to beta:rw -> remove mounts.
-    # 4a. Unmounted launch captures `app:btst/app_ded`.
+    # 4a. Unmounted launch captures `app:btst/app_ded~<its folder home>`.
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_d0 = start_entry(d, 4, saved=True)
@@ -778,7 +778,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=False)
     wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     snaps_d0 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
-    assert "app:btst/app_ded" in snaps_d0, f"expected unmounted app snapshot, got {snaps_d0}"
+    assert any(name.startswith("app:btst/app_ded~") for name in snaps_d0), f"expected unmounted app snapshot, got {snaps_d0}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
     # 4b. Edit index 4 in place to add mount alpha:ro: must skip & drop app:btst/app_ded,
@@ -806,7 +806,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert "Wrong magic value 0x00000000" not in delta_d, f"unexpected unbound virtio-mmio probe:\n{delta_d}"
     snaps_d1 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
-    assert "app:btst/app_ded" not in snaps_d1, f"mounted launch must drop/skip app snap: {snaps_d1}"
+    assert not any(name.startswith("app:btst/app_ded") for name in snaps_d1), f"mounted launch must drop/skip app snap: {snaps_d1}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
     # 4c. Edit index 4 in place to replace alpha:ro with beta:rw: must restore fresh from base:btst.

@@ -92,6 +92,7 @@ def build_test_image(out_img: Path) -> None:
             check=True,
         )
         img.binary(vfs_bin, "vfs_ro")
+        img.binary("/usr/bin/mv")
         img.write("etc/cran-vfs-ro-v1", "1\n")
         img.write("etc/cran-vfs-daemon-v1", "1\n")
 
@@ -121,6 +122,17 @@ def build_test_image(out_img: Path) -> None:
         )
         (tree / "apps/calc_shared2.sh").chmod(0o755)
         shutil.copyfile(tree / "apps/calc.x11", tree / "apps/calc_shared2.x11")
+
+        # Saves a file of another program like an editor: a new file takes the old name.
+        (tree / "apps/calc_replace.sh").write_text(
+            '#!/bin/bash\nset -euo pipefail\n'
+            'cat /host/one/launches.log > /host/one/new\n'
+            'mv /host/one/new /host/one/launches.log\n'
+            'exec /usr/bin/xcalc -geometry 540x580+10+60\n',
+            encoding="utf-8",
+        )
+        (tree / "apps/calc_replace.sh").chmod(0o755)
+        shutil.copyfile(tree / "apps/calc.x11", tree / "apps/calc_replace.x11")
 
         # Multi-worker VFS + block-read churn app to force concurrent HC_VFS_RO across sibling vCPUs
         # while VirtIO-blk root reads run simultaneously.
@@ -249,7 +261,7 @@ def build_data_disk(
     part_img.unlink()
 
 
-def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int = 8192):
+def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int = 8192, volumes=()):
     code, template = ovmf_paths()
     vars_fd = tmp / "vars.fd"
     shutil.copyfile(template, vars_fd)
@@ -278,6 +290,9 @@ def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int =
         "-monitor", "none",
         "-no-reboot",
     ]
+    for i, volume in enumerate(volumes):
+        cmd += ["-drive", f"id=volume{i},if=none,format=raw,file={volume}",
+                "-device", f"nvme,drive=volume{i},serial=PVFSVOL{i}"]
     proc = subprocess.Popen(cmd)
     client = CranosClient("127.0.0.1", port)
     deadline = time.monotonic() + 30.0

@@ -340,7 +340,7 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
     rebuilt[0x68] ^= 1; // new filesystem UUID, identical capacity
     let mut edited = sb;
     edited[0x30] ^= 1; // changed write time, identical UUID
-    for (key, home) in [("base:desktop", 0), ("desktop/editor", 7)] {
+    for (key, home) in [("base:desktop", None), ("desktop/editor", Some(7))] {
         let mut manifest = SnapshotManifest {
             name: key.into(),
             mem_mib: 2048,
@@ -351,7 +351,7 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
             platform: Some(PlatformSnapshot {
                 app_key: key.into(),
                 image: original,
-                home_write_seq: home,
+                home_write_seq: home.unwrap_or(0),
                 ..Default::default()
             }),
         };
@@ -371,7 +371,7 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
                 assert!(!candidate.matches_guest(key, stale, home, 2048, 1));
             }
             assert!(!candidate.matches_guest("other/editor", original, home, 2048, 1));
-            assert!(!candidate.matches_guest(key, original, home + 1, 2048, 1));
+            assert!(!candidate.matches_guest(key, original, Some(home.unwrap_or(0) + 1), 2048, 1));
             assert!(!candidate.matches_guest(key, original, home, 1024, 1));
             assert!(!candidate.matches_guest(key, original, home, 2048, 2));
         }

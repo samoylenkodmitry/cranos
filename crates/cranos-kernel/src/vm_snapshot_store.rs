@@ -634,11 +634,14 @@ pub fn clear_slots() -> usize {
 
 /// Returns whether `app_key` has a persisted slot in `vol0:/cranos/snapshots.img`.
 pub fn has_slot(app_key: &str) -> bool {
+    home_seq(app_key).is_some()
+}
+
+/// Returns what the persisted slot of `app_key` knows about its home.
+pub fn home_seq(app_key: &str) -> Option<u64> {
     let mut guard = STORE.lock();
-    let Some(store) = ensure_store_open(&mut guard) else {
-        return false;
-    };
-    store.index.slots.iter().any(|s| s.app_key == app_key)
+    let slots = &ensure_store_open(&mut guard)?.index.slots;
+    Some(slots.iter().find(|s| s.app_key == app_key)?.home_write_seq)
 }
 
 /// JSON summary of persisted slots in `vol0:/cranos/snapshots.img` for `/vm/snapshots`.

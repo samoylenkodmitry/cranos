@@ -4526,14 +4526,10 @@ impl NetStack {
             let surface_req = parsed
                 .as_ref()
                 .and_then(|v| v.get("surface_id").and_then(|x| x.as_u64()));
-            let triggered = if let Some(sid) = surface_req {
-                (crate::svm_smp::request_app_snapshot_by_surface(sid, exit_after)
-                    || crate::svm::request_single_vcpu_snapshot_by_surface(sid, exit_after))
-                    .then_some(sid)
-            } else {
-                crate::svm_smp::request_active_app_snapshot(exit_after)
-                    .or_else(|| crate::svm::request_active_single_vcpu_snapshot(exit_after))
-            };
+            let triggered = surface_req
+                .or_else(crate::svm_smp::active_app_surface)
+                .or_else(crate::svm::active_single_vcpu_surface)
+                .filter(|sid| crate::home_mark::save(*sid, exit_after));
             let reply = match triggered {
                 Some(sid) => format!(
                     "{{\"ok\":true,\"surface_id\":{},\"exit\":{}}}\n",

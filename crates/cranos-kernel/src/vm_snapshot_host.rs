@@ -30,10 +30,12 @@ use crate::svm::{
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
-use cranos_runtime::system_config;
+use cranos_runtime::linux_app::Entry;
+use cranos_runtime::system_config::container_key;
+use cranos_runtime::vfs_bridge::parse_host_path;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
-    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
+    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, app_slot, cache_name,
     cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
     encode_manifest, memory_of_closed_programs, sha256_chunk, verify_disk_chunk,
 };
@@ -470,18 +472,26 @@ pub fn load_or_get_base_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(&format!("base:{image}"), None, expected_image, 0, mem_mib, vcpus)
+    load_checked(&format!("base:{image}"), None, expected_image, None, mem_mib, vcpus)
+}
+
+/// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
+pub fn saved_home_seq(app_key: &str) -> Option<u64> {
+    let Some(snap) = get_snapshot(&cache_name(app_key)) else {
+        return crate::vm_snapshot_store::home_seq(app_key);
+    };
+    Some(snap.manifest.platform.as_ref().map_or(0, |p| p.home_write_seq))
 }
 
 pub fn load_or_get_app_snapshot_checked(
     app_key: &str,
     program: &str,
     image: SnapshotImage,
-    home_write_seq: u64,
+    home: Option<u64>,
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(app_key, Some(program), image, home_write_seq, mem_mib, vcpus)
+    load_checked(app_key, Some(program), image, home, mem_mib, vcpus)
 }
 
 /// Check the manifest even when the slot index or the RAM cache has the right name.
@@ -489,13 +499,13 @@ fn load_checked(
     slot: &str,
     program: Option<&str>,
     image: SnapshotImage,
-    home_write_seq: u64,
+    home: Option<u64>,
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
     let key = cache_name(slot);
     let accept = |manifest: &SnapshotManifest| {
-        manifest.matches_guest(slot, image, home_write_seq, mem_mib, vcpus)
+        manifest.matches_guest(slot, image, home, mem_mib, vcpus)
     };
     if let Some(snap) = get_snapshot(&key) {
         if accept(&snap.manifest) {
@@ -504,7 +514,7 @@ fn load_checked(
         let _ = delete_snapshot(&key);
     }
     let mut snap = crate::vm_snapshot_store::load_snapshot(
-        slot, image.size, home_write_seq, mem_mib, vcpus, accept,
+        slot, image.size, home.unwrap_or(0), mem_mib, vcpus, accept,
     )
     .or_else(|| {
         let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program?);
@@ -610,7 +620,12 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let entry = catalog.iter().find(|entry| system_config::container_key(entry) == key)?;
+    let slot = |entry: &Entry| {
+        let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok()?.service_path());
+        let home = home.map(|(volume, path)| format!("/{volume}{path}"));
+        app_slot(&container_key(entry), home.as_deref())
+    };
+    let entry = catalog.iter().find(|entry| slot(entry) == key)?;
     Some(entry.label.clone())
 }
 

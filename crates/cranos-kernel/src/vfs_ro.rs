@@ -333,18 +333,19 @@ pub struct StorageVfsForward {
 }
 
 impl StorageVfsForward {
-    /// Submits this request to the single-owner storage RPC broker without blocking BSP.
-    pub fn submit(self) -> Result<(RpcTicket, PendingStorageReply), i16> {
-        let ticket = crate::storage_bridge::submit_vfs2_rpc(
-            &self.vol,
-            self.require_rw,
-            self.op,
-            self.arg0,
-            self.arg1,
-            self.aux0,
-            self.aux1,
-            self.payload,
-        )?;
+    /// Submits this request of the guest `id` to the single-owner storage RPC broker without blocking
+    /// BSP.
+    pub fn submit(self, id: Binding) -> Result<(RpcTicket, PendingStorageReply), i16> {
+        let request = VfsMessage {
+            status: cranos_runtime::home_mark::origin(id) as i16,
+            arg0: self.arg0,
+            arg1: self.arg1,
+            aux0: self.aux0,
+            aux1: self.aux1,
+            payload: self.payload,
+        };
+        let ticket =
+            crate::storage_bridge::submit_message(&self.vol, self.require_rw, self.op, request)?;
         Ok((
             ticket,
             PendingStorageReply {
@@ -355,21 +356,14 @@ impl StorageVfsForward {
     }
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
-    pub fn execute_sync(self) -> VfsReply {
+    pub fn execute_sync(self, id: Binding) -> VfsReply {
         let pending = PendingStorageReply {
             op: self.op,
             kind: self.kind,
         };
-        let res = crate::storage_bridge::execute_vfs2_rpc(
-            &self.vol,
-            self.require_rw,
-            self.op,
-            self.arg0,
-            self.arg1,
-            self.aux0,
-            self.aux1,
-            self.payload,
-        );
+        let res = self
+            .submit(id)
+            .and_then(|(ticket, _)| crate::storage_bridge::wait_for_rpc(ticket));
         pending.finish(res)
     }
 
@@ -626,7 +620,7 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
 pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsReply {
     match prepare_rpc_v2(id, req, max_payload) {
         VfsRpcDispatch::Immediate(reply) => reply,
-        VfsRpcDispatch::StorageService(fwd) => fwd.execute_sync(),
+        VfsRpcDispatch::StorageService(fwd) => fwd.execute_sync(id),
     }
 }
 

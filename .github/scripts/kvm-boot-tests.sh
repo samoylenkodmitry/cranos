@@ -67,6 +67,7 @@ programs() {
   boot frame "${efi[@]}" --app dist/cadence.elf --stalled dist/stalled.elf --store dist/private.elf \
     --capture "$tmp/frames"
   boot input "${efi[@]}" --app dist/input.elf --capture "$tmp/input"
+  boot settings "${efi[@]}" --capture "$tmp/settings"
   boot scheduler "${efi[@]}" --app dist/schedule.elf --stalled dist/stalled.elf --capture "$tmp/scheduling"
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"

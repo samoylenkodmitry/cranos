@@ -14,7 +14,7 @@ use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::shell::*;
 use cranos_shell::appearance::LookPicker;
-use cranos_shell::theme::{self, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
+use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
 use cranos_shell::{FONTS, wallpaper};
 use cranpose::LayerShape;
 use cranpose::prelude::*;
@@ -285,7 +285,7 @@ fn Desktop() {
     });
     place(90.0, 120.0, move || {
         Window("Settings".into(), true, 760.0, 500.0, move || {
-            Sidebar(move || {
+            Sidebar(metric::SIDEBAR_WIDE_W, move || {
                 let rows = [
                     (Symbol::Wifi, p.blue, "Network"), (Symbol::Speaker, p.pink, "Sound"), (Symbol::Display, p.blue, "Displays"),
                     (Symbol::Drive, p.gray, "Storage"), (Symbol::Grid, p.purple, "Applications"), (Symbol::Download, p.teal, "App Installer"),

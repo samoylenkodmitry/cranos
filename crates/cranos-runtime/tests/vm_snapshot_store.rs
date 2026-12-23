@@ -36,7 +36,7 @@ struct Disk {
     flushed: Vec<u8>,
     /// The one command that the drive has now. It ends before the next command, also when nobody waits
     /// for its answer.
-    in_flight: Option<Vec<(u64, Vec<u8>)>>,
+    in_flight: Option<Command>,
     /// This write and all later ones fail.
     failing_write: usize,
     flushes_fail: bool,
@@ -49,6 +49,9 @@ struct Disk {
     claims: usize,
     now: u64,
 }
+
+/// The parts of a write. A flush has none.
+type Command = Option<Vec<(u64, Vec<u8>)>>;
 
 static DISK: Mutex<Disk> = Mutex::new(Disk {
     data: Vec::new(),
@@ -164,46 +167,48 @@ mod nvme {
             self.read(at, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, len) })
         }
         pub fn write(&mut self, at: u64, src: &[u8]) -> Result<()> {
-            self.submit(vec![(at, src.to_vec())])?;
+            self.submit(Some(vec![(at, src.to_vec())]))?;
             disk().end_command();
             Ok(())
         }
         pub fn flush(&mut self) -> Result<()> {
-            self.check()?;
-            let disk = &mut *disk();
-            disk.end_command();
-            if disk.flushes_fail {
-                return Err("the NVMe command failed");
-            }
-            for (at, data) in disk.unflushed.drain(..) {
-                disk.flushed[at as usize..at as usize + data.len()].copy_from_slice(&data);
-            }
+            self.submit(None)?;
+            disk().end_command();
             Ok(())
         }
-        fn submit(&self, parts: Vec<(u64, Vec<u8>)>) -> Result<()> {
+        fn submit(&self, command: super::Command) -> Result<()> {
             self.check()?;
             let mut disk = disk();
             disk.end_command();
-            disk.writes += 1;
-            if disk.writes > disk.failing_write {
+            disk.writes += command.is_some() as usize;
+            if command.is_none() && disk.flushes_fail || disk.writes > disk.failing_write {
                 return Err("the NVMe command failed");
             }
-            disk.in_flight = Some(parts);
+            disk.in_flight = Some(command);
             Ok(())
         }
     }
 
     impl super::Disk {
         pub fn end_command(&mut self) {
-            for (at, data) in self.in_flight.take().into_iter().flatten() {
-                self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
-                self.unflushed.push((at, data));
+            match self.in_flight.take() {
+                None => {}
+                Some(None) => {
+                    self.unflushed.clear();
+                    self.flushed.copy_from_slice(&self.data);
+                }
+                Some(Some(parts)) => {
+                    for (at, data) in parts {
+                        self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
+                        self.unflushed.push((at, data));
+                    }
+                }
             }
         }
     }
 
     /// The first poll gives the command to the drive. The second one takes the answer.
-    pub struct Job(OpenDisk, Option<Vec<(u64, Vec<u8>)>>, Option<Result<Vec<u8>>>);
+    pub struct Job(OpenDisk, super::Command, Option<Result<()>>);
     impl Job {
         pub fn write(disk: OpenDisk, ranges: Vec<(u64, usize)>, mut data: &[u8]) -> Self {
             let mut parts = Vec::new();
@@ -221,19 +226,15 @@ mod nvme {
             self
         }
         pub fn poll(&mut self) -> Option<(OpenDisk, Result<Vec<u8>>)> {
-            if let Some(result) = self.2.take() {
-                let result = result.and_then(|data| self.0.check().map(|_| data));
-                if result.is_ok() {
-                    disk().end_command();
-                }
-                return Some((self.0, result));
-            }
-            let result = match self.1.take() {
-                None => self.0.flush(),
-                Some(parts) => self.0.submit(parts),
+            let Some(submitted) = self.2.take() else {
+                self.2 = Some(self.0.submit(self.1.take()));
+                return None;
             };
-            self.2 = Some(result.map(|_| Vec::new()));
-            None
+            let result = submitted.and_then(|()| self.0.check()).map(|()| Vec::new());
+            if result.is_ok() {
+                disk().end_command();
+            }
+            Some((self.0, result))
         }
     }
 }
@@ -411,6 +412,8 @@ fn power_cut(kept: impl Fn(usize, usize) -> bool) {
     save::abandon();
     vm_snapshot_host::SAVED.lock().unwrap().clear();
     let mut disk = disk();
+    // A write can still reach the disk. A flush without an answer means nothing.
+    disk.in_flight.take_if(|command| command.is_none());
     disk.end_command();
     disk.data = disk.flushed.clone();
     let writes = std::mem::take(&mut disk.unflushed);
@@ -497,7 +500,7 @@ fn a_power_cut_at_any_step_leaves_no_half_copy() {
 
 #[test]
 fn a_disk_fault_at_any_step_leaves_no_half_copy() {
-    for fault in ["write", "flush", "reset"] {
+    for fault in ["write", "flush", "reset", "store opens again"] {
         for step in 0.. {
             let _lock = boot();
             full_store();
@@ -508,12 +511,16 @@ fn a_disk_fault_at_any_step_leaves_no_half_copy() {
                 match fault {
                     "write" => disk.failing_write = disk.writes,
                     "flush" => disk.flushes_fail = true,
-                    _ => {
+                    "reset" => {
                         // The drive forgets its command.
                         disk.in_flight = None;
                         disk.resets += 1;
                     }
+                    _ => {}
                 }
+            }
+            if fault == "store opens again" {
+                reset_probe();
             }
             // A restart must wait for this copy until its last flush.
             while pass() {
@@ -524,6 +531,10 @@ fn a_disk_fault_at_any_step_leaves_no_half_copy() {
             check_entries(&format!("{fault} fails at step {step}"));
             if saved == Some(true) {
                 assert_eq!(load("new"), Some(3));
+            }
+            if step == 5 {
+                // The index can be another one now, so the place of the copy is unknown.
+                assert_eq!(saved, Some(false), "{fault}");
             }
             save("new", 3).unwrap();
             assert_eq!(load("new"), Some(3));

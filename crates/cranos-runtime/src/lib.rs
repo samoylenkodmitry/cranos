@@ -76,6 +76,7 @@ pub mod process;
 pub mod render;
 pub mod saved_apps;
 pub mod scheduler;
+pub mod serial_fifo;
 pub mod service;
 pub mod source_store;
 pub mod storage_rpc;

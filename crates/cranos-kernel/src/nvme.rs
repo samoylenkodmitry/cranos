@@ -19,7 +19,9 @@ mod io;
 mod job;
 mod queue;
 use controller::NvmeController;
-use cranos_runtime::nvme_recovery::{Controller, Event, FATAL, READY};
+use cranos_runtime::nvme_recovery::{
+    BootPollState, Controller, Event, poll_boot_controllers, shutdown_controllers_concurrent,
+};
 pub use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
 pub use job::Job;
 use queue::{NvmeCmd, NvmeQueue};
@@ -59,28 +61,21 @@ fn log((bus, dev, func): (u8, u8, u8), event: Event) {
     }
 }
 
-/// Sends NVMe normal shutdown notification (`CC.SHN = 0b01`) to every active controller,
-/// waits bounded for `CSTS.SHST == 0b10`, and disables PCI bus-master DMA before reboot.
+/// Sends NVMe normal shutdown notification (`CC.SHN = 0b01`) to every active controller
+/// simultaneously without heap allocation (safe on fault/reboot paths), waits bounded for
+/// all to report `CSTS.SHST == 0b10`, and disables PCI bus-master DMA before reboot.
 pub fn shutdown() {
     unsafe {
         let ctrls = &*(&raw const NVME_CTRLS);
-        for c in ctrls {
-            let cc_addr = c.bar0 + 0x14;
-            let csts_addr = c.bar0 + 0x1C;
-            let cc = rd32(cc_addr);
-            // A removed disk reads as all ones.
-            if (cc & 1) != 0 && cc != u32::MAX {
-                wr32(cc_addr, (cc & !(3 << 14)) | (1 << 14));
-                let dl = cpu::now_nanos().saturating_add(250_000_000);
-                while cpu::now_nanos() < dl {
-                    if ((rd32(csts_addr) >> 2) & 3) == 2 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-            }
-            pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2);
-        }
+        shutdown_controllers_concurrent(
+            ctrls,
+            |c| rd32(c.bar0 + 0x14),
+            |c, val| wr32(c.bar0 + 0x14, val),
+            |c| rd32(c.bar0 + 0x1C),
+            |c| pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2),
+            cpu::now_nanos,
+            250_000_000,
+        );
     }
 }
 
@@ -107,7 +102,15 @@ fn wr64(addr: u64, val: u64) {
     wr32(addr + 4, (val >> 32) as u32);
 }
 
-fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
+struct PendingController {
+    pci_loc: (u8, u8, u8),
+    bar: u64,
+    db_stride: u64,
+    to_ms: u64,
+    ctrl: Option<NvmeController>,
+}
+
+fn prepare_nvme_disable(pci: &Device, pml4_phys: u64) -> Option<(PendingController, BootPollState)> {
     if pci.bar0_is_io || pci.bar0 == 0 {
         return None;
     }
@@ -127,25 +130,25 @@ fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
     let db_stride = (4usize << dstrd) as u64;
     let to_ms = (((cap >> 24) & 0xFF) as u64).max(2) * 500;
 
-    // 1. Disable controller (CC.EN = 0) and wait for CSTS.RDY = 0
+    // 1. Disable controller (CC.EN = 0) so all controllers reset concurrently.
     let cc = rd32(bar + 0x14);
     if (cc & 1) != 0 {
         wr32(bar + 0x14, cc & !1);
     }
-    let deadline = cpu::now_nanos() + to_ms * 1_000_000;
-    while (rd32(bar + 0x1C) & 1) != 0 {
-        if cpu::now_nanos() >= deadline {
-            kprintln!(
-                "[nvme] {:02x}:{:02x}.{} disable timeout",
-                pci.bus,
-                pci.dev,
-                pci.func
-            );
-            return None;
-        }
-        cpu::busy_wait_us(500);
-    }
+    let deadline = cpu::now_nanos().saturating_add(to_ms.saturating_mul(1_000_000));
+    Some((
+        PendingController {
+            pci_loc: (pci.bus, pci.dev, pci.func),
+            bar,
+            db_stride,
+            to_ms,
+            ctrl: None,
+        },
+        BootPollState::Disabling { deadline },
+    ))
+}
 
+fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
     // 2. Allocate Admin + I/O queues and DMA buffers
     let asq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let acq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
@@ -154,6 +157,8 @@ fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
     let id_buf = mem::alloc_dma_zeroed(4096, 4096)?;
     let prp_list_phys = mem::alloc_dma_zeroed(4096, 4096)?;
 
+    let bar = pending.bar;
+    let db_stride = pending.db_stride;
     let admin_q = NvmeQueue::new(asq_phys, acq_phys, bar + 0x1000, bar + 0x1000 + db_stride);
     let io_q = NvmeQueue::new(
         iosq_phys,
@@ -161,40 +166,26 @@ fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
         bar + 0x1000 + 2 * db_stride,
         bar + 0x1000 + 3 * db_stride,
     );
-    let pci_loc = (pci.bus, pci.dev, pci.func);
-    let mut ctrl = NvmeController::new(pci_loc, bar, to_ms, admin_q, io_q, id_buf, prp_list_phys);
+    let mut ctrl = NvmeController::new(
+        pending.pci_loc,
+        bar,
+        pending.to_ms,
+        admin_q,
+        io_q,
+        id_buf,
+        prp_list_phys,
+    );
 
-    // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4)
+    // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4).
+    // Measure the enable deadline after `ctrl.enable()` so allocations never eat the device timeout.
     ctrl.enable();
+    let deadline = cpu::now_nanos().saturating_add(pending.to_ms.saturating_mul(1_000_000));
+    pending.ctrl = Some(ctrl);
+    Some(deadline)
+}
 
-    let deadline = cpu::now_nanos() + to_ms * 1_000_000;
-    loop {
-        let csts = rd32(bar + 0x1C);
-        if (csts & FATAL) != 0 {
-            kprintln!(
-                "[nvme] {:02x}:{:02x}.{} fatal status CSTS={:#x}",
-                pci.bus,
-                pci.dev,
-                pci.func,
-                csts
-            );
-            return None;
-        }
-        if (csts & READY) != 0 {
-            break;
-        }
-        if cpu::now_nanos() >= deadline {
-            kprintln!(
-                "[nvme] {:02x}:{:02x}.{} ready timeout",
-                pci.bus,
-                pci.dev,
-                pci.func
-            );
-            return None;
-        }
-        cpu::busy_wait_us(500);
-    }
-
+fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
+    let (bus, dev, func) = ctrl.pci_loc;
     // 4. Identify Controller
     let identify = ctrl.setup_command(controller::IDENTIFY);
     ctrl.admin_q.submit_and_wait(identify, 3_000).ok()?;
@@ -226,6 +217,7 @@ fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
     }
 
     // 6. Identify active Namespaces (1..=nn)
+    let id_buf = ctrl.admin_buf_phys;
     for nsid in 1..=nn {
         ctrl.admin_q.prepare().ok()?;
         unsafe { core::ptr::write_bytes(id_buf as *mut u8, 0, 4096) };
@@ -239,9 +231,9 @@ fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
         let size_gib = (nsze as u128 * sector_size as u128) / (1024 * 1024 * 1024);
         kprintln!(
             "[nvme] {:02x}:{:02x}.{} '{}' NS{} ({} GiB, {}B sectors, max_xfer={}KiB)",
-            pci.bus,
-            pci.dev,
-            pci.func,
+            bus,
+            dev,
+            func,
             ctrl.model,
             nsid,
             size_gib,
@@ -254,25 +246,59 @@ fn init_one_nvme(pci: &Device, pml4_phys: u64) -> Option<NvmeController> {
     (!ctrl.namespaces.is_empty()).then_some(ctrl)
 }
 
-/// Initializes every PCIe NVMe SSD controller in the boot inventory.
+/// Initializes every PCIe NVMe SSD controller in the boot inventory, overlapping
+/// controller disable/enable waits across multiple SSDs while preserving PCI scan order.
 /// Returns the number of active NVMe disk namespaces discovered.
 pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
+    let mut pending = Vec::new();
+    for dev in all_pci {
+        if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02
+            && let Some(item) = prepare_nvme_disable(dev, pml4_phys)
+        {
+            pending.push(item);
+        }
+    }
+
+    // Drive every controller concurrently through Disabling -> Enabling -> Ready so a
+    // slow or failing controller never delays another controller's reset or enablement.
+    poll_boot_controllers(
+        &mut pending,
+        |p| rd32(p.bar + 0x1C),
+        allocate_and_enable_nvme,
+        cpu::now_nanos,
+        cpu::busy_wait_us,
+    );
+
     let mut ctrls = Vec::new();
     let mut disks = Vec::new();
-
-    for dev in all_pci {
-        if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02 {
-            if let Some(ctrl) = init_one_nvme(dev, pml4_phys) {
-                for &(nsid, sector_size, total_sectors) in &ctrl.namespaces {
-                    disks.push(NvmeNamespace {
-                        ctrl_idx: ctrls.len(),
-                        nsid,
-                        sector_size,
-                        total_sectors,
-                    });
+    for (p, state) in pending {
+        let (bus, dev, func) = p.pci_loc;
+        match state {
+            BootPollState::Ready => {
+                if let Some(ctrl) = p.ctrl.and_then(finish_nvme_setup) {
+                    for &(nsid, sector_size, total_sectors) in &ctrl.namespaces {
+                        disks.push(NvmeNamespace {
+                            ctrl_idx: ctrls.len(),
+                            nsid,
+                            sector_size,
+                            total_sectors,
+                        });
+                    }
+                    ctrls.push(ctrl);
                 }
-                ctrls.push(ctrl);
             }
+            BootPollState::DisableTimeout => {
+                kprintln!("[nvme] {:02x}:{:02x}.{} disable timeout", bus, dev, func);
+            }
+            BootPollState::ReadyTimeout => {
+                kprintln!("[nvme] {:02x}:{:02x}.{} ready timeout", bus, dev, func);
+            }
+            BootPollState::Fatal(csts) => {
+                kprintln!("[nvme] {:02x}:{:02x}.{} fatal status CSTS={:#x}", bus, dev, func, csts);
+            }
+            BootPollState::EnableAllocFailed
+            | BootPollState::Disabling { .. }
+            | BootPollState::Enabling { .. } => {}
         }
     }
 

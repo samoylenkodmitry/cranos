@@ -126,6 +126,26 @@ def exercise(port, capture):
     wait(lambda: folders() == place, "back does not leave the memory disk")
     print("PASS Places, menu and history work together", flush=True)
 
+    # The tiled layout puts the windows side by side. The floating layout puts them back.
+    def span(title):
+        found = [c for c in d.controls() if c["window"].startswith(title)]
+        return min(c["x"] for c in found), max(c["x"] + c["w"] for c in found)
+
+    def apart():
+        files, chat = span("Files"), span("AI Chat")
+        return files[1] <= chat[0] or chat[1] <= files[0]
+
+    d.post("/desktop", dict(action="open", app="chat"))
+    wait(lambda: any(c["window"].startswith("AI Chat") for c in d.controls()), "no chat window")
+    before = span("Files"), span("AI Chat")
+    assert not apart(), before
+    d.post("/desktop", dict(action="tile"))
+    wait(apart, "the windows still overlap")
+    d.screen("files-tiled")
+    d.post("/desktop", dict(action="float"))
+    wait(lambda: (span("Files"), span("AI Chat")) == before, "the windows do not return")
+    print("PASS The layout moves the windows", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

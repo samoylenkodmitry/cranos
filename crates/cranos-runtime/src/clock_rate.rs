@@ -9,8 +9,8 @@ const TIMER_HZ: u64 = 3_579_545;
 const WRAP: u64 = 1 << 24;
 /// The readings may add this error at most. The quartz of the timer adds up to about 50 ppm.
 const ERROR_PPM: u64 = 20;
-/// A longer time makes the number of the wraps unclear.
-const LIMIT_S: u64 = 30;
+/// The first guest cannot wait longer for a better result. The first rate can be far worse than this.
+const LAST_ERROR_PPM: u64 = 1_000;
 /// Two boots of one computer measure the same rate within this limit.
 const SAME_PPM: u64 = 100;
 
@@ -68,12 +68,14 @@ pub enum Rate {
     Unusable(u64),
 }
 
-/// Computes the rate from two readings. `first_hz` has an error below 5 %.
-pub fn measure(first_hz: u64, start: Reading, end: Reading) -> Rate {
+/// Computes the rate from two readings, less than a minute apart. `first_hz` has an error below 5 %.
+/// The `last` call never returns [`Rate::Early`].
+pub fn measure(first_hz: u64, start: Reading, end: Reading, last: bool) -> Rate {
     let cycles = end.middle().saturating_sub(start.middle());
     let error = (start.width() + end.width()) / 2 + 2 * first_hz / TIMER_HZ;
-    if cycles / 1_000_000 * ERROR_PPM < error {
-        return if cycles / first_hz.max(1) < LIMIT_S { Rate::Early } else { Rate::Unusable(0) };
+    let allowed = cycles / 1_000_000 * if last { LAST_ERROR_PPM } else { ERROR_PPM };
+    if allowed < error {
+        return if last { Rate::Unusable(0) } else { Rate::Early };
     }
     let cycles = cycles as u128;
     let expected = (cycles * TIMER_HZ as u128 / first_hz.max(1) as u128) as u64;

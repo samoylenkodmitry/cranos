@@ -283,8 +283,8 @@ static RATE: SpinMutex<Measurement> =
     SpinMutex::new(Measurement { source: "", port: None, start: None, next_ns: 0, result: "waits" });
 /// The first readings can already be good enough after this time.
 const RATE_STEP_NS: u64 = 50_000_000;
-/// A guest starts with the first rate after this time.
-const RATE_WAIT_NS: u64 = 2_000_000_000;
+/// The measurement ends at this time. A guest waits for its end, so all guests of a boot know one rate.
+const RATE_END_NS: u64 = 2_000_000_000;
 
 struct ClockLine {
     tsc: AtomicU64,
@@ -549,7 +549,7 @@ pub fn poll_rate() {
     }
     rate.next_ns = now + RATE_STEP_NS;
     let first = tsc_hz();
-    match clock_rate::measure(first, start, read_timer(port)) {
+    match clock_rate::measure(first, start, read_timer(port), now > RATE_END_NS) {
         Rate::Early => return,
         Rate::Found(hz) => {
             CLOCK[1].set(clock().with_rate(unsafe { _rdtsc() }, hz));
@@ -577,7 +577,7 @@ pub fn poll_rate() {
 
 /// Waits until the rate is final. A guest keeps the rate of its start.
 pub async fn final_rate() {
-    while RATE.lock().start.is_some() && now_nanos() < RATE_WAIT_NS {
+    while RATE.lock().start.is_some() {
         poll_rate();
         cranos_runtime::checkpoint().await;
     }

@@ -10,7 +10,7 @@ fn reading(ns: u64, offset: u32, width: u64) -> Reading {
 }
 
 fn rate(first_hz: u64, ns: u64, offset: u32, width: u64) -> Rate {
-    measure(first_hz, reading(0, offset, width), reading(ns, offset, width))
+    measure(first_hz, reading(0, offset, width), reading(ns, offset, width), false)
 }
 
 fn assert_close(rate: Rate) {
@@ -42,14 +42,18 @@ fn slow_readings_need_more_time() {
     assert_eq!(rate(3_500_000_000, 10_000_000, 0, 3_000), Rate::Early);
     assert_eq!(rate(3_500_000_000, 1_000_000_000, 0, 200_000), Rate::Early);
     assert_close(rate(3_500_000_000, 4_000_000_000, 0, 200_000));
-    // The host interrupts every reading. This ends.
-    assert_eq!(rate(3_500_000_000, 31_000_000_000, 0, 100_000_000), Rate::Unusable(0));
+    // The first guest waits. A result with a larger error is still better than the first rate.
+    let last = |width| measure(3_500_000_000, reading(0, 0, width), reading(2_000_000_000, 0, width), true);
+    let Rate::Found(hz) = last(1_000_000) else { panic!() };
+    assert!(hz.abs_diff(TRUE_HZ) * 1_000_000 < TRUE_HZ * 200, "{hz}");
+    assert_eq!(last(100_000_000), Rate::Unusable(0));
 }
 
 #[test]
 fn an_impossible_rate_keeps_the_first_one() {
     let still = Reading { timer: 7, ..reading(1_000_000_000, 0, 3_000) };
-    assert_eq!(measure(3_500_000_000, Reading { timer: 7, ..reading(0, 0, 3_000) }, still), Rate::Unusable(0));
+    let start = Reading { timer: 7, ..reading(0, 0, 3_000) };
+    assert_eq!(measure(3_500_000_000, start, still, false), Rate::Unusable(0));
     assert_eq!(rate(3_200_000_000, 1_000_000_000, 0, 3_000), Rate::Unusable(TRUE_HZ));
 }
 

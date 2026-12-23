@@ -23,10 +23,15 @@ from test_task_boot import probe
 from test_uefi_vm_boot import build_ext4_with_files
 
 STORE_MIB = 1024
+# The answer of the program goes through a file. The wrong rate should be at least 3 % off.
+LIMIT = 0.015
 
 
 def error(read, seconds):
-    """Return the error of a clock as a share. `read` returns the milliseconds of this clock."""
+    """Return the error of a clock as a share and the doubt of this measurement.
+
+    `read` returns the milliseconds of the clock. The answer belongs to any time of the call.
+    """
 
     def sample():
         # The shortest one of some calls has the best time.
@@ -39,10 +44,10 @@ def error(read, seconds):
                 best = (took, began + took / 2, value)
         return best
 
-    _, began, first = sample()
+    took, began, first = sample()
     time.sleep(seconds)
-    _, ended, last = sample()
-    return (last - first) / 1000 / (ended - began) - 1
+    took_last, ended, last = sample()
+    return (last - first) / 1000 / (ended - began) - 1, (took + took_last) / 2 / (ended - began)
 
 
 def program_ms(session, program):
@@ -57,8 +62,8 @@ def program_ms(session, program):
 
 
 def check_program(session, program, limit):
-    share = error(lambda: program_ms(session, program), 20)
-    print(f"  the clock of the program has an error of {share * 100:+.2f} %", flush=True)
+    share, doubt = error(lambda: program_ms(session, program), 30)
+    print(f"  the clock of the program has an error of {share * 100:+.2f} % (doubt {doubt * 100:.2f} %)", flush=True)
     assert abs(share) < limit, f"the clock of the program is wrong by {share * 100:+.2f} %"
 
 
@@ -66,16 +71,18 @@ def check_desktop(session, limit):
     clock = session.desktop.get("/health").get("clock")
     if clock is None:
         return print("  this image does not show its clock", flush=True)
-    share = error(lambda: session.desktop.get("/health")["clock"]["now_ns"] / 1e6, 20)
-    print(f"  {clock}\n  the clock of CranOS has an error of {share * 1e6:+.0f} ppm", flush=True)
-    assert abs(share) < limit, f"the clock of CranOS is wrong by {share * 1e6:+.0f} ppm"
+    share, doubt = error(lambda: session.desktop.get("/health")["clock"]["now_ns"] / 1e6, 60)
+    print(f"  {clock}\n  the clock of CranOS has an error of {share * 1e6:+.0f} ppm (doubt {doubt * 1e6:.0f} ppm)",
+          flush=True)
+    assert doubt < 0.0005, "the answers take too long for this test"
+    assert abs(share) < limit + doubt, f"the clock of CranOS is wrong by {share * 1e6:+.0f} ppm"
     return clock
 
 
 def first_boot(session, wrong):
     check_desktop(session, 1 if wrong else 0.0002)
     surface, report = session.start("first")
-    check_program(session, "first", 1 if wrong else 0.005)
+    check_program(session, "first", 1 if wrong else LIMIT)
     return close(session, surface)
 
 
@@ -91,11 +98,11 @@ def second_boot(session, before):
     for name in ("after the boot", "after one more close"):
         surface, report = session.start("first")
         same(report, before)
-        check_program(session, "first", 0.005)
+        check_program(session, "first", LIMIT)
         print(f"PASS the program goes on {name} and has the right time", flush=True)
         before = close(session, surface)
     session.start("second")
-    check_program(session, "second", 0.005)
+    check_program(session, "second", LIMIT)
     print("PASS a new program has the right time", flush=True)
 
 

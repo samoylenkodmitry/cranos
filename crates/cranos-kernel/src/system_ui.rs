@@ -24,6 +24,7 @@ use cranos_runtime::guest_keyboard::GuestLayouts;
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::intent::MediaType;
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
+use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
@@ -388,6 +389,24 @@ fn lock_page(shared: &Shared) {
             rows.row("Lock the screen", keys, move || {
                 button(&sh2, "lock:now", "Lock Now", ButtonKind::Normal, UiAction::LockScreen);
             });
+        }
+    });
+    let sh = Rc::clone(shared);
+    Group(move || {
+        let rows = Rows::default();
+        let idle = crate::system_config::idle();
+        let set = |idle| UiAction::UpdateConfig(ConfigChange::SetIdle(idle));
+        let sh2 = Rc::clone(&sh);
+        rows.row("Turn the display off", "Music and films keep it on.", move || {
+            let choices = IdleConfig::MINUTES.into_iter().map(|display_minutes| {
+                let name = display_minutes.map_or_else(|| "Never".into(), |minutes| format!("After {minutes} minutes"));
+                choice(name, idle.display_minutes == display_minutes, act(&sh2, set(IdleConfig { display_minutes, ..idle })))
+            });
+            PopUp(&sh2, "idle:display", "Turn the display off", choices.collect());
+        });
+        if locks && idle.display_minutes.is_some() {
+            let next = act(&sh, set(IdleConfig { lock: !idle.lock, ..idle }));
+            rows.switch("idle:lock", "Lock when the display turns off", "", idle.lock, next);
         }
     });
     let ink = palette().label_secondary;

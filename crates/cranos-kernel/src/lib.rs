@@ -167,6 +167,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
 use cranos_runtime::acpi_events::Event;
+use cranos_runtime::idle::Idle;
 use cranos_runtime::session_end::{Goal, Origin};
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
@@ -416,15 +417,16 @@ fn render_cranpose_frame(
     painted
 }
 
-/// Opens or closes the lock screen over the desktop. Returns `true` after a change.
+/// Opens or closes the lock screen or the black picture over the desktop. Returns `true` after a change.
 fn sync_cover(
     cover: &mut Option<lock_screen::Cover>,
     ui: &mut CranposeHost,
     fb: &fb::Framebuffer,
     ui_scale: f32,
     fonts: &[&'static [u8]],
+    dark: bool,
 ) -> bool {
-    let shown = lock_screen::is_shown();
+    let shown = dark || lock_screen::is_shown();
     if shown == cover.is_some() {
         return false;
     }
@@ -435,7 +437,7 @@ fn sync_cover(
         }
         while input::pop().is_some() {}
     }
-    *cover = shown.then(|| lock_screen::Cover::new((fb.width, fb.height), ui_scale, fonts));
+    *cover = shown.then(|| lock_screen::Cover::new((fb.width, fb.height), ui_scale, fonts, dark));
     ui.set_hidden(shown);
     true
 }
@@ -2469,7 +2471,8 @@ fn kernel_main(
 
     trace.mark("ui_tests");
     let mut cover = None;
-    sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts);
+    let (mut idle, mut dark) = (Idle::new(), false);
+    sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, idle.is_dark());
     repaint_full_cranpose(cover.as_mut().map_or(&mut ui, lock_screen::Cover::host), &mut hw_fb, cursor_moved);
     trace.mark("frame");
     if power::snapshot().is_hypervisor {
@@ -4308,6 +4311,11 @@ fn kernel_main(
                 first_action = Some(cranos_boot_info::timing::stamp());
             }
             watchdog_activity_ns = cpu::now_nanos();
+            // The first key or click only turns the display on.
+            let presses = matches!(ev, InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. });
+            if idle.used(cpu::now_nanos()) && presses {
+                continue;
+            }
             if let Some(cover) = &mut cover {
                 if cover.takes(ev) {
                     input_triggered_render = true;
@@ -6959,7 +6967,11 @@ fn kernel_main(
                 force_render = true;
             }
         }
-        match buttons::poll(cpu::now_nanos()) {
+        let button = buttons::poll(cpu::now_nanos());
+        if button.is_some() {
+            idle.used(cpu::now_nanos());
+        }
+        match button {
             Some(Event::Brighter) => brightness_key = Some(true),
             Some(Event::Darker) => brightness_key = Some(false),
             Some(Event::PowerButton) if !lock_screen::is_shown() => {
@@ -6968,7 +6980,7 @@ fn kernel_main(
             Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
         }
         let looks_at_brightness = shared.borrow().desktop.power_menu_open || brightness_key.is_some();
-        let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness);
+        let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness, dark);
         // The first press waits until the GPU has told its brightness.
         if let Some(percent) = brightness_key.and_then(brightness::step) {
             brightness_key = None;
@@ -6999,7 +7011,16 @@ fn kernel_main(
         }
 
         let checks_password = lock_screen::work();
-        need_full_repaint |= sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts);
+        let when = system_config::idle();
+        // A person with a headset does not use the keyboard.
+        if idle.poll(cpu::now_nanos(), when, hda::is_playing() || vr_host::is_busy()) && when.lock {
+            lock_screen::lock();
+        }
+        if core::mem::replace(&mut dark, idle.is_dark()) != dark {
+            kprintln!("[idle] display {}", if dark { "off" } else { "on" });
+            fb::set_dark(dark);
+        }
+        need_full_repaint |= sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark);
         #[cfg(feature = "desktop-demo")]
         let active_demo = demo_ui.is_some();
         #[cfg(not(feature = "desktop-demo"))]
@@ -7097,7 +7118,7 @@ fn kernel_main(
         #[cfg(feature = "desktop-demo")]
         demo_host::poll_audio();
         if let Some(cover) = &mut cover {
-            cover.poll();
+            cover.poll(dark);
             if need_full_repaint {
                 repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
             } else {

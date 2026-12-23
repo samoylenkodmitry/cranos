@@ -14,6 +14,7 @@ use crate::hotkeys::{
     HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
 };
 use crate::keyboard::Layout;
+use crate::idle::IdleConfig;
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
@@ -329,6 +330,7 @@ pub struct SystemConfig {
     /// Keyboard layouts that the person chose. An empty list follows the Linux system on the disk.
     pub keyboard_layouts: Vec<Layout>,
     pub keyboard_switch: KeyboardSwitch,
+    pub idle: IdleConfig,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
@@ -621,6 +623,11 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
     }
 
+    pub fn set_idle(&mut self, idle: IdleConfig) {
+        self.idle = idle;
+        self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
+    }
+
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
@@ -766,6 +773,12 @@ impl SystemConfig {
             KeyboardSwitch::Keys(binding) => {
                 body.push_str(&format!("keyboard.switch={}\n", binding.encode_value()?));
             }
+        }
+        if let Some(minutes) = self.idle.display_minutes {
+            body.push_str(&format!("idle.display_min={minutes}\n"));
+        }
+        if !self.idle.lock {
+            body.push_str("idle.lock=off\n");
         }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -945,6 +958,14 @@ impl SystemConfig {
                     Ok(binding) if binding.action == HotkeyAction::SwitchKeyboard => {
                         cfg.keyboard_switch = KeyboardSwitch::Keys(binding);
                     }
+                    _ => cfg.unknown.push(String::from(raw_line)),
+                },
+                "idle.display_min" => match value.parse() {
+                    Ok(minutes @ 1..) => cfg.idle.display_minutes = Some(minutes),
+                    _ => cfg.unknown.push(String::from(raw_line)),
+                },
+                "idle.lock" => match value {
+                    "on" | "off" => cfg.idle.lock = value == "on",
                     _ => cfg.unknown.push(String::from(raw_line)),
                 },
                 "audio.volume_pct" => {

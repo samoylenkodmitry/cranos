@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set a password on the lock screen, lock the desktop and start the computer again.
+"""Set a password on the lock screen, lock the desktop, start the computer again and leave it unused.
 
 QEMU presses the keys, because the lock screen takes no key from the network. No program needs KVM
 here."""
@@ -31,6 +31,10 @@ def key_file(password, rounds=1000):
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
     body = b"CRNLOCK1" + struct.pack("<I", rounds) + salt + digest
     return body + struct.pack("<I", zlib.crc32(body))
+
+
+def settings(text):
+    return b"CRNCFG01" + struct.pack("<I", zlib.crc32(text.encode())) + text.encode()
 
 
 class Person(Desktop):
@@ -189,6 +193,29 @@ def damaged(d):
     print("PASS a damaged password file keeps the computer locked and names the way out", flush=True)
 
 
+def unused(d):
+    """The display turns off after one minute without a key. The desktop locks then."""
+    d.type(PASSWORD + "\n")
+    d.opened()
+    began = time.monotonic()
+    while not d.controls(tag="display:off"):
+        assert time.monotonic() - began < 240, "the display stays on"
+        time.sleep(1)
+    took = time.monotonic() - began
+    assert took > 50, took
+    time.sleep(1)
+    picture = d.client.get("/screen.bmp?scale=1", timeout=45)[0]
+    start = struct.unpack_from("<I", picture, 10)[0]
+    assert not any(picture[start:]), "the display is not black"
+    # The person does not see the screen, so the first key goes nowhere.
+    d.type("x")
+    d.control(tag="lock:password")
+    assert not any("•" in c["label"] for c in d.controls()), d.controls()
+    d.type(PASSWORD + "\n")
+    d.opened()
+    print(f"PASS the display turned off after {took:.0f} s and the desktop locked", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", type=Path, required=True)
@@ -230,6 +257,8 @@ def main():
         boot(tmp, image_with(tmp, "copy", token, ("EFI/cranos/LOCK.KEY", bytes(broken)),
                              ("EFI/cranos/LOCK.BAK", good)), token, lambda d: (d.type(PASSWORD + "\n"), d.opened()))
         print("PASS the copy opens a computer with a damaged password file", flush=True)
+        boot(tmp, image_with(tmp, "unused", token, ("EFI/cranos/LOCK.KEY", good),
+                             ("CRANCFG.DAT", settings("idle.display_min=1\n"))), token, unused)
         boot(tmp, image_with(tmp, "broken", token, ("EFI/cranos/LOCK.KEY", bytes(broken))), token, damaged)
 
 

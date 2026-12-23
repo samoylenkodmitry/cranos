@@ -133,6 +133,8 @@ pub fn work() -> bool {
 /// What the picture shows. A change of it draws a new picture.
 #[derive(Clone, Default, PartialEq)]
 struct Picture {
+    /// The display is off. Nothing else shows.
+    dark: bool,
     screen: View,
     time: String,
     date: String,
@@ -153,8 +155,12 @@ fn clock() -> (String, String) {
     local_time::now().map_or_else(Default::default, |now| (system_config::time().clock.time(&now), now.long_date()))
 }
 
-fn picture((time, date): (String, String)) -> Picture {
+fn picture((time, date): (String, String), dark: bool) -> Picture {
+    if dark {
+        return Picture { dark, ..Picture::default() };
+    }
     Picture {
+        dark,
         screen: SCREEN.lock().view(cpu::now_nanos()),
         time,
         date,
@@ -181,7 +187,7 @@ struct State {
     changes: RefCell<Option<MutableState<u64>>>,
 }
 
-/// The user interface of the lock screen.
+/// The user interface of the lock screen, or the black picture while nobody uses the computer.
 pub struct Cover {
     host: CranposeHost,
     state: Rc<State>,
@@ -190,9 +196,9 @@ pub struct Cover {
 }
 
 impl Cover {
-    pub fn new((width, height): (u32, u32), scale: f32, fonts: &[&'static [u8]]) -> Self {
+    pub fn new((width, height): (u32, u32), scale: f32, fonts: &[&'static [u8]], dark: bool) -> Self {
         let state = Rc::new(State {
-            picture: RefCell::new(picture(clock())),
+            picture: RefCell::new(picture(clock(), dark)),
             clicks: RefCell::default(),
             changes: RefCell::default(),
         });
@@ -227,7 +233,7 @@ impl Cover {
     }
 
     /// Does the clicks and takes the new state into the picture.
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self, dark: bool) {
         for click in self.state.clicks.take() {
             match click {
                 Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
@@ -248,7 +254,7 @@ impl Cover {
             let old = self.state.picture.borrow();
             (old.time.clone(), old.date.clone())
         };
-        let picture = picture(time);
+        let picture = picture(time, dark);
         if *self.state.picture.borrow() != picture {
             self.state.picture.replace(picture);
             if let Some(changes) = &*self.state.changes.borrow() {
@@ -274,6 +280,10 @@ fn LockApp(state: &Rc<State>, (width, height): (f32, f32)) {
     Box(Modifier::empty().fill_max_size(), BoxSpec::default(), move || {
         shell_ui::Wallpaper(width, height);
         let (shown, state) = (shown.clone(), Rc::clone(&state));
+        if shown.dark {
+            Box(Modifier::empty().fill_max_size().background(Color::BLACK).test_tag("display:off"), BoxSpec::default(), || {});
+            return;
+        }
         Column(
             Modifier::empty().fill_max_size().background(SHADE).padding(space::XL),
             ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),

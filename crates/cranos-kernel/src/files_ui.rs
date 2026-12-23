@@ -14,10 +14,11 @@ use cranos_shell::icons::{FileKind, Symbol};
 use cranos_shell::menu::{Command, MenuItem};
 use cranpose::prelude::*;
 
-use crate::desktop::{AppId, ChoiceMenu, InputTarget};
+use crate::desktop::{AppId, InputTarget};
 use crate::ext4::FsDirEntry;
 use crate::search_index::IndexHit;
 use crate::ui::{UiAction, UiHandle, UiShared};
+use crate::ui_kit;
 
 /// Two clicks on one row within this time open it.
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
@@ -282,29 +283,17 @@ fn last_name(path: &str) -> &str {
 
 /// Callback that changes the state of the window.
 fn edit(shared: &UiHandle, change: impl Fn(&mut UiShared) + 'static) -> Action {
-    let shared = shared.clone();
-    Action::new(move || {
-        let mut s = shared.0.borrow_mut();
-        change(&mut s);
-        s.notify();
-    })
+    Action::new(ui_kit::edit(&shared.0, change))
 }
 
 fn act(shared: &UiHandle, action: UiAction) -> Action {
-    edit(shared, move |s| s.actions.push(action.clone()))
+    Action::new(ui_kit::act(&shared.0, action))
 }
 
 /// Opens a menu at the pointer.
 fn open_menu(shared: &UiHandle, items: impl Fn(&UiHandle) -> Vec<MenuItem> + 'static) -> Action {
     let shared = shared.clone();
-    Action::new(move || {
-        let at = crate::fb::cursor_snapshot();
-        let items = items(&shared);
-        let mut s = shared.0.borrow_mut();
-        s.desktop.close_popovers();
-        s.desktop.choices = Some(ChoiceMenu { x: at.x as f32, y: at.y as f32, items });
-        s.notify();
-    })
+    Action::new(move || ui_kit::open_menu(&shared.0, items(&shared)))
 }
 
 /// Menu line that closes the menu first.

@@ -10,7 +10,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_demo_or_combo_entry,
@@ -28,11 +28,10 @@ use cranos_runtime::system_config::{
 };
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::controls::{
-    Action, Badge, ButtonKind, Group, GroupRow, IconButton, Note, PageTitle, PopUpButton, PushButton, SectionTitle,
+    Badge, ButtonKind, Group, GroupRow, IconButton, Note, PageTitle, PushButton, SectionTitle,
     Segments, Separator, Sidebar, SidebarRow, Slider, Switch, TextField,
 };
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol};
-use cranos_shell::menu::Command;
 use cranos_shell::theme::{palette, size, space, strong, text};
 use cranpose::prelude::*;
 
@@ -40,6 +39,7 @@ use crate::app_installer::{InstallerSnapshot, PackageSource};
 use crate::desktop::{ALL_APPS, AppId, InputTarget};
 use crate::net::InterfaceUiSummary;
 use crate::system_config::{ConfigChange, StorageSnapshot};
+use crate::ui_kit::{PopUp, Shared, act, choice, edit};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -138,28 +138,6 @@ pub struct SystemViewProps {
     pub hotkey_recording_id: Option<String>,
 }
 
-type Shared = Rc<RefCell<UiShared>>;
-
-/// Callback that hands one action to the desktop.
-fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {
-    let shared = Rc::clone(shared);
-    move || {
-        let mut s = shared.borrow_mut();
-        s.actions.push(action.clone());
-        s.notify();
-    }
-}
-
-/// Callback that changes the state of the page.
-fn edit(shared: &Shared, change: impl Fn(&mut UiShared) + 'static) -> impl Fn() + 'static {
-    let shared = Rc::clone(shared);
-    move || {
-        let mut s = shared.borrow_mut();
-        change(&mut s);
-        s.notify();
-    }
-}
-
 /// Callback that changes the container in the editor.
 fn draft(shared: &Shared, change: impl Fn(&mut ContainerEditorDraft) + 'static) -> impl Fn() + 'static {
     edit(shared, move |s| {
@@ -167,44 +145,6 @@ fn draft(shared: &Shared, change: impl Fn(&mut ContainerEditorDraft) + 'static) 
             change(draft);
         }
     })
-}
-
-/// One line of a pop-up menu: its label, whether it is the present value, and its effect.
-struct Choice {
-    label: String,
-    on: bool,
-    pick: Action,
-}
-
-fn choice(label: impl Into<String>, on: bool, pick: impl Fn() + 'static) -> Choice {
-    Choice { label: label.into(), on, pick: Action::new(pick) }
-}
-
-/// Pop-up button. The desktop draws its menu, so the menu can leave the window.
-fn PopUp(shared: &Shared, tag: &str, name: &str, choices: Vec<Choice>) {
-    let value = choices.iter().find(|c| c.on).map_or_else(|| String::from("Choose"), |c| c.label.clone());
-    let shared = Rc::clone(shared);
-    PopUpButton(tag.into(), name.into(), value, move || {
-        let at = crate::fb::cursor_snapshot();
-        let items = choices
-            .iter()
-            .enumerate()
-            .map(|(index, c)| {
-                let (pick, shared) = (c.pick.clone(), Rc::clone(&shared));
-                Command::new(c.label.clone(), move || {
-                    shared.borrow_mut().desktop.close_popovers();
-                    pick.run();
-                })
-                .tag(format!("choice:{index}"))
-                .checked(c.on)
-                .into()
-            })
-            .collect();
-        let mut s = shared.borrow_mut();
-        s.desktop.close_popovers();
-        s.desktop.choices = Some(crate::desktop::ChoiceMenu { x: at.x as f32, y: at.y as f32, items });
-        s.notify();
-    });
 }
 
 /// Rows of one group with a line between them.

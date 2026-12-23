@@ -1,0 +1,709 @@
+//! Built-in apps: chat, models, offline library, web, terminal and code editor.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use cranos_shell::controls::{
+    Badge, ButtonKind, ContentBar, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle, PushButton,
+    ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, TextArea, TextField,
+    ToggleButton, Toolbar,
+};
+use cranos_shell::files::bytes_text;
+use cranos_shell::icons::Symbol;
+use cranos_shell::theme::{palette, radius, size, space, strong, text};
+use cranpose::prelude::*;
+
+use crate::desktop::{AppId, EDITOR_TEMPLATES, EditorUiState, InputTarget, KiwixUiState, TerminalUiState, WebUiState};
+use crate::desktop_md::{MarkdownView, code_line_color};
+use crate::ext4::DiscoveredModel;
+use crate::llm_session::SessionPhase;
+use crate::ui::{ChatMessage, ModelLoadProgress, SystemSummary, UiAction, UiShared};
+use crate::ui_kit::{PopUp, Shared, act, choice, edit, type_into};
+
+/// Characters of an article that one page shows.
+const PAGE: usize = 6000;
+/// Characters of a text that go to the model.
+const EXCERPT: usize = 2400;
+
+fn excerpt(value: &str) -> String {
+    value.chars().take(EXCERPT).collect()
+}
+
+fn ask_ai(shared: &Shared, title: &str, body: &str) -> impl Fn() + 'static {
+    act(shared, UiAction::AskAiAbout { title: title.into(), excerpt: excerpt(body) })
+}
+
+fn window(content: impl Fn() + 'static) {
+    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), content);
+}
+
+/// Page that scrolls. `scroll` belongs to the window, so the keys can move it.
+fn page(modifier: Modifier, fill: Color, scroll: ScrollState, gap: f32, content: impl Fn() + 'static) {
+    Column(
+        modifier.background(fill).vertical_scroll(scroll, false).padding(space::L),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(gap)),
+        content,
+    );
+}
+
+/// Offline archives in the sidebar, with a search and a reader.
+#[composable(no_skip)]
+pub fn KiwixView(state: KiwixUiState, typing: bool, has_model: bool, scroll: ScrollState, shared: Shared) {
+    let state = Rc::new(state);
+    split_window(state, shared, move |state, shared| archives(state, shared), move |state, shared| {
+        let reading = !state.article_text.is_empty();
+        let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+        Toolbar(move || {
+            let back = if reading && !st.history.is_empty() {
+                Some(UiAction::KiwixHistoryBack)
+            } else {
+                None
+            };
+            let sh2 = Rc::clone(&sh);
+            IconButton("library:back".into(), "Back".into(), Symbol::Left, false, reading, move || {
+                let mut s = sh2.borrow_mut();
+                match &back {
+                    Some(back) => s.actions.push(back.clone()),
+                    None => s.kiwix.article_text.clear(),
+                }
+                s.notify();
+            });
+            let field = Modifier::empty().weight(1.0);
+            let hint = String::from("Search the offline archives");
+            let focus = type_into(&sh, InputTarget::KiwixQuery);
+            TextField("library:query".into(), Some(Symbol::Search), st.query.clone(), hint, typing, field, focus);
+            const MODES: [(&str, &str); 3] = [("auto", "Best"), ("fulltext", "Text"), ("prefix", "Title")];
+            let at = MODES.iter().position(|(key, _)| *key == st.mode).unwrap_or(0);
+            let sh2 = Rc::clone(&sh);
+            Segments("library:mode".into(), MODES.map(|(_, name)| name.into()).to_vec(), at, move |index| {
+                edit(&sh2, move |s| s.kiwix.mode = MODES[index].0.into())();
+            });
+            PushButton("library:search".into(), "Search".into(), ButtonKind::Primary, true, act(&sh, UiAction::KiwixSearch));
+        });
+        let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+        if reading {
+            article(&st, has_model, &sh);
+        }
+        page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, space::XS, move || {
+            if reading {
+                MarkdownView(st.article_text.clone(), palette().accent, size::BODY + 1.0, Rc::clone(&sh));
+            } else if st.hits.is_empty() {
+                let help = "Choose an archive, type some words and press Return.";
+                EmptyState(Symbol::Search, "Offline Library".into(), help.into(), || {});
+            }
+            for (index, hit) in st.hits.iter().enumerate().filter(|_| !reading) {
+                let open = UiAction::KiwixOpen { archive: hit.archive.clone(), path: hit.path.clone(), offset: 0 };
+                let place = format!("{}, {} ({})", hit.archive, hit.path, hit.source);
+                ResultRow(format!("library:hit:{index}"), hit.title.clone(), place, String::new(), index % 2 == 1, act(&sh, open));
+            }
+        });
+        StatusBar(state.status.clone());
+    });
+}
+
+/// Sidebar at the left, a column at the right.
+fn split_window<T: 'static>(
+    state: Rc<T>,
+    shared: Shared,
+    left: impl Fn(&Rc<T>, &Shared) + 'static,
+    right: impl Fn(&Rc<T>, &Shared) + 'static,
+) {
+    let (left, right) = (Rc::new(left), Rc::new(right));
+    Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
+        let (left, st, sh) = (Rc::clone(&left), Rc::clone(&state), Rc::clone(&shared));
+        Sidebar(move || left(&st, &sh));
+        let (right, st, sh) = (Rc::clone(&right), Rc::clone(&state), Rc::clone(&shared));
+        Column(Modifier::empty().weight(1.0).fill_max_height(), ColumnSpec::default(), move || right(&st, &sh));
+    });
+}
+
+fn archives(state: &Rc<KiwixUiState>, shared: &Shared) {
+    SidebarHeader("Library".into());
+    let pick = |name: String| edit(shared, move |s| s.kiwix.selected_archive.clone_from(&name));
+    let all = state.selected_archive == "all";
+    SidebarRow("library:all".into(), Symbol::Grid, None, "Newest Archives".into(), all, pick("all".into()));
+    SidebarRow("library:scan".into(), Symbol::Restart, None, "Scan Disks".into(), false, act(shared, UiAction::KiwixRescan));
+    if !state.catalog.is_empty() {
+        SidebarHeader(format!("Archives ({})", state.catalog.len()));
+    }
+    for archive in &state.catalog {
+        let name = archive.filename.strip_suffix(".zim").unwrap_or(&archive.filename);
+        let selected = state.selected_archive == archive.filename;
+        let tag = format!("library:archive:{name}");
+        SidebarRow(tag, Symbol::Document, None, name.into(), selected, pick(archive.filename.clone()));
+    }
+}
+
+/// Bar above an article: its name, its parts and the way to the results.
+fn article(state: &Rc<KiwixUiState>, has_model: bool, shared: &Shared) {
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+    ContentBar(st.article_title.clone(), move || {
+        let end = (st.article_offset + st.article_text.chars().count()).min(st.article_total);
+        let part = |offset| UiAction::KiwixOpen {
+            archive: st.article_archive.clone(),
+            path: st.article_path.clone(),
+            offset,
+        };
+        if st.article_total > PAGE {
+            let shown = format!("{} to {end} of {}", st.article_offset + 1, st.article_total);
+            Text(shown, Modifier::empty(), text(palette().label_secondary, size::CAPTION));
+            let (at, total) = (st.article_offset, st.article_total);
+            let previous = act(&sh, part(at.saturating_sub(PAGE)));
+            IconButton("library:previous".into(), "Previous part".into(), Symbol::Up, false, at > 0, previous);
+            let next = act(&sh, part(at + PAGE));
+            IconButton("library:next".into(), "Next part".into(), Symbol::Down, false, at + PAGE < total, next);
+        }
+        if has_model {
+            let ask = ask_ai(&sh, &st.article_title, &st.article_text);
+            PushButton("library:ask".into(), "Ask AI".into(), ButtonKind::Normal, true, ask);
+        }
+        let results = edit(&sh, |s| s.kiwix.article_text.clear());
+        PushButton("library:results".into(), "Show Results".into(), ButtonKind::Normal, true, results);
+    });
+    Separator(0.0);
+}
+
+/// Web search and page reader.
+#[composable(no_skip)]
+pub fn WebView(state: WebUiState, typing: bool, has_model: bool, scroll: ScrollState, shared: Shared) {
+    let state = Rc::new(state);
+    window(move || {
+        let reading = !state.page_text.is_empty();
+        let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
+        Toolbar(move || {
+            let back = edit(&sh, |s| s.web.page_text.clear());
+            IconButton("web:back".into(), "Back to the results".into(), Symbol::Left, false, reading, back);
+            let field = Modifier::empty().weight(1.0);
+            let hint = String::from("Search or enter an address");
+            let focus = type_into(&sh, InputTarget::WebQuery);
+            TextField("web:query".into(), Some(Symbol::Globe), st.query.clone(), hint, typing, field, focus);
+            let engines = [("auto", "Any engine"), ("wikipedia", "Wikipedia"), ("github", "GitHub"), ("ddg", "DuckDuckGo")];
+            let engines = engines
+                .map(|(key, name)| choice(name, st.engine == key, edit(&sh, move |s| s.web.engine = key.into())));
+            PopUp(&sh, "web:engine", "Search engine", engines.into());
+            PushButton("web:go".into(), "Go".into(), ButtonKind::Primary, true, act(&sh, UiAction::WebGo));
+        });
+        let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
+        if reading {
+            let (url, body, sh) = (st.page_url.clone(), st.page_text.clone(), Rc::clone(&sh));
+            ContentBar(st.page_url.clone(), move || {
+                if has_model {
+                    PushButton("web:ask".into(), "Ask AI".into(), ButtonKind::Normal, true, ask_ai(&sh, &url, &body));
+                }
+            });
+            Separator(0.0);
+        }
+        page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, space::XS, move || {
+            if reading {
+                MarkdownView(st.page_text.clone(), palette().accent, size::BODY + 1.0, Rc::clone(&sh));
+            } else if st.results.is_empty() {
+                let help = "TLS 1.3 checks each server against the root certificates of Mozilla.";
+                EmptyState(Symbol::Globe, "Web Search".into(), help.into(), || {});
+            }
+            for (index, hit) in st.results.iter().enumerate().filter(|_| !reading) {
+                let open = act(&sh, UiAction::WebFetch(hit.url.clone()));
+                ResultRow(format!("web:hit:{index}"), hit.title.clone(), hit.url.clone(), hit.snippet.clone(), index % 2 == 1, open);
+            }
+        });
+        StatusBar(state.status.clone());
+    });
+}
+
+fn run_command(s: &mut UiShared) {
+    match s.terminal.take_submission() {
+        Some(Ok(command)) => s.actions.push(UiAction::TerminalExec(command)),
+        Some(Err(())) => s.actions.push(UiAction::TerminalOverflow),
+        None => {}
+    }
+}
+
+/// Shell of CranOS: commands, scripts and small programs in Ring 3.
+#[composable(no_skip)]
+pub fn TerminalView(state: TerminalUiState, typing: bool, scroll: ScrollState, shared: Shared) {
+    let state = Rc::new(state);
+    window(move || {
+        let sh = Rc::clone(&shared);
+        Toolbar(move || {
+            for (label, command) in [("Help", "help"), ("System", "sys"), ("Disk Health", "smart")] {
+                let run = act(&sh, UiAction::TerminalExec(command.into()));
+                PushButton(format!("terminal:{command}"), label.into(), ButtonKind::Normal, true, run);
+            }
+            Spacer(Modifier::empty().weight(1.0));
+            let clear = act(&sh, UiAction::TerminalExec("clear".into()));
+            PushButton("terminal:clear".into(), "Clear".into(), ButtonKind::Normal, true, clear);
+        });
+        let st = Rc::clone(&state);
+        page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, 3.0, move || {
+            let p = palette();
+            for line in &st.lines {
+                let ink = [p.label, p.blue, p.green, p.red].get(usize::from(line.kind)).copied().unwrap_or(p.label);
+                Text(line.text.clone(), Modifier::empty(), text(ink, size::BODY));
+            }
+        });
+        Separator(0.0);
+        let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
+        Row(
+            Modifier::empty().fill_max_width().background(palette().window).padding(space::S),
+            RowSpec::default()
+                .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                .vertical_alignment(VerticalAlignment::CenterVertically),
+            move || {
+                let field = Modifier::empty().weight(1.0);
+                let hint = String::from("Type help, a command, asm and x86 code, or a script");
+                let focus = type_into(&sh, InputTarget::TerminalCmd);
+                TextField("terminal:command".into(), Some(Symbol::Terminal), st.input.clone(), hint, typing, field, focus);
+                PushButton("terminal:run".into(), "Run".into(), ButtonKind::Primary, true, edit(&sh, run_command));
+            },
+        );
+    });
+}
+
+/// Editor for scripts and x86 programs that run in Ring 3.
+#[composable(no_skip)]
+pub fn EditorView(
+    state: EditorUiState,
+    typing_name: bool,
+    typing_body: bool,
+    caret_visible: bool,
+    has_model: bool,
+    scroll: ScrollState,
+    shared: Shared,
+) {
+    let state = Rc::new(state);
+    split_window(state, shared, |state, shared| scripts(state, shared), move |state, shared| {
+        let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+        Toolbar(move || {
+            let field = Modifier::empty().weight(1.0);
+            let focus = type_into(&sh, InputTarget::EditorName);
+            let name = "Name of the file".into();
+            TextField("editor:name".into(), Some(Symbol::Document), st.filename.clone(), name, typing_name, field, focus);
+            let sh2 = Rc::clone(&sh);
+            let kinds = ["Script", "x86"].map(String::from).to_vec();
+            Segments("editor:kind".into(), kinds, usize::from(st.is_asm), move |index| {
+                edit(&sh2, move |s| {
+                    s.editor.is_asm = index == 1;
+                    let kind = if index == 1 { "Mode: x86_64 Ring-3 W^X" } else { "Mode: CranScript" };
+                    s.editor.status = kind.into();
+                })();
+            });
+            if has_model {
+                let review = act(&sh, UiAction::EditorAskAi(false));
+                PushButton("editor:review".into(), "Review".into(), ButtonKind::Normal, true, review);
+                if !st.last_error.is_empty() {
+                    let fix = act(&sh, UiAction::EditorAskAi(true));
+                    PushButton("editor:fix".into(), "Fix with AI".into(), ButtonKind::Normal, true, fix);
+                }
+            }
+            let save = act(&sh, UiAction::EditorSave);
+            PushButton("editor:save".into(), "Save".into(), ButtonKind::Normal, st.dirty, save);
+            PushButton("editor:run".into(), "Run".into(), ButtonKind::Primary, true, act(&sh, UiAction::EditorRun));
+        });
+        let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+        Column(
+            Modifier::empty()
+                .fill_max_width()
+                .weight(1.0)
+                .background(palette().content)
+                .vertical_scroll(scroll, false)
+                .padding_symmetric(0.0, space::S),
+            ColumnSpec::default(),
+            move || {
+                for index in 0..st.lines.len() {
+                    code_line(&st, index, typing_body && caret_visible, &sh);
+                }
+            },
+        );
+        Separator(0.0);
+        let st = Rc::clone(state);
+        Column(
+            Modifier::empty().fill_max_width().height(120.0).background(palette().window).padding_symmetric(space::M, space::S),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::XS)),
+            move || {
+                let p = palette();
+                let status = st.status.clone();
+                Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
+                    Label("Output".into(), strong(p.label_secondary, size::SMALL), Modifier::empty().weight(1.0));
+                    Text(status.clone(), Modifier::empty(), text(p.label_secondary, size::SMALL));
+                });
+                let ink = if st.output_ok { p.label } else { p.red };
+                Text(st.output.clone(), Modifier::empty(), text(ink, size::CAPTION));
+            },
+        );
+    });
+}
+
+fn scripts(state: &Rc<EditorUiState>, shared: &Shared) {
+    SidebarRow("editor:new".into(), Symbol::Plus, None, "New File".into(), false, act(shared, UiAction::EditorNew));
+    SidebarHeader("Templates".into());
+    for &(name, is_asm, source) in &EDITOR_TEMPLATES {
+        let open = UiAction::OpenSnippetInEditor { name: name.into(), code: source.into(), is_asm };
+        let symbol = if is_asm { Symbol::Chip } else { Symbol::Document };
+        SidebarRow(format!("editor:template:{name}"), symbol, None, name.into(), state.filename == name, act(shared, open));
+    }
+    SidebarHeader("Memory".into());
+    for (path, bytes) in &state.ram_files {
+        let name = path.trim_start_matches("/ram/");
+        let label = format!("{name} ({})", bytes_text(*bytes as u64));
+        let open = act(shared, UiAction::EditorOpen(path.clone()));
+        SidebarRow(format!("editor:file:{name}"), Symbol::Document, None, label, state.filename == name, open);
+    }
+    if state.ram_files.is_empty() {
+        Note("Saved files stay in memory until the restart.".into(), palette().label_secondary);
+    }
+}
+
+fn code_line(state: &Rc<EditorUiState>, index: usize, caret: bool, shared: &Shared) {
+    let p = palette();
+    let (line, here) = (&state.lines[index], index == state.cursor_line);
+    let shown = match (here && caret, line.is_empty()) {
+        (true, _) => format!("{line}|"),
+        (false, true) => String::from(" "),
+        (false, false) => line.clone(),
+    };
+    let ink = code_line_color(line, state.is_asm);
+    let select = edit(shared, move |s| {
+        s.editor.cursor_line = index;
+        s.desktop.active_input = InputTarget::EditorBody;
+        s.caret_visible = true;
+    });
+    Button(
+        Modifier::empty()
+            .fill_max_width()
+            .background(if here { p.group } else { Color::TRANSPARENT })
+            .padding_symmetric(space::M, 2.0),
+        ButtonSpec::default(),
+        select,
+        move || {
+            let shown = shown.clone();
+            Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
+                let number = if here { p.label } else { p.label_tertiary };
+                Text(format!("{}", index + 1), Modifier::empty().width(34.0), text(number, size::CAPTION));
+                Text(shown.clone(), Modifier::empty(), text(ink, size::BODY));
+            });
+        },
+    );
+}
+
+/// What the chat shows besides the messages.
+#[derive(Clone)]
+pub struct ChatState {
+    pub messages: Vec<ChatMessage>,
+    pub scripts: Vec<String>,
+    pub draft: String,
+    pub phase: SessionPhase,
+    pub thinking: bool,
+    pub tools_enabled: bool,
+    pub loop_label: &'static str,
+    pub sys: SystemSummary,
+    pub typing: bool,
+}
+
+/// Prompts for an empty chat.
+const PROMPTS: [(&str, &str); 4] = [
+    (
+        "Search the offline library",
+        "Call zim_search on wikipedia for Turing architecture and summarize the top result.",
+    ),
+    ("Check this computer", "Call triage and summarize disk health, temperatures, and any warnings."),
+    ("Run a program in Ring 3", "Use exec_sandbox to compute 21 * 2 in x86_64 assembly."),
+    ("Write Rust code", "Write a concise zero-copy power-of-two ring buffer in Rust."),
+];
+
+/// Chat with the local model.
+#[composable(no_skip)]
+pub fn ChatView(state: ChatState, scroll: ScrollState, shared: Shared) {
+    let state = Rc::new(state);
+    window(move || {
+        let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
+        Toolbar(move || {
+            let model = if st.sys.has_model { st.sys.model_name.clone() } else { String::from("No Model") };
+            Label(model, strong(palette().label, size::HEADING), Modifier::empty().weight(1.0));
+            ToggleButton("chat:think".into(), "Think".into(), st.thinking, act(&sh, UiAction::ToggleThinking));
+            if st.sys.has_tools {
+                ToggleButton("chat:tools".into(), "Tools".into(), st.tools_enabled, act(&sh, UiAction::ToggleTools));
+            }
+            if st.sys.is_looped {
+                let label = format!("Loop: {}", st.loop_label);
+                ToggleButton("chat:loop".into(), label, st.loop_label != "OFF", act(&sh, UiAction::CycleLoopCd));
+            }
+            if st.sys.has_model && st.phase == SessionPhase::Idle {
+                let bench = act(&sh, UiAction::RunBenchmark);
+                PushButton("chat:benchmark".into(), "Benchmark".into(), ButtonKind::Normal, true, bench);
+            }
+            let clear = act(&sh, UiAction::ClearChat);
+            IconButton("chat:clear".into(), "Clear the chat".into(), Symbol::Trash, false, !st.messages.is_empty(), clear);
+        });
+        let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
+        page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, space::M, move || {
+            if !st.sys.has_model {
+                let sh = Rc::clone(&sh);
+                let help = "A local model answers here. It runs on this computer.";
+                EmptyState(Symbol::Box, "No Model Is Loaded".into(), help.into(), move || {
+                    let models = act(&sh, UiAction::WinOpen(AppId::Models));
+                    PushButton("chat:models".into(), "Choose a Model".into(), ButtonKind::Primary, true, models);
+                });
+            } else if st.messages.is_empty() {
+                suggestions(&st, &sh);
+            }
+            for message in &st.messages {
+                bubble(message, &sh);
+            }
+            if !st.scripts.is_empty() {
+                saved_scripts(&st.scripts, &sh);
+            }
+        });
+        Separator(0.0);
+        composer(&state, &shared);
+    });
+}
+
+fn suggestions(state: &Rc<ChatState>, shared: &Shared) {
+    PageTitle(state.sys.model_name.clone(), || {});
+    if !state.sys.model_detail.is_empty() {
+        Note(state.sys.model_detail.clone(), palette().label_secondary);
+    }
+    SectionTitle("Try".into());
+    let sh = Rc::clone(shared);
+    Group(move || {
+        for (index, (name, prompt)) in PROMPTS.into_iter().enumerate() {
+            if index > 0 {
+                Separator(0.0);
+            }
+            let sh = Rc::clone(&sh);
+            GroupRow(name.into(), prompt.into(), move || {
+                let send = act(&sh, UiAction::SendPrompt(prompt.into()));
+                PushButton(format!("chat:prompt:{index}"), "Send".into(), ButtonKind::Normal, true, send);
+            });
+        }
+    });
+}
+
+/// One message. The user stands at the right in the accent color.
+fn bubble(message: &ChatMessage, shared: &Shared) {
+    let (message, sh, mine) = (message.clone(), Rc::clone(shared), message.is_user);
+    Row(
+        Modifier::empty().fill_max_width(),
+        RowSpec::default().horizontal_arrangement(if mine { LinearArrangement::End } else { LinearArrangement::Start }),
+        move || {
+            let p = palette();
+            if mine {
+                Spacer(Modifier::empty().width(space::XL * 3.0));
+            }
+            let (body, meta, sh) = (message.text.clone(), message.meta.clone(), Rc::clone(&sh));
+            let width = if mine { Modifier::empty() } else { Modifier::empty().weight(1.0) };
+            Column(
+                width
+                    .background(if mine { p.accent } else { p.group })
+                    .rounded_corners(radius::PANEL)
+                    .padding_symmetric(space::M, space::S),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::XS)),
+                move || {
+                    if mine {
+                        Text(body.clone(), Modifier::empty(), text(p.on_accent, size::BODY + 1.0));
+                    } else {
+                        MarkdownView(body.clone(), p.accent, size::BODY + 1.0, Rc::clone(&sh));
+                    }
+                    if !meta.is_empty() {
+                        let ink = if mine { p.on_accent } else { p.label_secondary };
+                        Text(meta.clone(), Modifier::empty(), text(ink, size::SMALL));
+                    }
+                },
+            );
+        },
+    );
+}
+
+fn saved_scripts(scripts: &[String], shared: &Shared) {
+    SectionTitle("Saved Scripts".into());
+    let (scripts, sh) = (scripts.to_vec(), Rc::clone(shared));
+    Group(move || {
+        for (index, path) in scripts.iter().enumerate() {
+            if index > 0 {
+                Separator(0.0);
+            }
+            let (path, sh) = (path.clone(), Rc::clone(&sh));
+            GroupRow(path.clone(), String::new(), move || {
+                let run = act(&sh, UiAction::RunRamScript(path.clone()));
+                PushButton(format!("chat:script:{path}"), "Run".into(), ButtonKind::Normal, true, run);
+            });
+        }
+    });
+}
+
+fn composer(state: &Rc<ChatState>, shared: &Shared) {
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+    Row(
+        Modifier::empty().fill_max_width().background(palette().window).padding(space::M),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            let focus = type_into(&sh, InputTarget::ChatDraft);
+            let field = Modifier::empty().weight(1.0);
+            TextArea("chat:draft".into(), st.draft.clone(), "Message".into(), st.typing, field, focus);
+            if st.phase == SessionPhase::Idle {
+                let ready = !st.draft.trim().is_empty();
+                let send = act(&sh, UiAction::SendPrompt(st.draft.clone()));
+                PushButton("chat:send".into(), "Send".into(), ButtonKind::Primary, ready, send);
+            } else {
+                let stop = act(&sh, UiAction::StopGeneration);
+                PushButton("chat:stop".into(), "Stop".into(), ButtonKind::Destructive, true, stop);
+            }
+        },
+    );
+}
+
+/// What the Models window shows besides the facts of the computer.
+#[derive(Clone)]
+pub struct ModelsState {
+    pub sys: SystemSummary,
+    pub models: Vec<DiscoveredModel>,
+    pub active: Option<usize>,
+    pub gpu_ready: bool,
+    pub gpu_status: String,
+    pub loading: Option<ModelLoadProgress>,
+    pub error: Option<String>,
+    pub scanned: bool,
+}
+
+/// Models on the disks and the computer that runs them.
+#[composable(no_skip)]
+pub fn ModelsView(state: ModelsState, scroll: ScrollState, shared: Shared) {
+    let state = Rc::new(state);
+    page(Modifier::empty().fill_max_size(), palette().window, scroll, space::XS, move || {
+        let p = palette();
+        let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
+        PageTitle("Models".into(), move || {
+            Badge(st.gpu_status.clone(), if st.gpu_ready { palette().green } else { palette().gray });
+            let label = if st.scanned { "Scan Again" } else { "Scan Disks" };
+            PushButton("models:scan".into(), label.into(), ButtonKind::Primary, true, act(&sh, UiAction::RescanModels));
+        });
+        if let Some(loading) = &state.loading {
+            progress(loading);
+        }
+        if let Some(error) = &state.error {
+            Note(format!("The model did not load: {error}"), p.red);
+        }
+        if state.models.is_empty() {
+            let help = if state.scanned {
+                "The disks hold no GGUF file."
+            } else {
+                "The start does not search the disks. Scan them to list the GGUF files."
+            };
+            Note(help.into(), p.label_secondary);
+        } else {
+            model_rows(&state, &shared);
+        }
+        computer(&state.sys, &shared);
+    });
+}
+
+fn progress(loading: &ModelLoadProgress) {
+    let loading = loading.clone();
+    let part = (loading.done_bytes as f32 / loading.total_bytes.max(1) as f32).clamp(0.0, 1.0);
+    SectionTitle(format!("Loading {}", loading.title));
+    Group(move || {
+        let speed = format!(
+            "{} of {}, {} MB/s. {}",
+            bytes_text(loading.done_bytes),
+            bytes_text(loading.total_bytes),
+            loading.mb_per_sec,
+            loading.stage
+        );
+        GroupRow(loading.path.clone(), speed, move || {
+            Text(format!("{} %", (part * 100.0) as u32), Modifier::empty(), text(palette().label, size::BODY));
+        });
+        let track = Modifier::empty().fill_max_width().height(6.0).rounded_corners(radius::PILL);
+        Row(track.background(palette().control).draw_behind(move |scope| {
+            let extent = scope.size();
+            let done = Rect { x: 0.0, y: 0.0, width: extent.width * part, height: extent.height };
+            scope.draw_round_rect_at(done, Brush::solid(palette().accent), CornerRadii::uniform(extent.height * 0.5));
+        }), RowSpec::default(), || {});
+        Spacer(Modifier::empty().height(space::M));
+    });
+}
+
+fn model_rows(state: &Rc<ModelsState>, shared: &Shared) {
+    SectionTitle(format!("On the Disks ({})", state.models.len()));
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+    Group(move || {
+        for (index, model) in st.models.iter().enumerate() {
+            if index > 0 {
+                Separator(0.0);
+            }
+            let title = if model.title.is_empty() { model.filename.clone() } else { model.title.clone() };
+            let kind = if model.arch.is_empty() { "unknown type" } else { &model.arch };
+            let detail = format!("{}, {kind}, {}", bytes_text(model.size_bytes), model.display_path());
+            let (sh, active) = (Rc::clone(&sh), st.active == Some(index));
+            GroupRow(title, detail, move || {
+                if active {
+                    Badge("Loaded".into(), palette().green);
+                    let chat = act(&sh, UiAction::WinOpen(AppId::Chat));
+                    PushButton("models:chat".into(), "Open Chat".into(), ButtonKind::Primary, true, chat);
+                    let unload = act(&sh, UiAction::UnloadModel);
+                    PushButton("models:unload".into(), "Unload".into(), ButtonKind::Normal, true, unload);
+                } else {
+                    let load = act(&sh, UiAction::LoadModel(index));
+                    PushButton(format!("models:load:{index}"), "Load".into(), ButtonKind::Normal, true, load);
+                }
+            });
+        }
+    });
+}
+
+/// Facts about the computer that decide how fast a model runs.
+fn computer(sys: &SystemSummary, shared: &Shared) {
+    let sh = Rc::clone(shared);
+    PageRow("This Computer", move || {
+        let open = act(&sh, UiAction::WinOpen(AppId::Triage));
+        PushButton("models:settings".into(), "System Settings".into(), ButtonKind::Normal, true, open);
+    });
+    let present = crate::fb::ui_present_stats();
+    let huge = if sys.huge_pages_1g { ", pages of 1 GiB" } else { "" };
+    let rows = [
+        (
+            "Processor",
+            format!("{}, {} threads on {} cores, {}", sys.cpu_brand, sys.logical_cores, sys.physical_cores, sys.simd_label),
+        ),
+        ("Core handoff", format!("{} ns", sys.barrier_ns)),
+        ("Memory", format!("{} MiB{huge}, {} MiB for models", sys.ram_mib, sys.arena_mib)),
+        ("Storage", sys.storage_summary.clone()),
+        ("Display", sys.gop_res.clone()),
+        (
+            "Drawing",
+            format!(
+                "{}, last {} us, mean {} us, {} copies by the GPU and {} by the processor, {} MiB",
+                present.mode, present.last_us, present.avg_us, present.gpu_blits, present.cpu_blits, present.total_bytes >> 20
+            ),
+        ),
+        ("Input", sys.input_summary.clone()),
+        ("Network", sys.net_summary.clone()),
+        ("Sound", sys.audio_summary.clone()),
+        ("Start", format!("{} ms", sys.boot_ms)),
+    ];
+    Group(move || {
+        for (index, (name, value)) in rows.iter().enumerate() {
+            if index > 0 {
+                Separator(0.0);
+            }
+            GroupRow(String::from(*name), value.clone(), || {});
+        }
+    });
+}
+
+/// Title of a group with a control at its right.
+#[allow(non_snake_case)]
+fn PageRow(title: &'static str, trailing: impl Fn() + 'static) {
+    let trailing = Rc::new(trailing);
+    Row(
+        Modifier::empty().fill_max_width(),
+        RowSpec::default().vertical_alignment(VerticalAlignment::Bottom),
+        move || {
+            SectionTitle(title.into());
+            Spacer(Modifier::empty().weight(1.0));
+            trailing();
+        },
+    );
+}

@@ -118,6 +118,8 @@ mod toolchain;
 mod tools;
 mod shell_ui;
 mod ui;
+mod ui_kit;
+mod app_views;
 mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
@@ -1652,7 +1654,7 @@ fn apply_tool_completions(
                     s.notify();
                 }
                 cranos_runtime::tool_completion::ToolUiEffect::AccentRgbChanged([r, g, b]) => {
-                    s.accent_rgb = (r, g, b);
+                    cranos_shell::theme::set_accent((r, g, b));
                     s.notify();
                     *force_render = true;
                 }

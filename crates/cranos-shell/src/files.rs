@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, IconButton, Label, PopUpButton, PushButton, Separator, Sidebar, SidebarHeader, SidebarRow, TextField};
+use crate::controls::{Action, ButtonKind, ContentBar, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
+    SidebarRow, TextField, Toolbar};
 use crate::icons::{FileKind, FileIconView, Symbol, SymbolView};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
@@ -161,8 +162,8 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
         });
         let state = state.clone();
         Column(Modifier::empty().weight(1.0).fill_max_height(), ColumnSpec::default(), move || {
-            Toolbar(state.clone());
-            Separator(0.0);
+            let bar = state.clone();
+            Toolbar(move || Tools(bar.clone()));
             let body = state.clone();
             Row(Modifier::empty().fill_max_width().weight(1.0), RowSpec::default(), move || {
                 let list = Modifier::empty().weight(1.0).fill_max_height().background(palette().content);
@@ -187,43 +188,36 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
     });
 }
 
+/// Controls in the toolbar. They stand in the row of the caller.
 #[composable]
-fn Toolbar(state: Browser) {
-    Row(
-        Modifier::empty().fill_max_width().height(metric::TOOLBAR_H).background(palette().window).padding_symmetric(space::M, 0.0),
-        RowSpec::default()
-            .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
-            .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            let step = |tag: &str, name: &str, symbol, action: &Option<Action>| {
-                let run = action.clone();
-                IconButton(tag.into(), name.into(), symbol, false, run.is_some(), move || {
-                    if let Some(run) = &run {
-                        run.run();
-                    }
-                });
-            };
-            step("files:back", "Back", Symbol::Left, &state.back);
-            step("files:forward", "Forward", Symbol::Right, &state.forward);
-            step("files:up", "Enclosing folder", Symbol::Up, &state.up);
-            Label(
-                state.title.clone(),
-                strong(palette().label, size::HEADING),
-                Modifier::empty().weight(1.0).padding_symmetric(space::S, 0.0),
-            );
-            let more = state.more.clone();
-            IconButton("files:more".into(), "Actions".into(), Symbol::More, false, true, move || more.run());
-            let focus = state.focus_query.clone();
-            TextField(
-                "files:query".into(),
-                Some(Symbol::Search),
-                state.query.clone(),
-                "Search".into(),
-                state.typing,
-                Modifier::empty().width(200.0),
-                move || focus.run(),
-            );
-        },
+fn Tools(state: Browser) {
+    let step = |tag: &str, name: &str, symbol, action: &Option<Action>| {
+        let run = action.clone();
+        IconButton(tag.into(), name.into(), symbol, false, run.is_some(), move || {
+            if let Some(run) = &run {
+                run.run();
+            }
+        });
+    };
+    step("files:back", "Back", Symbol::Left, &state.back);
+    step("files:forward", "Forward", Symbol::Right, &state.forward);
+    step("files:up", "Enclosing folder", Symbol::Up, &state.up);
+    Label(
+        state.title.clone(),
+        strong(palette().label, size::HEADING),
+        Modifier::empty().weight(1.0).padding_symmetric(space::S, 0.0),
+    );
+    let more = state.more.clone();
+    IconButton("files:more".into(), "Actions".into(), Symbol::More, false, true, move || more.run());
+    let focus = state.focus_query.clone();
+    TextField(
+        "files:query".into(),
+        Some(Symbol::Search),
+        state.query.clone(),
+        "Search".into(),
+        state.typing,
+        Modifier::empty().width(200.0),
+        move || focus.run(),
     );
 }
 
@@ -323,24 +317,6 @@ fn Empty(message: &'static str) {
     );
 }
 
-/// Bar above a search result or a file, with the button that brings the list back.
-#[composable]
-fn ContentBar(title: String, tag: &'static str, button: &'static str, leave: Action, trailing: impl Fn() + 'static) {
-    let trailing = Rc::new(trailing);
-    Row(
-        Modifier::empty().fill_max_width().padding_symmetric(space::M, space::S),
-        RowSpec::default()
-            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
-            .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            Label(title.clone(), strong(palette().label, size::BODY), Modifier::empty().weight(1.0));
-            trailing();
-            let leave = leave.clone();
-            PushButton(tag.into(), button.into(), ButtonKind::Normal, true, move || leave.run());
-        },
-    );
-}
-
 #[composable]
 fn SearchResult(search: Search, leave: Action, modifier: Modifier) {
     Column(modifier, ColumnSpec::default(), move || {
@@ -349,7 +325,8 @@ fn SearchResult(search: Search, leave: Action, modifier: Modifier) {
             Search::Hits(hits) => format!("{} matches", hits.len()),
             Search::NoIndex(_) => "Search".into(),
         };
-        ContentBar(title, "files:list", "Show Folder", leave.clone(), || {});
+        let leave = leave.clone();
+        ContentBar(title, move || LeaveButton(leave.clone()));
         Separator(space::M);
         match &search {
             Search::NoIndex(build) => NoIndex(build.clone()),
@@ -364,7 +341,9 @@ fn SearchResult(search: Search, leave: Action, modifier: Modifier) {
                         let rows = Rc::clone(&hits);
                         list.items(LazyItems::new(hits.len()), move |index| {
                             if let Some(hit) = rows.get(index) {
-                                HitRow(hit.clone(), index);
+                                let open = hit.open.clone();
+                                let tag = format!("files:hit:{index}");
+                                ResultRow(tag, hit.name.clone(), hit.place.clone(), hit.text.clone(), index % 2 == 1, move || open.run());
                             }
                         });
                     },
@@ -391,32 +370,10 @@ fn NoIndex(build: Action) {
     );
 }
 
+/// Button that brings the list back.
 #[composable]
-fn HitRow(hit: Hit, index: usize) {
-    let p = palette();
-    let open = hit.open.clone();
-    Button(
-        Modifier::empty()
-            .test_tag(format!("files:hit:{index}"))
-            .fill_max_width()
-            .background(if index % 2 == 1 { p.group } else { Color::TRANSPARENT })
-            .rounded_corners(radius::CONTROL)
-            .padding_symmetric(space::M, space::S),
-        ButtonSpec::default(),
-        move || open.run(),
-        move || {
-            let hit = hit.clone();
-            Column(
-                Modifier::empty().fill_max_width(),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
-                move || {
-                    Label(hit.name.clone(), strong(p.label, size::BODY), Modifier::empty());
-                    Label(hit.text.clone(), text(p.label, size::CAPTION), Modifier::empty());
-                    Label(hit.place.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
-                },
-            );
-        },
-    );
+fn LeaveButton(leave: Action) {
+    PushButton("files:list".into(), "Show Folder".into(), ButtonKind::Normal, true, move || leave.run());
 }
 
 /// Buttons that open the file.
@@ -438,8 +395,10 @@ fn OpenButtons(preview: Preview) {
 fn Reader(preview: Preview, leave: Action, modifier: Modifier, scroll: ScrollState) {
     Column(modifier, ColumnSpec::default(), move || {
         let file = preview.clone();
-        ContentBar(preview.name.clone(), "files:list", "Show Folder", leave.clone(), move || {
+        let leave = leave.clone();
+        ContentBar(preview.name.clone(), move || {
             OpenButtons(file.clone());
+            LeaveButton(leave.clone());
         });
         Separator(space::M);
         let body = preview.text.clone();

@@ -75,7 +75,7 @@ static struct server_state srv;
 static struct wl_event_loop *loop;
 static struct wl_client *client;
 static int wire;
-static uint32_t pixels[4];
+static uint32_t pixels[64 * 128];
 
 static struct surface_state *surface(void) {
     struct surface_state *s = calloc(1, sizeof(*s));
@@ -808,12 +808,12 @@ static struct wl_resource *sized_buffer(int width, int height) {
     return buf;
 }
 
-/* Sends a size request and returns the serial of its configure. */
+/* Sends a size request of at least 64x64 and returns the serial of its configure. */
 static uint32_t ask_size(struct surface_state *s, uint32_t number, uint32_t w, uint32_t h) {
     const uint64_t resize = (5ULL << 48) | ((uint64_t)w << 24) | h;
     wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000,
                          CRANOS_STATE_ACTIVATED | (uint64_t)number << CRANOS_REQUEST_SHIFT);
-    assert(s->is_activated && !s->is_maximized && !s->is_resizing);
+    assert(s->target_w == (int32_t)w && s->target_h == (int32_t)h && s->is_activated);
     return srv.serial;
 }
 
@@ -833,8 +833,8 @@ static void check_v2_size_answers(void) {
     srv.mirror.interval = 0;
     shown_count = 0;
     struct surface_state *s = toplevel_surface("Photo", "org.example.viewer");
-    struct wl_resource *start = sized_buffer(1, 1), *wide = sized_buffer(2, 1);
-    struct wl_resource *tall = sized_buffer(1, 2);
+    struct wl_resource *start = sized_buffer(64, 64), *wide = sized_buffer(128, 64);
+    struct wl_resource *tall = sized_buffer(64, 128);
     assert(!next_answer(s, start) && s->v2_mapped);
 
     // An older desktop sends no number and rejects a picture with one.
@@ -852,25 +852,25 @@ static void check_v2_size_answers(void) {
     commit(s, tall);
     recorded_meta_count = 0;
     uint32_t older = ask_size(s, 7, 960, 640);
-    uint32_t newest = ask_size(s, 8, 1, 1);
+    uint32_t newest = ask_size(s, 8, 64, 64);
     // The first number tells the desktop at once that the pictures have numbers.
     assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
            recorded_metas[0].configure_serial == 7ULL << CRANOS_REQUEST_SHIFT);
     xdg_surface_ack(client, s->xdg_surface, older);
     advance(VK_SUCCESS);
-    assert(busy && shown_count == 1 && shown[0].geom_w == 2 && !shown[0].request);
+    assert(busy && shown_count == 1 && shown[0].geom_w == 128 && !shown[0].request);
     xdg_surface_ack(client, s->xdg_surface, newest);
     commit(s, start);
     advance(VK_SUCCESS);
-    assert(busy && shown_count == 2 && shown[1].geom_h == 2 && !shown[1].request);
+    assert(busy && shown_count == 2 && shown[1].geom_h == 128 && !shown[1].request);
     advance(VK_SUCCESS);
-    assert(!busy && shown_count == 3 && shown[2].geom_h == 1 && shown[2].request == 8);
+    assert(!busy && shown_count == 3 && shown[2].geom_h == 64 && shown[2].request == 8);
 
     // The GPU drops the picture that answers the next request. The old picture on the screen
     // does not answer it. The next picture does.
-    serial = ask_size(s, 9, 2, 1);
+    serial = ask_size(s, 9, 128, 64);
     xdg_surface_ack(client, s->xdg_surface, serial);
-    struct wl_resource *lost = sized_buffer(2, 1);
+    struct wl_resource *lost = sized_buffer(128, 64);
     ((struct dmabuf_buffer *)wl_resource_get_user_data(lost))->imported = 0;
     commit(s, lost);
     assert(!busy && !s->queued);
@@ -885,7 +885,7 @@ static void check_v2_size_answers(void) {
     assert(next_answer(s, wide) == 9);
 
     // The program acknowledges first and draws later. The old picture is no answer.
-    serial = ask_size(s, 10, 1, 1);
+    serial = ask_size(s, 10, 64, 64);
     xdg_surface_ack(client, s->xdg_surface, serial);
     shown_count = 0;
     surface_commit(client, s->resource);
@@ -895,7 +895,7 @@ static void check_v2_size_answers(void) {
     // The picture on the screen already has the requested size, and the program draws no other.
     // The serial of the guest wraps around between this request and its acknowledgement.
     srv.serial = UINT32_MAX - 1;
-    ask_size(s, 11, 1, 1);
+    ask_size(s, 11, 64, 64);
     wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
     assert(srv.serial < 64);
     xdg_surface_ack(client, s->xdg_surface, srv.serial);
@@ -908,7 +908,7 @@ static void check_v2_size_answers(void) {
     present_cached_canvas(&srv);
     assert(shown_count >= 2 && !shown[shown_count - 1].request);
     assert(!next_answer(s, wide));
-    serial = ask_size(s, 10, 2, 1);
+    serial = ask_size(s, 10, 128, 64);
     xdg_surface_ack(client, s->xdg_surface, serial);
     assert(next_answer(s, wide) == 10);
 

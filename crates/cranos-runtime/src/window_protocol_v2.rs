@@ -1036,8 +1036,9 @@ impl WindowSurfaceTableV2 {
         win.front.clone()
     }
 
-    /// Enqueues a targeted `POLL_V2` event for `host_id`, coalescing consecutive `MOTION`/`RESIZE`
-    /// events for the exact same window token and keeping total queue depth bounded.
+    /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.
+    /// A `MOTION` replaces the last event when this is a `MOTION` of the same window token. A
+    /// `RESIZE` replaces the `RESIZE` of the same window token at any place of the queue.
     pub fn push_event(
         &mut self,
         host_id: HostWindowId,
@@ -1055,17 +1056,17 @@ impl WindowSurfaceTableV2 {
         let Some(mut ev) = encode(kind, (a, b), state_flags) else {
             return false;
         };
-        if matches!(kind, MOTION | RESIZE)
-            && let Some(back) = self.poll_queue.back()
-            && back.kind() == kind
-            && back.local_win_id() == ev.local_win_id()
-            && back.r8 == ev.r8
-        {
+        let same = |old: &PollEventV2| {
+            old.kind() == kind && old.local_win_id() == ev.local_win_id() && old.r8 == ev.r8
+        };
+        if kind == MOTION && self.poll_queue.back().is_some_and(same) {
             self.poll_queue.pop_back();
-            if kind == RESIZE {
-                // The guest never sees the last request.
-                win.sizes.open.pop();
-            }
+        } else if kind == RESIZE
+            && let Some(old) = self.poll_queue.iter().position(same)
+            && let Some(old) = self.poll_queue.remove(old)
+        {
+            // The guest never sees this request, so no answer comes.
+            win.sizes.open.retain(|open| u64::from(open.0) != old.r10 >> REQUEST_SHIFT);
         }
         let mut correction = None;
         if kind == RESIZE {
@@ -1086,10 +1087,10 @@ impl WindowSurfaceTableV2 {
     fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
-            if let Some(pos) = self.poll_queue.iter().position(|e| e.kind() == MOTION) {
+            // The guest must hear each size. The queue has at most one new size for each window.
+            let oldest = |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
+            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| kind != RESIZE)) {
                 self.poll_queue.remove(pos);
-            } else {
-                self.poll_queue.pop_front();
             }
         }
         self.poll_queue.push_back(ev);

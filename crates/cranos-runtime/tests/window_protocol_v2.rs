@@ -4,9 +4,9 @@ use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
-    META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, REQUEST_SHIFT, MetaOpV2, MetaResultV2,
+    MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2,
     PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
-    PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED, WM_V2_VERSION, WindowMetaV2,
+    PresentV2, REQUEST_SHIFT, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED, WM_V2_VERSION, WindowMetaV2,
     WindowSurfaceTableV2,
 };
 
@@ -807,9 +807,32 @@ fn a_request_that_the_guest_never_saw_needs_no_answer() {
     window.show(SMALL);
     for (w, h) in [LARGE, (500, 400), SMALL] {
         window.push(window.id, RESIZE, w, h, 0);
+        window.push(window.id, KEY, 30, 1, 0);
     }
     let events = window.poll();
-    assert!(matches!(events[..], [(RESIZE, 300, 200, _)]), "{events:?}");
+    assert!(matches!(events[..], [(KEY, ..), (KEY, ..), (RESIZE, 300, 200, _), (KEY, ..)]), "{events:?}");
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_full_queue_keeps_the_size_of_each_window() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    window.answer = window.ask(LARGE, 0);
+    window.show(LARGE);
+    let (other, _) = Sized::map(&mut window.table, 2);
+
+    // The guest takes no events for a while. The keys of the other window fill the queue.
+    window.push(window.id, RESIZE, SMALL.0, SMALL.1, 0);
+    for _ in 0..2 * MAX_POLL_V2_QUEUE {
+        window.push(other, KEY, 30, 1, 0);
+    }
+    let events = window.poll();
+    assert_eq!(events.len(), MAX_POLL_V2_QUEUE);
+    let (RESIZE, 300, 200, sent) = events[0] else { panic!("{:?}", events[0]) };
+    assert_eq!(window.show(OWN), None);
+    window.answer = (sent >> REQUEST_SHIFT) as u32;
+    assert_eq!(window.show(SMALL), None);
     assert_eq!(window.show(OWN), Some(OWN));
 }
 

@@ -180,20 +180,20 @@ AUR=()
 while read -r name source _; do
     if [[ $source == aur ]]; then AUR+=("$name"); else OFFICIAL+=("$name"); fi
 done <"$PACKAGES"
-if [[ ${#AUR[@]} != 0 ]] && ! command -v makepkg >/dev/null 2>&1; then
-    FAIL_REASON="AUR build requires makepkg toolchain in pkgbuilder.img"
-    exit 1
-fi
 run_pacman -Sy --needed "${OFFICIAL[@]}"
-for name in "${AUR[@]}"; do
-    mkdir -p /tmp/aur-build
-    cd /tmp/aur-build
-    curl -fsSL "https://aur.archlinux.org/cgit/aur.git/snapshot/$name.tar.gz" -o "$name.tar.gz"
-    tar -xzf "$name.tar.gz"
-    cd "$name"
-    makepkg -s --noconfirm --needed
-    run_pacman -U "$(ls -1 *.pkg.tar.* | head -n1)"
-done
+if [[ ${#AUR[@]} != 0 ]]; then
+    # A build needs the headers that the image leaves out.
+    sed '/^NoExtract/s, usr/include/\*,,' "$PACMAN_CONF" >/tmp/pacman-build.conf
+    if ! python3 -B /mnt/aur.py --work /tmp/aur --config /tmp/pacman-build.conf --cache "$PKGCACHE" \
+        "${AUR[@]}" >/tmp/aur-files; then
+        FAIL_REASON="$(grep '^AUR: ' "$LOG_FILE" | tail -n 1 | tr -cd '\40-\176' | cut -c1-400)"
+        FAIL_REASON="${FAIL_REASON:-the AUR build failed (see pkgbuilder.log)}"
+        exit 1
+    fi
+    readarray -t AUR_FILES </tmp/aur-files
+    run_pacman -U --needed "${AUR_FILES[@]}"
+    rm -rf /tmp/aur/packages
+fi
 rm -rf "$PKGCACHE"
 
 KREL="$(uname -r)"

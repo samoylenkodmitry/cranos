@@ -33,6 +33,8 @@ const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
 /// A builder with this file takes the package list of the installed image from the job. An older one
 /// looks for the image in its output folder and finds none there.
 const BUILDER_LIST_MARKER: &str = "cran-install-list-v1";
+/// A builder with this file can build packages from the AUR.
+const BUILDER_AUR_MARKER: &str = "cran-install-aur-v1";
 /// `arch_pkg.py` adds this file with the packages of an image.
 const PACKAGE_LIST: &str = "cran-packages-v1";
 /// The most files that the kernel removes from the folder of an install in one step.
@@ -523,7 +525,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
     // A new build keeps the packages of an image that a container uses.
     let in_use = target.is_some() || !used.programs.is_empty();
-    if in_use && !crate::storage_bridge::is_service_ready() {
+    if (in_use || opts.source == PackageSource::Aur) && !crate::storage_bridge::is_service_ready() {
         crate::tools::start_storage_service_vm()?;
         return Err(String::from("The storage service starts now. Install again in a few seconds."));
     }
@@ -541,16 +543,22 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
 
     let builder = find_pkgbuilder_entry()
         .ok_or("LINUX.CFG has no pkgbuilder container. Build pkgbuilder.img on a host first.")?;
+    // The line of an AUR package has the source `aur` after the name.
+    let from_aur = |list: &String| list.lines().any(|l| l.split_whitespace().nth(1) == Some("aur"));
+    let aur = opts.source == PackageSource::Aur || packages.as_ref().is_some_and(from_aur);
+    // A build script of the AUR is foreign code. The storage service must keep it in its folder.
+    if aur && !crate::storage_bridge::guests_stay_in_folder() {
+        return Err(String::from("STORAGE.CPO is too old for a package from the AUR. Install a new one."));
+    }
     // An older builder ignores the names in the job. It could build the image of another package, or
     // an image without the packages that are there.
-    let marker = if in_use {
-        Some(BUILDER_LIST_MARKER)
-    } else if !image.starts_with("pkg_") {
-        Some(BUILDER_NAMES_MARKER)
-    } else {
-        None
-    };
-    if marker.is_some_and(|m| !ext4::container_image_has_root_file(&builder.disk(), m)) {
+    let needed = [
+        (in_use, BUILDER_LIST_MARKER),
+        (!image.starts_with("pkg_"), BUILDER_NAMES_MARKER),
+        (aur, BUILDER_AUR_MARKER),
+    ];
+    let disk = builder.disk();
+    if needed.iter().any(|&(need, file)| need && !ext4::container_image_has_root_file(&disk, file)) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
 

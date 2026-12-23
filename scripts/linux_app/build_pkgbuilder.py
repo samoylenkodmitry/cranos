@@ -197,7 +197,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         lib64_link = tree / "usr/lib64"
         if not lib64_link.exists() and not lib64_link.is_symlink():
             lib64_link.symlink_to("lib")
-        for script in ("arch_pkg.py", "image_packages.py", "build.py", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
+        for script in ("arch_pkg.py", "aur.py", "image_packages.py", "build.py", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
             src = HERE / script
             if src.is_file():
                 img.put(src, script)
@@ -208,6 +208,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         img.write("cran-install-packages-v1", "1\n")
         # The kernel looks for this file before it sends the package list of the installed image.
         img.write("cran-install-list-v1", "1\n")
+        # The kernel looks for this file before it sends a package from the AUR.
+        img.write("cran-install-aur-v1", "1\n")
         (tree / "apps/pkgbuilder.sh").chmod(0o755)
         img.write("apps/pkgbuilder.x11", "")
 

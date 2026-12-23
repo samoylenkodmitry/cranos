@@ -437,6 +437,7 @@ fn sync_cover(
         }
         while input::pop().is_some() {}
     }
+    keyboard::apply();
     *cover = shown.then(|| lock_screen::Cover::new((fb.width, fb.height), ui_scale, fonts, dark));
     ui.set_hidden(shown);
     true

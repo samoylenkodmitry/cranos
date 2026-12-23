@@ -49,6 +49,10 @@ pub fn stream_save_outcome(applied_msg: &str, save: Result<(), &str>) -> StreamS
     }
 }
 
+/// Shortcuts with an action that the first versions of the list do not know. Such a version refuses the
+/// whole file for an unknown action in `hotkey.`, but it keeps a line with an unknown key.
+const NEW_HOTKEY: &str = "hotkeys.new.";
+
 pub const STORE_PATH: &str = "/esp/CRANCFG.DAT";
 pub const MAGIC: &[u8; 8] = b"CRNCFG01";
 pub const MAX_BYTES: usize = 32 * 1024;
@@ -856,7 +860,8 @@ impl SystemConfig {
                 if self.hotkeys[..i].iter().any(|prev| prev.id == hk.id) {
                     return Err("duplicate hotkey binding id");
                 }
-                body.push_str(&format!("hotkey.{}={}\n", hk.id, hk.encode_value()?));
+                let list = if hk.action == HotkeyAction::LockScreen { NEW_HOTKEY } else { "hotkey." };
+                body.push_str(&format!("{list}{}={}\n", hk.id, hk.encode_value()?));
             }
         }
         encode_profiles(&self.profiles, &mut body)?;
@@ -1105,9 +1110,17 @@ impl SystemConfig {
                         _ => return Err("invalid hotkeys.custom"),
                     };
                 }
-                _ if key.starts_with("hotkey.") => {
-                    let id = &key["hotkey.".len()..];
-                    let binding = HotkeyBinding::decode_entry(id, value)?;
+                _ if key.starts_with("hotkey.") || key.starts_with(NEW_HOTKEY) => {
+                    let binding = match key.strip_prefix(NEW_HOTKEY) {
+                        None => HotkeyBinding::decode_entry(&key["hotkey.".len()..], value)?,
+                        Some(id) => match HotkeyBinding::decode_entry(id, value) {
+                            Ok(binding) => binding,
+                            Err(_) => {
+                                cfg.unknown.push(String::from(raw_line));
+                                continue;
+                            }
+                        },
+                    };
                     if cfg.hotkeys.iter().any(|b| b.id == binding.id) {
                         return Err("duplicate hotkey binding id");
                     }

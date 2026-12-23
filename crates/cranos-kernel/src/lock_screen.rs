@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::hotkeys::{HotkeyAction, HotkeyModifiers};
 use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Screen, View};
 use cranos_runtime::session_end::{Goal, Origin};
 use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
@@ -21,7 +22,7 @@ use cranpose::prelude::*;
 pub use cranos_runtime::lock::Task;
 
 use crate::cranpose_host::CranposeHost;
-use crate::input::{InputEvent, KeyCode};
+use crate::input::{self, InputEvent, KeyCode};
 use crate::sync::SpinMutex;
 use crate::ui_kit::counted;
 use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
@@ -136,6 +137,9 @@ struct Picture {
     /// The display is off. Nothing else shows.
     dark: bool,
     screen: View,
+    /// The active layout, when the person can choose another one.
+    layout: Option<&'static str>,
+    caps_lock: bool,
     time: String,
     date: String,
     ends: Option<End>,
@@ -159,8 +163,11 @@ fn picture((time, date): (String, String), dark: bool) -> Picture {
     if dark {
         return Picture { dark, ..Picture::default() };
     }
+    let keyboard = input::keyboard_status();
     Picture {
         dark,
+        layout: keyboard.can_switch.then(|| keyboard.layout.name()),
+        caps_lock: keyboard.caps_lock,
         screen: SCREEN.lock().view(cpu::now_nanos()),
         time,
         date,
@@ -176,6 +183,7 @@ fn picture((time, date): (String, String), dark: bool) -> Picture {
 enum Click {
     Enter,
     Cancel,
+    NextLayout,
     End(Goal),
     KeepRunning,
 }
@@ -217,6 +225,10 @@ impl Cover {
     /// Takes a key. The other events go to the user interface.
     pub fn takes(&mut self, event: InputEvent) -> bool {
         let press = match event {
+            InputEvent::KeyDown { key, ctrl, shift, alt } if switches_layout(key, ctrl, shift, alt) => {
+                input::next_layout();
+                return true;
+            }
             InputEvent::KeyDown { ctrl: true, .. } | InputEvent::KeyDown { alt: true, .. } => return true,
             InputEvent::KeyDown { key, .. } => match key {
                 KeyCode::Char(letter) => Press::Char(letter),
@@ -238,6 +250,7 @@ impl Cover {
             match click {
                 Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
                 Click::Cancel => with(Screen::cancel),
+                Click::NextLayout => input::next_layout(),
                 // The panel of the desktop names the programs. This screen shows only their number, so a
                 // person who comes by learns no name and ends no program by force.
                 Click::End(goal) => {
@@ -262,6 +275,15 @@ impl Cover {
             }
         }
     }
+}
+
+/// The shortcut of the desktop for the next keyboard layout.
+fn switches_layout(key: KeyCode, ctrl: bool, shift: bool, alt: bool) -> bool {
+    let mods = HotkeyModifiers { ctrl, alt, shift, meta: input::meta_pressed() };
+    key.hotkey_name().is_some_and(|key| {
+        let bindings = system_config::effective_hotkeys();
+        bindings.iter().any(|binding| binding.action == HotkeyAction::SwitchKeyboard && binding.chord.matches(mods, &key))
+    })
 }
 
 const WHITE: Color = Color(1.0, 1.0, 1.0, 1.0);
@@ -308,6 +330,7 @@ fn click(state: &Rc<State>, click: Click) -> impl Fn() + 'static {
 #[composable(no_skip)]
 fn Entry(shown: &Picture, state: &Rc<State>) {
     let (view, state) = (shown.screen.clone(), Rc::clone(state));
+    let (layout, caps_lock) = (shown.layout, shown.caps_lock);
     Column(
         Modifier::empty(),
         ColumnSpec::default()
@@ -326,6 +349,9 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
             let message = if view.busy { "Checking…".into() } else { view.message.clone() };
             Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
             let (enter, cancel) = (view.field.is_some() && !view.busy && view.letters > 0, view.cancel);
+            if view.field.is_some() {
+                Keys(layout, caps_lock, &state);
+            }
             let state = Rc::clone(&state);
             Row(
                 Modifier::empty(),
@@ -338,6 +364,27 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
                     PushButton("lock:enter".into(), name.into(), ButtonKind::Primary, enter, click(&state, Click::Enter));
                 },
             );
+        },
+    );
+}
+
+/// The keyboard layout and Caps Lock, because the field does not show the typed letters.
+#[composable(no_skip)]
+fn Keys(layout: Option<&'static str>, caps_lock: bool, state: &Rc<State>) {
+    let state = Rc::clone(state);
+    Row(
+        Modifier::empty().height(28.0),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            if let Some(name) = layout {
+                let label = format!("Keyboard: {name}");
+                PushButton("lock:keyboard".into(), label, ButtonKind::Normal, true, click(&state, Click::NextLayout));
+            }
+            if caps_lock {
+                Label("Caps Lock is on.".into(), text(WHITE, size::BODY), Modifier::empty().test_tag("lock:caps"));
+            }
         },
     );
 }

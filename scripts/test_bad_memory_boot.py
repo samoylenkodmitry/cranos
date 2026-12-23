@@ -67,8 +67,9 @@ class Computer(Desktop):
         while self.check()["state"] == "runs":
             # Each picture takes new memory and gives it back, so it takes blocks from the check.
             self.client.get("/screen.bmp", timeout=45)
+            time.sleep(0.5)
             turn += 1
-            assert turn < 2000, self.check()
+            assert turn < 400, self.check()
         return self.check()
 
 
@@ -124,6 +125,7 @@ def run(args, tmp, ram):
                 if any("memory of this computer is faulty" in c["label"] for c in d.controls()):
                     d.screen("bad-memory-notice")
                     noticed.set()
+                time.sleep(0.5)
 
         watch = threading.Thread(target=look)
         watch.start()

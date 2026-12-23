@@ -1699,7 +1699,7 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
         let (runs, sh) = (memory.runs, Rc::clone(&sh));
         Rows::default().row(memory.line(), detail, move || {
             if !runs {
-                button(&sh, "diagnostics:memory", "Check Again", ButtonKind::Normal, UiAction::CheckMemory);
+                button(&sh, "diagnostics:memory", "Check Memory Again", ButtonKind::Normal, UiAction::CheckMemory);
             }
         });
     });

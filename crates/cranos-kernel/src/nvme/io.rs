@@ -1,7 +1,37 @@
 //! Synchronous and cooperative transfers share one bounded DMA region.
-use super::{NvmeCmd, NvmeController};
+use super::controller::NvmeController;
+use super::queue::NvmeCmd;
+use super::{background, cpu};
 
 impl NvmeController {
+    /// Waits for one command. The wait ends early when the controller stops or leaves the bus.
+    /// The next request starts the recovery after an error.
+    fn run(&mut self, cmd: NvmeCmd, timeout_ms: u64) -> Result<(), &'static str> {
+        let cid = self.io_q.submit(cmd);
+        let start = cpu::now_nanos();
+        self.command_started(start);
+        loop {
+            if let Some(result) = self.io_q.completion(cid) {
+                if self.io_q.fault().is_none() {
+                    self.recovery.answered();
+                }
+                return result.map(|_| ());
+            }
+            let now = cpu::now_nanos();
+            if self.stopped_during_command(now) {
+                self.io_q.retire();
+                background::wake();
+                return Err("the NVMe controller stopped");
+            }
+            if now >= start + timeout_ms * 1_000_000 {
+                self.io_q.abandon(cid);
+                background::wake();
+                return Err("NVMe command timeout");
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     // The queue must be available before we touch the PRP list. No caller
     // supplies a physical address to the controller.
     pub(super) fn transfer_command(
@@ -40,7 +70,7 @@ impl NvmeController {
         let mut cmd = NvmeCmd::ZERO;
         cmd.cdw0 = 0x00; // NVM Flush
         cmd.nsid = nsid;
-        self.io_q.submit_and_wait(cmd, 3_000).map(|_| ())
+        self.run(cmd, 3_000)
     }
 
     pub(super) fn write_bytes_bounce_noflush(
@@ -67,7 +97,7 @@ impl NvmeController {
             // Read-modify-write whenever the write doesn't cover whole sectors cleanly
             if in_sec != 0 || take != total_span {
                 let cmd = self.transfer_command(nsid, sector_size, lba, need_sectors, false)?;
-                self.io_q.submit_and_wait(cmd, 5_000)?;
+                self.run(cmd, 5_000)?;
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -77,7 +107,7 @@ impl NvmeController {
                 );
             }
             let cmd = self.transfer_command(nsid, sector_size, lba, need_sectors, true)?;
-            self.io_q.submit_and_wait(cmd, 5_000)?;
+            self.run(cmd, 5_000)?;
             byte_off += take as u64;
             src = &src[take..];
         }
@@ -120,7 +150,7 @@ impl NvmeController {
                 .div_ceil(sector_size)
                 .min(max_bounce_sectors);
             let cmd = self.transfer_command(nsid, sector_size, lba, need_sectors, false)?;
-            self.io_q.submit_and_wait(cmd, 5_000)?;
+            self.run(cmd, 5_000)?;
             let avail = need_sectors * sector_size - in_sec;
             let take = remaining.min(avail);
             unsafe {

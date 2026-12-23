@@ -1,7 +1,8 @@
-//! One outstanding command per queue. Both polling paths use the same
-//! recovery state before touching shared DMA memory.
+//! One outstanding command per queue. A command without a caller keeps the
+//! queue and its DMA memory until its completion or a controller reset.
 use super::cpu;
 use core::sync::atomic::{Ordering, fence};
+use cranos_runtime::nvme_recovery::{CommandIds, Fault};
 
 pub(super) const Q_DEPTH: usize = 32;
 
@@ -48,20 +49,15 @@ struct NvmeCqe {
     dw3: u32,
 }
 
-enum Recovery {
-    Ready,
-    LateRead(u16),
-    Retired,
-}
-
 pub(super) struct NvmeQueue {
-    recovery: Recovery,
+    /// The queue accepts no new command while this field has a value.
+    fault: Option<Fault>,
+    ids: CommandIds,
     sq_phys: u64,
     cq_phys: u64,
     sq_tail: usize,
     cq_head: usize,
     cq_phase: bool,
-    next_cid: u16,
     sq_db: u64,
     cq_db: u64,
 }
@@ -69,7 +65,8 @@ pub(super) struct NvmeQueue {
 impl NvmeQueue {
     pub(super) fn new(sq_phys: u64, cq_phys: u64, sq_db: u64, cq_db: u64) -> Self {
         Self {
-            recovery: Recovery::Ready,
+            fault: None,
+            ids: CommandIds::default(),
             sq_phys,
             cq_phys,
             sq_db,
@@ -77,48 +74,60 @@ impl NvmeQueue {
             sq_tail: 0,
             cq_head: 0,
             cq_phase: true,
-            next_cid: 1,
         }
     }
 
-    // A read can finish after its caller has gone away. Never deliver that
-    // reply to a new caller. A write or flush has an uncertain commit result
-    // and requires reset. An unrelated completion proves nothing about DMA.
-    pub(super) fn timeout(&mut self, cid: u16, read: bool) {
-        self.recovery = if read {
-            Recovery::LateRead(cid)
-        } else {
-            Recovery::Retired
-        };
+    /// The caller stops its wait. The controller can still use the DMA memory.
+    /// The late reply never reaches a new caller.
+    pub(super) fn abandon(&mut self, cid: u16) {
+        self.fault = Some(Fault::Timeout(cid));
     }
 
+    /// Only a controller reset brings this queue back.
     pub(super) fn retire(&mut self) {
-        self.recovery = Recovery::Retired;
+        self.fault = Some(Fault::Broken);
+    }
+
+    pub(super) fn fault(&self) -> Option<Fault> {
+        self.fault
+    }
+
+    pub(super) fn rings(&self) -> (u64, u64) {
+        (self.sq_phys, self.cq_phys)
     }
 
     pub(super) fn prepare(&mut self) -> Result<(), &'static str> {
-        match self.recovery {
-            Recovery::Ready => Ok(()),
-            Recovery::Retired => Err("NVMe queue retired"),
-            Recovery::LateRead(cid) => match self.completion(cid) {
-                None => Err("NVMe read still outstanding"),
-                Some(Err(error)) => {
-                    self.retire();
-                    Err(error)
-                }
-                Some(Ok(_)) => {
-                    self.recovery = Recovery::Ready;
-                    Ok(())
-                }
-            },
+        // A completion of another command proves nothing about DMA. It retires
+        // the queue. The matching one ends the DMA with any status.
+        if let Some(Fault::Timeout(cid)) = self.fault
+            && self.completion(cid).is_some()
+            && self.fault != Some(Fault::Broken)
+        {
+            self.fault = None;
         }
+        match self.fault {
+            None => Ok(()),
+            Some(Fault::Timeout(_)) => Err("NVMe command still outstanding"),
+            Some(Fault::Broken) => Err("NVMe queue retired"),
+        }
+    }
+
+    /// The controller must be unable to read or write memory at this point.
+    /// Command identifiers continue. An old completion matches no new command.
+    pub(super) fn reset(&mut self) {
+        unsafe {
+            core::ptr::write_bytes(self.sq_phys as *mut NvmeCmd, 0, Q_DEPTH);
+            core::ptr::write_bytes(self.cq_phys as *mut NvmeCqe, 0, Q_DEPTH);
+        }
+        fence(Ordering::SeqCst);
+        (self.sq_tail, self.cq_head, self.cq_phase) = (0, 0, true);
+        self.fault = None;
     }
 
     // The caller must prepare the queue before filling the DMA buffer.
     pub(super) fn submit(&mut self, mut cmd: NvmeCmd) -> u16 {
-        debug_assert!(matches!(self.recovery, Recovery::Ready));
-        let cid = self.next_cid;
-        self.next_cid = self.next_cid.wrapping_add(1);
+        debug_assert!(self.fault.is_none());
+        let cid = self.ids.next();
         cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | ((cid as u32) << 16);
 
         unsafe {
@@ -171,8 +180,7 @@ impl NvmeQueue {
                 return result;
             }
             if cpu::now_nanos() >= deadline {
-                // Opcode 2 is Read on the I/O queue or Get Log Page on admin.
-                self.timeout(cid, cmd.cdw0 & 0xff == 2);
+                self.abandon(cid);
                 return Err("NVMe command timeout");
             }
             core::hint::spin_loop();

@@ -88,23 +88,37 @@ pub fn is_writable(disk_idx: usize) -> bool {
     disk_idx < nvme::disk_count()
 }
 
-/// Writes `src` bytes without forcing a per-write hardware NVM Flush. Callers must issue
-/// [`flush_disk`] on explicit guest flush/fsync/unmount barriers.
-pub fn write_bytes_noflush(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
-    let n_nvme = nvme::disk_count();
-    if disk_idx < n_nvme {
-        return nvme::write_bytes_noflush(disk_idx, byte_offset, src);
-    }
-    Err("block device backend is read-only")
+/// A disk in use by a guest that keeps its own view of the contents. See [`nvme::OpenDisk`].
+#[derive(Clone, Copy)]
+pub struct OpenDisk {
+    pub index: usize,
+    nvme: Option<nvme::OpenDisk>,
 }
 
-/// Issues a hardware flush command so prior [`write_bytes_noflush`] writes are durable.
-pub fn flush_disk(disk_idx: usize) -> Result<(), &'static str> {
-    let n_nvme = nvme::disk_count();
-    if disk_idx < n_nvme {
-        return nvme::flush_disk(disk_idx);
+impl OpenDisk {
+    pub fn new(index: usize) -> Self {
+        Self {
+            index,
+            nvme: nvme::OpenDisk::new(index).ok(),
+        }
     }
-    Ok(())
+
+    pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
+        match &self.nvme {
+            Some(disk) => disk.read(offset, dst),
+            None => read_bytes(self.index, offset, dst),
+        }
+    }
+
+    /// The data can stay in the write cache of the drive until `flush`.
+    pub fn write(&mut self, offset: u64, src: &[u8]) -> Result<(), &'static str> {
+        let disk = self.nvme.as_mut().ok_or("block device backend is read-only")?;
+        disk.write(offset, src)
+    }
+
+    pub fn flush(&mut self) -> Result<(), &'static str> {
+        self.nvme.as_mut().map_or(Ok(()), nvme::OpenDisk::flush)
+    }
 }
 
 /// Probes standard superblock offsets (`0`, `1 KiB`, `32 KiB`, `64 KiB`) inside a partition

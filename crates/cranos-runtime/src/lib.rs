@@ -67,6 +67,7 @@ mod math;
 pub mod mp_table;
 pub mod net_iface;
 pub mod npt_plan;
+pub mod nvme_recovery;
 pub mod pci_passthrough;
 pub mod pit;
 pub mod power_policy;

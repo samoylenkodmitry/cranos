@@ -74,6 +74,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod lock;
 #[cfg(all(
     any(
         target_os = "zkvm",

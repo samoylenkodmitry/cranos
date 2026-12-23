@@ -1139,6 +1139,14 @@ impl<'a> MmioBus<'a> {
         self.volume = Some((VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_FLUSH, 1), BlkBacking::Volume(volume)));
     }
 
+    /// See [`crate::guest_volume::Volume::superblock_fingerprint`]. Returns 0 without an open home.
+    pub fn home_fingerprint(&mut self) -> u64 {
+        match &mut self.volume {
+            Some((_, BlkBacking::Volume(volume))) => volume.superblock_fingerprint(),
+            _ => 0,
+        }
+    }
+
     pub fn attach_volume_proxy(&mut self, len: u64, channel: &'a ApBlkChannel) {
         self.volume = Some((
             VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_FLUSH, 1),

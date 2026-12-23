@@ -4442,6 +4442,39 @@ fn kernel_main(
                         }
                     }
                 }
+                if matches!(key, KeyCode::Escape)
+                    && !ctrl
+                    && !alt
+                    && !shift
+                    && !shared.borrow().desktop.has_popover()
+                    && !live_window::has_grabbing_v2_popup()
+                    && let Some(fs_wid) = ui
+                        .top_normal_window()
+                        .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
+                        .and_then(live_window::resolve_v2_focus_target)
+                        .filter(|&wid| live_window::is_v2_window_fullscreen(wid))
+                {
+                    let decision = key_tracker.on_key_down(
+                        cranos_runtime::focus_contract::KeyDownInput {
+                            key_code,
+                            is_repeat: key_code != 0 && key_tracker.is_held(key_code),
+                            matches_host_global: true,
+                            one_shot_global: true,
+                            intercept_in_guest: true,
+                            matches_focused_menu_shortcut: false,
+                        },
+                        &focus_snap,
+                    );
+                    if decision == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal
+                        && live_window::exit_v2_fullscreen(fs_wid)
+                    {
+                        shared.borrow_mut().notify();
+                        input_triggered_render = true;
+                        continue;
+                    } else if decision == cranos_runtime::focus_contract::KeyDownDecision::Swallow {
+                        continue;
+                    }
+                }
                 if key_code != 0 {
                     let _ = key_tracker.on_key_down(
                         cranos_runtime::focus_contract::KeyDownInput {

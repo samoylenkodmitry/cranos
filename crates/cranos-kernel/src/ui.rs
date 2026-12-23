@@ -1207,7 +1207,11 @@ pub fn CranosApp(handle: UiHandle) {
                 },
             );
 
-            shell_ui::DockArea(rev.get(), bar.clone());
+            if !crate::live_window::has_focused_fullscreen_v2_window()
+                || bar.0.borrow().desktop.has_popover()
+            {
+                shell_ui::DockArea(rev.get(), bar.clone());
+            }
                 },
             );
             crate::launcher::LauncherWindow(rev.get(), handle.clone());

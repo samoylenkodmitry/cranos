@@ -186,6 +186,8 @@ struct surface_state {
     int is_activated;
     int is_maximized;
     int wants_maximized; /* the last request of the program, or the state from the desktop */
+    int is_fullscreen;
+    int wants_fullscreen;
     int is_resizing;
     int popup_grab;
     int32_t geom_w, geom_h, pending_geom_w, pending_geom_h;
@@ -1622,6 +1624,8 @@ static int wm_v2_ensure_mapped(struct surface_state *s) {
         srv->transfer.answer = 0;
     if (s->wants_maximized)
         (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_MAXIMIZED, 1);
+    if (s->wants_fullscreen)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_FULLSCREEN, 1);
     return 1;
 }
 
@@ -2596,6 +2600,8 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
             target->is_maximized = (state_r10 & CRANOS_STATE_MAXIMIZED) != 0;
             target->wants_maximized = target->is_maximized;
+            target->is_fullscreen = (state_r10 & CRANOS_STATE_FULLSCREEN) != 0;
+            target->wants_fullscreen = target->is_fullscreen;
             target->is_resizing = (state_r10 & CRANOS_STATE_RESIZING) != 0;
             if (target->xdg_toplevel)
                 send_xdg_configure(target);
@@ -3081,6 +3087,10 @@ static void send_xdg_configure(struct surface_state *s) {
             if (s->is_maximized) {
                 uint32_t *st = wl_array_add(&states, sizeof(*st));
                 if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+            }
+            if (s->is_fullscreen) {
+                uint32_t *st = wl_array_add(&states, sizeof(*st));
+                if (st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
             }
             if (s->is_resizing) {
                 uint32_t *st = wl_array_add(&states, sizeof(*st));
@@ -4572,17 +4582,22 @@ static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, in
     if (s->v2_mapped)
         (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
 }
-static void toplevel_reconfigure(struct wl_client *c, struct wl_resource *r) {
-    (void)c;
-    struct surface_state *s = wl_resource_get_user_data(r);
-    if (s)
-        send_xdg_configure(s);
+static void set_fullscreen(struct surface_state *s, int on) {
+    if (!s)
+        return;
+    s->wants_fullscreen = on;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_FULLSCREEN, (uint64_t)on);
+    /* The program waits for an answer. The full-screen size follows when the desktop agrees. */
+    send_xdg_configure(s);
 }
-static void toplevel_set_fs(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) {
+static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) {
     (void)c; (void)o;
-    struct surface_state *s = wl_resource_get_user_data(r);
-    if (s)
-        send_xdg_configure(s);
+    set_fullscreen(wl_resource_get_user_data(r), 1);
+}
+static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    set_fullscreen(wl_resource_get_user_data(r), 0);
 }
 static void set_maximized(struct surface_state *s, int on) {
     if (!s)
@@ -4620,8 +4635,8 @@ static const struct xdg_toplevel_interface toplevel_impl = {
     .set_min_size = toplevel_set_min_size,
     .set_maximized = toplevel_set_maximized,
     .unset_maximized = toplevel_unset_maximized,
-    .set_fullscreen = toplevel_set_fs,
-    .unset_fullscreen = toplevel_reconfigure,
+    .set_fullscreen = toplevel_set_fullscreen,
+    .unset_fullscreen = toplevel_unset_fullscreen,
     .set_minimized = toplevel_set_minimized,
 };
 
@@ -4667,6 +4682,8 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     s->xdg_toplevel = tr;
     s->csd_mode = 1;
     s->wants_maximized = 0;
+    s->is_fullscreen = 0;
+    s->wants_fullscreen = 0;
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
 }
 

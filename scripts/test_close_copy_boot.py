@@ -267,7 +267,8 @@ def main():
             with store.open("wb") as file:
                 for _ in range(args.store):
                     file.write(b"\1" * (1 << 20))
-        build_data_disk(tmp / "programs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel, store)
+        build_data_disk(tmp / "programs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
+                        store=store)
         shutil.rmtree(tmp / "root")
         # The homes are on a disk of their own.
         (tmp / "empty").touch()

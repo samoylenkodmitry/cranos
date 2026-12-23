@@ -10,7 +10,8 @@
 //! old write never lands on a newer copy.
 
 use super::{
-    NEVER, NEXT_PROBE, STORE, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for, ensure_store_open,
+    NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
+    ensure_store_open,
 };
 use crate::cpu::now_nanos;
 use crate::nvme;
@@ -32,8 +33,8 @@ use sha2::{Digest, Sha256};
 
 /// One step hashes this many bytes and gives them to the disk. This takes less than a millisecond.
 const PIECE: usize = 512 * 1024;
-/// The store can open late, for example after a disk reset.
-const OPEN_LIMIT_NS: u64 = 5_000_000_000;
+/// The store can open late, for example when the storage service must start first.
+const OPEN_LIMIT_NS: u64 = 30_000_000_000;
 /// The expected time for 1 MiB before the first measurement.
 const NS_PER_MIB: u64 = 1_000_000;
 
@@ -134,7 +135,8 @@ pub fn cancel(key: &str) {
 /// Completes all jobs before a restart. The computer restarts also when the drive does not answer.
 pub fn finish() {
     let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
-    while step() && now_nanos() < limit {
+    // The storage service stands still now, so a store that waits for it does not open.
+    while step() && now_nanos() < limit && !STORE_COMES.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
 }
@@ -265,7 +267,9 @@ impl Output {
     }
 
     async fn flush(&mut self) -> Result<(), String> {
-        self.command(nvme::Job::flush(self.disk)).await
+        self.command(nvme::Job::flush(self.disk)).await?;
+        // Only this job writes the index without a flush. It did not write since the start of this one.
+        self.store(|store| store.unflushed = false)
     }
 
     async fn command(&mut self, job: nvme::Job) -> Result<(), String> {

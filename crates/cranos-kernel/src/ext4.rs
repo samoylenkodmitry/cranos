@@ -1379,6 +1379,21 @@ impl OpenFile {
     }
 }
 
+/// Returns the disk, the first byte of the partition and the path of a file without links, like
+/// `/cranos/snapshots.img`.
+pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
+    let (vol, rel) = resolve_vol_and_path(path)?;
+    let names = vol.resolve_path_depth(&rel, 0)?.1;
+    Ok((vol.disk_idx, vol.part_byte_start, format!("/{}", names.join("/"))))
+}
+
+/// Returns true when no change of the file system waits in its journal.
+pub fn is_settled(disk_idx: usize, part_byte_start: u64) -> Result<bool, &'static str> {
+    let mut superblock = [0u8; 1024];
+    block::read_bytes(disk_idx, part_byte_start + 1024, &mut superblock)?;
+    Ok(cranos_runtime::storage_service::ext4_is_settled(&superblock))
+}
+
 /// Returns ext4 volume indices backed by writable bare-metal NVMe disks.
 pub fn nvme_vol_indices() -> Vec<usize> {
     let n_nvme = crate::nvme::disk_count();

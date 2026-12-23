@@ -3283,11 +3283,7 @@ impl VmExecState<'_> {
                                 & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
                                 != 0;
                             let home = match self.window {
-                                Some(Window::Application(_, _, Some(home_id))) => Some(
-                                    crate::guest_volume::Volume::open(home_id)
-                                        .ok()
-                                        .map_or(0, |mut vol| vol.superblock_fingerprint()),
-                                ),
+                                Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
                                 Some(Window::Application(id, _, None)) => {
                                     crate::home_mark::keep(id.surface, exit_after)
                                 }
@@ -4244,8 +4240,7 @@ async unsafe fn run_guest_sliced_ex(
             mmio_bus.enable_render(owner, backend);
         }
         if let Some(id) = volume {
-            crate::guest_volume::closed(id).await?;
-            let vol = crate::guest_volume::Volume::open(id)?;
+            let vol = crate::guest_volume::ready(id).await?;
             if let Some((ref res, _)) = smp_vcpus
                 && let crate::svm_smp::SmpSlot::App(slot_idx) = res.slot()
             {
@@ -5552,7 +5547,7 @@ pub async fn run_installed_with_handoff(
         };
         let Some((_, true)) = crate::storage_bridge::active_service_vol(&vol) else {
             return Err(format!(
-                "volume '{vol}' is not mounted read-write by storage-service (close legacy .img containers on {vol} or choose another volume)"
+                "The storage service cannot write to '{vol}', so the home folders on it stay closed. Eject the disks and try again. An old STORAGE.CPO can be the reason too."
             ));
         };
         let svc_path = format!("/{vol}{rel}");
@@ -5684,12 +5679,7 @@ pub async fn run_installed_with_handoff(
     let snapshot_image = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
-        crate::guest_volume::closed(home_id).await?;
-        Some(
-            crate::guest_volume::Volume::open(home_id)
-                .ok()
-                .map_or(0, |mut v| v.superblock_fingerprint()),
-        )
+        Some(crate::guest_volume::ready(home_id).await?.superblock_fingerprint())
     } else {
         home_number
     };
@@ -5765,6 +5755,9 @@ pub async fn run_installed_with_handoff(
                     )
             })
         })
+        // The program changes its home without a trace in the proof. After a loss of power the same
+        // copy must not continue again. The mark does this work for a home folder.
+        .filter(|_| target.home.is_none() || crate::vm_snapshot_store::forget(&app_key))
     } else {
         None
     };

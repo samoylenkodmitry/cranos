@@ -593,6 +593,27 @@ pub struct MappedSurfaceV2 {
     pub newest_accepted_seq: u64,
     pub front: Option<Arc<FrameV2>>,
     pub pending: Option<Arc<FrameV2>>,
+    request: SizeRequest,
+}
+
+/// Last size that went to the guest. The guest names it again at each change of the focus.
+#[derive(Clone, Copy, Debug, Default)]
+struct SizeRequest {
+    size: (u32, u32),
+    flags: u64,
+    answered: bool,
+}
+
+impl MappedSurfaceV2 {
+    fn newest_size(&self) -> Option<(u32, u32)> {
+        self.pending.as_ref().or(self.front.as_ref()).map(|f| (f.geom_w, f.geom_h))
+    }
+
+    /// Size that the program took on its own after it had answered the last request.
+    fn own_size(&self) -> Option<(u32, u32)> {
+        let free = self.request.answered && self.request.flags & STATE_MAXIMIZED == 0;
+        self.newest_size().filter(|&size| free && size != self.request.size)
+    }
 }
 
 /// Outcome of submitting a `PRESENT_V2_GVA` frame to [`WindowSurfaceTableV2`].
@@ -743,6 +764,7 @@ impl WindowSurfaceTableV2 {
                     newest_accepted_seq: 0,
                     front: None,
                     pending: None,
+                    request: SizeRequest::default(),
                 });
                 MetaResultV2::Mapped { host_id, host_token }
             }
@@ -957,6 +979,7 @@ impl WindowSurfaceTableV2 {
 
         let win = &mut self.windows[idx];
         win.newest_accepted_seq = desc.commit_seq;
+        win.request.answered |= (desc.geom_w, desc.geom_h) == win.request.size;
         win.pending = Some(frame);
         self.retained_bytes = projected;
         PresentResultV2::Accepted {
@@ -990,9 +1013,21 @@ impl WindowSurfaceTableV2 {
         scale_milli: u64,
         state_flags: u64,
     ) -> bool {
-        let Some(win) = self.windows.iter().find(|w| w.host_id == host_id) else {
+        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
             return false;
         };
+        if kind == RESIZE {
+            let size = (a, b);
+            let answered = win.newest_size() == Some(size);
+            win.request = SizeRequest { size, flags: state_flags, answered };
+        } else if kind == FOCUS
+            && let Some((w, h)) = win.own_size()
+        {
+            // Without this the guest would go back to the size of the last request.
+            let flags = win.request.flags;
+            self.push_event(host_id, RESIZE, w, h, scale_milli, flags);
+            return self.push_event(host_id, FOCUS, a, b, scale_milli, state_flags);
+        }
         let Some(ev) = PollEventV2::encode(
             kind,
             a,

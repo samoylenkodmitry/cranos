@@ -185,6 +185,12 @@ def own_title_bar(d):
     after = windows(d)[host]
     assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
 
+    # The program changes its size on its own. The window follows. The size stays when the focus
+    # moves to a dialog, although the last request of the desktop named the size before.
+    key("g")
+    shows(host, 1, 1, 0, 520, 340)
+    wait("a larger window", lambda ws: (ws[host]["w"], ws[host]["h"]) == (520, 340))
+
     # A dialog that blocks the window asks for the dock. Both go there and come back together.
     # The dialog has the focus before and after.
     key("d")
@@ -192,6 +198,7 @@ def own_title_bar(d):
     [dialog] = both.keys() - {host}
     wait("focus of the dialog", lambda ws: ws[dialog]["focused"])
     shows(dialog, 0, 1, 0)
+    shows(host, 1, 0, 0, 520, 340)
 
     # The dialog keeps its size and its place. Its next key proves that the desktop handled the
     # request before it.
@@ -256,6 +263,9 @@ def exercise(client, log_path, capture):
     twins = wait("three windows", lambda ws: len(ws) == 3 and ws)
     titles = {w["title"] for w in twins.values()}
     assert titles == {title(0, 0, 0)}, twins
+    # The desktop shows each picture in its own size, also the small one.
+    views = [d.control(window_id=host, tag="guest:view") for host in twins]
+    assert sorted((v["w"], v["h"]) for v in views) == [(220, 120), (480, 300), (480, 300)], views
     # Move the windows apart. Each view and each title bar is then in reach.
     for host, target in zip(sorted(twins), ((420, 300), (1040, 300), (420, 680))):
         x, y = d.center(d.control(window_id=host, tag="window:title"))

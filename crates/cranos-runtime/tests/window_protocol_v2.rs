@@ -4,9 +4,10 @@ use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, GuestSize, LogicalRect, META_FLAG_ANCHOR_RECT,
-    META_FLAG_CSD, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE,
-    PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PresentResultV2, PresentV2, SCALE_1X_MILLI,
-    STATE_ACTIVATED, WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2,
+    META_FLAG_CSD, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2,
+    PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
+    PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED, WM_V2_VERSION, WindowMetaV2,
+    WindowSurfaceTableV2,
 };
 
 fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
@@ -617,4 +618,56 @@ fn equal_limits_fix_the_size_of_a_window() {
     (meta.op, meta.host_token, meta.max_h) = (MetaOpV2::Update as u32, host_token, 0);
     assert_eq!(table.handle_meta(&meta, || unreachable!()), MetaResultV2::Updated(host_id));
     assert!(table.by_host_id(host_id).unwrap().resizable);
+}
+
+#[test]
+fn a_focus_change_keeps_the_size_that_the_program_chose() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let meta = zero_meta(MetaOpV2::Map, 1);
+    let MetaResultV2::Mapped { host_id, host_token } = table.handle_meta(&meta, || HostWindowId(9)) else {
+        panic!("not mapped");
+    };
+    let mut seq = 0;
+    let mut show = |table: &mut WindowSurfaceTableV2, (w, h): (u32, u32)| {
+        seq += 1;
+        let frame = make_present(1, host_token, seq, w, h, (0, 0, w, h), PixelFormatV2::Xrgb8888);
+        let answer = table.present(&frame, vec![0; (w * h * 4) as usize]);
+        assert!(matches!(answer, PresentResultV2::Accepted { .. }));
+    };
+    let focus = |table: &mut WindowSurfaceTableV2, on: u32| {
+        assert!(table.push_event(host_id, FOCUS, on, 0, SCALE_1X_MILLI, 0));
+        let mut events = Vec::new();
+        loop {
+            let event = table.poll_event();
+            if event == PollEventV2::EMPTY {
+                return events;
+            }
+            events.push((event.kind(), event.a(), event.b()));
+        }
+    };
+    let ask = |table: &mut WindowSurfaceTableV2, (w, h): (u32, u32), flags| {
+        assert!(table.push_event(host_id, RESIZE, w, h, SCALE_1X_MILLI, flags));
+    };
+
+    // The desktop asked for no size. The program is free.
+    show(&mut table, (300, 200));
+    assert_eq!(focus(&mut table, 1), [(FOCUS, 1, 0)]);
+
+    // A focus change before the answer must not take the request back.
+    ask(&mut table, (640, 480), STATE_ACTIVATED);
+    show(&mut table, (300, 200));
+    assert_eq!(focus(&mut table, 0), [(RESIZE, 640, 480), (FOCUS, 0, 0)]);
+    show(&mut table, (640, 480));
+    assert_eq!(focus(&mut table, 1), [(FOCUS, 1, 0)]);
+
+    // The program answered and then took another size. The guest learns it before the focus.
+    show(&mut table, (320, 260));
+    assert_eq!(focus(&mut table, 0), [(RESIZE, 320, 260), (FOCUS, 0, 0)]);
+    assert_eq!(focus(&mut table, 1), [(FOCUS, 1, 0)]);
+
+    // A window over the whole desktop keeps the size of the desktop.
+    ask(&mut table, (1024, 700), STATE_MAXIMIZED);
+    show(&mut table, (1024, 700));
+    show(&mut table, (320, 260));
+    assert_eq!(focus(&mut table, 0), [(RESIZE, 1024, 700), (FOCUS, 0, 0)]);
 }

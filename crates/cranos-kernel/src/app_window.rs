@@ -43,6 +43,16 @@ fn work_area() -> Size {
     Size::new(w, h - TOP_BAR_H - DOCK_AREA_H)
 }
 
+/// First place of a window that wants to open at `step` from both screen edges. It stays
+/// clear of the menu bar and the dock when it fits between them.
+pub fn first_place(step: f32, width: f32, height: f32) -> Point {
+    let area = work_area();
+    Point::new(
+        step.min(area.width - width).max(0.0),
+        step.min(TOP_BAR_H + area.height - height).max(TOP_BAR_H),
+    )
+}
+
 /// Runs an action after two presses of the primary button within 400 ms.
 pub fn on_double_press(modifier: Modifier, key: u64, run: Rc<dyn Fn()>) -> Modifier {
     modifier.pointer_input(key, move |scope| {

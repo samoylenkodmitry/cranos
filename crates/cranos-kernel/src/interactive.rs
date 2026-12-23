@@ -2,7 +2,7 @@
 //! and clock belong to the desktop and survive a new build or model unload.
 use crate::applications::Entry;
 use crate::{
-    app_window::AppWindow,
+    app_window::{AppWindow, first_place},
     build_service, cpu,
     desktop_apps::DeChip,
     elf_loader, sandbox,
@@ -684,13 +684,13 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
         .collect();
     for (surface, index, name, build, labels, view, draft, fault, saved, undo) in views {
         cranpose::key(0x5255_5354_0000_0000u64 ^ surface, move || {
-            let pos = 88.0 + index as f32 * 36.0;
             let height = if matches!(view.content, Content::Input(_)) {
                 308.0
             } else {
                 228.0
             };
-            let window = rememberWindowStateAt(pos, pos, 516.0, height);
+            let place = first_place(88.0 + index as f32 * 36.0, 516.0, height);
+            let window = rememberWindowStateAt(place.x, place.y, 516.0, height);
             bind_window(surface, window);
             let labels = labels.clone();
             let count = view.detail.clone();

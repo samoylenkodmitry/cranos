@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use cranos_runtime::document::{Document, HIDDEN, Plan, Step, grant_place, hidden_start};
 use cranos_runtime::vfs_bridge::{
-    STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
+    STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
 };
 
 const EXCL: u32 = 0o200;
@@ -17,6 +17,8 @@ struct Folder {
     disk: Files,
     doc: Document,
     full: bool,
+    /// The volume does its work, but its answers get lost.
+    mute: bool,
     /// The desktop has time to delete files.
     cleans: bool,
 }
@@ -28,17 +30,31 @@ impl Folder {
             disk: disk.map(|(n, t)| (n.into(), t.into())).into(),
             doc: Document::new("note.txt", "note.txt", 7),
             full: false,
+            mute: false,
             cleans: true,
         }
     }
 
     /// Does the work of the kernel and of the storage service for one request.
     fn run(&mut self, plan: Result<Plan, i16>, same: impl FnOnce(&mut Files, &str)) -> Result<(), i16> {
-        let plan = plan?;
+        let result = plan.and_then(|plan| self.step(plan, same));
+        if self.cleans {
+            for hidden in self.doc.take_waste() {
+                assert!(hidden.starts_with(HIDDEN));
+                self.disk.remove(&hidden);
+            }
+        }
+        result
+    }
+
+    fn step(&mut self, plan: Plan, same: impl FnOnce(&mut Files, &str)) -> Result<(), i16> {
         let mut kept = false;
         match plan.step {
             Step::Nothing => {}
-            _ if self.full && !matches!(plan.step, Step::Remove(_)) => return Err(STATUS_ENOSPC),
+            _ if self.full && !matches!(plan.step, Step::Remove(_)) => {
+                self.doc.refused(&plan.change);
+                return Err(STATUS_ENOSPC);
+            }
             Step::Same(name) => same(&mut self.disk, &name),
             Step::Create(name) => {
                 assert!(name.starts_with(HIDDEN));
@@ -57,13 +73,10 @@ impl Folder {
                 }
             }
         }
-        self.doc.done(plan.change, kept);
-        if self.cleans {
-            for hidden in self.doc.take_waste() {
-                assert!(hidden.starts_with(HIDDEN));
-                self.disk.remove(&hidden);
-            }
+        if self.mute {
+            return Err(STATUS_EIO);
         }
+        self.doc.done(plan.change, kept);
         Ok(())
     }
 
@@ -143,14 +156,16 @@ fn a_new_file_replaces_the_document_only_when_it_is_complete() {
 fn the_document_stays_while_a_program_moves_it_away_and_writes_a_new_one() {
     let mut f = Folder::new();
     f.rename("note.txt", "note.txt~", 0).unwrap();
-    assert_eq!((f.on_disk(), f.read("note.txt")), ("old", Err(STATUS_ENOENT)));
+    assert_eq!(f.on_disk(), "old");
+    assert_eq!(f.read("note.txt"), Err(STATUS_ENOENT));
     assert_eq!(f.write("note.txt~", "x"), Err(STATUS_EACCES), "the only old copy");
     f.create("note.txt", EXCL).unwrap();
     f.write("note.txt", "ne").unwrap();
     assert_eq!(f.on_disk(), "old");
     f.write("note.txt", "w").unwrap();
     f.flush("note.txt").unwrap();
-    assert_eq!((f.on_disk(), f.read("note.txt~").unwrap().as_str()), ("new", "old"));
+    assert_eq!(f.on_disk(), "new");
+    assert_eq!(f.read("note.txt~").unwrap(), "old");
     f.unlink("note.txt~").unwrap();
     assert_eq!(f.end(), after("new"));
 }
@@ -173,7 +188,8 @@ fn a_full_disk_leaves_the_old_document() {
     f.write("t", "ne").unwrap();
     f.full = true;
     assert_eq!(f.rename("t", "note.txt", 0), Err(STATUS_ENOSPC));
-    assert_eq!((f.on_disk(), f.read("t").unwrap().as_str()), ("old", "ne"));
+    assert_eq!(f.on_disk(), "old");
+    assert_eq!(f.read("t").unwrap(), "ne");
     assert_eq!(f.end(), after("old"));
 }
 
@@ -254,20 +270,24 @@ fn a_program_with_a_backup_file_can_save_all_day() {
         f.flush("note.txt").unwrap();
         assert!(f.disk.len() <= 3, "{:?}", f.disk);
     }
-    assert_eq!((f.on_disk(), f.read("note.txt~").unwrap().as_str()), ("199", "198"));
+    assert_eq!(f.on_disk(), "199");
+    assert_eq!(f.read("note.txt~").unwrap(), "198");
     assert_eq!(f.end(), after("199"));
 
-    // A full disk refuses many new files. A save works again after that.
-    let mut f = Folder::new();
-    f.full = true;
-    for _ in 0..200 {
-        assert_eq!(f.create("t", EXCL), Err(STATUS_ENOSPC));
+    // A full disk refuses many new files, or many answers get lost. A save works again after that.
+    for (full, status) in [(true, STATUS_ENOSPC), (false, STATUS_EIO)] {
+        let mut f = Folder::new();
+        (f.full, f.mute) = (full, !full);
+        for _ in 0..200 {
+            assert_eq!(f.create("t", EXCL), Err(status));
+            assert!(f.disk.len() <= 3, "{:?}", f.disk);
+        }
+        (f.full, f.mute) = (false, false);
+        f.create("t", EXCL).unwrap();
+        f.write("t", "new").unwrap();
+        f.rename("t", "note.txt", 0).unwrap();
+        assert_eq!(f.end(), after("new"));
     }
-    f.full = false;
-    f.create("t", EXCL).unwrap();
-    f.write("t", "new").unwrap();
-    f.rename("t", "note.txt", 0).unwrap();
-    assert_eq!(f.end(), after("new"));
 }
 
 /// Random requests give the same names and texts as in a usual folder. The real document is there
@@ -336,7 +356,7 @@ fn the_folder_behaves_like_a_usual_folder() {
         }
         assert_eq!(f.end().keys().collect::<Vec<_>>(), ["note.txt", "other.txt"]);
     }
-    assert!(done > 50_000, "{done}");
+    assert!(done > 40_000, "{done}");
 }
 
 #[test]

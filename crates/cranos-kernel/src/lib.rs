@@ -5932,7 +5932,7 @@ fn kernel_main(
                 }
                 UiAction::StopFileChanges { guest, grant } => {
                     vfs_ro::stop_changes(guest, grant);
-                    force_render = true;
+                    shared.borrow_mut().notify();
                 }
                 UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
                 UiAction::FilesOpenWith { path, target } => {

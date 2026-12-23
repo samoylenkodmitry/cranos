@@ -259,6 +259,14 @@ impl Document {
         }
     }
 
+    /// Notes that the volume refused the step of a plan. A new file does not exist then.
+    pub fn refused(&mut self, change: &Change) {
+        let (Change::Add { hidden, .. } | Change::DocumentIs(NewName::File(hidden))) = change else { return };
+        if self.unconfirmed.as_ref() == Some(hidden) {
+            self.unconfirmed = None;
+        }
+    }
+
     fn create(&mut self, name: &str, flags: u32) -> Result<Plan, i16> {
         match self.place(name) {
             Some(_) if flags & O_EXCL != 0 => Err(STATUS_EEXIST),

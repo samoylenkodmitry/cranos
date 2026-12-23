@@ -21,7 +21,7 @@ use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
     MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_MKDIR, OP_READ, OP_RENAME, OP_REPLACE,
     OP_RMDIR, OP_STAT, OP_SYMLINK, OP_UNLINK, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
-    STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
+    STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EEXIST, STATUS_EROFS, STATUS_EXDEV,
     STATUS_OK, ScopedAccess, ScopedVfsTarget,
     ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
@@ -441,11 +441,18 @@ struct AfterStep {
 }
 
 impl AfterStep {
-    fn run(self, kept_old: bool) {
+    fn run(self, op: u16, res: &Result<VfsMessage, i16>) {
         let mut guard = GRANTS.lock();
         let session = guard.iter_mut().find(|s| s.id == self.guest);
         if let Some(open) = session.and_then(|s| s.documents.iter_mut().find(|d| d.grant == self.grant)) {
-            open.rules.done(self.change, kept_old);
+            match res {
+                Ok(answer) if answer.status == STATUS_OK => {
+                    open.rules.done(self.change, op == OP_REPLACE && answer.arg0 == 1);
+                }
+                Ok(answer) if answer.status != STATUS_EEXIST => open.rules.refused(&self.change),
+                // Nobody knows if the volume made the file. The rules keep its name for the cleaning.
+                _ => {}
+            }
             open.clean();
         }
     }
@@ -453,11 +460,9 @@ impl AfterStep {
 
 impl PendingStorageReply {
     /// Finalizes a completed `storage-service` RPC result into a guest [`VfsReply`].
-    pub fn finish(self, res: Result<VfsMessage, i16>) -> VfsReply {
-        if let (Some(after), Ok(answer)) = (self.after, &res)
-            && answer.status == STATUS_OK
-        {
-            after.run(self.op == OP_REPLACE && answer.arg0 == 1);
+    pub fn finish(&mut self, res: Result<VfsMessage, i16>) -> VfsReply {
+        if let Some(after) = self.after.take() {
+            after.run(self.op, &res);
         }
         match self.kind {
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
@@ -540,7 +545,7 @@ impl StorageVfsForward {
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
     pub fn execute_sync(self) -> VfsReply {
-        let pending = PendingStorageReply {
+        let mut pending = PendingStorageReply {
             op: self.op,
             kind: self.kind,
             after: self.after,
@@ -773,9 +778,10 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
     let open = &mut documents[at];
     let (grant, name) = first?;
     // The program can read a document that is a link, as before. A change follows no link.
+    let document = String::from(open.rules.real());
     let service = |real: &str| {
         let path = format!("{}/{real}", open.folder);
-        let only_reads = !req.is_mutating() && real == open.rules.real();
+        let only_reads = !req.is_mutating() && real == document;
         let base = if only_reads { path.len() } else { open.folder.len() };
         ServicePath { vol: open.vol.clone(), base: base as u32, path }
     };
@@ -812,7 +818,10 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
     };
     let plan = match plan {
         Ok(plan) => plan,
-        Err(status) => return refuse(status),
+        Err(status) => {
+            open.clean();
+            return refuse(status);
+        }
     };
     let mut forward = match plan.step {
         Step::Nothing => return reply(0, 0, Vec::new()),
@@ -827,7 +836,7 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
         Step::Remove(hidden) => one_file(service(&hidden), req.clone(), true, max_pay),
         Step::Replace { hidden, keep_old } => {
             let keep = if keep_old { REPLACE_KEEP_OLD } else { 0 };
-            two_paths(OP_REPLACE, service(&hidden), service(open.rules.real()), keep)
+            two_paths(OP_REPLACE, service(&hidden), service(&document), keep)
         }
     };
     if plan.change != Change::None {

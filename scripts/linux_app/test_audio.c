@@ -81,7 +81,7 @@ int main(void) {
     read_error = -EIO;
     run();
     assert(calls == 1 && opens == 11 && restarts == 1 && pauses == 10);
-    for (int i = 0; i < pauses; ++i) assert(slept[i] == (i < 7 ? 10000u << i : 1000000u));
+    for (int i = 0; i < pauses; ++i) assert(slept[i] == (i < 4 ? 10000u << i : 100000u));
 
     failed_opens = 3;
     run();

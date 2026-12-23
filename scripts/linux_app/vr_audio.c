@@ -103,9 +103,13 @@ static int restart_capture(snd_pcm_t *pcm) {
     return snd_pcm_prepare(pcm);
 }
 
-/* Wait 10 ms after the second failure in a row, then twice as long each time, up to one second. */
+/*
+ * Wait 10 ms after the second failure in a row, then twice as long each time,
+ * up to 100 ms. The guest stays silent for the rest of a pause after the
+ * device or the receiver works again.
+ */
 static void pause_after(unsigned failures) {
-    if (failures > 1 && !g_stop) usleep(failures > 8 ? 1000000 : 10000u << (failures - 2));
+    if (failures > 1 && !g_stop) usleep(failures > 5 ? 100000 : 10000u << (failures - 2));
 }
 
 static int send_period(int sock, const struct sockaddr_un *dst, const void *pcm, size_t bytes) {

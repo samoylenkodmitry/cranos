@@ -905,7 +905,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
     });
 
     SectionTitle(format!("Folders ({} of {MAX_CONTAINER_MOUNTS})", d.mounts.len()));
-    let (dr, sh) = (d.clone(), Rc::clone(shared));
+    let (dr, sh, shares) = (d.clone(), Rc::clone(shared), props.storage.shares.clone());
     Group(move || {
         let rows = Rows::default();
         for (index, mount) in dr.mounts.iter().enumerate() {
@@ -932,25 +932,21 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         if dr.mounts.is_empty() {
             rows.note("The container sees only its own home. Add a folder to share it.");
         }
-        let presets = [
-            ("home", "/vol0/home/s", MountMode::ReadOnly),
-            ("vol0", "/vol0", MountMode::ReadOnly),
-            ("ntfs0", "/ntfs0", MountMode::ReadOnly),
-            ("ntfs2", "/ntfs2", MountMode::CopyOnWrite),
-            ("esp", "/esp", MountMode::ReadOnly),
-        ];
-        let free: Vec<_> = presets.into_iter().filter(|p| !dr.mounts.iter().any(|m| m.alias == p.0)).collect();
+        let taken = |share: &ContainerMount| dr.mounts.iter().any(|m| m.alias == share.alias || m.host_path == share.host_path);
+        let free: Vec<_> = shares.iter().filter(|share| !taken(share)).cloned().collect();
         if dr.mounts.len() < MAX_CONTAINER_MOUNTS && !free.is_empty() {
             let sh2 = Rc::clone(&sh);
             rows.row("Add a folder", "", move || {
-                for (alias, path, mode) in free.iter().copied() {
+                let choices = free.iter().cloned().map(|share| {
+                    let label = share.host_path.clone();
                     let add = draft(&sh2, move |d| {
-                        if d.mounts.len() < MAX_CONTAINER_MOUNTS && !d.mounts.iter().any(|m| m.alias == alias) {
-                            d.mounts.push(ContainerMount { alias: alias.into(), host_path: path.into(), mode });
+                        if d.mounts.len() < MAX_CONTAINER_MOUNTS && !d.mounts.iter().any(|m| m.alias == share.alias) {
+                            d.mounts.push(share.clone());
                         }
                     });
-                    PushButton(format!("mount:add:{alias}"), path.into(), ButtonKind::Normal, true, add);
-                }
+                    choice(label, false, add)
+                });
+                PopUp(&sh2, "mount:add", "Add a folder", choices.collect());
             });
         }
     });

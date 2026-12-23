@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
 use cranos_shell::controls::*;
+use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
 use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::shell::*;
-use cranos_shell::theme::{self, Appearance, palette, radius, size, space, strong, text};
+use cranos_shell::theme::{self, metric, Appearance, palette, radius, size, space, strong, text};
 use cranos_shell::{FONTS, wallpaper};
 use cranpose::LayerShape;
 use cranpose::prelude::*;
@@ -86,8 +87,7 @@ fn Window(title: String, active: bool, w: f32, h: f32, body: impl Fn() + 'static
 }
 
 #[composable]
-fn Desktop() {
-    let p = palette();
+fn Backdrop() {
     let pixels = wallpaper::render(theme::appearance(), W, H);
     let image = ImageBitmap::from_rgba8(W, H, pixels).expect("wallpaper");
     Box(
@@ -95,6 +95,54 @@ fn Desktop() {
         BoxSpec::default(),
         || {},
     );
+}
+
+/// The launcher with its grid, or with the matches of a search.
+#[composable]
+fn Launch(query: &'static str) {
+    Backdrop();
+    let item = |section: &'static str, name: &str, detail: &str, icon: AppIcon, running: bool| LaunchItem {
+        tag: name.into(), name: name.into(), detail: detail.into(), icon, running, section: Some(section), words: "",
+        open: Action::new(none),
+    };
+    let (apps, system) = ("Applications", "CranOS");
+    let mut items = vec![
+        item(apps, "Google Chrome", "Linux app, Venus GPU, Saved", AppIcon::Letter("Google Chrome".into()), true),
+        item(apps, "Calculator", "Process", AppIcon::Letter("Calculator".into()), false),
+        item(apps, "App Installer", "Arch and AUR packages", AppIcon::Installer, false),
+    ];
+    for (name, icon) in [
+        ("Files", AppIcon::Files), ("AI Chat", AppIcon::Chat), ("Models", AppIcon::Models), ("CranVR", AppIcon::Headset),
+        ("System Settings", AppIcon::Settings), ("Terminal", AppIcon::Terminal), ("Code Studio", AppIcon::Editor),
+        ("Kiwix", AppIcon::Library), ("Web Search", AppIcon::Web), ("Scripts", AppIcon::Scripts), ("Containers", AppIcon::Containers),
+    ] {
+        items.push(item(system, name, "CranOS app", icon, name == "Files"));
+    }
+    let board = if query.is_empty() {
+        Board::grid(&items)
+    } else {
+        items = search(&items, query);
+        Board::list(items.len())
+    };
+    let height = board.height().min(560.0);
+    let state = Launcher {
+        query: query.into(), items, board, selected: Some(if query.is_empty() { 4 } else { 0 }), keys: "Alt+Space".into(), height,
+        on_menu: MenuSink::new(|_, _| {}),
+    };
+    place((W as f32 - WIDTH) * 0.5, 110.0, move || {
+        let state = state.clone();
+        Box(
+            panel(Modifier::empty().size_points(WIDTH, height), radius::PANEL).rounded_corners(radius::PANEL),
+            BoxSpec::default(),
+            move || LauncherPanel(state.clone()),
+        );
+    });
+}
+
+#[composable]
+fn Desktop() {
+    let p = palette();
+    Backdrop();
     place(0.0, 0.0, move || {
         Row(
             Modifier::empty().size_points(W as f32, 30.0).background(p.menu_bar).padding_symmetric(space::S, 0.0),
@@ -119,7 +167,7 @@ fn Desktop() {
     });
     place(90.0, 120.0, move || {
         Window("Settings".into(), true, 760.0, 500.0, move || {
-            Sidebar(move || {
+            Sidebar(metric::SIDEBAR_WIDE_W, move || {
                 let rows = [
                     (Symbol::Wifi, p.blue, "Network"), (Symbol::Speaker, p.pink, "Sound"), (Symbol::Display, p.blue, "Displays"),
                     (Symbol::Drive, p.gray, "Storage"), (Symbol::Grid, p.purple, "Applications"), (Symbol::Download, p.teal, "App Installer"),
@@ -271,6 +319,12 @@ fn main() {
         theme::set_appearance(look);
         save(folder.join(format!("icons-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
+        });
+        save(folder.join(format!("launcher-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch(""));
+        });
+        save(folder.join(format!("search-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch("c"));
         });
         save(folder.join(format!("desktop-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());

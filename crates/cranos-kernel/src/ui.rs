@@ -8,17 +8,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranpose::{WindowConfig, WindowLevel, WindowModifierExt, key, prelude::*};
+use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
     ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
-    FilesUiState, InputTarget, KiwixUiState, LayoutMode, SYSTEM_APPS, TOOL_APPS,
-    TOP_BAR_H, TerminalUiState, WebUiState,
+    FilesUiState, InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
 };
 
 use crate::desktop_apps::{
-    DeBtn, DeCheckbox, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
+    DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
     WebView, WindowFrame, de_txt, fmt_size_compact,
 };
 use crate::desktop_md::MarkdownView;
@@ -1408,7 +1407,6 @@ pub fn CranosApp(handle: UiHandle) {
         visible_rects,
         focused_app,
         layout_mode,
-        launcher_open,
         active_input,
         win_flags,
         ws_w,
@@ -1450,7 +1448,6 @@ pub fn CranosApp(handle: UiHandle) {
             s.desktop.visible_rects(),
             s.desktop.focused(),
             s.desktop.layout,
-            s.desktop.launcher_open,
             s.desktop.active_input,
             flags,
             s.desktop.workspace_w(),
@@ -1463,8 +1460,6 @@ pub fn CranosApp(handle: UiHandle) {
         )
     };
 
-    let text_primary = Color::from_rgb_u8(238, 244, 252);
-    let text_muted = Color::from_rgb_u8(138, 154, 180);
     let accent_cyan = Color::from_rgb_u8(accent_rgb.0, accent_rgb.1, accent_rgb.2);
 
     let kiwix_total_bytes: u64 = kiwix_state.catalog.iter().map(|z| z.size_bytes).sum();
@@ -1588,7 +1583,7 @@ pub fn CranosApp(handle: UiHandle) {
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
                             }
-                            AppId::Triage => String::from("Storage, Network, Displays & Hardware"),
+                            AppId::Triage => String::new(),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),
@@ -1852,6 +1847,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     installer: Rc::new(crate::app_installer::snapshot()),
                                     report: tr,
                                     has_model: hm,
+                                    sys: sys_ws.clone(),
                                     power_label: pl,
                                     ring0_unlocked,
                                     vr_connected: crate::vr_runtime::is_connected(),
@@ -1955,576 +1951,13 @@ pub fn CranosApp(handle: UiHandle) {
                     crate::native::Windows(crate::native::revision(), front);
                     crate::embedded_apps::mount_all();
 
-                    // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
-                    if launcher_open {
-                        let s_menu = Rc::clone(&s_ws);
-                        let saved: Vec<_> = crate::applications::entries()
-                            .into_iter()
-                            .filter(|item| item.pinned)
-                            .collect();
-                        let container_catalog = crate::live_window::catalog();
-                        let container_count = container_catalog
-                            .iter()
-                            .filter(|e| !cranos_runtime::app_model::is_demo_or_combo_entry(e))
-                            .count();
-                        let boot_cfg = crate::system_config::snapshot();
-                        let container_boot_count = container_catalog
-                            .iter()
-                            .filter(|e| {
-                                !cranos_runtime::app_model::is_demo_or_combo_entry(e)
-                                    && boot_cfg.container_boot_on_start(e)
-                            })
-                            .count();
-                        let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
-                        let height = (620.0
-                            + 40.0 * saved.len() as f32
-                            + 44.0 * container_count.min(4) as f32)
-                            .min(ws_h - 16.0);
-                        let launcher_cfg = WindowConfig::borderless("__launcher", 404.0, height)
-                            .with_position(12.0, TOP_BAR_H + 8.0)
-                            .with_shadow(true)
-                            .with_level(WindowLevel::AlwaysOnTop);
-                        Column(
-                            Modifier::empty()
-                                .window(launcher_cfg)
-                                .width(404.0)
-                                .height(height)
-                                .background(cranos_shell::theme::palette().panel)
-                                .vertical_scroll(menu_scroll, false)
-                                .padding(12.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(5.0)),
-                            move || {
-                                Text(
-                                    "APPLICATIONS",
-                                    Modifier::empty().padding_symmetric(4.0, 2.0),
-                                    de_txt(text_muted, 10.5),
-                                );
-                                for item in &saved {
-                                    let shared = Rc::clone(&s_menu);
-                                    let target = item.status.handle;
-                                    let title = item.name.clone();
-                                    let kind = item.kind;
-                                    Button(
-                                        Modifier::empty()
-                                            .test_tag(format!("launcher:run:{target}"))
-                                            .fill_max_width()
-                                            .background(Color::from_rgb_u8(23, 52, 63))
-                                            .rounded_corners(8.0)
-                                            .padding_symmetric(12.0, 8.0),
-                                        ButtonSpec::default(),
-                                        move || {
-                                            shared
-                                                .borrow_mut()
-                                                .actions
-                                                .push(UiAction::OpenApplication(target));
-                                        },
-                                        move || {
-                                            let title = title.clone();
-                                            Row(
-                                                Modifier::empty().fill_max_width(),
-                                                RowSpec::default().horizontal_arrangement(
-                                                    LinearArrangement::SpaceBetween,
-                                                ),
-                                                move || {
-                                                    Text(
-                                                        title.clone(),
-                                                        Modifier::empty(),
-                                                        de_txt(text_primary, 13.0),
-                                                    );
-                                                    Text(
-                                                        kind,
-                                                        Modifier::empty(),
-                                                        de_txt(accent_cyan, 11.5),
-                                                    );
-                                                },
-                                            );
-                                        },
-                                    );
-                                }
-
-                                // Layer 2: Containerized Linux applications (routes through trusted GuestView launcher)
-                                Text(
-                                    "CONTAINERS",
-                                    Modifier::empty().padding_symmetric(4.0, 3.0),
-                                    de_txt(text_muted, 10.0),
-                                );
-                                {
-                                    let id = AppId::Guest;
-                                    let (r, g, b) = id.accent_rgb();
-                                    let ac = Color::from_rgb_u8(r, g, b);
-                                    let is_open = win_flags[id.index()].0;
-                                    let sm = Rc::clone(&s_menu);
-                                    let sub = if container_count > 0 && container_boot_count > 0 {
-                                        format!("{container_count} installed ({container_boot_count} boot on start)")
-                                    } else if container_count > 0 {
-                                        format!("{container_count} installed — Saved / Temporary sessions")
-                                    } else {
-                                        String::from("Isolated Linux application launcher")
-                                    };
-                                    Button(
-                                        Modifier::empty()
-                                            .test_tag("launcher:containers")
-                                            .fill_max_width()
-                                            .background(Color::from_rgb_u8(19, 28, 46))
-                                            .rounded_corners(8.0)
-                                            .padding_symmetric(10.0, 7.0),
-                                        ButtonSpec::default(),
-                                        move || {
-                                            sm.borrow_mut().actions.push(UiAction::WinOpen(id));
-                                        },
-                                        move || {
-                                            let sub = sub.clone();
-                                            Row(
-                                                Modifier::empty().fill_max_width(),
-                                                RowSpec::default()
-                                                    .horizontal_arrangement(
-                                                        LinearArrangement::SpaceBetween,
-                                                    )
-                                                    .vertical_alignment(
-                                                        VerticalAlignment::CenterVertically,
-                                                    ),
-                                                move || {
-                                                    let sub = sub.clone();
-                                                    Row(
-                                                        Modifier::empty(),
-                                                        RowSpec::default()
-                                                            .horizontal_arrangement(
-                                                                LinearArrangement::spaced_by(10.0),
-                                                            )
-                                                            .vertical_alignment(
-                                                                VerticalAlignment::CenterVertically,
-                                                            ),
-                                                        move || {
-                                                            let sub = sub.clone();
-                                                            Box(
-                                                                Modifier::empty()
-                                                                    .size_points(28.0, 26.0)
-                                                                    .background(ac.with_alpha(0.22))
-                                                                    .rounded_corners(6.0)
-                                                                    .border(
-                                                                        1.0,
-                                                                        ac.with_alpha(0.65),
-                                                                        RoundedCornerShape::uniform(
-                                                                            6.0,
-                                                                        ),
-                                                                    ),
-                                                                BoxSpec::default()
-                                                                    .content_alignment(
-                                                                        Alignment::CENTER,
-                                                                    ),
-                                                                move || {
-                                                                    Text(
-                                                                        id.badge(),
-                                                                        Modifier::empty(),
-                                                                        de_txt(ac, 10.5),
-                                                                    );
-                                                                },
-                                                            );
-                                                            Column(
-                                                                Modifier::empty(),
-                                                                ColumnSpec::default(),
-                                                                move || {
-                                                                    Text(
-                                                                        "Linux Containers",
-                                                                        Modifier::empty(),
-                                                                        de_txt(text_primary, 12.5),
-                                                                    );
-                                                                    Text(
-                                                                        sub.clone(),
-                                                                        Modifier::empty(),
-                                                                        de_txt(text_muted, 10.5),
-                                                                    );
-                                                                },
-                                                            );
-                                                        },
-                                                    );
-                                                    if is_open {
-                                                        Box(
-                                                            Modifier::empty()
-                                                                .size_points(7.0, 7.0)
-                                                                .background(ac)
-                                                                .rounded_corners(4.0),
-                                                            BoxSpec::default(),
-                                                            || {},
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        },
-                                    );
-                                }
-                                for (idx, entry) in container_catalog.iter().enumerate() {
-                                    if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
-                                        continue;
-                                    }
-                                    let sm = Rc::clone(&s_menu);
-                                    let label = entry.label.clone();
-                                    let running = crate::live_window::is_app_running(idx);
-                                    let status = if running {
-                                        String::from("Running — click to resume")
-                                    } else {
-                                        let mode = if entry.has_persistent_home()
-                                            && !boot_cfg.default_temporary(entry)
-                                        {
-                                            "Saved"
-                                        } else {
-                                            "Temporary"
-                                        };
-                                        let gpu = match entry.render {
-                                            Some(cranos_runtime::render::Backend::Venus) => "Venus GPU",
-                                            Some(cranos_runtime::render::Backend::DirectGpu) => "Direct GPU",
-                                            Some(cranos_runtime::render::Backend::Hardware) => "GPU",
-                                            _ => "CPU",
-                                        };
-                                        format!("{gpu} · {mode}")
-                                    };
-                                    let dot_col = if running {
-                                        Color::from_rgb_u8(52, 211, 153)
-                                    } else {
-                                        Color::from_rgb_u8(56, 189, 248)
-                                    };
-                                    Button(
-                                        Modifier::empty()
-                                            .fill_max_width()
-                                            .background(if running {
-                                                Color::from_rgb_u8(18, 44, 42)
-                                            } else {
-                                                Color::from_rgb_u8(16, 25, 42)
-                                            })
-                                            .rounded_corners(8.0)
-                                            .padding_symmetric(10.0, 6.0),
-                                        ButtonSpec::default(),
-                                        move || {
-                                            sm.borrow_mut()
-                                                .actions
-                                                .push(UiAction::OpenOrResumeContainer(idx));
-                                        },
-                                        move || {
-                                            let label = label.clone();
-                                            let status = status.clone();
-                                            Row(
-                                                Modifier::empty().fill_max_width(),
-                                                RowSpec::default()
-                                                    .horizontal_arrangement(
-                                                        LinearArrangement::SpaceBetween,
-                                                    )
-                                                    .vertical_alignment(
-                                                        VerticalAlignment::CenterVertically,
-                                                    ),
-                                                move || {
-                                                    let label = label.clone();
-                                                    let status = status.clone();
-                                                    Column(
-                                                        Modifier::empty(),
-                                                        ColumnSpec::default(),
-                                                        move || {
-                                                            Text(
-                                                                label.clone(),
-                                                                Modifier::empty(),
-                                                                de_txt(text_primary, 12.0),
-                                                            );
-                                                            Text(
-                                                                status.clone(),
-                                                                Modifier::empty(),
-                                                                de_txt(
-                                                                    if running {
-                                                                        dot_col
-                                                                    } else {
-                                                                        text_muted
-                                                                    },
-                                                                    10.0,
-                                                                ),
-                                                            );
-                                                        },
-                                                    );
-                                                    if running {
-                                                        Box(
-                                                            Modifier::empty()
-                                                                .size_points(7.0, 7.0)
-                                                                .background(dot_col)
-                                                                .rounded_corners(4.0),
-                                                            BoxSpec::default(),
-                                                            || {},
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        },
-                                    );
-                                }
-                                {
-                                    let s_inst_btn = Rc::clone(&s_menu);
-                                    Button(
-                                        Modifier::empty()
-                                            .fill_max_width()
-                                            .background(Color::from_rgb_u8(16, 66, 52))
-                                            .rounded_corners(8.0)
-                                            .padding_symmetric(12.0, 8.0),
-                                        ButtonSpec::default(),
-                                        move || {
-                                            s_inst_btn
-                                                .borrow_mut()
-                                                .actions
-                                                .push(UiAction::OpenAppInstaller);
-                                        },
-                                        move || {
-                                            Text(
-                                                "+ Install Arch / AUR Apps...",
-                                                Modifier::empty(),
-                                                de_txt(cranos_shell::theme::palette().green, 12.0),
-                                            );
-                                        },
-                                    );
-                                }
-
-                                // Layer 3: Core system & secondary tools
-                                for (section, list) in [
-                                    ("SYSTEM", SYSTEM_APPS.as_slice()),
-                                    ("TOOLS", TOOL_APPS.as_slice()),
-                                ] {
-                                    Text(
-                                        section,
-                                        Modifier::empty().padding_symmetric(4.0, 3.0),
-                                        de_txt(text_muted, 10.0),
-                                    );
-                                    for &id in list {
-                                        let (r, g, b) = id.accent_rgb();
-                                        let ac = Color::from_rgb_u8(r, g, b);
-                                        let is_open = win_flags[id.index()].0;
-                                        let boot_app = id.to_builtin_boot_app();
-                                        let boot_checked = boot_app.is_some_and(|b| {
-                                            boot_cfg.boot_on_start(
-                                                &cranos_runtime::system_config::BootApp::Builtin(b),
-                                            )
-                                        });
-                                        let sm = Rc::clone(&s_menu);
-                                        let sb = Rc::clone(&s_menu);
-                                        Row(
-                                            Modifier::empty().fill_max_width(),
-                                            RowSpec::default()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            move || {
-                                                let sm = Rc::clone(&sm);
-                                                Button(
-                                                    Modifier::empty()
-                                                        .weight(1.0)
-                                                        .background(Color::from_rgb_u8(19, 28, 46))
-                                                        .rounded_corners(8.0)
-                                                        .padding_symmetric(10.0, 7.0),
-                                                    ButtonSpec::default(),
-                                                    move || {
-                                                        sm.borrow_mut().actions.push(UiAction::WinOpen(id));
-                                                    },
-                                                    move || {
-                                                        Row(
-                                                            Modifier::empty().fill_max_width(),
-                                                            RowSpec::default()
-                                                                .horizontal_arrangement(
-                                                                    LinearArrangement::SpaceBetween,
-                                                                )
-                                                                .vertical_alignment(
-                                                                    VerticalAlignment::CenterVertically,
-                                                                ),
-                                                            move || {
-                                                                Row(
-                                                                    Modifier::empty(),
-                                                                    RowSpec::default()
-                                                                        .horizontal_arrangement(
-                                                                            LinearArrangement::spaced_by(
-                                                                                10.0,
-                                                                            ),
-                                                                        )
-                                                                        .vertical_alignment(
-                                                                            VerticalAlignment::CenterVertically,
-                                                                        ),
-                                                                    move || {
-                                                                        Box(
-                                                                            Modifier::empty()
-                                                                                .size_points(28.0, 26.0)
-                                                                                .background(
-                                                                                    ac.with_alpha(0.22),
-                                                                                )
-                                                                                .rounded_corners(6.0)
-                                                                                .border(
-                                                                                    1.0,
-                                                                                    ac.with_alpha(0.65),
-                                                                                    RoundedCornerShape::uniform(
-                                                                                        6.0,
-                                                                                    ),
-                                                                                ),
-                                                                            BoxSpec::default()
-                                                                                .content_alignment(
-                                                                                    Alignment::CENTER,
-                                                                                ),
-                                                                            move || {
-                                                                                Text(
-                                                                                    id.badge(),
-                                                                                    Modifier::empty(),
-                                                                                    de_txt(ac, 10.5),
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                        Column(
-                                                                            Modifier::empty(),
-                                                                            ColumnSpec::default(),
-                                                                            move || {
-                                                                                Text(
-                                                                                    id.title(),
-                                                                                    Modifier::empty(),
-                                                                                    de_txt(
-                                                                                        text_primary,
-                                                                                        12.5,
-                                                                                    ),
-                                                                                );
-                                                                                Text(
-                                                                                    id.summary(),
-                                                                                    Modifier::empty(),
-                                                                                    de_txt(
-                                                                                        text_muted,
-                                                                                        10.5,
-                                                                                    ),
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                );
-                                                                if is_open {
-                                                                    Box(
-                                                                        Modifier::empty()
-                                                                            .size_points(7.0, 7.0)
-                                                                            .background(ac)
-                                                                            .rounded_corners(4.0),
-                                                                        BoxSpec::default(),
-                                                                        || {},
-                                                                    );
-                                                                }
-                                                            },
-                                                        );
-                                                    },
-                                                );
-                                                if let Some(bapp) = boot_app {
-                                                    let sb = Rc::clone(&sb);
-                                                    DeCheckbox(
-                                                        String::from("Boot"),
-                                                        boot_checked,
-                                                        ac,
-                                                        move || {
-                                                            sb.borrow_mut().actions.push(
-                                                                UiAction::UpdateConfig(
-                                                                    crate::system_config::ConfigChange::SetBootOnStart {
-                                                                        app: cranos_runtime::system_config::BootApp::Builtin(bapp),
-                                                                        enabled: !boot_checked,
-                                                                    },
-                                                                ),
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }
-                                }
-
-                                {
-                                    let (_, reg_apps, _) = crate::app_registry::snapshot();
-                                    let mut win_apps: Vec<_> = reg_apps
-                                        .into_iter()
-                                        .filter(|a| a.source == cranos_runtime::app_model::AppSource::Windows)
-                                        .collect();
-                                    win_apps.sort_by_key(|a| {
-                                        u8::from(a.backend != cranos_runtime::app_model::AppBackend::Windows11Vm)
-                                    });
-                                    win_apps.truncate(8);
-                                    if !win_apps.is_empty() {
-                                        Text(
-                                            "WINDOWS & STEAM APPS",
-                                            Modifier::empty().padding_symmetric(4.0, 3.0),
-                                            de_txt(text_muted, 10.0),
-                                        );
-                                        for app in win_apps {
-                                            let sm = Rc::clone(&s_menu);
-                                            let aid = app.id.clone();
-                                            let lbl = app.label.clone();
-                                            let b_lbl = String::from(app.backend.label());
-                                            Button(
-                                                Modifier::empty()
-                                                    .fill_max_width()
-                                                    .background(Color::from_rgb_u8(18, 26, 44))
-                                                    .rounded_corners(8.0)
-                                                    .padding_symmetric(10.0, 6.0),
-                                                ButtonSpec::default(),
-                                                move || {
-                                                    sm.borrow_mut().actions.push(UiAction::LaunchAppRecord(aid.clone()));
-                                                },
-                                                move || {
-                                                    let l = lbl.clone();
-                                                    let b = b_lbl.clone();
-                                                    Row(
-                                                        Modifier::empty().fill_max_width(),
-                                                        RowSpec::default()
-                                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                                                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                                                        move || {
-                                                            Text(l.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
-                                                            Text(b.clone(), Modifier::empty(), de_txt(accent_cyan, 10.0));
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-
-                                Box(
-                                    Modifier::empty()
-                                        .fill_max_width()
-                                        .height(1.0)
-                                        .background(Color::from_rgb_u8(30, 42, 64)),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                                let sl = Rc::clone(&s_menu);
-                                let sd = Rc::clone(&s_menu);
-                                Row(
-                                    Modifier::empty().fill_max_width(),
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                                    move || {
-                                        let sl2 = Rc::clone(&sl);
-                                        let sd2 = Rc::clone(&sd);
-                                        DeBtn(
-                                            match layout_mode {
-                                                LayoutMode::Floating => String::from("Tile Windows"),
-                                                LayoutMode::Tiled => String::from("Float Windows"),
-                                            },
-                                            Color::from_rgb_u8(24, 36, 56),
-                                            accent_cyan,
-                                            move || {
-                                                sl2.borrow_mut().actions.push(UiAction::ToggleLayout);
-                                            },
-                                        );
-                                        DeBtn(
-                                            String::from("Show Desktop"),
-                                            Color::from_rgb_u8(24, 36, 56),
-                                            text_muted,
-                                            move || {
-                                                sd2.borrow_mut().actions.push(UiAction::WinMinimizeAll);
-                                            },
-                                        );
-                                    },
-                                );
-                            },
-                        );
-                    }
-
                 },
             );
 
             shell_ui::DockArea(rev.get(), bar.clone());
                 },
             );
+            crate::launcher::LauncherWindow(rev.get(), handle.clone());
             shell_ui::Popovers(rev.get(), handle.clone());
         },
     );

@@ -15,6 +15,7 @@ mod startup;
 mod build_job;
 mod build_service;
 mod clipboard;
+mod launcher;
 mod live_window;
 mod compose_rt;
 mod core_tls;
@@ -1108,6 +1109,19 @@ fn show_chat(s: &mut UiShared) {
     s.desktop.close(desktop::AppId::Models);
     s.desktop.open_or_focus(desktop::AppId::Chat);
     s.notify();
+}
+
+/// True when the built-in window in front reads `key` for its text field. Cranpose would move its
+/// own focus with an arrow key. It would press the control of the last click with Enter or Space.
+/// A control that shows the ring of the keyboard focus still gets its keys.
+fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
+    let input = s.desktop.active_input;
+    let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
+    input != desktop::InputTarget::None
+        && (key != KeyCode::Tab || input == desktop::InputTarget::EditorBody)
+        && !s.desktop.has_popover()
+        && !cranpose_ui::keyboard_focus_visible()
+        && s.desktop.focused().is_some_and(in_front)
 }
 
 fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
@@ -3177,18 +3191,14 @@ fn kernel_main(
                             }
                             "launcher" => {
                                 let mut s = shared.borrow_mut();
-                                s.desktop.launcher_open = !s.desktop.launcher_open;
-                                s.desktop.power_menu_open = false;
-                                s.desktop.dock_overflow_open = false;
-                                s.desktop.context_menu = None;
+                                s.desktop.toggle_launcher();
                                 s.notify();
                             }
                             "power_menu" => {
                                 let mut s = shared.borrow_mut();
-                                s.desktop.power_menu_open = !s.desktop.power_menu_open;
-                                s.desktop.launcher_open = false;
-                                s.desktop.dock_overflow_open = false;
-                                s.desktop.context_menu = None;
+                                let next = !s.desktop.power_menu_open;
+                                s.desktop.close_popovers();
+                                s.desktop.power_menu_open = next;
                                 s.notify();
                             }
                             "kiwix_search" => {
@@ -3263,6 +3273,7 @@ fn kernel_main(
                                     .to_ascii_lowercase()
                                     .as_str()
                                 {
+                                    "general" => system_ui::SystemTab::General,
                                     "apps" => system_ui::SystemTab::Apps,
                                     "shortcuts" => system_ui::SystemTab::Shortcuts,
                                     "installer" => system_ui::SystemTab::Installer,
@@ -3285,6 +3296,9 @@ fn kernel_main(
                                 let mut s = shared.borrow_mut();
                                 s.desktop.open_or_focus(desktop::AppId::Triage);
                                 s.system_tab = tab;
+                                if tab == system_ui::SystemTab::Triage && s.triage_report.is_empty() {
+                                    s.actions.push(ui::UiAction::RefreshTriage);
+                                }
                                 if tab == system_ui::SystemTab::Displays {
                                     s.display_outputs = disp_out;
                                     s.virtual_displays = virt_disp;
@@ -4418,6 +4432,13 @@ fn kernel_main(
                     }
                 }
             }
+            // The open launcher takes the keys before every window.
+            if let InputEvent::KeyDown { key, ctrl, alt, .. } = ev
+                && launcher::key(&shared, key, ctrl, alt)
+            {
+                input_triggered_render = true;
+                continue;
+            }
             if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
                 let v2_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
@@ -4483,17 +4504,23 @@ fn kernel_main(
                     continue;
                 }
             }
-            match route_host_input(
-                &mut ui,
-                ev,
-                boot_info.fb.width,
-                boot_info.fb.height,
-                ui_scale,
-                &mut cursor_x,
-                &mut cursor_y,
-                &mut cursor_moved,
-                &mut pointer_dirty,
-            ) {
+            let routed = match ev {
+                InputEvent::KeyDown { key, ctrl, alt, .. } if window_reads_key(&ui, &shared.borrow(), key) => {
+                    RoutedInput::UnhandledKeyDown { key, ctrl, alt }
+                }
+                _ => route_host_input(
+                    &mut ui,
+                    ev,
+                    boot_info.fb.width,
+                    boot_info.fb.height,
+                    ui_scale,
+                    &mut cursor_x,
+                    &mut cursor_y,
+                    &mut cursor_moved,
+                    &mut pointer_dirty,
+                ),
+            };
+            match routed {
                 RoutedInput::Consumed(dirty) => {
                     input_triggered_render |= dirty;
                 }
@@ -4531,11 +4558,7 @@ fn kernel_main(
                             s.desktop.active_input,
                         )
                     };
-                    let in_triage_text = in_triage
-                        && matches!(
-                            active_input,
-                            desktop::InputTarget::WifiSsid | desktop::InputTarget::WifiPassphrase
-                        );
+                    let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
                     match key {
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
@@ -5270,7 +5293,7 @@ fn kernel_main(
                 UiAction::OpenAppInstaller => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.desktop.launcher_open = false;
+                        s.desktop.launcher = None;
                         s.desktop.open_or_focus(desktop::AppId::Triage);
                         s.system_tab = system_ui::SystemTab::Installer;
                         s.desktop.active_input = desktop::InputTarget::InstallerQuery;
@@ -5455,16 +5478,13 @@ fn kernel_main(
                             let storage = system_config::discover_storage_snapshot();
                             let mut s = shared.borrow_mut();
                             s.storage_snapshot = storage;
-                            s.desktop.show_toast(
-                                String::from("System configuration saved to ESP"),
-                                cpu::now_nanos(),
-                            );
+                            // The control shows the new value. Only a failure needs a message.
                             s.notify();
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
                             s.desktop
-                                .show_toast(format!("Config save failed: {err}"), cpu::now_nanos());
+                                .show_toast(format!("The setting was not saved: {err}"), cpu::now_nanos());
                             s.notify();
                         }
                     }
@@ -5547,7 +5567,7 @@ fn kernel_main(
                                     s.desktop.active_input = desktop::InputTarget::None;
                                 }
                                 s.desktop.show_toast(
-                                    format!("Saved container '{}' to LINUX.CFG", draft.label),
+                                    format!("Saved the container {}", draft.label),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();
@@ -5555,7 +5575,7 @@ fn kernel_main(
                             Err(err) => {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.show_toast(
-                                    format!("Container save failed: {err}"),
+                                    format!("The container was not saved: {err}"),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();
@@ -5689,7 +5709,7 @@ fn kernel_main(
                     {
                         {
                             let mut s = shared.borrow_mut();
-                            s.desktop.launcher_open = false;
+                            s.desktop.launcher = None;
                             s.desktop.open_or_focus(desktop::AppId::Guest);
                             s.notify();
                         }
@@ -5703,7 +5723,7 @@ fn kernel_main(
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
-                        s.desktop.launcher_open = false;
+                        s.desktop.launcher = None;
                         s.desktop.open_or_focus(desktop::AppId::Guest);
                         s.notify();
                     }
@@ -5714,7 +5734,7 @@ fn kernel_main(
                     {
                         {
                             let mut s = shared.borrow_mut();
-                            s.desktop.launcher_open = false;
+                            s.desktop.launcher = None;
                             s.desktop.open_or_focus(desktop::AppId::Guest);
                             s.notify();
                         }
@@ -5732,7 +5752,7 @@ fn kernel_main(
                         } else {
                             {
                                 let mut s = shared.borrow_mut();
-                                s.desktop.launcher_open = false;
+                                s.desktop.launcher = None;
                                 s.desktop.open_or_focus(desktop::AppId::Guest);
                                 s.notify();
                             }

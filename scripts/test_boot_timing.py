@@ -27,13 +27,14 @@ def record(text, name):
 
 
 def launcher_pixels(bmp):
-    # Below the title bar and away from the pointer. The launcher covers
-    # this part of the wallpaper in the initial model-free desktop.
+    # The launcher covers this part of the wallpaper in the middle of the screen. The pointer
+    # stays over the dock.
     offset, _, width, height = struct.unpack_from("<IIii", bmp, 10)
     pitch = (width * 3 + 3) & ~3
     rows = []
-    for y in range(72, 232, 2):
-        start = offset + (height - 1 - y if height > 0 else y) * pitch + 32 * 3
+    top = abs(height) // 4
+    for y in range(top, top + 160, 2):
+        start = offset + (height - 1 - y if height > 0 else y) * pitch + (width // 2 - 120) * 3
         rows.append(bmp[start:start + 240 * 3])
     return b"".join(rows)
 

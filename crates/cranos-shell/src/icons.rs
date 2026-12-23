@@ -327,6 +327,7 @@ pub enum AppIcon {
     Scripts,
     Containers,
     Headset,
+    Installer,
     /// Program that CranOS starts from a file.
     Program,
     /// Window with measured values of a task.
@@ -356,6 +357,7 @@ impl AppIcon {
             Self::Scripts => [rgb(122, 230, 154), rgb(22, 156, 104)],
             Self::Containers => [rgb(108, 208, 224), rgb(14, 112, 150)],
             Self::Headset => [rgb(248, 132, 196), rgb(172, 44, 148)],
+            Self::Installer => [rgb(92, 204, 255), rgb(10, 116, 224)],
             Self::Program => [rgb(250, 250, 253), rgb(210, 213, 224)],
             Self::Monitor => [rgb(52, 58, 72), rgb(22, 25, 34)],
             Self::Letter(name) => {
@@ -480,6 +482,9 @@ impl AppIcon {
                 ink(scope, &[Fill("M 27 38 H 73 C 78.6 38 82 41.4 82 47 V 61 C 82 66.6 78.6 70 73 70 H 64 C 60 70 58 68.4 56 65 \
                       C 53 60 47 60 44 65 C 42 68.4 40 70 36 70 H 27 C 21.4 70 18 66.6 18 61 V 47 C 18 41.4 21.4 38 27 38 Z")],
                     1.0, WHITE);
+            }
+            Self::Installer => {
+                ink(scope, &[Line("M 50 25 V 57"), Line("M 36 44.6 L 50 58.6 L 64 44.6"), Line("M 27 62 V 72 H 73 V 62")], 6.4, WHITE);
             }
             Self::Program => {
                 ink(scope, &[Block(22.0, 26.0, 56.0, 48.0, 7.0)], 1.0, Color::from_rgb_u8(70, 116, 232));

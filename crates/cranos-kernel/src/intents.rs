@@ -318,11 +318,11 @@ fn dispatch(
             {
                 live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
-                s.files.status = status;
+                s.files.status = status.clone();
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
-                format!("opened {grant_path} (zero-copy grant) in running {}", entry.label)
+                format!("opened {grant_path} (zero-copy grant) in running {}. {status}", entry.label)
             } else if host_grantable
                 && !live_window::is_app_running(idx)
                 && crate::ext4::container_image_has_vfs_ro(&entry.disk())
@@ -334,11 +334,11 @@ fn dispatch(
                     return Err(String::from(err));
                 }
                 let mut s = shared.borrow_mut();
-                s.files.status = status;
+                s.files.status = status.clone();
                 s.desktop.open_or_focus(AppId::Guest);
                 s.actions.push(UiAction::WinOpen(AppId::Guest));
                 s.notify();
-                format!("launched {} ({launch}) with live zero-copy grant for {p}", entry.label)
+                format!("launched {} ({launch}) with live zero-copy grant for {p}. {status}", entry.label)
             } else if is_dir {
                 check_not_running(idx, entry)?;
                 return Err(format!(

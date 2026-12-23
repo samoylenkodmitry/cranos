@@ -1,5 +1,5 @@
 use cranos_runtime::acpi_fields::{Region, Space, find_block};
-use cranos_runtime::battery::{Battery, Flow, Registers, Supply, Watch, describe};
+use cranos_runtime::battery::{Battery, Flow, Registers, Supply, Watch, describe, json};
 
 const START: u64 = 0xFE50_0100;
 
@@ -130,6 +130,8 @@ fn reads_each_state() {
         battery: Some(Battery { percent: 50, flow: Flow::Out, minutes: Some(75), health_percent: Some(43) }),
     });
     assert_eq!(describe(out), "1:15 left");
+    let text = r#"{"plugged":false,"percent":50,"flow":"out","minutes":75,"health_percent":43}"#;
+    assert_eq!(json(out), text);
     // The controller counts the current out of the battery below zero.
     assert_eq!(read(PRESENT, 1, 0x1_0000 - 1001, 1250), out);
     let charging = read(PRESENT | PLUGGED, 2, 1000, 1250);
@@ -146,6 +148,8 @@ fn reads_each_state() {
 fn an_unknown_number_is_no_empty_battery() {
     assert_eq!(read(PLUGGED, 0, 0, 0), Supply { plugged: true, battery: None });
     assert_eq!(describe(read(PLUGGED, 0, 0, 0)), "Power supply, no battery");
+    let text = r#"{"plugged":true,"percent":null,"flow":null,"minutes":null,"health_percent":null}"#;
+    assert_eq!(json(read(PLUGGED, 0, 0, 0)), text);
     assert_eq!(read(PRESENT, 1, 10, 0xFFFF).battery, None);
 }
 

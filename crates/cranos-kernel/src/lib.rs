@@ -8,6 +8,7 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod battery;
 mod block;
 mod boot_slots;
 mod boot_trace;
@@ -6873,6 +6874,13 @@ fn kernel_main(
                 s.notify();
                 force_render = true;
             }
+        }
+        if let Some(change) = battery::poll(cpu::now_nanos()) {
+            let mut s = shared.borrow_mut();
+            if let Some(warning) = change.warning {
+                s.desktop.show_toast_for(warning, cpu::now_nanos(), 12_000_000_000);
+            }
+            s.notify();
         }
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
         if power::tick(busy_streaming) {

@@ -172,3 +172,22 @@ pub fn describe(supply: Supply) -> String {
         (Flow::Rest, _) => String::from("Power supply, not charging"),
     }
 }
+
+/// The values for a remote caller.
+pub fn json(supply: Supply) -> String {
+    let number = |value: Option<u32>| value.map_or(String::from("null"), |value| format!("{value}"));
+    let battery = supply.battery;
+    let flow = match battery.map(|battery| battery.flow) {
+        Some(Flow::Out) => "\"out\"",
+        Some(Flow::Charging) => "\"charging\"",
+        Some(Flow::Rest) => "\"rest\"",
+        None => "null",
+    };
+    format!(
+        "{{\"plugged\":{},\"percent\":{},\"flow\":{flow},\"minutes\":{},\"health_percent\":{}}}",
+        supply.plugged,
+        number(battery.map(|battery| battery.percent.into())),
+        number(battery.and_then(|battery| battery.minutes)),
+        number(battery.and_then(|battery| battery.health_percent).map(u32::from)),
+    )
+}

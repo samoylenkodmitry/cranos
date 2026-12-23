@@ -219,12 +219,17 @@ pub struct PowerOff {
     sleep: SleepType,
 }
 
+/// Copies of the tables with the byte code of the firmware.
+pub fn code_tables() -> Vec<Vec<u8>> {
+    let mut tables: Vec<Vec<u8>> = find_table_bytes(b"DSDT").into_iter().collect();
+    tables.extend((0..64).map_while(|i| find_table_bytes_nth(b"SSDT", i)));
+    tables
+}
+
 /// Returns `None` when CranOS cannot turn this computer off.
 pub fn power_off_plan() -> Option<PowerOff> {
     let ports = power_ports(&find_table_bytes(b"FACP")?)?;
-    let mut tables: Vec<Vec<u8>> = find_table_bytes(b"DSDT").into_iter().collect();
-    tables.extend((0..64).map_while(|i| find_table_bytes_nth(b"SSDT", i)));
-    match find_s5(tables.iter().map(Vec::as_slice)) {
+    match find_s5(code_tables().iter().map(Vec::as_slice)) {
         Ok(sleep) => Some(PowerOff { ports, sleep }),
         Err(why) => {
             kprintln!("[acpi] no power off: {why:?}");

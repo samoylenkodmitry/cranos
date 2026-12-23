@@ -22,7 +22,11 @@ unsafe extern "C" fn _start(
     }
     if first != 0 {
         unsafe { mem::init() };
-        let count = 48_000_000u64;
+        // Keep the first program busy while the second executable loads.
+        // Group the dependent adds so the loop takes 240 million instructions
+        // under QEMU's instruction clock, within the 350 ms startup budget.
+        const ADDS: u64 = 8;
+        let rounds = 24_000_000u64;
         let step = now | 1;
         let sum: u64;
         unsafe {
@@ -30,18 +34,21 @@ unsafe extern "C" fn _start(
                 "movq xmm10,{step}",
                 "pxor xmm11,xmm11",
                 "2:",
+                ".rept {adds}",
                 "paddq xmm11,xmm10",
+                ".endr",
                 "dec {count}",
                 "jnz 2b",
                 "movq {sum},xmm11",
                 step=in(reg)step,
-                count=inout(reg)count=>_,
+                adds=const ADDS,
+                count=inout(reg)rounds=>_,
                 sum=lateout(reg)sum,
                 out("xmm10")_,out("xmm11")_,
                 options(nostack,nomem)
             );
         }
-        if sum != step.wrapping_mul(count) {
+        if sum != step.wrapping_mul(rounds * ADDS) {
             return 0;
         }
     }

@@ -5500,20 +5500,35 @@ static void touch_marker(const char *path) {
         close(fd);
 }
 
+/* Image.compositor() writes etc/cran-restored-windows-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char RESTORED_WINDOWS_MARKER[] = "cran-restored-windows-v1";
+
+// Shows a window again. Its parent comes first, because the desktop refuses a window whose parent
+// it does not know.
+static void show_again(struct surface_state *s, int depth) {
+    struct surface_state *parent = s->xdg_popup ? s->popup_parent : s->toplevel_parent;
+    if (parent && !parent->v2_mapped && depth < 16)
+        show_again(parent, depth + 1);
+    if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped))
+        wm_v2_present_window(s);
+}
+
 static void present_cached_canvas(struct server_state *srv) {
     if (srv->wm_v2 && srv->hypercall && !srv->shutting_down) {
-        /* A snapshot restore enters a fresh host WindowSurfaceTableV2, so re-map
-         * every live toplevel/popup with a fresh host_token and re-present its cached pixels. */
+        /* After a restore the desktop has a new and empty table of windows. The guest gets two signals
+         * then, and it gets the same signals after a checkpoint, where the desktop still has its table.
+         * So a window that the desktop knows keeps its number and only gets its picture again. */
         struct surface_state *s;
         wl_list_for_each(s, &srv->surfaces, all_link) {
-            if (s->parent || s->is_cursor)
-                continue;
-            if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped)) {
+            if (s->v2_mapped && wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0) == UINT64_MAX) {
                 s->v2_mapped = 0;
                 s->host_token = 0;
                 s->commit_seq = 0;
-                wm_v2_present_window(s);
             }
+        }
+        wl_list_for_each_reverse(s, &srv->surfaces, all_link) {
+            if (!s->parent && !s->is_cursor)
+                show_again(s, 0);
         }
         return;
     }

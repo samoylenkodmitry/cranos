@@ -226,6 +226,8 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
             v1_bin = temp / "cranos_snap_wait_v1"
             compile_v1_snap_wait(v1_bin, temp)
             img.put(v1_bin, "cranos_snap_wait", overwrite=True)
+            # The guest must not replace these older programs with the tools of the EFI.
+            img.write("etc/cran-own-tools", "1\n")
             for marker in ("etc/cran-wait-socket-v1", "etc/cran-init-v1", "cranos_init"):
                 mp = tree / marker
                 if mp.exists():

@@ -241,8 +241,7 @@ class Image:
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
         for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
             self.put(font)
-        self.write("etc/fonts/fonts.conf",
-                   "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
+        self.put(HERE / "fonts.conf", "etc/fonts/fonts.conf")
 
     def takes_files(self, program, types):
         """Tell the guest and the kernel that a program can take a file or a link after its start.

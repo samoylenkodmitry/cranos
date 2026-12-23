@@ -5324,15 +5324,12 @@ fn kernel_main(
                     app_installer::set_target_container(target);
                     shared.borrow_mut().notify();
                 }
-                UiAction::InstallerInstall => {
-                    let msg = match app_installer::selected_options() {
-                        Some(opts) => match app_installer::start_install(opts) {
-                            Ok(m) | Err(m) => m,
-                        },
-                        None => String::from("Select an Arch or AUR package first."),
-                    };
+                UiAction::InstallerInstall { confirmed } => {
+                    let msg = app_installer::install_selected(confirmed);
                     let mut s = shared.borrow_mut();
-                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    if let Some(msg) = msg {
+                        s.desktop.show_toast(msg, cpu::now_nanos());
+                    }
                     s.notify();
                 }
                 UiAction::InstallerCancel(job_id) => {

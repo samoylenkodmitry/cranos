@@ -9,12 +9,14 @@ must have everything. A program that never ends must stop the restart, and Cance
 
 A close keeps the memory of a program for its next start. The cases close-memory and close-mount use
 a program with much memory and a program with a mounted folder. CranOS can lack the memory copy for
-both of them. The case close-changed changes a file of the closed program on the desktop. The program
-must show the new file after its next start and must not write its old text over it. The cases
-files and browser only check the home: files that lose their name while they are open, and Chrome.
+the second one. The case close-changed changes a file of the closed program on the desktop. The
+program must show the new file after its next start and must not write its old text over it.
 
---expect-loss turns the result of every case around except close, files and browser. Use it on
-a CranOS that ends the programs without a request.
+The cases files and browser check only the home. One keeps files open that lose their name. The other
+one waits a minute to see if Chrome lives.
+
+--expect-loss turns the result of close-changed, close-mount and restart around. Use it on a CranOS
+that ends the programs without a request.
 The host needs KVM with nested AMD SVM and the libX11 headers. The image comes from
 scripts/linux_app/build.py on a machine with Chrome.
 """
@@ -194,9 +196,18 @@ class Session:
         at = len(self.text())
         self.show(surface)
         self.desktop.press(tag="window:close", owner="desktop:guest")
-        began = time.monotonic()
-        wait_for("end of the program", lambda: surface not in self.sessions(), 60)
-        steps.note(f"the program ended {time.monotonic() - began:.1f} s after the click")
+        began = last = time.monotonic()
+        silent = 0
+
+        def ended():
+            nonlocal last, silent
+            sessions, now = self.sessions(), time.monotonic()
+            last, silent = now, max(silent, now - last)
+            return surface not in sessions
+
+        wait_for("end of the program", ended, 60)
+        steps.note(f"the program ended {time.monotonic() - began:.1f} s after the click. "
+                   f"The desktop gave no answer for up to {silent:.1f} s")
         time.sleep(3)
         lines = re.findall(r"\[vm-snapshot[^\n]*(?:captured|capture|persist)[^\n]*", self.text()[at:])
         steps.note(f"copy of the memory: {lines or 'none'}")
@@ -404,7 +415,7 @@ def refuse_case(session, steps):
 CASES = {
     "close": (close_case, ["unsaved", "chrome"], False),
     "close-changed": (changed_case, ["unsaved"], True),
-    "close-memory": (close_one, ["heavy"], True),
+    "close-memory": (close_one, ["heavy"], False),
     "close-mount": (close_one, ["mounted"], True),
     "files": (files_case, ["files"], False),
     "browser": (browser_case, ["chrome"], False),
@@ -416,7 +427,6 @@ FOLDER_ONLY = {"close-changed", "refuse"}
 NOTHING = {
     "restart": "nothing is lost, so this CranOS already asks the programs",
     "close-changed": "the program took the new file",
-    "close-memory": "nothing is lost. The copy of the memory came in time, see --memory",
     "close-mount": "nothing is lost, so this CranOS keeps or asks a program with a mount",
 }
 
@@ -485,7 +495,7 @@ def main():
     parser.add_argument("--case", choices=tuple(CASES), action="append", help="the default is every case")
     parser.add_argument("--memory", type=int, default=6144, help="MiB that the program of close-memory uses")
     parser.add_argument("--expect-loss", action="store_true",
-                        help="pass only when each case except close, files and browser loses something")
+                        help="pass only when close-changed, close-mount and restart lose something")
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)

@@ -49,22 +49,22 @@ static void run_self_tests(void) {
     assert(valid_prog_name("has.dot") == 0);
 
     /* 4. Open-file basename validation matches launch.sh regex. */
-    assert(valid_open_basename("_photo.png") == 1);
-    assert(valid_open_basename("-report.pdf") == 1);
-    assert(valid_open_basename("f__DSC1234.jpg") == 1);
-    assert(valid_open_basename(".") == 0);
-    assert(valid_open_basename("..") == 0);
-    assert(valid_open_basename(".hidden") == 0);
-    assert(valid_open_basename("bad space.txt") == 0);
-    assert(valid_open_basename("bad/slash.txt") == 0);
-    assert(valid_open_basename("bad$meta.txt") == 0);
+    assert(cranos_valid_open_basename("_photo.png") == 1);
+    assert(cranos_valid_open_basename("-report.pdf") == 1);
+    assert(cranos_valid_open_basename("f__DSC1234.jpg") == 1);
+    assert(cranos_valid_open_basename(".") == 0);
+    assert(cranos_valid_open_basename("..") == 0);
+    assert(cranos_valid_open_basename(".hidden") == 0);
+    assert(cranos_valid_open_basename("bad space.txt") == 0);
+    assert(cranos_valid_open_basename("bad/slash.txt") == 0);
+    assert(cranos_valid_open_basename("bad$meta.txt") == 0);
     char ok96[97], bad97[98];
     memset(ok96, 'a', 96);
     ok96[96] = '\0';
     memset(bad97, 'a', 97);
     bad97[97] = '\0';
-    assert(valid_open_basename(ok96) == 1);
-    assert(valid_open_basename(bad97) == 0);
+    assert(cranos_valid_open_basename(ok96) == 1);
+    assert(cranos_valid_open_basename(bad97) == 0);
 
     printf("TEST_CRANOS_INIT_SELF_OK\n");
 }

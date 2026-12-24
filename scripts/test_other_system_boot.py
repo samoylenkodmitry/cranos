@@ -15,11 +15,13 @@ power      Linux reads a file and ends without an unmount of the ext4 volume. Th
            so the program must start fresh. The NTFS volume gets its unmount, so its program continues.
 
 A run without the other system comes first. The home has 2000 files, as many as the profile of a browser, so
-the times of the starts also show the price of the check.
+the times of the starts also show the price of the check. `--files 30000` is a large profile. Each start of CranOS
+reads from the disk and not from the memory of the test computer.
 --ntfs does the same with a home on an NTFS disk. It needs mkntfs.
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,6 +44,13 @@ CHANGED, MAYBE = "because its files changed.", "because its files may have chang
 # The text for the person when the program starts fresh.
 STEPS = [(None, None), ("look", None), ("beside", None), ("same-size", CHANGED), ("replace", CHANGED),
          ("power", MAYBE)]
+
+
+def drop_cache(file):
+    """The next read of this file comes from the disk."""
+    with file.open("rb") as image:
+        os.fsync(image.fileno())
+        os.posix_fadvise(image.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 class Computer:
@@ -96,6 +105,8 @@ class Computer:
     def cranos(self, step, use):
         """Start CranOS, use each program once and take the disks out."""
         self.boots += 1
+        for disk in filter(None, (self.disk, self.windows)):
+            drop_cache(disk)
         run = BootRun(self.tmp, self.esp, self.disk, f"{self.boots}-{step or 'nothing'}", self.args.capture,
                       memory_mib=8192, volumes=[self.windows] if self.windows else None)
         try:
@@ -120,8 +131,9 @@ class Computer:
         if continued != continues:
             self.faults.append(f"{label}, {what}: {'continues' if continued else 'starts fresh'}")
         said = [line for line in run.text()[at:].splitlines() if "[home-mark]" in line]
+        for line in said:
+            print(f"    {line}", flush=True)
         if what != "first start" and not continued:
-            print(f"    {said}", flush=True)
             if text and not any(text in line for line in said):
                 self.faults.append(f"{label}, {what}: CranOS does not say {text!r}")
         note = vfs(run.d, "read", f"{home}/note").get("text")

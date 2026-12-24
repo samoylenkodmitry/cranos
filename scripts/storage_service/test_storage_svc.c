@@ -530,7 +530,9 @@ static void test_sums(const char *fs) {
         if (i == 1) assert(asks(100));
         else while (question(100) == -EAGAIN) assert(work_on_sums() && ++steps < 100);
         assert(i == 1 || steps > 3);
-        assert(question(100) == 0 && !work_on_sums());
+        /* The answer tells the time and the number of entries once. */
+        assert(rd_u64(buf + 8) > 0 && rd_u32(buf + 16) >= 3 * SUM_ENTRIES);
+        assert(question(100) == 0 && rd_u32(buf + 16) == 0 && !work_on_sums());
     }
     /* A file that came and went is no change. A neighbour is none. */
     comes_back(1);

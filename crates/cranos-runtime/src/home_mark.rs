@@ -18,7 +18,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::storage_rpc::RpcTicket;
+use crate::storage_rpc::{RpcTicket, VfsMessage};
 use crate::surface::Binding;
 use crate::vfs_bridge::{STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_OK};
 
@@ -271,6 +271,12 @@ impl Start {
             Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
         }
     }
+}
+
+/// The line in the log after a comparison. `reply` has the time in microseconds and the number of entries.
+pub fn compared(label: &str, reply: &VfsMessage) -> Option<String> {
+    (reply.arg1 > 0)
+        .then(|| alloc::format!("{label}: CranOS compared {} entries of its home in {} ms.", reply.arg1, reply.arg0 / 1000))
 }
 
 /// The wait for an answer to [`STEP_ASK`]. It has no end, because a fresh start would lose the text of the

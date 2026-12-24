@@ -421,6 +421,8 @@ static uint64_t g_sum_number;
 static uint64_t g_sum_began;
 /* A program waits for the sum of this mark. */
 static uint64_t g_sum_wanted;
+/* The last comparison. The answer to the program has its size and its time. */
+static struct { uint64_t number, us; uint32_t entries; } g_compared;
 
 /* One step. Another request waits for its end. */
 #define SUM_ENTRIES 32
@@ -454,10 +456,16 @@ static int work_on_sums(void) {
     if (rc == 0) rc = sum_step(&g_sum, SUM_ENTRIES);
     if (rc == 0) return 1;
     int part = mark->part, proves = mark->kept == MARK_OPEN;
+    uint64_t us = (now_ns() - g_sum_began) / 1000;
     unsigned lost = take_sum(&g_marks, mark, g_sum.sum, rc < 0 ? rc : 0);
     fprintf(stderr, "[storage-svc] home %016" PRIx64 ": %s, %u entries in %llu us\n", g_sum_number,
             rc < 0 ? strerror(-rc) : lost ? "its files changed" : proves ? "no file changed" : "has a sum",
-            g_sum.entries, (unsigned long long)((now_ns() - g_sum_began) / 1000));
+            g_sum.entries, (unsigned long long)us);
+    if (proves) {
+        g_compared.number = g_sum_number;
+        g_compared.us = us;
+        g_compared.entries = g_sum.entries;
+    }
     sum_end(&g_sum);
     if (g_sum_wanted == g_sum_number) g_sum_wanted = 0;
     if (lost) (void)save_lost(lost, 0);
@@ -1063,9 +1071,12 @@ static int handle_rpc(uint8_t *buf) {
     if (!only_reads(op) && !changes_places(op)) (void)save_lost(drop_part(&g_marks, -1), 0);
     switch (op) {
     case OP_HOME_MARK: {
+        uint64_t number = rd_u64(buf + 8);
         int status = find_place(pay, len, 0, &from);
-        if (status == 0) status = handle_mark(&from, arg1, rd_u64(buf + 8), origin, aux0 != 0);
-        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        if (status == 0) status = handle_mark(&from, arg1, number, origin, aux0 != 0);
+        int compared = arg1 == MARK_ASK && status != -EAGAIN && number != 0 && g_compared.number == number;
+        write_reply_hdr(buf, op, (int16_t)status, compared ? g_compared.us : 0, compared ? g_compared.entries : 0, 0, 0, 0);
+        if (compared) g_compared.number = 0;
         return 0;
     }
     case OP_CLAIM_FILE: {

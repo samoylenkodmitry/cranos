@@ -1,5 +1,5 @@
 use cranos_runtime::home_mark::*;
-use cranos_runtime::storage_rpc::RpcTicket;
+use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{STATUS_EAGAIN, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSYS, STATUS_ESTALE, STATUS_OK};
 use cranos_runtime::vm_snapshot::{SnapshotImage, SnapshotManifest, app_slot};
@@ -170,6 +170,12 @@ fn a_program_waits_for_the_check_of_its_files() {
     let notice = question.notice("Mail", 50 + CHECK_NS).unwrap();
     assert_eq!(notice, "CranOS checks the files of Mail. It opens after that.");
     assert_eq!(question.notice("Mail", u64::MAX), None);
+
+    // An older service, and a proof without a comparison, send zeros.
+    let mut reply = VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+    assert_eq!(compared("Mail", &reply), None);
+    (reply.arg0, reply.arg1) = (412_900, 30_002);
+    assert_eq!(compared("Mail", &reply).unwrap(), "Mail: CranOS compared 30002 entries of its home in 412 ms.");
 }
 
 #[test]

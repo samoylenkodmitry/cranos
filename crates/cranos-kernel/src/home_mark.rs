@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use cranos_runtime::close_wait::{Order, SaveOrder, cannot_save_text};
 use cranos_runtime::home_mark::{
     ASK_AGAIN_NS, Folder, Homes, Kept, Question, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS,
-    Watch,
+    Watch, compared,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::storage_service::FsKind;
@@ -224,12 +224,15 @@ async fn ask(number: u64, folder: &Folder, label: &str) -> i16 {
             Ok(ticket) => ticket,
             Err(status) => return status,
         };
-        let status = match storage_bridge::wait_for_rpc_async(ticket).await {
-            Ok(reply) => reply.status,
-            Err(status) => status,
+        let reply = match storage_bridge::wait_for_rpc_async(ticket).await {
+            Ok(reply) => reply,
+            Err(status) => return status,
         };
-        if !Question::goes_on(status) {
-            return status;
+        if !Question::goes_on(reply.status) {
+            if let Some(line) = compared(label, &reply) {
+                crate::kprintln!("[home-mark] {line}");
+            }
+            return reply.status;
         }
         let now = crate::cpu::now_nanos();
         if let Some(notice) = question.notice(label, now) {

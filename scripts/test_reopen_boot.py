@@ -13,6 +13,8 @@ stale: the boot disk takes no write, so the list stays there. A person opens a p
   must not come back a second time.
 full: the disk has no place for the memory. "Cancel" brings the programs back from the RAM. "Shut Down
   Anyway" starts them new.
+room: the disk has a place for one program. The person reads which memory leaves it, also when this
+  happens during a shutdown.
 image: another image of the programs lies on the disk.
 missing: the disk with the memory is not there, with both answers of the person.
 layout: another CranOS has another GUEST_LAYOUT. It must run no copy. Give it with --other-layout.
@@ -23,7 +25,6 @@ newer: another CranOS with the same number goes on with the copies. Give it with
 It needs the same tools as test_guest_windows_boot.py."""
 import argparse
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -52,8 +53,8 @@ HOME = "/vol1/notes"
 # The title of a program that started new.
 NEW = "Typed"
 IN_PLACES = {"Typed abc": (40, 60), "Typed xy": (420, 200)}
-EMPTIED = "[reopen] the list has 0 program(s)"
-LISTED = re.compile(r"\[reopen\] the list has [1-9]")
+EMPTIED = "[reopen] the list on the disk is empty"
+LISTED = "[reopen] the list on the disk: Ok"
 
 
 class Desk(Person):
@@ -101,6 +102,10 @@ class Desk(Person):
     def title_bar(self, title):
         [host] = [host for host, w in windows(self).items() if w["title"] == title]
         return host, self.center(self.control(tag="window:title", window_id=host))
+
+    def close(self, title):
+        self.press(tag="window:close", window_id=self.title_bar(title)[0])
+        self.wait("the copy", lambda: title not in self.titles() and not self.get("/vm/snapshots")["saving"], 60)
 
     def two_programs(self):
         self.open("notes")
@@ -308,7 +313,8 @@ def power(pc):
         esp.open.clear()
         d.press(tag="restart:confirm")
         d.wait("the write of the list", lambda: esp.held == "write", 60)
-        assert not LISTED.search(d.log())
+        assert d.get("/health")["ok"], "the desktop waits for the disk"
+        assert LISTED not in d.log()
         assert d.log().count("persisted") >= 2, d.log()[-3000:]
         esp.cut_power()
         disk.cut_power()
@@ -399,8 +405,40 @@ def full(pc):
     print("PASS Shut Down Anyway starts the programs new", flush=True)
 
 
+GONE = "Text that you did not save in it before is gone."
+
+
+def room(pc):
+    """The store has a place for one of the two programs."""
+    small = pc.tmp / "small.img"
+    pc.build_disk(small, 320)
+
+    def case(d):
+        d.two_programs()
+        d.close("Typed abc")
+        d.close("Typed xy")
+        d.told("The disk has no place for the memory of Notes. "
+               "Open Notes and save your text before you restart the computer.")
+        by_hand(d, "notes", "Typed abc")
+        d.type("Typed abc", "d")
+        d.save_and_shut_down()
+        d.turns_off()
+
+    def after(d):
+        # The computer was already off when somebody could read this.
+        d.told(f"Letters starts new next time, because the disk has no place for its memory. {GONE}")
+        d.shows("Typed abcd")
+        d.open("letters")
+        d.shows(NEW, "Typed abcd")
+
+    pc.start("room", case, disk=small)
+    pc.start("after-room", after, disk=small)
+    small.unlink()
+    print("PASS the person reads about each memory that leaves the disk for another one", flush=True)
+
+
 def refused(d, name):
-    d.told(f"{name} started new after a change of CranOS or of {name}. Text that you did not save in it before is gone.")
+    d.told(f"{name} started new after a change of CranOS or of {name}. {GONE}")
 
 
 def starts_new(d):
@@ -503,7 +541,7 @@ def newer(pc):
     print("PASS a copy goes on under another CranOS with the same number", flush=True)
 
 
-CASES = {case.__name__: case for case in (normal, power, stale, full, image, missing, layout, older, newer)}
+CASES = {case.__name__: case for case in (normal, power, stale, full, room, image, missing, layout, older, newer)}
 
 
 def main():

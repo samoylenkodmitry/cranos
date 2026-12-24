@@ -1306,8 +1306,8 @@ struct BootAutostart {
     prewarmed_gpu: bool,
     warmed_base_pool: bool,
     base_pool_after_ns: u64,
-    /// The programs of the last session did not take their turn yet.
-    takes_list: bool,
+    /// The programs of the last session take their turn first.
+    last: Option<reopen::LastList>,
 }
 
 impl BootAutostart {
@@ -1322,7 +1322,7 @@ impl BootAutostart {
             prewarmed_gpu: false,
             warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
             base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
-            takes_list: enabled,
+            last: enabled.then(reopen::LastList::new),
         }
     }
 
@@ -1331,8 +1331,11 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
-        if core::mem::take(&mut self.takes_list) {
-            reopen::take_list();
+        if let Some(list) = &mut self.last {
+            if !list.poll() {
+                return false;
+            }
+            self.last = None;
             self.pending.retain(|app| !reopen::opens(app));
         }
         let returned = self.open_returning(shared, ui);
@@ -2754,6 +2757,9 @@ fn kernel_main(
         nvme::background::poll();
         fat32::poll();
         while let Some((path, why)) = fat32::take_failure() {
+            if reopen::is_list(&path) {
+                continue;
+            }
             let mut s = shared.borrow_mut();
             s.desktop.show_toast(cranos_runtime::user_message::file_not_saved(&path, why), cpu::now_nanos());
             s.notify();

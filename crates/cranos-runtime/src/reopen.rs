@@ -178,8 +178,10 @@ pub struct Open {
 pub enum Gate {
     /// The memory of these programs is not on the disk.
     Lost(Vec<String>),
-    /// The caller writes this list and calls [`Plan::written`].
+    /// The caller gives this list to the disk and calls [`Plan::writes`].
     Write(Vec<Item>),
+    /// The disk works on the list. The caller calls [`Plan::written`] with the result of this write.
+    Writing(u64),
     Unlisted,
     Open,
 }
@@ -188,6 +190,7 @@ pub enum Gate {
 enum Written {
     #[default]
     NotYet,
+    Soon(u64),
     Yes,
     Failed,
     /// The person goes on without the list.
@@ -241,9 +244,15 @@ impl Plan {
                     })
                     .collect(),
             ),
+            Written::Soon(number) => Gate::Writing(number),
             Written::Failed => Gate::Unlisted,
             Written::Yes | Written::Without => Gate::Open,
         }
+    }
+
+    /// The number of the write. `None`: the disk takes no more writes.
+    pub fn writes(&mut self, number: Option<u64>) {
+        self.written = number.map_or(Written::Failed, Written::Soon);
     }
 
     pub fn written(&mut self, ok: bool) {

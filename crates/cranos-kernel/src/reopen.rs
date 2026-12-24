@@ -4,7 +4,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::copy_loss::Loss;
 use cranos_runtime::focus_contract::HostWindowId;
@@ -19,6 +18,7 @@ use cranos_runtime::system_config::{BootApp, container_key};
 use crate::cpu::now_nanos;
 use crate::desktop::{AppId, DesktopState, WindowState};
 use crate::live_window::{self, Running};
+use crate::read_later::{Look, read_later};
 use crate::sync::SpinMutex;
 use crate::{fat32, home_mark, session_end, vm_snapshot_store, zygote_bridge};
 
@@ -38,8 +38,10 @@ static ONCE: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 static QUESTIONS: SpinMutex<Vec<Question>> = SpinMutex::new(Vec::new());
 /// The closed programs that lose their memory in this end of the session.
 static LOST: SpinMutex<Vec<(String, Loss)>> = SpinMutex::new(Vec::new());
-/// The boot volume can still have an old list.
-static STALE: AtomicBool = AtomicBool::new(false);
+/// The write that empties the list. The disk can have the old one until the write succeeds.
+static EMPTIED: SpinMutex<Option<u64>> = SpinMutex::new(None);
+/// The disk was too slow for this write.
+const NEVER: u64 = u64::MAX;
 
 #[derive(Clone)]
 pub struct Question {
@@ -177,7 +179,8 @@ pub fn before_eject() -> Option<Disks> {
     let notes = notes();
     let Some(plan) = guard.as_mut() else {
         LOST.lock().clear();
-        if STALE.swap(false, Ordering::AcqRel) || !notes.is_empty() {
+        let old = EMPTIED.lock().take().is_some_and(|number| !matches!(emptied(number), None | Some(true)));
+        if old || !notes.is_empty() {
             let _ = write(&[], &notes);
         }
         return None;
@@ -190,7 +193,14 @@ pub fn before_eject() -> Option<Disks> {
                 let full = plan.keys().iter().any(|key| vm_snapshot_store::found_no_place(key));
                 return Some(Disks::Lost { names, full });
             }
-            Gate::Write(items) => plan.written(write(&items, &notes)),
+            Gate::Write(items) => plan.writes(write(&items, &notes)),
+            Gate::Writing(number) => match fat32::result(number) {
+                None => return Some(Disks::Saving),
+                Some(result) => {
+                    crate::kprintln!("[reopen] the list on the disk: {result:?}");
+                    plan.written(result.is_ok());
+                }
+            },
         }
     }
 }
@@ -224,8 +234,8 @@ pub fn cancel() {
         crate::vm_snapshot_host::tell_kept(&key, loss);
     }
     let Some(plan) = plan else { return };
-    if plan.has_written() && !write(&[], &[]) {
-        STALE.store(true, Ordering::Release);
+    if plan.has_written() {
+        empty();
     }
     // A program that still ends would hold the others.
     let mut items: Vec<Item> = plan.back().collect();
@@ -234,31 +244,63 @@ pub fn cancel() {
     items.into_iter().for_each(|item| queue.add(item));
 }
 
-fn write(items: &[Item], notes: &[String]) -> bool {
-    let written = fat32::write_file_verified(PATH, &reopen::encode(items, notes), MAX_FILE, 0);
-    match &written {
-        Ok(_) => crate::kprintln!("[reopen] the list has {} program(s)", items.len()),
-        Err(why) => crate::kprintln!("[reopen] the list is not on the disk: {why}"),
-    }
-    written.is_ok()
+/// Gives the list to the writer of the boot volume. Returns the number of the write.
+fn write(items: &[Item], notes: &[String]) -> Option<u64> {
+    crate::kprintln!("[reopen] the list gets {} program(s)", items.len());
+    fat32::save(PATH, &reopen::encode(items, notes)).ok()?;
+    Some(fat32::number())
 }
 
-/// Takes the list of the last end. It leaves the disk before a program opens, so a crash at the start
-/// does not repeat.
-pub fn take_list() {
-    let Ok(file) = fat32::read_file(PATH, MAX_FILE) else { return };
-    let (items, notes) = reopen::decode(&file).unwrap_or_default();
-    if items.is_empty() && notes.is_empty() {
-        return;
+fn empty() {
+    *EMPTIED.lock() = Some(write(&[], &[]).unwrap_or(NEVER));
+}
+
+/// The result of the write that empties the list. `None`: the disk still works on it.
+fn emptied(number: u64) -> Option<bool> {
+    if number == NEVER { Some(false) } else { Some(fat32::result(number)?.is_ok()) }
+}
+
+/// The writer tells the person about each file that is not on the disk. The list has its own texts.
+pub fn is_list(path: &str) -> bool {
+    path.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("REOPEN.DAT"))
+}
+
+/// The list of the last end on its way from the disk. It leaves the disk before a program opens, so a
+/// crash at the start does not repeat.
+pub struct LastList {
+    look: Look<Option<Vec<u8>>>,
+    items: Vec<Item>,
+}
+
+impl LastList {
+    pub fn new() -> Self {
+        let mut look = Look::new();
+        look.start(read_later(|| fat32::read_file(PATH, MAX_FILE).ok()));
+        Self { look, items: Vec::new() }
     }
-    notes.iter().for_each(|note| tell(note));
-    if !write(&[], &[]) && !items.is_empty() {
-        STALE.store(true, Ordering::Release);
-        tell("CranOS cannot write to its boot disk, so it did not reopen your programs. Their memory is still saved.");
-        return;
+
+    /// Returns true when the programs of the list can open.
+    pub fn poll(&mut self) -> bool {
+        if self.look.is_running() {
+            let Some(file) = self.look.poll() else { return false };
+            let (items, notes) = file.and_then(|file| reopen::decode(&file)).unwrap_or_default();
+            if items.is_empty() && notes.is_empty() {
+                return true;
+            }
+            notes.iter().for_each(|note| tell(note));
+            empty();
+            self.items = items;
+        }
+        let Some(done) = EMPTIED.lock().map_or(Some(true), emptied) else { return false };
+        if done {
+            let mut queue = QUEUE.lock();
+            core::mem::take(&mut self.items).into_iter().for_each(|item| queue.add(item));
+            crate::kprintln!("[reopen] the list on the disk is empty");
+        } else if !self.items.is_empty() {
+            tell("CranOS cannot write to its boot disk, so it did not reopen your programs. Their memory is still saved.");
+        }
+        true
     }
-    let mut queue = QUEUE.lock();
-    items.into_iter().for_each(|item| queue.add(item));
 }
 
 /// The program is on the list, so it does not open a second time at the start.
@@ -338,7 +380,7 @@ pub fn opened(item: Item) {
 pub fn works_once(key: &str) -> bool {
     let mut once = ONCE.lock();
     let at = once.iter().position(|name| name == key);
-    at.map(|at| once.swap_remove(at)).is_some() || STALE.load(Ordering::Acquire)
+    at.map(|at| once.swap_remove(at)).is_some() || EMPTIED.lock().is_some_and(|number| emptied(number) != Some(true))
 }
 
 /// Moves the new windows of the opened programs. `area`: the size of the work area.

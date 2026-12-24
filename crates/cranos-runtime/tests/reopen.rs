@@ -168,6 +168,10 @@ fn the_list_names_each_copy() {
     let mut plan = plan();
     assert_eq!(memories(plan.gate(|_| Some(9))), [Memory::Usual, Memory::Copy(9), Memory::New]);
     assert!(!plan.has_written());
+    // The desktop goes on while the disk writes.
+    plan.writes(Some(3));
+    assert_eq!(plan.gate(|_| Some(9)), Gate::Writing(3));
+    assert!(plan.has_written());
     plan.written(true);
     assert_eq!(plan.gate(|_| Some(9)), Gate::Open);
     assert!(plan.has_written());
@@ -193,7 +197,7 @@ fn a_program_that_ends_by_force_starts_new() {
 #[test]
 fn a_list_without_a_disk_waits_for_the_person() {
     let mut plan = plan();
-    plan.written(false);
+    plan.writes(None);
     assert_eq!(plan.gate(|_| Some(9)), Gate::Unlisted);
     assert!(plan.has_written(), "the disk can have a part of it");
     plan.go_without();

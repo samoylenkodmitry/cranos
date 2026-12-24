@@ -59,7 +59,7 @@ use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
     HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
-    HV_X64_MSR_REFERENCE_TSC,
+    CRASH_NOTIFY, HV_X64_MSR_CRASH_CTL, HV_X64_MSR_REFERENCE_TSC,
     HV_X64_MSR_TPR, HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, Ps2Controller, RtcUtc,
     VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet, WarmResetBudget,
     WarmResetOutcome, WarmResetSource, WinPointerRouter, ovmf_varstore_header_len,
@@ -397,6 +397,8 @@ struct UefiStatus {
     store_error: String,
     /// The guest stands still until another program gives memory back.
     waits_for_memory: bool,
+    /// The last stop error of Windows. A restart of the guest keeps it.
+    stop_error: String,
     /// The time from the call to the first instruction of the guest.
     start_us: u64,
     /// Pieces of 2 MiB that this container copied before its first write to them.
@@ -496,6 +498,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     copy_refused: String::new(),
     store_error: String::new(),
     waits_for_memory: false,
+    stop_error: String::new(),
     start_us: 0,
     memory_copies: 0,
     shutdown_reason: String::new(),
@@ -628,6 +631,7 @@ pub fn status_json() -> String {
         obj.insert(String::from("copy_refused"), serde_json::json!(st.copy_refused));
         obj.insert(String::from("store_error"), serde_json::json!(st.store_error));
         obj.insert(String::from("waits_for_memory"), serde_json::json!(st.waits_for_memory));
+        obj.insert(String::from("stop_error"), serde_json::json!(st.stop_error));
         obj.insert(String::from("start_us"), serde_json::json!(st.start_us));
         obj.insert(String::from("memory_copies"), serde_json::json!(st.memory_copies));
         obj.insert(
@@ -3618,6 +3622,11 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                                 let page = exec.hyperv.reference_tsc_page(now_msr, guest_tsc);
                                 write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &page);
                             }
+                        }
+                        HV_X64_MSR_CRASH_CTL if (val & CRASH_NOTIFY) != 0 => {
+                            let stop_error = exec.hyperv.stop_error().map(|part| format!("{part:#x}")).join(" ");
+                            kprintln!("[uefi] the guest stopped with the error {stop_error}");
+                            UEFI_STATUS.lock().stop_error = stop_error;
                         }
                         0x0048 => guest_spec_ctrl = val & 0x7,
                         0x0049 => {}

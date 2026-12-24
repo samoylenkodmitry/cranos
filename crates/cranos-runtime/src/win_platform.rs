@@ -634,6 +634,13 @@ pub const HV_X64_MSR_ICR: u32 = 0x4000_0071;
 pub const HV_X64_MSR_TPR: u32 = 0x4000_0072;
 pub const HV_X64_MSR_VP_ASSIST_PAGE: u32 = 0x4000_0073;
 
+/// The registers in which Windows writes its stop error: the number and four details.
+pub const HV_X64_MSR_CRASH_P0: u32 = 0x4000_0100;
+pub const HV_X64_MSR_CRASH_P4: u32 = 0x4000_0104;
+/// A write with [`CRASH_NOTIFY`] says that the details are complete.
+pub const HV_X64_MSR_CRASH_CTL: u32 = 0x4000_0105;
+pub const CRASH_NOTIFY: u64 = 1 << 63;
+
 #[derive(Clone, Debug)]
 pub struct HyperVState {
     pub guest_os_id: u64,
@@ -643,6 +650,8 @@ pub struct HyperVState {
     pub start_ns: u64,
     pub elapsed_bias_ns: u64,
     pub tsc_hz: u64,
+    /// The stop error of the guest. A stored guest never has one.
+    crash: [u64; 5],
 }
 
 impl HyperVState {
@@ -655,7 +664,13 @@ impl HyperVState {
             start_ns,
             elapsed_bias_ns: 0,
             tsc_hz,
+            crash: [0; 5],
         }
+    }
+
+    /// The number and the details of the last stop error.
+    pub const fn stop_error(&self) -> [u64; 5] {
+        self.crash
     }
 
     /// Monotonic guest elapsed nanoseconds since VM boot, preserved across cold-boot restores.
@@ -675,12 +690,13 @@ impl HyperVState {
             0x4000_0001 => Some((u32::from_le_bytes(*b"Hv#1"), 0, 0, 0)),
             0x4000_0002 => Some((0, 0, 0, 0)),
             // Features: TimeRefCount (bit 1), ApicAccess (bit 4), Hypercall (bit 5), AccessVpIndex (bit 6),
-            // ReferenceTsc (bit 9), AccessFrequencyMsrs (bit 11); EDX bit 8 = FrequencyRegsAvailable.
+            // ReferenceTsc (bit 9), AccessFrequencyMsrs (bit 11); EDX bit 8 = FrequencyRegsAvailable,
+            // bit 10 = GuestCrashRegsAvailable.
             0x4000_0003 => Some((
                 (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 11),
                 0,
                 0,
-                1 << 8,
+                (1 << 8) | (1 << 10),
             )),
             // Recommendations: RelaxedTiming (bit 5) + UseApicAccessMsrs (bit 3)
             0x4000_0004 => Some(((1 << 3) | (1 << 5), 0x0000_0FFF, 0, 0)),
@@ -701,6 +717,8 @@ impl HyperVState {
             HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_hz),
             HV_X64_MSR_APIC_FREQUENCY => Some(crate::vlapic::PC_LAPIC_BUS_HZ),
             HV_X64_MSR_VP_ASSIST_PAGE => Some(self.vp_assist_page_msr),
+            HV_X64_MSR_CRASH_P0..=HV_X64_MSR_CRASH_P4 => Some(self.crash[(msr - HV_X64_MSR_CRASH_P0) as usize]),
+            HV_X64_MSR_CRASH_CTL => Some(CRASH_NOTIFY),
             _ => None,
         }
     }
@@ -737,6 +755,11 @@ impl HyperVState {
                 self.vp_assist_page_msr = val;
                 true
             }
+            HV_X64_MSR_CRASH_P0..=HV_X64_MSR_CRASH_P4 => {
+                self.crash[(msr - HV_X64_MSR_CRASH_P0) as usize] = val;
+                true
+            }
+            HV_X64_MSR_CRASH_CTL => true,
             _ => false,
         }
     }
@@ -2339,6 +2362,7 @@ impl HyperVState {
             start_ns: restore_now_ns,
             elapsed_bias_ns,
             tsc_hz: restore_tsc_hz,
+            crash: [0; 5],
         })
     }
 }

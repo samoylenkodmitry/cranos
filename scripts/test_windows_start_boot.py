@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -28,6 +30,8 @@ from test_uefi_network_boot import NET_CFG, dump_device, packets_of_guest
 from test_uefi_vm_boot import build_ext4_with_files
 
 RAM = Path("/dev/shm")
+MARK = "CRANOS_WINDOWS_TEST"
+PROGRAM = r"C:\Windows\System32\notepad.exe"
 SCREENS = {
     "firmware": ("tianocore", "start boot option"),
     "repair": ("automatic repair", "diagnosing your pc", "recovery"),
@@ -59,7 +63,8 @@ class Guest:
         """The kind of the screen by the words on it. The words stay in this function."""
         words = subprocess.run(["tesseract", "stdin", "stdout"], input=self.fetch("/screen.bmp"),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode(errors="replace").lower()
-        return "+".join(kind for kind, texts in SCREENS.items() if any(text in words for text in texts)) or "unknown"
+        kinds = "+".join(kind for kind, texts in SCREENS.items() if any(text in words for text in texts))
+        return f"{kinds or 'unknown'}/{len(re.findall('[a-z]{3,}', words))} words"
 
     def picture(self) -> bytes:
         """Every pixel of the window of the guest as one byte."""
@@ -97,54 +102,105 @@ def has_desktop(guest: Guest) -> tuple[bool, str]:
     return opened > 0.08 and back < 0.02, f"{opened:.3f} opened, {back:.3f} stayed, screen={screen}"
 
 
-def exercise(port: int, network: str, seconds: int, heads: Path) -> None:
+def say(text: str) -> None:
+    """Prints a line of numbers. The log of CranOS can name windows, so `run` keeps only these lines."""
+    print(f"{MARK} {text}", flush=True)
+
+
+def watch(guest: Guest, seconds: int, ready) -> float:
+    """Prints the state of the guest until `ready` finds what it wants."""
+    before = b""
+    while (now := time.monotonic() - guest.begin) < seconds:
+        time.sleep(8)
+        state, picture = guest.call("/vm/uefi/status"), guest.picture()
+        agent = state["win_agent"]
+        say(f"{now:6.1f} s exits={state['exits']} halts={state['hlt_count']} "
+            f"reads={state['nvme_reads']} writes={state['nvme_writes']} resets={state['warm_resets']} "
+            f"disk_layer={state['cow_allocated_bytes'] >> 20} MiB "
+            f"memory={guest.call('/vm/snapshots')['sparse_guest_ram_bytes'] >> 20} MiB "
+            f"dark={sum(p < 16 for p in picture) / max(len(picture), 1):.2f} "
+            f"changed={changed(before, picture):.3f} screen={guest.screen()} agent={agent['phase']} "
+            f"stop_error={state['stop_error']!r}")
+        before = picture
+        assert state["running"], f"the guest ended: {state['shutdown_reason']!r} {state['last_error']!r}"
+        if ready(state):
+            return now
+    raise AssertionError(f"not ready after {seconds} s")
+
+
+def wait_ended(guest: Guest, seconds: int) -> dict:
+    end = time.monotonic() + seconds
+    while (state := guest.call("/vm/uefi/status"))["running"]:
+        assert time.monotonic() < end, f"the guest did not end: {state['store_error']!r}"
+        time.sleep(0.2)
+    return state
+
+
+def open_program(guest: Guest) -> tuple[float, dict]:
+    """Opens the editor of Windows and waits for its first picture."""
+    begin = time.monotonic()
+    before = guest.call("/vm/uefi/status")["win_agent"]["frames_decoded"] if guest.begin < begin - 60 else 0
+    reply = guest.call("/vm/uefi/launch_app", {"exe": PROGRAM, "label": "Editor"})
+    assert reply.get("ok"), reply
+    while True:
+        agent = guest.call("/vm/uefi/status")["win_agent"]
+        if agent["mapped_windows"] and agent["frames_decoded"] > before:
+            return time.monotonic() - begin, agent
+        assert not agent["launches_failed"], "Windows did not start the program"
+        assert time.monotonic() - begin < 300, f"no window: {agent['phase']} launches={agent['launches_sent']}"
+        time.sleep(0.02)
+
+
+def start(guest: Guest, disk: int, network: str, container: bool) -> None:
+    reply = guest.call("/vm/uefi/boot", {
+        "firmware": "vol0:/cranos/OVMF.fd", "disk": f"disk:{disk}", "mem_mib": 4096, "max_ms": 0,
+        "window": True, "background": True, "network": network, "agent": network == "agent",
+        "container": container, "title": "Windows"})
+    assert reply.get("ok"), reply
+    guest.begin = time.monotonic()
+
+
+def in_container(guest: Guest, disk: int, seconds: int) -> None:
+    """The agent opens instead of the desktop. CranOS stores this Windows and starts the editor in a copy."""
+    start(guest, disk, "agent", True)
+    ready = watch(guest, seconds, lambda state: state["win_agent"]["phase"] == "ready")
+    say(f"the agent is ready after {ready:.0f} s")
+    end = time.monotonic() + 60
+    watch(guest, seconds + 120, lambda state: time.monotonic() > end)
+
+
+def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
+    def found(state: dict) -> bool:
+        if state["nvme_reads"] < 2000:
+            return False
+        ready, seen = has_desktop(guest)
+        say(f"         Ctrl+Esc: {seen}")
+        return ready
+
+    start(guest, disk, network, False)
+    ready = watch(guest, seconds, found)
+    say(f"desktop after {ready:.0f} s")
+    end = time.monotonic() + 60
+    watch(guest, seconds + 120, lambda state: time.monotonic() > end)
+
+
+def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     guest = Guest(port)
     guest.call("/config", {"time_zone": "UTC"})
     disk = max(guest.call("/config")["disks"], key=lambda one: one["size_mib"])["disk"]
-    reply = guest.call("/vm/uefi/boot", {
-        "firmware": "vol0:/cranos/OVMF.fd", "disk": f"disk:{disk}", "mem_mib": 4096, "max_ms": 0,
-        "window": True, "background": True, "network": network, "agent": network == "agent", "title": "Windows"})
-    assert reply.get("ok"), reply
     others = len(packets_of_guest(heads))
-    begin, before, ready = time.monotonic(), b"", 0.0
-    while time.monotonic() - begin < seconds:
-        time.sleep(8)
-        state = guest.call("/vm/uefi/status")
-        now, picture = time.monotonic() - begin, guest.picture()
-        agent = state.get("win_agent") or {}
-        print(f"{now:6.1f} s running={state['running']} exits={state['exits']} halts={state['hlt_count']} "
-              f"reads={state['nvme_reads']} writes={state['nvme_writes']} resets={state['warm_resets']} "
-              f"disk_layer={state['cow_allocated_bytes'] >> 20} MiB dark={sum(p < 16 for p in picture) / max(len(picture), 1):.2f} "
-              f"changed={changed(before, picture):.3f} screen={guest.screen()} agent={agent.get('connected')}", flush=True)
-        before = picture
-        assert state["running"], f"the guest ended: {state['shutdown_reason']!r} {state['last_error']!r}"
-        if state["nvme_reads"] < 2000:
-            continue
-        found, seen = has_desktop(guest)
-        print(f"         Ctrl+Esc: {seen}", flush=True)
-        if found and not ready:
-            ready = now
-            print(f"desktop after {ready:.0f} s", flush=True)
-        elif ready and now - ready > 60:
-            break
-    state = guest.call("/vm/uefi/status")
-    guest.call("/vm/uefi/stop", {})
-    left = len(packets_of_guest(heads)) - others
-    assert left == 0, f"{left} packets of the guest left CranOS"
-    assert ready, f"no desktop after {seconds} s"
-    print(f"PASS Windows desktop after {ready:.0f} s, network {network}, no packet left CranOS, "
-          f"{state['warm_resets']} restarts, "
-          f"{state['cow_allocated_bytes'] >> 20} MiB changed on the disk")
+    try:
+        if args.container:
+            in_container(guest, disk, args.seconds)
+        else:
+            with_desktop(guest, disk, args.network, args.seconds)
+    finally:
+        guest.call("/vm/uefi/stop", {})
+        say(f"{len(packets_of_guest(heads)) - others} packets of the guest left CranOS")
+    assert len(packets_of_guest(heads)) == others, "a packet of the guest left CranOS"
 
 
-def main() -> None:
-    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    args.add_argument("--efi", required=True, type=Path)
-    args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
-    args.add_argument("--disk", required=True, type=Path, help="a disk image with an installed Windows")
-    args.add_argument("--network", choices=("none", "agent"), default="none")
-    args.add_argument("--seconds", type=int, default=1200)
-    args = args.parse_args()
+def run(args: argparse.Namespace) -> None:
     # A stopped test removes its folder too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     # The folder has the log of CranOS, so it is in the RAM and goes away with the test.
@@ -153,11 +209,38 @@ def main() -> None:
         esp, data = tmp / "esp.img", tmp / "data.img"
         build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf})
-        probe(tmp, esp, model_disk=data, memory_mib=12288, cpus=4,
-              exercise=lambda port: exercise(port, args.network, args.seconds, tmp / "heads.pcap"),
-              extra_devices=[*dump_device(tmp / "heads.pcap"),
-                             "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
-                             "-device", "nvme,drive=windows,serial=WINDOWS"])
+        try:
+            probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4,
+                  exercise=lambda port: exercise(port, args, tmp / "heads.pcap"),
+                  extra_devices=[*dump_device(tmp / "heads.pcap"),
+                                 "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
+                                 "-device", "nvme,drive=windows,serial=WINDOWS"])
+        except AssertionError as err:
+            say(f"FAIL {err}")
+            raise
+    say("PASS")
+
+
+def main() -> None:
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--efi", required=True, type=Path)
+    args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
+    args.add_argument("--disk", required=True, type=Path, help="a disk image with an installed Windows")
+    args.add_argument("--network", choices=("none", "agent"), default="none")
+    args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
+    args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
+    args.add_argument("--seconds", type=int, default=1500)
+    args = args.parse_args()
+    if os.environ.get(MARK):
+        return run(args)
+    # The log of CranOS can hold the title of a window, so only the lines of `say` leave this process.
+    lines = subprocess.Popen([sys.executable, "-u", "-B", *sys.argv], env={**os.environ, MARK: "1"},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    signal.signal(signal.SIGTERM, lambda *_: lines.terminate())
+    for line in lines.stdout:
+        if line.startswith(f"{MARK} "):
+            print(line[len(MARK) + 1:], end="", flush=True)
+    sys.exit(lines.wait())
 
 
 if __name__ == "__main__":

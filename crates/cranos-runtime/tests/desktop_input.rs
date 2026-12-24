@@ -130,7 +130,7 @@ fn a_held_key_repeats_until_its_release() {
     // The queue is full and loses the release.
     press(20_000);
     input::push_key(A, false);
-    for _ in 0..600 {
+    for _ in 0..2000 {
         input::push(InputEvent::MouseButton { button: 0, pressed: true });
     }
     while let Some((event, _)) = at(20_010) {

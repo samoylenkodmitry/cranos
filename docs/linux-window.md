@@ -203,7 +203,7 @@ An image from an older builder gets a link as a small page and a file as before.
 
 ## Documents that a program can change
 
-**Open With** gives a program one file. The program can change a text, a document or a picture until its session ends. It can only read programs, disk images, sound and video. The message after the open says which case holds and why. **Settings**, **Applications**, **Open Files** lists each open file with its program. **Make Read-Only** takes the right back at once.
+**Open With** gives a program one file. The program can change a text, a document or a picture until its session ends. It can only read programs, disk images, sound and video. The message after the open says which case holds and why. **Settings**, **Applications**, **Open Files** lists each open file with its program. **Make Read-Only** takes the right back. No new write starts after the press. The list shows the file as read-only after the end of a write that already runs. A write without an answer counts as ended after the time limit of the storage service. A volume that hangs could still finish it.
 
 - The program sees a folder with this file and with the files that it makes there. It sees no other file of the real folder. Its new files have hidden names with the start `.cran-save-` in the real folder.
 - A program can write into the file, or make a new file and rename it over the old one. It can also keep a backup file. The [rules](../crates/cranos-runtime/src/document.rs) hold the document under its real name at every moment. The storage service replaces it in one step after the new content is on the disk. The new file gets the owner and the mode of the old one.

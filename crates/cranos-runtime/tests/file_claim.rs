@@ -20,7 +20,7 @@ mod file_claim;
 mod sync;
 #[path = "../../cranos-kernel/src/storage_bridge/rpc.rs"]
 mod rpc;
-use file_claim::{FileClaim, LATER, NEEDS_SERVICE, Opening, UNSUITABLE};
+use file_claim::{FileClaim, LATER, NEEDS_SERVICE, Opening, TOO_OLD, UNSUITABLE, service_protects_files};
 use storage_bridge::{LEASES, RPC, RPC_BROKER, VFS2_RPC_TIMEOUT_NS};
 
 const START: u64 = 1 << 20;
@@ -428,4 +428,40 @@ fn an_older_service_writes_to_no_volume_with_an_open_claim() {
     mount(false, true);
     assert!(is(&[]));
     assert_eq!(volume(), Some(false));
+}
+
+#[test]
+fn take_from_service_claims_without_ext4_locate_and_checks_guards() {
+    let _lock = boot();
+    let from_svc = || -> Take {
+        Box::pin(FileClaim::take_from_service("vol0", "/cranos/snapshots.img", 8192))
+    };
+    // Before storage-service mounts `vol0`, direct service claim asks for the service.
+    assert_eq!(error(&mut from_svc()), NEEDS_SERVICE);
+
+    // An old STORAGE.CPO reports !service_protects_files() and rejects take_from_service with TOO_OLD.
+    let old_gen = mount(false, true);
+    assert!(!service_protects_files());
+    assert_eq!(error(&mut from_svc()), TOO_OLD);
+    unmount(old_gen);
+
+    // A read-only volume reports ASLEEP when Linux is asleep, or READ_ONLY otherwise.
+    LEASES.lock().linux_is_asleep = true;
+    let ro_gen = mount(true, false);
+    assert_eq!(error(&mut from_svc()), cranos_runtime::sleeping_linux::ASLEEP);
+    unmount(ro_gen);
+    LEASES.lock().linux_is_asleep = false;
+
+    // A writable protecting service claims `/vol0/cranos/snapshots.img` without calling ext4::locate.
+    let rw_gen = mount(true, true);
+    assert!(service_protects_files());
+    let mut pending = from_svc();
+    assert!(poll(&mut pending).is_pending());
+    assert!(serve(0, &parts(START + 16384)));
+    let claim = result(&mut pending).unwrap();
+    assert_eq!(claim.extents, blocks(START + 16384));
+    assert!(is(&[(1, "/vol0/cranos/snapshots.img")]));
+    drop(claim);
+    assert!(is(&[(0, "/vol0/cranos/snapshots.img")]));
+    unmount(rw_gen);
 }

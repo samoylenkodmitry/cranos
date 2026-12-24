@@ -93,6 +93,7 @@ pub mod serial_fifo;
 pub mod service;
 pub mod session_end;
 pub mod sleeping_linux;
+pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
 pub mod storage_rpc;

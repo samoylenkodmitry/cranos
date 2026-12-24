@@ -31,6 +31,7 @@ from build import build_compositor  # noqa: E402
 START = """#!/bin/bash
 set -euo pipefail
 /mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket twins-0 &
+echo $! >/tmp/cranos-wl.pid
 for ((i = 0; i < 200; i++)); do
     [[ ! -S $XDG_RUNTIME_DIR/twins-0 ]] || break
     sleep .05

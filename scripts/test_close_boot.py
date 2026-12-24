@@ -54,7 +54,7 @@ def exercise(client, log_path, capture):
         d.press(tag="menu:quit")
 
     # 1. All windows come back.
-    session = start_entry(d, THREE, saved=True)
+    session = start_entry(d, THREE)
     wait_windows(d, "three windows", lambda ws: len(ws) == 3)
     fresh = titles()
     key("a")
@@ -63,7 +63,7 @@ def exercise(client, log_path, capture):
     close(session)
     wait_windows(d, "the end", lambda ws: not ws)
     wait("the saved memory", saved)
-    session = start_entry(d, THREE, saved=True)
+    session = start_entry(d, THREE)
     wait_windows(d, "the windows again", lambda ws: len(ws) == 3)
     time.sleep(3)
     assert titles() == before, (before, titles())
@@ -73,7 +73,7 @@ def exercise(client, log_path, capture):
     quit_menu()
     ends(session)
     assert not saved() and not panel("anyway"), (saved(), panel("anyway"))
-    session = start_entry(d, THREE, saved=True)
+    session = start_entry(d, THREE)
     wait_windows(d, "three new windows", lambda ws: len(ws) == 3)
     assert titles() == fresh, titles()
     quit_menu()
@@ -81,7 +81,7 @@ def exercise(client, log_path, capture):
     print("PASS a program that quits starts fresh", flush=True)
 
     # 3. A program that hangs hangs again after a close. "Force Quit" helps.
-    session = start_entry(d, KEEPS, saved=True)
+    session = start_entry(d, KEEPS)
     wait_windows(d, "one window", lambda ws: len(ws) == 1)
     fresh = titles()
     key("h")
@@ -89,7 +89,7 @@ def exercise(client, log_path, capture):
     close(session)
     wait_windows(d, "the end", lambda ws: not ws)
     wait("the saved memory", saved)
-    session = start_entry(d, KEEPS, saved=True)
+    session = start_entry(d, KEEPS)
     wait_windows(d, "the window again", lambda ws: len(ws) == 1)
     key("a")
     time.sleep(2)
@@ -101,7 +101,7 @@ def exercise(client, log_path, capture):
     d.click(d.center(panel("anyway")[0]))
     ends(session)
     assert not saved(), saved()
-    session = start_entry(d, KEEPS, saved=True)
+    session = start_entry(d, KEEPS)
     wait_windows(d, "a new window", lambda ws: len(ws) == 1)
     key("a")
     wait("a key", lambda: titles() != fresh)
@@ -120,7 +120,7 @@ def exercise(client, log_path, capture):
     print("PASS Cancel keeps the program", flush=True)
 
     # 5. CranOS cannot keep the memory of this program. A close must not lose its work.
-    session = start_entry(d, OLD, saved=True)
+    session = start_entry(d, OLD)
     wait_windows(d, "the window of the older image", lambda ws: len(ws) == 1)
     close(session)
     time.sleep(4)

@@ -97,11 +97,11 @@ impl Reader {
     }
 }
 
-/// Loads the copy of the system `key`. `fits` sees what the save knew about the copy, before the memory comes.
-/// `urgent`: a person waits. The other loads leave the drive to the programs.
+/// Loads the copy of the system `key`. `check` sees what the save knew about the copy and the size of its memory,
+/// before the memory comes. `urgent`: a person waits. The other loads leave the drive to the programs.
 pub async fn load(
     key: &str,
-    fits: impl Fn(&[u8]) -> bool,
+    check: impl AsyncFnOnce(&[u8], usize) -> Result<(), Missing>,
     urgent: impl Fn() -> bool,
 ) -> Result<Loaded, Missing> {
     opened().await;
@@ -115,9 +115,7 @@ pub async fn load(
         })
     })?;
     drop(head);
-    if !fits(&copy.about) {
-        return Err(Missing::Unfit);
-    }
+    check(&copy.about, copy.blocks.len() * CHUNK).await?;
     let mut chunks = reader.chunks(&copy)?;
     loop {
         let urgent = urgent();

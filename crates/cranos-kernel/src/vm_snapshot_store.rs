@@ -314,6 +314,11 @@ fn cancel_prefetch_for(ends: impl Fn(&str) -> bool) {
     drop(PREFETCH.lock().take_if(|state| ends(&state.app_key)));
 }
 
+/// The programs of the person are in the RAM, as far as they fit.
+pub fn prefetch_is_done() -> bool {
+    PREFETCH_DONE.load(Ordering::Acquire)
+}
+
 /// Loads the saved programs into the RAM after a boot, one short step in each idle pass. The first start
 /// of such a program then finds its memory in the RAM.
 pub fn step_prefetch() -> Option<String> {

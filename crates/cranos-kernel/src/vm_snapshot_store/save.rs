@@ -138,6 +138,8 @@ pub fn step() -> bool {
     // A poll can reach the other functions of this file, so it runs without the lock.
     let next = JOBS.lock().pop_front();
     let Some(mut job) = next else {
+        // A cancelled job can leave work without a processor for it. This work still holds the memory.
+        crate::spare_work::help(now_nanos() + super::STEP_NS);
         if super::create::is_ending() {
             wipe::stop();
             return creating;

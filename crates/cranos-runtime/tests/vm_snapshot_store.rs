@@ -2276,7 +2276,14 @@ fn save_system(fill: u8) -> bool {
 
 /// Loads the system and compares each byte.
 fn load_system() -> Result<u8, vm_snapshot_store::system::Missing> {
-    let loaded = wait(vm_snapshot_store::system::load(SYSTEM, |about| about.len() == 6000, || false))?;
+    let loaded = wait(vm_snapshot_store::system::load(
+        SYSTEM,
+        async |about, bytes| {
+            assert_eq!((about.len(), bytes), (6000, 3 * 2 * MIB));
+            Ok(())
+        },
+        || false,
+    ))?;
     let fill = loaded.about[0];
     assert!(loaded.about.iter().all(|byte| *byte == fill));
     assert_eq!(loaded.frames.len(), 3);
@@ -2338,7 +2345,7 @@ fn a_copy_for_another_state_reads_no_memory() {
     let _lock = boot();
     assert!(save_system(1));
     disk().read_bytes = 0;
-    let loaded = wait(vm_snapshot_store::system::load(SYSTEM, |_| false, || true));
+    let loaded = wait(vm_snapshot_store::system::load(SYSTEM, async |_, _| Err(Missing::Unfit), || true));
     assert_eq!(loaded.err(), Some(Missing::Unfit));
     assert_eq!(disk().read_bytes, 0);
 }
@@ -2409,7 +2416,7 @@ fn a_person_takes_the_place_of_the_system_at_any_time() {
         assert!(save_system(1));
         disk().read_ns = 3_000_000;
         // The copy of a person needs the whole store.
-        let mut load = Box::pin(vm_snapshot_store::system::load(SYSTEM, |_| true, || false));
+        let mut load = Box::pin(vm_snapshot_store::system::load(SYSTEM, async |_, _| Ok(()), || false));
         let mut poll = || load.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         let mut early = (0..passes).any(|_| {
             disk().now += 1_000_000;

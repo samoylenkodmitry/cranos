@@ -1,0 +1,160 @@
+//! The notes about programs in the index of the store, and the place of prepared programs in it.
+
+use cranos_runtime::program_note::{change, decode, encode, use_now};
+use cranos_runtime::vm_snapshot::{
+    MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index,
+};
+
+const UNIT: u64 = SnapshotStoreIndex::SLOT_ALIGN;
+
+fn slot(key: &str, position: u64, units: u64) -> SnapshotStoreSlot {
+    SnapshotStoreSlot { app_key: key.into(), offset: position * UNIT, byte_len: units * UNIT, ..Default::default() }
+}
+
+fn keys(index: &SnapshotStoreIndex) -> Vec<&str> {
+    index.slots.iter().map(|slot| slot.app_key.as_str()).collect()
+}
+
+/// Six units: a program that a person closed, three prepared ones and the system.
+fn full() -> SnapshotStoreIndex {
+    let mut index = SnapshotStoreIndex::default();
+    index.add_copy(slot("closed", 1, 1), 11, false);
+    index.add_copy(slot("new", 2, 1), 12, true);
+    index.add_copy(slot("older", 3, 1), 13, true);
+    index.add(slot("base:@linux", 4, 1));
+    index.add_copy(slot("last", 5, 2), 15, true);
+    use_now(&mut index.notes, "older");
+    use_now(&mut index.notes, "last");
+    index
+}
+
+#[test]
+fn the_index_keeps_its_notes() {
+    let mut index = full();
+    change(&mut index.notes, "refused", |note| {
+        (note.version, note.refused, note.settings, note.installed) = (9, 5, 77, true);
+    });
+    let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert_eq!(read.slots, index.slots);
+    let sorted = |index: &SnapshotStoreIndex| {
+        let mut notes = index.notes.clone();
+        notes.sort_by(|a, b| a.key.cmp(&b.key));
+        notes
+    };
+    assert_eq!(sorted(&read), sorted(&index));
+}
+
+#[test]
+fn an_index_of_an_older_system_has_no_notes() {
+    let index = SnapshotStoreIndex { slots: vec![slot("closed", 1, 1)], ..Default::default() };
+    let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert!(read.notes.is_empty());
+    // The program belongs to the person. The start decides about its version.
+    assert!(!read.is_prepared("closed"));
+    assert!(read.has_version("closed", 5));
+}
+
+#[test]
+fn a_full_index_drops_the_notes_without_a_use() {
+    let name = |i: usize| format!("{i:0>100}");
+    let mut index = SnapshotStoreIndex::default();
+    for i in 0..MAX_SNAPSHOT_STORE_SLOTS {
+        index.add_copy(slot(&name(i), 1 + i as u64, 1), 7, i % 4 == 0);
+    }
+    for i in 100..200 {
+        change(&mut index.notes, &name(i), |note| note.refused = 5);
+    }
+    use_now(&mut index.notes, &name(150));
+    let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert_eq!(read.slots, index.slots);
+    assert!(read.note(&name(150)).is_some());
+    assert!(read.notes.len() < index.notes.len());
+    // Without its note a prepared entry would look like one of the person.
+    for i in (0..MAX_SNAPSHOT_STORE_SLOTS).step_by(4) {
+        assert!(read.is_prepared(&name(i)), "{i}");
+    }
+}
+
+#[test]
+fn broken_notes_give_an_empty_list() {
+    let mut notes = Vec::new();
+    use_now(&mut notes, "one");
+    use_now(&mut notes, "two");
+    let bytes = encode(&notes, 1000);
+    assert_eq!(decode(&bytes).len(), 2);
+    for len in 0..bytes.len() {
+        assert!(decode(&bytes[..len]).is_empty(), "{len}");
+    }
+    assert!(encode(&notes, 10).is_empty());
+}
+
+#[test]
+fn a_program_of_a_person_takes_the_places_of_prepared_ones_first() {
+    let mut index = full();
+    // Nobody ever used the first program.
+    assert_eq!(index.make_room(7 * UNIT, UNIT, "mine"), Some((2 * UNIT, vec!["new".into()])));
+    assert_eq!(index.make_room(7 * UNIT, 2 * UNIT, "mine"), Some((2 * UNIT, vec!["older".into()])));
+    let (_, gone) = index.make_room(7 * UNIT, 5 * UNIT, "mine").unwrap();
+    assert_eq!(gone, ["last", "base:@linux"]);
+    assert_eq!(keys(&index), ["closed"]);
+    assert!(index.notes.iter().all(|note| !note.prepared));
+}
+
+#[test]
+fn a_prepared_program_takes_only_the_place_of_an_older_prepared_one() {
+    let mut index = full();
+    let before = index.clone();
+    // Nobody used it, so it takes no place. Free space is good for every program.
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, UNIT, "fresh", 16), None);
+    assert_eq!(index, before);
+    assert_eq!(index.make_room_for_prepared(8 * UNIT, UNIT, "fresh", 16), Some((7 * UNIT, vec![])));
+    use_now(&mut index.notes, "fresh");
+    let place = index.make_room_for_prepared(7 * UNIT, 2 * UNIT, "fresh", 16);
+    assert_eq!(place, Some((2 * UNIT, vec!["new".into(), "older".into()])));
+    // The program of the person and the system stay. A try without success changes nothing.
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, 5 * UNIT, "fresh", 16), None);
+    assert_eq!(keys(&index), ["closed", "base:@linux", "last"]);
+    // The next version of a prepared program takes its own place.
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, 2 * UNIT, "last", 15), Some((2 * UNIT, vec![])));
+}
+
+#[test]
+fn a_prepared_program_never_replaces_the_copy_of_a_person() {
+    let mut index = full();
+    use_now(&mut index.notes, "closed");
+    let before = index.clone();
+    assert_eq!(index.make_room_for_prepared(100 * UNIT, UNIT, "closed", 11), None);
+    assert_eq!(index, before);
+    // No start can use a copy of another version of the program.
+    let place = index.clone().make_room_for_prepared(7 * UNIT, UNIT, "closed", 12);
+    assert_eq!(place, Some((UNIT, vec![])));
+    // A try without a place keeps the older prepared copy.
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, 6 * UNIT, "last", 15), None);
+    assert_eq!(index, before);
+}
+
+#[test]
+fn the_common_system_takes_the_place_of_prepared_programs() {
+    let mut index = full();
+    index.remove("base:@linux");
+    assert_eq!(index.make_room(7 * UNIT, UNIT, "base:@linux"), Some((4 * UNIT, vec![])));
+    let place = index.make_room(7 * UNIT, 2 * UNIT, "base:@linux");
+    assert_eq!(place, Some((2 * UNIT, vec!["new".into(), "older".into()])));
+    let mut mine = SnapshotStoreIndex::default();
+    mine.add_copy(slot("closed", 1, 6), 11, false);
+    assert_eq!(mine.make_room(7 * UNIT, UNIT, "base:@linux"), None);
+}
+
+#[test]
+fn a_copy_of_the_person_replaces_a_prepared_one() {
+    let mut index = full();
+    index.remove("new");
+    index.add_copy(slot("new", 2, 1), 12, false);
+    assert!(!index.is_prepared("new"));
+    assert!(index.has_version("new", 12) && !index.has_version("new", 99) && !index.has_version("other", 12));
+    // A refusal belongs to one version. A copy of the next version ends it.
+    change(&mut index.notes, "other", |note| (note.version, note.refused) = (3, 5));
+    assert!(index.note("other").unwrap().refuses(3, 5) && !index.note("other").unwrap().refuses(4, 5));
+    index.add_copy(slot("other", 9, 1), 4, true);
+    assert_eq!(index.note("other").unwrap().refused, 0);
+}

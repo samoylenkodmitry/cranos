@@ -113,6 +113,22 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
   --bundle dist/linux/apps --capture dist/linux/test
 ```
 
+## Guest tools
+
+CranOS runs a few programs of its own in each Linux guest: the start scripts, the X11 bridge, the Wayland server, the folder service and the snapshot helper. An image holds a copy of them from its builder. The kernel holds the current ones in [one archive](../scripts/linux_app/guest_tools.py) and adds the archive to the start disk of each program guest. So an update of CranOS reaches the programs in every installed image, and each boot slot has its own tools. The image on the disk does not change.
+
+The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
+
+- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it.
+- The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
+- An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
+- An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
+- The package builder keeps its tools too. It copies them into the images that it makes.
+- A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
+- The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
+
+The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start.
+
 ## Speaker output
 
 The image builder accepts `--audio KERNEL_RELEASE`. The release must match the guest kernel. The build host needs ALSA development files and the guest snd-aloop module. The builder adds `+audio` to local entries and installs the capture helper. Existing catalogs retain their previous settings. For example, this pair grants local playback only to the browser.

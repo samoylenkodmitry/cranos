@@ -89,12 +89,14 @@ def main():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(START.replace("{arguments}", arguments))
         image, esp, disk, cfg = (tmp / name for name in ("desktop.img", "esp.img", "disk.img", "LINUX.CFG"))
+        cfg.write_text("desktop three Three windows\ndesktop dialog Dialog\n")
         shutil.copyfile(args.bundle / "desktop.img", image)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server, "/twins": client,
             **starts, **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+            # Without this file the guest takes the display program of the EFI.
+            **({"/etc/cran-own-tools": cfg} if args.server else {}),
         })
-        cfg.write_text("desktop three Three windows\ndesktop dialog Dialog\n")
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))

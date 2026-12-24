@@ -771,6 +771,7 @@ pub(crate) fn make_fresh_cookie(
         open_file: String::from(open_file),
         launch_mounts: String::new(),
         launch_share_group: String::new(),
+        zone: Some(crate::local_time::zone()),
     }
 }
 

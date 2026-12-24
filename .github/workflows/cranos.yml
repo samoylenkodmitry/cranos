@@ -473,6 +473,9 @@ jobs:
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
           cc -O2 -static -Wall -Wextra -Werror scripts/other_system.c -o "$RUNNER_TEMP/other-system"
           python3 -m py_compile scripts/test_other_system_boot.py
+          cc -O2 -Wall -Wextra -Werror scripts/test_unsaved.c -lX11 -o "$RUNNER_TEMP/unsaved"
+          cc -O2 -Wall -Wextra -Werror scripts/home_speed.c -o "$RUNNER_TEMP/home-speed"
+          python3 -m py_compile scripts/day_steps.py scripts/test_restart_loss_boot.py scripts/test_work_day_boot.py scripts/check_hardware_day.py scripts/measure_storage.py
           python3 -m py_compile scripts/test_ntfs_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py

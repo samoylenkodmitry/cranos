@@ -533,6 +533,7 @@ struct Windows {
     /// The guest in the common window at the last [`sync`].
     shown: Option<Binding>,
     closed: Option<String>,
+    last_tick: u64,
 }
 
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
@@ -540,6 +541,7 @@ static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     menu: false,
     shown: None,
     closed: None,
+    last_tick: 0,
 });
 
 struct Window {
@@ -566,7 +568,7 @@ struct Window {
     input_ns: Option<u64>,
     latency_us: u64,
     input_frames: u64,
-    last_tick: u64,
+    /// The longest time between two steps of the desktop while this window was in front.
     max_tick_us: u64,
     gpu_imports: u64,
     cpu_imports: u64,
@@ -3454,7 +3456,6 @@ impl Lease {
             input_ns: None,
             latency_us: 0,
             input_frames: 0,
-            last_tick: cpu::now_nanos(),
             max_tick_us: 0,
             gpu_imports: 0,
             cpu_imports: 0,
@@ -4074,6 +4075,8 @@ pub fn sync(
 ) -> bool {
     let recovery_changed = reconcile_recovery_desktop_transition(s);
     let mut slot = windows();
+    let now = cpu::now_nanos();
+    let since_tick = now.saturating_sub(core::mem::replace(&mut slot.last_tick, now));
     let closed = slot.closed.take();
     if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
         s.desktop.show_toast(message.clone(), cpu::now_nanos());
@@ -4130,8 +4133,7 @@ pub fn sync(
     let mut prev_size = (0, 0);
     let mut top_chrome_px = TITLE_BAR_H + 1.0;
     if let Some(w) = slot.find(id) {
-        w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
-        w.last_tick = now;
+        w.max_tick_us = w.max_tick_us.max(since_tick / 1000);
         prev_size = w.size;
     }
     if let Some(w) = slot.find(id)

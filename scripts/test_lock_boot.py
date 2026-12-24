@@ -140,6 +140,13 @@ def lock_and_open(d):
     found = d.shows_only_the_lock()
     assert not any("System Settings" in c["label"] for c in found), found
     d.screen("locked-message")
+    d.type(PASSWORD + "\n")
+    d.opened()
+    # The bell counts the message that nobody saw.
+    bell = d.control(tag="bar:notices")
+    assert "1" in bell["label"], bell
+    d.chord("meta_l", "l")
+    d.control(tag="lock:password")
     print("PASS the desktop locks and opens with all its windows", flush=True)
 
 

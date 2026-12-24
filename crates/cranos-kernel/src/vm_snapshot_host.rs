@@ -30,12 +30,9 @@ use crate::svm::{
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
-use cranos_runtime::linux_app::Entry;
-use cranos_runtime::system_config::container_key;
-use cranos_runtime::vfs_bridge::parse_host_path;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
-    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, app_slot, cache_name,
+    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
     cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
     encode_manifest, memory_of_closed_programs, sha256_chunk, verify_disk_chunk,
 };
@@ -621,12 +618,7 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let slot = |entry: &Entry| {
-        let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok()?.service_path());
-        let home = home.map(|(volume, path)| format!("/{volume}{path}"));
-        app_slot(&container_key(entry), home.as_deref())
-    };
-    let entry = catalog.iter().find(|entry| slot(entry) == key)?;
+    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
     Some(entry.label.clone())
 }
 

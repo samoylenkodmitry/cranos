@@ -36,6 +36,8 @@ pub const RESERVED_X86_APIC_ROM: Range<u64> = 0xFEC0_0000..0x1_0000_0000;
 pub const PCI_CAP_ID_MSI: u8 = 0x05;
 pub const PCI_CAP_ID_PCIE: u8 = 0x10;
 pub const PCI_CAP_ID_MSIX: u8 = 0x11;
+const PCIE_CAN_RESET: u32 = 1 << 28;
+const PCIE_START_RESET: u32 = 1 << 15;
 
 const MAX_MSIX_ENTRIES: usize = 2048;
 const WRITABLE_GUEST_CMD_MASK: u16 =
@@ -226,6 +228,11 @@ pub struct ConfigWriteEffect {
 pub trait HostConfigBackend {
     /// Writes a filtered 16-bit `PCI_COMMAND` value to physical host function `addr`.
     fn write_pci_command(&mut self, addr: PciAddress, cmd: u16);
+
+    /// Resets the function when this guest may do it. Returns true after a reset.
+    fn reset_function(&mut self, _addr: PciAddress) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -787,9 +794,30 @@ impl PassthroughFunc {
             0x3C => {
                 self.interrupt_line = (val & 0xFF) as u8;
             }
+            // The reset clears the physical MSI registers. The guest finds the rest as before.
+            _ if Some(reg) == self.device_control() && val & PCIE_START_RESET != 0 && iommu_isolated => {
+                eff.msi_changed = backend.reset_function(self.host_addr);
+            }
             _ => {}
         }
         eff
+    }
+
+    /// The device control register of a function that supports a function level reset.
+    fn device_control(&self) -> Option<u8> {
+        let mut at = self.cap_ptr();
+        for _ in 0..48 {
+            if at < 0x40 {
+                return None;
+            }
+            let [id, next] = [self.config_snapshot[at as usize], self.config_snapshot[at as usize + 1]];
+            if id == PCI_CAP_ID_PCIE {
+                let can_reset = at <= 0xF4 && self.read_dword(at + 4) & PCIE_CAN_RESET != 0;
+                return can_reset.then_some(at + 8);
+            }
+            at = next & 0xFC;
+        }
+        None
     }
 
     fn msi_route(&self) -> Option<MsiRoute> {

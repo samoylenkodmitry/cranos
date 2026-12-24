@@ -5497,7 +5497,7 @@ pub enum OpenHandoff {
     /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
     CopiedFile(String, Vec<u8>),
     /// Zero-copy live VFS capability grant mounted at `/grants/1/<name>`.
-    LiveGrant { host_path: String, is_dir: bool },
+    LiveGrant(crate::vfs_ro::PendingGrant),
     /// The address of a page or a mail.
     Link(String),
 }
@@ -5524,10 +5524,7 @@ pub async fn run_installed_with_handoff(
         None
     };
     let initial_grant = match handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => Some(crate::vfs_ro::PendingGrant {
-            host_path: host_path.clone(),
-            is_dir: *is_dir,
-        }),
+        Some(OpenHandoff::LiveGrant(grant)) => Some(grant.clone()),
         _ => None,
     };
     let _vr_guest_guard = ActiveVrGuestGuard::new(target.vrbus);

@@ -644,7 +644,7 @@ fn an_idle_core_plays_a_native_program_while_the_desktop_is_late() {
             m.wait(TURN_NS);
             m.period();
             m.poll();
-            spare.steps(m.now, true);
+            spare.steps(m.now);
         }
         assert_eq!((m.gaps, spare.counts()), (0, Counts::default()));
         for _ in 0..15 {
@@ -652,15 +652,29 @@ fn an_idle_core_plays_a_native_program_while_the_desktop_is_late() {
             if covered {
                 spare.turn(m.now, || {
                     m.packet_step();
-                    spare.steps(m.now, false);
+                    spare.steps(m.now);
                     Some(3)
                 });
             }
         }
         m.poll();
-        spare.steps(m.now, true);
+        spare.steps(m.now);
         assert_eq!((m.gaps, spare.counts()), (u64::from(!covered), expected));
     }
+}
+
+#[test]
+fn a_late_step_of_the_idle_core_counts_as_missed() {
+    let spare = SpareCore::new();
+    spare.starts(0);
+    // The core works on one long piece of a job and looks after the sound at its end.
+    for now in [20 * MS, 75 * MS] {
+        spare.look(now, || {
+            spare.steps(now);
+            Some(3)
+        });
+    }
+    assert_eq!(spare.counts(), Counts { refills: 2, missed: 1, longest_ns: 3, ..Counts::default() });
 }
 
 #[test]

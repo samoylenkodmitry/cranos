@@ -2718,7 +2718,8 @@ fn kernel_main(
             false
         };
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
-            | disk_look::poll(&shared);
+            | disk_look::poll(&shared)
+            | app_installer::poll(&shared);
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute

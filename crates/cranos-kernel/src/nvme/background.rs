@@ -188,6 +188,11 @@ pub(crate) fn poll() -> bool {
     completed
 }
 
+/// A disk works on a command of this queue.
+pub(crate) fn is_busy() -> bool {
+    BUSY.load(Ordering::Acquire)
+}
+
 /// The controller has no completion interrupt. Check fast transfers before
 /// sleeping for a full 4 ms timer interval. A slow device gets at most 50 us
 /// of idle polling per turn. A ready reply returns to the normal scheduler.

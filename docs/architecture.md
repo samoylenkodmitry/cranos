@@ -86,6 +86,18 @@ flowchart TB
 - **Dynamic container sizing (`frame_pool::auto_guest_resources`)**: Every container with `ram=0` / `vcpus=0` (default) receives a host-scaled virtual E820 ceiling (`(arena/2).clamp(1 GiB, 8 GiB)`) backed by **zero** upfront physical frames beyond the initial `128 MiB` boot window, plus dynamic vCPUs up to `min(pool_aps, MAX_VM_VCPUS)` multiplexed across `vcpu_pool`.
 - **Reclamation**: `virtio-balloon` free-page reporting unmaps freed 2 MiB chunks back into `FramePool` (skipping immutable shared CoW snapshot frames).
 
+### Memory with a fault
+
+Ten seconds after the start, CranOS checks the free memory one time. The desktop loop gives one block of 2 MiB to a core without work. The core writes patterns past the cache and reads them back. It leaves the block when somebody needs this memory or this core. The check stands still while a guest, a disk, the sound or a VR game has work. The [rules](../crates/cranos-runtime/src/memory_check.rs) have no hardware access. The [kernel part](../crates/cranos-kernel/src/memory_check.rs) has the hand-over between the cores.
+
+- A page with a wrong word in two passes is bad. CranOS never gives it out again. In the memory of the guests its whole frame of 2 MiB goes out of use until the next start.
+- The addresses go to `CRANMEM.DAT` on the EFI partition. The [file](../crates/cranos-boot-info/src/bad_memory.rs) has a checksum and at most 64 ranges with 4096 pages. It names the memory modules by a number from their SMBIOS records, so a list of other modules has no effect.
+- The loader reads the list and takes these pages from the firmware before it loads anything else. It marks them in the memory map. The kernel joins the memory at both sides of such a page, so one bad page does not cut the memory of the guests in two. The loader ignores a damaged list and each page that the firmware refuses.
+- A page of the list can lie in memory that the firmware reserves, or in the kernel. Then the notice and Diagnostics say that this page is still in use.
+- Diagnostics shows the numbers and the addresses. `GET /health` has them in `memory_check`.
+
+Limits: The check does not see memory that is in use. The firmware, the loader and the kernel can lie on a bad page. A bit that fails rarely can pass. A list with more than 64 ranges or 4096 pages drops the new pages, and they stay out of use until the next start only. The [boot test](../scripts/test_bad_memory_boot.py) clears a bit in the memory of the emulator from outside.
+
 ## 4. GPU Ownership & Acceleration Architecture
 
 A single physical RTX Turing GPU (`TU106M`) currently serves two acceleration domains with automatic activation and zero manual UI toggles:

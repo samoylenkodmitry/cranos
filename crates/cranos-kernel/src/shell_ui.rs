@@ -255,7 +255,13 @@ fn model_activity(s: &UiShared) -> Option<String> {
         SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
             Some(format!("Tool {done}/{total}"))
         }
+        SessionPhase::Prefilling { done, total, .. } if s.llm_waiting_busy_cores => {
+            Some(format!("Reading {done}/{total} (busy cores, Esc to cancel)"))
+        }
         SessionPhase::Prefilling { done, total, .. } => Some(format!("Reading {done}/{total}")),
+        SessionPhase::Generating if s.llm_waiting_busy_cores => {
+            Some(String::from("Writing (busy cores, Esc to cancel)"))
+        }
         SessionPhase::Generating if s.perf.last_tok_per_sec_x10 > 0 => {
             Some(format!("Writing, {} tok/s", tenths(s.perf.last_tok_per_sec_x10)))
         }

@@ -78,6 +78,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod llm_worker;
 pub mod lock;
 #[cfg(all(
     any(

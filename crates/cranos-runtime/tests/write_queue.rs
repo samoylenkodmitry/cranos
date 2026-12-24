@@ -1,8 +1,8 @@
-use cranos_runtime::write_queue::{Change, FULL, WriteQueue};
+use cranos_runtime::write_queue::{Change, ChangeKind, FULL, WriteQueue};
 use std::sync::Arc;
 
 fn change(path: &str, data: &str) -> Change {
-    Change { path: path.into(), data: Arc::new(data.into()), new_with_free: None }
+    Change { path: path.into(), data: Arc::new(data.into()), kind: ChangeKind::SmallReplace }
 }
 
 fn write(queue: &mut WriteQueue) -> Option<String> {
@@ -87,7 +87,7 @@ fn a_full_queue_refuses_a_change_and_keeps_the_others() {
     let last = format!("F{}", taken - 1);
     queue.push(change(&last, "y")).unwrap();
     assert_eq!(newest(&queue, &last).as_deref(), Some("y"));
-    let big = Change { path: "BIG".into(), data: vec![0; 17 << 20].into(), new_with_free: None };
+    let big = Change { path: "BIG".into(), data: vec![0; 17 << 20].into(), kind: ChangeKind::SmallReplace };
     let mut queue = WriteQueue::new();
     queue.push(change("A", "1")).unwrap();
     assert_eq!(queue.push(big), Err(FULL));
@@ -99,7 +99,7 @@ fn a_video_leaves_the_settings_their_place() {
     let video = |path: &str, mib: usize| Change {
         path: path.into(),
         data: vec![0; mib << 20].into(),
-        new_with_free: Some(8 << 20),
+        kind: ChangeKind::New { free: 8 << 20 },
     };
     let mut queue = WriteQueue::new();
     queue.push(video("ONE.MP4", 96)).unwrap();
@@ -131,4 +131,42 @@ fn a_cleared_queue_starts_again() {
     assert_eq!(queue.result(queue.number()), None);
     assert_eq!(write(&mut queue).as_deref(), Some("C=1"));
     assert_eq!(queue.result(queue.number()), Some(Ok(())));
+}
+
+#[test]
+fn verified_replace_keeps_128_mib_budget_and_never_coalesces() {
+    let update = |path: &str, len: usize| Change {
+        path: path.into(),
+        data: vec![0x7f; len].into(),
+        kind: ChangeKind::VerifiedReplace,
+    };
+    let mut queue = WriteQueue::new();
+    // Exact 128 MiB kernel boundary fits without displacing settings or captures.
+    queue.push(update("/esp0/EFI/cranos/STABLE0.ELF", 128 << 20)).unwrap();
+    let img_num = queue.number();
+    assert_eq!(queue.number_of_small(), 0);
+    // Settings still get their full 16 MiB budget alongside a 128 MiB kernel update.
+    queue.push(change("/esp0/SOUND.CFG", "50")).unwrap();
+    assert_eq!(queue.number_of_small(), 2);
+    // A second verified replace cannot exceed the 128 MiB update budget while the first waits.
+    assert_eq!(queue.push(update("/esp0/EFI/cranos/STABLE0.MET", 88)), Err(FULL));
+    let first = queue.begin().unwrap();
+    assert_eq!(first.kind, ChangeKind::VerifiedReplace);
+    assert_eq!(queue.end(Ok(())), Some(first));
+    assert_eq!(queue.result(img_num), Some(Ok(())));
+    // Consecutive VerifiedReplace entries for the same path are never silently coalesced.
+    queue.push(update("/esp0/EFI/cranos/SLOTB.MET", 64)).unwrap();
+    let n1 = queue.number();
+    queue.push(update("/esp0/EFI/cranos/SLOTB.MET", 64)).unwrap();
+    let n2 = queue.number();
+    assert_ne!(n1, n2);
+    assert_eq!(queue.begin().unwrap().path, "/esp0/SOUND.CFG");
+    queue.end(Ok(()));
+    assert_eq!(queue.begin().unwrap().path, "/esp0/EFI/cranos/SLOTB.MET");
+    queue.end(Err("disk read-only"));
+    assert_eq!(queue.result(n1), Some(Err("disk read-only")));
+    assert_eq!(queue.result(n2), None);
+    assert_eq!(queue.begin().unwrap().path, "/esp0/EFI/cranos/SLOTB.MET");
+    queue.end(Ok(()));
+    assert_eq!(queue.result(n2), Some(Ok(())));
 }

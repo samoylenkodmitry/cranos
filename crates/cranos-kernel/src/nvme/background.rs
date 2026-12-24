@@ -17,6 +17,11 @@ const PAGE: usize = 4096;
 /// A new request waits this long for the recovery of the controller.
 pub const WAIT: u64 = 5_000_000_000;
 pub(super) const COMMAND_LIMIT: u64 = 5_000_000_000;
+pub(super) const ADMIN_LIMIT: u64 = 2_000_000_000;
+/// Do not start a new admin command while an I/O command has waited longer than usual,
+/// so a slow or lost admin command cannot delay I/O recovery.
+const SLOW_IO_LIMIT: u64 = 500_000_000;
+const MAX_ADMIN_BYTES: usize = PAGE;
 /// A drive with a full write cache can need several seconds.
 const FLUSH_LIMIT: u64 = 10_000_000_000;
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -37,6 +42,27 @@ fn flush_command(nsid: u32) -> NvmeCmd {
 #[derive(Default)]
 pub(super) struct Slot {
     command: Option<Command>,
+    admin: Option<AdminCommand>,
+}
+
+impl Slot {
+    pub(super) fn has_admin(&self) -> bool {
+        self.admin.is_some()
+    }
+
+    pub(super) fn io_is_slow(&self, now: u64) -> bool {
+        self.command
+            .as_ref()
+            .is_some_and(|c| now.saturating_sub(c.started) >= SLOW_IO_LIMIT)
+    }
+}
+
+struct AdminCommand {
+    cid: u16,
+    len: usize,
+    started: u64,
+    deadline: u64,
+    reply: Reply,
 }
 
 /// The offset and the length cover whole sectors. The length fits into one command.
@@ -100,6 +126,32 @@ impl NvmeController {
         Ok(())
     }
 
+    fn begin_admin_log(&mut self, lid: u8, len: usize, reply: Reply) -> Result<()> {
+        if len == 0 || len > MAX_ADMIN_BYTES || !len.is_multiple_of(4) {
+            return Err("invalid NVMe admin log length");
+        }
+        if !self.admin_ready() {
+            return Err("the NVMe controller accepts no admin command");
+        }
+        unsafe { core::ptr::write_bytes(self.admin_buf_phys as *mut u8, 0, len) };
+        let mut cmd = NvmeCmd::ZERO;
+        cmd.cdw0 = 0x02; // Admin Get Log Page
+        cmd.nsid = 0xFFFF_FFFF;
+        cmd.prp1 = self.admin_buf_phys;
+        cmd.cdw10 = (((len / 4 - 1) as u32) << 16) | lid as u32;
+        let now = cpu::now_nanos();
+        self.admin_command_started(now);
+        self.background.admin = Some(AdminCommand {
+            cid: self.admin_q.submit(cmd),
+            len,
+            started: now,
+            deadline: now + ADMIN_LIMIT,
+            reply,
+        });
+        BUSY.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Existing synchronous clients can use the same controller. Finish
     /// the outstanding command before they reuse the queue or DMA buffer.
     /// Progress only owns a reply slot. It never reenters the application.
@@ -113,7 +165,77 @@ impl NvmeController {
             }
             core::hint::spin_loop();
         }
+        if self.progress_admin() {
+            if self.recovery.is_ready() && self.io_q.fault().is_none() && self.is_working() {
+                return Ok(());
+            }
+            while self.progress_admin() {
+                if self
+                    .background
+                    .admin
+                    .as_ref()
+                    .is_some_and(|c| cpu::now_nanos() >= c.started + ADMIN_LIMIT)
+                {
+                    return Err("the NVMe controller is busy");
+                }
+                core::hint::spin_loop();
+            }
+        }
         self.recover()
+    }
+
+    /// Waits bounded for any in-flight cooperative admin command before a synchronous caller
+    /// touches the admin queue or `admin_buf_phys`.
+    #[allow(dead_code)] // Used by synchronous kernel admin callers outside host unit tests.
+    pub(super) fn prepare_sync_admin(&mut self) -> Result<()> {
+        let _wait = pass_time::disk_wait();
+        while self.progress_admin() {
+            if self
+                .background
+                .admin
+                .as_ref()
+                .is_some_and(|c| cpu::now_nanos() >= c.started + ADMIN_LIMIT)
+            {
+                return Err("the NVMe admin queue is busy");
+            }
+            core::hint::spin_loop();
+        }
+        if !self.admin_ready() {
+            return Err("the NVMe controller accepts no admin command");
+        }
+        Ok(())
+    }
+
+    fn progress_admin(&mut self) -> bool {
+        let Some(command) = self.background.admin.take() else {
+            return false;
+        };
+        let now = cpu::now_nanos();
+        let result = match self.admin_q.completion(command.cid) {
+            None if self.stopped_during_command(now) => {
+                self.admin_q.retire();
+                self.check_now();
+                wake();
+                Err("the NVMe controller stopped")
+            }
+            None if now < command.deadline => {
+                self.background.admin = Some(command);
+                return true;
+            }
+            None => {
+                self.admin_q.abandon(command.cid);
+                Err("NVMe command timeout")
+            }
+            Some(Err(error)) => Err(error),
+            Some(Ok(_)) => {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(self.admin_buf_phys as *const u8, command.len)
+                };
+                Ok(bytes.to_vec())
+            }
+        };
+        let _ = command.reply.set(result);
+        false
     }
 
     fn progress_io(&mut self) -> bool {
@@ -175,10 +297,13 @@ pub(crate) fn poll() -> bool {
     let mut completed = false;
     let mut next = u64::MAX;
     for controller in unsafe { &mut *(&raw mut NVME_CTRLS) } {
-        let submitted = controller.background.command.is_some();
-        let pending = controller.progress_io();
+        let submitted_io = controller.background.command.is_some();
+        let pending_io = controller.progress_io();
+        let submitted_admin = controller.background.admin.is_some();
+        let pending_admin = controller.progress_admin();
+        let pending = pending_io || pending_admin;
         busy |= pending;
-        completed |= submitted && !pending;
+        completed |= (submitted_io && !pending_io) || (submitted_admin && !pending_admin);
         if !pending {
             let _ = controller.recover();
             next = next.min(controller.next_step(now));
@@ -227,7 +352,17 @@ pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result
                 // The bound of the other command also limits this wait.
                 return Poll::Pending;
             }
-            if let Err(error) = controller.recover() {
+            if controller.progress_admin() {
+                if !controller.recovery.is_ready() || controller.io_q.fault().is_some() {
+                    let now = cpu::now_nanos();
+                    let wait = now < *limit.get_or_insert(now + WAIT);
+                    return if wait {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Err("the NVMe controller is in recovery"))
+                    };
+                }
+            } else if let Err(error) = controller.recover() {
                 let now = cpu::now_nanos();
                 let wait = controller.recovery.health() == Health::Recovering
                     && now < *limit.get_or_insert(now + WAIT);
@@ -281,4 +416,31 @@ pub(crate) async fn transfer(
         }
     }
     Ok(())
+}
+
+/// Runs one controller-level NVMe Admin `Get Log Page` command without blocking the desktop core.
+#[allow(dead_code)] // Used by kernel health queries and host driver tests.
+pub(super) async fn admin_log(ctrl_idx: usize, lid: u8, len: usize) -> Result<Vec<u8>> {
+    let mut reply = Reply::default();
+    let mut submitted = false;
+    poll_fn(|_| {
+        if !submitted {
+            let ctrls = unsafe { &mut *(&raw mut NVME_CTRLS) };
+            let Some(controller) = ctrls.get_mut(ctrl_idx) else {
+                return Poll::Ready(Err("invalid NVMe controller"));
+            };
+            if controller.background.has_admin() || controller.background.io_is_slow(cpu::now_nanos()) {
+                return Poll::Pending;
+            }
+            if let Err(error) = controller.begin_admin_log(lid, len, reply.clone()) {
+                return Poll::Ready(Err(error));
+            }
+            submitted = true;
+        }
+        match Arc::get_mut(&mut reply).and_then(OnceLock::take) {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    })
+    .await
 }

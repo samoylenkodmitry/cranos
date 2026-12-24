@@ -68,7 +68,8 @@ def wait_for(what, ready, seconds=60, pause=0.02):
     return value
 
 
-def build_program_image(out, memory):
+def build_program_image(out, memory, programs=PROGRAMS, texts={}):
+    """`texts` has a text for the memory of a program. The image holds it only in another form."""
     with tempfile.TemporaryDirectory(dir=out.parent) as directory:
         tmp = Path(directory)
         image = linux_build.Image(tmp / "tree")
@@ -79,14 +80,17 @@ def build_program_image(out, memory):
             image.binary(tmp / name, name)
         for name in ("etc/cran-vfs-ro-v1", "etc/cran-vfs-daemon-v1"):
             image.write(name, "1\n")
-        for name in PROGRAMS:
-            image.write(f"apps/{name}.sh", f'cd "$HOME"\nexec /mnt/close_memory {memory}\n')
+        for name in programs:
+            text = "".join(chr(ord(letter) + 1) for letter in texts.get(name, ""))
+            image.write(f"apps/{name}.sh", f'cd "$HOME"\nexec /mnt/close_memory {memory} {text}\n')
         with out.open("xb") as file:
             file.truncate(512 << 20)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tmp / "tree", out], check=True)
 
 
 class Session:
+    programs = PROGRAMS
+
     def __init__(self, port, log, capture):
         self.desktop = Desktop(CranosClient("127.0.0.1", port), capture)
         self.log = log
@@ -131,7 +135,7 @@ class Session:
         before = self.report(program)
         self.longest_ms()
         began = time.monotonic()
-        surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
+        surface = start_entry(self.desktop, list(self.programs).index(program), saved=True)
 
         def shown():
             window = self.desktop.get("/vm/window")
@@ -162,7 +166,7 @@ class Session:
 
     def stop_start(self, program):
         """Close the window while the memory of the program comes from the disk."""
-        surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
+        surface = start_entry(self.desktop, list(self.programs).index(program), saved=True)
         percent = wait_for("progress", lambda: self.memory()["loading_percent"], 10)
         self.desktop.screen("coming-back", settle=0)
         self.desktop.press(tag="window:close", owner="desktop:guest")
@@ -193,7 +197,7 @@ class Session:
 
     def told(self, program):
         """Return true when the desktop said that the program starts new."""
-        return f"not enough to keep {PROGRAMS[program]}." in self.text()
+        return f"not enough to keep {self.programs[program]}." in self.text()
 
     def programs_on_disk(self):
         return [s for s in self.memory()["store"]["slots"] if s["app_key"] != "base:@linux"]

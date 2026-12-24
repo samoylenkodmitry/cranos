@@ -158,3 +158,22 @@ fn a_copy_of_the_person_replaces_a_prepared_one() {
     index.add_copy(slot("other", 9, 1), 4, true);
     assert_eq!(index.note("other").unwrap().refused, 0);
 }
+
+#[test]
+fn a_program_without_saved_memory_loses_its_prepared_copy() {
+    use cranos_runtime::kept_memory::Rules;
+    let rules = |keeps| Rules::new(vec![("last".into(), keeps)]);
+    let mut index = full();
+    assert_eq!(index.begin_wipe(&rules(false)), Some(vec!["last".into()]));
+    index.wiping = false;
+    assert!(!index.is_prepared("last") && !index.needs_wipe(&rules(false)));
+    // The marks and the notes stand behind the entries.
+    let stored = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert_eq!((&stored.clean, stored.notes.len()), (&index.clean, index.notes.len()));
+    assert_eq!(stored.note("last"), index.note("last"));
+
+    // The switch goes on, and a preparation begins. Its first chunks can lie on the disk without an entry.
+    assert!(index.make_room_for_prepared(9 * UNIT, UNIT, "last", 15).is_some());
+    assert!(!index.needs_wipe(&rules(true)));
+    assert!(index.needs_wipe(&rules(false)));
+}

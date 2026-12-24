@@ -253,8 +253,27 @@ def second_boot(s, record, names, limit):
     assert surface != hidden and "a person opened" not in lines, (hidden, surface, lines[-2000:])
     s.end(surface, "quit")
     s.prepared([HOME], 120)
-    s.instant(HOME, limit)
+    surface = s.instant(HOME, limit)
     print(f"PASS a Temporary start does not take over a preparation, picture after {ms:.0f} ms", flush=True)
+
+    # A preparation saves memory of the program, so the switch "Keep programs after a close" is for it too.
+    def keeps(on):
+        s.d.post("/config/containers", dict(action="upsert", index=list(COLORS).index(HOME), keep_memory=on))
+
+    s.end(surface, "quit")
+    s.prepared([HOME], 120)
+    keeps(False)
+    wait_for("end of the copy", lambda: HOME not in s.copies(), 30)
+    starts = s.text().count("'With a home' starts")
+    time.sleep(25)
+    assert s.text().count("'With a home' starts") == starts and HOME not in s.copies(), s.copies()
+    surface, _, lines = s.click(HOME)
+    assert "forked 'base:" in lines and "forked 'app:" not in lines, lines[-3000:]
+    s.end(surface, "quit")
+    keeps(True)
+    s.prepared([HOME], 120)
+    s.instant(HOME, limit)
+    print("PASS CranOS prepares no program with the switch for saved memory off", flush=True)
 
 
 def main():

@@ -28,7 +28,7 @@ use crate::cranscript::{
     invoke_closure_hosted, parse_program,
 };
 use cranos_shell::controls::{ButtonKind, PushButton, ToggleButton};
-use cranos_shell::theme::{self, canvas, palette, radius, size, space, text};
+use cranos_shell::theme::{self, palette, radius, size, space, text};
 
 const APP_DIR_PREFIX: &str = "/ram/apps/";
 const APP_EXT: &str = ".cp.cs";
@@ -1259,6 +1259,13 @@ impl ScriptHost for ComposeHost {
                     "rose" => Color::from_rgb_u8(251, 113, 133),
                     "emerald" => Color::from_rgb_u8(52, 211, 153),
                     "slate" => Color::from_rgb_u8(148, 163, 184),
+                    // Colors of the desktop. They follow Light, Dark and the accent.
+                    "label" => palette().label,
+                    "secondary" => palette().label_secondary,
+                    "card" => palette().group,
+                    "line" => palette().separator,
+                    "control" => palette().control,
+                    "accent" => palette().accent,
                     _ => return Err(format!("unknown Color.{name}")),
                 };
                 Ok(self.arena.borrow_mut().push_color(c))
@@ -1434,7 +1441,7 @@ impl ScriptHost for ComposeHost {
                 let color = args
                     .get(1)
                     .and_then(|v| self.arena.borrow().get_color(v))
-                    .unwrap_or_else(|| Color::from_rgb_u8(241, 245, 249));
+                    .unwrap_or(palette().label);
                 let weight = args
                     .get(2)
                     .and_then(|v| v.as_i64().ok())
@@ -1767,8 +1774,8 @@ impl ScriptHost for ComposeHost {
                             rad = r;
                         }
                     }
-                    let bg = colors.first().copied().unwrap_or_else(|| Color::from_rgb_u8(20, 29, 46));
-                    let bd = colors.get(1).copied().unwrap_or_else(|| Color::from_rgb_u8(46, 64, 96));
+                    let bg = colors.first().copied().unwrap_or(palette().group);
+                    let bd = colors.get(1).copied().unwrap_or(palette().separator);
                     (m, bg, bd, rad, cl)
                 };
                 modifier = modifier
@@ -1814,7 +1821,7 @@ impl ScriptHost for ComposeHost {
                 let (mut modifier, color, thick) = {
                     let a = self.arena.borrow();
                     let mut m = Modifier::empty().fill_max_width();
-                    let mut col = Color::from_rgb_u8(46, 64, 96);
+                    let mut col = palette().separator;
                     let mut t = 1.0f32;
                     for v in &args {
                         if let Some(mv) = a.get_mod(v) {
@@ -1843,7 +1850,7 @@ impl ScriptHost for ComposeHost {
                     let a = self.arena.borrow();
                     let mut m = Modifier::empty();
                     let mut st: Option<TextStyle> = None;
-                    let mut col = Color::from_rgb_u8(241, 245, 249);
+                    let mut col = palette().label;
                     let mut sz = 14.0f32;
                     for v in args.iter().skip(1) {
                         if let Some(mv) = a.get_mod(v) {
@@ -1871,7 +1878,7 @@ impl ScriptHost for ComposeHost {
                 let mut closures = Vec::new();
                 let mut label: Option<String> = None;
                 let mut custom_mod: Option<Modifier> = None;
-                let mut bg = Color::from_rgb_u8(37, 99, 235);
+                let mut bg = palette().accent;
                 let mut radius = 8.0f32;
                 {
                     let a = self.arena.borrow();
@@ -1901,6 +1908,7 @@ impl ScriptHost for ComposeHost {
                         .rounded_corners(radius)
                         .padding_symmetric(14.0, 8.0)
                 });
+                let ink = ink_on(bg);
                 let nk = self.arena.borrow_mut().next_node_key();
                 let host = self.child_host();
                 cranpose::key(nk, move || {
@@ -1920,7 +1928,7 @@ impl ScriptHost for ComposeHost {
                             if let Some(ref cl) = c_cl {
                                 h.invoke_content_closure(cl.clone());
                             } else if let Some(ref s) = lbl {
-                                Text(s.clone(), Modifier::empty(), text(palette().label, size::BODY));
+                                Text(s.clone(), Modifier::empty(), text(ink, size::BODY));
                             }
                         },
                     );
@@ -1945,9 +1953,9 @@ impl ScriptHost for ComposeHost {
                     .unwrap_or_else(|| {
                         Modifier::empty()
                             .fill_max_width()
-                            .background(Color::from_rgb_u8(15, 23, 42))
+                            .background(palette().field)
                             .rounded_corners(8.0)
-                            .border(1.0, Color::from_rgb_u8(56, 78, 114), RoundedCornerShape::uniform(8.0))
+                            .border(1.0, palette().separator, RoundedCornerShape::uniform(8.0))
                             .padding_symmetric(10.0, 8.0)
                     });
                 let style = args
@@ -1981,8 +1989,8 @@ impl ScriptHost for ComposeHost {
                     }
                     (
                         m,
-                        cols.first().copied().unwrap_or_else(|| Color::from_rgb_u8(56, 189, 248)),
-                        cols.get(1).copied().unwrap_or_else(|| Color::from_rgb_u8(30, 41, 59)),
+                        cols.first().copied().unwrap_or(palette().accent),
+                        cols.get(1).copied().unwrap_or(palette().control),
                         h,
                     )
                 };
@@ -2019,7 +2027,7 @@ impl ScriptHost for ComposeHost {
                 let val = args.first().and_then(|v| v.as_f32().ok()).unwrap_or(0.5);
                 let on_change = args.iter().find_map(Val::as_closure).map(|c| self.make_event_callback(c));
                 let mut nums = Vec::new();
-                let mut accent = Color::from_rgb_u8(56, 189, 248);
+                let (mut accent, track) = (palette().accent, palette().control);
                 let mut custom_mod: Option<Modifier> = None;
                 {
                     let a = self.arena.borrow();
@@ -2059,7 +2067,7 @@ impl ScriptHost for ComposeHost {
                                 let track_h = 6.0;
                                 scope.draw_round_rect_at(
                                     rect_xywh(0.0, cy - track_h * 0.5, sz.width, track_h),
-                                    Brush::solid(Color::from_rgb_u8(38, 52, 78)),
+                                    Brush::solid(track),
                                     CornerRadii::uniform(3.0),
                                 );
                                 let tx = (sz.width * frac).clamp(8.0, (sz.width - 8.0).max(8.0));
@@ -2086,7 +2094,7 @@ impl ScriptHost for ComposeHost {
                 let accent = args
                     .iter()
                     .find_map(|v| self.arena.borrow().get_color(v))
-                    .unwrap_or_else(|| Color::from_rgb_u8(52, 211, 153));
+                    .unwrap_or(palette().green);
                 let extra_mod = args
                     .iter()
                     .find_map(|v| self.arena.borrow().get_mod(v))
@@ -2094,7 +2102,7 @@ impl ScriptHost for ComposeHost {
                 let nk = self.arena.borrow_mut().next_node_key();
                 cranpose::key(nk, move || {
                     let cb = on_change.clone();
-                    let bg = if checked { accent } else { Color::from_rgb_u8(51, 65, 85) };
+                    let bg = if checked { accent } else { palette().control_pressed };
                     let knob_x = if checked { 32.0 } else { 12.0 };
                     Box(
                         extra_mod
@@ -2136,7 +2144,8 @@ impl ScriptHost for ComposeHost {
                 let accent = args
                     .iter()
                     .find_map(|v| self.arena.borrow().get_color(v))
-                    .unwrap_or_else(|| Color::from_rgb_u8(56, 189, 248));
+                    .unwrap_or(palette().accent);
+                let (field, edge) = (palette().field, palette().label_tertiary);
                 let extra_mod = args
                     .iter()
                     .find_map(|v| self.arena.borrow().get_mod(v))
@@ -2161,12 +2170,12 @@ impl ScriptHost for ComposeHost {
                                     let r = rect_xywh(0.0, 0.0, 20.0, 20.0);
                                     if checked {
                                         scope.draw_round_rect_at(r, Brush::solid(accent), CornerRadii::uniform(5.0));
-                                        let w = Brush::solid(Color::from_rgb_u8(15, 23, 42));
+                                        let w = Brush::solid(ink_on(accent));
                                         scope.draw_line(w.clone(), Point::new(4.5, 10.5), Point::new(8.5, 14.5), Stroke::new(2.2));
                                         scope.draw_line(w, Point::new(8.5, 14.5), Point::new(15.5, 5.5), Stroke::new(2.2));
                                     } else {
-                                        scope.draw_round_rect_at(r, Brush::solid(Color::from_rgb_u8(15, 23, 42)), CornerRadii::uniform(5.0));
-                                        scope.draw_round_rect_at_stroked(r, Brush::solid(Color::from_rgb_u8(100, 116, 139)), CornerRadii::uniform(5.0), Stroke::new(1.5));
+                                        scope.draw_round_rect_at(r, Brush::solid(field), CornerRadii::uniform(5.0));
+                                        scope.draw_round_rect_at_stroked(r, Brush::solid(edge), CornerRadii::uniform(5.0), Stroke::new(1.5));
                                     }
                                 }),
                                 BoxSpec::default(),
@@ -2356,7 +2365,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                 Modifier::empty()
                     .fill_max_width()
                     .weight(1.0)
-                    .background(canvas())
+                    .background(palette().content)
                     .rounded_corners(radius::ROW),
                 BoxSpec {
                     content_alignment: Alignment::BOTTOM_CENTER,
@@ -2413,6 +2422,12 @@ pub fn ComposeAppsView(host_rev: u64) {
     );
 }
 
+/// White or black, whichever a person reads better on `fill`.
+fn ink_on(fill: Color) -> Color {
+    let light = 0.299 * fill.0 + 0.587 * fill.1 + 0.114 * fill.2;
+    if light > 0.62 { Color::BLACK } else { Color::WHITE }
+}
+
 const STARTER_SHOWCASE: &str = r##"
 fn App() {
     let count = remember(|| mutable_state(3));
@@ -2447,8 +2462,8 @@ fn App() {
                 || {
                     Row(Modifier.fill_max_width(), Arrangement.space_between, Alignment.center_vertically, || {
                         Column(Arrangement.spaced_by(4), || {
-                            Text("Cranpose Live Compose Runtime", TextStyle(19, Color.white, 700));
-                            Text("Reactive SlotTable, spring & tween motion, gradients, and Canvas", TextStyle(12.5, Color.slate));
+                            Text("A Program in One Script", TextStyle(19, Color.white, 700));
+                            Text("Change it with the AI model or in Code Studio", TextStyle(12.5, Color.white.alpha(0.8)));
                         });
                         Box(
                             Modifier
@@ -2466,9 +2481,9 @@ fn App() {
             );
 
             Row(Modifier.fill_max_width(), Arrangement.spaced_by(10), || {
-                Card(Modifier.weight(1), Color.hex("#111b2e"), Color.hex("#293b5c"), 12, || {
+                Card(Modifier.weight(1), Color.card, Color.line, 12, || {
                     Column(Arrangement.spaced_by(10), || {
-                        Text("Interactive State", TextStyle(14, Color.white, 700));
+                        Text("Buttons and Switches", TextStyle(14, Color.label, 700));
                         Row(Arrangement.spaced_by(8), || {
                             Button("-1", Color.hex("#334155"), || { count.set(count.get() - 1); });
                             Button("+1", Color.hex("#2563eb"), || { count.set(count.get() + 1); });
@@ -2479,32 +2494,32 @@ fn App() {
                         });
                         Row(Arrangement.spaced_by(12), Alignment.center_vertically, || {
                             Switch(active.get(), |v| { active.set(v); }, hero_accent);
-                            Text(if active.get() { "Cyan Accent" } else { "Violet Accent" }, TextStyle(12.5, Color.white));
+                            Text(if active.get() { "Cyan" } else { "Violet" }, TextStyle(12.5, Color.label));
                         });
-                        Checkbox(show_grid.get(), |v| { show_grid.set(v); }, "Canvas guide grid", hero_accent);
+                        Checkbox(show_grid.get(), |v| { show_grid.set(v); }, "Lines behind the bars", hero_accent);
                     });
                 });
 
-                Card(Modifier.weight(1), Color.hex("#111b2e"), Color.hex("#293b5c"), 12, || {
+                Card(Modifier.weight(1), Color.card, Color.line, 12, || {
                     Column(Arrangement.spaced_by(10), || {
-                        Text("Spring Gauge: " + int(smooth_level * 100) + "%", TextStyle(14, Color.white, 700));
+                        Text("Level: " + int(smooth_level * 100) + "%", TextStyle(14, Color.label, 700));
                         Slider(level.get(), |v| { level.set(v); }, 0.0, 1.0, 260.0, hero_accent);
-                        ProgressBar(smooth_level, hero_accent, Color.hex("#1e293b"), 12);
-                        Text("Click along the slider track to retarget the damped spring.", TextStyle(11.5, Color.slate));
+                        ProgressBar(smooth_level, hero_accent, Color.control, 12);
+                        Text("Click the slider to set the height of the bars.", TextStyle(11.5, Color.secondary));
                     });
                 });
             });
 
-            Card(Modifier.fill_max_width(), Color.hex("#0d1526"), Color.hex("#293b5c"), 12, || {
+            Card(Modifier.fill_max_width(), Color.card, Color.line, 12, || {
                 Column(Arrangement.spaced_by(8), || {
-                    Text("Vector Canvas", TextStyle(14, Color.white, 700));
+                    Text("Drawing", TextStyle(14, Color.label, 700));
                     let lv = smooth_level;
                     let cnt = count.get();
                     let grid = show_grid.get();
                     Canvas(Modifier.fill_max_width().height(130), |c| {
                         let w = c.width();
                         let h = c.height();
-                        c.round_rect(0, 0, w, h, 8, Color.hex("#09101f"));
+                        c.round_rect(0, 0, w, h, 8, Color.control);
                         if grid {
                             for g in 1..4 {
                                 let gy = h * g / 4.0;
@@ -2565,6 +2580,7 @@ Modifier (`Modifier` or `Modifier()`, chainable):
 Colors, Brushes, Layout, TextStyle:
 - Color.rgb(r,g,b), Color.rgba(r,g,b,a), Color.hex("#rrggbb"|"#rrggbbaa"), Color.hsv(h,s,v,a?), Color.lerp(a,b,t), c.alpha(a)
 - Color.white, black, transparent, red, green, blue, cyan, amber, violet, rose, emerald, slate
+- Color.label, secondary, card, line, control, accent follow Light and Dark. The window has the background of the desktop look, so use Color.label for text
 - Brush.solid(c), Brush.linear([c..]), Brush.linear_range([c..], x0, y0, x1, y1), Brush.vertical([c..]), Brush.horizontal([c..]), Brush.radial([c..], cx, cy, r), Brush.sweep([c..], cx, cy)
 - Arrangement.start, end, center, space_between, space_around, space_evenly, spaced_by(dp)
 - Alignment.top_start, top_center, top_end, center_start, center, center_end, bottom_start, bottom_center, bottom_end, start, center_horizontally, end, top, center_vertically, bottom

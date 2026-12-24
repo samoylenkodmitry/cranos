@@ -155,7 +155,9 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str, *, kern
 
     more_mb = 0
     for path, source in (others or {}).items():
-        shutil.copyfile(source, os.path.join(stage_root, path))
+        target = os.path.join(stage_root, path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(source, target)
         more_mb += os.path.getsize(source) // (1024 * 1024)
 
     part_img = out_disk + ".part"

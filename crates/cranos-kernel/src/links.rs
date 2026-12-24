@@ -17,6 +17,7 @@ use cranos_shell::link::{HEIGHT, LinkAnswers, LinkText, WIDTH};
 use cranpose::prelude::*;
 
 use crate::desktop::AppId;
+use crate::open_wait::{self, Open};
 use crate::shell_ui::{Popover, Shared, act, change};
 use crate::ui::UiAction;
 use crate::{app_registry, guest_requests, intents, live_window, system_config, tools};
@@ -96,6 +97,11 @@ pub fn poll(shared: &Shared) -> bool {
     true
 }
 
+/// Opens a link that waited for the storage service.
+pub fn open_after_wait(shared: &Shared, question: &Question) {
+    start(shared, question, true);
+}
+
 /// Frees the answers of an open question after its first second.
 fn turn_gate(shared: &Shared) -> bool {
     if shared.borrow().desktop.link_question.as_ref().is_none_or(|question| question.gate.is_open()) {
@@ -119,10 +125,14 @@ fn say(shared: &Shared, note: String) {
 /// Opens the address of a question. `allow` means that the person wants no more questions about
 /// this pair of programs in this session.
 pub fn open(shared: &Shared, question: &Question, allow: bool) {
-    let Question { request, target, program, .. } = question;
     if allow {
-        guest_requests::allow(request.sender, target.clone());
+        guest_requests::allow(question.request.sender, question.target.clone());
     }
+    start(shared, question, false);
+}
+
+fn start(shared: &Shared, question: &Question, waited: bool) {
+    let Question { request, target, program, .. } = question;
     let window = match target {
         IntentTarget::Native(NativeHandler::WebReader) => {
             shared.borrow_mut().actions.push(UiAction::WebFetch(request.link.address.clone()));
@@ -130,8 +140,17 @@ pub fn open(shared: &Shared, question: &Question, allow: bool) {
         }
         IntentTarget::Native(_) => return,
         IntentTarget::Container { key } => {
-            if let Err(reason) = open_in_container(key, request) {
-                return say(shared, format!("{program} did not open the address: {reason}"));
+            // Before a look at the image, the desktop does not know if the program takes links.
+            let opened = installed(key).ok_or_else(|| String::from("it is not installed")).and_then(|(index, entry)| {
+                if open_wait::must_wait(index, &entry, waited)? {
+                    return open_wait::hold(&entry, Open::Link(question.clone()), "The address").map(Some);
+                }
+                open_in_container(index, &entry, request).map(|()| None)
+            });
+            match opened {
+                Ok(None) => {}
+                Ok(Some(note)) => return say(shared, note),
+                Err(reason) => return say(shared, format!("{program} did not open the address: {reason}")),
             }
             live_window::raise_program(program);
             AppId::Guest
@@ -143,15 +162,14 @@ pub fn open(shared: &Shared, question: &Question, allow: bool) {
     s.notify();
 }
 
-fn open_in_container(key: &str, request: &LinkRequest) -> Result<(), String> {
-    let (index, entry) = installed(key).ok_or("it is not installed")?;
+fn open_in_container(index: usize, entry: &Entry, request: &LinkRequest) -> Result<(), String> {
     let address = &request.link.address;
     if live_window::deliver_link_to_running(index, address) {
         return Ok(());
     }
-    let temporary = system_config::default_temporary(&entry);
-    let started = if opens_of(&app_registry::program_types(), &entry).is_some() {
-        intents::check_not_running(index, &entry)?;
+    let temporary = system_config::default_temporary(entry);
+    let started = if opens_of(&app_registry::program_types(), entry).is_some() {
+        intents::check_not_running(index, entry)?;
         tools::start_guest_with_link(index, temporary, address.clone())
     } else {
         // An image from an older builder takes files and no links.
@@ -160,7 +178,7 @@ fn open_in_container(key: &str, request: &LinkRequest) -> Result<(), String> {
         match live_window::deliver_open_file_to_running(index, &rel, page) {
             Ok(_) => return Ok(()),
             Err(page) => {
-                intents::check_not_running(index, &entry)?;
+                intents::check_not_running(index, entry)?;
                 tools::start_guest_with_file(Some(index), temporary, Some((rel, page)))
             }
         }

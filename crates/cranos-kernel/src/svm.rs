@@ -7962,7 +7962,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
 /// with zero home mounted and `virtio_gpu` unbound so ANY app in `image` launches via CoW fork
 /// in <150 ms with a pristine Venus GPU even after closing and relaunching (`#2`, `#8`).
 pub async fn capture_base_container_template(image: &str) -> Result<(), String> {
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(image);
     let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
         .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;

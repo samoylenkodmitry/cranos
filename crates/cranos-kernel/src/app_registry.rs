@@ -29,7 +29,10 @@ use crate::{ext4, live_window, ntfs, system_config, tools, vr_games};
 /// What the disks have for the list of programs.
 #[derive(Clone, Debug)]
 pub struct Found {
-    pub images: Vec<ext4::DiscoveredContainerImage>,
+    /// The images that a person copied to the disk.
+    images: Vec<ext4::DiscoveredContainerImage>,
+    /// The other images of the catalog by their names. The App Installer has its own folder.
+    installed: Vec<(String, Option<ext4::DiscoveredContainerImage>)>,
     windows_apps: Vec<AppRecord>,
     /// Images of a managed Windows that CranOS can read.
     windows_images: Vec<String>,
@@ -43,6 +46,8 @@ struct RegistryCache {
     apps: Vec<AppRecord>,
     win11_vm_available: bool,
     program_types: Vec<ProgramTypes>,
+    /// Images of the catalog that the last scan could not read.
+    unread: Vec<String>,
 }
 
 static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
@@ -51,6 +56,7 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
     apps: Vec::new(),
     win11_vm_available: false,
     program_types: Vec::new(),
+    unread: Vec::new(),
 });
 
 fn native_apps() -> Vec<AppRecord> {
@@ -425,10 +431,31 @@ fn is_internal_container_program(prog: &str) -> bool {
         .any(|app| app.id.eq_ignore_ascii_case(prog))
 }
 
+impl Found {
+    pub fn all_images(&self) -> Vec<ext4::DiscoveredContainerImage> {
+        self.images.iter().chain(self.installed.iter().filter_map(|(_, img)| img.as_ref())).cloned().collect()
+    }
+}
+
+/// The images of the catalog that are not in the folder `images`.
+fn installed_images(images: &[ext4::DiscoveredContainerImage]) -> Vec<String> {
+    let mut names: Vec<String> = live_window::catalog().iter().map(|entry| String::from(entry.image())).collect();
+    names.sort();
+    names.dedup();
+    names.retain(|name| images.iter().all(|img| img.image != *name));
+    names
+}
+
 /// Reads the disks for the list of programs. It changes nothing, so it can run as a background look.
 pub fn find() -> Found {
+    let images = ext4::discover_container_images();
+    let installed = installed_images(&images)
+        .into_iter()
+        .filter_map(|name| ext4::inspect_installed_image(&name).ok().map(|img| (name, img)))
+        .collect();
     let mut found = Found {
-        images: ext4::discover_container_images(),
+        images,
+        installed,
         windows_apps: discover_windows_apps(),
         windows_images: Vec::new(),
         has_firmware: has_ovmf_firmware(),
@@ -588,7 +615,10 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
     apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
     let win11_vm_available = found.has_firmware && has_any_managed_windows_image(&profiles, readable);
-    RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types }
+    program_types.extend(found.installed.iter().filter_map(|(_, img)| img.as_ref()).flat_map(|img| img.program_types.iter().cloned()));
+    let mut unread = installed_images(&found.images);
+    unread.retain(|image| found.installed.iter().all(|(known, _)| known != image));
+    RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types, unread }
 }
 
 /// The desktop looks at the disks after its start. A use before the end of this look reads the disks at
@@ -606,9 +636,21 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
 }
 
 /// Returns what the packages say about the files of the installed programs. The last scan of the
-/// images found it, so this reads no disk after the first call.
+/// images found it. This reads the disk only for an image that the scan could not read, for example
+/// before the storage service held its volume.
 pub fn program_types() -> Vec<ProgramTypes> {
     look_first();
+    // A reader beside the desktop can get wrong errors, so it does not look here.
+    let unread = if crate::read_later::is_reading() { Vec::new() } else { CACHE.lock().unread.clone() };
+    for image in unread {
+        let Ok(found) = ext4::inspect_installed_image(&image) else { continue };
+        let mut cache = CACHE.lock();
+        cache.program_types.extend(found.iter().flat_map(|img| img.program_types.iter().cloned()));
+        cache.unread.retain(|known| *known != image);
+        if let Some(known) = &mut cache.found {
+            known.installed.push((image, found));
+        }
+    }
     CACHE.lock().program_types.clone()
 }
 
@@ -649,10 +691,7 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
             progs.push(app.command.clone());
         }
     }
-    if let Some(img) = ext4::discover_container_images()
-        .into_iter()
-        .find(|i| i.image == image)
-    {
+    if let Ok(Some(img)) = ext4::inspect_installed_image(image) {
         for prog in img.programs {
             if !is_internal_container_program(&prog) && !progs.iter().any(|p| p == &prog) {
                 progs.push(prog);

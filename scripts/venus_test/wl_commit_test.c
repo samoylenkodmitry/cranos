@@ -1270,8 +1270,68 @@ static void check_restored_windows(struct wl_resource *picture) {
     puts("PASS a program from saved memory comes back with each window once");
 }
 
+static void request(int to, const uint32_t *words, size_t count, int fd) {
+    struct iovec text = {(void *)words, count * sizeof *words};
+    union { struct cmsghdr head; char room[CMSG_SPACE(sizeof fd)]; } extra = {0};
+    struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1};
+    if (fd >= 0) {
+        message.msg_control = &extra;
+        message.msg_controllen = sizeof extra;
+        extra.head = (struct cmsghdr){
+            .cmsg_len = CMSG_LEN(sizeof fd), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+        memcpy(CMSG_DATA(&extra.head), &fd, sizeof fd);
+    }
+    assert(sendmsg(to, &message, 0) == (ssize_t)text.iov_len);
+}
+
+/* A program on a large screen sends a picture through shared memory. The desktop takes 3840 x 2160. */
+static void check_large_picture(void) {
+    enum { W = MAX_PICTURE_W, H = MAX_PICTURE_H, DISPLAY = 1, REGISTRY, SHM, POOL, FITS, TOO_WIDE };
+    const uint32_t bytes = W * H * 4, color = 0x00336699, format = WL_SHM_FORMAT_XRGB8888;
+    struct wl_display *display = wl_display_create();
+    assert(display && !wl_display_init_shm(display));
+    int pair[2], memory = memfd_create("picture", MFD_CLOEXEC);
+    assert(memory >= 0 && !ftruncate(memory, bytes));
+    assert(pwrite(memory, &color, sizeof color, bytes - sizeof color) == sizeof color);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    struct wl_client *program = wl_client_create(display, pair[0]);
+    struct wl_event_loop *events = wl_display_get_event_loop(display);
+    assert(program);
+
+    // The only global of this display is `wl_shm`. Its number is the first word of the answer.
+    request(pair[1], (uint32_t[]){DISPLAY, 12u << 16 | 1, REGISTRY}, 3, -1);
+    assert(!wl_event_loop_dispatch(events, 100));
+    wl_client_flush(program);
+    uint32_t global[16];
+    assert(recv(pair[1], global, sizeof global, 0) > 12 && global[0] == REGISTRY);
+    uint32_t bind[8] = {REGISTRY, 32u << 16, global[2], 7, 0, 0, 1, SHM};
+    memcpy(&bind[4], "wl_shm", 7);
+    request(pair[1], bind, 8, -1);
+    request(pair[1], (uint32_t[]){SHM, 16u << 16, POOL, bytes}, 4, memory);
+    request(pair[1], (uint32_t[]){POOL, 32u << 16, FITS, 0, W, H, W * 4, format}, 8, -1);
+    request(pair[1], (uint32_t[]){POOL, 32u << 16, TOO_WIDE, 0, W + 1, 1, W * 4 + 4, format}, 8, -1);
+    // The kernel hands out the bytes behind a file descriptor in a later read.
+    for (int i = 0; i < 10 && !wl_client_get_object(program, TOO_WIDE); ++i)
+        assert(!wl_event_loop_dispatch(events, 100));
+
+    struct surface_state s = {.server = &srv};
+    struct wl_resource *fits = wl_client_get_object(program, FITS);
+    struct wl_resource *too_wide = wl_client_get_object(program, TOO_WIDE);
+    assert(fits && too_wide);
+    assert(!ingest_shm_buffer(&s, wl_shm_buffer_get(fits)));
+    assert(s.buf_w == W && s.buf_h == H && s.pixels[(size_t)W * H - 1] == (0xff000000U | color));
+    assert(ingest_shm_buffer(&s, wl_shm_buffer_get(too_wide)) && s.buf_w == W);
+    free(s.pixels);
+    wl_client_destroy(program);
+    wl_display_destroy(display);
+    close(pair[1]);
+    close(memory);
+    puts("PASS a window of a large screen gets its whole picture");
+}
+
 int main(void) {
     check_output_retirement();
+    check_large_picture();
     check_readback();
     check_direct();
     check_probe();

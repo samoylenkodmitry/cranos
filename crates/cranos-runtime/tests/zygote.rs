@@ -271,3 +271,136 @@ fn a_host_on_demand_queues_early_and_ends_with_its_last_application() {
     table.apply_event(&exited(id));
     assert!(!table.is_closing() && table.pop_command().is_none());
 }
+
+/// A shared guest with the programs "one" and "two" that both run.
+fn running_group() -> ZygoteGroupTable {
+    let mut table = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 1);
+    table.on_demand = true;
+    for program in ["one", "two"] {
+        launch(&mut table, program, "");
+    }
+    table.mark_ready(CAP_X11);
+    for (app_id, guest_pid) in [(1, 41), (2, 42)] {
+        table.pop_command().unwrap();
+        table.apply_event(&ZygoteEvent::Spawned { app_id, guest_pid, spawn_us: 9 });
+    }
+    table
+}
+
+fn launch(table: &mut ZygoteGroupTable, program: &str, file: &str) -> u32 {
+    table
+        .enqueue_spawn(7, Some(3), program.into(), program.into(), SPAWN_FLAG_DIR_HOME, 0,
+            String::from("/vol0/homes/a"), String::new(), file.into())
+        .unwrap()
+}
+
+fn spawns(table: &mut ZygoteGroupTable) -> Vec<(u32, String, String)> {
+    core::iter::from_fn(|| table.pop_command())
+        .map(|command| match command {
+            ZygoteCommand::Spawn { app_id, program, open_file, .. } => (app_id, program, open_file),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_shared_guest_is_saved_only_with_the_state_of_all_its_programs() {
+    let mut table = running_group();
+    let saved = table.saved().unwrap();
+    assert_eq!((saved.capabilities, saved.next_app_id), (CAP_X11, 3));
+    assert!(saved.has("one") && saved.has("two") && !saved.has("three"));
+    let pids: Vec<_> = saved.apps.iter().map(|app| (app.app_id, app.guest_pid)).collect();
+    assert_eq!(pids, [(1, 41), (2, 42)]);
+
+    // The guest has not seen this launch yet, or it starts the program now.
+    launch(&mut table, "three", "");
+    assert_eq!(table.saved(), None);
+    table.pop_command().unwrap();
+    assert_eq!(table.saved(), None);
+    table.apply_event(&ZygoteEvent::Spawned { app_id: 3, guest_pid: 43, spawn_us: 9 });
+    assert_eq!(table.saved().unwrap().apps.len(), 3);
+
+    // A program that has ended is no part of the copy.
+    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 0 });
+    let left = table.saved().unwrap();
+    assert!(!left.has("one") && left.apps.len() == 2 && left.next_app_id == 4);
+    table.enqueue_kill(2).unwrap();
+    assert_eq!(table.saved(), None);
+    table.pop_command().unwrap();
+    for app_id in [2, 3] {
+        table.apply_event(&ZygoteEvent::Exited { app_id, exit_code: 0 });
+    }
+    assert_eq!(table.saved(), None);
+}
+
+#[test]
+fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
+    let saved = running_group().saved().unwrap();
+    let fresh = || {
+        let mut table = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 2);
+        table.on_demand = true;
+        table
+    };
+
+    // The person opens a program of the copy. The guest gets no command.
+    let mut table = fresh();
+    assert_eq!(launch(&mut table, "two", ""), 1);
+    table.continue_from(&saved, 9, false);
+    assert!(table.ready && !table.has_pending_commands());
+    assert_eq!(table.active_app_count(), 2);
+    assert!(table.apps().iter().all(|app| app.surface_id == 9));
+    let two = table.apps().iter().find(|app| app.program == "two").unwrap();
+    assert_eq!((two.app_id, two.guest_pid, two.catalog_index), (2, 42, Some(3)));
+    // The next launch and the end of the guest work as before the save.
+    assert_eq!(launch(&mut table, "three", ""), 3);
+    assert_eq!(spawns(&mut table), [(3, "three".into(), String::new())]);
+    for app_id in [1, 2, 3] {
+        table.apply_event(&ZygoteEvent::Exited { app_id, exit_code: 0 });
+    }
+    assert!(table.is_closing());
+
+    // Another program starts beside the ones of the copy. Its first number belongs to one of them.
+    let mut table = fresh();
+    assert_eq!(launch(&mut table, "three", ""), 1);
+    assert_eq!(launch(&mut table, "one", "/grants/a.txt"), 2);
+    assert_eq!(launch(&mut table, "one", ""), 3);
+    table.continue_from(&saved, 9, false);
+    let spawned = spawns(&mut table);
+    assert_eq!(spawned, [(3, "three".into(), String::new()), (4, "one".into(), "/grants/a.txt".into())]);
+    assert_eq!(table.active_app_count(), 4);
+
+    // An order for a waiting launch follows it to its new number. It never reaches a program of the copy.
+    let mut table = fresh();
+    launch(&mut table, "three", "");
+    table.enqueue_kill(1).unwrap();
+    table.continue_from(&saved, 9, false);
+    assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id: 3, .. })));
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 3 }));
+    assert_eq!(table.pop_command(), None);
+}
+
+#[test]
+fn a_program_that_nobody_asked_for_ends_after_the_new_one_has_started() {
+    let mut one = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 1);
+    one.on_demand = true;
+    launch(&mut one, "one", "");
+    one.mark_ready(CAP_X11);
+    one.pop_command().unwrap();
+    one.apply_event(&ZygoteEvent::Spawned { app_id: 1, guest_pid: 41, spawn_us: 9 });
+    let saved = one.saved().unwrap();
+    let open = |program| {
+        let mut table = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 2);
+        table.on_demand = true;
+        launch(&mut table, program, "");
+        table.continue_from(&saved, 9, true);
+        table
+    };
+    assert!(!open("one").has_pending_commands());
+
+    let mut table = open("two");
+    assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id: 2, .. })));
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 1 }));
+    table.apply_event(&ZygoteEvent::Spawned { app_id: 2, guest_pid: 42, spawn_us: 9 });
+    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 143 });
+    assert!(!table.is_closing() && table.is_running("two") && !table.is_running("one"));
+}

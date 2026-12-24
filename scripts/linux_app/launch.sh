@@ -597,6 +597,9 @@ if [[ -s /tools/kept ]]; then
     printf '%s\n' "$(< /tools/kept)" >&2
 fi
 if [[ ${1:-} == zygote ]]; then
+    if [[ ${CRANOS_LIVE_SNAP:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then
+        exec /mnt/cranos_snap_wait --live-session -- /mnt/cranos_zygote
+    fi
     exec /mnt/cranos_zygote
 fi
 if [[ ${1:-} == pkgbuilder ]]; then

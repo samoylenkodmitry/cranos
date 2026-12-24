@@ -1890,6 +1890,12 @@ int main(int argc, char **argv) {
     log_init_serial(trace);
 
     if (is_zygote) {
+        if (env_eq_one("CRANOS_LIVE_SNAP") && cfg->snap_wait_bin && access(cfg->snap_wait_bin, X_OK) == 0) {
+            /* It saves the memory of the whole group. */
+            execl(cfg->snap_wait_bin, cfg->snap_wait_bin, "--live-session", "--",
+                  "/mnt/cranos_zygote", (char *)NULL);
+            perror("cranos_init: exec cranos_snap_wait for a group");
+        }
         execl("/mnt/cranos_zygote", "/mnt/cranos_zygote", (char *)NULL);
         perror("cranos_init: exec /mnt/cranos_zygote");
         return 127;

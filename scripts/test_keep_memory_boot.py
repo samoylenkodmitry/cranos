@@ -32,7 +32,8 @@ from test_uefi_vm_boot import build_ext4_with_files
 
 SAFE, NOTES = "safe", "notes"
 PROGRAMS = {SAFE: "Safe", NOTES: "Notes"}
-TEXTS = {SAFE: "the-open-password-of-the-safe", NOTES: "the-open-words-of-the-notes"}
+# CranOS packs the memory with LZ4. No four letters come twice, so the packed form has each text as it is.
+TEXTS = {SAFE: "k3vq8wm1xr5tb7hd2nfy6pgs4", NOTES: "u5ejc8ya2qmv7hk4wd1rxp3ln"}
 LIMIT = 200
 QUIT = '[close] Safe: CranOS keeps no memory, because its switch "Keep programs after a close" is off'
 

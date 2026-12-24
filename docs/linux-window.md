@@ -184,7 +184,9 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 
 - The first launch starts one guest for the group. Each other application of the group starts in this guest. The guest ends after its last application.
 - An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered window to the top.
-- The close control of the window asks all applications to end. After 10 seconds it stops the guest.
+- The close control of the window keeps the memory of the guest with all its applications. The next launch of one application brings the guest back as it was, also after a restart. An application that did not run then starts in it.
+- CranOS cannot keep the guest while an application starts or ends. The close waits for it. After its limit it asks the applications to end.
+- Quit asks all applications to end and keeps nothing. After 10 seconds it stops the guest.
 - A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
 - A guest gets a live grant for a file from Files. It cannot open a copy of a file.
 - A dedicated launch and a temporary launch do not use the home of the group. Wine, Steam and a container with one application keep their own guest.

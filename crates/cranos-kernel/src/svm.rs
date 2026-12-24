@@ -5762,10 +5762,15 @@ pub async fn run_installed_with_handoff_mode(
         home_number
     };
     let is_zygote = target.program() == "zygote";
-    // Mount grants and group membership can change between launches. A Temporary start of a program with a
-    // saved home always starts new and never replaces the saved state. The memory of a program with the
-    // switch off never becomes a copy.
-    let allow_app_snap = !is_zygote && !ephemeral && target.mounts.is_empty() && target.keep_memory;
+    let is_group = is_zygote && crate::zygote_bridge::has_own_programs(id);
+    let saves = !is_zygote || is_group;
+    // Mount grants can change between launches. A Temporary start of a program with a saved home always
+    // starts new and never replaces the saved state. The memory of a program with the switch off never
+    // becomes a copy. A copy of one processor has no table of the programs of a group.
+    let allow_app_snap = !ephemeral
+        && target.mounts.is_empty()
+        && target.keep_memory
+        && (!is_zygote || is_group && requested_vcpus >= 2);
     let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
     crate::vm_snapshot_host::make_room(&keep_snap, guest_mem_mib.min(2048) << 20).await;
     // A kept program continues with the size that it has, unless the person chose another one.
@@ -5785,11 +5790,14 @@ pub async fn run_installed_with_handoff_mode(
         .await
         .filter(|snap| {
             snap.manifest.platform.as_ref().is_some_and(|p| {
-                p.cookie_gpa == 0
-                    || cranos_runtime::vm_snapshot::can_restore_app_cookie(
-                        snap.cookie_version(),
-                        open_path_arg.unwrap_or(""),
-                    )
+                // The supervisor of a group gets the file with its program.
+                p.group.is_some() == is_group
+                    && (is_group
+                        || p.cookie_gpa == 0
+                        || cranos_runtime::vm_snapshot::can_restore_app_cookie(
+                            snap.cookie_version(),
+                            open_path_arg.unwrap_or(""),
+                        ))
             })
         })
     } else {
@@ -5837,7 +5845,11 @@ pub async fn run_installed_with_handoff_mode(
         if snap_vcpus == 1 || smp_vcpus.is_some() {
             let mut ws_disk = alloc::vec![0u8; 8 << 20];
             let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
-            if let Some((handoff, path)) = handoff.zip(open_path_arg) {
+            let group = snap.manifest.platform.as_ref().and_then(|p| p.group.as_ref());
+            let before = group.and_then(|group| {
+                crate::zygote_bridge::continue_from(id, group, snap.prepared.load(Ordering::Acquire))
+            });
+            if let Some((handoff, path)) = handoff.zip(open_path_arg).filter(|_| !is_group) {
                 crate::live_window::expect_kept_open(id, handoff, path);
             }
             let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "");
@@ -5876,7 +5888,7 @@ pub async fn run_installed_with_handoff_mode(
                         demand_premap: None,
                         storage_service: None,
                         snapshot_capture: None,
-                        smp_snapshot_capture: (!is_zygote).then(|| {
+                        smp_snapshot_capture: saves.then(|| {
                             crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
@@ -5937,6 +5949,9 @@ pub async fn run_installed_with_handoff_mode(
                 );
             }
             crate::live_window::forget_kept_open(id);
+            if let Some(before) = before {
+                crate::zygote_bridge::start_again(id, before);
+            }
             crate::kprintln!(
                 "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
                 target.label
@@ -5983,13 +5998,14 @@ pub async fn run_installed_with_handoff_mode(
     if let Some(ref s) = live_snap_script {
         ws_files[0] = (".cmd.sh", s.as_bytes());
     }
+    let group_script = is_group.then(|| script.clone());
     // The supervisor in the guest writes the files before a close, also when no copy stays.
     let capture_command = live_snap_script
         .as_ref()
-        .filter(|_| !is_zygote)
+        .or(group_script.as_ref())
         .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"));
     let smp_snap_cfg = snapshot_image
-        .filter(|_| !is_zygote && !target.vrbus && target.program() != "pkgbuilder")
+        .filter(|_| saves && !target.vrbus && target.program() != "pkgbuilder")
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,
@@ -8058,7 +8074,7 @@ pub async fn run_zygote_group_vm(
     .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
     .map_err(String::from)?;
     let host_caps = cranos_runtime::zygote::ZygoteHostCaps::from_entry(&entry);
-    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false)?;
+    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false, false)?;
     run_installed_with_handoff(&entry, id, None).await
 }
 

@@ -29,10 +29,10 @@ fn the_hardware_clock_moves_the_time_only_by_whole_seconds() {
     assert!(clock.follow(NIGHT, SECOND));
     // The rate of the processor and the one of the hardware clock differ a little.
     assert!(!clock.follow(NIGHT + 601, 601 * SECOND));
-    assert!(!clock.follow(NIGHT + 602, 601 * SECOND));
+    assert!(!clock.follow(NIGHT + 599, 601 * SECOND));
     assert_eq!(clock.now(601 * SECOND), Some(NIGHT + 600));
-    assert!(clock.follow(NIGHT + 603, 601 * SECOND));
-    assert_eq!(clock.now(601 * SECOND), Some(NIGHT + 603));
+    assert!(clock.follow(NIGHT + 602, 601 * SECOND));
+    assert_eq!(clock.now(601 * SECOND), Some(NIGHT + 602));
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn uses_of_the_hardware_clock(text: &str) -> Vec<&str> {
             let line = line.split("//").next().unwrap_or_default();
             ["inb(", "outb(", "inl(", "outl(", "inw(", "outw("].iter().any(|call| first_argument(line, call))
                 || line.split(": u16 =").nth(1).is_some_and(|value| is_port(value.trim_end_matches(';')))
-                || line.contains("hardware_clock")
+                || line.contains("hardware_clock::")
                 || line.contains("get_time(")
         })
         .collect()

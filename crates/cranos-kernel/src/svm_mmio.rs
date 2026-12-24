@@ -296,6 +296,25 @@ impl GuestDiskFile {
         Err(alloc::format!("container image not found: {path}"))
     }
 
+    /// Opens an image to read a few files in it, for example the picture of a program. The App
+    /// Installer writes its images to `cranos/images`. The desktop reads this folder itself until the
+    /// storage service holds the volume. A guest needs [`Self::open`], because the service can take
+    /// the volume while the guest runs.
+    pub fn look(path: &str) -> Result<Self, alloc::string::String> {
+        let reason = match Self::open(path) {
+            Ok(file) => return Ok(file),
+            Err(reason) => reason,
+        };
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let volumes = crate::storage_bridge::snapshot_status().partitions;
+        volumes
+            .iter()
+            .filter(|p| p.owner == "host_ro" && p.fs == "ext4" && !p.esp)
+            .find_map(|p| crate::ext4::OpenFile::open(&alloc::format!("{}:/cranos/images/{name}", p.vol)).ok())
+            .map(Self::Ext4)
+            .ok_or(reason)
+    }
+
     pub fn size(&self) -> u64 {
         match self {
             Self::Ext4(f) => f.size(),

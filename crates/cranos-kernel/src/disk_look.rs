@@ -20,7 +20,7 @@ pub fn start() {
     LOOK.lock().start(async {
         let found = read_later(app_registry::find).await;
         let sizes = fat32::sizes_later().await;
-        let images = &found.images;
+        let images = found.all_images();
         let storage = read_later(|| system_config::storage_snapshot(images.clone(), sizes.clone())).await;
         (found, storage)
     });

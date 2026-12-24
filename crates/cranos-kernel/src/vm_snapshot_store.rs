@@ -721,10 +721,11 @@ pub async fn load_snapshot(
     let prefetched = state.mib().0;
     let mut failed = false;
     loop {
+        let step = state.step(&accept);
         let (done, total) = state.mib();
         LOADED_MIB.store(done, Ordering::Relaxed);
         LOADING_MIB.store(total, Ordering::Relaxed);
-        match state.step(&accept) {
+        match step {
             Ok(true) => break,
             Ok(false) => {}
             Err(Fault::Refused) => return None,
@@ -758,8 +759,7 @@ pub fn delete_slot(app_key: &str) -> bool {
     cancel_prefetch_for(app_key);
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
-        let key = String::from(app_key);
-        save::remove_later(async move { forget(&key).await });
+        save::remove_later(remove(app_key.into()));
         return false;
     };
     let removed = store.remove(app_key);
@@ -771,6 +771,10 @@ pub fn delete_slot(app_key: &str) -> bool {
 pub async fn forget(app_key: &str) -> bool {
     save::cancel(app_key);
     cancel_prefetch_for(app_key);
+    remove(app_key.into()).await
+}
+
+async fn remove(app_key: String) -> bool {
     answered().await;
     let number = {
         let mut guard = STORE.lock();
@@ -778,7 +782,7 @@ pub async fn forget(app_key: &str) -> bool {
             // A file that is only unusable now can still hold the copy.
             return NO_FILE.load(Ordering::Acquire);
         };
-        store.remove(app_key);
+        store.remove(&app_key);
         store.number
     };
     save_index(number).await

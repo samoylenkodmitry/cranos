@@ -947,6 +947,8 @@ fn a_disk_fault_at_any_step_leaves_no_half_copy() {
                 reset_probe();
             }
             while pass() {}
+            // The store opens again after a reset.
+            idle(5);
             let saved = save::is_saved("new");
             power_cut(|_, _| true);
             check_entries(&format!("{fault} fails at step {step}"));
@@ -1298,19 +1300,24 @@ fn a_disk_without_an_answer_never_stops_the_desktop() {
 
 #[test]
 fn a_start_that_ends_during_a_removal_leaves_a_true_index() {
-    for polls in 1..8 {
+    for polls in 1.. {
         let _lock = boot();
         save("one", 1).unwrap();
         save("two", 2).unwrap();
         let mut removal = Box::pin(vm_snapshot_store::forget("one"));
-        for _ in 0..polls {
-            let _ = removal.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
-        }
+        let mut poll =
+            |_| removal.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready();
+        let ended = (0..polls).any(&mut poll);
         drop(removal);
         // The next start of the same program must not trust the index in the RAM.
         assert!(forget("one"));
         power_cut(|_, _| false);
         assert_eq!((load("one"), load("two")), (None, Some(2)), "after {polls} polls");
+        if ended {
+            // The turn for the index, the write and the flush.
+            assert!(polls > 2);
+            break;
+        }
     }
 }
 
@@ -1333,7 +1340,8 @@ fn a_start_reads_its_memory_a_second_time_after_an_error() {
             }
         };
         assert_eq!(memory, (!stays).then_some(1));
-        assert_eq!((disk().resets - resets, disk().unreadable), (1 + usize::from(stays), usize::from(stays)));
+        let disk = disk();
+        assert_eq!((disk.resets - resets, disk.unreadable), (1 + usize::from(stays), usize::from(stays)));
     }
 }
 
@@ -1365,7 +1373,7 @@ fn a_start_reads_its_memory_in_short_steps() {
         let done = start.pass();
         assert!(disk().now - began < 1_500_000);
         if let Some(memory) = done {
-            assert_eq!((memory, steps, last, load_percent()), (Some(1), 12, 95, None));
+            assert_eq!((memory, steps, last, load_percent()), (Some(1), 11, 95, None));
             break;
         }
         assert!(load_percent().unwrap() >= last);

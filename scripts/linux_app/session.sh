@@ -29,11 +29,13 @@ programs_run() {
 # Counts the finished writes of this guest into "written". True while a write is on its way.
 # files_written.h does the same for the other supervisors.
 count_writes() {
-    local fields busy=0
+    local fields writes busy=0
     written=0
     if read -r written </run/cranos-vfs-changes; then busy=$((written & 1)); fi
     while read -r -a fields; do
-        ((written += fields[7], busy |= fields[11] > 0)) || true
+        # The last number has reads too, so the file of the disk is better.
+        read -r _ writes <"/sys/class/block/${fields[2]}/inflight" || writes=${fields[11]}
+        ((written += fields[7], busy |= writes > 0)) || true
     done </proc/diskstats
     ((busy))
 } 2>/dev/null

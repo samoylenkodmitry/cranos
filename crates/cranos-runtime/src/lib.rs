@@ -41,6 +41,7 @@ pub mod venus_bridge;
 pub mod vfs_bridge;
 pub mod video_meter;
 pub mod virtio_balloon;
+pub mod virtio_blk;
 pub mod virtual_e1000;
 pub mod virtual_nvme;
 pub mod virtual_pci;

@@ -288,7 +288,7 @@ static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static NEXT_SPARSE_VM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-use cranos_runtime::frame_pool::{ContiguousLease, FramePool, SparseVmId};
+use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, SparseVmId};
 
 static GUEST_RAM: std::sync::Mutex<Option<FramePool>> = std::sync::Mutex::new(None);
 
@@ -588,6 +588,26 @@ pub fn release_all_sparse_guest_frames(vm_id: SparseVmId) -> usize {
     guest_ram()
         .as_mut()
         .map_or(0, |pool| pool.release_all_sparse(vm_id))
+}
+
+/// Gives the frames of `chunks` to a snapshot. See [`FramePool::keep_frames`].
+pub fn keep_guest_frames(vm_id: SparseVmId, chunks: &[(usize, u64)]) -> bool {
+    guest_ram()
+        .as_mut()
+        .is_some_and(|pool| pool.keep_frames(vm_id, chunks.iter().map(|&(_, hpa)| hpa)))
+}
+
+/// A snapshot with these `chunks` ends.
+pub fn release_kept_guest_frames(chunks: &[(usize, u64)]) {
+    if let Some(pool) = guest_ram().as_mut() {
+        pool.release_kept(chunks.iter().map(|&(_, hpa)| hpa));
+    }
+}
+
+/// Memory that a new guest can get.
+pub fn free_guest_ram_bytes() -> usize {
+    let used = MODEL_ARENA_USED.load(Ordering::Acquire);
+    guest_ram().as_ref().map_or(0, |pool| pool.free_frames(used) * FRAME_2M)
 }
 
 /// Actual reserved guest RAM bytes across contiguous leases, sparse demand frames, and quarantine.

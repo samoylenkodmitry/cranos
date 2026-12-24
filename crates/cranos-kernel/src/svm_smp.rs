@@ -32,7 +32,7 @@ use cranos_runtime::vlapic::{
 };
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, HC_SNAPSHOT_POLL, HC_SNAPSHOT_READY, LapicSnapshot, PlatformSnapshot,
-    SNAP_FLAG_EXIT_AFTER_CAPTURE, SNAP_FLAG_LIVE_SESSION, SmpVcpuSnapshot, SnapshotCookie,
+    SNAP_FLAG_EXIT_AFTER_CAPTURE, SmpVcpuSnapshot, SnapshotCookie,
     VcpuSnapshot,
 };
 
@@ -61,7 +61,7 @@ use crate::svm::{
     VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1,
     VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
-    VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMCB_TSC_OFFSET, VMEXIT_CPUID, VMEXIT_HLT,
+    VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT,
     VMEXIT_INTR,
     VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
     Window, XsaveState, fill_alpha_opaque_swar, handle_clipboard_get, handle_clipboard_poll,
@@ -1641,6 +1641,7 @@ impl VcpuExecContext {
         vc_snap: &VcpuSnapshot,
         smp_meta: Option<&SmpVcpuSnapshot>,
         capture_tsc: u64,
+        capture_hz: u64,
         now_tsc: u64,
         intercept_xsetbv: bool,
     ) -> Self {
@@ -1665,11 +1666,7 @@ impl VcpuExecContext {
             wr_u8(vmcb_pa, VMCB_TLB_CONTROL, 1);
             wr_u64(vmcb_pa, VMCB_NP_ENABLE, 1);
             wr_u64(vmcb_pa, VMCB_N_CR3, shared.npt_root_pa);
-            wr_u64(
-                vmcb_pa,
-                VMCB_TSC_OFFSET,
-                capture_tsc.wrapping_sub(now_tsc),
-            );
+            crate::guest_clock::resume(vmcb_pa, capture_tsc, capture_hz, now_tsc);
             crate::vm_snapshot_host::restore_vcpu_to_vmcb_full(
                 vmcb_pa,
                 vc_snap,
@@ -3755,7 +3752,6 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 pub(crate) struct SmpSnapshotCaptureCfg {
     pub app_key: String,
     pub image: cranos_runtime::vm_snapshot::SnapshotImage,
-    pub persist_to_store: bool,
 }
 
 pub(crate) struct SmpRunArgs<'a> {
@@ -3886,10 +3882,10 @@ unsafe fn perform_pooled_snapshot_capture(
     let home_write_seq = home.unwrap_or(0);
 
     let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let v0_tsc_off = vcpus
-        .first()
-        .map_or(0, |c| unsafe { rd_u64((*c.get()).vmcb_pa, VMCB_TSC_OFFSET) });
-    let capture_tsc = host_tsc.wrapping_add(v0_tsc_off);
+    let (capture_tsc, guest_hz) = vcpus.first().map_or((host_tsc, shared.tsc_hz), |c| unsafe {
+        let vmcb = (*c.get()).vmcb_pa;
+        (crate::guest_clock::guest_tsc(vmcb, host_tsc), crate::guest_clock::guest_hz(vmcb))
+    });
     let cookie_gpa = if cookie_gva != 0 {
         unsafe { crate::svm_mmio::packet_page(&shared.mem, cr3, cookie_gva) }.unwrap_or(0)
     } else {
@@ -4016,15 +4012,19 @@ unsafe fn perform_pooled_snapshot_capture(
     };
     let store_home_seq = if is_base_template { 0 } else { home_write_seq };
 
+    // A passed-through device could still write into the memory. No processor of the guest runs again
+    // after `stop`, and the freeze waited for the requests to the disks and to the storage service.
+    let ended = shared.sparse_vm_id.filter(|_| exit_after && shared.devices.lock().pci_rt.is_none());
     let npt_guard = shared.npt.lock();
     if let Some(npt) = npt_guard.as_ref() {
         match crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
             &snap_name,
             npt,
-            shared.tsc_hz,
+            guest_hz,
             vcpu_snaps,
             device_snap,
             Some(platform_snap),
+            ended,
         ) {
             Ok(snap) => {
                 drop(npt_guard);
@@ -4047,26 +4047,13 @@ unsafe fn perform_pooled_snapshot_capture(
                     cap_us,
                 );
                 // No later start could prove that such a copy fits the files.
-                let has_proof = home != Some(0);
-                if has_proof {
-                    crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                }
-                let should_persist = has_proof
-                    && (capture_cfg.is_some_and(|c| c.persist_to_store)
-                        || (flags & SNAP_FLAG_LIVE_SESSION) != 0
-                        || is_base_template);
-                if should_persist {
-                    if let Err(err) = crate::vm_snapshot_store::save_snapshot(
-                        &snap,
-                        &store_key,
+                if home != Some(0) {
+                    crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
+                        snap,
+                        key: store_key,
                         image_size,
-                        store_home_seq,
-                    ) {
-                        crate::kprintln!(
-                            "[vm-snapshot-store] persist '{}' skipped: {err}",
-                            store_key
-                        );
-                    }
+                        home_write_seq: store_home_seq,
+                    });
                 }
             }
             Err(err) => {
@@ -4294,6 +4281,7 @@ pub(crate) async fn run_smp_guest<'a>(
                                 &vc_snap,
                                 meta,
                                 plat.capture_tsc,
+                                snap.manifest.tsc_hz,
                                 now_tsc,
                                 intercept_xsetbv,
                             )

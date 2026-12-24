@@ -50,6 +50,8 @@ enum FrameState {
     Free,
     Contiguous(u64),
     Sparse(SparseVmId),
+    /// Memory of this many snapshots. Nobody writes into it.
+    Kept(u32),
     Quarantined,
     /// The memory module loses bits here.
     Bad,
@@ -64,6 +66,7 @@ pub struct FramePool {
     contiguous_count: usize,
     sparse_count: usize,
     quarantined_count: usize,
+    bad_count: usize,
     /// The first frame of a model. See [`Self::model_offset`].
     model_first: usize,
 }
@@ -80,6 +83,7 @@ impl FramePool {
             contiguous_count: 0,
             sparse_count: 0,
             quarantined_count: 0,
+            bad_count: 0,
             model_first: 0,
         }
     }
@@ -134,6 +138,7 @@ impl FramePool {
         let index = self.is_free(hpa, model_used_bytes);
         if let Some(index) = index {
             self.frames[index] = FrameState::Bad;
+            self.bad_count += 1;
         }
         index.is_some()
     }
@@ -179,6 +184,13 @@ impl FramePool {
         let model = self.model_frames(model_used_bytes);
         let free = |frames: &[FrameState]| frames.iter().filter(|&&s| s == FrameState::Free).count();
         free(&self.frames[..model.start]) + free(&self.frames[model.end..])
+    }
+
+    /// The same number as [`Self::free_frames_above`] without a look at each frame. No used and no bad
+    /// frame lies between the frames of a model, so no frame counts twice.
+    pub fn free_frames(&self, model_used_bytes: usize) -> usize {
+        let used = self.contiguous_count + self.sparse_count + self.quarantined_count + self.bad_count;
+        self.frames.len().saturating_sub(model_used_bytes.div_ceil(FRAME_2M) + used)
     }
 
     /// Reserves a contiguous top-down run of 2 MiB frames above `model_used_bytes`.
@@ -270,22 +282,58 @@ impl FramePool {
         Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64))
     }
 
+    fn frame_at(&mut self, hpa: u64) -> Option<&mut FrameState> {
+        let offset = usize::try_from(hpa.checked_sub(self.base_hpa)?).ok()?;
+        if !offset.is_multiple_of(FRAME_2M) {
+            return None;
+        }
+        self.frames.get_mut(offset / FRAME_2M)
+    }
+
     /// Frees a single sparse 2 MiB physical frame back to the pool (e.g. from `virtio-balloon`).
     pub fn free_sparse_frame(&mut self, vm_id: SparseVmId, hpa: u64) -> bool {
-        if hpa < self.base_hpa {
+        let Some(frame) = self.frame_at(hpa).filter(|frame| **frame == FrameState::Sparse(vm_id)) else {
             return false;
-        }
-        let delta = hpa - self.base_hpa;
-        if !(delta as usize).is_multiple_of(FRAME_2M) {
-            return false;
-        }
-        let idx = (delta as usize) / FRAME_2M;
-        if idx >= self.frames.len() || self.frames[idx] != FrameState::Sparse(vm_id) {
-            return false;
-        }
-        self.frames[idx] = FrameState::Free;
+        };
+        *frame = FrameState::Free;
         self.sparse_count -= 1;
         true
+    }
+
+    /// Gives the frames to a new snapshot. A frame of `vm_id` changes its owner. A frame of an older
+    /// snapshot gets one more user. With a frame of anybody else nothing changes.
+    pub fn keep_frames(&mut self, vm_id: SparseVmId, hpas: impl Iterator<Item = u64> + Clone) -> bool {
+        let known = hpas.clone().all(|hpa| {
+            matches!(self.frame_at(hpa), Some(FrameState::Sparse(owner)) if *owner == vm_id)
+                || matches!(self.frame_at(hpa), Some(FrameState::Kept(_)))
+        });
+        if known {
+            for frame in hpas {
+                let Some(frame) = self.frame_at(frame) else { continue };
+                *frame = match *frame {
+                    FrameState::Kept(users) => FrameState::Kept(users + 1),
+                    _ => FrameState::Kept(1),
+                };
+            }
+        }
+        known
+    }
+
+    /// Takes one user from each frame of a snapshot. Returns the number of the frames that are free now.
+    pub fn release_kept(&mut self, hpas: impl Iterator<Item = u64>) -> usize {
+        let mut freed = 0;
+        for hpa in hpas {
+            match self.frame_at(hpa) {
+                Some(frame @ FrameState::Kept(1)) => {
+                    *frame = FrameState::Free;
+                    freed += 1;
+                }
+                Some(FrameState::Kept(users)) => *users -= 1,
+                _ => {}
+            }
+        }
+        self.sparse_count -= freed;
+        freed
     }
 
     /// Releases all sparse 2 MiB frames owned by `vm_id` on VM exit or cancellation.

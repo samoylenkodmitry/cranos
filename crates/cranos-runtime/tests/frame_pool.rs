@@ -49,6 +49,59 @@ fn contiguous_and_sparse_frames_coexist_with_model_limit_and_quarantine() {
 }
 
 #[test]
+fn the_count_of_the_free_frames_is_right_after_any_calls() {
+    const FRAMES: usize = 64;
+    let mut pool = FramePool::new(0x1_0000_0000, FRAMES * FRAME_2M);
+    let mut state = 1u64;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    let (mut leases, mut frames, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut model, mut full) = (0, 0);
+    for _ in 0..20_000 {
+        let vm = SparseVmId(random(3) as u64);
+        match random(12) {
+            0..5 => frames.extend(pool.alloc_sparse_frame(vm, model).map(|hpa| (vm, hpa))),
+            5 if !frames.is_empty() => {
+                let (vm, hpa) = frames.swap_remove(random(frames.len()));
+                pool.free_sparse_frame(vm, hpa);
+            }
+            6 => leases.extend(pool.reserve_contiguous(model, (1 + random(6)) * FRAME_2M)),
+            7 if !leases.is_empty() => {
+                // A frame in quarantine never comes back, so only a few leases go there.
+                let lease = leases.swap_remove(random(leases.len()));
+                if random(200) == 0 {
+                    pool.quarantine_contiguous(lease);
+                } else {
+                    pool.release_contiguous(lease);
+                }
+            }
+            8 => {
+                let own: Vec<_> = frames.iter().filter(|f| f.0 == vm).map(|f| f.1).collect();
+                if pool.keep_frames(vm, own.iter().copied()) {
+                    frames.retain(|f| f.0 != vm);
+                    kept.push(own);
+                }
+            }
+            9 if !kept.is_empty() => {
+                pool.release_kept(kept.swap_remove(random(kept.len())).into_iter());
+            }
+            10 => {
+                pool.release_all_sparse(vm);
+                frames.retain(|f| f.0 != vm);
+            }
+            // A model takes any size below the used frames.
+            11 => model = random(pool.model_limit_bytes() + 1),
+            _ => {}
+        }
+        assert_eq!(pool.free_frames(model), pool.free_frames_above(model));
+        full += (pool.free_frames(model) == 0) as usize;
+    }
+    assert!(full > 0 && pool.quarantined_bytes() > 0);
+}
+
+#[test]
 fn sparse_allocation_respects_model_floor_and_never_collides() {
     let base = 0x2_0000_0000u64;
     let mut pool = FramePool::new(base, 6 * FRAME_2M);
@@ -100,7 +153,7 @@ fn nobody_gets_a_bad_frame_and_guests_use_both_sides_of_it() {
     assert!(pool.retire_frame(at(7) + 0x1748, 0));
     pool.place_models();
     assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (0, 7 * FRAME_2M));
-    assert_eq!((pool.used_bytes(), pool.free_frames_above(0)), (0, 9));
+    assert_eq!((pool.used_bytes(), pool.free_frames_above(0), pool.free_frames(0)), (0, 9, 9));
     assert!(!pool.has_free_frame(at(7), 0) && !pool.retire_frame(at(7), 0));
 
     let vm = SparseVmId(1);
@@ -125,7 +178,7 @@ fn a_model_takes_the_larger_side_and_guests_take_the_other_side_first() {
     assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (3 * FRAME_2M, 7 * FRAME_2M));
 
     let model = 4 * FRAME_2M;
-    assert_eq!(pool.free_frames_above(model), 5);
+    assert_eq!((pool.free_frames_above(model), pool.free_frames(model)), (5, 5));
     assert!(!pool.has_free_frame(at(3), model) && !pool.retire_frame(at(6), model));
     assert!(pool.has_free_frame(at(7), model) && pool.has_free_frame(at(0), model));
     let vm = SparseVmId(1);
@@ -145,4 +198,78 @@ fn a_frame_in_use_does_not_become_bad() {
     assert!(!pool.retire_frame(BASE - 1, 0) && !pool.retire_frame(at(4), 0));
     assert!(pool.free_sparse_frame(SparseVmId(1), frame));
     assert!(pool.retire_frame(frame, FRAME_2M));
+}
+
+/// A guest as a list of its frames, the way its page table names them.
+struct Guest {
+    id: SparseVmId,
+    frames: Vec<u64>,
+}
+
+fn start(pool: &mut FramePool, id: u64, copy: &[u64], new: usize) -> Guest {
+    let id = SparseVmId(id);
+    let own = std::iter::repeat_with(|| pool.alloc_sparse_frame(id, 0).unwrap()).take(new);
+    Guest { id, frames: copy.iter().copied().chain(own).collect() }
+}
+
+/// The guest ends. The snapshot takes its memory over and needs no second memory.
+fn close(pool: &mut FramePool, guest: Guest) -> Vec<u64> {
+    let before = pool.used_bytes();
+    assert!(pool.keep_frames(guest.id, guest.frames.iter().copied()));
+    assert_eq!(pool.used_bytes(), before);
+    pool.release_all_sparse(guest.id);
+    guest.frames
+}
+
+#[test]
+fn a_snapshot_takes_the_memory_of_an_ended_guest() {
+    // The guest uses three of four frames. A copy would find no memory.
+    let mut pool = FramePool::new(1 << 32, 4 * FRAME_2M);
+    let guest = start(&mut pool, 1, &[], 3);
+    let id = guest.id;
+    let copy = close(&mut pool, guest);
+    assert_eq!(pool.sparse_bytes(), 3 * FRAME_2M);
+    assert!(!pool.free_sparse_frame(id, copy[0]), "the guest no longer owns the frame");
+    // A new guest gets none of the frames.
+    let other = pool.alloc_sparse_frame(SparseVmId(2), 0).unwrap();
+    assert!(!copy.contains(&other));
+    assert_eq!(pool.alloc_sparse_frame(SparseVmId(2), 0), None);
+    assert_eq!(pool.release_kept(copy.iter().copied()), 3);
+    assert_eq!(pool.release_kept(copy.iter().copied()), 0, "a second release frees nothing");
+    assert_eq!(pool.sparse_bytes(), FRAME_2M);
+}
+
+#[test]
+fn each_close_of_a_restored_guest_needs_the_same_memory() {
+    let mut pool = FramePool::new(1 << 32, 16 * FRAME_2M);
+    let first = start(&mut pool, 1, &[], 5);
+    let mut copy = close(&mut pool, first);
+    for id in 2..100 {
+        // The program changes the first two frames and reads the other ones.
+        let next = start(&mut pool, id, &copy[2..], 2);
+        let newer = close(&mut pool, next);
+        assert_eq!(pool.sparse_bytes(), 7 * FRAME_2M);
+        assert_eq!(pool.release_kept(copy.iter().copied()), 2);
+        assert_eq!(pool.sparse_bytes(), 5 * FRAME_2M, "close {id}");
+        copy = newer;
+    }
+    assert_eq!(pool.release_kept(copy.iter().copied()), 5);
+    assert_eq!(pool.model_limit_bytes(), 16 * FRAME_2M);
+}
+
+#[test]
+fn a_snapshot_takes_no_memory_of_anybody_else() {
+    let mut pool = FramePool::new(1 << 32, 8 * FRAME_2M);
+    let device = pool.reserve_contiguous(0, 2 * FRAME_2M).unwrap();
+    let guest = start(&mut pool, 1, &[], 2);
+    let other = start(&mut pool, 2, &[], 1);
+    let base = pool.base_hpa();
+    for foreign in [other.frames[0], base + device.offset() as u64, base, base - 1, base + 1, u64::MAX] {
+        let list = [guest.frames[0], foreign];
+        assert!(!pool.keep_frames(guest.id, list.into_iter()), "{foreign:#x}");
+    }
+    // Every refused call changed nothing.
+    assert_eq!(pool.release_kept(guest.frames.iter().copied()), 0);
+    assert_eq!(pool.release_all_sparse(guest.id), 2);
+    assert_eq!(pool.release_all_sparse(other.id), 1);
 }

@@ -1,7 +1,8 @@
 use cranos_runtime::write_queue::{Change, FULL, WriteQueue};
+use std::sync::Arc;
 
 fn change(path: &str, data: &str) -> Change {
-    Change { path: path.into(), data: data.as_bytes().into() }
+    Change { path: path.into(), data: Arc::new(data.into()), new_with_free: None }
 }
 
 fn write(queue: &mut WriteQueue) -> Option<String> {
@@ -86,11 +87,33 @@ fn a_full_queue_refuses_a_change_and_keeps_the_others() {
     let last = format!("F{}", taken - 1);
     queue.push(change(&last, "y")).unwrap();
     assert_eq!(newest(&queue, &last).as_deref(), Some("y"));
-    let big = Change { path: "BIG".into(), data: vec![0; 17 << 20].into() };
+    let big = Change { path: "BIG".into(), data: vec![0; 17 << 20].into(), new_with_free: None };
     let mut queue = WriteQueue::new();
     queue.push(change("A", "1")).unwrap();
     assert_eq!(queue.push(big), Err(FULL));
     assert_eq!(write(&mut queue).as_deref(), Some("A=1"));
+}
+
+#[test]
+fn a_video_leaves_the_settings_their_place() {
+    let video = |path: &str, mib: usize| Change {
+        path: path.into(),
+        data: vec![0; mib << 20].into(),
+        new_with_free: Some(8 << 20),
+    };
+    let mut queue = WriteQueue::new();
+    queue.push(video("ONE.MP4", 96)).unwrap();
+    assert_eq!(queue.push(video("TWO.MP4", 33)), Err(FULL));
+    queue.push(video("TWO.MP4", 32)).unwrap();
+    queue.push(change("A", &"x".repeat(16 << 20))).unwrap();
+    assert_eq!(queue.push(change("B", "x")), Err(FULL));
+    let order: Vec<_> = std::iter::from_fn(|| {
+        let change = queue.begin()?;
+        queue.end(Ok(()));
+        Some(change.path)
+    })
+    .collect();
+    assert_eq!(order, ["ONE.MP4", "TWO.MP4", "A"]);
 }
 
 #[test]

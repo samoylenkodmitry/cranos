@@ -6,19 +6,24 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 pub type Error = &'static str;
 
 pub const FULL: Error = "the boot disk is too slow for more changes";
 const MAX_CHANGES: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NEW_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FAILURES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The whole path. Upper and lower case are the same.
     pub path: String,
-    pub data: Arc<[u8]>,
+    pub data: Arc<Vec<u8>>,
+    /// `None`: a small file that replaces an older one. Otherwise a new file, for example a picture. The
+    /// volume keeps this many bytes free after it.
+    pub new_with_free: Option<u64>,
 }
 
 impl Change {
@@ -55,8 +60,12 @@ impl WriteQueue {
         let first = usize::from(self.writes);
         let same = self.changes.len() > first && self.changes.back().is_some_and(|(_, last)| last.is_for(&change.path));
         let others = self.changes.len() - usize::from(same);
-        let bytes: usize = self.changes.iter().take(others).map(|(_, change)| change.data.len()).sum();
-        if others == MAX_CHANGES || bytes + change.data.len() > MAX_BYTES {
+        // A large picture leaves the settings their place, and the other way round.
+        let is_new = change.new_with_free.is_some();
+        let kind = self.changes.iter().take(others).filter(|(_, other)| other.new_with_free.is_some() == is_new);
+        let bytes: usize = kind.map(|(_, other)| other.data.len()).sum();
+        let limit = if is_new { MAX_NEW_BYTES } else { MAX_BYTES };
+        if others == MAX_CHANGES || bytes + change.data.len() > limit {
             return Err(FULL);
         }
         self.changes.truncate(others);
@@ -102,7 +111,7 @@ impl WriteQueue {
     }
 
     /// The contents that the file gets. `None`: the disk has the newest ones.
-    pub fn newest(&self, path: &str) -> Option<&Arc<[u8]>> {
+    pub fn newest(&self, path: &str) -> Option<&Arc<Vec<u8>>> {
         self.changes.iter().rev().find(|(_, change)| change.is_for(path)).map(|(_, change)| &change.data)
     }
 

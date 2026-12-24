@@ -21,7 +21,7 @@ use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_uni
 mod queue;
 #[path = "fat32/snapshot.rs"]
 mod snapshot;
-pub(crate) use queue::{finish, is_saving, number, poll, result, save, settled, take_failure, write_after_fault};
+pub(crate) use queue::{finish, is_saving, number, poll, result, save, save_new, settled, take_failure, write_after_fault};
 pub(crate) use snapshot::{Snapshot, read_complete_later};
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -66,6 +66,8 @@ const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
 const FINISH_NS: u64 = 30_000_000_000;
 /// The search for free clusters reads this part of the table at once.
 const SCAN: usize = 64 * 1024;
+/// The check of a new file compares this part at once.
+const VERIFY: usize = 256 * 1024;
 
 #[derive(Clone)]
 struct Fat32Volume {
@@ -1144,12 +1146,43 @@ impl Fat32Volume {
         Ok(bytes)
     }
 
-    /// The disk returns the same bytes for a new file.
+    /// The disk returns the same bytes for a new file. The desktop goes on after each part.
     async fn verify(&self, io: &mut Io, rel: &str, data: &[u8]) -> Result<()> {
-        if self.read_whole(io, rel, data.len()).await? != data {
-            return Err("FAT32 write readback verification mismatch");
+        const WRONG: Result<()> = Err("FAT32 write readback verification mismatch");
+        let entry = self.resolve_path(io, rel).await?.ok_or(NOT_FOUND)?;
+        if entry.is_dir || entry.size as usize != data.len() {
+            return WRONG;
         }
-        Ok(())
+        let chain = self.cluster_chain(io, entry.first_cluster, data.len().div_ceil(self.cluster_bytes)).await?;
+        let mut rest = data;
+        let mut part = vec![0; VERIFY.max(self.cluster_bytes).min(data.len())];
+        for run in chain.chunk_by(|a, b| *a + 1 == *b) {
+            for clusters in run.chunks((VERIFY / self.cluster_bytes).max(1)) {
+                let (expected, next) = rest.split_at((clusters.len() * self.cluster_bytes).min(rest.len()));
+                let part = &mut part[..expected.len()];
+                io.read(self.cluster_disk_byte(clusters[0])?, part).await?;
+                if part != expected {
+                    return WRONG;
+                }
+                rest = next;
+            }
+        }
+        if rest.is_empty() { Ok(()) } else { WRONG }
+    }
+
+    /// Writes a file that can be large. The volume keeps `free` bytes free.
+    async fn write_new(&self, io: &mut Io, rel: &str, data: &[u8], free: u64) -> Result<()> {
+        let (folder, name) = split_name(rel)?;
+        let needed = (data.len() as u64).saturating_add(self.cluster_bytes as u64 * 4).saturating_add(free);
+        if self.free_bytes(io).await? < needed {
+            return Err("insufficient free space above safety reserve");
+        }
+        let mut cluster = self.root_cluster;
+        for part in folder.split('/').filter(|part| !part.is_empty()) {
+            cluster = self.ensure_subdir(io, cluster, part).await?;
+        }
+        self.update_or_create_in_dir(io, cluster, name, data).await?;
+        self.verify(io, rel, data).await
     }
 
     /// Writes a file. The old contents of a small file go into a file with the end `.BAK` before it.
@@ -1225,38 +1258,6 @@ pub fn ensure_dir(path: &str) -> Result<()> {
         }
         Ok(())
     })
-}
-
-/// Writes a bounded binary artifact (such as a screenshot or MP4 recording) atomically via
-/// copy-on-write cluster allocation without creating `.BAK` duplicates, enforcing a strict
-/// post-write free-space reserve and byte-for-byte readback verification.
-pub fn write_file_verified(
-    path: &str,
-    data: &[u8],
-    limit: usize,
-    min_free_reserve: u64,
-) -> Result<String> {
-    if data.len() > limit || data.len() > u32::MAX as usize {
-        return Err("FAT32 write exceeds size limit");
-    }
-    let (vol, rel) = resolve_esp(path)?;
-    let (folder, name) = split_name(&rel)?;
-    let needed = (data.len() as u64)
-        .saturating_add(vol.cluster_bytes as u64 * 4)
-        .saturating_add(min_free_reserve);
-    change(async {
-        let mut io = Io::new(vol, true)?;
-        if vol.free_bytes(&mut io).await? < needed {
-            return Err("insufficient free space above safety reserve");
-        }
-        let mut cluster = vol.root_cluster;
-        for part in folder.split('/').filter(|s| !s.is_empty()) {
-            cluster = vol.ensure_subdir(&mut io, cluster, part).await?;
-        }
-        vol.update_or_create_in_dir(&mut io, cluster, name, data).await?;
-        vol.verify(&mut io, &rel, data).await
-    })?;
-    Ok(format!("wrote {} bytes to {} with readback verified", data.len(), path))
 }
 
 /// Read exactly one bounded file. Never accept a prefix of a larger or damaged file.

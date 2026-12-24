@@ -48,6 +48,10 @@ impl UiShared {
 
     /// Gives the keyboard to a field. The mouse also brings the places of its cursor and its selection.
     pub fn edit_field(&mut self, field: InputTarget, edit: Option<TextEdit>) {
+        // The press ends at the text, so the window behind it does not see it.
+        if let Some(app) = field.app() {
+            self.desktop.focus_and_dismiss_popovers(app);
+        }
         self.desktop.active_input = field;
         if let Some(edit) = edit {
             // The mouse selects between the dots of a password.

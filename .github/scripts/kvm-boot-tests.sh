@@ -107,6 +107,7 @@ programs() {
 workers() {
   boot system_config "${efi[@]}"
   boot intents "${efi[@]}"
+  boot llm_offbsp "${efi[@]}"
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"
   boot audio_loss "${efi[@]}" --app dist/stream.elf --capture "$tmp/loss"

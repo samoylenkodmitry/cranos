@@ -31,8 +31,10 @@ from test_task_boot import probe
 NET_CFG = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
 
 
-def multi_layer_gguf(*, layers: int = 8, width: int = 256, size_mib: int = 4) -> bytes:
-    """Deterministic multi-layer Qwen3 GGUF heavy enough to exercise real prefill overlap."""
+def multi_layer_gguf(
+    *, layers: int = 16, width: int = 1024, ffn: int = 2048, size_mib: int = 4
+) -> bytes:
+    """Deterministic multi-layer Qwen3 GGUF heavy enough to stall Core 0 on main during prefill."""
     def string(value: str) -> bytes:
         raw = value.encode()
         return struct.pack("<Q", len(raw)) + raw
@@ -49,44 +51,53 @@ def multi_layer_gguf(*, layers: int = 8, width: int = 256, size_mib: int = 4) ->
     for key, value in [
         ("block_count", layers),
         ("embedding_length", width),
-        ("feed_forward_length", width),
+        ("feed_forward_length", ffn),
         ("attention.head_count", 1),
     ]:
         metadata.append(string("qwen3." + key) + struct.pack("<II", 4, value))
 
     info = []
-    data = bytearray()
+    chunks: list[bytes] = []
+    data_offset = 0
 
-    def tensor(name: str, shape: list[int], values: list[float]) -> None:
+    def tensor_bytes(name: str, shape: list[int], raw: bytes) -> None:
+        nonlocal data_offset
         info.append(
             string(name + ".weight")
             + struct.pack("<I", len(shape))
             + b"".join(struct.pack("<Q", dim) for dim in shape)
-            + struct.pack("<IQ", 0, len(data))
+            + struct.pack("<IQ", 0, data_offset)
         )
-        data.extend(struct.pack(f"<{len(values)}f", *values))
+        chunks.append(raw)
+        data_offset += len(raw)
 
-    embedding = [1.0] * (width * 128)
-    output = [0.0] * (width * 128)
-    output[2 * width : 3 * width] = [1.0] * width
-    ones = [1.0] * width
-    zeros = [0.0] * (width * width)
-    tensor("token_embd", [width, 128], embedding)
-    tensor("output", [width, 128], output)
-    tensor("output_norm", [width], ones)
+    one_f32 = struct.pack("<f", 1.0)
+    ones_vec = one_f32 * width
+    embedding_raw = one_f32 * (width * 128)
+    output_raw = (b"\x00" * (width * 4 * 2)) + (one_f32 * width) + (b"\x00" * (width * 4 * (128 - 3)))
+    zero_attn = b"\x00" * (width * width * 4)
+    zero_ffn = b"\x00" * (width * ffn * 4)
+    tensor_bytes("token_embd", [width, 128], embedding_raw)
+    tensor_bytes("output", [width, 128], output_raw)
+    tensor_bytes("output_norm", [width], ones_vec)
     for l in range(layers):
-        tensor(f"blk.{l}.attn_norm", [width], ones)
-        tensor(f"blk.{l}.ffn_norm", [width], ones)
-        for suffix in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
-            tensor(f"blk.{l}.{suffix}", [width, width], zeros)
+        tensor_bytes(f"blk.{l}.attn_norm", [width], ones_vec)
+        tensor_bytes(f"blk.{l}.ffn_norm", [width], ones_vec)
+        for suffix in ("attn_q", "attn_k", "attn_v", "attn_output"):
+            tensor_bytes(f"blk.{l}.{suffix}", [width, width], zero_attn)
+        tensor_bytes(f"blk.{l}.ffn_gate", [width, ffn], zero_ffn)
+        tensor_bytes(f"blk.{l}.ffn_up", [width, ffn], zero_ffn)
+        tensor_bytes(f"blk.{l}.ffn_down", [ffn, width], zero_ffn)
 
     header = (
         struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(metadata))
         + b"".join(metadata)
         + b"".join(info)
     )
-    raw = header + bytes(-len(header) % 32) + data
-    return raw.ljust(max(len(raw), size_mib << 20), b"\x5a")
+    pad = bytes(-len(header) % 32)
+    total = len(header) + len(pad) + data_offset
+    tail = b"\x5a" * max(0, (size_mib << 20) - total)
+    return b"".join([header, pad, *chunks, tail])
 
 
 def make_requester(port: int):
@@ -123,6 +134,9 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
             loaded = request("/models/load?index=0&backend=cpu", {})
             assert loaded.get("ok") is True, loaded
 
+            # Reset pause high-water mark before running CPU LLM prompt.
+            request("/desktop/pause")
+
             # 1) Run a prompt while concurrently polling /desktop/controls.
             chat_box: dict[str, object] = {}
 
@@ -131,13 +145,13 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                     chat_box["resp"] = request(
                         "/v1/chat/completions",
                         {
-                            "messages": [{"role": "user", "content": "probe " * 16}],
+                            "messages": [{"role": "user", "content": "probe " * 20}],
                             "max_tokens": 3,
                             "temperature": 0.0,
                             "enable_thinking": False,
                             "clear": True,
                         },
-                        timeout=45.0,
+                        timeout=90.0,
                     )
                 except Exception as exc:
                     chat_box["err"] = exc
@@ -145,14 +159,19 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
             t = threading.Thread(target=run_chat, daemon=True)
             t.start()
             latencies_ms: list[float] = []
+            max_pause_ms = 0.0
             while t.is_alive():
                 t0 = time.monotonic()
                 ctrls = request("/desktop/controls", timeout=5.0)
                 dt_ms = (time.monotonic() - t0) * 1000.0
                 assert "controls" in ctrls, ctrls
                 latencies_ms.append(dt_ms)
+                pause = request("/desktop/pause", timeout=5.0)
+                max_pause_ms = max(max_pause_ms, pause.get("longest_us", 0) / 1000.0)
                 time.sleep(0.05)
             t.join(timeout=5.0)
+            pause = request("/desktop/pause", timeout=5.0)
+            max_pause_ms = max(max_pause_ms, pause.get("longest_us", 0) / 1000.0)
             assert "err" not in chat_box, chat_box
             resp = chat_box["resp"]
             content = resp["choices"][0]["message"]["content"]
@@ -160,16 +179,20 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
             max_lat = max(latencies_ms) if latencies_ms else 0.0
             print(
                 f"PASS cpus={cpus}: chat returned {content!r}, "
-                f"{len(latencies_ms)} /desktop/controls polls, max={max_lat:.1f}ms",
+                f"{len(latencies_ms)} /desktop/controls polls, max_http={max_lat:.1f}ms, "
+                f"max_desktop_pause={max_pause_ms:.1f}ms",
                 flush=True,
             )
-            assert max_lat < 1500.0, f"desktop stalled during CPU LLM ({max_lat:.1f}ms)"
+            assert max_lat < 150.0, f"desktop HTTP stalled during CPU LLM ({max_lat:.1f}ms)"
+            assert max_pause_ms < 150.0, (
+                f"desktop core stalled during CPU LLM ({max_pause_ms:.1f}ms)"
+            )
 
             # 2) Exercise Escape cancel during a Chat UI prompt and verify recovery on next turn.
             request("/desktop", {"action": "open", "app": "chat"})
-            request("/input", {"type": "text", "text": ("cancel " * 20) + "\n"})
+            request("/input", {"type": "text", "text": ("cancel " * 30) + "\n"})
             time.sleep(0.15)
-            request("/input", {"type": "key", "key": "Escape"})
+            request("/input", {"type": "key", "code": "Escape"})
             # Next API turn must still succeed cleanly after cancelling mid-flight.
             follow = request(
                 "/v1/chat/completions",
@@ -185,7 +208,7 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
             assert follow["choices"][0]["message"]["content"] == "READY", follow
             print(f"PASS cpus={cpus}: Escape cancel recovered cleanly for follow-up turn", flush=True)
 
-        probe(tmp, esp, model_disk=model_disk, exercise=exercise, cpus=cpus, memory_mib=2048)
+        probe(tmp, esp, model_disk=model_disk, exercise=exercise, cpus=cpus, memory_mib=4096)
 
 
 def main() -> None:

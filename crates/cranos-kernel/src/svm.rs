@@ -5758,6 +5758,8 @@ pub async fn run_installed_with_handoff_mode(
     } else {
         None
     };
+    // From here on this start uses up the copy of the program, so a refusal comes before.
+    crate::vm_snapshot_host::has_room_for_linux(guest_mem_mib)?;
     // The program changes its home without a trace in the proof. After a loss of power the same
     // copy must not continue again. The mark does this work for a home folder.
     let stays = app_snap_candidate.is_some()
@@ -6465,6 +6467,7 @@ async fn workspace_job_ex(
     } else {
         None
     };
+    crate::vm_snapshot_host::has_room_for_linux(mem_mib)?;
     // A build job has no programs. It keeps the files of its image.
     if linux_restore.is_none() && (window.is_some() || diskless) && !GUEST_TOOLS.is_empty() {
         initrd = alloc::sync::Arc::new(GUEST_TOOLS.append_to(&initrd));

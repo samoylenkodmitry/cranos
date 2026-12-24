@@ -26,7 +26,7 @@ from fault_disk import FaultDisk
 from linux_guest import live_bytes, start_entry
 from make_usb_image import build_image
 from test_file_ops_boot import MIB, PERSON_MIB, WINDOWS, Files, file_system, forget, vfs, write_disk
-from test_home_files_boot import build_guest
+from test_home_files_boot import MEMORY, build_guest
 from test_pooled_vfs_boot import build_initrd, wait_app_released, wait_present
 from test_rust_app import Desktop
 from test_storage_faults_boot import BUILD, start
@@ -97,7 +97,7 @@ class Computer:
         (person / "docs/big.bin").write_bytes(bytes(12 * MIB))
         if case == "program":
             build_initrd(tmp / "CRANOSBL.CPO")
-            build_guest(person / "cranos/guest.img")
+            build_guest(person / "cranos/guest.img", {"memory": MEMORY}, ("cat", "rm", "sleep"))
             shutil.copyfile(args.app_kernel, person / "cranos/vmlinuz-cranos-app")
             (tmp / "LINUX.CFG").write_text(f"guest memory+home=dir:/ntfs0{HOME} Notes\n")
             files += ["CRANOSBL.CPO", "LINUX.CFG"]

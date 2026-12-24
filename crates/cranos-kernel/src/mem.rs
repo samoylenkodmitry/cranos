@@ -289,6 +289,9 @@ static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::At
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_WEIGHTS_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MODEL_WEIGHTS_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Set if `quarantine_range` ever rejects an unclosed `ReadWindow`: holds the entire model arena
+/// permanently in use (`MODEL_ARENA_USED = MODEL_ARENA_CAP`, no `place_models`) until reboot.
+static MODEL_ARENA_HELD_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
 static NEXT_SPARSE_VM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, SparseVmId};
 
@@ -480,6 +483,9 @@ pub fn stats() -> MemoryStats {
 /// [`cranos_runtime::iommu_domain::ReadWindow`] over weights covers strictly this model and
 /// never shares a 2 MiB page with dense KV or stale bytes from earlier sessions.
 pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
+    if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
+        return Err("model arena held after failed ReadWindow quarantine; reboot required");
+    }
     let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
     let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
     if base == 0 || cap == 0 {
@@ -555,6 +561,12 @@ pub fn release_model_arena() {
     }
     MODEL_WEIGHTS_BASE.store(0, Ordering::Release);
     MODEL_WEIGHTS_BYTES.store(0, Ordering::Release);
+    if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
+        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+        MODEL_ARENA_USED.store(cap.max(1), Ordering::Release);
+        crate::kprintln!("[iommu] keeping model arena permanently in use after failed ReadWindow quarantine");
+        return;
+    }
     MODEL_ARENA_USED.store(0, Ordering::Release);
     if let Some(pool) = guest_ram().as_mut() {
         pool.place_models();
@@ -574,17 +586,32 @@ pub fn model_weights_window() -> Option<cranos_runtime::iommu_domain::ReadWindow
 
 /// Permanently quarantines physical weight frames after an IOMMU `close_read_window()` failure so
 /// neither future models, dense KV caches, nor guest VMs may ever receive those pages.
+/// If `quarantine_range` returns `false`, holds the entire model arena permanently in use until reboot.
 pub fn quarantine_model_weights(window: cranos_runtime::iommu_domain::ReadWindow) {
     crate::kprintln!(
         "[iommu] quarantining model weights window {:#x} ({} MiB) after unconfirmed IOMMU close",
         window.hpa(),
         window.bytes() >> 20
     );
-    if let Some(pool) = guest_ram().as_mut() {
-        let _ = pool.quarantine_range(window.hpa(), window.bytes() as usize);
-        if MODEL_ARENA_USED.load(Ordering::Acquire) == 0 {
-            pool.place_models();
-        }
+    let quarantined = guest_ram()
+        .as_mut()
+        .is_some_and(|pool| pool.quarantine_range(window.hpa(), window.bytes() as usize));
+    if !quarantined {
+        MODEL_ARENA_HELD_UNQUARANTINED.store(true, Ordering::Release);
+        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+        MODEL_ARENA_USED.store(cap.max(1), Ordering::Release);
+        crate::kprintln!(
+            "[iommu] ERROR: quarantine_range refused weights window {:#x} ({} MiB); holding model arena in use until reboot",
+            window.hpa(),
+            window.bytes() >> 20
+        );
+        return;
+    }
+    if MODEL_ARENA_USED.load(Ordering::Acquire) == 0
+        && !MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire)
+        && let Some(pool) = guest_ram().as_mut()
+    {
+        pool.place_models();
     }
 }
 

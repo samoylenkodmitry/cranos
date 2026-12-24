@@ -331,3 +331,36 @@ fn quarantine_range_withholds_weight_frames_from_models_and_guests() {
     assert_eq!(got.len(), 7);
     assert_eq!(pool.free_frames(0), 0);
 }
+
+#[test]
+fn quarantine_range_returns_false_without_mutating_pool_when_occupied_or_out_of_bounds() {
+    let mut pool = FramePool::new(BASE, 8 * FRAME_2M);
+    let lease = pool.reserve_contiguous(0, 2 * FRAME_2M).unwrap(); // frames 6..8
+    let vm = SparseVmId(11);
+    let sparse = pool.alloc_sparse_frame(vm, 0).unwrap(); // frame 5
+    let kept = pool.alloc_sparse_frame(vm, 0).unwrap(); // frame 4
+    assert!(pool.keep_frames(vm, [kept].into_iter()));
+
+    // Overlapping a contiguous, sparse, kept, out-of-bounds, or unaligned span returns false
+    // without modifying any frame state.
+    for (hpa, bytes) in [
+        (BASE - FRAME_2M as u64, FRAME_2M),
+        (at(0), 9 * FRAME_2M),
+        (at(0), FRAME_2M + 4096),
+        (at(4), FRAME_2M),
+        (at(3), 2 * FRAME_2M),
+        (sparse, FRAME_2M),
+        (BASE + lease.offset() as u64, 2 * FRAME_2M),
+    ] {
+        assert!(!pool.quarantine_range(hpa, bytes), "expected false for {hpa:#x}+{bytes:#x}");
+    }
+    assert_eq!(pool.quarantined_bytes(), 0);
+    assert_eq!(pool.free_frames(0), 4);
+
+    // Holding the full arena in use (`model_used_bytes = capacity`) after a false quarantine
+    // guarantees no guest can allocate any remaining frame.
+    let cap = pool.capacity_bytes();
+    assert_eq!(pool.free_frames(cap), 0);
+    assert_eq!(pool.alloc_sparse_frame(SparseVmId(12), cap), None);
+    assert!(pool.reserve_contiguous(cap, FRAME_2M).is_err());
+}

@@ -262,7 +262,8 @@ class Person:
         def drawn():
             text = self.message()
             # The message of the program before this one can still be there.
-            failed = entry["label"] in text and ("could not" in text or "closed unexpectedly" in text)
+            failed = entry["label"] in text and any(
+                words in text for words in ("could not", "did not start", "closed unexpectedly"))
             assert not failed, text
             state = self.d.get("/vm/window")
             if state.get("surface_id") in surfaces(state) - known:

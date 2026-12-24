@@ -3,7 +3,8 @@
 
 The image comes from an earlier builder. Its programs must get the tools of the running EFI. The test
 makes a second EFI with other tools from the same file, so no kernel build takes part. A third EFI
-has display programs that do not start. The same disk goes through all boots. The image also lacks the
+has display programs that do not start. The same disk goes through all boots. With --before the first
+boot takes the EFI of an older CranOS, so a program comes back with the Linux kernel of that time. The image also lacks the
 commands that an early builder did not install.
 
 A program writes the checksums of the tools that run to its output. The kernel prints this output
@@ -77,6 +78,9 @@ report() {
     for path in /mnt/etc/cran-*; do line+=" ${path##*/}=mark"; done
     line+=" link=$(type -P xdg-open || true)"
     if [[ $(< /etc/fonts/fonts.conf) == *cran-fonts-v1* ]]; then line+=" fonts=rules"; else line+=" fonts=line"; fi
+    # The Linux kernels of two CranOS can know a different number of file systems.
+    mapfile -t kinds </proc/filesystems
+    line+=" kinds=${#kinds[@]}"
     if : 2>/dev/null >/mnt/new; then line+=" mnt=writable"; else line+=" mnt=readonly"; fi
     printf '%s\n' "$line"
 }
@@ -210,6 +214,7 @@ class Boot:
     def __init__(self, client, log, capture):
         self.d = Desktop(client, capture)
         self.log = log
+        self.kinds = None
 
     def text(self):
         return self.log.read_text(errors="replace")
@@ -250,6 +255,8 @@ class Boot:
         lines = [dict(pair.split("=", 1) for pair in line.split()) for line in re.findall(r"REPORT (.*)", text)]
         assert [line["when"] for line in lines] == want, lines
         assert len({line["start"] for line in lines}) == 1, lines
+        assert len({line["kinds"] for line in lines}) == 1, lines
+        self.kinds = int(lines[0]["kinds"])
         assert all(line["mnt"] == "readonly" and line["place"] == "/mnt/usr/bin/bash" for line in lines), lines
         return lines, text
 
@@ -299,9 +306,10 @@ def first(boot, tools, image):
     boot.report(0, close=True)
     boot.wait("the kept memory", lambda: boot.saved("app:desktop/report"))
     time.sleep(3)
+    return boot.kinds
 
 
-def second(boot, tools, image, old):
+def second(boot, tools, image, old, kinds, older):
     """The desktop with the tools B. The template and the kept memory have the tools A."""
     d = boot.d
     assert boot.saved("base:desktop") or "slot(s)" in boot.text(), d.get("/vm/snapshots")
@@ -310,7 +318,8 @@ def second(boot, tools, image, old):
     assert "forked 'app:desktop/report'" in text, text[-3000:]
     # The last line comes from the time after the restart.
     expect(lines[-1], {name: old.sum(name) for name in image})
-    print("PASS a program from kept memory kept its tools", flush=True)
+    assert boot.kinds == kinds, (boot.kinds, kinds)
+    print("PASS a program from kept memory kept its tools and its Linux kernel", flush=True)
 
     # A start from its own kept memory needs no template.
     d.client.delete("/vm/snapshots", {"name": "app:desktop/calc"})
@@ -336,7 +345,13 @@ def second(boot, tools, image, old):
     lines, text = boot.report(0)
     assert "forked 'app:desktop/report'" not in text, text[-3000:]
     expect(lines[0], {name: tools.sum(name) for name in image})
-    print("PASS a fresh start got the new tools", flush=True)
+    assert (boot.kinds != kinds) == older, (boot.kinds, kinds)
+    print("PASS a fresh start got the new tools" + " and the new Linux kernel" * older, flush=True)
+
+    job = d.post("/tool", {"name": "vm_exec", "args": {
+        "action": "run", "backend": "linux_guest", "blk": "vol0:/cranos/own.img", "inputs": "", "cmd": "mapfile -t k </proc/filesystems; echo ${#k[@]} >/work/out/kinds; cat /work/out/kinds"}})
+    assert "exit_status=0" in job["result"] and re.search(rf"\b{boot.kinds}\b", job["result"]), job
+    print("PASS a build job ran with the same Linux kernel", flush=True)
 
 
 def broken(boot, tools, image):
@@ -354,6 +369,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "app-kernel", "initrd", "image", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--before", type=Path, help="the EFI of an older CranOS for the first boot")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-tools-") as directory:
@@ -362,6 +378,8 @@ def main():
         assert tools.size < 1 << 20, tools.size
         script = {name: without_comment(tools.data(name)) for name in ("launch.sh", "session.sh")}
         later = tools.write(tmp / "later.efi", script)
+        start = args.before or args.efi
+        before = Tools(start)
         # The scripts are the later ones too. So a mixed set would show.
         no_start = later.write(tmp / "broken.efi", {
             name: b"#!/usr/bin/false\n".ljust(len(tools.data(name)), b"\n") for name in ("x11", "wl_headless")})
@@ -369,7 +387,7 @@ def main():
         image = of_image(system, tmp)
         assert {"x11", "wl_headless", "launch.sh", "session.sh"} <= image.keys(), image
         print("The image has", ", ".join(image), flush=True)
-        same = [name for name in image if image[name] == tools.sum(name)]
+        same = [name for name in image if image[name] == before.sum(name)]
         # A display program with the same bytes could not show which one runs.
         assert not {"x11", "wl_headless", "launch.sh", "session.sh"} & set(same), same
         cfg, store, disk = tmp / "LINUX.CFG", tmp / "snapshots.img", tmp / "disk.img"
@@ -381,8 +399,9 @@ def main():
         build_gpt_ext4_disk(str(system), str(disk), str(tmp / "root"), kernel=str(args.kernel),
                             others={"cranos/own.img": own, "cranos/vmlinuz-cranos-app": args.app_kernel,
                                     "cranos/snapshots.img": store})
-        for name, efi, exercise in (("a", args.efi, lambda b: first(b, tools, image)),
-                                    ("b", tmp / "later.efi", lambda b: second(b, later, image, tools)),
+        kinds = []
+        for name, efi, exercise in (("a", start, lambda b: kinds.append(first(b, before, image))),
+                                    ("b", tmp / "later.efi", lambda b: second(b, later, image, before, kinds[0], bool(args.before))),
                                     ("c", tmp / "broken.efi", lambda b: broken(b, no_start, image))):
             home = tmp / name
             home.mkdir()

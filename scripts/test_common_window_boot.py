@@ -75,7 +75,8 @@ def exercise(client, _, capture):
     # The program with windows of its own starts above it. The window of the first one stays.
     twins = start_entry(d, 1)
     hosts = sorted(wait_windows(d, "three windows", lambda ws: len(ws) == 3 and ws))
-    for host, x, y in zip(hosts, (1500, 1500, 700), (150, 500, 300)):
+    # The last one lies partly on the X11 program. Its title stays free for a click.
+    for host, x, y in zip(hosts, (1500, 1500, 1180), (150, 500, 300)):
         drag(d.control(window_id=host, tag="window:title"), x, y)
     last = hosts[-1]
     front(last)

@@ -73,6 +73,22 @@ def run(efi, tmp, capture):
         def labels():
             return [c["label"] for c in d.controls() if c["owner"] == "desktop:system"]
 
+        def running():
+            return any("The check of the hardware runs." in t for t in labels())
+
+        def read_page():
+            """Every text of the page. The list of the controls has only those on the screen."""
+            row = d.control(tag="settings:general")
+            at = dict(type="mouse", action="wheel", x=round(row["x"] + row["w"] + 100), y=round(row["y"] + 200))
+            seen, before = [], None
+            while before != (now := labels()):
+                before = now
+                seen += [t for t in now if t not in seen]
+                d.post("/input", dict(at, delta=-3))
+                time.sleep(0.3)
+            d.post("/input", dict(at, delta=99))
+            return seen
+
         # Wait for boot-time background disk look to finish before enabling slow reads.
         wait(lambda: not pause.sample()["saving"], "boot save did not finish")
         time.sleep(1.0)
@@ -91,27 +107,15 @@ def run(efi, tmp, capture):
         pause.reset()
         d.press(tag="settings:triage")
         wait(lambda: "Diagnostics" in labels(), lambda: f"Diagnostics did not open: {labels()}")
-        # The lines of the report are behind this button.
+        wait(running, "expected in-progress note while slow Diagnostics sweep ran", timeout=10)
+        wait(lambda: pause.sample() and not running(), lambda: f"Diagnostics report did not populate: {labels()}")
+        # One line for each part. The lines of the report are behind this button.
+        assert any("Disk QEMU" in t for t in labels()) and "NVMe SMART" not in str(labels()), labels()
         d.press(tag="diagnostics:details")
-        saw_running = False
-        end = time.monotonic() + 45
-        while time.monotonic() < end:
-            pause.sample()
-            cur = labels()
-            if any("The check of the hardware runs." in t for t in cur):
-                saw_running = True
-            if any("NVMe SMART & Storage Audit" in t for t in cur) and any(
-                "NVMe Error Information Log" in t for t in cur
-            ):
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError(f"Diagnostics report did not populate: {labels()}")
-        cur = labels()
-        assert any("SMART:" in t for t in cur), cur
-        assert any("EFI System" in t for t in cur), cur
+        cur = read_page()
+        for part in ("NVMe SMART & Storage Audit", "NVMe Error Information Log", "SMART:", "EFI System"):
+            assert any(part in t for t in cur), (part, cur)
         assert disk.count["read"] > reads_before, "expected slow GPT disk reads during Diagnostics"
-        assert saw_running, "expected in-progress note while slow Diagnostics sweep ran"
         pause.check("diagnostics-first-load")
         if capture:
             d.screen("diagnostics-loaded")
@@ -126,12 +130,12 @@ def run(efi, tmp, capture):
         pause.reset()
         d.press(tag="diagnostics:refresh")
         wait(
-            lambda: any("The check of the hardware runs." in t for t in labels()),
+            running,
             lambda: f"expected running note after Check Again: {labels()}",
             timeout=10,
         )
         wait(
-            lambda: not any("The check of the hardware runs." in t for t in labels()),
+            lambda: not running(),
             lambda: f"Check Again never finished: {labels()}",
             timeout=30,
         )

@@ -143,7 +143,8 @@ def exercise_stale_catalog(port: int):
     code, body = client.post_json("/apps/install", {"package": "firefox"})
     assert code == 400, (code, body)
     err = json.loads(body).get("error", "")
-    assert err == gone, body
+    # A program that uses the API gets the name of the file.
+    assert "pkgbuilder.img was not found" in err, body
 
     # Missing, malformed, or zero job_id must be rejected with 400 (never wildcard).
     for bad in ({}, {"job_id": 0}, {"job_id": "not-a-number"}, {"job_id": ""}):

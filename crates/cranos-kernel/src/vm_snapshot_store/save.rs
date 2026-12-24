@@ -1,0 +1,291 @@
+//! Writes the memory of closed programs into the store. The desktop core does it in short steps.
+//!
+//! Every index on the disk stays true, also when the power fails between two writes:
+//! 1. The old entry of the program leaves the index, and also the entries in the way. Flush.
+//! 2. The chunks go to the free place, then the header with their hashes. Flush.
+//! 3. The new entry goes into the index. Flush.
+//!
+//! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
+//! A cancelled job can leave one command in the drive. The driver ends it before the next command, so an
+//! old write never lands on a newer copy.
+
+use super::{
+    NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
+    ensure_store_open,
+};
+use crate::cpu::now_nanos;
+use crate::nvme;
+use crate::sync::SpinMutex;
+use crate::vm_snapshot_host::{self, LiveVmSnapshot};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
+use cranos_runtime::checkpoint;
+use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_disk_header};
+use sha2::{Digest, Sha256};
+
+/// One step hashes this many bytes and gives them to the disk. This takes less than a millisecond.
+const PIECE: usize = 512 * 1024;
+/// A flush of some GiB can take longer than the limit of a flush. A flush after so many blocks of 2 MiB
+/// stays short.
+const FLUSH_CHUNKS: usize = 128;
+/// The store can open late, for example when the storage service must start first.
+const OPEN_LIMIT_NS: u64 = 30_000_000_000;
+/// The expected time for 1 MiB before the first measurement.
+const NS_PER_MIB: u64 = 1_000_000;
+
+/// The memory of a closed program and what the index says about it.
+pub struct Copy {
+    pub snap: Arc<LiveVmSnapshot>,
+    pub key: String,
+    pub image_size: u64,
+    pub home_write_seq: u64,
+}
+
+/// A copy that is not on the disk yet.
+pub struct Saving {
+    pub label: String,
+    pub done_mib: u64,
+    pub total_mib: u64,
+}
+
+struct Job {
+    key: String,
+    total_mib: u64,
+    work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+}
+
+/// A drive without an answer does not hold a restart longer.
+const RESTART_WAIT_NS: u64 = 60_000_000_000;
+
+/// The first job runs. The other ones wait.
+static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
+static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
+static DONE_MIB: AtomicU64 = AtomicU64::new(0);
+
+/// Queues a copy. It replaces an older copy of the same program.
+pub fn start(copy: Copy) {
+    cancel(&copy.key);
+    cancel_prefetch_for(&copy.key);
+    JOBS.lock().push_back(Job {
+        key: copy.key.clone(),
+        total_mib: copy.snap.chunk_frames.len() as u64 * 2,
+        work: Box::pin(write(copy)),
+    });
+}
+
+/// Does one short step. Returns false when no copy waits.
+pub fn step() -> bool {
+    // A poll can reach the other functions of this file, so it runs without the lock.
+    let Some(mut job) = JOBS.lock().pop_front() else { return false };
+    match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Pending => JOBS.lock().push_front(job),
+        Poll::Ready(Ok(())) => {}
+        Poll::Ready(Err(error)) => {
+            crate::kprintln!("[vm-snapshot-store] persist '{}' skipped: {error}", job.key);
+        }
+    }
+    true
+}
+
+/// Lists the copies that a restart would lose now. The first one is on its way to the disk.
+pub fn busy() -> Vec<Saving> {
+    let mut done = DONE_MIB.load(Ordering::Relaxed);
+    let jobs = JOBS.lock();
+    jobs.iter()
+        .map(|job| Saving {
+            label: vm_snapshot_host::program_label(&job.key).unwrap_or_else(|| job.key.clone()),
+            done_mib: core::mem::take(&mut done).min(job.total_mib),
+            total_mib: job.total_mib,
+        })
+        .collect()
+}
+
+/// Returns the expected time until the copy of `key` is on the disk. `None`: no job has this copy.
+pub fn time_left_ns(key: &str) -> Option<u64> {
+    let done = DONE_MIB.load(Ordering::Relaxed);
+    let rate = match done {
+        0..64 => NS_PER_MIB,
+        _ => now_nanos().saturating_sub(BEGAN_NS.load(Ordering::Relaxed)) / done,
+    };
+    let jobs = JOBS.lock();
+    let position = jobs.iter().position(|job| job.key == key)?;
+    let total: u64 = jobs.iter().take(position + 1).map(|job| job.total_mib).sum();
+    Some(total.saturating_sub(done) * rate)
+}
+
+/// Returns true when the newest copy of `key` is on the disk.
+pub fn is_saved(key: &str) -> bool {
+    time_left_ns(key).is_none() && super::has_slot(key)
+}
+
+/// Ends the job of `key`. The caller deletes the copy or has a newer one.
+pub fn cancel(key: &str) {
+    let mut jobs = JOBS.lock();
+    if jobs.front().is_some_and(|job| job.key == key) {
+        DONE_MIB.store(0, Ordering::Relaxed);
+    }
+    jobs.retain(|job| job.key != key);
+}
+
+/// Completes all jobs before a restart. The computer restarts also when the drive does not answer.
+pub fn finish() {
+    let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
+    // The storage service stands still now, so a store that waits for it does not open.
+    while step() && now_nanos() < limit && !STORE_COMES.load(Ordering::Acquire) {
+        // The main loop stands still too, and it is the one that takes the answers of the drive.
+        let _ = nvme::background::poll();
+        core::hint::spin_loop();
+    }
+}
+
+/// Ends all jobs. These programs start fresh after a restart.
+pub fn abandon() {
+    DONE_MIB.store(0, Ordering::Relaxed);
+    JOBS.lock().clear();
+}
+
+fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {
+    encode_disk_header(manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))
+}
+
+async fn write(copy: Copy) -> Result<(), String> {
+    let Copy { snap, key, image_size, home_write_seq, .. } = copy;
+    let began = now_nanos();
+    BEGAN_NS.store(began, Ordering::Relaxed);
+    DONE_MIB.store(0, Ordering::Relaxed);
+    if key.is_empty() || key.len() > 128 {
+        return Err("invalid name".to_string());
+    }
+    let mut manifest = snap.manifest.clone();
+    // The hashes come later. They do not change the size of the header.
+    let (header_bytes, offsets) = header(&manifest)?;
+    let byte_len = offsets
+        .last()
+        .zip(manifest.chunks.last())
+        .map_or(header_bytes.len() as u64, |(&at, chunk)| at + chunk.byte_len as u64);
+    if offsets.len() != snap.chunk_frames.len() {
+        return Err("snapshot chunk count mismatch".to_string());
+    }
+
+    let mut out = Output::open().await?;
+    let place =
+        out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key))?;
+    out.flush().await?;
+    let place =
+        place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+
+    let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
+    for (i, ((chunk, &(_, frame)), &offset)) in chunks.enumerate() {
+        // The snapshot keeps the frame until the end of this job, and nobody writes into it.
+        let data = unsafe { core::slice::from_raw_parts(frame as *const u8, chunk.byte_len as usize) };
+        let mut hash = Sha256::new();
+        for (i, piece) in data.chunks(PIECE).enumerate() {
+            hash.update(piece);
+            out.write(place + offset + (i * PIECE) as u64, piece).await?;
+        }
+        chunk.sha256 = hash.finalize().into();
+        DONE_MIB.fetch_add(data.len() as u64 >> 20, Ordering::Relaxed);
+        if (i + 1).is_multiple_of(FLUSH_CHUNKS) {
+            out.flush().await?;
+        }
+    }
+    out.write(place, &header(&manifest)?.0).await?;
+    out.flush().await?;
+
+    let entry = SnapshotStoreSlot {
+        app_key: key.clone(),
+        offset: place,
+        byte_len,
+        image_size,
+        home_write_seq,
+        generation: 0,
+        mem_mib: manifest.mem_mib,
+        chunk_count: manifest.chunks.len() as u32,
+        vcpu_count: manifest.vcpus.len() as u8,
+    };
+    let mut named = out.change_index(|store| store.index.add(entry));
+    if named.is_ok() {
+        named = out.flush().await;
+    }
+    if named.is_err() {
+        // The drive can lose this entry. The next change of the index removes it for sure.
+        out.store(|store| store.index.slots.retain(|slot| slot.app_key != key))?;
+    }
+    named?;
+    crate::kprintln!(
+        "[vm-snapshot-store] persisted '{key}' ({} MiB, {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us",
+        byte_len >> 20,
+        manifest.chunks.len(),
+        manifest.vcpus.len(),
+        now_nanos().saturating_sub(began) / 1_000,
+    );
+    Ok(())
+}
+
+/// The open store of one job. It ends when the store opens again, because the index can be another one.
+struct Output {
+    number: u64,
+    disk: nvme::OpenDisk,
+}
+
+impl Output {
+    async fn open() -> Result<Self, String> {
+        let limit = now_nanos() + OPEN_LIMIT_NS;
+        loop {
+            if let Some(store) = ensure_store_open(&mut STORE.lock()) {
+                return Ok(Self { number: store.number, disk: store.disk });
+            }
+            if NEXT_PROBE.load(Ordering::Acquire) == NEVER || now_nanos() >= limit {
+                return Err(format!("{STORE_FILE_PATH} unavailable"));
+            }
+            checkpoint().await;
+        }
+    }
+
+    fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+        let mut guard = STORE.lock();
+        let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
+        store.map(act).ok_or_else(|| format!("{STORE_FILE_PATH} opened again"))
+    }
+
+    /// Changes the index and writes it without a flush. Another change of the index can follow at
+    /// once. Its page has a higher number and goes to the disk later.
+    fn change_index<T>(&mut self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+        let (value, written, disk) =
+            self.store(|store| (change(store), store.write_index(), store.disk))?;
+        // The flush of this job covers the page.
+        self.disk = disk;
+        written.map_err(|error| format!("write CRANIDX1 bank: {error}"))?;
+        Ok(value)
+    }
+
+    async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
+        let ranges = self
+            .store(|store| store.translate_slices(at, data.len()))?
+            .ok_or("snapshot store write out of extent bounds")?;
+        self.command(nvme::Job::write(self.disk, ranges, data)).await
+    }
+
+    async fn flush(&mut self) -> Result<(), String> {
+        self.command(nvme::Job::flush(self.disk)).await?;
+        // Only this job writes the index without a flush. It did not write since the start of this one.
+        self.store(|store| store.unflushed = false)
+    }
+
+    async fn command(&mut self, job: nvme::Job) -> Result<(), String> {
+        let mut job = job.without_wait();
+        let (disk, result) = poll_fn(|_| job.poll().map_or(Poll::Pending, Poll::Ready)).await;
+        self.disk = disk;
+        // The drive takes one command at a time. In this pass the running programs can use it.
+        checkpoint().await;
+        result.map(drop).map_err(|error| format!("write CRANDSK2: {error}"))
+    }
+}

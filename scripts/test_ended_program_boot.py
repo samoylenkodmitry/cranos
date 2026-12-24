@@ -2,8 +2,8 @@
 """Boot Linux programs that end by themselves.
 
 The desktop tells a person which program ended. The panel stays until a click, and "Open Again"
-starts the program. A program that never had a window "could not start". A program that a person
-closes or quits gives no message, also after "Force Quit". It needs the same tools as
+starts the program. Another message tells that a program ended before its first window. A program
+that a person closes or quits gives no message, also after "Force Quit". It needs the same tools as
 test_guest_windows_boot.py."""
 import time
 
@@ -12,6 +12,7 @@ from test_close_boot import Person
 from test_guest_windows_boot import SHARED, run, wait_windows
 
 KEEPS, BROKEN = range(2)
+NO_WINDOW = "closed before its window opened"
 BROKEN_START = "#!/bin/bash\necho 'a library is missing'\nexit 3\n"
 
 
@@ -32,8 +33,7 @@ class Ends(Person):
         self.wait("the panel", self.panels)
         self.screen(label)
         assert self.panels() == want, self.panels()
-        # The other text said that the program could not start.
-        assert "could not start" not in self.toast(), self.toast()
+        assert NO_WINDOW not in self.toast(), self.toast()
 
     def stays_quiet(self, label):
         """No message comes in the next seconds."""
@@ -82,13 +82,13 @@ def exercise(client, log_path, capture):
         assert not d.titles(), d.titles()
         print(f"PASS the desktop shows the end of a {what} and opens it again", flush=True)
 
-    # 2. A program without a window could not start.
+    # 2. A program ends before its first window.
     start_entry(d, BROKEN)
     d.wait("the message", d.toast)
-    d.screen("could-not-start")
-    assert d.toast().startswith("Broken") and not d.panels(), (d.toast(), d.panels())
+    d.screen("no-window")
+    assert f"Broken {NO_WINDOW}" in d.toast() and not d.panels(), (d.toast(), d.panels())
     d.wait("no message", lambda: not d.toast())
-    print("PASS a program without a window could not start", flush=True)
+    print("PASS the desktop tells that a program had no window", flush=True)
 
     # 3. A wish of the person is no crash.
     session = start()
@@ -150,9 +150,9 @@ def shared_guest(client, log_path, capture):
 
     spawn("early")
     d.wait("the message", d.toast)
-    assert d.toast().startswith("Early") and not d.panels(), (d.toast(), d.panels())
+    assert f"Early {NO_WINDOW}" in d.toast() and not d.panels(), (d.toast(), d.panels())
     alone()
-    print("PASS one of two programs without a window could not start", flush=True)
+    print("PASS the desktop tells that one of two programs had no window", flush=True)
 
 
 if __name__ == "__main__":

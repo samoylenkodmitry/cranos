@@ -2303,7 +2303,7 @@ fn sync_v2_windows(
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
     let mut focus_cleared = false;
-    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, bool, bool, bool)> = Vec::new();
+    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, u32, bool, bool)> = Vec::new();
     let focused_before;
 
     {

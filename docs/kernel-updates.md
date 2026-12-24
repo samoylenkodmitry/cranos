@@ -107,8 +107,8 @@ It tries 12 results of the cache for each cut. The name must have its old
 contents or its new ones. The [boot test](../scripts/test_esp_power_boot.py)
 does the same with a running kernel and checks the disk with `fsck.fat`. The
 [settings test](../scripts/test_settings_save_boot.py) uses a disk that needs
-two seconds for each flush. It drags the volume, restarts directly after a
-change and cuts the power inside of a change. CI runs the host test. No test cuts the power of a real drive. The
+two seconds for each flush. It changes the volume 50 times, restarts directly
+after a change and cuts the power inside of a change. CI runs the host test. No test cuts the power of a real drive. The
 [self-hosting roadmap](https://github.com/samoylenkodmitry/cranos/issues/173)
 tracks power interruption and watchdog expiry separately.
 

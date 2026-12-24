@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Change settings on a boot disk that needs two seconds for each flush.
 
-A person drags the volume with the pointer. The desktop must go on while the disk writes, and the disk gets the
-last volume. A restart directly after a change waits for the disk. A power cut in the middle of a change leaves
+A person changes the volume 50 times with the pointer. The desktop must go on while the disk writes. The disk
+gets the last volume. A restart directly after a change waits for the disk. A power cut in the middle of a change leaves
 the old settings or the new ones. A disk that takes no file gives a message on the screen.
 
 The test uses KVM and a disk image. The disk is a program on this machine.
@@ -20,7 +20,7 @@ from test_rust_app import Desktop
 from test_task_boot import probe
 
 FLUSH_SECONDS = 2
-STEPS = 50
+CHANGES = 50
 
 
 def wait(check, message, timeout=60):
@@ -55,8 +55,8 @@ class Sound:
         longest, self.longest = self.longest, 0
         return longest
 
-    def drag(self, start, end, steps):
-        """Drag the knob between two places. 0 is the left end of the slider and 1 the right one."""
+    def change(self, start, end, count):
+        """Click the slider at places from one part to another. 0 is its left end and 1 the right one."""
         left, width, y = self.slider["x"], self.slider["w"], round(self.slider["y"] + self.slider["h"] / 2)
 
         def mouse(action, part):
@@ -64,11 +64,11 @@ class Sound:
             self.d.post("/input", dict(type="mouse", button=1, action=action, x=x, y=y))
 
         seen = set()
-        mouse("down", start)
-        for step in range(1, steps + 1):
-            mouse("move", start + (end - start) * step / steps)
+        for step in range(1, count + 1):
+            part = start + (end - start) * step / count
+            mouse("down", part)
+            mouse("up", part)
             seen.add(self.volume())
-        mouse("up", end)
         time.sleep(0.2)
         return seen | {self.volume()}
 
@@ -86,34 +86,34 @@ def run(efi, tmp):
         disk.cut_power()
         check_image(image, tmp)
 
-    def drag(sound):
+    def change(sound):
         nonlocal last
-        sound.drag(0.9, 0.2, STEPS)
+        sound.change(0.9, 0.2, CHANGES)
         wait(lambda: not sound.saving(), "the fast disk still saves")
         time.sleep(1)
         # The picture of the desktop takes this time without a slow disk.
         sound.pause()
-        sound.drag(0.2, 0.9, STEPS)
+        sound.change(0.2, 0.9, CHANGES)
         usual = sound.pause()
         wait(lambda: not sound.saving(), "the fast disk still saves")
         disk.slow = {"flush": FLUSH_SECONDS}
         flushes = disk.count["flush"]
         sound.pause()
         start = time.monotonic()
-        seen = sound.drag(0.9, 0.1, STEPS)
-        dragged = time.monotonic() - start
+        seen = sound.change(0.9, 0.1, CHANGES)
+        changed = time.monotonic() - start
         assert sound.saving(), "the disk was too fast for this test"
         wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
         saved, longest = time.monotonic() - start, sound.pause()
-        print(f"  {len(seen)} volumes in {dragged:.1f} s, on the disk after {saved:.1f} s with "
+        print(f"  {len(seen)} volumes in {changed:.1f} s, on the disk after {saved:.1f} s with "
               f"{disk.count['flush'] - flushes} flushes of {FLUSH_SECONDS} s", flush=True)
         print(f"  longest pause of the desktop: {longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
-        assert len(seen) > STEPS // 2, seen
+        assert len(seen) > CHANGES // 2, seen
         assert longest < max(20, usual + 10), (longest, usual)
         # The first volume and the last one. Each change of a file with its backup needs four flushes.
         assert disk.count["flush"] - flushes <= 12, disk.count
         # The change and then the restart, without a pause.
-        sound.drag(0.1, 0.6, 3)
+        sound.change(0.1, 0.6, 3)
         last = sound.volume()
         assert sound.saving()
         start = time.monotonic()
@@ -127,7 +127,7 @@ def run(efi, tmp):
         assert sound.volume() == last, (sound.volume(), last)
         print(f"  the next start has the last volume, {last} %", flush=True)
         disk.slow = {"flush": FLUSH_SECONDS}
-        sound.drag(0.6, 0.3, 3)
+        sound.change(0.6, 0.3, 3)
         last = {last, sound.volume()}
         assert len(last) == 2 and sound.saving()
         # The backup or the file is on its way.
@@ -140,7 +140,7 @@ def run(efi, tmp):
         print(f"  a power cut in a change left {sound.volume()} % of {sorted(last)}", flush=True)
         old = sound.volume()
         disk.fail = {"write"}
-        sound.drag(0.3, 0.8, 3)
+        sound.change(0.3, 0.8, 3)
         new = sound.volume()
         labels = lambda: [c["label"] for c in sound.d.controls()]
         text = wait(lambda: next((t for t in labels() if "will be lost" in t), None), lambda: f"no message: {labels()}")
@@ -157,7 +157,7 @@ def run(efi, tmp):
     def end(sound):
         assert sound.volume() == 42, sound.volume()
 
-    for exercise in (drag, cut, fail, end):
+    for exercise in (change, cut, fail, end):
         boot(exercise)
         print(f"  [{exercise.__name__}] done", flush=True)
     disk.close()

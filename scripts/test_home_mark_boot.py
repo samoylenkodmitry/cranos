@@ -39,7 +39,9 @@ CATALOG = """pvfs calc_persist+home=dir:/vol0/homes/one Keeps
 pvfs calc_replace+mount=one=/vol0/homes/one:rw Replaces
 pvfs calc_shared1+home={volume} Volume
 """
-ON_NTFS = "pvfs calc_persist+home=dir:/ntfs0/homes/one Windows\n"
+# The disk with the guest images has an NTFS volume already, so the first one here is the second. The catalog
+# takes each program once.
+ON_NTFS = "pvfs calc_shared2+home=dir:/ntfs1/homes/one Windows\n"
 
 
 class Test:
@@ -161,9 +163,9 @@ def marks(test):
 
 def ntfs(test):
     """A home on an NTFS disk. The disk cannot hold the marks, so they end with the storage service."""
-    d, test.index, test.vol = test.d, 3, "ntfs0"
+    d, test.index, test.vol = test.d, 3, "ntfs1"
     for folder in ("", "/one", "/two"):
-        test.ok(vfs(d, "mkdir", f"/ntfs0/homes{folder}"))
+        test.ok(vfs(d, "mkdir", f"/ntfs1/homes{folder}"))
     for processors in (2, 1):
         print(f"NTFS, {processors} processors", flush=True)
         test.set_up(3, vcpus=processors)
@@ -171,13 +173,13 @@ def ntfs(test):
         test.expect("no saved memory", "one", False)
         test.expect("no change", "one", True)
         test.expect("no change again", "one", True)
-        test.ok(vfs(d, "write", "/ntfs0/homes/two/note", "beside the home"))
+        test.ok(vfs(d, "write", "/ntfs1/homes/two/note", "beside the home"))
         test.expect("a change beside the home", "one", True)
-        test.ok(vfs(d, "write", "/ntfs0/homes/one/note", "in the home"))
+        test.ok(vfs(d, "write", "/ntfs1/homes/one/note", "in the home"))
         text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(STALE))
         test.check(f"[home-mark] {STALE}" in text, "the log has no message")
         test.expect("no change", "one", True)
-        found = vfs(d, "write", "/ntfs0/HOMES/One/note", "another spelling").get("ok")
+        found = vfs(d, "write", "/ntfs1/HOMES/One/note", "another spelling").get("ok")
         print(f"  this disk {'finds' if found else 'does not find'} the home under another spelling", flush=True)
         test.expect("a change under another spelling", "one", not found)
         test.expect("no change", "one", True)

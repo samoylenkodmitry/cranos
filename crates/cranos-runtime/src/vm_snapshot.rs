@@ -31,7 +31,14 @@ pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 /// Hypercall invoked by a live app supervisor to poll whether the host requested a
 /// clean suspend-to-snapshot (e.g. hibernate-on-close or periodic checkpoint).
 /// Returns `0` (none), `1` (capture & continue), or `2` (capture & exit).
+///
+/// `rbx` is 0 for this question. The guest also reports here that it cannot save. `rbx` then has the
+/// reason, 1 for a process that holds the graphics card, and `rcx` the first letters of its name. The answer
+/// [`SNAPSHOT_GOES_ON`] tells the guest to go on without a copy. An older CranOS ignores the report and
+/// answers with the order again.
 pub const HC_SNAPSHOT_POLL: u64 = 0xC4A0_001F;
+/// The answer to a guest that cannot save. Its programs run on, and the desktop asks them to close.
+pub const SNAPSHOT_GOES_ON: u64 = 3;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` asking the host to shut down the
 /// template VM immediately after capturing the snapshot.
 pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;

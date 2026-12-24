@@ -141,8 +141,8 @@ CranOS borrows the principle of Android's Zygote. The system prepares a runtime 
 
 ```mermaid
 flowchart TD
-    IMG["Managed Linux or Windows image"] -->|"Install or update"| BASE["Stored prewarmed container<br/>No app or home attached"]
-    BASE -->|"Copy-on-write fork"| READY["Ready container"]
+    SYS["Guest kernel and tools of CranOS<br/>or the installed Windows"] -->|"Boot one time after an update"| BASE["Common stored system<br/>No app image or home attached"]
+    BASE -->|"Copy-on-write fork, then attach the app image and home"| READY["Ready container"]
     GROUP["Compatible running group"] -->|"Reuse"| READY
     READY -->|"Start app"| APP["App with its own windows"]
     KEPT["Stored container with a saved app session"] -->|"Resume"| APP
@@ -154,15 +154,15 @@ flowchart TD
 | State | Lifetime | Linux implementation |
 | --- | --- | --- |
 | Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
-| Stored container | A reusable template survives power-off. A launch attaches the selected home and file grants to the new instance. | [`base:<image>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
+| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | Target. The code has one [`base:<image>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) for each image today. |
 | Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
 
 These rules define the target for every change.
 
 1. **Native apps come first.** CranOS runs its own software directly on the machine. Users can choose a legacy app for a capability they still need.
 2. **Every legacy app runs in a container.** A person can give an app its own container or assign it to a shared group. A Windows executable can use Wine inside a Linux container or run inside a Windows container.
-3. **A launch begins with a ready container.** CranOS reuses a compatible running group or creates an instance from stored state. The app then starts or resumes its saved session. The first click after a cold power-on must follow the same path, even for a new app.
-4. **Installation prepares the template.** An image or guest tools update rebuilds it. A missing or incompatible template may force a cold guest boot today. CranOS must record the cause and rebuild from the managed image.
+3. **A launch begins with a ready container.** All Linux apps share one common stored system. All Windows apps share another. The stored memory holds nothing from an app image, a home or the graphics card. Containers stay isolated because each fork has its own copy of every page and disk block changed by it. CranOS reuses a compatible running group or creates an instance from stored state. No launch may boot a guest system. The app then starts or resumes its saved session. The first click after a cold power-on must follow the same path, even for a new app.
+4. **CranOS prepares the stored system before the first launch.** An update of the guest kernel or the guest tools rebuilds it. A new app or a changed app image must leave it valid. CranOS reads it from the NVMe disk after a power-on. The RAM holds it as a cache that CranOS can drop. A missing or incompatible stored system may force a cold guest boot today. CranOS must record the cause and rebuild the stored system.
 5. **Each app has its own lifecycle.** The desktop tracks each launch and its windows. Closing the last normal window keeps the session when the container allows it. Quit ends the app and discards its saved memory. A persistent home survives either action. A cancelled launch must preserve the last usable saved session. An editor can close without interrupting a viewer in the same container. The target is one memory setting per container, on by default, with encryption for every session saved to disk.
 6. **CranOS must work without an installed Linux system.** CranOS must never mount the user's Arch Linux installation as a system root or enter it with `chroot`. The installation supplies no kernel or runtime libraries. Its partition can store CranOS images and homes under `cranos`, including the stored containers. A user can still open a document or grant a folder to an app.
 7. **An installed Windows system can provide a prewarmed container and storage.** The guest reads the installed system image and keeps its changes in a separate layer. The storage service can grant access to data folders on the volume. Mounting that volume gives access to files. The Windows app still needs a container.
@@ -197,14 +197,14 @@ Each guest system needs its own results. The [Linux template test](../scripts/te
 
 | Gap | Rule | Point |
 | --- | --- | --- |
-| The startup task tries only the first eligible image when no app is open. A template with default resources cannot serve a request for different RAM or CPU counts. | 3, 4 | 85 |
-| The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101 |
-| Windows 11 starts cold. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
+| Each image needs a template of its own, because the guest mounts the image before the copy. The startup task makes only the template of the first eligible image. Apps from other images boot Linux at the click. The template cannot serve a request for different RAM or CPU counts. | 3, 4 | 112 |
+| The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101, 112 |
+| Windows 11 boots at each launch. A start on hardware took about seven minutes. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
 | Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot preserve the proof of unchanged files across a restart. | 3 | 84, 87 |
 | The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
-| The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. A close on this path can lose unsaved work. | 5, 9 | 111 |
+| The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. The program then goes on, and a close asks it to end. The next start is new. | 5, 9 | 111 |
 | A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
 | Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
 | The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
@@ -296,7 +296,7 @@ flowchart LR
   - A program that got the signal to end has time as long as its guest writes to a disk or to a folder of the host. After 5 seconds without a write the guest ends the rest by force. [files_written.h](../scripts/linux_app/files_written.h) counts the writes.
   - A panel names each program and each disk that still holds the restart. **Cancel** keeps everything that still runs. Each click on **Restart Anyway** allows one step for a program. First it gets the signal to end. After 10 seconds the next click stops the program, but its guest still writes its files. After 10 more seconds a click stops the guest. CranOS uses force without a click only for a guest without any sign of life. After 30 seconds the guest gets the order to write its files, because it can wait for a slow disk. After 30 more seconds without a sign of life it stops. The time in which the desktop stood still does not count. The panel shows each guest that does not answer.
   - A program that still runs 3 seconds after a request can have a question. Its window comes to the front one time, and the panel moves beside it. The button **Show** brings the window back. A program without a new picture for 10 seconds has the line "does not answer". A shared guest with an older display program gets no request, because its programs cannot take one. The panel names all its programs, and the click sends them the signal to end. The [boot test](../scripts/test_session_panel_boot.py) checks each case.
-  - A close of one program keeps a copy of its memory, so the program comes back where it was. CranOS asks first whether a copy has a use. It has none when the storage service cannot watch the home folder, and when the display server of the guest cannot show its windows again. Such a program ends by the rules of a quit.
+  - A close of one program keeps a copy of its memory, so the program comes back where it was. CranOS asks first whether a copy has a use. It has none when the storage service cannot watch the home folder, and when the display server of the guest cannot show its windows again. Such a program ends by the rules of a quit. A program that holds the graphics card in its main process cannot be copied either. Its guest learns this only when it begins with the copy. The guest then goes on, tells CranOS the reason and the name of the process, and the program gets the request to close. `/logs` has a line `[close]` with the reason.
   - A quit asks the windows, ends the program in order and deletes the copy, so the next start is fresh. A panel with **Cancel** and **Force Quit** appears after 8 seconds. CranOS forgets the wish after one minute, because the person can answer the question of the program with "Cancel". In a guest with several programs only this program ends. The [boot test](../scripts/test_close_boot.py) closes, quits and forces programs, also one that hangs.
   - A program can end without a wish of the person. A panel then names the program and stays until a click. **Open Again** starts the program without its kept memory. The empty window goes away. A program that ends before its first window has its own message. The [boot test](../scripts/test_ended_program_boot.py) crashes a program, a guest and one of two programs in a guest.
   - The storage service writes and unmounts the volumes after the last guest has ended and the memory of each closed program is on the disk. The panel names these programs. **Restart Anyway** then drops only these copies. The panel also shows a slow disk.

@@ -79,10 +79,9 @@ impl Queue {
         bytes[first..].copy_from_slice(&back[..rest]);
         self.samples.drain(..bytes.len());
         let gain = factor(self.gain_pct, self.muted);
-        for (sum, frame) in sums.iter_mut().zip(bytes.chunks_exact(FRAME_BYTES)) {
-            for (sum, sample) in sum.iter_mut().zip(frame.chunks_exact(2)) {
-                *sum += scaled(i16::from_le_bytes([sample[0], sample[1]]), gain);
-            }
+        // One loop over both channels. The compiler adds several samples at once.
+        for (sum, sample) in sums.as_flattened_mut().iter_mut().zip(bytes.chunks_exact(2)) {
+            *sum += scaled(i16::from_le_bytes([sample[0], sample[1]]), gain);
         }
     }
 

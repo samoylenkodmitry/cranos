@@ -158,7 +158,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
-          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False):
+          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False, net="10.0.2.0/24"):
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
@@ -200,7 +200,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}{esp_ro}",
         "-device", f"{esp_device},drive=esp,serial=TASKTEST",
         *extra_devices,
-        "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
+        "-netdev", netdev or f"user,id=n,net={net},restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
         "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0", "-vga", vga, "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none",
     ]

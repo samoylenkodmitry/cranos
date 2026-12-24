@@ -27,7 +27,10 @@ import test_guest_links_boot as links
 from test_pooled_vfs_boot import build_storage_initrd
 from test_task_boot import probe
 
-NET = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
+# A guest reaches no private address. The emulator uses a public range for its own network, so the
+# guest reaches this computer.
+NET = "11.0.2.0/24"
+NET_CFG = "ip=11.0.2.15 mask=255.255.255.0 gw=11.0.2.2 dns=11.0.2.3"
 PROGRAMS = ("pkg_firefox/firefox", "pkg_firefox/keepassxc")
 FIREFOX = "container:pkg_firefox/firefox"
 CATALOG = """pkg_firefox firefox+web+share=firefox+home=dir:/vol0/cranos/homes/pkg_firefox Firefox
@@ -39,7 +42,7 @@ FOLDER = "vol0:/cranos/docs"
 
 
 class Web:
-    """The web server on this computer. A guest reaches it at 10.0.2.2."""
+    """The web server on this computer."""
 
     def __init__(self):
         web = self
@@ -57,7 +60,7 @@ class Web:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.address = f"http://10.0.2.2:{self.server.server_port}"
+        self.address = f"http://11.0.2.2:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def saw(self, start):
@@ -128,7 +131,7 @@ class Person(links.Links):
         return urllib.parse.unquote(path)
 
     def is_grant(self, path):
-        assert "file:///mnt/vfs_ro/" in path, path
+        assert "file:///grants/" in path, path
         assert "copy of a file" not in self.text()
 
     def refuses(self, *words):
@@ -241,10 +244,10 @@ def main():
             if service:
                 build_storage_initrd(tmp / "STORAGE.CPO")
                 extra.append(("STORAGE.CPO", str(tmp / "STORAGE.CPO")))
-            build_image(str(args.efi), str(esp), None, extra_esp_files=extra, net_cfg=NET)
+            build_image(str(args.efi), str(esp), None, extra_esp_files=extra, net_cfg=NET_CFG)
             print(f"== {name}", flush=True)
             try:
-                probe(tmp, esp, model_disk=disk, volumes=volumes, memory_mib=12288, cpus=6, allow_web=True,
+                probe(tmp, esp, model_disk=disk, volumes=volumes, memory_mib=12288, cpus=6, allow_web=True, net=NET,
                       exercise=lambda port: exercise(Person(port, tmp / "serial.log", capture, web, args.image)))
             finally:
                 web.server.shutdown()

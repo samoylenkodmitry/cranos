@@ -725,11 +725,11 @@ def old_programs(p):
     """Start the programs of older images. A new CranOS brings its own start scripts for them."""
     steps, d = p.steps, p.d
 
-    def start(entry):
+    def start(entry, height=150):
         p.start(entry)
         sizes = [(w["w"], w["h"]) for w in d.get("/vm/window")["v2_windows"]]
         steps.note(f"windows: {sizes}")
-        assert not sizes or max(w for w, _ in sizes) >= 200, "a person cannot use a window of this size"
+        assert not sizes or max(h for _, h in sizes) >= height, "a person cannot use a window of this size"
 
     def memory(entry):
         """Return how often a program came back from its kept memory. The value is None without this memory."""
@@ -754,7 +754,7 @@ def old_programs(p):
             with steps(f"start {program} with a small saved window", needs=[first]):
                 steps.ready()
                 save_size(p, "/" + entry["home_dir"].strip("/"), 500, 120)
-                start(entry)
+                start(entry, height=300)
                 p.end_all()
 
 

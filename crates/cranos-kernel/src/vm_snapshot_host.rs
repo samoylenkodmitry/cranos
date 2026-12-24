@@ -10,7 +10,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
@@ -476,9 +475,9 @@ pub async fn load_or_get_base_snapshot_checked(
 ) -> Option<Arc<LiveVmSnapshot>> {
     let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
     let slot = format!("base:{image}");
-    let old = Cell::new(false);
+    let old = AtomicBool::new(false);
     let found = load_checked(&slot, None, expected, None, mem_mib, vcpus, &old).await;
-    if found.is_none() && old.get() {
+    if found.is_none() && old.load(Ordering::Relaxed) {
         let _ = crate::vm_snapshot_store::delete_slot(&slot);
         add_old_template(image);
     }
@@ -523,7 +522,7 @@ pub async fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &Cell::new(false)).await
+    load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &AtomicBool::new(false)).await
 }
 
 /// Returns the memory of a program or template from the RAM. The name alone proves nothing.
@@ -544,11 +543,11 @@ async fn load_checked(
     home: Option<u64>,
     mem_mib: usize,
     vcpus: u8,
-    old: &Cell<bool>,
+    old: &AtomicBool,
 ) -> Option<Arc<LiveVmSnapshot>> {
     let accept = |manifest: &SnapshotManifest| {
         if manifest.platform.as_ref().is_some_and(|p| p.image != image) {
-            old.set(true);
+            old.store(true, Ordering::Relaxed);
         }
         manifest.matches_guest(slot, image, home, mem_mib, vcpus)
     };

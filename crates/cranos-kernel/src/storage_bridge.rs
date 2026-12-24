@@ -65,6 +65,10 @@ const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
+/// [`HC_STORAGE_SVC_RECV`] can halt the service until a request comes. The service calls it again
+/// after an empty answer. CranOS confirms this with [`RECEIVE_WAITS`] in the answer to the greeting.
+const RECEIVE_WAITS_FEATURE: &str = "receive-waits-v1";
+const RECEIVE_WAITS: u64 = 1 << 32;
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 
@@ -83,6 +87,10 @@ pub struct Service {
     /// Generation currently being ejected by a UI button or HTTP caller (0 = none).
     eject_gen: AtomicU64,
     polling: AtomicBool,
+    /// The service said [`RECEIVE_WAITS_FEATURE`].
+    receive_waits: AtomicBool,
+    /// The guest halts in [`HC_STORAGE_SVC_RECV`].
+    waiting: AtomicBool,
     pooled_slot: AtomicU32,
     pub(crate) disks: StoragePartBlkChannel,
     broker: SpinMutex<StorageRpcBroker>,
@@ -253,6 +261,8 @@ impl Service {
             eject_received: AtomicBool::new(false),
             eject_gen: AtomicU64::new(0),
             polling: AtomicBool::new(false),
+            receive_waits: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
             pooled_slot: AtomicU32::new(u32::MAX),
             disks: StoragePartBlkChannel::new(),
             broker: SpinMutex::new(StorageRpcBroker::numbered(index)),
@@ -306,6 +316,25 @@ impl Service {
     #[inline]
     pub(crate) fn has_pending_rpc(&self) -> bool {
         self.rpc.pending()
+    }
+
+    /// The answer for [`HC_STORAGE_SVC_RECV`] was empty. Returns true when the guest halts until a
+    /// request comes. An interrupt of the guest ends the halt too, so its kernel goes on with its work.
+    pub(crate) fn halts_without_request(&self) -> bool {
+        let waits = self.receive_waits.load(Ordering::Relaxed);
+        self.waiting.store(waits, Ordering::Relaxed);
+        waits
+    }
+
+    /// The guest halts by itself. A request does not end this halt, because nobody would take it.
+    pub(crate) fn halts_by_itself(&self) {
+        self.waiting.store(false, Ordering::Relaxed);
+    }
+
+    /// The guest halts for a request, and one is there.
+    #[inline]
+    pub(crate) fn halt_is_over(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) && self.has_pending_rpc()
     }
 
     #[inline]
@@ -615,7 +644,7 @@ impl Service {
             .filter_map(|line| line.trim().split_once(':'))
             .map(|(vol, mode)| (String::from(vol), mode == "rw"))
             .collect();
-        let confirmed = volumes.len() as u64;
+        let mut confirmed = volumes.len() as u64;
         let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
         if !confined {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
@@ -629,6 +658,11 @@ impl Service {
         }
         self.marks_homes.store(marks, Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
+        let waits = text.lines().any(|line| line.trim() == RECEIVE_WAITS_FEATURE);
+        self.receive_waits.store(waits, Ordering::Relaxed);
+        if waits {
+            confirmed |= RECEIVE_WAITS;
+        }
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
         let mut opening = self.opening.lock();
         let now = crate::cpu::now_nanos();

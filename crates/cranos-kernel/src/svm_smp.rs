@@ -2143,6 +2143,9 @@ pub(super) unsafe fn run_vcpu_slice(
             let need_1ms_poll = vcpu_id == 0
                 && (gpu_ctrl_needs_1ms || shared.vcpu0_pit_unmasked.load(Ordering::Acquire));
 
+            if halted && vcpu_id == 0 && shared.storage_service.is_some_and(Service::halt_is_over) {
+                halted = false;
+            }
             if halted {
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
                     if shared.stop.load(Ordering::Acquire) {
@@ -3203,6 +3206,10 @@ pub(super) unsafe fn run_vcpu_slice(
                                     crate::storage_bridge::note_page_fault(fault);
                                 }
                                 _ => {
+                                    halted = vcpu_id == 0
+                                        && hc == HC_STORAGE_SVC_RECV
+                                        && result == Ok(0)
+                                        && shared.storage_service.is_some_and(Service::halts_without_request);
                                     wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
                                     wr_u64(v, SAVE_RIP, next_pc);
                                 }
@@ -3716,6 +3723,9 @@ pub(super) unsafe fn run_vcpu_slice(
                 }
                 VMEXIT_HLT => {
                     local_exits.inc(ExitStat::Hlt);
+                    if let Some(service) = shared.storage_service {
+                        service.halts_by_itself();
+                    }
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
                     wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);

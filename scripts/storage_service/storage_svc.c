@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +86,9 @@
 #define HOME_MARK_FEATURE "home-mark-v1"
 #define FILE_CLAIM_FEATURE "file-claim-v1"
 #define REPLACE_FEATURE "replace-v1"
+/* An empty answer to HC_STORAGE_SVC_RECV comes only after an interrupt, when CranOS confirms this. */
+#define RECEIVE_WAITS_FEATURE "receive-waits-v1"
+#define RECEIVE_WAITS (1ULL << 32)
 
 /* OP_REPLACE: the old content gets the name of the new file. */
 #define REPLACE_KEEP_OLD 1U
@@ -402,9 +406,9 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
      * gets the owner of its folder, a change of a home folder removes its marks, a file of the desktop
      * keeps its blocks and a new file can replace a document in one step. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
                                    FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, FILE_CLAIM_FEATURE,
-                                   REPLACE_FEATURE);
+                                   REPLACE_FEATURE, RECEIVE_WAITS_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -1038,7 +1042,8 @@ int main(void) {
     mount_all_leased_partitions(report, sizeof(report));
 
     uint64_t confirmed = vmcall2(HC_STORAGE_SVC_HELLO, (uint64_t)(uintptr_t)report, strlen(report));
-    fprintf(stderr, "[storage-svc] HELLO confirmed=%llu\n", (unsigned long long)confirmed);
+    int waits = confirmed != UINT64_MAX && (confirmed & RECEIVE_WAITS) != 0;
+    fprintf(stderr, "[storage-svc] HELLO confirmed=%u waits=%d\n", (unsigned)confirmed, waits);
     fflush(stderr);
 
     uint8_t *buf = NULL;
@@ -1053,7 +1058,13 @@ int main(void) {
     unsigned idle_spins = 0;
     for (;;) {
         uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf, VFS_BUF_BYTES);
+        if (got == 0 && waits) {
+            /* The kernel of this guest can have work, for example written pages for the disk. */
+            sched_yield();
+            continue;
+        }
         if (got == 0) {
+            /* An older CranOS answers at once. */
             idle_spins++;
             if (idle_spins < 64) {
                 __asm__ volatile("pause");

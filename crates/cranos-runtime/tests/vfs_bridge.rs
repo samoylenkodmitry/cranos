@@ -1,6 +1,7 @@
+use cranos_runtime::unsaved_files::Unsaved;
 use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, HEADER_BYTES, HostVfsTarget, MAX_VFS_BULK_PAYLOAD_BYTES,
-    MountMode, OP_FALLOCATE, OP_READ, OP_READDIR, OP_RENAME, OP_STAT, OP_SYMLINK, OP_WRITE,
+    MountMode, OP_FALLOCATE, OP_FSYNC, OP_READ, OP_READDIR, OP_RENAME, OP_STAT, OP_SYMLINK, OP_WRITE,
     STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
     STAT_CAN_SAVE, STATUS_OK, ScopedVfsTarget, ServicePath, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
     VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply,

@@ -157,6 +157,10 @@ class Test:
         text = self.open(name, *args, **place)
         return text, self.report(name)
 
+    def start_service(self):
+        self.d.client.post_json("/storage/service/start", {})
+        self.wait("storage service", lambda: self.d.get("/storage/service")["state"] == "ready")
+
     def labels(self):
         return [c["label"] for c in self.d.controls()]
 
@@ -222,6 +226,7 @@ def first_boot(t, disk):
 
 
 def second_boot(t):
+    t.start_service()
     before = set(t.hidden())
     assert before, "the power cut left no hidden file, so this test shows nothing"
     t.open("half.txt")
@@ -233,8 +238,7 @@ def second_boot(t):
 
 
 def old_service(t):
-    t.d.client.post_json("/storage/service/start", {})
-    t.wait("storage service", lambda: t.d.get("/storage/service")["state"] == "ready")
+    t.start_service()
     text, report = t.save("in-place.txt")
     assert "STORAGE.CPO is older" in text and not report.startswith("code=0"), (text, report)
     print("PASS an old storage service gives a read-only document", flush=True)

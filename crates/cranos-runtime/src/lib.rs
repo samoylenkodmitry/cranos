@@ -35,6 +35,7 @@ pub mod window_protocol_v2;
 pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
+pub mod gathered;
 pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod host_desktop;

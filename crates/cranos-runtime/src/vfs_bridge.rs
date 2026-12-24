@@ -60,6 +60,8 @@ pub const OP_HOME_MARK: u16 = 18;
 pub const OP_CLAIM_FILE: u16 = 19;
 /// Only the desktop sends this request. A new complete file becomes the document in one step.
 pub const OP_REPLACE: u16 = 20;
+/// A list of changes that the bridge of a guest collected, see [`crate::gathered`].
+pub const OP_GATHERED: u16 = 21;
 /// `OP_REPLACE`: the old content gets the name of the new file. The answer is 1 when it has it.
 pub const REPLACE_KEEP_OLD: u32 = 1;
 /// `OP_STAT`: the bridge in the guest can save a document. It says so in each request, because a
@@ -83,6 +85,7 @@ pub const STATUS_EINVAL: i16 = -22;
 pub const STATUS_ENOSPC: i16 = -28;
 pub const STATUS_EROFS: i16 = -30;
 pub const STATUS_ENOTEMPTY: i16 = -39;
+pub const STATUS_EOPNOTSUPP: i16 = -95;
 pub const STATUS_ENOSYS: i16 = -38;
 pub const STATUS_ESTALE: i16 = -116;
 pub const STATUS_EDQUOT: i16 = -122;
@@ -199,6 +202,8 @@ pub enum Vfs2Request {
     Fsync { path: String, unsaved: Unsaved },
     Utimens { path: String, mtime_sec: u64, mtime_nsec: u32 },
     Fallocate { path: String, offset: u64, len: u64, mode: u32, unsaved: Unsaved },
+    /// Changes in this home or mounted folder, see [`crate::gathered`].
+    Gathered { path: String, requests: Vec<Self> },
 }
 
 impl Vfs2Request {
@@ -235,6 +240,7 @@ impl Vfs2Request {
             Self::Fsync { .. } => OP_FSYNC,
             Self::Utimens { .. } => OP_UTIMENS,
             Self::Fallocate { .. } => OP_FALLOCATE,
+            Self::Gathered { .. } => OP_GATHERED,
         }
     }
 
@@ -1162,6 +1168,13 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
                 mode: arg1,
                 unsaved,
             }
+        }
+        OP_GATHERED => {
+            if aux0 == 0 || aux0 > MAX_VFS_PATH_BYTES || aux0 > payload_len {
+                return Err(STATUS_EINVAL);
+            }
+            let path = core::str::from_utf8(&payload[..aux0]).map_err(|_| STATUS_EINVAL)?;
+            Vfs2Request::Gathered { path: String::from(path), requests: crate::gathered::decode(&payload[aux0..])? }
         }
         _ => return Err(STATUS_ENOSYS),
     };

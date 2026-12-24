@@ -66,6 +66,8 @@
 #define OP_HOME_MARK    18U
 #define OP_CLAIM_FILE   19U
 #define OP_REPLACE      20U
+#define OP_GATHERED     21U
+#define GATHERED_MOST   1024U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -737,6 +739,7 @@ static int changes_places(uint16_t op) {
     switch (op) {
     case OP_WRITE: case OP_CREATE: case OP_MKDIR: case OP_UNLINK: case OP_RMDIR: case OP_RENAME:
     case OP_TRUNCATE: case OP_CHMOD: case OP_SYMLINK: case OP_UTIMENS: case OP_FALLOCATE: case OP_REPLACE:
+    case OP_GATHERED:
         return 1;
     default:
         return 0;
@@ -1068,6 +1071,74 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
     write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
 }
 
+static int handle_rpc(uint8_t *buf);
+
+/* Runs the changes that the bridge of a guest collected, in their order. The answer has a status for each
+ * of them and the free bytes of the volume.
+ *
+ * The program thinks that a collected file is new. When another file has its name now, the changes of the
+ * program must not reach that file. */
+static void handle_gathered(uint8_t *buf) {
+    static struct { const uint8_t *path; uint32_t len; int16_t status; } lost[16];
+    static int16_t status[GATHERED_MOST];
+    uint32_t pay_len = rd_u32(buf + 20), folder_len = rd_u32(buf + 24), count = rd_u32(buf + 16);
+    uint32_t base = rd_u32(buf + 28);
+    uint8_t *pay = buf + VFS_HEADER_BYTES, *part = pay + folder_len, *end = pay + pay_len;
+    unsigned lost_count = 0;
+    struct place folder;
+    struct statvfs volume = {0};
+
+    if (folder_len > pay_len || count > GATHERED_MOST) {
+        write_reply_hdr(buf, OP_GATHERED, -EINVAL, 0, 0, 0, 0, 0);
+        return;
+    }
+    int found = find_place(pay, folder_len, base, &folder);
+    if (found == 0) {
+        int fd = open_place(&folder, O_PATH | O_DIRECTORY, 0);
+        if (fd < 0 || fstatvfs(fd, &volume) != 0) found = errno_to_status(errno);
+        if (fd >= 0) close(fd);
+        leave_place(&folder);
+    }
+    if (found != 0) {
+        write_reply_hdr(buf, OP_GATHERED, (int16_t)found, 0, 0, 0, 0, 0);
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t left = (uint32_t)(end - part);
+        uint32_t len = left < VFS_HEADER_BYTES ? UINT32_MAX : rd_u32(part + 20);
+        if (len > left - VFS_HEADER_BYTES || len == UINT32_MAX) {
+            /* The desktop builds the list, so this is a fault. The rest of the list has no beginning. */
+            for (; i < count; i++) status[i] = -EINVAL;
+            break;
+        }
+        uint8_t *next = part + VFS_HEADER_BYTES + len;
+        uint16_t op = rd_u16(part + 4);
+        const uint8_t *path = part + VFS_HEADER_BYTES;
+        uint32_t path_len = op == OP_WRITE ? rd_u32(part + 24) : len;
+        int16_t end_status = 0;
+        for (unsigned n = 0; n < lost_count; n++)
+            if (lost[n].len == path_len && memcmp(lost[n].path, path, path_len) == 0) end_status = lost[n].status;
+        if (op != OP_WRITE && op != OP_CREATE && op != OP_MKDIR && op != OP_UNLINK) {
+            end_status = -EINVAL;
+        } else if (end_status == 0 && lost_count < sizeof(lost) / sizeof(lost[0])) {
+            (void)handle_rpc(part);
+            end_status = (int16_t)rd_u16(part + 6);
+            if (op == OP_CREATE && end_status < 0) {
+                lost[lost_count].path = path;
+                lost[lost_count].len = path_len;
+                lost[lost_count++].status = end_status;
+            }
+        } else if (end_status == 0) {
+            end_status = -EIO;
+        }
+        status[i] = end_status;
+        part = next;
+    }
+    for (uint32_t i = 0; i < count; i++) wr_i16(pay + 2 * i, status[i]);
+    write_reply_hdr(buf, OP_GATHERED, 0, (uint64_t)volume.f_bavail * (volume.f_frsize ? volume.f_frsize : volume.f_bsize), 0,
+                    2 * count, 0, 0);
+}
+
 static int handle_rpc(uint8_t *buf) {
     uint16_t op = rd_u16(buf + 4);
     uint32_t arg1 = rd_u32(buf + 16);
@@ -1101,6 +1172,9 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, (int16_t)(status < 0 ? status : 0), 0, 0, size, 0, 0);
         return 0;
     }
+    case OP_GATHERED:
+        handle_gathered(buf);
+        return 0;
     case OP_SYNC_UNMOUNT: {
         int error = sync_and_unmount_all((char *)pay, 1024);
         uint32_t names = error ? (uint32_t)strlen((char *)pay) : 0;

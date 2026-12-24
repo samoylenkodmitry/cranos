@@ -759,6 +759,12 @@ pub fn service_volumes() -> Vec<(String, FsKind)> {
     volumes.into_iter().filter(|(_, owner)| mounted(*owner)).map(|(desc, _)| (desc.vol_name, desc.fs_kind)).collect()
 }
 
+/// A file has one path on this volume. FAT finds a file under other spellings too.
+pub fn has_exact_names(vol_name: &str) -> bool {
+    let exact = |fs| matches!(fs, FsKind::Ext4 | FsKind::Btrfs | FsKind::Xfs | FsKind::F2fs);
+    LEASES.lock().snapshot().iter().any(|(disk, _)| disk.vol_name == vol_name && exact(disk.fs_kind))
+}
+
 /// The number that the format of this volume gave to it, or nothing. It stays when the disks change
 /// their order.
 pub fn volume_id(vol_name: &str) -> Vec<u8> {
@@ -1087,6 +1093,7 @@ pub fn submit_while(
             core::hint::spin_loop();
         },
     };
+    crate::gathered::sent(request.status as u16, op, request.aux0, &request.payload);
     let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
     // An eject on the desktop core closes the volume first and sends its request after that. This looks
     // at the volume again under the lock of the broker, so no request of a guest comes behind the eject.

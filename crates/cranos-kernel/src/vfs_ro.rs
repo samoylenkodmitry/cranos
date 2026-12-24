@@ -16,20 +16,21 @@
 use alloc::{format, string::String, vec::Vec};
 
 use cranos_runtime::disk_space::is_full;
+use cranos_runtime::gathered;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::unsaved_files::{Time, Unsaved, time};
 use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
-    MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ, OP_RENAME,
-    OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE, OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
+    MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_GATHERED, OP_MKDIR, OP_READ, OP_RENAME,
+    OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE, OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EBUSY, STATUS_EIO, STATUS_EOPNOTSUPP,
     STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EEXIST, STATUS_EROFS, STATUS_EXDEV,
     STATUS_OK, ScopedAccess, ScopedVfsTarget,
-    ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
+    ServicePath, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsReplyHeader, VfsStatFs, encode_reply_header_v2, pack_readdir_page, parse_host_path,
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
 };
 
-use crate::storage_bridge::{Direct, active_service_vol, comes_back, direct_read, lost_changes};
+use crate::storage_bridge::{self, Direct, active_service_vol, comes_back, direct_read, lost_changes};
 use crate::sync::SpinMutex;
 use crate::unsaved_files::Touch;
 use cranos_runtime::storage_rpc::{RpcTicket, STATUS_NOT_SENT, VfsMessage};
@@ -59,6 +60,8 @@ struct SessionLease {
     id: Binding,
     full_ro: bool,
     allow_grants: bool,
+    /// The bridge may collect changes, see [`cranos_runtime::gathered`].
+    collects: bool,
     dir_home: Option<HostVfsTarget>,
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
@@ -147,6 +150,7 @@ impl Lease {
         id: Binding,
         full_ro: bool,
         allow_grants: bool,
+        collects: bool,
         dir_home: Option<HostVfsTarget>,
         mounts: Vec<ContainerMount>,
         initial_grant: Option<PendingGrant>,
@@ -190,6 +194,7 @@ impl Lease {
             id,
             full_ro,
             allow_grants,
+            collects,
             dir_home,
             mounts,
             grants,
@@ -212,6 +217,7 @@ impl Drop for Lease {
             drop(guard);
             session.documents.into_iter().for_each(OpenDocument::forget);
         }
+        crate::gathered::close(self.0);
     }
 }
 
@@ -361,6 +367,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
 struct SessionSnapshot {
     full_ro: bool,
     allow_grants: bool,
+    collects: bool,
     dir_home: Option<HostVfsTarget>,
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
@@ -403,6 +410,7 @@ fn snapshot_session(id: Binding) -> Option<SessionSnapshot> {
     Some(SessionSnapshot {
         full_ro: sess.full_ro,
         allow_grants: sess.allow_grants,
+        collects: sess.collects,
         dir_home: sess.dir_home.clone(),
         mounts: sess.mounts.clone(),
         grants: sess.grants.clone(),
@@ -454,6 +462,8 @@ enum StorageReplyKind {
     Raw,
     /// A change of the content or of the name of a file. The answer has the time.
     Changed,
+    /// A list of changes. The answer also has the changes that others made in this folder.
+    Gathered,
     Stat { writable: bool },
     Read,
 }
@@ -468,6 +478,8 @@ pub struct PendingStorageReply {
     after: Option<AfterStep>,
     /// The file of a save to the drive.
     save: Option<String>,
+    /// The folder of a list of changes.
+    folder: String,
 }
 
 /// A request that changes a file of a document. The names in its folder change only after the volume did
@@ -530,7 +542,9 @@ impl PendingStorageReply {
             after.run(self.op, &res);
         }
         let status = res.as_ref().map_or_else(|&status| status, |reply| reply.status);
-        if is_full(status) {
+        let in_list = matches!(self.kind, StorageReplyKind::Gathered)
+            && res.as_ref().is_ok_and(|reply| gathered::statuses(&reply.payload).any(is_full));
+        if is_full(status) || in_list {
             crate::disk_space::failed(self.guest, &self.vol);
         }
         if status == STATUS_OK && let Some(path) = self.save.take() {
@@ -543,6 +557,10 @@ impl PendingStorageReply {
                 VfsReply { payload: self.sent.to_le_bytes().to_vec(), ..VfsReply::from_raw(self.op, res) }
             }
             StorageReplyKind::Changed => VfsReply { aux1: self.sent, ..VfsReply::from_raw(self.op, res) },
+            StorageReplyKind::Gathered => {
+                let others = crate::gathered::others(self.guest, &self.folder);
+                VfsReply { arg1: others, aux1: self.sent, ..VfsReply::from_raw(self.op, res) }
+            }
             StorageReplyKind::Stat { writable } => match res {
                 Ok(r) if r.status == STATUS_OK => {
                     let mut flags = r.arg1 & !FLAG_WRITABLE;
@@ -595,7 +613,9 @@ pub struct StorageVfsForward {
     payload: Vec<u8>,
     kind: StorageReplyKind,
     after: Option<AfterStep>,
-    touch: Option<Touch>,
+    touch: Vec<Touch>,
+    /// The folder of a list of changes.
+    folder: String,
 }
 
 impl StorageVfsForward {
@@ -627,12 +647,12 @@ impl StorageVfsForward {
         if result.is_err() && comes_back(&self.vol) {
             result = Err(STATUS_NOT_SENT);
         }
-        if let (Ok(_), Some(touch)) = (&result, &self.touch) {
-            crate::unsaved_files::sent(id, &self.vol, touch);
+        if result.is_ok() {
+            self.touch.iter().for_each(|touch| crate::unsaved_files::sent(id, &self.vol, touch));
         }
-        let save = if let Some(Touch::Saved(path)) = self.touch { Some(path) } else { None };
-        let mut reply =
-            PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol: self.vol, sent, after: self.after, save };
+        let save = self.touch.into_iter().find_map(|touch| if let Touch::Saved(path) = touch { Some(path) } else { None });
+        let (vol, after, folder) = (self.vol, self.after, self.folder);
+        let mut reply = PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol, sent, after, save, folder };
         Some(match result {
             Ok(ticket) => Ok((ticket, reply)),
             Err(status) => {
@@ -650,6 +670,17 @@ impl StorageVfsForward {
             Err(STATUS_NOT_SENT) => VfsReply::error(op, STATUS_EIO),
             Err(status) => VfsReply::error(op, status),
         }
+    }
+
+    /// Another guest can still have changes for this path. The first bytes of the payload are the path.
+    fn waits_for_others(&self, id: Binding) -> bool {
+        let len = if self.has_data() { self.aux0 as usize } else { self.payload.len() };
+        core::str::from_utf8(&self.payload[..len]).is_ok_and(|path| crate::gathered::is_taken(id, path))
+    }
+
+    /// The payload has more than one path, and `aux0` has the length of the first.
+    const fn has_data(&self) -> bool {
+        matches!(self.op, OP_WRITE | OP_SYMLINK | OP_FALLOCATE | OP_RENAME | OP_REPLACE | OP_GATHERED)
     }
 
     /// Returns the `VFS2` opcode carried by this forward request.
@@ -713,6 +744,7 @@ impl LocalRequest {
 pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let (op, unsaved) = (req.opcode(), req.unsaved());
     match prepare_request(id, req, max_payload) {
+        VfsRpcDispatch::StorageService(forward) if forward.waits_for_others(id) => VfsRpcDispatch::Later { op },
         VfsRpcDispatch::StorageService(forward) => wait_or_refuse(op, &forward.vol, unsaved)
             .unwrap_or(VfsRpcDispatch::StorageService(forward)),
         dispatch => dispatch,
@@ -755,6 +787,10 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
         ) {
             Ok((old, new)) => VfsRpcDispatch::StorageService(two_paths(OP_RENAME, old, new, flags)),
             Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_RENAME, st)),
+        },
+        Vfs2Request::Gathered { path, requests } => match prepare_list(id, &snap, &path, requests, max_pay) {
+            Ok(forward) => VfsRpcDispatch::StorageService(forward),
+            Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_GATHERED, st)),
         },
         req if req.is_mutating() => match writable_place(&snap, one_path(&req), op) {
             Ok(place) => VfsRpcDispatch::StorageService(one_file(place, req, true, max_pay)),
@@ -848,6 +884,7 @@ fn one_path(req: &Vfs2Request) -> &str {
         | Vfs2Request::Fsync { path, .. }
         | Vfs2Request::Utimens { path, .. }
         | Vfs2Request::Fallocate { path, .. }
+        | Vfs2Request::Gathered { path, .. }
         | Vfs2Request::Symlink { link_path: path, .. }
         | Vfs2Request::Rename { old_path: path, .. } => path,
     }
@@ -899,10 +936,75 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
         | Vfs2Request::Rmdir { .. }
         | Vfs2Request::Fsync { .. }
         | Vfs2Request::StatFs { .. }
+        | Vfs2Request::Gathered { .. }
         | Vfs2Request::Rename { .. } => (0, 0, 0),
     };
     let (vol, aux1) = (place.vol, place.base);
-    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1, payload, kind, after: None, touch }
+    let touch = touch.into_iter().collect();
+    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1, payload, kind, after: None, touch, folder: String::new() }
+}
+
+/// Builds one request from the changes that a bridge collected. After [`STATUS_EBUSY`] the bridge sends them
+/// one by one and asks again later. After [`STATUS_EOPNOTSUPP`] it does not collect in this folder.
+fn prepare_list(
+    guest: Binding,
+    snap: &SessionSnapshot,
+    folder: &str,
+    requests: Vec<Vfs2Request>,
+    max_pay: usize,
+) -> Result<StorageVfsForward, i16> {
+    let folder = snap.access(folder)?.writable_path()?;
+    if !snap.collects || !storage_bridge::has_exact_names(&folder.vol) {
+        return Err(STATUS_EOPNOTSUPP);
+    }
+    let others = |p: GuestPath| {
+        p.id != guest && p.writable && p.vol == folder.vol && gathered::overlap(&format!("/{}{}", p.vol, p.path), &folder.path)
+    };
+    if paths_of(&GRANTS.lock()).any(others) {
+        return Err(STATUS_EBUSY);
+    }
+    let mut payload = folder.path.clone().into_bytes();
+    let (aux0, count) = (payload.len() as u32, requests.len() as u32);
+    let mut touch = Vec::new();
+    for request in requests {
+        let place = writable_place(snap, one_path(&request), request.opcode())?;
+        let inside = place.vol == folder.vol && place.base as usize == folder.path.len();
+        if !inside || lost_changes(&folder.vol, request.unsaved()) {
+            return Err(STATUS_EBUSY);
+        }
+        let one = one_file(place, request, true, max_pay);
+        payload.extend_from_slice(&encode_reply_header_v2(VfsReplyHeader {
+            magic: VFS2_MAGIC,
+            op: one.op,
+            status: cranos_runtime::home_mark::origin(guest) as i16,
+            arg0: one.arg0,
+            arg1: one.arg1,
+            payload_len: one.payload.len(),
+            aux0: one.aux0,
+            aux1: one.aux1,
+        }));
+        payload.extend_from_slice(&one.payload);
+        touch.extend(one.touch);
+    }
+    // The paths of the service are longer than the paths of the guest.
+    if payload.len() > MAX_VFS_BULK_PAYLOAD_BYTES {
+        return Err(STATUS_EBUSY);
+    }
+    crate::gathered::renew(guest, &folder.path);
+    Ok(StorageVfsForward {
+        vol: folder.vol,
+        require_rw: true,
+        op: OP_GATHERED,
+        arg0: 0,
+        arg1: count,
+        aux0,
+        aux1: folder.base,
+        payload,
+        kind: StorageReplyKind::Gathered,
+        after: None,
+        touch,
+        folder: folder.path,
+    })
 }
 
 /// Builds a request for two files on one volume.
@@ -921,7 +1023,8 @@ fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageV
         payload,
         kind: StorageReplyKind::Changed,
         after: None,
-        touch: Some(Touch::Moved { from: old.path, to: new.path }),
+        touch: alloc::vec![Touch::Moved { from: old.path, to: new.path }],
+        folder: String::new(),
     }
 }
 
@@ -1027,10 +1130,10 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
     };
     // The person knows only the document. A replace returns after the disk has everything.
     let shown = format!("{}/{document}", open.folder);
-    forward.touch = match forward.touch {
-        Some(Touch::Changed(_)) => Some(Touch::Changed(shown)),
-        Some(Touch::Moved { .. } | Touch::Saved(_)) => Some(Touch::Saved(shown)),
-        _ => None,
+    forward.touch = match forward.touch.pop() {
+        Some(Touch::Changed(_)) => alloc::vec![Touch::Changed(shown)],
+        Some(Touch::Moved { .. } | Touch::Saved(_)) => alloc::vec![Touch::Saved(shown)],
+        _ => Vec::new(),
     };
     if plan.change != Change::None || req.is_mutating() {
         open.rules.began();

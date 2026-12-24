@@ -5593,6 +5593,7 @@ pub async fn run_installed_with_handoff(
             id,
             target.vfs_ro,
             target.allow_grants,
+            target.collects,
             dir_home_target,
             target.mounts.clone(),
             initial_grant,

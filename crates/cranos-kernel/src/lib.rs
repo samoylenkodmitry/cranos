@@ -50,6 +50,7 @@ mod file_claim;
 mod file_ops;
 mod files_ui;
 mod forensics;
+mod gathered;
 mod gdt;
 mod gpu_bridge;
 mod guest_clock;

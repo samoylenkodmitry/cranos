@@ -816,6 +816,58 @@ static void test_claims(void) {
     printf("PASS a file of the desktop keeps its blocks\n");
 }
 
+static size_t add(uint8_t *list, uint16_t op, const char *path, const char *data, uint32_t mode, uint32_t flags) {
+    size_t plen = strlen(path), len = data ? strlen(data) : 0;
+    memset(list, 0, VFS_HEADER_BYTES);
+    wr_u32(list, VFS2_MAGIC);
+    wr_u16(list + 4, op);
+    wr_u16(list + 6, 7);
+    wr_u32(list + 16, mode);
+    wr_u32(list + 20, (uint32_t)(plen + len));
+    wr_u32(list + 24, op == OP_WRITE ? (uint32_t)plen : flags);
+    wr_u32(list + 28, BASE);
+    memcpy(list + VFS_HEADER_BYTES, path, plen);
+    memcpy(list + VFS_HEADER_BYTES + plen, data ? data : "", len);
+    return VFS_HEADER_BYTES + plen + len;
+}
+
+static int16_t status_of(int i) { return (int16_t)rd_u16(buf + VFS_HEADER_BYTES + 2 * i); }
+
+/* The changes that the bridge of a guest collected. */
+static void test_gathered(void) {
+    static uint8_t list[8192];
+    size_t len = add(list, OP_MKDIR, HOME "/g1", NULL, 0700, 0);
+    len += add(list + len, OP_CREATE, HOME "/g1/new", NULL, 0600, O_EXCL);
+    len += add(list + len, OP_WRITE, HOME "/g1/new", "text", 0, 0);
+    len += add(list + len, OP_CREATE, HOME "/g1/old", NULL, 0600, 0);
+    len += add(list + len, OP_UNLINK, HOME "/g1/old", NULL, 0, 0);
+    assert(send(OP_GATHERED, BASE, HOME, list, len, 5) == 0 && rd_u32(buf + 20) == 10 && rd_u64(buf + 8) > 0);
+    for (int i = 0; i < 5; i++) assert(status_of(i) == 0);
+    assert(holds("parts" HOME "/g1/new", "text") && mode_of("parts" HOME "/g1/new") == 0600);
+    assert(access("parts" HOME "/g1/old", F_OK) != 0);
+
+    /* Someone else made this file. The program thinks that it is new, so its text must not get there. */
+    put("parts" HOME "/g1/theirs", "theirs");
+    len = add(list, OP_CREATE, HOME "/g1/theirs", NULL, 0600, O_EXCL);
+    len += add(list + len, OP_WRITE, HOME "/g1/theirs", "MINE", 0, 0);
+    len += add(list + len, OP_UNLINK, HOME "/g1/theirs", NULL, 0, 0);
+    len += add(list + len, OP_WRITE, HOME "/g1/new", "TEXT", 0, 0);
+    assert(send(OP_GATHERED, BASE, HOME, list, len, 4) == 0);
+    assert(status_of(0) == -EEXIST && status_of(1) == -EEXIST && status_of(2) == -EEXIST && status_of(3) == 0);
+    assert(holds("parts" HOME "/g1/theirs", "theirs") && holds("parts" HOME "/g1/new", "TEXT"));
+
+    /* A question for the free space, and lists that no desktop sends. */
+    assert(send(OP_GATHERED, BASE, HOME, "", 0, 0) == 0 && rd_u32(buf + 20) == 0 && rd_u64(buf + 8) > 0);
+    assert(send(OP_GATHERED, BASE, HOME "/none", "", 0, 0) == -ENOENT);
+    len = add(list, OP_RENAME, HOME "/g1/new", NULL, 0, 4);
+    len += add(list + len, OP_UNLINK, HOME "/g1/new", NULL, 0, 0);
+    assert(send(OP_GATHERED, BASE, HOME, list, len - 1, 2) == 0 && status_of(0) == -EINVAL && status_of(1) == -EINVAL);
+    assert(send(OP_GATHERED, BASE, HOME, list, 20, 3) == 0 && status_of(0) == -EINVAL && status_of(2) == -EINVAL);
+    assert(send(OP_GATHERED, BASE, HOME, list, len, GATHERED_MOST + 1) == -EINVAL);
+    assert(holds("parts" HOME "/g1/new", "TEXT"));
+    assert(unlink("parts" HOME "/g1/theirs") == 0 && unlink("parts" HOME "/g1/new") == 0 && rmdir("parts" HOME "/g1") == 0);
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -825,6 +877,7 @@ int main(void) {
     put("parts/vol0/private/key", "secret");
 
     test_replace();
+    test_gathered();
 
     /* Ordinary work in the folder. */
     assert(guest(OP_MKDIR, HOME "/a") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);

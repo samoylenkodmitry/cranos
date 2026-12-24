@@ -1,7 +1,7 @@
 /*
  * Checks files that lose their name while a program has them open or mapped. The host side of
  * vfs_ro.c is a folder with real files, so a wrong order of the steps loses real content. It also checks
- * the open files after a crash of the storage service.
+ * the open files after a crash of the storage service, and the changes that the bridge collects.
  */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -18,6 +18,9 @@
 #define CRANOS_VFS_RO_TEST_LIB 1
 static uint64_t host_call(unsigned char *page, size_t len);
 #define CRANOS_VFS_RO_CALL host_call
+static int64_t g_ms = 1;
+static int64_t clock_ms(void) { return g_ms; }
+#define CRANOS_GATHER_NOW clock_ms
 #include "vfs_ro.c"
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -104,8 +107,58 @@ static size_t list(const char *path, unsigned char *out) {
     return n < 0 ? SIZE_MAX : len;
 }
 
+/* The answer to a list of changes, the changes of others, and the error of each write in a list. */
+static int g_list = -EOPNOTSUPP, g_write_error, g_lists;
+static uint32_t g_others;
+static uint64_t g_free = 1ULL << 30;
+
+static void host_list(unsigned char *page, size_t len) {
+    static unsigned char one[VFS_BULK_BUF_BYTES];
+    uint32_t pay = get_le32(page + 20), folder = get_le32(page + 24), count = get_le32(page + 16);
+    unsigned char *part = page + VFS_HEADER_BYTES + folder, *end = page + VFS_HEADER_BYTES + pay;
+    int status[GATHER_MOST];
+    char lost[VFS_MAX_PATH + 1] = "";
+    assert(VFS_HEADER_BYTES + pay <= len && pay >= folder && count <= GATHER_MOST);
+    put_le32(page + 20, 0);
+    put_le16(page + 6, (uint16_t)g_list);
+    if (g_list == 0) {
+        ++g_lists;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t bytes = VFS_HEADER_BYTES + get_le32(part + 20);
+            uint16_t op = get_le16(part + 4);
+            char path[VFS_MAX_PATH + 1] = "";
+            assert(part + bytes <= end);
+            memcpy(path, part + VFS_HEADER_BYTES, op == VFS_OP_WRITE ? get_le32(part + 24) : bytes - VFS_HEADER_BYTES);
+            memcpy(one, part, bytes);
+            if (strcmp(path, lost) == 0) {
+                status[i] = -EEXIST;
+            } else if (op == VFS_OP_WRITE && g_write_error != 0) {
+                status[i] = g_write_error;
+            } else {
+                int calls = g_calls;
+                (void)host_call(one, sizeof(one));
+                g_calls = calls;
+                status[i] = (int16_t)get_le16(one + 6);
+                if (status[i] < 0 && op == VFS_OP_CREATE) strcpy(lost, path);
+            }
+            part += bytes;
+        }
+        assert(part == end);
+        for (uint32_t i = 0; i < count; ++i) put_le16(page + VFS_HEADER_BYTES + 2u * i, (uint16_t)status[i]);
+        put_le32(page + 20, 2u * count);
+    }
+    put_le64(page + 8, g_free);
+    put_le32(page + 16, g_others);
+    put_le32(page + 28, g_now);
+}
+
 static uint64_t host_call(unsigned char *page, size_t len) {
     uint16_t op = get_le16(page + 4);
+    if (op == GATHER_OP) {
+        ++g_calls;
+        host_list(page, len);
+        return 0;
+    }
     uint64_t arg0 = get_le64(page + 8);
     uint32_t arg1 = get_le32(page + 16), pay = get_le32(page + 20), aux0 = get_le32(page + 24);
     int more = op == VFS_OP_WRITE || op == VFS_OP_RENAME;
@@ -148,7 +201,7 @@ static uint64_t host_call(unsigned char *page, size_t len) {
     } else if (op == VFS_OP_STAT) {
         rc = lstat(on_disk(path), &st);
     } else {
-        int fd = open(on_disk(path), O_RDWR | (op == VFS_OP_CREATE ? O_CREAT | (int)(aux0 & O_TRUNC) : 0), 0644);
+        int fd = open(on_disk(path), O_RDWR | (op == VFS_OP_CREATE ? O_CREAT | (int)(aux0 & (O_TRUNC | O_EXCL)) : 0), 0644);
         rc = fd < 0 ? -1 : 0;
         if (fd >= 0 && op == VFS_OP_WRITE) {
             rc = pwrite(fd, data + path_len, rest, (off_t)arg0);
@@ -215,12 +268,12 @@ static void open_node(uint64_t node) {
     assert(ask(FUSE_OPEN, node, &op, sizeof(op), NULL, 0) == 0);
 }
 
-static uint64_t create(uint64_t folder, const char *name, const char *text) {
+static uint64_t create_with(uint64_t folder, const char *name, const char *text, uint32_t flags) {
     struct fuse_create_in cr;
     struct fuse_entry_out entry;
     struct fuse_write_in wr;
     memset(&cr, 0, sizeof(cr));
-    cr.flags = O_RDWR | O_CREAT | O_TRUNC;
+    cr.flags = O_RDWR | O_CREAT | O_TRUNC | flags;
     cr.mode = S_IFREG | 0600;
     assert(ask(FUSE_CREATE, folder, &cr, sizeof(cr), name, strlen(name) + 1u) == 0);
     memcpy(&entry, g_answer, sizeof(entry));
@@ -228,6 +281,10 @@ static uint64_t create(uint64_t folder, const char *name, const char *text) {
     wr.size = (uint32_t)strlen(text);
     assert(ask(FUSE_WRITE, entry.nodeid, &wr, sizeof(wr), text, wr.size) == 0);
     return entry.nodeid;
+}
+
+static uint64_t create(uint64_t folder, const char *name, const char *text) {
+    return create_with(folder, name, text, 0);
 }
 
 static int write_node(uint64_t node, const char *text) {
@@ -501,6 +558,141 @@ static void mounted_folder_keeps_its_own_files(void) {
     assert(count("/mounts/docs/" VFS_KEPT_DIR) == before);
 }
 
+/* The program changes a home that only it uses. Returns the folder "/home/work" with known names. */
+static uint64_t start_to_collect(void) {
+    g_list = 0;
+    gather_start(&g_st);
+    uint64_t work = folder(g_home, "work");
+    assert(look(work, "a") == 0 && look(work, "b") == 0 && count("/home/work") == 0);
+    return work;
+}
+
+static void stop_to_collect(void) {
+    gather_send();
+    char command[96];
+    snprintf(command, sizeof(command), "rm -rf '%s'", on_disk("/home/work"));
+    assert(system(command) == 0);
+    inode_remove_path(&g_st, "/home/work");
+    g_list = -EOPNOTSUPP;
+}
+
+static void small_changes_leave_together(void) {
+    uint64_t work = start_to_collect(), node;
+    char name[32], path[64];
+    int calls = g_calls;
+    for (int i = 0; i < 80; ++i) {
+        snprintf(name, sizeof(name), "file-%d", i);
+        assert(look(work, name) == 0);
+        node = create_with(work, name, name, O_EXCL);
+        assert(write_node(node, name) == 0);
+        release(node);
+        forget(node, 1);
+    }
+    uint64_t deep = folder(work, "new");
+    node = create(deep, "inside", "one");
+    assert(g_calls == calls && count("/home/work") == 0);
+    /* The program itself sees each change at once. */
+    assert(attr_of(node).size == 3 && count("/home/work") == 81 && strcmp(read_node(node), "one") == 0);
+    assert(g_calls - calls <= 3 && g_lists == 2);
+    for (int i = 0; i < 80; ++i) {
+        snprintf(path, sizeof(path), "/home/work/file-%d", i);
+        assert(strcmp(text_of(path), path + 11) == 0);
+    }
+    /* One name, three changes in their order. */
+    assert(look(work, "file-7") != 0);
+    calls = g_calls;
+    assert(remove_name(FUSE_UNLINK, work, "file-7") == 0 && look(work, "file-7") == 0);
+    node = create(work, "file-7", "second");
+    release(node);
+    assert(remove_name(FUSE_UNLINK, work, "file-8") == 0);
+    assert(g_calls == calls && strcmp(text_of("/home/work/file-7"), "file-7") == 0);
+    assert(listed(work, "file-7") && !listed(work, "file-8"));
+    assert(strcmp(text_of("/home/work/file-7"), "second") == 0);
+    /* Pieces that follow each other become one request. */
+    node = create(work, "long", "");
+    for (uint32_t i = 0; i < 3000; ++i) {
+        struct fuse_write_in wr = {.offset = 4u * i, .size = 4};
+        assert(ask(FUSE_WRITE, node, &wr, sizeof(wr), "abcd", 4) == 0);
+    }
+    assert(g_gather.count == 2);
+    g_ms += GATHER_RIGHT_MS + 1;
+    assert(save(node) == 0 && strcmp(text_of("/home/work/long"), "no file") != 0);
+    struct stat st;
+    assert(stat(on_disk("/home/work/long"), &st) == 0 && st.st_size == 12000);
+    release(node);
+    stop_to_collect();
+}
+
+static void a_save_has_all_earlier_changes(void) {
+    uint64_t work = start_to_collect();
+    uint64_t journal = create(work, "journal", "old text"), base = create(work, "base", "new text");
+    assert(count("/home/work") == 0 && save(journal) == 0);
+    assert(strcmp(text_of("/home/work/journal"), "old text") == 0 && strcmp(text_of("/home/work/base"), "new text") == 0);
+    /* A crash after the answer of the list, before the save. */
+    assert(write_node(base, "NEW") == 0);
+    gather_send();
+    g_crash = g_now++;
+    ++g_now;
+    assert(save(base) == -EIO);
+    g_now += VFS_WRITTEN_AFTER;
+    release(journal);
+    release(base);
+    stop_to_collect();
+}
+
+static void others_in_the_folder_stay_safe(void) {
+    uint64_t work = start_to_collect();
+    /* Files puts a file there. The program can miss it for a moment. */
+    put("/home/work/mine", "mine");
+    ++g_others;
+    uint64_t node = create_with(work, "mine", "yours", O_EXCL);
+    assert(write_node(node, "yours") == 0 && save(node) == -EEXIST && write_node(node, "x") == -EEXIST);
+    assert(strcmp(text_of("/home/work/mine"), "mine") == 0);
+    assert(remove_name(FUSE_UNLINK, work, "mine") == 0 && strcmp(text_of("/home/work/mine"), "mine") == 0);
+    release(node);
+    forget(node, 1);
+    /* Now each change goes alone, and the program sees each name. */
+    assert(look(work, "mine") != 0);
+    int lists = g_lists;
+    release(create(work, "direct", "direct"));
+    assert(strcmp(text_of("/home/work/direct"), "direct") == 0 && g_lists == lists);
+    g_ms += GATHER_PAUSE_MS;
+    assert(look(work, "c") == 0 && look(work, "d") == 0);
+    release(create(work, "later", "later"));
+    assert(strcmp(text_of("/home/work/later"), "no file") == 0);
+    /* Another guest can write there now. The desktop takes no list. */
+    g_list = -EBUSY;
+    gather_send();
+    assert(strcmp(text_of("/home/work/later"), "later") == 0);
+    release(create(work, "alone", "alone"));
+    assert(strcmp(text_of("/home/work/alone"), "alone") == 0);
+    stop_to_collect();
+}
+
+static void the_program_hears_of_a_late_error(void) {
+    uint64_t work = start_to_collect(), node = create(work, "page", "text");
+    g_write_error = -ENOSPC;
+    assert(save(node) == -ENOSPC && save(node) == 0);
+    assert(write_node(node, "text") == 0);
+    gather_send();
+    assert(write_node(node, "more") == -ENOSPC);
+    g_write_error = 0;
+    g_list = -EIO;
+    assert(write_node(node, "text") == 0);
+    gather_send();
+    assert(save(node) == -EIO);
+    release(node);
+    /* With little free space the program must hear of it at once. */
+    g_list = 0;
+    g_free = 1u << 20;
+    g_ms += GATHER_PAUSE_MS;
+    node = create(work, "last", "last");
+    assert(strcmp(text_of("/home/work/last"), "last") == 0);
+    release(node);
+    g_free = 1ULL << 30;
+    stop_to_collect();
+}
+
 int main(void) {
     assert(mkdtemp(g_disk) != NULL);
     assert(mkdir(on_disk("/home"), 0755) == 0 && mkdir(on_disk("/mounts"), 0755) == 0);
@@ -517,6 +709,10 @@ int main(void) {
     a_crash_puts_no_change_into_another_file();
     next_start_cleans_the_home_but_not_a_shared_folder();
     mounted_folder_keeps_its_own_files();
+    small_changes_leave_together();
+    a_save_has_all_earlier_changes();
+    others_in_the_folder_stay_safe();
+    the_program_hears_of_a_late_error();
     assert(count("/home") == 0);
     vfs_state_free(&g_st);
     char command[64];

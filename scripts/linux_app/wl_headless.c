@@ -260,6 +260,7 @@ struct surface_state {
 
     struct wl_resource *viewport;
     struct wl_resource *fractional;
+    int entered; // The program knows the screen of this surface.
     int32_t pending_vp_w;
     int32_t pending_vp_h;
     int32_t vp_w;
@@ -1629,6 +1630,13 @@ static int wm_v2_ensure_mapped(struct surface_state *s) {
     }
     s->host_token = tok;
     s->v2_mapped = 1;
+    // Some programs take the scale only from the screen that their window entered.
+    struct seat_resource *out;
+    wl_list_for_each(out, &srv->outputs, link) {
+        if (!s->entered && wl_resource_get_client(out->res) == wl_resource_get_client(s->resource))
+            wl_surface_send_enter(s->resource, out->res);
+    }
+    s->entered = 1;
     s->request = s->acked = s->queued_answer = s->answered = 0;
     if (srv->transfer.surface == s)
         srv->transfer.answer = 0;
@@ -1678,22 +1686,30 @@ static int32_t to_pixels(int32_t points, int32_t scale) {
     return (int32_t)(twice < 0 && twice % (2 * SCALE_ONE) ? whole - 1 : whole);
 }
 
-/* Mixes four pixels. `fx` and `fy` say from 0 to 256 how much of the right and the lower ones counts. */
-static uint32_t mix_pixels(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t fx, uint32_t fy) {
-    uint32_t out = 0;
-    for (int bit = 0; bit < 32; bit += 8) {
-        uint32_t top = (a >> bit & 0xff) * (256 - fx) + (b >> bit & 0xff) * fx;
-        uint32_t low = (c >> bit & 0xff) * (256 - fx) + (d >> bit & 0xff) * fx;
-        out |= ((top * (256 - fy) + low * fy + 32768) >> 16) << bit;
-    }
-    return out;
+/* Mixes two pixels. `part` says from 0 to 256 how much of the second one counts. */
+static inline uint32_t mix_pixels(uint32_t a, uint32_t b, uint32_t part) {
+    const uint32_t odd = 0x00ff00ffU, half = 0x00800080U;
+    uint32_t low = (a & odd) * (256 - part) + (b & odd) * part + half;
+    uint32_t high = (a >> 8 & odd) * (256 - part) + (b >> 8 & odd) * part + half;
+    return (low >> 8 & odd) | (high & ~odd);
 }
 
-/* The place in the source below the middle of a target pixel, times 256. */
-static int32_t source_place(int32_t at, int32_t from, int32_t to) {
-    int64_t place = ((int64_t)at * 2 + 1) * from * 128 / to - 128;
-    int64_t last = (int64_t)(from - 1) * 256;
-    return (int32_t)(place < 0 ? 0 : place > last ? last : place);
+/* The way through the pixels of a picture that gets another size. The places count 1/65536 pixels. */
+struct way {
+    int64_t at, step, last;
+};
+
+static struct way way_through(int32_t from, int32_t to, int32_t first) {
+    struct way way = {.step = ((int64_t)from << 16) / to, .last = (int64_t)(from - 1) << 16};
+    way.at = way.step / 2 - (1 << 15) + way.step * first;
+    return way;
+}
+
+static inline int32_t next_place(struct way *way, uint32_t *part) {
+    int64_t at = way->at < 0 ? 0 : way->at > way->last ? way->last : way->at;
+    way->at += way->step;
+    *part = (uint32_t)(at >> 8 & 0xff);
+    return (int32_t)(at >> 16);
 }
 
 static void wm_v2_blit_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
@@ -1711,6 +1727,11 @@ static void wm_v2_blit_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
     oy = to_pixels(oy, scale);
     dw -= ox;
     dh -= oy;
+    // The program rounds the size of its picture. The place on the screen can move it by one pixel.
+    if (scale != SCALE_ONE && abs(dw - s->buf_w) <= 1 && abs(dh - s->buf_h) <= 1) {
+        dw = s->buf_w;
+        dh = s->buf_h;
+    }
     int32_t x0 = ox < 0 ? 0 : ox;
     int32_t y0 = oy < 0 ? 0 : oy;
     int32_t x1 = (int64_t)ox + dw > dst_w ? dst_w : ox + dw;
@@ -1737,21 +1758,25 @@ static void wm_v2_blit_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
         }
         return;
     }
+    struct way down = way_through(s->buf_h, dh, y0 - oy);
     for (int32_t y = y0; y < y1; ++y) {
-        int32_t sy = source_place(y - oy, s->buf_h, dh);
-        const uint32_t *row = s->pixels + (size_t)(sy >> 8) * (size_t)s->buf_w;
-        const uint32_t *next = (sy >> 8) + 1 < s->buf_h ? row + s->buf_w : row;
-        uint32_t *dst_row = dst_buf + (size_t)y * (size_t)dst_w;
+        uint32_t below, beside;
+        int32_t sy = next_place(&down, &below);
+        const uint32_t *row = s->pixels + (size_t)sy * (size_t)s->buf_w;
+        const uint32_t *next = below ? row + s->buf_w : row;
+        uint32_t *dst = dst_buf + (size_t)y * (size_t)dst_w;
+        struct way across = way_through(s->buf_w, dw, x0 - ox);
         for (int32_t x = x0; x < x1; ++x) {
-            int32_t sx = source_place(x - ox, s->buf_w, dw);
-            int32_t left = sx >> 8, right = left + 1 < s->buf_w ? left + 1 : left;
-            uint32_t p = mix_pixels(row[left], row[right], next[left], next[right], sx & 255, sy & 255);
+            int32_t left = next_place(&across, &beside);
+            int32_t right = left + (beside != 0);
+            uint32_t p = mix_pixels(mix_pixels(row[left], row[right], beside),
+                                    mix_pixels(next[left], next[right], beside), below);
             if (!use_blend)
-                dst_row[x] = p | 0xff000000U;
+                dst[x] = p | 0xff000000U;
             else if (keep_alpha)
-                dst_row[x] = blend_premul_argb(dst_row[x], p);
+                dst[x] = blend_premul_argb(dst[x], p);
             else
-                dst_row[x] = blend_premul_xrgb(dst_row[x], p);
+                dst[x] = blend_premul_xrgb(dst[x], p);
         }
     }
 }
@@ -2195,19 +2220,19 @@ static void send_screen_size(struct server_state *srv) {
 }
 
 /* Asks the desktop for its scale. A program from saved memory can come back on another screen. An older
- * desktop answers with the time. Returns 1 for a new scale. */
-static int follow_scale(struct server_state *srv) {
+ * desktop answers with the time. */
+static void follow_scale(struct server_state *srv) {
     uint64_t answer = srv->hypercall ? cranos_vmmcall(HC_CLOCK, 0, CLOCK_ASKS_SCALE, 0) : SCALE_ONE;
     int32_t scale = answer >= SCALE_ONE && answer <= 4 * SCALE_ONE ? (int32_t)answer : SCALE_ONE;
     if (scale == srv->scale)
-        return 0;
+        return;
     srv->scale = scale;
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
         if (s->fractional)
             wp_fractional_scale_v1_send_preferred_scale(s->fractional, (uint32_t)scale);
     }
-    return 1;
+    send_screen_size(srv);
 }
 
 static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t new_h) {
@@ -2744,7 +2769,8 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             break;
         target->place_x = (int32_t)a - (int32_t)CRANOS_PLACE_ZERO;
         target->place_y = (int32_t)b - (int32_t)CRANOS_PLACE_ZERO;
-        if (follow_scale(srv) || w != srv->work_w || h != srv->work_h) {
+        follow_scale(srv);
+        if (w != srv->work_w || h != srv->work_h) {
             srv->work_w = w;
             srv->work_h = h;
             send_screen_size(srv);
@@ -4010,6 +4036,7 @@ static void fractional_get(struct wl_client *client, struct wl_resource *res, ui
         wl_client_post_no_memory(client);
         return;
     }
+    follow_scale(s->server);
     s->fractional = fr;
     wl_resource_set_implementation(fr, &fractional_impl, s, fractional_destroy_handler);
     wp_fractional_scale_v1_send_preferred_scale(fr, (uint32_t)s->server->scale);
@@ -4055,6 +4082,7 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         return;
     }
     sr->res = res;
+    follow_scale(srv);
     wl_list_insert(&srv->outputs, &sr->link);
     wl_resource_set_implementation(res, &output_impl, sr, seat_resource_destroy);
     wl_output_send_geometry(res, 0, 0, 300, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,

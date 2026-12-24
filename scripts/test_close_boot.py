@@ -137,9 +137,10 @@ def exercise(client, log_path, capture):
     before = titles()
     key("a")
     wait("a key after Cancel", lambda: titles() != before)
+    d.quit_dock("keep")
     key("q")
     ends(session)
-    print("PASS Cancel keeps the program", flush=True)
+    print("PASS Cancel keeps the program, and it can quit later", flush=True)
 
     # 5. CranOS cannot keep the memory of this program. A close must not lose its work.
     session = start_entry(d, OLD)

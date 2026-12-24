@@ -139,7 +139,7 @@ def check(tool, root):
     portal = next((path for path in map(Path, ("/usr/libexec/xdg-desktop-portal", "/usr/lib/xdg-desktop-portal"))
                    if path.is_file()), None)
     if portal:
-        os.environ["XDG_CONFIG_DIRS"] = os.environ["XDG_DATA_DIRS"] = str(root)
+        os.environ.update(XDG_CONFIG_DIRS=str(root), XDG_DATA_DIRS=f"/usr/share:{root}")
         for name, text in PORTAL_FILES.items():
             path = root / Path(name).relative_to("cranos/window")
             path.parent.mkdir(parents=True, exist_ok=True)

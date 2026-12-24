@@ -14,28 +14,31 @@ from linux_guest import start_entry, wait_released
 from test_guest_windows_boot import run, wait_until, wait_windows, windows
 from test_rust_app import Desktop
 
-# GTK reads the settings of a portal, or its own ones with this option. The two lists must be equal but
-# for the look. The second pair is for an image without the schemas of GNOME.
+# GTK 4 reads the settings of a portal, or its own ones with this option. The two lists must be equal but
+# for the look. The second pair is for an image without the schemas of GNOME. An image has few commands.
 COMPARE = """
-settings() { gtk4-query-settings 2>&1 | grep -v "color-scheme" | LC_ALL=C sort; }
+settings() { while IFS= read -r line; do [[ $line == *color-scheme* ]] || echo "$line"; done < <(gtk4-query-settings 2>&1); }
 for data in "$XDG_DATA_DIRS" /mnt/cranos/window; do
     export XDG_DATA_DIRS=$data
-    echo "SETTINGS with $data"
-    GDK_DEBUG=no-portals settings >/tmp/before
-    dbus-run-session --config-file=/tmp/bus.conf -- bash -c "$(declare -f settings); settings" >/tmp/after
-    if diff /tmp/before /tmp/after; then echo "SETTINGS are equal: $(wc -l </tmp/after)"; fi
+    before=$(GDK_DEBUG=no-portals; export GDK_DEBUG; settings)
+    after=$(dbus-run-session --config-file=/tmp/bus.conf -- bash -c "$(declare -f settings); settings")
+    echo "SETTINGS with $data: ${#before} ${#after}"
+    [[ $before != "$after" ]] || echo "SETTINGS are equal"
+    while IFS= read -r line; do [[ $after == *"$line"* ]] || echo "SETTINGS own $line"; done <<<"$before"
+    while IFS= read -r line; do [[ $before == *"$line"* ]] || echo "SETTINGS portal $line"; done <<<"$after"
 done
 """
 BUS = """<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><servicedir>/mnt/cranos/bus</servicedir>
-<policy context='default'><allow send_destination='*' eavesdrop='true'/><allow eavesdrop='true'/><allow own='*'/></policy>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
 </busconfig>"""
 PROGRAMS = {
-    "gtk4": ("GTK 4", f"cat >/tmp/bus.conf <<'E'\n{BUS}\nE\n({COMPARE})\n@WAKES@\nexec gtk4-demo"),
+    "gtk4": ("GTK 4", "exec gtk4-demo"),
     "qt": ("Qt", "exec keepassxc"),
     "firefox": ("Firefox", "exec firefox --no-remote --profile $HOME/profile about:about"),
     "chromium": ("Chromium", "exec chromium --ozone-platform=wayland --no-first-run --no-default-browser-check "
                              "--password-store=basic --disable-gpu --user-data-dir=$HOME/profile chrome://version"),
     "own": ("Own choice", "gsettings set org.gnome.desktop.interface color-scheme prefer-light\nexec gtk4-demo"),
+    "measure": ("Measure", f"echo '{BUS}' >/tmp/bus.conf\n({COMPARE})\n@WAKES@"),
 }
 START = """#!/bin/bash
 /mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket look-0 &
@@ -51,10 +54,17 @@ mkdir -p "$HOME/profile"
 """
 # The service of the look sleeps while nothing changes. The guest counts its own wakes without it, too.
 WAKES = """
-(
-sleep 30
+gtk4-demo &
+sleep 20
 for name in /proc/[0-9]*/comm; do [[ $(<$name) != cranos_look ]] || look=${name//[!0-9]/}; done
-own() { local n=0 key value; while read -r key value; do [[ $key != *ctxt_switches: ]] || ((n += value)); done < <(cat /proc/$look/task/*/status); echo $n; }
+echo "WAKES of $look"
+own() {
+    local n=0 key value task
+    for task in /proc/$look/task/*/status; do
+        while read -r key value; do [[ $key != *ctxt_switches: ]] || ((n += value)); done <$task
+    done
+    echo $n
+}
 all() { local key value _; while read -r key value _; do [[ $key != ctxt ]] || echo $value; done </proc/stat; }
 for state in CONT STOP CONT STOP; do
     kill -$state $look
@@ -64,7 +74,7 @@ for state in CONT STOP CONT STOP; do
     echo "WAKES $state service $(($(own) - from)) guest $(($(all) - all))"
 done
 kill -CONT $look
-) &
+kill %1
 """
 
 
@@ -118,15 +128,33 @@ def sleeps(d, session, index, name):
     return open_program(d, index, name)
 
 
+def measure(d, index, log_path):
+    """The log gets the text of a program when it ends."""
+    start_entry(d, index)
+    wait_windows(d, "the measured program", lambda found: found, timeout=300)
+    lines = wait_until(lambda: (text := log_path.read_text(errors="replace")).count("WAKES STOP") >= 2 and text.splitlines(),
+                       "no text of the measured program", timeout=180)
+    first, last = (next(at for at, line in enumerate(order) if "SETTINGS" in line or "WAKES" in line)
+                   for order in (lines, lines[::-1]))
+    lines = lines[first:len(lines) - last]
+    print(*lines, sep="\n", flush=True)
+    assert sum("SETTINGS are equal" in line for line in lines) == 2, "GTK 4 has other settings"
+    print("PASS GTK 4 keeps its other settings", flush=True)
+    assert sum(" service 0 guest " in line for line in lines) == 4, "the service wakes without a change"
+    print("PASS the service of the look sleeps while nothing changes", flush=True)
+    wait_released(d)
+
+
 def exercise(client, log_path, capture):
     d = Desktop(client, capture)
     failed = []
     for index, name in enumerate(PROGRAMS):
         look(d, "dark")
         try:
+            if name == "measure":
+                measure(d, index, log_path)
+                continue
             session, host = open_program(d, index, name)
-            if name == "gtk4":
-                wait_until(lambda: log_path.read_text(errors="replace").count("WAKES") >= 4, "no wakes", timeout=120)
             if name == "own":
                 becomes(d, host, name, "light")
                 look(d, "light")
@@ -153,12 +181,6 @@ def exercise(client, log_path, capture):
             time.sleep(10)
             d.client.delete("/vm/snapshots")
     assert not failed, failed
-    assert log_path.read_text(errors="replace").count("SETTINGS are equal") >= 2, "GTK 4 has other settings"
-    print("PASS GTK 4 keeps its other settings", flush=True)
-    wakes = [line[line.index("WAKES"):] for line in log_path.read_text(errors="replace").splitlines() if "WAKES" in line]
-    print(*wakes, sep="\n", flush=True)
-    assert len(wakes) >= 4 and all(" service 0 " in line for line in wakes), "the service wakes without a change"
-    print("PASS the service of the look sleeps while nothing changes", flush=True)
 
 
 if __name__ == "__main__":

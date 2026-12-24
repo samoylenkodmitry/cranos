@@ -13,6 +13,7 @@ Arch Linux packages for the guest image, ntfsprogs and guest kernels.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -84,17 +85,20 @@ def log_of(volume):
 class Computer:
     """A disk with a Linux volume and two volumes of Windows. The boot disk stays the same."""
 
-    def __init__(self, tmp, args, case):
+    def __init__(self, tmp, args, case, flags=()):
+        """`flags` build a storage service with a fault."""
         self.tmp, self.args, self.case, self.starts = tmp, args, case, 0
         self.token = secrets.token_hex(32)
         self.person_mib, files = PERSON_MIB, ["STORAGE.CPO"]
-        tool("bash", BUILD, tmp / "STORAGE.CPO")
+        tool("bash", BUILD, tmp / "STORAGE.CPO", *flags)
         person = tmp / "person"
         for folder in ("boot", "docs", "cranos", "homes/files"):
             (person / folder).mkdir(parents=True)
         shutil.copyfile(args.kernel, person / "boot/vmlinuz-linux-lts")
         (person / "docs/report.txt").write_text("the report")
-        (person / "docs/big.bin").write_bytes(bytes(12 * MIB))
+        self.big = os.urandom(12 * MIB)
+        for name in ("big.bin", "ends.bin"):
+            (person / "docs" / name).write_bytes(self.big)
         if case == "program":
             build_initrd(tmp / "CRANOSBL.CPO")
             build_guest(person / "cranos/guest.img")

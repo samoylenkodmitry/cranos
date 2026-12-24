@@ -329,19 +329,22 @@ def stale(pc):
 def full(pc):
     small = pc.tmp / "small.img"
     pc.build_disk(small, 64)
-    lost = "The disk has no place for the memory of Letters and Notes. They start new and lose their unsaved work."
+
+    def lost(d):
+        for name in NAMES.values():
+            d.question(f"The disk has no place for the memory of {name}. {name} starts new and loses its unsaved work.")
 
     def case(d):
         d.two_programs()
         d.save_and_shut_down()
-        d.question(lost)
+        lost(d)
         d.screen("full")
         d.key("Enter")
         d.shows("Typed abc", "Typed xy")
         print("PASS Enter cancels, and the programs come back from the RAM", flush=True)
         d.type("Typed abc", "d")
         d.save_and_shut_down()
-        d.question(lost)
+        lost(d)
         d.press(tag="session-end:anyway")
         d.turns_off()
 

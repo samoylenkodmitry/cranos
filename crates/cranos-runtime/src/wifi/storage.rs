@@ -119,8 +119,8 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
     is_secret_of_boot_volume(path)
 }
 
-/// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen
-/// and its wrong attempts.
+/// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
+/// its wrong attempts and the programs that come back. That list has the titles of the windows.
 const BOOT_VOLUME_SECRETS: [&str; 7] =
     ["token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", "REOPEN.DAT"];
 

@@ -995,6 +995,7 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/EFI/cranos/lock.bak",
         "/esp0/EFI/cranos/LOCKTRY.DAT",
         "/esp/EFI/cranos/locktry.bak.",
+        "/esp/EFI/cranos/REOPEN.DAT",
     ] {
         assert!(
             is_restricted_secret_path(blocked_all),

@@ -440,6 +440,10 @@ pub fn tell_unreadable(slot: &str) {
 
 /// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
 pub fn tell_removed(slot: &str) {
+    if slot == cranos_runtime::linux_base::KEY && get_snapshot(slot).is_none() {
+        crate::svm::linux_base::request();
+        return;
+    }
     if get_snapshot(&cache_name(slot)).is_none()
         && let Some(label) = program_label(slot)
     {

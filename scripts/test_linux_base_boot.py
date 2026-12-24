@@ -20,6 +20,7 @@ from test_base_template_boot import build_multi_image_disk, wait_visible_app, wr
 from test_close_copy_boot import wait_for
 from test_pooled_vfs_boot import NET_CFG, build_initrd, build_storage_initrd, start_qemu, wait_present, wait_storage_ready
 from test_rust_app import Desktop
+from test_work_day_boot import container_source
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
 from build import Image
@@ -76,10 +77,13 @@ def launch(desktop, log, index, control=False):
         wait_present(desktop, surface, max_rtt_ms=3000, timeout_s=90)
         elapsed = time.monotonic() - start
     lines = log.read_bytes()[offset:].decode(errors="replace")
+    source = container_source(lines, NAMES[index])
     if control:
+        assert source == "cold", lines[-2000:]
         assert "forked '" not in lines and "launching" in lines, lines[-2000:]
         print(f"CONTROL {NAMES[index]} booted Linux, first frame after {elapsed:.3f} s", flush=True)
     else:
+        assert source == "stored container", lines[-2000:]
         assert f"forked '{KEY}'" in lines, lines[-2000:]
         assert "[guest-smp]" in lines and "launching " not in lines and "[guest-boot-ms] role=app" not in lines, lines[-2000:]
         print(f"PASS {NAMES[index]} used {KEY}, first frame after {elapsed:.3f} s", flush=True)

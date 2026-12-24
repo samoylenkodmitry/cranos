@@ -114,3 +114,35 @@ fn no_space_for_a_template_keeps_a_saved_draft() {
     );
     assert_eq!(reboot.slots, [draft]);
 }
+
+#[test]
+fn migrate_per_image_bases_without_losing_older_work() {
+    let unit = SnapshotStoreIndex::SLOT_ALIGN;
+    let slot = |name: &str, position| SnapshotStoreSlot {
+        app_key: name.into(),
+        offset: position * unit,
+        byte_len: unit,
+        generation: position,
+        ..Default::default()
+    };
+    let draft = slot("office/editor", 1);
+    let old = slot("base:office", 2);
+    let mut index = SnapshotStoreIndex {
+        slots: vec![draft.clone(), old],
+        seq: 1,
+    };
+    let before = index.clone();
+    assert_eq!(index.make_room(3 * unit, 2 * unit, KEY), None);
+    assert_eq!(index, before);
+    assert_eq!(
+        index.make_room(3 * unit, unit, KEY),
+        Some((2 * unit, vec!["base:office".into()]))
+    );
+    assert_eq!(index.slots, [draft.clone()]);
+    index.add(slot(KEY, 2));
+    assert_eq!(
+        index.make_room(3 * unit, unit, "office/notes"),
+        Some((2 * unit, vec![KEY.into()]))
+    );
+    assert_eq!(index.slots, [draft]);
+}

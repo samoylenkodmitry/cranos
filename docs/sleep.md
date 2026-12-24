@@ -19,7 +19,7 @@ A closed lid does not start this. A program can ask its question about unsaved w
 | SATA, USB, sound, network, Wi-Fi | A start and a stop | A second start in a running system |
 | Display | The mode that the UEFI firmware set | A way to set a mode. The firmware does not do it after S3, so the display can stay dark. |
 | Guests | A barrier that stops all processors of one guest | A stop and a new start of the GPU service, because it holds the real device. Programs that draw through it lose their GPU memory. |
-| Watchdog | A start and a stop | The two calls around the sleep |
+| Watchdog | A start and the regular reset of its timer | A stop before the sleep and a start after it |
 
 QEMU can test all of this except the GPU, the display, Wi-Fi, the touchpad, the lid and the use of the battery.
 

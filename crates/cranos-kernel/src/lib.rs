@@ -142,6 +142,7 @@ mod worker;
 mod dev_loop;
 mod disk_look;
 mod tools_look;
+mod unsaved_files;
 mod triage_look;
 mod driver_host;
 mod driver_service;
@@ -2821,6 +2822,7 @@ fn kernel_main(
             s.notify();
         }
         guest_volume::poll_closing();
+        storage_bridge::poll_restart();
         let storage_ui_changed = storage_bridge::take_ui_changed();
         if let Some(done) = storage_bridge::poll_user_eject() {
             let mut s = shared.borrow_mut();
@@ -6895,7 +6897,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
-        force_render |= disk_space::poll(&shared);
+        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

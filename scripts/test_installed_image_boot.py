@@ -2,8 +2,8 @@
 """Use a program of the App Installer as the first act after a start.
 
 --image is an image from the App Installer with Firefox and KeePassXC in one container. It keeps its
-place in cranos/images on a volume. The launcher and the dock show the picture of the program. Open
-With offers each program for its own types. Firefox opens a file and a link before any other program
+place in cranos/images on a volume. The launcher and the dock show the picture of the program. The
+desktop knows the file types of the program. Firefox opens a file and a link before any other program
 started the storage service. A web server of this test sees what Firefox opened.
 In two cases a volume with btrfs holds the image. Only the storage service reads this volume, so the
 file waits for the service. In two cases the ESP has no storage service at all.
@@ -108,11 +108,13 @@ class Person(links.Links):
         assert found >= 40, (place, control, wanted, found)
 
     def types(self):
-        for name, wants in (("photo.png", {"firefox"}), ("page.html", {"firefox"}), ("note.txt", set())):
+        """The desktop knows the types from the package. Without the list, Firefox does not fit a text."""
+        for name in ("photo.png", "page.html", "note.txt"):
             path = urllib.parse.quote(f"{FOLDER}/{name}", safe="")
-            found = {c["target"] for c in self.d.get(f"/intents?path={path}")["candidates"]}
-            assert {t.split("/")[1] for t in found if t.startswith("container:pkg_firefox/")} == wants, (name, found)
-        print("PASS Open With offers each program for its own types", flush=True)
+            found = [c for c in self.d.get(f"/intents?path={path}")["candidates"] if c["target"].startswith("container:")]
+            fits = [c["target"] for c in found if "zero-copy" in c["detail"]]
+            assert fits == [FIREFOX] == [found[0]["target"]], (name, found)
+        print("PASS the desktop knows the file types of the installed programs", flush=True)
 
     def open_page(self):
         began = time.monotonic()

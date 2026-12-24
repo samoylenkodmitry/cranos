@@ -419,8 +419,9 @@ pub struct PendingAppLaunch {
 struct WaitingApp {
     run: RunId,
     label: String,
-    // The controller owns the command once it has assigned a request ID.
-    command: Option<(String, Vec<String>, String)>,
+    command: (String, Vec<String>, String),
+    /// The controller of the running guest has the command.
+    given: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -477,7 +478,8 @@ impl WindowsLaunchInbox {
         self.waiting.push(WaitingApp {
             run,
             label,
-            command: Some((exe_path, args, working_dir)),
+            command: (exe_path, args, working_dir),
+            given: false,
         });
         self.invalidate();
         run
@@ -519,6 +521,15 @@ impl WindowsLaunchInbox {
         }
     }
 
+    /// The guest ended. A program that it did not get waits for the next guest.
+    pub fn guest_ended(&mut self) {
+        self.recent.clear();
+        for app in &mut self.waiting {
+            app.given = false;
+            self.changed = true;
+        }
+    }
+
     /// Reap cancellations even during a long boot or while the desktop is locked.
     pub fn sync(&mut self, ctrl: &mut WindowsEnvController) {
         if !self.changed {
@@ -529,7 +540,8 @@ impl WindowsLaunchInbox {
         ctrl.queued_launches
             .retain(|launch| kept.next_if_eq(&launch.run_id).is_some());
         for app in &mut self.waiting {
-            if let Some((exe, args, dir)) = app.command.take() {
+            if !core::mem::replace(&mut app.given, true) {
+                let (exe, args, dir) = app.command.clone();
                 ctrl.enqueue_app_launch(app.run, exe, args, dir);
             }
         }

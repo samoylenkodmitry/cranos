@@ -264,7 +264,7 @@ pub fn clear_global_state_for_binding(binding: Option<Binding>) {
         q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
     }
     if core::mem::take(&mut q.serves) {
-        q.launches.clear();
+        q.launches.guest_ended();
     }
 }
 

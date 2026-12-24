@@ -4212,7 +4212,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 "Windows guest exceeded warm reset limit ({limit} resets; last={})",
                                 source.as_str()
                             );
-                            *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
+                            if cfg.role != Role::Programs {
+                                *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
+                            }
                             shutdown_reason = String::from("warm_reset_limit");
                             break;
                         }
@@ -5133,14 +5135,6 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             dbg_view.apply_scalars(&mut st, &snap);
             dbg_view.apply_debug(&mut st, last_rip);
             st.shutdown_reason = shutdown_reason.clone();
-            // CranOS has other messages for a full disk layer and for too many restarts.
-            let told = matches!(
-                shutdown_reason.as_str(),
-                "stopped by user" | "timeout" | "stored" | "ACPI S5 shutdown" | "warm_reset_limit"
-            ) || disk.fatal_cow_reject().is_some();
-            if cfg.role == Role::Programs && !told {
-                *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
-            }
             st.last_error = last_error.clone();
             st.debug_tail = debug_tail.clone();
             st.serial_tail = serial_tail.clone();

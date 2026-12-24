@@ -4702,10 +4702,9 @@ impl NetStack {
                 .unwrap_or_default();
             // With a disk the call does the same as a click on a program of this Windows.
             let disk = parsed.as_ref().and_then(|v| v.get("disk")?.as_str()).map(String::from);
-            let waits = disk.filter(|_| !crate::svm_uefi::is_running() || crate::svm_uefi::is_preparing());
-            let opens = waits.is_some();
+            let opens = disk.is_some();
             let network = parsed.as_ref().and_then(|v| crate::svm_uefi::GuestNetwork::parse(v.get("network")?.as_str()?));
-            let container = waits.map(|disk| {
+            let container = disk.map(|disk| {
                 let mut container = crate::svm_uefi::UefiVmLaunchConfig::programs(disk, None, None);
                 container.network = network.unwrap_or(container.network);
                 container

@@ -70,8 +70,9 @@ pub fn state() -> State {
     }
 }
 
-/// Opens a container for the programs in the queue of the agent. A person clicked, so nobody waits for
-/// the next try. The caller puts the program into the queue.
+/// Names the container for the programs in the queue of the agent. The running container takes them, or
+/// this one opens. A person clicked, so nobody waits for the next try. The caller puts the program into
+/// the queue.
 pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
     let mut base = BASE.lock();
     let backing = |cfg: &UefiVmLaunchConfig| cfg.backing_override.clone();
@@ -120,8 +121,10 @@ pub fn poll() {
     if crate::session_end::may_start().is_err() {
         return;
     }
-    if !crate::win_agent_host::is_waited_for() {
-        base.wanted = None;
+    match (crate::win_agent_host::is_waited_for(), &base.wanted) {
+        (true, None) => crate::win_agent_host::drop_waiting("no Windows 11 VM is currently running"),
+        (false, Some(_)) => base.wanted = None,
+        _ => {}
     }
     let next = match &base.wanted {
         Some(container) if stored::is_there() => container.clone(),
@@ -154,6 +157,14 @@ fn preparation(container: &UefiVmLaunchConfig) -> UefiVmLaunchConfig {
     }
 }
 
+/// The desktop has messages of its own for these errors of the disk layer.
+const DISK_ERRORS: [&str; 4] = ["cow_overlay_full", "host_memory_low", "alloc_failed", "cow_write_failed"];
+
+fn error_of_last_guest() -> Option<String> {
+    let why = UEFI_STATUS.lock().shutdown_reason.clone();
+    (!matches!(why.as_str(), "" | "stopped by user" | "timeout" | "ACPI S5 shutdown")).then_some(why)
+}
+
 impl Base {
     fn after(&mut self, role: Role, result: Result<(), String>, now: u64) {
         self.empty_since_ns = None;
@@ -165,7 +176,15 @@ impl Base {
             }
             (Role::Programs, Ok(())) => {
                 self.refused = false;
-                self.wanted = None;
+                // A program can wait already, because its click came near the end of the container.
+                let Some(why) = error_of_last_guest() else { return };
+                kprintln!("[windows-base] the container ended: {why}");
+                // The next container could end in the same way, so CranOS waits for the next click.
+                if crate::win_agent_host::is_waited_for() {
+                    crate::win_agent_host::drop_waiting(&format!("Windows ended before it was ready: {why}"));
+                } else if !DISK_ERRORS.contains(&why.as_str()) {
+                    *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
+                }
                 return;
             }
             // The programs wait for a new copy. A second refusal in a row is a fault.

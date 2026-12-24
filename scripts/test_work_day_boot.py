@@ -386,11 +386,17 @@ def first_start(p):
 
 def installs(p):
     """Install the three programs, or take them from the disks of the case install. Return their rows."""
-    steps, args, kept = p.steps, p.args, p.kept.get("rows", [None] * 3)
+    steps, d, args, kept = p.steps, p.d, p.args, p.kept.get("rows", [None] * 3)
     browser = second = aur = None
     lost = [row["key"] for row in filter(None, kept) if row["key"] not in [e["key"] for e in p.catalog()]]
     assert not lost, f"the kept disks have programs that the launcher does not show: {lost}"
 
+    with steps("the installer offers the graphics card"):
+        def builder():
+            found = d.get("/apps/install/status")["builder_capabilities"]
+            return found if found["presence"] == "ready" else None
+
+        assert wait_for("look at pkgbuilder.img", builder, 60)["venus"], "it has no Venus driver"
     with steps("install a browser"):
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")

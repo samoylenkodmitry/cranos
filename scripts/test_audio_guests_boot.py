@@ -172,7 +172,9 @@ def check(path, survivor):
 
 
 def native(port, args, record, log):
-    """A native program plays while a Linux program starts and closes. Return the recorded part."""
+    """A native program plays while a Linux program starts and closes.
+
+    Return the end of the recorded part and the turns of the idle core before, with and after the sound."""
     d = Desktop(CranosClient("127.0.0.1", port), args.capture)
 
     def app(action, item=None):
@@ -210,17 +212,15 @@ def native(port, args, record, log):
     app("stop", run)
     time.sleep(1)
     after = turns(5)
-    print(f"turns of the idle core in 5 s: {silent} before the sound, {loud} with it, {after} after it", flush=True)
-    assert silent == after == 0 and loud > 100
     # The device plays while the computer restarts.
     app("open", program)
     time.sleep(1)
-    d.post("/reboot", {"force": True})
+    d.post("/reboot", {})
     end = time.monotonic() + 60
     while log.read_text(errors="replace").count("[smp] Online") < 2:
         assert time.monotonic() < end, "no second start"
         time.sleep(1)
-    return last
+    return last, (silent, loud, after)
 
 
 def boot(args, exercise, devices=(), files=(), **options):
@@ -269,13 +269,15 @@ if __name__ == "__main__":
             apps.write_text("TWO.ELF Music\n")
             policy.write_text(f"TWO.ELF {hashlib.sha256(args.native.read_bytes()).hexdigest()}\n")
             files = [("TWO.ELF", str(args.native)), (apps.name, str(apps)), (policy.name, str(policy))]
-            last = boot(args, lambda port, tmp, record: native(port, args, record, tmp / "serial.log"), files=files, allow_reboot=True)
+            last, turns = boot(args, lambda port, tmp, record: native(port, args, record, tmp / "serial.log"), files=files, allow_reboot=True)
         # The Linux program plays on the left channel only. The native tone has 960 Hz.
         _, right = load(args.capture / "guests.wav")
         first = next(i for i, value in enumerate(right) if abs(value) > 64)
         gaps = [(round(at / RATE, 2), round(quiet * 1000 / RATE, 1)) for at, quiet in defects(right, 50, first, last)]
         print(f"{(last - first) / RATE:.0f} s of the native tone, gaps (s, silent ms): {gaps}")
-        assert not gaps
+        print("turns of the idle core in 5 s: {} before the sound, {} with it, {} after it".format(*turns))
+        assert not gaps, "the native program has gaps"
+        assert turns[0] == turns[2] == 0 and turns[1] > 100, "the idle core works only while sound plays"
         print("PASS a native program during four starts of a Linux program, and a restart during a tone")
         raise SystemExit
     survivor = boot(args, lambda port, tmp, record: exercise(port, args, record))

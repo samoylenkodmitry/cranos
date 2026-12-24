@@ -61,10 +61,15 @@ impl SpareCore {
         }
     }
 
-    /// The idle core woke up. `refill` returns the time for which it held the locks, or None when
-    /// another core held one of them.
+    /// The timer woke the idle core.
     pub fn turn(&self, now: u64, refill: impl FnOnce() -> Option<u64>) {
         self.turns.fetch_add(1, Relaxed);
+        self.look(now, refill);
+    }
+
+    /// The core became idle or woke up. `refill` returns the time for which it held the locks, or None
+    /// when another core held one of them.
+    pub fn look(&self, now: u64, refill: impl FnOnce() -> Option<u64>) {
         if now.saturating_sub(self.stepped_ns.load(Relaxed)) < LATE_NS {
             return;
         }

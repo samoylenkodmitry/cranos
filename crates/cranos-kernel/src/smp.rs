@@ -433,6 +433,10 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 f(primary_slot, total, ctx);
             }
             DONE.count.fetch_add(1, Ordering::Release);
+            // Many short jobs in a row leave no time for a sleep, so the timer does not come.
+            if primary_slot == SOUND_SLOT && needs_sound_core() {
+                crate::hda::stream::spare_core_looks(false);
+            }
         } else if cc6_port != 0 || use_mwait {
             // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
             // return straight to CC6/MWAIT sleep so it burns ~0 W instead of spinning.
@@ -448,7 +452,7 @@ fn needs_sound_core() -> bool {
 
 /// Looks after the sound device once and sleeps until the next turn or until new work comes.
 fn sound_turn(last_epoch: u64) {
-    crate::hda::stream::spare_core_turn();
+    crate::hda::stream::spare_core_looks(true);
     let turn = (spare_core::TURN_NS / 1_000_000) as u32;
     arm_ap_oneshot_timer_ticks(ap_lapic_ticks_per_ms().saturating_mul(turn));
     // New work sends an interrupt to a core that sleeps.

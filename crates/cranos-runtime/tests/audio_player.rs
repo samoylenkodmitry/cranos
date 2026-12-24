@@ -671,7 +671,8 @@ fn an_idle_core_tries_again_after_a_lock() {
     // Nobody is late yet.
     spare.turn(now + 9 * MS, || panic!("the desktop core had more time"));
     spare.turn(now + 14 * MS, || None);
+    spare.look(now + 15 * MS, || None);
     spare.turn(now + 19 * MS, || Some(5));
-    let expected = Counts { turns: 3, refills: 1, locked: 1, longest_ns: 5, ..Counts::default() };
+    let expected = Counts { turns: 3, refills: 1, locked: 2, longest_ns: 5, ..Counts::default() };
     assert_eq!(spare.counts(), expected);
 }

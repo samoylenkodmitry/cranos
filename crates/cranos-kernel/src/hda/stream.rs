@@ -122,13 +122,20 @@ pub fn needs_spare_core() -> bool {
     RUNNING.load(Ordering::SeqCst) && super::is_ready()
 }
 
-/// The idle core looks at the clock. It never waits for a lock.
-pub fn spare_core_turn() {
-    SPARE.turn(crate::cpu::now_nanos(), || {
+/// The idle core looks at the clock after a sleep or after its share of a job. It never waits for a
+/// lock.
+pub fn spare_core_looks(woke_up: bool) {
+    let refill = || {
         let mut player = PLAYER.try_lock()?;
         let now = crate::cpu::now_nanos();
         service(&mut player, now, false).then(|| crate::cpu::now_nanos().saturating_sub(now))
-    });
+    };
+    let now = crate::cpu::now_nanos();
+    if woke_up {
+        SPARE.turn(now, refill);
+    } else {
+        SPARE.look(now, refill);
+    }
 }
 
 pub(super) fn poll() {

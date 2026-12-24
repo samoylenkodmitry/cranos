@@ -82,6 +82,9 @@ _Static_assert(offsetof(struct cranos_snap_cookie, launch_mounts) == 1024, "v1 p
 _Static_assert(offsetof(struct cranos_snap_cookie, launch_share_group) == 1536, "share_group offset mismatch");
 _Static_assert(sizeof(struct cranos_snap_cookie) == 2048, "cookie v2 layout must match Rust");
 
+#ifdef CRANOS_TEST
+static uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx);
+#else
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
     __asm__ volatile(
@@ -91,6 +94,7 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         : "memory", "cc");
     return ret;
 }
+#endif
 
 static void prewarm_path(const char *path) {
     int fd = open(path, O_RDONLY);

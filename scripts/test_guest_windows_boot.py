@@ -69,7 +69,8 @@ exec /mnt/wl_headless.bin "$@" --no-vulkan --drm /dev/null
 WITH_CARD = """#!/bin/bash
 if [[ $1 == --live-session ]]; then
     mkdir -p /dev/dri
-    mknod -m 666 /dev/dri/renderD128 c 1 3
+    : >/dev/dri/renderD128
+    chmod 666 /dev/dri/renderD128
     mount -t tmpfs none /sys/bus/virtio/drivers
     mkdir -p /sys/bus/virtio/drivers/virtio_gpu/virtio9
 fi

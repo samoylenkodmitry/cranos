@@ -444,6 +444,8 @@ jobs:
           python3 -m py_compile scripts/test_fastboot_lazy_scan.py scripts/test_file_ops_boot.py scripts/test_key_press_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vfs_ro.c -o "$RUNNER_TEMP/vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/cranos_snap_wait.c -o "$RUNNER_TEMP/cranos-snap-wait"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_snap_wait.c -o "$RUNNER_TEMP/test-snap-wait"
+          sudo "$RUNNER_TEMP/test-snap-wait"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
           "$RUNNER_TEMP/test-vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_kept.c -o "$RUNNER_TEMP/test-vfs-kept"

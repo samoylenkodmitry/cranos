@@ -27,6 +27,7 @@ import argparse
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 
@@ -52,13 +53,14 @@ START = """#!/bin/bash
 exec vkcube --wsi wayland
 """
 STAYS = "#!/bin/bash\nexec /mnt/card_memory stay\n"
-# OpenGL works on top of Vulkan in a guest. The home counts the starts.
+# OpenGL works on top of Vulkan in a guest. The service of this test draws with the processor, and Mesa takes such
+# a card only with LIBGL_ALWAYS_SOFTWARE. The home counts the starts.
 GEARS = """#!/bin/bash
 /mnt/card_memory &
 starts=0
 [[ ! -f $HOME/starts ]] || read -r starts <"$HOME/starts"
 echo $((starts + 1)) >"$HOME/starts"
-exec eglgears_wayland
+LIBGL_ALWAYS_SOFTWARE=1 exec eglgears_wayland
 """
 WINDOW = {"stays": "run=", "gears": "eglgears"}
 NEW = "CranOS could not keep the picture memory of {}. It starts new."
@@ -395,10 +397,15 @@ def main():
         (tmp / "cube.sh").write_text(START)
         (tmp / "stays.sh").write_text(STAYS)
         (tmp / "gears.sh").write_text(GEARS)
+        # The programs of a shared container reach their home through this service.
+        folders, mark = tmp / "vfs_ro", tmp / "mark"
+        subprocess.run(["cc", "-O2", str(HERE / "linux_app/vfs_ro.c"), "-o", str(folders)], check=True)
+        mark.write_text("1\n")
         scripts = {"stays": "stays.sh", "gears": "gears.sh"}
         image = tmp / "cards.img"
         shutil.copyfile(args.image, image)
-        add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"), **{
+        add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"),
+                          "/vfs_ro": folders, "/etc/cran-vfs-ro-v1": mark, "/etc/cran-vfs-daemon-v1": mark, **{
             f"/apps/{name}.sh": tmp / scripts.get(name, "cube.sh") for name in PROGRAMS}})
         (tmp / "more/cranos").mkdir(parents=True)
         for home in (HOME, PAIR_HOME):

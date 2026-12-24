@@ -5,9 +5,10 @@ test_home_requests.c writes and reads files of its home all the time while its w
 counts how each request ended. Most answers must come without the desktop core. The rest goes to the
 desktop core, for example a request that needs the disk.
 
-The test ends the guest in the middle of these requests in three ways. It closes the program and keeps
-its memory, it closes a program without kept memory, and it stops the storage service under a running
-program. No file may be broken after that, and the program must go on.
+The test ends the guest in the middle of these requests in four ways. It closes the program and keeps
+its memory, it closes a program without kept memory, it stops the storage service under a running
+program, and it powers off the guest abruptly via HC_SHUTDOWN while another processor waits in a file
+request. No file may be broken after that, and the program must go on.
 
 The host needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.
 """
@@ -27,8 +28,12 @@ from test_pooled_vfs_boot import (
     wait_storage_ready,
 )
 
-KEPT, PLAIN = "/vol0/homes/kept", "/vol0/homes/plain"
-CATALOG = f"requests keeps+home=dir:{KEPT} Keeps\nrequests plain+mount=work={PLAIN}:rw Plain\n"
+KEPT, PLAIN, ABRUPT = "/vol0/homes/kept", "/vol0/homes/plain", "/vol0/homes/abrupt"
+CATALOG = (
+    f"requests keeps+home=dir:{KEPT} Keeps\n"
+    f"requests plain+mount=work={PLAIN}:rw Plain\n"
+    f"requests abrupt+mount=work={ABRUPT}:rw Abrupt\n"
+)
 PROGRAM = """#!/bin/bash
 exec /mnt/home_requests %s
 """
@@ -47,8 +52,8 @@ def build_guest(out):
             image.binary(temp / name, name)
         for marker in ("cran-vfs-ro-v1", "cran-vfs-daemon-v1"):
             image.write(f"etc/{marker}", "1\n")
-        for name, folder in (("keeps", '"$HOME"'), ("plain", "/host/work")):
-            image.write(f"apps/{name}.sh", PROGRAM % folder)
+        for name, args in (("keeps", '"$HOME"'), ("plain", "/host/work"), ("abrupt", "/host/work abrupt")):
+            image.write(f"apps/{name}.sh", PROGRAM % args)
             (tree / f"apps/{name}.sh").chmod(0o755)
             shutil.copyfile(tree / "apps/calc.x11", tree / f"apps/{name}.x11")
         size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file()) + (128 << 20)
@@ -84,7 +89,7 @@ def go_on(d, folder, seconds=30):
 
 
 def starts(d, folder):
-    return len(text(d, f"{folder}/starts").splitlines())
+    return len((text(d, f"{folder}/starts") or "").splitlines())
 
 
 def open_program(d, entry, saved, folder):
@@ -131,6 +136,7 @@ def exercise(d, cycles, few_cores):
     must(vfs(d, "mkdir", "/vol0/homes"))
     must(vfs(d, "mkdir", KEPT))
     must(vfs(d, "mkdir", PLAIN))
+    must(vfs(d, "mkdir", ABRUPT))
     idle = live_bytes(d)
     surface = open_program(d, 0, True, KEPT)
     answers(d, few_cores)
@@ -153,11 +159,25 @@ def exercise(d, cycles, few_cores):
         close(d, surface, idle)
         rounds(d, PLAIN)
     print(f"  {cycles} closes without kept memory: the files are whole", flush=True)
+    before_abrupt = counts(d)["stopped"]
+    abrupt_cycles = max(cycles, 5)
+    for cycle in range(abrupt_cycles):
+        start_entry(d, 2, saved=False)
+        wait(f"abrupt program start {cycle + 1}", 20, lambda: starts(d, ABRUPT) >= cycle + 1)
+        wait_app_released(d, idle)
+        assert starts(d, ABRUPT) == cycle + 1, f"abrupt run {cycle + 1} started {starts(d, ABRUPT)} times"
+        rounds(d, ABRUPT)
+    stopped = counts(d)["stopped"] - before_abrupt
+    print(
+        f"  {abrupt_cycles} abrupt power-offs during file requests: {stopped} stopped in flight, files are whole",
+        flush=True,
+    )
+    assert stopped > 0, f"no file request saw the abrupt guest stop: {counts(d)}"
+    # Verify the storage service and normal programs still work cleanly after abrupt stops.
+    surface = open_program(d, 0, True, KEPT)
+    close(d, surface, idle)
     ends = counts(d)
     print(f"  all requests: {ends}", flush=True)
-    if not ends["stopped"]:
-        # A close meets an open request only by chance.
-        print("  not tested: a guest that ends while its processor waits for a file request", flush=True)
 
 
 def main():

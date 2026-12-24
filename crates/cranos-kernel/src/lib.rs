@@ -142,6 +142,7 @@ mod worker;
 mod dev_loop;
 mod disk_look;
 mod tools_look;
+mod unsaved_files;
 mod triage_look;
 mod driver_host;
 mod driver_service;
@@ -1081,8 +1082,9 @@ fn ensure_gpu_compute_for_llm(
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = false;
                 s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
+                kprintln!("[llm] keeping the graphics service: {}", reason);
                 s.desktop.show_toast(
-                    format!("The model runs on the processor. A Linux app uses the graphics card: {reason}"),
+                    cranos_runtime::user_message::gpu_busy_notice(),
                     cpu::now_nanos(),
                 );
                 s.notify();
@@ -2429,7 +2431,7 @@ fn kernel_main(
         let (pcie_s, _) = forensics::pcie_audit_report();
         let smbios_s = forensics::smbios_report();
         let acpi_s = acpi::audit_tables_report();
-        let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
+        let grep_ok = ext4::grep_dir("/home", "utf8-test", 5)
             .map(|r| r.contains("utf8-test"))
             .unwrap_or(false);
         if smart_s.contains("SMART:")
@@ -2471,7 +2473,7 @@ fn kernel_main(
         2048
     };
 
-    // The session decides GPU attachment at construction time.
+    // The session can rebuild its cache when compute moves between devices.
     let mut session: Option<LlmSession> = None;
 
     let simd_label = if feats.avx_vnni {
@@ -2821,6 +2823,7 @@ fn kernel_main(
             s.notify();
         }
         guest_volume::poll_closing();
+        storage_bridge::poll_restart();
         let storage_ui_changed = storage_bridge::take_ui_changed();
         if let Some(done) = storage_bridge::poll_user_eject() {
             let mut s = shared.borrow_mut();
@@ -6826,7 +6829,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
-        force_render |= disk_space::poll(&shared);
+        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

@@ -940,7 +940,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     rep_v1g = wait_vfs_report(d, "/vol0/homes/v1g/report_v1g.txt")
     assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell" and rep_v1g["zone"] == "JST+0900", rep_v1g
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1g})
-    wait_app_released(d, baseline, drop_snapshots=True)
+    wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1g = log.read_text(errors="replace")[off:]
     assert zygote_ready_marker("gv1", "btst_v1") in delta_v1g, delta_v1g
     assert "[vm-snapshot] forked 'base:@linux'" in delta_v1g, delta_v1g
@@ -954,6 +954,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
 
     assert 0 < worst_tick_us < 2_000_000, f"invalid or stalled max_tick_us={worst_tick_us}"
     assert log.read_text(errors="replace").count("[linux-base] preparing") == 1
+    # Deleting the checkpoint requests a new one. Count only the preparations before cleanup.
+    d.client.delete("/vm/snapshots")
     print(
         f"BASE_TEMPLATE_BOOT_PASS native_init=zygote+x11 warm_base_ms={warm_base_ms:.1f} first_vis_ms={first_vis_ms:.1f} "
         f"ga_vis_ms={ga_vis_ms:.1f} gb_vis_ms={gb_vis_ms:.1f} ded_vis_ms={ded_vis_ms:.1f} "

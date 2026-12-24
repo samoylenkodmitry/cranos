@@ -423,15 +423,20 @@ fn the_clock_settings_keep_old_files_and_later_zones() {
     let mut cfg = SystemConfig::default();
     cfg.set_zone(Zone::find("Asia/Kolkata"));
     cfg.set_clock(ClockStyle::Hours12);
+    cfg.set_network_time(false);
+    assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
+    cfg.set_network_time(true);
     assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
 
     // A zone that this version does not know leaves the other settings alone and stays in the file.
-    let later = "vr.fps=90\ntime.zone=Mars/Base\ntime.clock=decimal\n";
+    let later = "vr.fps=90\ntime.zone=Mars/Base\ntime.clock=decimal\ntime.network=radio\n";
     let mut cfg = SystemConfig::decode(&file(later)).unwrap();
     assert_eq!((cfg.vr.stream.refresh_hz, cfg.time), (90, Default::default()));
-    assert_eq!(cfg.unknown, ["time.zone=Mars/Base", "time.clock=decimal"]);
+    assert_eq!(cfg.unknown, ["time.zone=Mars/Base", "time.clock=decimal", "time.network=radio"]);
     // Each choice of the user replaces its own line.
     cfg.set_clock(ClockStyle::Hours12);
+    assert_eq!(cfg.unknown, ["time.zone=Mars/Base", "time.network=radio"]);
+    cfg.set_network_time(false);
     assert_eq!(cfg.unknown, ["time.zone=Mars/Base"]);
     cfg.set_zone(None);
     assert!(cfg.unknown.is_empty());

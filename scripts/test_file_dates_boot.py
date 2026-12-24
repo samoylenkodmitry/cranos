@@ -7,8 +7,8 @@ continues from its memory. The program stays closed for longer than the allowed 
 that stood still meanwhile shows a fault.
 
 With --clock-off the hardware clock is wrong by this number of seconds. A time server on the host
-answers after the first program started. Files of the storage service, a program from its memory and a
-program that starts now then have the right time. The hardware clock stays as it is. With --web an
+answers after the first program started. Files of the storage service, the running program, a program
+from its memory and a program that starts now then have the right time. The hardware clock stays as it is. With --web an
 address on the internet shows that the check of certificates uses this time too.
 
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
@@ -32,7 +32,7 @@ from test_pooled_vfs_boot import (NET_CFG, SCRIPTS, build_data_disk, build_initr
 from test_rust_app import Desktop
 from test_sntp_boot import TimeServer, hardware_clock
 
-ALLOWED, CLOSED = 120, 150
+ALLOWED, EXACT, CLOSED = 120, 3, 150
 HOME = "/vol0/homes/{}"
 # The program answers each question file with a new file, a new folder and its own time.
 PROGRAM = """#!/bin/bash
@@ -86,13 +86,14 @@ def read(d, path):
 class Test:
     def __init__(self, desktop, clock_off=0):
         self.d, self.faults, self.number, self.clock_off = desktop, [], 0, clock_off
+        self.corrected = False
         wait_storage_ready(desktop)
 
-    def check(self, what, seconds):
+    def check(self, what, seconds, allowed=ALLOWED):
         """Compare with the clock of the host. The clock of CranOS can still be wrong."""
         off = seconds - time.time() - self.clock_off
         date = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
-        right = abs(off) <= ALLOWED
+        right = abs(off) <= allowed
         print(f"  {'ok   ' if right else 'FAULT'} {what}: {date:%Y-%m-%d %H:%M:%S}, {off:+.0f} s", flush=True)
         if not right:
             self.faults.append(f"{what}: {date:%Y-%m-%d %H:%M:%S}")
@@ -117,7 +118,8 @@ class Test:
         while not (own := read(self.d, f"{home}/time-{number}")):
             assert time.monotonic() < end, "the program does not answer"
             time.sleep(0.2)
-        self.check(f"{when}, clock of the program", int(own))
+        # A time server corrects also the small error of a clock in a program.
+        self.check(f"{when}, clock of the program", int(own), EXACT if self.corrected else ALLOWED)
         self.date(f"{when}, file of the program", f"{home}/file-{number}")
         self.date(f"{when}, folder of the program", f"{home}/folder-{number}")
 
@@ -144,7 +146,7 @@ class Test:
         self.check("clock of the desktop before the answer", clock["unix"])
         if address:
             self.web(address, False)
-        server.off, hardware, self.clock_off = 0, self.clock_off, 0
+        server.off, hardware, self.clock_off, self.corrected = 0, self.clock_off, 0, True
         end = time.monotonic() + 90
         while not (clock := self.d.get("/time"))["synced"]:
             assert time.monotonic() < end, clock
@@ -166,6 +168,8 @@ def programs(test, server=None, address=None):
     test.ask(0, "first start")
     if server:
         test.answer(server, address)
+        time.sleep(3)
+        test.ask(1, "the program runs since before the answer")
         late = start_entry(d, 1, saved=True)
         wait_present(d, late, max_rtt_ms=5000)
         test.ask(0, "start after the answer", "late")
@@ -178,7 +182,7 @@ def programs(test, server=None, address=None):
         time.sleep(CLOSED)
     surface = start_entry(d, 0, saved=True)
     wait_present(d, surface, max_rtt_ms=5000)
-    test.ask(1, "from the memory")
+    test.ask(2 if server else 1, "from the memory")
     assert len(read(d, f"{HOME.format('dates')}/starts").split()) == 1, "the program started fresh"
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
     wait_app_released(d, idle)

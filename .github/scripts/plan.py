@@ -2,7 +2,7 @@
 """Choose the CI jobs of a pull request from its changed files.
 
 The kernel, the applications and the boot tests do not read the folders in GUEST. The kernel holds
-the guest tools, so their sources select its jobs too.
+the guest tools and the Linux kernel of the guests, so their sources select its jobs too.
 An unknown file selects every job. A push to main always runs every job.
 """
 import ast
@@ -15,7 +15,7 @@ from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/", "scripts/guest_windows/",
+GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/test_", "scripts/guest_windows/",
          "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/", "tools/cranos-win-agent/")
 # A person starts this workflow by hand, so a change of it needs as few jobs as a document.
 MANUAL = ".github/workflows/guest-test.yml"
@@ -117,6 +117,8 @@ def self_test():
         (["scripts/gpu_service/removed.h"], every),
         (["scripts/gpu_service/display_frame.h"], every),
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], {**kernel, "builder": True}),
+        (["scripts/guest_kernel/linux.config"], kernel), (["scripts/guest_kernel/build.py"], kernel),
+        (["scripts/guest_kernel/test_builder.py"], host),
         (["docs/audio.md", "README.md"], host), ([MANUAL], host), ([MANUAL, "docs/audio.md"], host),
         ([MANUAL, "crates/cranos-kernel/src/ui.rs"], kernel), ([".github/workflows/cranos.yml"], every),
         (["scripts/gpu_service/build.py"], {**host, "gpu": True}),

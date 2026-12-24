@@ -24,7 +24,7 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::storage_rpc::{
-    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket,
+    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{DEFAULT_SLICE_US, InitialVcpuState};
@@ -715,9 +715,7 @@ impl BspVmProxy {
 }
 
 struct BspPendingVfs {
-    vcpu_id: u8,
-    cr3: u64,
-    gva: u64,
+    req: PooledVfsReq,
     max_payload: usize,
     out_magic: u32,
     ticket: RpcTicket,
@@ -835,15 +833,17 @@ fn poll_pooled_vfs(
                             match fwd.submit(req.binding) {
                                 Ok((ticket, pending_reply)) => {
                                     *pending = Some(BspPendingVfs {
-                                        vcpu_id: req.vcpu_id,
-                                        cr3: req.cr3,
-                                        gva: req.gva,
+                                        req,
                                         max_payload,
                                         out_magic,
                                         ticket,
                                         pending_reply,
                                         completed: false,
                                     });
+                                }
+                                Err(STATUS_NOT_SENT) => {
+                                    shared.pooled_vfs.lock().put_back(req);
+                                    return false;
                                 }
                                 Err(status) => {
                                     let reply = crate::vfs_ro::VfsReply {
@@ -878,23 +878,28 @@ fn poll_pooled_vfs(
     }
 
     if let Some(cur) = pending.as_mut()
-        && let Some(res) = crate::storage_bridge::poll_vfs2_rpc(cur.ticket)
+        && let Some(res) = crate::storage_bridge::poll_guest_rpc(cur.ticket)
     {
         cur.completed = true;
         let mut cur = pending.take().expect("pending checked");
+        if res == Err(STATUS_NOT_SENT) {
+            shared.pooled_vfs.lock().put_back(cur.req);
+            cur.pending_reply.not_sent();
+            return progressed;
+        }
         let reply = cur.pending_reply.finish(res);
         let ret = unsafe {
             write_vfs_ro_reply(
                 &shared.mem,
-                cur.cr3,
-                cur.gva,
+                cur.req.cr3,
+                cur.req.gva,
                 cur.max_payload,
                 cur.out_magic,
                 &reply,
             )
         }
         .unwrap_or(u64::MAX);
-        finish_pooled_vfs(slot_idx, shared, cur.vcpu_id, ret);
+        finish_pooled_vfs(slot_idx, shared, cur.req.vcpu_id, ret);
         progressed = true;
     }
 
@@ -3030,7 +3035,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             break;
                         }
                         HC_CLOCK => {
-                            wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
+                            wr_u64(v, SAVE_RAX, crate::local_time::guest_answer(regs.rcx));
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {

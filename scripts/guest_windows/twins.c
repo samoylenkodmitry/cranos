@@ -8,7 +8,8 @@
  * With the argument "own" the program opens one window and draws the title bar itself. The
  * two buttons at the right end of this bar ask the desktop for the dock and for the whole
  * screen. The key D opens a small dialog that blocks the window. The key G makes a window
- * larger. The title shows the keys, the states from the desktop and the size of the last frame.
+ * larger. The key M names a smallest size for the window. The title shows the keys, the states from the
+ * desktop and the size of the last frame.
  *
  * With the argument "slow" the program opens one window with the title bar of the desktop. It
  * needs 700 ms for each answer to the desktop. The title shows the same numbers.
@@ -336,6 +337,11 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
         }
         show_counts(keyboard_twin);
         draw(keyboard_twin);
+        return;
+    }
+    if (own_bar && code == KEY_M) {
+        xdg_toplevel_set_min_size(keyboard_twin->toplevel, 640, 420);
+        wl_surface_commit(keyboard_twin->surface);
         return;
     }
     keyboard_twin->keys++;

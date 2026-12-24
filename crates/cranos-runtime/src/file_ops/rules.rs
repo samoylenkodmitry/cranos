@@ -5,7 +5,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
-use super::{Disk, Fault, Place, Storage, names, trash::TRASH};
+use super::{Disk, Fault, Place, Storage, names, trash::TRASH, user};
 use crate::sleeping_linux::ASLEEP;
 use crate::storage_service::FsKind;
 
@@ -165,6 +165,8 @@ pub struct Survey {
     systems: Vec<(System, Place)>,
     windows_names: bool,
     snapshots: bool,
+    /// The home folder of the person is on this volume.
+    has_home: bool,
 }
 
 impl Survey {
@@ -267,7 +269,8 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     {
         systems.push((System::Windows, root));
     }
-    Ok(Survey { systems, windows_names: windows_reads(volume.fs), snapshots: volume.fs == FsKind::Btrfs })
+    let has_home = user::exists(storage, vol).await?;
+    Ok(Survey { systems, windows_names: windows_reads(volume.fs), snapshots: volume.fs == FsKind::Btrfs, has_home })
 }
 
 impl<S: Storage> Disk<'_, S> {
@@ -345,6 +348,10 @@ pub fn refuses_new(survey: &Survey, folder: &Place) -> Option<String> {
 /// Returns the reason when nobody may rename, move or delete the entry at `place`.
 pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<String> {
     refuses_place(survey, place)
+        .or_else(|| {
+            let is_home = survey.has_home && user::home(place.vol()) == *place;
+            is_home.then(|| "This is your Home folder. CranOS needs it at this place. You can change everything in it.".into())
+        })
         .or_else(|| keeps_programs(place).then(|| "CranOS keeps its programs here.".into()))
         .or_else(|| claimed(claims, place))
 }

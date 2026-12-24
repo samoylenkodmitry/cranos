@@ -60,6 +60,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     hotkeys_custom: false,
     profiles: Vec::new(),
     apps: Vec::new(),
+    user_volume: None,
     unknown: Vec::new(),
 });
 

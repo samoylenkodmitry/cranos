@@ -20,6 +20,7 @@ pub mod rules;
 pub mod select;
 mod transfer;
 mod trash;
+pub mod user;
 
 pub use place::Place;
 pub use rules::{Claim, Survey, Volume};
@@ -294,6 +295,8 @@ impl Stat {
 
 const O_EXCL: u32 = 0o200;
 const RENAME_NOREPLACE: u32 = 1;
+/// The mode of a new folder.
+const FOLDER_MODE: u32 = 0o755;
 
 impl<S: Storage> Disk<'_, S> {
     async fn send(&self, place: &Place, write: bool, op: u16, args: (u64, u32, u32), data: &[u8]) -> Result<VfsMessage, Fault> {
@@ -453,7 +456,7 @@ impl<S: Storage> Disk<'_, S> {
                 let place = folder.child(&names::numbered(wanted, number));
                 place.check()?;
                 self.check_new(survey, &place)?;
-                match self.make_folder(&place, 0o755).await {
+                match self.make_folder(&place, FOLDER_MODE).await {
                     Err(Fault::Status(STATUS_EEXIST)) if name.is_none() && number < names::MAX_NUMBER => number += 1,
                     Err(fault) => return Err(fault),
                     Ok(()) => {

@@ -345,9 +345,16 @@ pub struct SystemConfig {
     pub hotkeys_custom: bool,
     pub profiles: Vec<ContainerProfile>,
     pub apps: Vec<AppRecord>,
+    /// The identity of the volume with the files of the person. See `file_ops::user`.
+    pub user_volume: Option<String>,
     /// Lines of the file whose keys this version does not know. A newer version wrote them.
     /// They go back into the file unchanged.
     pub unknown: Vec<String>,
+}
+
+/// A name of a file system and the hexadecimal digits of its identity.
+fn valid_volume_identity(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
@@ -819,6 +826,12 @@ impl SystemConfig {
                 pref.persistence.as_str()
             ));
         }
+        if let Some(id) = &self.user_volume {
+            if !valid_volume_identity(id) {
+                return Err("invalid volume of the person");
+            }
+            body.push_str(&format!("files.user_volume={id}\n"));
+        }
         for key in &self.muted {
             body.push_str(&format!("notices.{key}=off\n"));
         }
@@ -1073,6 +1086,8 @@ impl SystemConfig {
                         target,
                     });
                 }
+                // A broken line does no harm. CranOS finds the folder without it.
+                "files.user_volume" => cfg.user_volume = Some(String::from(value)).filter(|id| valid_volume_identity(id)),
                 _ if key.starts_with("boot_app.") => {
                     let rest = &key["boot_app.".len()..];
                     let builtin = rest.strip_prefix("builtin.").and_then(BuiltinBootApp::parse);

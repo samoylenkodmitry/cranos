@@ -426,7 +426,7 @@ fn lock_page(shared: &Shared) {
     for line in [
         "The lock screen takes keys only from this computer, not from the network. Open programs continue behind it.",
         "The password does not encrypt the disk. A person can start another system on this computer and read the \
-         files. A program with access to the raw disk can remove the password while the desktop is open.",
+         files and the saved memory of closed programs. A program with access to the raw disk can remove the password while the desktop is open.",
         "If you forget the password, start another system and remove the file EFI/cranos/LOCK.KEY from the EFI \
          partition.",
     ] {

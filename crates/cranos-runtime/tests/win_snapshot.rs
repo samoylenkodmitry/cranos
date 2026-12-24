@@ -869,3 +869,12 @@ fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
     let wrong = vec![CowRun { first: 5, pages: 3, dropped: false }, CowRun { first: 7, pages: 1, dropped: false }];
     assert!(StoredWindows { disks: vec![wrong], ..record }.encode().is_err());
 }
+
+/// An older CranOS can have written the copy on the disk. After a change of a device or of its record raise
+/// [`WIN_GUEST_LAYOUT_VERSION`] and put the new sum here. CranOS then prepares Windows again.
+#[test]
+fn a_changed_device_has_a_new_version() {
+    let record = encode_manifest(&sample_manifest(clean_source())).unwrap();
+    let sum: String = sha256_bytes(&record)[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!((WIN_GUEST_LAYOUT_VERSION, sum.as_str()), (1, "0620bc4e55d001f5"));
+}

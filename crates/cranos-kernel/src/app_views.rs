@@ -7,13 +7,14 @@ use alloc::vec::Vec;
 
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{
-    Badge, ButtonKind, ContentBar, CursorText, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
+    Badge, ButtonKind, ContentBar, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
     ProgramRow, PushButton, ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar,
     Switch, TextArea, TextField, ToggleButton, Toolbar,
 };
 use cranos_shell::document::{CodeActions, Document, Snippet, code_color};
 use cranos_shell::files::bytes_text;
 use cranos_shell::icons::Symbol;
+use cranos_shell::text_page::TextPage;
 use cranos_shell::theme::{code, metric, palette, radius, size, space, strong, text};
 use cranpose::prelude::*;
 
@@ -318,23 +319,16 @@ pub fn EditorView(
             PushButton("editor:save".into(), "Save".into(), ButtonKind::Normal, st.dirty, save);
             PushButton("editor:run".into(), "Run".into(), ButtonKind::Primary, true, act(&sh, UiAction::EditorRun));
         });
-        let (st, sh) = (Rc::clone(state), Rc::clone(shared));
-        Column(
-            Modifier::empty()
-                .fill_max_width()
-                .weight(1.0)
-                .background(palette().content)
-                .vertical_scroll(scroll, false)
-                .padding_symmetric(0.0, space::S),
-            ColumnSpec::default(),
-            move || {
-                let edit = typing_body.map(|edit| edit.within(&st.source));
-                let mut start = 0;
-                for (index, line) in st.source.split('\n').enumerate() {
-                    code_line(&st, (index, start, line), edit, caret_visible, &sh);
-                    start += line.len() + 1;
-                }
-            },
+        let is_asm = state.is_asm;
+        TextPage(
+            "editor:line".into(),
+            state.source.clone(),
+            typing_body,
+            caret_visible,
+            Rc::new(move |line: &str| code_color(line, is_asm)),
+            scroll,
+            Modifier::empty().fill_max_width().weight(1.0),
+            type_into(shared, InputTarget::EditorBody),
         );
         Separator(0.0);
         let st = Rc::clone(state);
@@ -373,38 +367,6 @@ fn scripts(state: &Rc<EditorUiState>, shared: &Shared) {
     if state.ram_files.is_empty() {
         Note("Saved files stay in memory until the restart.".into(), palette().label_secondary);
     }
-}
-
-/// One line of the editor: its number, its first byte in the text and its characters.
-fn code_line(state: &Rc<EditorUiState>, line: (usize, usize, &str), edit: Option<TextEdit>, caret: bool, shared: &Shared) {
-    let p = palette();
-    let (index, start, line) = line;
-    let end = start + line.len();
-    let cursor = edit.map(|edit| edit.cursor()).filter(|at| (start..=end).contains(at));
-    let here = cursor.is_some();
-    let selected = edit.map_or(0..0, |edit| edit.selection());
-    let selected = selected.start.clamp(start, end) - start..selected.end.clamp(start, end) - start;
-    let shown = String::from(if line.is_empty() { " " } else { line });
-    let cursor = cursor.filter(|_| caret).map(|at| at - start);
-    let ink = code_color(line, state.is_asm);
-    let select = crate::ui_kit::edit(shared, move |s| s.place_editor_cursor(end));
-    Button(
-        Modifier::empty()
-            .fill_max_width()
-            .test_tag(format!("editor:line:{}", index + 1))
-            .background(if here { p.group } else { Color::TRANSPARENT })
-            .padding_symmetric(space::M, 2.0),
-        ButtonSpec::default(),
-        select,
-        move || {
-            let (shown, selected) = (shown.clone(), selected.clone());
-            Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
-                let number = if here { p.label } else { p.label_tertiary };
-                Text(format!("{}", index + 1), Modifier::empty().width(34.0), code(number, size::CAPTION));
-                CursorText(shown.clone(), selected.clone(), cursor, false, Modifier::empty(), code(ink, size::BODY));
-            });
-        },
-    );
 }
 
 /// What the chat shows besides the messages.

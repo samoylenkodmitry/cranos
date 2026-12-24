@@ -996,7 +996,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
                 kind_name: if is_unfinished(&entry.name) { "Unfinished copy" } else { media.category() },
                 bytes: (!entry.is_dir).then_some(entry.size),
                 selected: state.selection.has(&entry.name) || (state.selection.names().is_empty() && state.path_of(entry) == state.selected_path),
-                edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name)),
+                edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name, ui_kit::type_into(&shared.0, InputTarget::FilesName))),
             }
         })
         .collect();
@@ -1038,7 +1038,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
         up: path.len().checked_sub(2).map(|above| path[above].1.clone()),
         query: state.search_query.clone(),
         cursor: cursors.search,
-        focus_query: edit(shared, |s| s.desktop.active_input = InputTarget::FilesSearch),
+        edit_query: ui_kit::type_into(&shared.0, InputTarget::FilesSearch),
         more: menu_now(shared, space_menu),
         on_space: {
             let shared = shared.clone();

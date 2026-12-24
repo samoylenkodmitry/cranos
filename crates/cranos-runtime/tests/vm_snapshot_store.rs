@@ -18,6 +18,8 @@ macro_rules! kprintln {
 }
 pub(crate) use kprintln;
 
+#[path = "../../cranos-kernel/src/chunk_reader.rs"]
+mod chunk_reader;
 #[path = "../../cranos-kernel/src/spare_work.rs"]
 mod spare_work;
 #[path = "../../cranos-kernel/src/sync.rs"]

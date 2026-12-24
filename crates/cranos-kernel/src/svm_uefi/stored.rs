@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
 use cranos_runtime::win_platform::{AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet};
@@ -36,6 +37,8 @@ pub(super) struct StoredGuest {
     picture: Vec<(usize, u64)>,
     disks: Vec<Arc<FrozenCowLayer>>,
     network_card: bool,
+    /// The connection of the agent, for a guest with the agent of CranOS.
+    agent: Option<LocalTcpServer>,
     starts: AtomicU64,
 }
 
@@ -58,6 +61,7 @@ pub(super) struct Halted<'a> {
     pub now_ns: u64,
     pub now_tsc: u64,
     pub registers: Registers,
+    pub agent: Option<LocalTcpServer>,
 }
 
 /// Registers that live outside the control block of the processor.
@@ -111,8 +115,8 @@ pub(super) fn find(
     let Some(copy) = STORED.lock().clone() else {
         return Ok(None);
     };
-    if wish.agent_mode {
-        return Err(String::from("the copy has no connection to the agent of CranOS"));
+    if copy.agent.is_some() != wish.agent_mode {
+        return Err(String::from("only one of them has the agent of CranOS"));
     }
     // The system in the memory has drivers for its cards. A card cannot appear or go.
     if copy.network_card != (wish.network != GuestNetwork::NoCard) {
@@ -234,6 +238,7 @@ pub(super) fn keep(
         picture,
         disks: disk.take_changes(),
         network_card: exec.pci.has_network_card(),
+        agent: guest.agent,
         starts: AtomicU64::new(0),
     });
     kprintln!("[uefi] stored the halted guest: {}", copy.describe());
@@ -251,6 +256,11 @@ impl StoredGuest {
 
     fn changed_pages(&self) -> usize {
         self.disks.iter().map(|disk| disk.page_count()).sum()
+    }
+
+    /// The connection of the agent at the end of the stored guest.
+    pub(super) fn agent(&self) -> Option<LocalTcpServer> {
+        self.agent.clone()
     }
 
     pub(super) fn varstore(&self) -> &[u8] {

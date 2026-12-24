@@ -2321,6 +2321,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode);
+    if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
+        agent_host.start_from_copy(tcp);
+    }
     let may_leave = cfg.network == GuestNetwork::Full;
     let mut net_lease = may_leave
         .then(|| crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok())
@@ -3206,8 +3209,6 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                     unsafe { read_flash_slice(&flash_frames, fw_start_off, &mut flash) };
                     let done = if started_from != "firmware" {
                         Err(String::from("this guest came from a stored one"))
-                    } else if agent_mode {
-                        Err(String::from("the agent of CranOS is connected to this guest"))
                     } else if flash[fw_varstore_len..] != fw_bytes[fw_varstore_len..] {
                         Err(String::from("the guest changed its firmware"))
                     } else {
@@ -3229,6 +3230,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                                 apic_base: apic_base_msr,
                                 irr: lapic_irr,
                             },
+                            agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
                         };
                         stored::source_of(&fw_bytes, &disk, ram_bytes)
                             .and_then(|source| stored::keep(halted, &mut disk, source))

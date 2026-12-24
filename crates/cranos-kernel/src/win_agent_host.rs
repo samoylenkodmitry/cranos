@@ -308,6 +308,13 @@ impl WinAgentHost {
         }
     }
 
+    /// The agent in a stored guest still has the connection to the CranOS of that time. A reset ends it at
+    /// once. The agent then connects to this CranOS.
+    pub fn start_from_copy(&mut self, tcp: LocalTcpServer) {
+        self.tcp = tcp;
+        self.tcp.force_reset();
+    }
+
     /// Returns `true` once whenever Recovery Desktop was freshly opened so the caller can
     /// invalidate its Bochs VBE diff cache and immediately blit a fresh GOP frame.
     pub fn take_recovery_opened(&mut self) -> bool {

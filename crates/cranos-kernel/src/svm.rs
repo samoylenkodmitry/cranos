@@ -5772,7 +5772,12 @@ pub async fn run_installed_with_handoff(
         && target.home.is_some()
         && !crate::vm_snapshot_store::forget(&app_key).await;
     let mut app_snap_candidate = app_snap_candidate.filter(|_| !stays);
-    if let Some(card) = kept_card.filter(|_| !stays) {
+    let kept_card = if stays {
+        kept_card.map(|_| Err(String::from("the disk did not remove the old copy")))
+    } else {
+        kept_card
+    };
+    if let Some(card) = kept_card {
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
         let lease = match card {
             Ok(card) => card.attach().await,

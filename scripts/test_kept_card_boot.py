@@ -10,8 +10,9 @@ nothing about the driver or the speed of a card.
 3. No place is free for one more program. The program with the longest wait ends. A program that does not
    close stays open, and the next one ends.
 4. The service ends. The programs start new, and the desktop says why.
-5. A restart asks the waiting programs to close.
-6. After a power cut the program starts new, and the desktop says why.
+5. An OpenGL program with its own home folder goes on.
+6. A restart asks the waiting programs to close. They start new after it, without a message.
+7. After a power cut the programs start new, and the desktop says why.
 
 The host needs KVM with nested AMD SVM, the Vulkan headers and the kernel of the guests.
 """
@@ -33,13 +34,23 @@ from test_task_boot import probe
 
 HERE = Path(__file__).resolve().parent
 # The first program does not close on a request, like a program with an open question.
-PROGRAMS = {"stays": "Stays", **{f"cube{n}": f"Cube {n}" for n in range(1, 10)}}
+PROGRAMS = {"stays": "Stays", **{f"cube{n}": f"Cube {n}" for n in range(1, 10)}, "gears": "Gears"}
+HOME = "/vol0/homes/gears"
 # The program with the picture and the one with the memory check have a card connection each.
 START = """#!/bin/bash
 /mnt/card_memory &
 exec vkcube --wsi wayland
 """
 STAYS = "#!/bin/bash\nexec /mnt/card_memory stay\n"
+# OpenGL works on top of Vulkan in a guest. The home counts the starts.
+GEARS = """#!/bin/bash
+/mnt/card_memory &
+starts=0
+[[ ! -f $HOME/starts ]] || read -r starts <"$HOME/starts"
+echo $((starts + 1)) >"$HOME/starts"
+exec eglgears_wayland
+"""
+WINDOW = {"stays": "run=", "gears": "eglgears"}
 NEW = "CranOS could not keep the picture memory of {}. It starts new."
 
 
@@ -56,7 +67,7 @@ class Session:
 
     def kept(self):
         """The programs that wait with their card, the longest wait first."""
-        return [re.fullmatch(r"cards/(\w+)\+venus", card["program"])[1] for card in self.service().get("kept", [])]
+        return [re.match(r"cards/(\w+)\+venus", card["program"])[1] for card in self.service().get("kept", [])]
 
     def windows(self):
         return self.desktop.get("/vm/window").get("v2_windows", [])
@@ -78,7 +89,7 @@ class Session:
             assert surface in surfaces(state), f"the program ended: {self.text()[-3000:]}"
             titles = [w["title"] for w in state.get("v2_windows", []) if w["commit_seq"]]
             runs = [run for run in re.findall(r"run=(\w+)", " ".join(titles)) if run not in known]
-            return runs and (name == "stays" or "vkcube" in titles) and runs[0]
+            return runs and any(WINDOW.get(name, "vkcube") in title for title in titles) and runs[0]
 
         run = wait_for("picture and check of the memory", shown, seconds)
         after, first = time.monotonic() - began, self.check(run)[1]
@@ -96,6 +107,12 @@ class Session:
         self.desktop.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
         self.gone(surface)
         print(f"  closed after {time.monotonic() - began:.2f} s, waiting: {self.kept()}", flush=True)
+
+    def starts(self):
+        return self.desktop.post("/storage/vfs", {"action": "read", "path": f"{HOME}/starts"})["text"].strip()
+
+    def picture(self, title):
+        return next(w["commit_seq"] for w in self.windows() if title in w["title"])
 
     def told(self, name):
         return self.text().count(NEW.format(PROGRAMS[name]))
@@ -194,19 +211,34 @@ def lose_service(session):
     print("PASS the end of the service ends the waiting programs, and the desktop says so", flush=True)
 
 
+def open_gl_and_home(session):
+    surface, run = session.start("gears")
+    assert session.starts() == "1"
+    session.close(surface)
+    assert "gears" in session.kept(), session.service()
+    surface, again = session.start("gears", 20)
+    seen = session.picture("eglgears")
+    wait_for("new pictures of the OpenGL program", lambda: session.picture("eglgears") > seen + 20, 30)
+    assert again == run and session.starts() == "1", (run, again, session.starts())
+    session.desktop.screen("gears")
+    session.close(surface)
+    print("PASS an OpenGL program with a home goes on", flush=True)
+
+
 def restart(session):
     d = session.desktop
     waiting = session.kept()
-    assert "cube1" in waiting, waiting
-    told = session.told("cube1")
+    assert "cube1" in waiting and "gears" in waiting, waiting
+    told = session.told("cube1") + session.told("gears")
     d.press(tag="bar:system")
     d.press(tag="menu:restart")
     wait_for("question", lambda: d.controls(tag="restart:confirm", reachable=True), 5)
     assert not [c["label"] for c in d.controls() if "will start new" in c["label"]], d.controls()
     d.press(tag="restart:confirm")
     wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 90)
-    assert session.told("cube1") == told
-    assert "wake 'cards/cube1+venus'" in session.text(), session.text()[-3000:]
+    assert session.told("cube1") + session.told("gears") == told
+    for name in ("cube1", "gears"):
+        assert f"wake 'cards/{name}+" in session.text(), session.text()[-3000:]
     print("PASS a restart wakes the waiting programs and asks them to close", flush=True)
 
 
@@ -215,25 +247,32 @@ def first_boot(session):
     end_in_settings(session, runs)
     full_card(session)
     lose_service(session)
+    open_gl_and_home(session)
     restart(session)
 
 
 def second_boot(session):
     copies = session.desktop.get("/vm/snapshots")
-    assert "cube" not in str(copies["store"]["slots"]), copies["store"]
-    surface, run = session.start("cube1")
-    session.close(surface)
+    assert not re.search("cube|gears", str(copies["store"]["slots"])), copies["store"]
+    runs = {}
+    for name in ("cube1", "gears"):
+        surface, runs[name] = session.start(name)
+        session.close(surface)
+    assert session.starts() == "2" and not session.told("gears"), session.starts()
     wait_for("copy on the disk", lambda: not session.desktop.get("/vm/snapshots")["saving"], 120)
     print("  the power fails while the program waits", flush=True)
-    return run
+    return runs
 
 
 def third_boot(session, before):
-    wait_for("message", lambda: session.told("cube1"), 60)
-    surface, run = session.start("cube1")
-    assert run != before
-    session.close(surface)
-    assert session.start("cube1", 20)[1] == run
+    for name, number in (("cube1", "2"), ("gears", "3")):
+        wait_for("message", lambda: session.told(name), 60)
+        surface, run = session.start(name)
+        assert run != before[name]
+        session.close(surface)
+        surface, again = session.start(name, 20)
+        assert again == run and session.starts() == number, session.starts()
+        session.close(surface)
     print("PASS after a power cut the program starts new, and the desktop says why", flush=True)
 
 
@@ -250,11 +289,14 @@ def main():
         checker = build_client(tmp, HERE / "test_card_memory.c", ("-lvulkan",))
         (tmp / "cube.sh").write_text(START)
         (tmp / "stays.sh").write_text(STAYS)
+        (tmp / "gears.sh").write_text(GEARS)
+        scripts = {"stays": "stays.sh", "gears": "gears.sh"}
         image = tmp / "cards.img"
         shutil.copyfile(args.image, image)
-        add_files(image, {"/card_memory": checker, **{
-            f"/apps/{name}.sh": tmp / ("stays.sh" if name == "stays" else "cube.sh") for name in PROGRAMS}})
+        add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"), **{
+            f"/apps/{name}.sh": tmp / scripts.get(name, "cube.sh") for name in PROGRAMS}})
         (tmp / "more/cranos").mkdir(parents=True)
+        (tmp / "more" / HOME.removeprefix("/vol0/")).mkdir(parents=True)
         shutil.copyfile(args.service, tmp / "more/cranos/software-gpu-service.img")
         store = tmp / "snapshots.img"
         with store.open("wb") as file:
@@ -265,7 +307,8 @@ def main():
         store.unlink()
         build_storage_initrd(tmp / "STORAGE.CPO")
         (tmp / "LINUX.CFG").write_text("".join(
-            f"cards {name}+render=venus {label}\n" for name, label in PROGRAMS.items()))
+            f"cards {name}+render=venus{f'+home=dir:{HOME}' if name == 'gears' else ''} {label}\n"
+            for name, label in PROGRAMS.items()))
         build_image(str(args.efi), str(tmp / "esp.img"), None, extra_esp_files=[
             ("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(tmp / "LINUX.CFG")),
             ("STORAGE.CPO", str(tmp / "STORAGE.CPO"))])
@@ -290,8 +333,8 @@ def main():
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
 
         boot("first", first_boot)
-        run = boot("second", second_boot)
-        boot("third", third_boot, run)
+        runs = boot("second", second_boot)
+        boot("third", third_boot, runs)
     print("PASS KEPT CARD")
 
 

@@ -28,6 +28,7 @@ from test_home_files_boot import must, names, text, wait
 from test_linux_base_boot import GuestImage
 from test_pooled_vfs_boot import NET_CFG, build_initrd, build_storage_initrd, start_qemu, vfs, wait_storage_ready
 from test_rust_app import Desktop
+from test_shell_boot import turns_off
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS / "linux_app"))
@@ -290,14 +291,15 @@ def main():
             proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
                                          memory_mib=16384 if args.wine else 8192)
             try:
-                d = Desktop(CranosClient("127.0.0.1", port), args.capture)
+                client = CranosClient("127.0.0.1", port)
+                d = Desktop(client, args.capture)
                 wait_storage_ready(d)
                 wait_for("common Linux", lambda: "base:@linux" in str(d.get("/vm/snapshots")), 120)
                 vfs(d, "mkdir", HOMES)
                 for step in steps:
                     step(Boot(d, rows))
-                # The storage service writes the last changes within one second.
-                time.sleep(3)
+                # A program does not write each change to the disk at once. The service does it here.
+                turns_off(client, log, lambda: d.post("/poweroff", {}))
             finally:
                 proc.terminate()
                 proc.wait(timeout=20)

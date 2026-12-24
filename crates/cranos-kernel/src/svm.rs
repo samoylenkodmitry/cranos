@@ -3236,16 +3236,12 @@ impl VmExecState<'_> {
                         }
                     }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL => {
-                        if let Some(Window::Application(id, ..)) = self.window {
-                            crate::live_window::note_snapshot_poll(id);
-                        }
-                        let val = if let Some(Window::Application(id, ..)) = self.window
-                            && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
-                        {
-                            SINGLE_VCPU_SAVE_ORDER.take()
-                        } else {
-                            0
+                        let id = match self.window {
+                            Some(Window::Application(id, ..)) => Some(id),
+                            _ => None,
                         };
+                        let order = id.and_then(|id| save_order(id.surface));
+                        let val = crate::home_mark::guest_asks(id, order, self.regs.rbx, self.regs.rcx);
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
@@ -5576,7 +5572,11 @@ pub async fn run_installed_with_handoff(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
+        // A program that keeps no memory has no old one to miss.
+        home_number = Some(match target.keep_memory {
+            true => crate::home_mark::start(&app_key, &folder, &target.label).await,
+            false => 0,
+        });
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5714,7 +5714,8 @@ pub async fn run_installed_with_handoff(
     // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
     // instead of reusing or capturing `app:{app_key}`, because `app_key` does not capture per-run
     // mount policies and a restored `app:` snapshot would keep stale mounts/vfs_ro flags.
-    let allow_app_snap = !is_zygote && target.mounts.is_empty();
+    // The memory of a program with the switch off never becomes a copy.
+    let allow_app_snap = !is_zygote && target.mounts.is_empty() && target.keep_memory;
     let base_mounts_str: String = target
         .mounts
         .iter()
@@ -6183,7 +6184,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::svm_mmio::GuestDiskFile::Ext4(
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(
         crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
             .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
             .map_err(|e| format!("open gpu-service.img: {e}"))?,

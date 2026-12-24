@@ -11,7 +11,7 @@ use cranos_runtime::dock::catalog_index;
 use cranos_runtime::focus_contract::{
     DockLayoutPlan, HostWindowId, V2DockTask, compute_dock_layout,
 };
-use cranos_runtime::system_config::{BootApp, container_key};
+use cranos_runtime::system_config::{BootApp, BuiltinBootApp, container_key};
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::menu::{Command, MenuItem, menu_width};
@@ -32,6 +32,8 @@ use crate::ui::{UiAction, UiHandle, UiShared};
 #[derive(Clone, PartialEq)]
 enum Program {
     Builtin(AppId),
+    /// Page of System Settings with an icon of its own. It never counts as running.
+    Installer,
     /// Entry of the Linux catalog.
     Linux { index: usize, key: String, label: String },
     /// Running program that uses the common window of the guests.
@@ -42,7 +44,7 @@ impl Program {
     /// A program that is not installed has no icon.
     fn find(app: &BootApp, catalog: &[cranos_runtime::linux_app::Entry]) -> Option<Self> {
         match app {
-            BootApp::Builtin(app) => Some(Self::Builtin(AppId::from_builtin_boot_app(*app))),
+            BootApp::Builtin(app) => Some(AppId::from_builtin_boot_app(*app).map_or(Self::Installer, Self::Builtin)),
             BootApp::Container(key) => Self::of_entry(catalog, catalog_index(catalog, key)?),
             BootApp::App(_) => None,
         }
@@ -57,6 +59,7 @@ impl Program {
     fn app(&self) -> Option<BootApp> {
         match self {
             Self::Builtin(id) => id.to_builtin_boot_app().map(BootApp::Builtin),
+            Self::Installer => Some(BootApp::Builtin(BuiltinBootApp::Installer)),
             Self::Linux { key, .. } => Some(BootApp::Container(key.clone())),
             Self::Guest(guest) => {
                 let catalog = live_window::catalog();
@@ -69,6 +72,7 @@ impl Program {
     fn name(&self) -> String {
         match self {
             Self::Builtin(id) => id.dock_label().to_ascii_lowercase(),
+            Self::Installer => String::from(BuiltinBootApp::Installer.id()),
             Self::Linux { key, .. } => format!("container:{key}"),
             Self::Guest(guest) => guest_tag(guest),
         }
@@ -81,6 +85,7 @@ impl Program {
     fn open(&self) -> UiAction {
         match self {
             Self::Builtin(id) => UiAction::open(*id),
+            Self::Installer => UiAction::OpenAppInstaller,
             Self::Linux { index, .. } => UiAction::OpenOrResumeContainer(*index),
             Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, dock: false },
         }
@@ -239,6 +244,18 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
 fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Program) -> DockItem {
     let (entry, label, running) = match program {
         Program::Builtin(id) => return builtin_item(shared, d, *id),
+        Program::Installer => {
+            return DockItem {
+                tag: format!("dock:{}", program.name()),
+                name: String::from(BuiltinBootApp::Installer.name()),
+                icon: AppIcon::Installer,
+                badge: String::new(),
+                running: false,
+                open: false,
+                movable: false,
+                on_click: Action::new(act(shared, program.open())),
+            };
+        }
         Program::Linux { index, label, .. } => (Some(*index), label, live_window::is_program_running(*index)),
         Program::Guest(guest) => (guest.entry, &guest.label, true),
     };
@@ -638,6 +655,9 @@ fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<Menu
                 };
                 let click = move || shared.borrow_mut().actions.push(UiAction::dock_click(id));
                 Command::new(id.name(), click).hint(state)
+            }
+            Program::Installer => {
+                Command::new(BuiltinBootApp::Installer.name(), act(&shared, program.open()))
             }
             Program::Linux { label, .. } | Program::Guest(CommonGuest { label, .. }) => {
                 Command::new(label.clone(), act(&shared, program.open()))

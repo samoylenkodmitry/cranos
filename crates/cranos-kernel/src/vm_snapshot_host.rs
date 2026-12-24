@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
-use crate::vm_snapshot_store::{Expected, save};
+use crate::vm_snapshot_store::{Expected, save, wipe};
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
@@ -29,7 +29,9 @@ use crate::svm::{
 };
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::kept_memory::Rules;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::linux_app::Entry;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
     SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
@@ -510,6 +512,9 @@ static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new(
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
+    if snap.name.starts_with("app:") && !wipe::allows(snap.store_key()) {
+        return;
+    }
     let mut list = SNAPSHOTS.lock();
     list.retain(|s| s.name != snap.name);
     list.push(snap);
@@ -517,12 +522,34 @@ pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
 
 /// Keeps the memory of a program in the RAM and starts its way to the disk.
 pub fn keep(copy: save::Copy) {
+    if !wipe::allows(&copy.key) {
+        crate::kprintln!("[vm-snapshot] '{}' keeps no memory", copy.key);
+        return;
+    }
     insert_snapshot(Arc::clone(&copy.snap));
     save::start(copy);
 }
 
+/// The person can change the switch "Keep programs after a close" of a container at any time. The copies
+/// of a container with the switch off leave the RAM here and the disk soon.
+fn follow_catalog() {
+    static SEEN: SpinMutex<Option<Arc<[Entry]>>> = SpinMutex::new(None);
+    let Some(catalog) = crate::live_window::saved_catalog() else { return };
+    let mut seen = SEEN.lock();
+    if seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &catalog)) {
+        return;
+    }
+    let row = |entry: &Entry| (crate::session_end::memory_name(entry), entry.keep_memory);
+    let rules = Rules::new(catalog.iter().map(row).collect());
+    *seen = Some(catalog);
+    drop(seen);
+    SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
+    wipe::set_rules(rules);
+}
+
 /// Works on the copies of closed programs. Returns false when it has nothing to do.
 pub fn step() -> bool {
+    follow_catalog();
     // A running guest takes memory when it uses it. It would end without a free block.
     if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
         let _ = take_memory(0);

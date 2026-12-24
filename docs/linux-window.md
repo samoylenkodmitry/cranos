@@ -53,8 +53,10 @@ The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with 
 The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and builds the new image. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
 
 ```sh
-python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts
+python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts --venus "$VENUS"
 ```
+
+Set `VENUS` to a folder with the extracted Arch package vulkan-virtio. Without `--venus` the new programs get no graphics card.
 
 pacman requires a valid Arch signature on every downloaded package. Arch does not sign its package databases. The builder makes a new GnuPG home from the public Arch keyring and copies only its public files into the image. It does not read `/etc/pacman.d/gnupg`. The installer rejects a package after any signature failure. It then writes no image. The receipt and the App Installer show the error from pacman.
 
@@ -200,7 +202,7 @@ A program opens an `http`, `https` or `mailto` address with `xdg-open` or its ow
 - A link waits while a menu or a dialog of the desktop is open. After 30 seconds it ends.
 - The grants of a container stay the same. A sender without a network permission gets no answer from the page.
 
-A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
+A closed program can come back from its kept memory. The page of the container in Settings has the switch "Keep programs after a close". It is on for each new container. With the switch off a closed program ends, and CranOS never saves its memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 

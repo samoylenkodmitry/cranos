@@ -38,6 +38,8 @@ use crate::vm_snapshot_host::LiveVmSnapshot;
 pub mod create;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
+#[path = "vm_snapshot_store/wipe.rs"]
+pub mod wipe;
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
 const MIN_STORE_BYTES: u64 = 64 * 1024 * 1024;
@@ -346,11 +348,8 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
     Ok(Some(backing))
 }
 
-fn cancel_prefetch_for(app_key: &str) {
-    let mut pf = PREFETCH.lock();
-    if pf.as_ref().is_some_and(|p| p.app_key == app_key) {
-        *pf = None;
-    }
+fn cancel_prefetch_for(ends: impl Fn(&str) -> bool) {
+    drop(PREFETCH.lock().take_if(|state| ends(&state.app_key)));
 }
 
 fn verify_chunks_sha256(
@@ -550,7 +549,8 @@ pub fn step_prefetch() -> Option<String> {
         let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
-            if used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
+            if !wipe::allows(&slot.app_key)
+                || used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
                 || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
             {
                 continue;
@@ -692,6 +692,9 @@ fn begin_load(
     expected: Expected,
     accept: &impl Fn(&SnapshotManifest) -> bool,
 ) -> Option<PrefetchState> {
+    if !wipe::allows(app_key) {
+        return None;
+    }
     // The preparation after the boot can have a part of this memory.
     let adopted = PREFETCH.lock().take_if(|state| state.app_key == app_key);
     let mut guard = STORE.lock();
@@ -756,7 +759,7 @@ pub async fn load_snapshot(
 /// Removes `app_key` for this boot at once. A job brings the change to the disk. Returns true after a change.
 pub fn delete_slot(app_key: &str) -> bool {
     save::cancel(app_key);
-    cancel_prefetch_for(app_key);
+    cancel_prefetch_for(|key| key == app_key);
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
         save::remove_later(remove(app_key.into()));
@@ -770,7 +773,7 @@ pub fn delete_slot(app_key: &str) -> bool {
 /// Removes `app_key`. Returns true when no later boot can load it.
 pub async fn forget(app_key: &str) -> bool {
     save::cancel(app_key);
-    cancel_prefetch_for(app_key);
+    cancel_prefetch_for(|key| key == app_key);
     remove(app_key.into()).await
 }
 
@@ -815,6 +818,9 @@ pub fn has_slot(app_key: &str) -> bool {
 
 /// Returns what the persisted slot of `app_key` knows about its home.
 pub fn home_seq(app_key: &str) -> Option<u64> {
+    if !wipe::allows(app_key) {
+        return None;
+    }
     let mut guard = STORE.lock();
     let slots = &ensure_store_open(&mut guard)?.index.slots;
     Some(slots.iter().find(|s| s.app_key == app_key)?.home_write_seq)
@@ -822,6 +828,7 @@ pub fn home_seq(app_key: &str) -> Option<u64> {
 
 /// JSON summary of persisted slots in `vol0:/cranos/snapshots.img` for `/vm/snapshots`.
 pub fn status_json() -> String {
+    let wipes = wipe::is_due();
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
         return create::unmounted_status_json();
@@ -840,7 +847,7 @@ pub fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"mounted\":true,\"capacity_mib\":{},\"seq\":{},\"slots\":[{}]}}",
+        "{{\"mounted\":true,\"capacity_mib\":{},\"seq\":{},\"wipes\":{wipes},\"slots\":[{}]}}",
         store.capacity >> 20,
         store.index.seq,
         items.join(",")

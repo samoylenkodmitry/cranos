@@ -124,6 +124,11 @@ pub fn catalog() -> Arc<[linux_app::Entry]> {
         .unwrap_or_else(|| Arc::from(Vec::new()))
 }
 
+/// Like [`catalog`]. `None`: CranOS found no file or cannot read it.
+pub fn saved_catalog() -> Option<Arc<[linux_app::Entry]>> {
+    CATALOG.lock().clone()
+}
+
 /// Saves a validated Linux container catalog to `/esp/EFI/cranos/LINUX.CFG` in the background
 /// and updates the live in-memory catalog immediately without requiring a reboot.
 pub fn save_catalog_edit(
@@ -533,6 +538,7 @@ struct Windows {
     /// The guest in the common window at the last [`sync`].
     shown: Option<Binding>,
     closed: Option<String>,
+    last_tick: u64,
 }
 
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
@@ -540,6 +546,7 @@ static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     menu: false,
     shown: None,
     closed: None,
+    last_tick: 0,
 });
 
 struct Window {
@@ -566,7 +573,7 @@ struct Window {
     input_ns: Option<u64>,
     latency_us: u64,
     input_frames: u64,
-    last_tick: u64,
+    /// The longest time between two steps of the desktop while this window was in front.
     max_tick_us: u64,
     gpu_imports: u64,
     cpu_imports: u64,
@@ -2819,6 +2826,13 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
     }
 }
 
+/// The switch "Keep programs after a close" of the container of this guest. A person can change it while
+/// the program runs.
+pub fn keeps_memory(surface: u64) -> bool {
+    let app = windows().items.iter().find(|w| w.channel.id.surface == surface).and_then(|w| w.app);
+    app.and_then(|app| catalog().get(app).map(|entry| entry.keep_memory)).unwrap_or(true)
+}
+
 /// False for a guest whose own windows come back twice from saved memory.
 pub fn comes_back_whole(surface: u64) -> bool {
     let slots = windows();
@@ -3489,7 +3503,6 @@ impl Lease {
             input_ns: None,
             latency_us: 0,
             input_frames: 0,
-            last_tick: cpu::now_nanos(),
             max_tick_us: 0,
             gpu_imports: 0,
             cpu_imports: 0,
@@ -3684,7 +3697,12 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
 /// without a copy quits. Returns true when the window can go away now.
 pub fn close(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let save = crate::home_mark::can_keep(surface) && crate::home_mark::save(surface, true);
+        let mut why = crate::home_mark::why_not(surface);
+        let save = why.is_none() && crate::home_mark::save(surface, true);
+        if !save {
+            let why = why.get_or_insert("the order did not reach it");
+            crate::kprintln!("[close] {}: CranOS keeps no memory, because {why}", guest_label(id));
+        }
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();
@@ -3698,7 +3716,15 @@ pub fn close(surface: u64) -> bool {
 
 /// See [`crate::session_end::quit`]. Returns true when the window can go away now.
 pub fn quit(surface: u64) -> bool {
-    end_guest(surface, |_| false)
+    end_guest(surface, |id| {
+        crate::kprintln!("[close] {}: CranOS keeps no memory after Quit", guest_label(id));
+        false
+    })
+}
+
+/// The name of the program or of the container in the log.
+pub fn guest_label(id: Binding) -> String {
+    windows().find(id).map_or_else(String::new, |w| w.label(&catalog()))
 }
 
 /// Quits the programs of these windows in order. The other programs of a shared guest go on.
@@ -4127,6 +4153,8 @@ pub fn sync(
 ) -> bool {
     let recovery_changed = reconcile_recovery_desktop_transition(s);
     let mut slot = windows();
+    let now = cpu::now_nanos();
+    let since_tick = now.saturating_sub(core::mem::replace(&mut slot.last_tick, now));
     let closed = slot.closed.take();
     if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
         s.desktop.show_toast(message.clone(), cpu::now_nanos());
@@ -4183,8 +4211,7 @@ pub fn sync(
     let mut prev_size = (0, 0);
     let mut top_chrome_px = TITLE_BAR_H + 1.0;
     if let Some(w) = slot.find(id) {
-        w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
-        w.last_tick = now;
+        w.max_tick_us = w.max_tick_us.max(since_tick / 1000);
         prev_size = w.size;
     }
     if let Some(w) = slot.find(id)

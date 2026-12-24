@@ -46,7 +46,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         appearance: Appearance::Dark,
         accent: Accent::Blue,
     },
-    dock: DockItems::usual(),
+    dock: DockItems::first(),
     time: TimeConfig::new(),
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,
@@ -442,7 +442,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
                 }
             }
         }
-        None => next.push(entry),
+        None => cranos_runtime::linux_app::add_entry(&mut next, entry),
     }
     let next = live_window::save_catalog_edit(next, None)?;
     if let Some(index) = index {
@@ -601,6 +601,7 @@ pub fn status_json() -> String {
                 "vfs_ro": entry.vfs_ro,
                 "allow_grants": entry.allow_grants,
                 "clipboard_policy": entry.clipboard_policy.as_str(),
+                "keep_memory": entry.keep_memory,
                 "share_group": entry.share_group,
                 "mounts": entry.mounts.iter().map(|m| serde_json::json!({
                     "alias": m.alias,
@@ -1030,6 +1031,10 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 None => existing.as_ref().map_or(0, |e| e.vcpus),
                 Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
             };
+            let keep_memory = match obj.get("keep_memory") {
+                Some(v) => v.as_bool().ok_or("invalid 'keep_memory'")?,
+                None => existing.as_ref().is_none_or(|e| e.keep_memory),
+            };
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
             let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
@@ -1052,7 +1057,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
-            .map(|e| e.with_clipboard_policy(clipboard_policy))
+            .map(|e| e.with_clipboard_policy(clipboard_policy).with_keep_memory(keep_memory))
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;

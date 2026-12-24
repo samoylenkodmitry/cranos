@@ -234,7 +234,6 @@ def main():
                 files["cranos/images/pkg_firefox.img"] = args.image
             disk, esp, cfg = tmp / "disk.img", tmp / "esp.img", tmp / "LINUX.CFG"
             build_gpt_ext4_disk(str(sender), str(disk), str(tmp / "root"), kernel=str(args.kernel), others=files)
-            shutil.rmtree(tmp / "root")
             cfg.write_text(CATALOG)
             extra = [("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))]
             if service:

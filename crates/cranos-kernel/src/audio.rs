@@ -58,6 +58,7 @@ pub struct AudioUiSnapshot {
     pub underruns: u64,
     pub causes: Causes,
     pub dropped_frames: u64,
+    pub start_ahead: Option<i64>,
     /// `none`, `lost`, `idle` or `playing`.
     pub output: &'static str,
     pub output_restarts: u64,
@@ -254,6 +255,7 @@ pub fn snapshot() -> AudioUiSnapshot {
         underruns: stream.underruns,
         causes: stream.causes,
         dropped_frames: stream.dropped_frames,
+        start_ahead: stream.start_ahead,
         output: hda::state(),
         output_restarts: hda::restarts(),
         active_streams: map_sources(stream.sources),
@@ -345,6 +347,7 @@ pub fn status_json() -> String {
         },
         "now_us": crate::cpu::now_nanos() / 1_000,
         "dropped_frames": snap.dropped_frames,
+        "start_ahead_frames": snap.start_ahead,
         "output": snap.output,
         "output_restarts": snap.output_restarts,
         "active_streams": streams,

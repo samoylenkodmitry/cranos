@@ -75,7 +75,8 @@ def exercise(port, args, record):
         state = d.get("/audio")
         streams = [(s["id"], s.get("underruns"), s.get("dropped_frames")) for s in state["active_streams"]]
         print(f"{text}: output {state.get('output')}, underruns {state['underruns']}, "
-              f"streams (id, underruns, dropped) {streams}, causes {state['causes']}", flush=True)
+              f"streams (id, underruns, dropped) {streams}, causes {state['causes']}, "
+              f"the device took {state['start_ahead_frames']} frames in advance", flush=True)
         for gap in state["gaps"]:
             if gap["number"] > seen:
                 print(f"gap {json.dumps(gap)}", flush=True)

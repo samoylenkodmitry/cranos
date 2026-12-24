@@ -87,6 +87,8 @@ The time of the packet decides between the first and the last cause. A step ofte
 | `device_ahead_frames` | The frames taken by the device since its start beyond 48 kHz. A fast device uses up the lead of a source that is in time. It then counts as a late source. The value also contains the difference between the clock of the device and the clock of the processor. |
 | `sources` | All open sources. `cause` is `null` for a source without an interruption. |
 
+`start_ahead_frames` belongs to the device. It holds the frames taken by the device beyond 48 kHz in the first half second after its last start. The player starts with a lead of 50 ms, and these frames are missing in it from then on. The emulated device of QEMU takes about 1,360 frames, which is 28 ms. The value is `null` until a sound has played for half a second.
+
 Each source of a gap has `queued_frames` and `since_packet_us`, the time since its last packet. A packet that finds the gap has a time near zero. `pause_us` then holds the pause before the packet that filled the empty queue. It is `null` without such a packet since the previous step.
 
 ## Loss of the output

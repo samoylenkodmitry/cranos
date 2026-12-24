@@ -342,7 +342,8 @@ pub fn start_stick_service(place: usize, number: usize) -> Result<(), String> {
         if let Err(why) = &result {
             crate::kprintln!("[storage-service] no service for usb disk {number}: {why}");
         }
-        crate::sticks::ended(place, result.map_or_else(End::NotStarted, |()| End::Ran));
+        let not_started = |why: String| End::NotStarted(cranos_runtime::user_message::stick_not_opened(&why).into());
+        crate::sticks::ended(place, result.map_or_else(not_started, |()| End::Ran));
     })
 }
 

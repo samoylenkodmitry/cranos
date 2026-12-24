@@ -40,6 +40,10 @@ fn the_clock_changes_at_the_right_second() {
     let havana = Zone::find("America/Havana").unwrap();
     assert_eq!([utc(2026, 12, 23, 0, 0), utc(2027, 3, 14, 5, 0) - 1].map(|at| havana.offset(at)), [-14_400; 2]);
     assert_eq!([utc(2027, 7, 1, 0, 0), utc(2027, 12, 23, 0, 0)].map(|at| havana.offset(at)), [-14_400, -18_000]);
+    // A file from January 2026 keeps its time after Vancouver ended the change of the clock.
+    let vancouver = Zone::find("America/Vancouver").unwrap();
+    let times = [utc(2025, 7, 1, 0, 0), utc(2026, 1, 15, 0, 0), utc(2026, 7, 1, 0, 0), utc(2026, 12, 23, 0, 0)];
+    assert_eq!(times.map(|at| vancouver.offset(at) / 3600), [-7, -8, -7, -7]);
     // The change is on a Sunday that follows the fourth Thursday, 50 hours after its midnight.
     let gaza = Rule::parse("EET-2EEST,M3.4.4/50,M10.4.4/50").unwrap();
     assert_eq!((gaza.offset(utc(2027, 3, 27, 0, 0) - 1), gaza.offset(utc(2027, 3, 27, 0, 0))), (7200, 10_800));

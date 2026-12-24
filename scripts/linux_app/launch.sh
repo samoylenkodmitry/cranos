@@ -10,6 +10,9 @@ elif [[ $1 != zygote ]]; then
 else
     [[ -x /mnt/cranos_zygote ]] || exit 64
 fi
+# An image from an early builder lacks some commands of these scripts. The guest tools have them.
+commands=/mnt/cranos/commands
+[[ :$PATH: == *":$commands:"* ]] || export PATH=$PATH:$commands
 if [[ ${CRANOS_SKIP_BASE_INIT:-0} != 1 ]]; then
 # GTK starts bwrap for each image. The kernel rejects its pivot_root call on the initramfs
 # root. bwrap also needs a real /usr with the usual links to it. Build that root here and

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Open System Settings, Diagnostics, and /triage while the NVMe boot disk takes 1.5 s per read.
 
+The check of the memory reads its list when it starts. This must not block the desktop.
 Opening System Settings on General must not block the desktop on NVMe SMART/GPT checks.
 Switching to Diagnostics, clicking Check Again, and requesting /triage or /bundle.json over HTTP
 must keep desktop passes and disk waits short while the hardware report loads in the background,
@@ -77,8 +78,21 @@ def run(efi, tmp, capture):
         wait(lambda: not pause.sample()["saving"], "boot save did not finish")
         time.sleep(1.0)
 
-        # 1. Open System Settings on General while disk reads are slow.
+        # 0. The check of the memory reads its two files some seconds after the start.
         disk.slow = {"read": READ_SECONDS}
+        reads_before = disk.count["read"]
+        pause.reset()
+
+        def memory_is_checked():
+            pause.sample()
+            return json.loads(client.get("/health", timeout=10)[0])["memory_check"]["checked_mib"] > 0
+
+        wait(memory_is_checked, "the check of the memory did not start", timeout=60)
+        assert disk.count["read"] > reads_before, "the check of the memory read nothing"
+        pause.check("memory-check-start")
+        print("PASS the check of the memory starts without a wait for the disk", flush=True)
+
+        # 1. Open System Settings on General while disk reads are slow.
         pause.reset()
         d.post("/desktop", dict(action="open", app="triage"))
         wait(lambda: "General" in labels(), lambda: f"System Settings did not open: {labels()}")

@@ -3,7 +3,8 @@
 
 The image comes from an earlier builder. Its programs must get the tools of the running EFI. The test
 makes a second EFI with other tools from the same file, so no kernel build takes part. A third EFI
-has display programs that do not start. The same disk goes through all boots.
+has display programs that do not start. The same disk goes through all boots. The image also lacks the
+commands that an early builder did not install.
 
 A program writes the checksums of the tools that run to its output. The kernel prints this output
 when the session ends. The test needs no GPU and no internet. It runs on Linux with KVM, a C
@@ -30,6 +31,7 @@ from test_task_boot import probe
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "linux_app"))
 from build import build_compositor  # noqa: E402
+from guest_tools import COMMANDS  # noqa: E402
 
 STORE_BYTES = 3 << 29
 # The font settings in the images of earlier builders.
@@ -163,6 +165,15 @@ def dump(image, name, tmp):
     return copy.read_bytes() if copy.exists() else b""
 
 
+def remove_commands(image, tmp):
+    """Make the image as old as the first ones. It has no command that the guest tools bring."""
+    for name in COMMANDS:
+        assert dump(image, f"usr/bin/{name}", tmp), name
+        subprocess.run(["debugfs", "-w", "-R", f"rm /usr/bin/{name}", image], check=True, capture_output=True)
+        assert not dump(image, f"usr/bin/{name}", tmp), name
+    print("The image lacks", ", ".join(COMMANDS), flush=True)
+
+
 def of_image(image, tmp):
     """The checksums of the tools in an image."""
     return {name: checksum(data) for name in FILES if (data := dump(image, name, tmp))}
@@ -191,6 +202,7 @@ def images(tmp, source):
                        **libraries(server, ("libwayland-server.so", "libvulkan.so"))})
     shutil.copyfile(system, own)
     add_files(own, {"/etc/cran-own-tools": one})
+    remove_commands(system, tmp)
     return system, own
 
 

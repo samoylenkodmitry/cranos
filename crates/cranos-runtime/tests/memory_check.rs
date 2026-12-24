@@ -14,7 +14,6 @@ struct Fake {
     words: HashMap<u64, u64>,
     settled: bool,
     reads: u32,
-    steps: u32,
     fault: Option<fn(&mut Fake, u64, u64) -> u64>,
     /// The second address reaches the word of the first one.
     same: Option<(u64, u64)>,

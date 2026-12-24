@@ -74,10 +74,12 @@ fn plain(state: State, finding: &str) -> Option<(String, String)> {
             State::Problem => say(PROCESSOR, "It had errors that it could not correct."),
         };
     }
-    for (prefix, name) in [("CPU t", PROCESSOR), ("GPU t", GRAPHICS)] {
+    let slower = " It is hot, so it runs slower. Look at the fans and remove the dust.";
+    let hot = " This is too hot. Look at the fans and remove the dust.";
+    for (prefix, name, advice) in [("CPU t", PROCESSOR, slower), ("GPU t", GRAPHICS, hot)] {
         if finding.starts_with(prefix) {
             let degrees = finding.split(' ').find_map(|word| word.parse::<i32>().ok())?;
-            let advice = if good { "" } else { " This is too hot. Look at the fans and remove the dust." };
+            let advice = if good { "" } else { advice };
             return Some((String::from(name), format!("{degrees} °C.{advice}")));
         }
     }

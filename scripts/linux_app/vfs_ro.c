@@ -229,6 +229,23 @@ struct fuse_create_in {
     uint32_t open_flags;
 };
 
+struct fuse_mknod_in {
+    uint32_t mode;
+    uint32_t rdev;
+    uint32_t umask;
+    uint32_t padding;
+};
+
+struct fuse_getxattr_in {
+    uint32_t size;
+    uint32_t padding;
+};
+
+struct fuse_getxattr_out {
+    uint32_t size;
+    uint32_t padding;
+};
+
 struct fuse_mkdir_in {
     uint32_t mode;
     uint32_t umask;
@@ -342,9 +359,26 @@ struct fuse_dirent {
 #define VFS_KEPT_DIR ".cran-save-open"
 #define VFS_KEPT_MAX_AGE (30ULL * 24U * 3600U)
 
+/* An image can bring a prepared folder of the home. launch.sh then puts the changes of the home on top of it
+ * with overlayfs, and the folder of the changes is in this file system. The kernel needs two marks there.
+ * Each is a normal entry on the disk of the person, so any file system and any copy of the home keeps it.
+ * A deleted name of the image is a link to a place that no computer has. The guest sees it as the
+ * character device 0:0. */
+#define VFS_REMOVED "/dev/null/removed-by-cranos"
+/* A folder with this file in it does not show the folder of the image with the same name. */
+#define VFS_OWN_FOLDER ".cran-own-folder"
+#define VFS_LAYERS_ENV "CRANOS_VFS_LAYERS"
+
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1U << 1)
 #endif
+
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT (1U << 2)
+#endif
+
+/* The size and the flags of a FUSE_SETXATTR without FUSE_SETXATTR_EXT. */
+#define VFS_SETXATTR_HEAD 8U
 
 #ifndef FUSE_MAX_PAGES
 #define FUSE_MAX_PAGES (1U << 22)
@@ -581,6 +615,8 @@ typedef struct {
     uint32_t opens;
     /* The file has no name any more. Its last release deletes it. */
     int kept;
+    /* A mark for a deleted name of the image. */
+    int removed;
     char path[VFS_MAX_PATH + 1];
 } VfsInode;
 
@@ -590,6 +626,8 @@ typedef struct {
     uint64_t next_ino;
     int rw_enabled;
     int destroyed;
+    /* An overlay of this guest has its changes here. */
+    int layers;
     /* Makes the names of the kept files unique among all guests. */
     uint64_t kept_tag;
     uint32_t kept_count;
@@ -780,6 +818,11 @@ static void fill_attr_ex(struct fuse_attr *a, const VfsInode *node) {
     a->uid = 1000u;
     a->gid = 1000u;
     a->blksize = 4096u;
+    if (node->removed) {
+        a->mode = (uint32_t)(S_IFCHR | 0600);
+        a->size = 0;
+        a->blocks = 0;
+    }
 }
 
 static VfsInode *inode_find_by_path(VfsState *st, const char *path) {
@@ -835,6 +878,64 @@ static int host_rename(const char *old_path, const char *new_path, uint32_t flag
     return vfs_rpc_ex(VFS2_MAGIC, VFS_OP_RENAME, 0, flags, (uint32_t)strlen(old_path),
                       old_path, (const unsigned char *)new_path, strlen(new_path),
                       NULL, NULL, NULL, NULL, NULL, 0, NULL);
+}
+
+/* `size` is the length of the text in a link. Only an entry with the right length needs a question. */
+static int is_removed(const VfsState *st, const char *path, uint64_t size) {
+    char target[sizeof(VFS_REMOVED)];
+    size_t len = 0;
+    return st->layers && size == sizeof(VFS_REMOVED) - 1u &&
+           vfs_rpc_ex(VFS2_MAGIC, VFS_OP_READLINK, 0, 0, 0, path, NULL, 0, NULL, NULL, NULL, NULL,
+                      (unsigned char *)target, sizeof(target), &len) == 0 &&
+           len == sizeof(VFS_REMOVED) - 1u && memcmp(target, VFS_REMOVED, len) == 0;
+}
+
+static int host_mark_removed(const char *path) {
+    return vfs_rpc_ex(VFS2_MAGIC, VFS_OP_SYMLINK, 0, 0, (uint32_t)strlen(path), path,
+                      (const unsigned char *)VFS_REMOVED, sizeof(VFS_REMOVED) - 1u, NULL, NULL, NULL, NULL,
+                      NULL, 0, NULL);
+}
+
+static int own_folder_mark(const char *folder, char *mark) {
+    return snprintf(mark, VFS_MAX_PATH + 1u, "%s/" VFS_OWN_FOLDER, folder) <= (int)VFS_MAX_PATH ? 0 : -ENAMETOOLONG;
+}
+
+/* Returns the name of an attribute of overlayfs without its prefix, or NULL. */
+static const char *layer_attribute(const VfsState *st, const char *name) {
+    static const char *const PREFIXES[] = {"trusted.overlay.", "user.overlay."};
+    for (size_t i = 0; st->layers && i < sizeof(PREFIXES) / sizeof(PREFIXES[0]); ++i) {
+        if (strncmp(name, PREFIXES[i], strlen(PREFIXES[i])) == 0) {
+            return name + strlen(PREFIXES[i]);
+        }
+    }
+    return NULL;
+}
+
+/* Overlayfs keeps only one fact that it cannot find again: an "opaque" folder. The numbers of the files
+ * in the image and the like are a help for the current mount. */
+static int set_layer_attribute(const VfsInode *node, const char *name, const uint8_t *value, size_t len) {
+    char mark[VFS_MAX_PATH + 1];
+    if (strcmp(name, "redirect") == 0 || strcmp(name, "metacopy") == 0) {
+        return -EOPNOTSUPP;
+    }
+    if (strcmp(name, "opaque") != 0 || len != 1u || value[0] != 'y') {
+        return 0;
+    }
+    int err = node->is_dir ? own_folder_mark(node->path, mark) : -ENOTDIR;
+    return err < 0 ? err : host_path_op(VFS_OP_CREATE, 0600u, mark);
+}
+
+static int remove_folder(const VfsState *st, const char *path) {
+    char mark[VFS_MAX_PATH + 1];
+    int err = host_path_op(VFS_OP_RMDIR, 0, path);
+    if (err == -ENOTEMPTY && st->layers && own_folder_mark(path, mark) == 0 &&
+        host_path_op(VFS_OP_UNLINK, 0, mark) == 0) {
+        err = host_path_op(VFS_OP_RMDIR, 0, path);
+        if (err < 0) {
+            (void)host_path_op(VFS_OP_CREATE, 0600u, mark);
+        }
+    }
+    return err;
 }
 
 /* Returns the length of the home or of the mounted folder at the start of a path, or 0. */
@@ -1284,6 +1385,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             return;
         }
         child->is_symlink = (flags & VFS_FLAG_IS_SYMLINK) != 0;
+        child->removed = child->is_symlink && is_removed(st, child_path, size);
         child->writable = st->rw_enabled && ((flags & VFS_FLAG_WRITABLE) != 0);
         child->mode = st->rw_enabled ? mode : 0;
         child->mtime = mtime;
@@ -1320,6 +1422,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         node->is_dir = (flags & VFS_FLAG_IS_DIR) != 0;
         node->is_symlink = (flags & VFS_FLAG_IS_SYMLINK) != 0;
+        node->removed = node->is_symlink && is_removed(st, node->path, size);
         node->writable = st->rw_enabled && ((flags & VFS_FLAG_WRITABLE) != 0);
         node->mode = st->rw_enabled ? mode : 0;
         node->mtime = mtime;
@@ -1434,13 +1537,23 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 uint64_t dino =
                     synthetic_child_ino(node->path, ename, name_len);
                 uint64_t next_off = 3u + host_idx;
-                if (is_kept_dir(node->path, ename, name_len)) {
+                if (is_kept_dir(node->path, ename, name_len) ||
+                    (st->layers && name_len == sizeof(VFS_OWN_FOLDER) - 1u &&
+                     memcmp(ename, VFS_OWN_FOLDER, name_len) == 0)) {
                     host_idx += 1;
                     pos += 12u + name_len;
                     continue;
                 }
-                if (!append_dirent(dst, max_out, &used, dino, next_off,
-                                   entry_dir ? DT_DIR : DT_REG, ename,
+                uint32_t type = entry_dir ? DT_DIR : DT_REG;
+                uint64_t entry_size = get_le64(page_buf + pos + 4);
+                char entry_path[VFS_MAX_PATH + 1];
+                if (!entry_dir && st->layers && entry_size == sizeof(VFS_REMOVED) - 1u &&
+                    snprintf(entry_path, sizeof(entry_path), "%s/%.*s", node->path, (int)name_len, ename) <=
+                        (int)VFS_MAX_PATH &&
+                    is_removed(st, entry_path, entry_size)) {
+                    type = DT_CHR;
+                }
+                if (!append_dirent(dst, max_out, &used, dino, next_off, type, ename,
                                    name_len)) {
                     stop = 1;
                     break;
@@ -1805,7 +1918,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         if (in.opcode == FUSE_UNLINK) {
             err = unlink_file(st, child_path);
         } else {
-            err = host_path_op(VFS_OP_RMDIR, 0, child_path);
+            err = remove_folder(st, child_path);
             if (err == 0) {
                 inode_remove_path(st, child_path);
             }
@@ -1864,7 +1977,12 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, e1 < 0 ? e1 : e2, NULL, 0, resp_len_out);
             return;
         }
-        int err = rename_path(st, old_path, new_path, old_dir->ino, new_dir->ino, rflags);
+        uint32_t leaves_mark = st->layers ? rflags & RENAME_WHITEOUT : 0;
+        int err = rename_path(st, old_path, new_path, old_dir->ino, new_dir->ino, rflags & ~leaves_mark);
+        /* After a power loss between the two steps the image shows its file at the old name again. */
+        if (err == 0 && leaves_mark && (err = host_mark_removed(old_path)) < 0) {
+            (void)rename_path(st, new_path, old_path, new_dir->ino, old_dir->ino, 0);
+        }
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;
     }
@@ -2044,9 +2162,101 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         return;
     }
 
-    /* The host has no request for these. EPERM tells a program that the file
-     * system has no hard links and no special files. */
-    case FUSE_MKNOD:
+    case FUSE_SETXATTR:
+    case FUSE_REMOVEXATTR:
+    case FUSE_GETXATTR: {
+        size_t head = in.opcode == FUSE_SETXATTR ? VFS_SETXATTR_HEAD
+                      : in.opcode == FUSE_GETXATTR ? sizeof(struct fuse_getxattr_in) : 0;
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        const char *name = (const char *)(body + head);
+        const char *nul = body_len > head ? memchr(name, '\0', body_len - head) : NULL;
+        /* After ENOSYS the kernel never asks again, and it reports the attribute as unsupported. */
+        int err = !st->layers ? -ENOSYS : !node || !nul ? -EINVAL : -EOPNOTSUPP;
+        const char *layer = err == -EOPNOTSUPP ? layer_attribute(st, name) : NULL;
+        char mark[VFS_MAX_PATH + 1];
+        if (!layer) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        if (in.opcode == FUSE_SETXATTR) {
+            const uint8_t *value = (const uint8_t *)nul + 1;
+            err = set_layer_attribute(node, layer, value, body_len - (size_t)(value - body));
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        err = node->is_dir && strcmp(layer, "opaque") == 0 ? own_folder_mark(node->path, mark) : -ENODATA;
+        if (err == 0) {
+            err = host_path_op(in.opcode == FUSE_GETXATTR ? VFS_OP_STAT : VFS_OP_UNLINK, 0, mark);
+            err = err == -ENOENT ? -ENODATA : err;
+        }
+        struct fuse_getxattr_in want = {0};
+        struct fuse_getxattr_out size = {.size = 1u};
+        if (in.opcode == FUSE_GETXATTR) {
+            memcpy(&want, body, sizeof(want));
+        }
+        if (err < 0 || in.opcode == FUSE_REMOVEXATTR) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        } else if (want.size == 0) {
+            write_reply(resp_buf, resp_cap, in.unique, 0, &size, sizeof(size), resp_len_out);
+        } else {
+            write_reply(resp_buf, resp_cap, in.unique, 0, "y", 1, resp_len_out);
+        }
+        return;
+    }
+
+    case FUSE_MKNOD: {
+        VfsInode *parent = inode_find_by_id(st, in.nodeid);
+        struct fuse_mknod_in mk = {0};
+        char path[VFS_MAX_PATH + 1];
+        if (body_len > sizeof(mk)) {
+            memcpy(&mk, body, sizeof(mk));
+        }
+        /* The host has no request for a special file. EPERM tells a program that the file system has none.
+         * Overlayfs makes normal files with this request too. */
+        int is_file = S_ISREG(mk.mode);
+        int err = is_file || (st->layers && S_ISCHR(mk.mode) && mk.rdev == 0) ? 0 : -EPERM;
+        if (err == 0 && !st->rw_enabled) {
+            err = -EROFS;
+        }
+        if (err == 0 && (!parent || !parent->is_dir || !memchr(body + sizeof(mk), '\0', body_len - sizeof(mk)))) {
+            err = -ENOENT;
+        }
+        if (err == 0) {
+            err = build_child_path(parent->path, (const char *)(body + sizeof(mk)), path, sizeof(path));
+        }
+        uint32_t mode = 0, mtime = 0;
+        if (err == 0) {
+            err = is_file ? vfs_rpc_ex(VFS2_MAGIC, VFS_OP_CREATE, 0, mk.mode, O_EXCL, path, NULL, 0, NULL, NULL,
+                                       &mode, &mtime, NULL, 0, NULL)
+                          : host_mark_removed(path);
+        }
+        VfsInode *child = err == 0 ? inode_intern(st, parent->ino, path, 0, 0) : NULL;
+        if (!child) {
+            write_reply(resp_buf, resp_cap, in.unique, err < 0 ? err : -ENOMEM, NULL, 0, resp_len_out);
+            return;
+        }
+        child->removed = !is_file;
+        child->is_symlink = !is_file;
+        child->mode = mode;
+        child->mtime = mtime;
+        child->writable = 1;
+        if (is_file) {
+            child->created = 1;
+            node_changed(child);
+        }
+        struct fuse_entry_out out;
+        memset(&out, 0, sizeof(out));
+        out.nodeid = child->ino;
+        out.generation = 1;
+        out.entry_valid = 1;
+        out.attr_valid = 1;
+        fill_attr_ex(&out.attr, child);
+        write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
+        return;
+    }
+
+    /* The host has no request for this. EPERM tells a program that the file
+     * system has no hard links. */
     case FUSE_LINK: {
         write_reply(resp_buf, resp_cap, in.unique, -EPERM, NULL, 0,
                     resp_len_out);
@@ -2054,7 +2264,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
     }
 
     /* After ENOSYS the kernel copies a file range with reads and writes. It
-     * reports an extended attribute as unsupported. */
+     * reports a list of extended attributes as unsupported. */
     default: {
         write_reply(resp_buf, resp_cap, in.unique, -ENOSYS, NULL, 0,
                     resp_len_out);
@@ -2100,6 +2310,9 @@ static int changes_files(uint32_t opcode) {
     case FUSE_FALLOCATE:
     case FUSE_CREATE:
     case FUSE_MKDIR:
+    case FUSE_MKNOD:
+    case FUSE_SETXATTR:
+    case FUSE_REMOVEXATTR:
     case FUSE_SYMLINK:
     case FUSE_UNLINK:
     case FUSE_RMDIR:
@@ -2257,6 +2470,7 @@ int main(int argc, char **argv) {
     }
     /* The desktop tells for each file if this guest can write it. */
     st.rw_enabled = 1;
+    st.layers = rw_mode && getenv(VFS_LAYERS_ENV) != NULL;
     if (rw_mode) {
         clean_all_kept(&st);
     }

@@ -4,6 +4,7 @@ use cranos_runtime::audio::{
     gaps::{Cause, Causes, Gap, GapSource, KEPT},
     mixer::{LEAD, LOW, Source},
     player::{Action, Frame, Player, Route, STALL_NS, position},
+    spare_core::{Counts, SpareCore, TURN_NS},
 };
 
 const MS: u64 = 1_000_000;
@@ -601,4 +602,54 @@ fn a_route_without_speakers_counts_a_late_source_without_a_lead() {
     let gap = only_gap(&m, causes(0, 1, 0), &[causes(0, 0, 0), causes(0, 1, 0)]);
     assert_eq!((gap.moment.lead, gap.moment.since_step_ns), (None, None));
     assert_eq!(source(&gap, OTHER).since_packet_ns, Some(5 * MS));
+}
+
+#[test]
+fn an_idle_core_plays_a_native_program_while_the_desktop_is_late() {
+    for (covered, expected) in [
+        (false, Counts { missed: 1, ..Counts::default() }),
+        (true, Counts { turns: 15, refills: 7, longest_ns: 3, ..Counts::default() }),
+    ] {
+        let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
+        let spare = SpareCore::new();
+        // The desktop core steps each 5 ms. The program always has 100 ms of samples ready.
+        for _ in 0..20 {
+            m.period();
+        }
+        m.poll();
+        spare.starts(m.now);
+        for _ in 0..40 {
+            m.wait(TURN_NS);
+            m.period();
+            m.poll();
+            spare.steps(m.now, true);
+        }
+        assert_eq!((m.gaps, spare.counts()), (0, Counts::default()));
+        for _ in 0..15 {
+            m.wait(TURN_NS);
+            if covered {
+                spare.turn(m.now, || {
+                    m.packet_step();
+                    spare.steps(m.now, false);
+                    Some(3)
+                });
+            }
+        }
+        m.poll();
+        spare.steps(m.now, true);
+        assert_eq!((m.gaps, spare.counts()), (u64::from(!covered), expected));
+    }
+}
+
+#[test]
+fn an_idle_core_tries_again_after_a_lock() {
+    let spare = SpareCore::new();
+    let now = 1_000 * MS;
+    spare.starts(now);
+    // Nobody is late yet.
+    spare.turn(now + 9 * MS, || panic!("the desktop core had more time"));
+    spare.turn(now + 14 * MS, || None);
+    spare.turn(now + 19 * MS, || Some(5));
+    let expected = Counts { turns: 3, refills: 1, locked: 1, longest_ns: 5, ..Counts::default() };
+    assert_eq!(spare.counts(), expected);
 }

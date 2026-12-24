@@ -300,6 +300,7 @@ pub fn status_json() -> String {
     // Each listed gap is in the counters, because the counters are read later.
     let gaps: Vec<serde_json::Value> = hda::stream::gaps().iter().map(gap_json).collect();
     let snap = snapshot();
+    let spare = hda::stream::spare_core();
     let streams: Vec<serde_json::Value> = snap
         .active_streams
         .iter()
@@ -335,6 +336,13 @@ pub fn status_json() -> String {
         "underruns": snap.underruns,
         "causes": causes_json(&snap.causes),
         "gaps": gaps,
+        "spare_core": {
+            "turns": spare.turns,
+            "refills": spare.refills,
+            "locked": spare.locked,
+            "missed": spare.missed,
+            "longest_us": spare.longest_ns / 1_000,
+        },
         "now_us": crate::cpu::now_nanos() / 1_000,
         "dropped_frames": snap.dropped_frames,
         "output": snap.output,

@@ -3,7 +3,8 @@
 //! Producers (native apps and container guests via `vmmcall 0xC4A0_0011`) only enqueue 48 kHz
 //! stereo S16LE samples. One render feeds the local Intel HDA speakers and the CranVR headset.
 //! The desktop core starts, stops and restores the device. Each guest packet also moves the
-//! clock and refills the DMA buffer, because a long task can block the desktop core.
+//! clock and refills the DMA buffer, because a long task can block the desktop core. An idle core
+//! does the same for native programs while sound plays.
 use super::{ASYNC_STOP_NS, DEVICE, OutputError, PCM_BUF_BYTES};
 use crate::sync::SpinMutex;
 use alloc::vec::Vec;
@@ -14,6 +15,7 @@ use cranos_runtime::{
         gaps::{Causes, Gap, KEPT},
         mixer::{ActiveSource, Source},
         player::{Action, Frame, Player},
+        spare_core::{Counts, SpareCore},
     },
     surface::Binding,
 };
@@ -21,6 +23,7 @@ use cranos_runtime::{
 pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
 // Lock order: the player, then the device or the audio settings.
 static PLAYER: SpinMutex<Player> = SpinMutex::new(Player::new());
+static SPARE: SpareCore = SpareCore::new();
 
 pub struct Guest(Binding);
 impl Guest {
@@ -107,6 +110,25 @@ pub fn gaps() -> Vec<Gap> {
     gaps
 }
 
+pub fn spare_core() -> Counts {
+    SPARE.counts()
+}
+
+/// Returns true while the idle core must look after the device. It ends with the stream and at once
+/// with [`super::shutdown`].
+pub fn needs_spare_core() -> bool {
+    RUNNING.load(Ordering::SeqCst) && super::is_ready()
+}
+
+/// The idle core looks at the clock. It never waits for a lock.
+pub fn spare_core_turn() {
+    SPARE.turn(crate::cpu::now_nanos(), || {
+        let mut player = PLAYER.try_lock()?;
+        let now = crate::cpu::now_nanos();
+        service(&mut player, now, false).then(|| crate::cpu::now_nanos().saturating_sub(now))
+    });
+}
+
 pub(super) fn poll() {
     let Some(mut player) = PLAYER.try_lock() else {
         return;
@@ -124,16 +146,17 @@ pub(super) fn poll() {
 }
 
 /// Move the playback clock. Only the desktop core changes the state of the device.
-fn service(player: &mut Player, now: u64, desktop: bool) {
+/// Returns false when another core holds the device.
+fn service(player: &mut Player, now: u64, desktop: bool) -> bool {
     let Some(mut device) = DEVICE.try_lock() else {
-        return;
+        return false;
     };
     let route = crate::audio::route();
     let Some(c) = device.as_mut().filter(|c| c.dma_verified) else {
         if desktop {
             player.step(now, route, None, &mut []);
         }
-        return;
+        return true;
     };
     let running = RUNNING.load(Ordering::Acquire);
     let position = if running { c.position() } else { None };
@@ -141,16 +164,19 @@ fn service(player: &mut Player, now: u64, desktop: bool) {
     let buffer = unsafe {
         core::slice::from_raw_parts_mut(c.pcm_phys as *mut Frame, PCM_BUF_BYTES / FRAME_BYTES)
     };
+    if position.is_some() {
+        SPARE.steps(now, desktop);
+    }
     if !desktop {
         if position.is_some() && route.speakers {
             player.step(now, route, position, buffer);
             fence(Ordering::SeqCst);
         }
-        return;
+        return true;
     }
     if running && position.is_none() {
         c.lose("the stream stopped");
-        return;
+        return true;
     }
     let action = player.step(now, route, position, buffer);
     fence(Ordering::SeqCst);
@@ -159,7 +185,9 @@ fn service(player: &mut Player, now: u64, desktop: bool) {
         Action::Keep => {}
         Action::Start => {
             if c.reset_and_start_stream(PCM_BUF_BYTES) {
-                RUNNING.store(true, Ordering::Release);
+                SPARE.starts(crate::cpu::now_nanos());
+                RUNNING.store(true, Ordering::SeqCst);
+                crate::smp::wake_sound_core();
             } else {
                 c.lose("the stream did not start");
             }
@@ -169,4 +197,5 @@ fn service(player: &mut Player, now: u64, desktop: bool) {
         }
         Action::Lost => c.lose("the position stands still"),
     }
+    true
 }

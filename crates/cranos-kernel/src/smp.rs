@@ -67,6 +67,9 @@ const MSR_AMD_PSTATE_CTL: u32 = 0xC001_0062;
 const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
 const HWCR_CPB_DIS: u64 = 1 << 25;
 const AP_IDLE_SPINS: u32 = 16_000;
+/// This core refills the sound device for a late desktop core while it has no other work. Virtual
+/// machines reserve the cores from the top down, so it is the last one that they take.
+const SOUND_SLOT: usize = 1;
 
 /// Ensures an AP or SMT sibling matches BSP's AMD Zen C-state MSRs so every core
 /// can power-gate into hardware CC6.
@@ -346,11 +349,15 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
+            } else if primary_slot == SOUND_SLOT && needs_sound_core() {
+                sound_turn(last_epoch);
             } else if cc6_port != 0 && primary_slot < MAX_WORKERS {
                 // Dekker SeqCst pair with `parallel_run` / `start_dedicated_aps`:
                 // guarantees an IPI wakeup whenever this AP enters hardware CC6.
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
-                if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch {
+                if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
+                    && (primary_slot != SOUND_SLOT || !needs_sound_core())
+                {
                     enter_deep_idle_sti();
                 }
                 AP_IN_CC6[primary_slot].store(false, Ordering::Release);
@@ -365,7 +372,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                         options(nostack, preserves_flags),
                     );
                 }
-                if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch {
+                if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
+                    && (primary_slot != SOUND_SLOT || !needs_sound_core())
+                {
                     unsafe {
                         asm!(
                             "mwait",
@@ -427,6 +436,41 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
             // return straight to CC6/MWAIT sleep so it burns ~0 W instead of spinning.
             idle_spins = AP_IDLE_SPINS;
+        }
+    }
+}
+
+/// Without a timer the core cannot wake up in time.
+fn needs_sound_core() -> bool {
+    LAPIC_TICKS_PER_MS.load(Ordering::Acquire) != 0 && crate::hda::stream::needs_spare_core()
+}
+
+/// Looks after the sound device once and sleeps until the next turn or until new work comes.
+fn sound_turn(last_epoch: u64) {
+    crate::hda::stream::spare_core_turn();
+    let turn = (spare_core::TURN_NS / 1_000_000) as u32;
+    arm_ap_oneshot_timer_ticks(ap_lapic_ticks_per_ms().saturating_mul(turn));
+    // New work sends an interrupt to a core that sleeps.
+    AP_IN_CC6[SOUND_SLOT].store(true, Ordering::SeqCst);
+    if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch {
+        enter_deep_idle_sti();
+    }
+    AP_IN_CC6[SOUND_SLOT].store(false, Ordering::Release);
+}
+
+/// The sound starts. The core that looks after the device can be in a sleep without an end.
+pub fn wake_sound_core() {
+    // A write to this line ends a sleep in MWAIT.
+    DISPATCH.epoch.fetch_add(0, Ordering::SeqCst);
+    wake_sleeping_ap(SOUND_SLOT);
+}
+
+/// Sends an interrupt to a pooled core in a sleep that no write to the memory ends.
+fn wake_sleeping_ap(slot: usize) {
+    if slot < MAX_WORKERS && AP_IN_CC6[slot].load(Ordering::SeqCst) {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id != u32::MAX {
+            wake_ap(apic_id);
         }
     }
 }
@@ -945,12 +989,8 @@ pub unsafe fn start_dedicated_aps(tasks: &[(ApHandle, extern "C" fn(*mut ()), *m
     // Wake reserved APs from MWAIT or hardware CC6 without dispatching WorkFn on pooled APs.
     DISPATCH.active_workers.store(0, Ordering::Relaxed);
     DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
-    if AMD_CC6_IO_PORT.load(Ordering::Acquire) != 0 {
-        for &(handle, _, _) in tasks {
-            if handle.slot < MAX_WORKERS && AP_IN_CC6[handle.slot].load(Ordering::SeqCst) {
-                wake_ap(handle.apic_id);
-            }
-        }
+    for &(handle, _, _) in tasks {
+        wake_sleeping_ap(handle.slot);
     }
 }
 
@@ -1074,15 +1114,8 @@ pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
 
     // SeqCst epoch increment wakes spinning/MWAIT APs immediately; IPI wakes any CC6-parked APs.
     DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
-    if AMD_CC6_IO_PORT.load(Ordering::Acquire) != 0 {
-        for slot in 1..workers {
-            if AP_IN_CC6[slot].load(Ordering::SeqCst) {
-                let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-                if apic_id != u32::MAX {
-                    wake_ap(apic_id);
-                }
-            }
-        }
+    for slot in 1..workers {
+        wake_sleeping_ap(slot);
     }
 
     // Execute worker 0 on BSP immediately.

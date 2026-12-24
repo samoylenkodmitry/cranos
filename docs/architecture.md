@@ -157,6 +157,7 @@ flowchart TD
 | --- | --- | --- |
 | Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
 | Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | The managed Linux guest uses [`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs). Windows restore remains open. |
+| Prepared program | CranOS starts a program before a person opens it and keeps its memory. The first click continues it. | [`prepare.rs`](../crates/cranos-kernel/src/prepare.rs) |
 | Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
 
 These rules define the target for every change.
@@ -165,6 +166,7 @@ These rules define the target for every change.
 2. **Every legacy app runs in a container.** A person can give an app its own container or assign it to a shared group. A Windows executable can use Wine inside a Linux container or run inside a Windows container.
 3. **A launch begins with a ready container.** All Linux apps share one common stored system. All Windows apps share another. The stored memory holds nothing from an app image, a home or the graphics card. Containers stay isolated because each fork has its own copy of every page and disk block changed by it. CranOS reuses a compatible running group or creates an instance from stored state. No launch may boot a guest system. The app then starts or resumes its saved session. The first click after a cold power-on must follow the same path, even for a new app.
 4. **CranOS prepares the stored system before the first launch.** An update of the guest kernel or the guest tools rebuilds it. A new app or a changed app image must leave it valid. CranOS reads it from the NVMe disk after a power-on. The RAM holds it as a cache that CranOS can drop. A missing or incompatible stored system may force a cold guest boot today. CranOS must record the cause and rebuild the stored system.
+   CranOS also prepares each program whose next start would be new. This happens while the person does not need the computer, never at a click.
 5. **Each app has its own lifecycle.** The desktop tracks each launch and its windows. Closing the last normal window keeps the session when the container allows it. Quit ends the app and discards its saved memory. A persistent home survives either action. A cancelled launch must preserve the last usable saved session. An editor can close without interrupting a viewer in the same container. The target is one memory setting per container, on by default, with encryption for every session saved to disk.
 6. **CranOS must work without an installed Linux system.** CranOS must never mount the user's Arch Linux installation as a system root or enter it with `chroot`. The installation supplies no kernel or runtime libraries. Its partition can store CranOS images and homes under `cranos`, including the stored containers. A user can still open a document or grant a folder to an app.
 7. **An installed Windows system can provide a prewarmed container and storage.** The guest reads the installed system image and keeps its changes in a separate layer. The storage service can grant access to data folders on the volume. Mounting that volume gives access to files. The Windows app still needs a container.
@@ -202,6 +204,20 @@ The next power-on loads the same slot. CranOS checks the [boot files and layout]
 Each new VM maps the saved pages read-only. A write gives the VM a private page. Each clone reseeds Linux before it probes its own devices. The launch supplies a read-only app image and a private workspace. The container profile controls access to a home and files. The same process handles Wine and a new shared group. A compatible live group can accept another app without a VM fork. A compatible saved program can resume directly.
 
 The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app after the first machine stops. It checks the same NVMe generation across launches. It also checks the window of the second program after the first one closes. The test records the time to visible app pixels separately from the fork time.
+
+#### How CranOS prepares a program
+
+A fork of the common Linux takes less than 50 ms. The program then needs some seconds until its first window has a picture. CranOS does this work before the click. It prepares a program after its install, after an update of its image, after a change of its home and after Quit. The program used last comes first.
+
+- **Time**: One program starts at a time, 10 seconds after the last input. It needs 4 GiB of free memory and two free places for guests. No preparation starts during an install, a file operation or a full screen window, or while the processor is hot. Its guest gets only the processor time left over by the others. An input stops all its processors at once. They go on after the next quiet time.
+- **Nothing of it is visible**: The program has no window on the desktop, no notice, no sound and no microphone. CranOS drops each packet of its network, so a program cannot send or load anything before a person opens it.
+- **End**: CranOS waits until the program rests after its last picture. It then keeps the memory like at a close. A program that draws without an end is kept 15 seconds after its first picture. A question of the first start stays open and waits for the person.
+- **A click during the preparation** shows the window of this guest. A start with other settings ends the guest first.
+- **Store**: The [index](../crates/cranos-runtime/src/program_note.rs) marks a prepared copy. Such a copy takes only free space or the place of another prepared copy. The memory of a closed program takes the place of a prepared one first. Nobody loses unsaved work with a prepared copy, so the desktop says nothing when one goes.
+- **Program without a copy**: A program that cannot be kept gets one try for each version of its image. The index remembers it.
+- **One home, one start**: A home goes on after the start of its program. The prepared copy is then worthless, so CranOS makes the next one after Quit. A program without a home can use one copy for many starts. Each start gives its Linux new random numbers.
+
+The [rules](../crates/cranos-runtime/src/prepare.rs) have host tests. The [boot test](../scripts/test_prepare_boot.py) turns the computer off between the preparation and the click. A container with granted folders, with a headset, with a graphics card of its own or with a shared home gets no preparation yet.
 
 ## Implementation gaps
 

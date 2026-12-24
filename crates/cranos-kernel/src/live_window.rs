@@ -3703,14 +3703,17 @@ pub fn is_closing(id: Binding) -> bool {
 }
 
 /// A person starts a program that still saves its memory after a close. It starts again after its end
-/// and continues. Returns false when the program is not in this state, and for a temporary session beside
-/// the saved home of the program.
+/// and continues. After a Quit it starts new, because its kept memory goes first. Returns false when the
+/// program is not in this state, and for a temporary session beside the saved home of the program.
 pub fn open_after_close(app: usize, temporary: bool) -> bool {
     if temporary && catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home) {
         return false;
     }
-    let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.leaves));
-    let Some((id, true)) = last else { return false };
+    let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.leaves, w.is_open()));
+    let Some((id, leaves, open)) = last else { return false };
+    if !leaves {
+        return !open && crate::session_end::start_after_quit(id.surface, app);
+    }
     let mut closes = PENDING_CLOSES.lock();
     let Some(close) = closes.iter_mut().find(|close| close.id == id) else { return false };
     close.again = Some(app);

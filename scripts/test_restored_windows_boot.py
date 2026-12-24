@@ -95,6 +95,7 @@ def red_button(d, entry):
     d.press(tag="bar:app")
     d.press(tag="menu:quit")
     wait_windows(d, "the end after Quit", lambda ws: not ws)
+    # The old run still ends. The kept memory goes with it, so the new run must wait.
     start_entry(d, entry)
     wait_windows(d, "all windows of a new start", lambda ws: len(ws) == 3)
     d.press(tag="bar:app")

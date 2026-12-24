@@ -694,8 +694,8 @@ static void check_keyboard_layouts(void) {
     struct surface_state *s = toplevel_surface("Keys", "org.example.keys");
     assert(wm_v2_ensure_mapped(s));
     surface_flags = 0;
-    offer_layouts(&srv);
-    assert(surface_flags & SURFACE_META_LAYOUTS && surface_flags & SURFACE_META_RESTORES);
+    offer_layouts(&srv, 0);
+    assert(surface_flags == (SURFACE_META_LAYOUTS | SURFACE_META_RESTORES | SURFACE_META_PINGS));
     surface_flags = 0;
     on_instant_present(SIGHUP, &srv);
     assert(surface_flags & SURFACE_META_LAYOUTS && surface_flags & SURFACE_META_RESTORES);
@@ -736,6 +736,78 @@ static void check_keyboard_layouts(void) {
     assert(wl_list_empty(&srv.keyboards));
     srv.hypercall = hypercall;
     srv.wm_v2 = wm_v2;
+}
+
+// Read the pings on the wire. Return their number and the serial of the last one.
+static int pings(struct wl_resource *base, uint32_t *serial) {
+    int count = 0;
+    wl_client_flush(client);
+    uint32_t head[2], body[64];
+    while (recv(wire, head, sizeof(head), MSG_DONTWAIT) == sizeof(head)) {
+        ssize_t size = (ssize_t)(head[1] >> 16) - (ssize_t)sizeof(head);
+        assert(size >= 0 && size <= (ssize_t)sizeof(body) && recv(wire, body, (size_t)size, 0) == size);
+        if (head[0] != wl_resource_get_id(base) || (head[1] & 0xffff) != XDG_WM_BASE_PING)
+            continue;
+        ++count;
+        *serial = body[0];
+    }
+    return count;
+}
+
+// The desktop asks if the programs still answer. One window stands for all of them.
+static void check_answers(void) {
+    const uint64_t ask = (uint64_t)CRANOS_EV_PING << 48;
+    int hypercall = srv.hypercall, wm_v2 = srv.wm_v2;
+    srv.hypercall = srv.wm_v2 = 1;
+    uint32_t serial = 0, second = 0;
+
+    // Nobody has to answer in a guest without a window, and for a program without xdg_wm_base.
+    surface_flags = 0;
+    wm_v2_dispatch_event(&srv, ask, 99, 1, 1000, 0);
+    assert(surface_flags & SURFACE_META_ANSWERED);
+    struct surface_state *one = toplevel_surface("One", "org.example.answers");
+    struct surface_state *two = toplevel_surface("Two", "org.example.answers");
+    assert(wm_v2_ensure_mapped(one) && wm_v2_ensure_mapped(two));
+    surface_flags = 0;
+    wm_v2_dispatch_event(&srv, ask, one->local_win_id, one->host_token, 1000, 0);
+    assert(surface_flags & SURFACE_META_ANSWERED);
+
+    struct wl_resource *base = wl_resource_create(client, &xdg_wm_base_interface, 2, 0);
+    assert(base);
+    wl_resource_set_implementation(base, &wm_base_impl, &srv, NULL);
+    drain_wire();
+    surface_flags = 0;
+    wm_v2_dispatch_event(&srv, ask, one->local_win_id, one->host_token, 1000, 0);
+    assert(pings(base, &serial) == 1);
+    wm_base_pong(client, base, serial + 1);
+    tell_answers(&srv);
+    assert(!surface_flags);
+    wm_base_pong(client, base, serial);
+    assert(surface_flags & SURFACE_META_ANSWERED);
+
+    // An answer to an older question does not count. A window that is gone needs no answer.
+    surface_flags = 0;
+    wm_v2_dispatch_event(&srv, ask, two->local_win_id, two->host_token, 1000, 0);
+    assert(pings(base, &second) == 1 && second != serial);
+    wm_base_pong(client, base, serial);
+    assert(!surface_flags);
+    struct surface_state *s;
+    wl_list_for_each(s, &srv.surfaces, all_link) {
+        if (s != one && s != two)
+            s->ping = 0; // The windows of the other checks.
+    }
+    wl_resource_destroy(one->resource);
+    tell_answers(&srv);
+    assert(!surface_flags);
+    wl_resource_destroy(two->resource);
+    tell_answers(&srv);
+    assert(surface_flags & SURFACE_META_ANSWERED);
+
+    wl_resource_destroy(base);
+    drain_wire();
+    srv.hypercall = hypercall;
+    srv.wm_v2 = wm_v2;
+    puts("PASS the display server knows when all programs answer");
 }
 
 static void check_v2_modal_sibling_and_cancelled_close(void) {
@@ -1333,6 +1405,7 @@ int main(void) {
     check_v2_size_answers();
     check_restored_windows(second);
     check_keyboard_layouts();
+    check_answers();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

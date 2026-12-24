@@ -58,6 +58,8 @@
 /* Additional POLL_V2 event kinds (1..8 match v1 surface.rs) */
 #define CRANOS_EV_CLOSE_REQUEST      9U
 #define CRANOS_EV_POINTER_LEAVE      10U
+/* 11 is CRANOS_EV_KEYBOARD. */
+#define CRANOS_EV_PING               12U /* Ask all programs if they still answer. */
 
 /* POLL_V2 r10 state flags */
 #define CRANOS_STATE_ACTIVATED       (1ULL << 0)

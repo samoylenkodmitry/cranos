@@ -223,7 +223,7 @@ impl Opening {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A disk with a home in a file is read-only for programs.");
         }
         let mut opening = Self { generation, volumes, claims: Vec::new() };
-        let files = LEASES.lock().files_of_service();
+        let files = LEASES.lock().files_of_service(generation);
         // Each request waits for the ones before it.
         let mut deadline = now_ns;
         for (path, bytes, parts) in files {

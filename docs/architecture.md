@@ -201,7 +201,7 @@ Each guest system needs its own results. The [Linux template test](../scripts/te
 | The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101 |
 | Windows 11 starts cold. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
 | Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot preserve the proof of unchanged files across a restart. | 3 | 84, 87 |
-| The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
+| The store currently holds unencrypted app memory. | 5 | 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
 | The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. A close on this path can lose unsaved work. | 5, 9 | 111 |

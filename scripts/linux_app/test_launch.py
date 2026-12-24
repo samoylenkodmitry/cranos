@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -584,6 +586,30 @@ sys.exit(4)
                 display.bind(str(path))
                 check("$$", 0, 0)
                 check("9999999", 1, 0)
+
+
+class X11BridgeSignalTests(unittest.TestCase):
+    def test_a_memory_copy_from_before_the_display_keeps_the_bridge(self):
+        with tempfile.TemporaryDirectory(prefix="cranos-x11-") as directory:
+            td = Path(directory)
+            source = td / "x11.c"
+            source.write_text((HERE / "x11.c").read_text(encoding="utf-8").replace("/tmp/", f"{td}/"), encoding="utf-8")
+            built = subprocess.run(["cc", f"-I{HERE}", source, "-lX11", "-lXtst", "-lXdamage", "-o", td / "x11"],
+                                   capture_output=True, text=True)
+            if built.returncode:
+                self.skipTest("needs the X11 libraries of Linux")
+            bridge = subprocess.Popen([td / "x11"], env={"DISPLAY": f"unix:{td}/no-display"},
+                                      stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 5
+                while not (td / "cranos-ctl.fifo").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                bridge.send_signal(signal.SIGHUP)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    bridge.wait(0.5)
+            finally:
+                bridge.kill()
+                bridge.wait()
 
 
 class LaunchNvencDiscoveryTests(unittest.TestCase):

@@ -566,7 +566,6 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     int last_meta_csd = -1;
     unsigned last_meta_wins = 0;
     unsigned meta_ticks = 0;
-    signal(SIGHUP, on_x11_sighup);
 #endif
     for (;;) {
         int forced = 0;
@@ -745,6 +744,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 int main(int argc, char **argv) {
     /* A guest asks a new copy of this program if it starts with the libraries of its image. */
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
+    /* A Wayland program can show its window before this bridge has a display. A copy of the memory
+     * from that moment sends SIGHUP at its start. Without a handler the signal ends the session. */
+    signal(SIGHUP, on_x11_sighup);
     const char *ctl_fifo = "/tmp/cranos-ctl.fifo";
     unlink(ctl_fifo);
     (void)mkfifo(ctl_fifo, 0600);

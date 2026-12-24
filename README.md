@@ -48,6 +48,12 @@ flowchart TB
     GSVC <-->|"Venus for supported guests"| READY
 ```
 
+## The offline model and app windows
+
+The [shared GPU design](docs/architecture.md#shared-gpu) gives windows priority for the next frame. The offline model can use the remaining capacity. Launch order and the last session must never decide who gets the card.
+
+CranOS still uses separate drivers for native inference and Venus graphics. The model can rebuild its conversation cache on the CPU during a handoff. Simultaneous acceleration through the graphics service remains [open in point 117](https://github.com/samoylenkodmitry/cranos/issues/415).
+
 ## Desktop
 
 ![Files with a selected document and the page Appearance of System Settings](docs/screenshots/desktop.png)

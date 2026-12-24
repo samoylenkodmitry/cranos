@@ -111,6 +111,8 @@ def main():
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
+    if args.capture:
+        args.capture.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="cranos-bad-memory-") as folder:
         tmp = Path(folder)

@@ -199,6 +199,9 @@ jobs:
       - name: Build and exercise the pinned Venus renderer and server
         run: |
           bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
+          # The software driver gives its memory to another process through this device.
+          sudo modprobe udmabuf || true
+          ls -l /dev/udmabuf && sudo chmod 666 /dev/udmabuf
           python3 scripts/gpu_service/test_virgl_image.py
 
   pkgbuilder:

@@ -135,6 +135,7 @@ pub struct SystemViewProps {
     pub installer_query: String,
     pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: String,
+    pub memory: cranos_runtime::memory_check::Report,
     pub has_model: bool,
     pub sys: SystemSummary,
     pub power_label: String,
@@ -713,6 +714,27 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
         }
         rows.value("Settings file", STORE_PATH);
         rows.value("Container list", "/esp/EFI/cranos/LINUX.CFG");
+        match crate::vm_snapshot_store::create::phase() {
+            cranos_runtime::snapshot_store_init::StoreInitPhase::Idle => {
+                rows.value("Saved program memory", "Created automatically when you close a program");
+            }
+            cranos_runtime::snapshot_store_init::StoreInitPhase::Creating { done_bytes, total_bytes } => {
+                let progress = format!(
+                    "Preparing file ({} of {})",
+                    gigabytes(done_bytes >> 20),
+                    gigabytes(total_bytes >> 20),
+                );
+                rows.row("Saved program memory", progress, || Badge("Preparing".into(), palette().accent));
+            }
+            cranos_runtime::snapshot_store_init::StoreInitPhase::Ready { capacity_bytes } => {
+                rows.row("Saved program memory", format!("{} on disk", gigabytes(capacity_bytes >> 20)), || {
+                    Badge("Ready".into(), palette().green)
+                });
+            }
+            cranos_runtime::snapshot_store_init::StoreInitPhase::Unavailable { message } => {
+                rows.row("Saved program memory", message, || Badge("Not saved".into(), palette().orange));
+            }
+        }
     });
 
     SectionTitle("Volumes".into());
@@ -1688,6 +1710,15 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
             button(&sh, "diagnostics:ask", "Ask the AI Model", ButtonKind::Normal, UiAction::DiagnoseTriageWithLlm);
         }
         button(&sh, "diagnostics:refresh", "Check Again", ButtonKind::Normal, UiAction::RefreshTriage);
+    });
+    let (memory, sh) = (props.memory.clone(), Rc::clone(shared));
+    Group(move || {
+        let (runs, sh) = (memory.runs, Rc::clone(&sh));
+        Rows::default().row(memory.line(), memory.detail(), move || {
+            if !runs {
+                button(&sh, "diagnostics:memory", "Check Memory Again", ButtonKind::Normal, UiAction::CheckMemory);
+            }
+        });
     });
     let report = props.report.clone();
     Group(move || {

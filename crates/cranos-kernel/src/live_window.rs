@@ -154,6 +154,7 @@ pub fn save_catalog_edit(
     // Refresh the app registry snapshot after releasing CATALOG and window locks so newly
     // installed, edited, or removed catalog entries appear immediately in `/apps` and Apps UI.
     let _ = crate::app_registry::refresh();
+    crate::program_icons::look_again();
     Ok(next)
 }
 
@@ -511,6 +512,7 @@ struct Window {
     front_seq: u64,
     size: (u32, u32),
     viewport: (u32, u32),
+    viewport_ns: u64,
     opening: bool,
     /// A person closed the guest. It is behind all others until its end, or until it is brought back.
     leaves: bool,
@@ -3226,6 +3228,7 @@ impl Lease {
             front_seq: 0,
             size: (0, 0),
             viewport: (0, 0),
+            viewport_ns: 0,
             opening: true,
             leaves: false,
             origin,
@@ -3731,6 +3734,35 @@ fn pointer_button_linux_code(btn: cranpose_foundation::PointerButton) -> u32 {
     }
 }
 
+/// The time for a guest to draw a frame with the size of its window. A guest that does not
+/// follow its window, for example an X11 display, gets a window with the size of its frame.
+const FOLLOW_NS: u64 = 700_000_000;
+
+fn guest_workspace(
+    d: &crate::desktop::DesktopState,
+    menu: bool,
+    top_chrome: f32,
+) -> cranos_runtime::win_platform::FixedGuestWorkspace {
+    let host = d.windows[AppId::Guest.index()];
+    cranos_runtime::win_platform::FixedGuestWorkspace {
+        cur: cranos_runtime::win_platform::FixedGuestRect {
+            x: host.rect.x,
+            y: host.rect.y,
+            w: host.rect.w,
+            h: host.rect.h,
+        },
+        top_chrome,
+        ws_w: d.workspace_w(),
+        ws_h: d.workspace_h(),
+        min_w: MIN_WIN_W,
+        min_h: MIN_WIN_H,
+        floating_unmaximized: d.layout == crate::desktop::LayoutMode::Floating
+            && !host.maximized
+            && !menu
+            && d.is_visible(AppId::Guest),
+    }
+}
+
 /// Apply lifecycle transitions and consume only the latest complete frame.
 /// When the active 1:1 Guest viewport is unobstructed and already mounted in Cranpose,
 /// fast-blits the frame directly into the window cache and GOP framebuffer (~0.4 ms),
@@ -3813,6 +3845,7 @@ pub fn sync(
         );
         if size != w.viewport {
             w.viewport = size;
+            w.viewport_ns = now;
             if id.instance != 0 && !w.fixed_mode {
                 w.channel.push(id, RESIZE, size.0, size.1, now);
             }
@@ -3874,26 +3907,7 @@ pub fn sync(
                         frame.height as f32 + top_chrome_px,
                     );
                 } else if w.fixed_mode {
-                    let host = s.desktop.windows[AppId::Guest.index()];
-                    let floating_unmaximized = s.desktop.layout
-                        == crate::desktop::LayoutMode::Floating
-                        && !host.maximized
-                        && !menu
-                        && s.desktop.is_visible(AppId::Guest);
-                    let fit_ws = cranos_runtime::win_platform::FixedGuestWorkspace {
-                        cur: cranos_runtime::win_platform::FixedGuestRect {
-                            x: host.rect.x,
-                            y: host.rect.y,
-                            w: host.rect.w,
-                            h: host.rect.h,
-                        },
-                        top_chrome: top_chrome_px,
-                        ws_w: s.desktop.workspace_w(),
-                        ws_h: s.desktop.workspace_h(),
-                        min_w: MIN_WIN_W,
-                        min_h: MIN_WIN_H,
-                        floating_unmaximized,
-                    };
+                    let fit_ws = guest_workspace(&s.desktop, menu, top_chrome_px);
                     if let Some(fit) = w.fixed_fit.on_frame(frame.width, frame.height, fit_ws) {
                         s.desktop.set_rect(AppId::Guest, fit.x, fit.y, fit.w, fit.h);
                     }
@@ -3907,6 +3921,24 @@ pub fn sync(
                 changed = true;
             } else {
                 w.channel.reject();
+            }
+        }
+    }
+    if !menu && !fg_uses_v2 && s.desktop.is_visible(AppId::Guest) {
+        let mut slot = windows();
+        if let Some(w) = slot
+            .items
+            .last_mut()
+            .filter(|w| w.channel.id == id && !w.fixed_mode && w.front.is_some())
+        {
+            let fit_ws = guest_workspace(&s.desktop, menu, top_chrome_px);
+            if w.size == w.viewport {
+                w.fixed_fit.settled(w.size.0, w.size.1, fit_ws);
+            } else if now.saturating_sub(w.viewport_ns) > FOLLOW_NS
+                && let Some(fit) = w.fixed_fit.on_frame(w.size.0, w.size.1, fit_ws)
+            {
+                s.desktop.set_rect(AppId::Guest, fit.x, fit.y, fit.w, fit.h);
+                changed = true;
             }
         }
     }

@@ -42,6 +42,7 @@ desktop() {
 }
 
 devices() {
+  boot bad_memory "${efi[@]}" --capture "$tmp/bad-memory"
   timed network "${efi[@]}"
   timed nonblocking_fetch "${efi[@]}"
   timed sntp "${efi[@]}"
@@ -64,6 +65,7 @@ updates() {
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group updates
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group compatibility
   boot files "${efi[@]}" --capture "$tmp/files"
+  boot key_press "${efi[@]}" --capture "$tmp/keys"
   boot wifi_input "${efi[@]}"
   boot persistent_captures "${efi[@]}"
   check python3 scripts/test_fastboot_lazy_scan.py "${efi[@]}"

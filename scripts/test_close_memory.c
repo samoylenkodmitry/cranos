@@ -5,6 +5,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <emmintrin.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,23 +31,28 @@ static void fill(size_t page) {
         words[i] = value += 0xd1b54a32d192ed03u;
 }
 
-// One wrong bit in one word points to the memory of the computer. Then each run has the same place in the
-// page and the same bit. A whole wrong page is an old or a foreign one.
+// One wrong bit in one word points to the memory of the computer. Then a second read from the memory
+// itself gives the same value. A whole wrong page is an old or a foreign one.
 struct damage {
     size_t pages, words, last_page, last_place;
-    uint64_t bits, last_value;
+    uint64_t bits, right, first_read, second_read;
 };
 
 static void check(size_t page, struct damage *damage) {
     uint64_t value = first(page), *words = memory + page * WORDS;
     size_t before = damage->words;
     for (int i = 0; i < WORDS; i++) {
-        uint64_t wrong = words[i] ^ (value += 0xd1b54a32d192ed03u);
+        uint64_t read = words[i], wrong = read ^ (value += 0xd1b54a32d192ed03u);
         damage->words += wrong != 0;
         damage->bits |= wrong;
         if (wrong) {
+            _mm_mfence();
+            _mm_clflush(&words[i]);
+            _mm_mfence();
             damage->last_place = i * sizeof(*words);
-            damage->last_value = words[i];
+            damage->right = value;
+            damage->first_read = read;
+            damage->second_read = *(volatile uint64_t *)&words[i];
         }
     }
     if (damage->words != before) {
@@ -62,10 +68,11 @@ static int report(int checks, int keys, struct damage damage) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu words=%zu bits=%016llx last_page=%zu "
-            "last_place=%zu last_value=%016llx ms=%lld\n",
+            "last_place=%zu right=%016llx first_read=%016llx second_read=%016llx ms=%lld\n",
             (unsigned long long)run, checks, keys, pages, damage.pages, damage.words,
             (unsigned long long)damage.bits, damage.last_page, damage.last_place,
-            (unsigned long long)damage.last_value, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
+            (unsigned long long)damage.right, (unsigned long long)damage.first_read,
+            (unsigned long long)damage.second_read, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
     return !fclose(file) && !rename("report.part", "report");
 }
 

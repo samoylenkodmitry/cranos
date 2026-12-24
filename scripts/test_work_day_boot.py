@@ -356,6 +356,14 @@ class Person:
         self.steps.number("restart until the desktop answers", round(time.monotonic() - at, 1), "s")
 
 
+def leads(d):
+    """Look into the list of messages for the way to the first program."""
+    d.press(tag="bar:notices")
+    texts = [c["label"] for c in d.controls(window="__notices")]
+    d.press(tag="bar:notices")
+    return any("Choose your first program" in text for text in texts)
+
+
 def first_start(p):
     steps, d = p.steps, p.d
     with steps("first look at the desktop"):
@@ -363,8 +371,7 @@ def first_start(p):
         steps.picture("desktop")
         shown = p.labels()
         steps.note(f"texts: {shown}")
-        if not any(word in text.lower() for text in shown for word in ("welcome", "start here", "first")):
-            steps.fault("an empty CranOS shows no hint about the first step")
+        wait_for("message about the first program", lambda: leads(d), 30, 1)  # CranOS still looks at the disks.
     with steps("the system menu can switch the computer off"):
         d.press(tag="bar:system")
         rows = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("menu:")]
@@ -412,8 +419,12 @@ def installs(p):
 
         assert wait_for("look at pkgbuilder.img", builder, 60)["venus"], "it has no Venus driver"
     with steps("install a browser"):
+        if p.catalog():
+            time.sleep(15)
+            assert not leads(d), "CranOS asks for the first program although programs are there"
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
+        assert not leads(d), "CranOS asks for the first program after its install"
     with steps("install a second program into the same container", needs=["install a browser"]):
         if not args.second:
             raise NotRun("no --second package")

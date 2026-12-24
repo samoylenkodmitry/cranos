@@ -58,6 +58,7 @@ mod gpu_hal;
 mod gpu_status;
 mod hda;
 mod home_mark;
+mod kept_cards;
 mod hw_watchdog;
 mod hwids;
 mod idt;
@@ -1078,13 +1079,12 @@ fn ensure_gpu_compute_for_llm(
                 }
             }
             Err(reason) => {
+                let why = kept_cards::text()
+                    .unwrap_or_else(|| format!("A Linux app uses the graphics card: {reason}"));
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = false;
                 s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
-                s.desktop.show_toast(
-                    format!("The model runs on the processor. A Linux app uses the graphics card: {reason}"),
-                    cpu::now_nanos(),
-                );
+                s.desktop.show_toast(format!("The model runs on the processor. {why}"), cpu::now_nanos());
                 s.notify();
                 return false;
             }
@@ -6052,6 +6052,7 @@ fn kernel_main(
                     s.actions.push(next);
                     s.notify();
                 }
+                UiAction::EndKeptCard(program) => kept_cards::close(&program),
                 UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
                 UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
@@ -7224,6 +7225,7 @@ fn kernel_main(
                 shared.borrow_mut().notify();
             }
         }
+        kept_cards::poll();
         session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };

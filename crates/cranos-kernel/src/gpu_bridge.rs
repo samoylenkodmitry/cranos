@@ -427,9 +427,10 @@ impl Drop for DirectGpuLease {
 pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
     let svc_guard = lock_state_ro();
     if matches!(&*svc_guard, ServiceState::Active(svc) if svc.service_vm_alive) {
-        return Err(String::from(
-            "physical GPU is in use by shared Venus apps; close them first",
-        ));
+        drop(svc_guard);
+        return Err(crate::kept_cards::text().unwrap_or_else(|| {
+            String::from("physical GPU is in use by shared Venus apps; close them first")
+        }));
     }
     let mut owner = DIRECT_GPU_OWNER.lock();
     if owner.is_some() {
@@ -880,6 +881,11 @@ impl Drop for AcquireGuard {
     }
 }
 
+fn has_all_clients() -> bool {
+    matches!(&*lock_state_ro(), ServiceState::Active(svc)
+        if svc.bridge.as_ref().is_some_and(|b| b.active_client_count() >= MAX_VENUS_CLIENTS))
+}
+
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
 /// it is not already running. When `nvenc` is `true`, also registers the guest on `0xD000_5000`;
 /// when `vrbus` is `true`, also registers it on the `0xD000_6000` `"CVRB"` VR session bus.
@@ -962,6 +968,7 @@ pub async fn acquire_venus_client(
         }
         cranos_runtime::checkpoint().await;
     }
+    crate::kept_cards::make_place(has_all_clients).await;
 
     // Register isolated client worker (OP_CLIENT_OPEN) and opt-in NVENC side channel.
     let grant = {

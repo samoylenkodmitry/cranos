@@ -578,12 +578,14 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     }
 }
 
-/// Names the closed programs that a restart starts new, because their copy has no place on a disk.
+/// Names the closed programs that a restart starts new, because their copy has no place on a disk. A
+/// program with a graphics card wakes before the restart and is not one of them.
 pub fn only_in_ram() -> Vec<String> {
     let list = SNAPSHOTS.lock();
     list.iter()
         .map(|snap| snap.store_key())
         .filter(|key| !save::is_saved(key) && save::time_left_ns(key).is_none())
+        .filter(|key| !crate::gpu_bridge::parking::waits_for(key))
         .filter_map(program_label)
         .collect()
 }

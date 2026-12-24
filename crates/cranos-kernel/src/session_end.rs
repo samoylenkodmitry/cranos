@@ -224,7 +224,7 @@ pub fn memory_name(entry: &Entry) -> String {
 
 /// All names that a copy of this program can have: alone and with the other programs of its home. The
 /// profiles and the catalog do not change at the same moment.
-pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> {
+pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> + use<> {
     let host = entry.group_host().filter(|host| host.home_dir.is_some());
     [Some(own_name(entry)), host.map(|host| own_name(&host))].into_iter().flatten()
 }

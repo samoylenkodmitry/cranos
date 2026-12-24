@@ -387,7 +387,7 @@ def first_start(p):
         steps.picture("details")
         button = next(iter(d.controls(tag="installer:install")), None)
         told = [text for text in p.labels() if any(word in text.lower() for word in (
-            "pkgbuilder", "builder", "cannot", "not installed"))]
+            "one more file", "no longer on the disk", "pkgbuilder", "cannot"))]
         steps.note(f"texts about it: {told}, button: {button and button['enabled']}")
         if button and button["enabled"]:
             d.press(tag="installer:install")

@@ -7,6 +7,8 @@
  * - A copy of a small file for an image without grants. It goes to `/tmp/open/<name>`, mode 0444.
  * - A link. Its name is `@link` and its content is the address. The desktop sends links only to a
  *   guest that announces CRANOS_INBOX_LINKS.
+ * - A message that the person clicked. Its name is `@notice` and its content is the number of the
+ *   message. It goes to `cranos_notify`, also in a session without a handler.
  *
  * An item that the guest cannot use must leave the inbox. It would block every later item.
  */
@@ -27,10 +29,21 @@
 #define CRANOS_HC_INBOX_READ 0xc4a00014ULL
 #define CRANOS_INBOX_GRANTS 1ULL
 #define CRANOS_INBOX_LINKS 2ULL
+#define CRANOS_INBOX_NOTICES 4ULL
 #define CRANOS_INBOX_MAX_NAME 255
 #define CRANOS_INBOX_MAX_COPY (64ULL * 1024ULL * 1024ULL)
 #define CRANOS_INBOX_MAX_LINK 2048
 #define CRANOS_INBOX_PATH 0xffffffffULL
+
+#ifndef CRANOS_NOTICE_HELPER
+#define CRANOS_NOTICE_HELPER "/mnt/cranos_notify"
+#endif
+/* `cranos_notify` makes this file after the desktop said that it shows messages. */
+#ifndef CRANOS_NOTICE_MARKER
+#define CRANOS_NOTICE_MARKER "/tmp/cranos-notices"
+#endif
+
+enum cranos_inbox_kind { CRANOS_INBOX_NONE, CRANOS_INBOX_OPEN, CRANOS_INBOX_NOTICE };
 
 typedef uint64_t (*cranos_inbox_call)(uint64_t op, uintptr_t ptr, uint64_t a, uint64_t b);
 
@@ -67,6 +80,11 @@ static inline int cranos_inbox_link(const char *link) {
     return 1;
 }
 
+static inline int cranos_inbox_number(const char *text) {
+    size_t digits = strspn(text, "0123456789");
+    return digits > 0 && digits <= 10 && !text[digits];
+}
+
 static inline void cranos_inbox_drop(cranos_inbox_call call) {
     (void)call(CRANOS_HC_INBOX_READ, 0, UINT64_MAX, 0);
 }
@@ -94,53 +112,56 @@ static inline int cranos_inbox_read(cranos_inbox_call call, uint64_t total, int 
     return 0;
 }
 
-/* Puts the path or the link of the next item into `out`. Returns 1, or 0 without a usable item. */
-static inline int cranos_inbox_take(cranos_inbox_call call, uint64_t caps, const char *open_dir,
+/* Puts the path, the link or the number of the next item into `out`. */
+static inline enum cranos_inbox_kind cranos_inbox_take(cranos_inbox_call call, uint64_t caps, const char *open_dir,
                                     char *out, size_t cap) {
     char name[CRANOS_INBOX_MAX_NAME + 1];
     for (size_t i = 0; i < sizeof(name); i++) ((volatile char *)name)[i] = 0;
     uint64_t info = call(CRANOS_HC_INBOX_POLL, (uintptr_t)name, sizeof(name), caps);
-    if (!info || info == UINT64_MAX) return 0;
+    if (!info || info == UINT64_MAX) return CRANOS_INBOX_NONE;
     uint64_t total = info >> 32, name_len = info & 0xffffffffULL;
     if (name_len == 0 || name_len > CRANOS_INBOX_MAX_NAME || name_len >= cap) {
         cranos_inbox_drop(call);
-        return 0;
+        return CRANOS_INBOX_NONE;
     }
     name[name_len] = '\0';
     if (total == CRANOS_INBOX_PATH) {
         cranos_inbox_drop(call);
-        if (!cranos_inbox_grant_path(name)) return 0;
+        if (!cranos_inbox_grant_path(name)) return CRANOS_INBOX_NONE;
         memcpy(out, name, name_len + 1);
-        return 1;
+        return CRANOS_INBOX_OPEN;
     }
-    if (!strcmp(name, "@link")) {
+    if (!strcmp(name, "@link") || !strcmp(name, "@notice")) {
+        int notice = !strcmp(name, "@notice");
         if (total == 0 || total > CRANOS_INBOX_MAX_LINK || total >= cap ||
             cranos_inbox_read(call, total, -1, out) < 0) {
             cranos_inbox_drop(call);
-            return 0;
+            return CRANOS_INBOX_NONE;
         }
         out[total] = '\0';
-        return strlen(out) == total && cranos_inbox_link(out);
+        if (strlen(out) != total) return CRANOS_INBOX_NONE;
+        if (notice) return cranos_inbox_number(out) ? CRANOS_INBOX_NOTICE : CRANOS_INBOX_NONE;
+        return cranos_inbox_link(out) ? CRANOS_INBOX_OPEN : CRANOS_INBOX_NONE;
     }
     int len = snprintf(out, cap, "%s/%s", open_dir, name);
     if (!cranos_inbox_file_name(name) || total > CRANOS_INBOX_MAX_COPY || len <= 0 || (size_t)len >= cap) {
         cranos_inbox_drop(call);
-        return 0;
+        return CRANOS_INBOX_NONE;
     }
     (void)mkdir(open_dir, 0755);
     (void)unlink(out);
     int fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (total == 0 || fd < 0) cranos_inbox_drop(call);
-    if (fd < 0) return 0;
+    if (fd < 0) return CRANOS_INBOX_NONE;
     int ok = cranos_inbox_read(call, total, fd, NULL) == 0;
     if (!ok) cranos_inbox_drop(call);
     if (ok) ok = fchmod(fd, 0444) == 0;
     if (close(fd) != 0) ok = 0;
     if (!ok) (void)unlink(out);
-    return ok;
+    return ok ? CRANOS_INBOX_OPEN : CRANOS_INBOX_NONE;
 }
 
-/* Takes the next item and starts the handler of the session for it. Returns 1 after a start. */
+/* Takes the next item and starts its helper. Returns 1 after a start. */
 static inline int cranos_inbox_poll(cranos_inbox_call call) {
     static const char *handler;
     static int ready;
@@ -148,10 +169,13 @@ static inline int cranos_inbox_poll(cranos_inbox_call call) {
         handler = getenv("CRANOS_OPEN_HANDLER");
         ready = 1;
     }
-    if (!handler || !handler[0]) return 0;
+    uint64_t caps = access(CRANOS_NOTICE_MARKER, F_OK) == 0 ? CRANOS_INBOX_NOTICES : 0;
+    if (handler && handler[0])
+        caps |= CRANOS_INBOX_LINKS | (access("/grants", R_OK | X_OK) == 0 ? CRANOS_INBOX_GRANTS : 0);
+    if (!caps) return 0;
     char target[CRANOS_INBOX_MAX_LINK + 1];
-    uint64_t caps = CRANOS_INBOX_LINKS | (access("/grants", R_OK | X_OK) == 0 ? CRANOS_INBOX_GRANTS : 0);
-    if (!cranos_inbox_take(call, caps, "/tmp/open", target, sizeof(target))) return 0;
+    enum cranos_inbox_kind kind = cranos_inbox_take(call, caps, "/tmp/open", target, sizeof(target));
+    if (kind == CRANOS_INBOX_NONE || (kind == CRANOS_INBOX_OPEN && !(caps & CRANOS_INBOX_LINKS))) return 0;
     /* Nobody waits for the handler. */
     signal(SIGCHLD, SIG_IGN);
     pid_t pid = fork();
@@ -164,7 +188,10 @@ static inline int cranos_inbox_poll(cranos_inbox_call call) {
             for (int fd = 0; fd <= 2; fd++) (void)dup2(null, fd);
             if (null > 2) close(null);
         }
-        execl(handler, handler, target, (char *)NULL);
+        if (kind == CRANOS_INBOX_NOTICE)
+            execl(CRANOS_NOTICE_HELPER, CRANOS_NOTICE_HELPER, "--opened", target, (char *)NULL);
+        else
+            execl(handler, handler, target, (char *)NULL);
         _exit(127);
     }
     return pid > 0;

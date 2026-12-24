@@ -7,7 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::sleeping_linux::ASLEEP;
@@ -16,6 +16,7 @@ use cranos_runtime::storage_service::{FileMap, PartitionDesc, parts_from_bytes};
 use cranos_runtime::vfs_bridge::{OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK};
 
 use crate::ext4;
+use crate::read_later::read_later;
 use crate::storage_bridge::{self, LEASES};
 
 /// A later try can have another result.
@@ -31,8 +32,6 @@ pub const TOO_OLD: &str = "STORAGE.CPO is too old for this file. Update it or ej
 const RELEASE: u32 = 0;
 const CLAIM: u32 = 1;
 
-/// The start of the service that protects claimed files, or 0 when it cannot.
-static PROTECTOR: AtomicU64 = AtomicU64::new(0);
 /// Somebody waits for an answer of the service.
 static ASKING: AtomicBool = AtomicBool::new(false);
 
@@ -45,7 +44,7 @@ pub struct FileClaim {
 
 /// Returns true when the active `storage-service` generation supports `file-claim-v1`.
 pub fn service_protects_files() -> bool {
-    PROTECTOR.load(Ordering::Acquire) != 0
+    LEASES.lock().has_protector()
 }
 
 impl FileClaim {
@@ -89,7 +88,7 @@ impl FileClaim {
 
     /// Claims the first `bytes` of a file, like `vol0:/cranos/snapshots.img`.
     pub async fn take(path: &str, bytes: u64) -> Result<Self, &'static str> {
-        let (disk, start, real) = ext4::locate(path)?;
+        let (disk, start, real) = read_later(|| ext4::locate(path)).await?;
         let find = || LEASES.lock().file_map(disk, start);
         let found = find().or_else(|| {
             storage_bridge::refresh_partitions();
@@ -103,16 +102,22 @@ impl FileClaim {
         let mut question = None;
         let extents = match map {
             FileMap::Later => return Err(LATER),
-            FileMap::Host | FileMap::ReadOnly if !ext4::is_settled(disk, start)? => {
-                let asleep = LEASES.lock().linux_is_asleep;
-                return Err(match map {
-                    FileMap::Host => NEEDS_SERVICE,
-                    _ if asleep => ASLEEP,
-                    _ => READ_ONLY,
-                });
+            FileMap::Host | FileMap::ReadOnly => {
+                if !read_later(|| ext4::is_settled(disk, start)).await? {
+                    let asleep = LEASES.lock().linux_is_asleep;
+                    return Err(match map {
+                        FileMap::Host => NEEDS_SERVICE,
+                        _ if asleep => ASLEEP,
+                        _ => READ_ONLY,
+                    });
+                }
+                let found = read_later(|| ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)).await?.2;
+                // The service can start while the disk works.
+                if find().is_none_or(|(_, now)| now != map) {
+                    return Err(LATER);
+                }
+                found
             }
-            // Nobody changes the file system.
-            FileMap::Host | FileMap::ReadOnly => ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)?.2,
             FileMap::Service(generation) => {
                 let asked = question.insert(Question::new(generation, &name)?);
                 let extents = asked.ask(&partition, bytes).await?;
@@ -134,16 +139,20 @@ impl FileClaim {
 impl Drop for FileClaim {
     fn drop(&mut self) {
         // `release` needs the lock again, so it must end before the condition.
-        let path = LEASES.lock().release_file(self.id);
-        if let Some(path) = path {
-            release(PROTECTOR.load(Ordering::Acquire), &path);
+        let released = {
+            let mut leases = LEASES.lock();
+            leases.release_file(self.id).and_then(|path| Some((leases.protector_of(&path)?, path)))
+        };
+        if let Some((generation, path)) = released {
+            release(generation, &path);
         }
     }
 }
 
 /// Ends the protection by one start of the service. A later start has its own claims.
 fn release(generation: u64, path: &str) {
-    if generation != 0 && PROTECTOR.load(Ordering::Acquire) == generation {
+    let protects = LEASES.lock().protects_files(generation);
+    if protects {
         storage_bridge::leave_message(generation, OP_CLAIM_FILE, message(path, 0, RELEASE, Vec::new()));
     }
 }
@@ -164,7 +173,7 @@ struct Question<'a> {
 
 impl<'a> Question<'a> {
     fn new(generation: u64, path: &'a str) -> Result<Self, &'static str> {
-        if PROTECTOR.load(Ordering::Acquire) != generation {
+        if !LEASES.lock().protects_files(generation) {
             return Err(TOO_OLD);
         }
         if ASKING.swap(true, Ordering::AcqRel) {
@@ -218,12 +227,13 @@ impl Opening {
         volumes: Vec<(String, bool)>,
         now_ns: u64,
     ) -> Self {
-        PROTECTOR.store(if protects_files { generation } else { 0 }, Ordering::Release);
-        if !protects_files {
+        if protects_files {
+            LEASES.lock().add_protector(generation);
+        } else {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A disk with a home in a file is read-only for programs.");
         }
         let mut opening = Self { generation, volumes, claims: Vec::new() };
-        let files = LEASES.lock().files_of_service();
+        let files = LEASES.lock().files_of_service(generation);
         // Each request waits for the ones before it.
         let mut deadline = now_ns;
         for (path, bytes, parts) in files {

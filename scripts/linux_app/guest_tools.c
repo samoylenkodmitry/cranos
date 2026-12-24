@@ -115,7 +115,7 @@ static int starts(const char *tool) {
 }
 
 static int set_up(const struct place *at) {
-    char path[PATH_MAX], line[512], name[256], need[256], word[16];
+    char path[PATH_MAX], line[512], name[256], need[256], word[256];
     char failed[MAX_FAILED][256];
     int bad = 0, failures = 0;
     if (show_all(at->image, at->out) || join(path, at->tools, "list")) return -1;
@@ -124,11 +124,14 @@ static int set_up(const struct place *at) {
     /* launch.sh copies this file to the log of the program. */
     FILE *kept = join(path, at->tools, "kept") ? NULL : fopen(path, "w");
     while (!bad && fgets(line, sizeof(line), list)) {
-        int words = sscanf(line, "%255s %255s %15s", name, need, word), skip = 0;
+        int words = sscanf(line, "%255s %255s %255s", name, need, word), skip = 0;
         if (words < 2) continue;
         for (int i = 0; i < failures; i++) skip |= !strcmp(need, failed[i]);
-        if (skip || (strcmp(need, "-") && (join(path, at->image, need) || access(path, F_OK)))) continue;
-        if (words == 3 && (join(path, at->tools, name) || !starts(path))) {
+        /* The file that a tool needs can be an earlier tool of this list. */
+        if (skip || (strcmp(need, "-") && (join(path, at->out, need) || access(path, F_OK)))) continue;
+        /* "!" names a file. A tool stays away from an image that has this file. */
+        if (words == 3 && *word == '!' && (join(path, at->image, word + 1) || !access(path, F_OK))) continue;
+        if (words == 3 && !strcmp(word, "test") && (join(path, at->tools, name) || !starts(path))) {
             if (kept) fprintf(kept, "CranOS keeps %s of this image. The new one does not start.\n", name);
             bad = failures == MAX_FAILED;
             if (!bad) strcpy(failed[failures++], name);
@@ -152,15 +155,36 @@ static int keeps_own_tools(const char *image) {
     return 0;
 }
 
+/* The programs learn from this file if the desktop is dark or light (cranos_look.c). It holds one digit.
+ * A write only at a change lets them sleep. An older desktop answers with the time. */
+static void show_look(const char *path, uint64_t answer, char *shown) {
+    char digit = (char)('0' + answer);
+    if ((answer != 1 && answer != 2) || digit == *shown) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    if (pwrite(fd, &digit, 1, 0) == 1) *shown = digit;
+    close(fd);
+}
+
 #ifndef CRANOS_TEST
-/* One small process sets the clock of the guest while programs run, also after a start from memory. */
+static void follow_look(char *shown) {
+    uint64_t answer = HC_CLOCK;
+    __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(2ULL) : "memory", "cc");
+    show_look("/tools/look", answer, shown);
+}
+
+/* One small process sets the clock of the guest while programs run, also after a start from memory. It
+ * asks for the look of the desktop in the same wake. */
 static void follow_clock(void) {
+    char shown = 0;
+    follow_look(&shown);
     if (fork() != 0) return;
     setsid();
     prctl(PR_SET_NAME, "cranos-clock");
     for (int fd = 0; fd < 3; fd++) close(fd);
     for (;;) {
         follow_host_clock();
+        follow_look(&shown);
         sleep(1);
     }
 }

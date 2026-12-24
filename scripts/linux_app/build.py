@@ -72,6 +72,14 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
 
 # The bus starts this program for the first message.
 MESSAGE_SERVICE = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n"
+# The bus starts this program for the first question about the look of the desktop.
+LOOK_SERVICE = "[D-BUS Service]\nName=org.freedesktop.portal.Desktop\nExec=/mnt/cranos_look\n"
+# A portal in the image keeps its name. It takes the settings from this service.
+PORTAL_BACKEND = "org.freedesktop.impl.portal.desktop.cranos"
+BACKEND_SERVICE = f"[D-BUS Service]\nName={PORTAL_BACKEND}\nExec=/mnt/cranos_look --backend\n"
+PORTAL = f"[portal]\nDBusName={PORTAL_BACKEND}\nInterfaces=org.freedesktop.impl.portal.Settings;\n"
+# "gtk;*" is the choice of a portal without this file.
+PORTALS = "[preferred]\ndefault=gtk;*\norg.freedesktop.impl.portal.Settings=cranos;*\n"
 
 
 def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source=HERE / "wl_headless.c"):
@@ -104,6 +112,13 @@ def build_notify(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     exe = build / "cranos_notify"
     libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
     subprocess.run(["cc", *flags, HERE / "cranos_notify.c", *libraries, "-o", exe], check=True)
+    return exe
+
+
+def build_look(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
+    exe = build / "cranos_look"
+    libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True).split()
+    subprocess.run(["cc", *flags, HERE / "cranos_look.c", *libraries, "-o", exe], check=True)
     return exe
 
 

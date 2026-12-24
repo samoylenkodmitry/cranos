@@ -134,6 +134,8 @@ fi
 # title bar to put no buttons there. GTK reads the last folder last, then the home of the person.
 if [[ -d /mnt/cranos/window ]]; then
     export XDG_CONFIG_DIRS=${XDG_CONFIG_DIRS:-/etc/xdg}:/mnt/cranos/window
+    # A portal of the image finds the service with the look of the desktop there.
+    export XDG_DATA_DIRS=${XDG_DATA_DIRS:-/usr/share:/usr/local/share}:/mnt/cranos/window
     [[ -e /etc/dconf/profile/user ]] || export DCONF_PROFILE=/mnt/cranos/window/dconf-profile
     if [[ ! -e /etc/glib-2.0/settings/defaults ]]; then
         { mkdir -p /etc/glib-2.0/settings && ln -s /mnt/cranos/window/gsettings /etc/glib-2.0/settings/defaults; } \

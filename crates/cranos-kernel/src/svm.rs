@@ -4149,7 +4149,7 @@ async unsafe fn run_guest_sliced_ex(
         None
     };
     let scrub_ms = crate::cpu::now_nanos().saturating_sub(scrub_start_ns) / 1_000_000;
-    if ram_size >= (256 << 20) {
+    if snapshot_restore.is_none() && ram_size >= (256 << 20) {
         crate::kprintln!(
             "[guest-boot-ms] ram_scrub={}MiB demand_total={}MiB sparse={} workers={} scrub_ms={}",
             initial_scrub_bytes >> 20,

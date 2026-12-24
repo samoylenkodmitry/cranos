@@ -206,14 +206,18 @@ static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
     }
 }
 
-static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
-                               int before_launch) {
+static void apply_clone_clock(const struct cranos_snap_cookie *c) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
         ts.tv_sec = (time_t)c->epoch_secs;
         ts.tv_nsec = 0;
         (void)clock_settime(CLOCK_REALTIME, &ts);
     }
+}
+
+static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
+                               int before_launch) {
+    apply_clone_clock(c);
     int rfd = open("/dev/urandom", O_WRONLY);
     if (rfd >= 0) {
         ssize_t wr = write(rfd, c->rng64, sizeof(c->rng64));
@@ -1048,6 +1052,7 @@ static int run_linux_base(void) {
     (void)mkdir("/sys", 0755);
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0 ||
         mount("sysfs", "/sys", "sysfs", 0, NULL) != 0) return 1;
+    apply_clone_clock(&cookie);
     /* A cloned random generator must absorb host entropy before any app starts. */
     int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
     struct {

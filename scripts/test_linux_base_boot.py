@@ -81,7 +81,7 @@ def launch(desktop, log, index, control=False):
         print(f"CONTROL {NAMES[index]} booted Linux, first frame after {elapsed:.3f} s", flush=True)
     else:
         assert f"forked '{KEY}'" in lines, lines[-2000:]
-        assert "launching " not in lines and "[guest-boot-ms] role=app" not in lines, lines[-2000:]
+        assert "[guest-smp]" in lines and "launching " not in lines and "[guest-boot-ms] role=app" not in lines, lines[-2000:]
         print(f"PASS {NAMES[index]} used {KEY}, first frame after {elapsed:.3f} s", flush=True)
     return surface
 
@@ -103,6 +103,8 @@ def exercise(tmp, args, stored):
         first = launch(desktop, log, 0)
         second = launch(desktop, log, 1)
         assert first != second and {first, second} <= surfaces(desktop.get("/vm/window"))
+        desktop.post("/desktop", dict(action="focus", app="guest", surface_id=first))
+        wait_visible_app(desktop, first, COLORS[0], "refocus", t0=time.monotonic(), max_rtt_ms=3000)
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=first))
         wait_for("first exit", lambda: first not in surfaces(desktop.get("/vm/window")))
         assert second in surfaces(desktop.get("/vm/window"))
@@ -111,7 +113,7 @@ def exercise(tmp, args, stored):
             launch(desktop, log, 2)
         assert checkpoint(desktop) == stored
         trace = log.read_text(errors="replace")
-        assert "[linux-base] preparing" not in trace, trace[-2000:]
+        assert "[linux-base] preparing" not in trace and "[linux-base] ready from storage" in trace, trace[-2000:]
         assert trace.count(f"forked '{KEY}'") == 2 + int(args.wine)
         print("PASS independent containers after power-off, zero new Linux boots", flush=True)
     finally:

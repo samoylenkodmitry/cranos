@@ -481,6 +481,7 @@ pub fn keep(copy: save::Copy) {
 
 /// Works on the copies of closed programs. Returns false when it has nothing to do.
 pub fn step() -> bool {
+    crate::gpu_bridge::parking::step();
     // A running guest takes memory when it uses it. It would end without a free block.
     if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
         let _ = take_memory(0);
@@ -496,6 +497,32 @@ pub async fn make_room(own: &str, need: usize) {
         && take_memory(limit.saturating_sub(crate::cpu::now_nanos()))
     {
         cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Returns true when the RAM or the disk has a copy of this program.
+pub fn has_copy(key: &str) -> bool {
+    get_snapshot(&cache_name(key)).is_some() || crate::vm_snapshot_store::has_slot(key)
+}
+
+/// Deletes the copies that need a graphics card without a worker. The programs cannot continue.
+pub fn drop_copies_without_card() {
+    let is_lost = |snap: &&Arc<LiveVmSnapshot>| {
+        let card = snap.manifest.card(crate::svm_mmio::RENDER_BASE);
+        card.is_some_and(|token| !crate::gpu_bridge::parking::holds(&token))
+    };
+    let lost: Vec<_> = SNAPSHOTS.lock().iter().filter(is_lost).cloned().collect();
+    for snap in lost {
+        delete_snapshot(&snap.name);
+        crate::vm_snapshot_store::delete_slot(snap.store_key());
+        tell_lost_card(snap.store_key());
+    }
+}
+
+/// Tells the person why a program starts new.
+pub fn tell_lost_card(slot: &str) {
+    if let Some(label) = program_label(slot) {
+        tell(format!("CranOS could not keep the picture memory of {label}. It starts new."));
     }
 }
 

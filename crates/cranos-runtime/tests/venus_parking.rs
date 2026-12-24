@@ -275,11 +275,12 @@ fn a_token_works_one_time_and_only_for_its_copy() {
     service.run(&mut bridge);
     assert!(bridge.attach(&token("text", 5)).is_err(), "the token of the older copy");
 
-    assert!(bridge.end_parked("text").unwrap());
+    assert!(bridge.holds(&token("text", 9)) && !bridge.holds(&token("text", 5)));
+    assert!(bridge.end_parked("text").is_some());
     service.run(&mut bridge);
     assert!(service.workers.is_empty() && service.pages.is_empty());
     assert!(bridge.attach(&token("text", 9)).is_err(), "the container has ended");
-    assert!(!bridge.end_parked("text").unwrap());
+    assert!(bridge.end_parked("text").is_none() && !bridge.holds(&token("text", 9)));
 
     // A new service knows no old token.
     let guest = Guest::open(&mut bridge, &mut service);
@@ -387,7 +388,7 @@ fn the_end_of_a_worker_ends_only_its_own_program() {
     parked.blob(&mut bridge, &mut service, 1, 0, 1);
     parked.park(&mut bridge, token("text", 2), 0);
     bridge.mark_service_dead();
-    assert!(bridge.parked()[0].dead);
+    assert!(bridge.parked()[0].dead && !bridge.holds(&token("text", 2)));
     assert!(bridge.attach(&token("text", 2)).is_err());
 }
 

@@ -65,8 +65,9 @@ class CranosClient:
             time.sleep(0.5)
         return state | {"ok": False, "done": False}
 
-    def delete(self, path: str, timeout: int = 20) -> bytes:
-        req = urllib.request.Request(self.base + path, headers=self._headers(), method="DELETE")
+    def delete(self, path: str, payload=None, timeout: int = 20) -> bytes:
+        data = None if payload is None else json.dumps(payload).encode()
+        req = urllib.request.Request(self.base + path, data=data, headers=self._headers(), method="DELETE")
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
 

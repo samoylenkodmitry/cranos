@@ -16,6 +16,19 @@ pub(crate) struct Snapshot {
     entries: Vec<FatDirEntry>,
 }
 
+/// Reads one file of the boot partition while the desktop goes on. A change of the partition starts it again.
+pub(crate) async fn read_complete_later(path: &str, limit: usize) -> Result<Vec<u8>> {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("/esp", path));
+    for _ in 0..3 {
+        let revision = super::settled().await;
+        let result = async { Snapshot::open(folder).await?.file(name, limit).await }.await;
+        if revision == super::revision() {
+            return result;
+        }
+    }
+    Err("the boot partition changed during the read")
+}
+
 impl Snapshot {
     pub(crate) async fn open(path: &str) -> Result<Self> {
         let (volume, rel) = resolve_esp(path)?;

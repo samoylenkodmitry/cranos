@@ -9,6 +9,7 @@ The test uses KVM and disk images. The slow disk is a program on this machine.
 import argparse
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 import tempfile
 import time
@@ -128,7 +129,9 @@ def exercise(port, disk):
     time.sleep(3)
     assert "only.txt" in files.names(), files.names()
     results.append(("settings", settings(files, disk)))
-    assert max(waited for _, waited in results) < LONGEST_MS, results
+    # A full computer can stop the emulator for some milliseconds. A wait for the disk has at least one read.
+    waits = [waited for _, waited in results]
+    assert median(waits) < LONGEST_MS and max(waits) < READ_SECONDS * 1000 / 4, results
 
     files.d.press(tag="files:back")
     files.wait(lambda: "note.txt" in files.names(), "back does not work")

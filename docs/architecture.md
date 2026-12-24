@@ -134,6 +134,59 @@ flowchart TB
 
 ## 5. Isolated Containers & Instant (`<80 ms`) Live Snapshots
 
+### The container model
+
+CranOS writes its own software for bare metal and runs it with full acceleration. A program for Linux or Windows is legacy software from somebody else. CranOS runs it only while its own program for this work does not exist. Each such program runs in a container. This model works like the zygote of Android.
+
+```mermaid
+flowchart LR
+    IMG["Image<br/>one program or a group"] -->|"install or update"| STORED["Stored container<br/>started once, no program, no home"]
+    STORED -->|"kept on the disk<br/>over a power off"| STORED
+    STORED -->|"click: copy-on-write fork"| RUN["Running container"]
+    KEPT["Kept program<br/>memory of its container"] -->|"click: copy-on-write fork"| RUN
+    RUN -->|"close"| KEPT
+    RUN -->|"quit"| GONE["Container ends<br/>the home stays"]
+```
+
+| Word | Meaning | Name in the code |
+| --- | --- | --- |
+| Container | An AMD SVM guest with its own image, home and permissions. One program has it alone, or a group shares it. | `Entry`, `share_group` |
+| Stored container | The memory of a container that has started and waits for a program. It holds no program and no home. | `base:<image>` |
+| Kept program | The memory of a container at the close of its program. | `app:<key>` |
+
+These rules hold for each change:
+
+1. **Our own software comes first.** A container is for a program that CranOS does not have yet.
+2. **Each foreign program runs in a container.** It has its own container, or a person puts it into a shared one. No foreign program runs beside the kernel or in the desktop.
+3. **A click never waits for the start of an operating system.** The container comes from a stored container or from a kept program. This is also true for the first click after a cold power on. It is true for a program that nobody opened before. An empty container appears at once. The program then starts in it.
+4. **The stored container is there before the click.** The install of an image makes it. An update of the image or of the guest tools makes it again. It stays on the disk while the computer is off. A cold start is the work that makes a stored container. For a person it is a fault. The log must name the reason.
+5. **The life of a program is the life of its container.** A fork gives a clean container. It gets the home, the files and the permissions of this start. The program starts, or the kept program continues. The red button of its last window keeps it. Quit ends it and deletes its memory. A person can switch the keeping off for a container. The kept memory is on the disk, so it is encrypted. After the end of a container only its home stays.
+6. **An installed Linux system is legacy and no part of CranOS.** CranOS starts no program from its root folder. It makes no `chroot` into it and mounts no part of it into a container as the system. It takes no kernel, library or package from it while it runs. CranOS must work on a computer without a Linux system. The partition of such a system can still serve as plain storage. CranOS keeps its own files there in the folder `cranos`: images, stored containers and homes. It uses no other file of that system by itself. A person can open files there or grant a folder to a container.
+7. **An installed Windows can be a container and a storage.** As a container CranOS boots it in a guest. The guest only reads the real disks. Its changes go into a layer of the container, so the installed system stays as it is. As storage its volumes can hold a game library or a home folder. A container gets such a folder through a grant. The storage service does the reads and writes. CranOS starts no program of that Windows outside of a container.
+8. **The same rules hold for Linux and Windows.** A new kind of container gets a stored form before a person sees it in the launcher.
+9. **Each program behaves in the same way.** The desktop draws the same frame with the same buttons around each window. A button, a key and a menu entry do the same for each program. No code asks for the name of a program or guesses from its title what it is. CranOS uses what each program can say through a standard: the desktop entry with its name, icon and file types, the package, and the Wayland protocols. A program that needs help gets a change of the general rule, or a setting that each container has. The kind of a container, for example Wine, is a field of the image.
+
+The `chroot` in [`launch.sh`](../scripts/linux_app/launch.sh) is not against rule 6. The guest moves there from its start disk to the root of its own image.
+
+#### What is not there yet
+
+The rules are the goal for each change. The code does not reach them all today. The [list of faults](https://github.com/samoylenkodmitry/cranos/issues/415) has the state and the owner of each point.
+
+| Gap | Rule | Point |
+| --- | --- | --- |
+| Only the first image of the catalog gets a stored container without a request of a person. | 3, 4 | 85 |
+| A Windows program that Wine starts from its own file, Steam VR, video encoding and a container with a graphics card of its own start cold. | 3, 8 | 101 |
+| Windows 11 starts cold. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
+| A shared container and a program with a mounted folder do not become kept programs. A program with a home on NTFS always starts new. | 3 | 84, 87 |
+| Nobody can switch the keeping off for a container. The kept memory is not encrypted. | 5 | 88, 110 |
+| The red button ends a program that draws its own title bar. | 5, 9 | 108 |
+| Some code still asks for the name of a program, for example for its file types and its display name. | 9 | 109 |
+| The store has at most 8 GiB and never grows. It cannot hold the containers of many images. | 4 | 103 |
+| The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
+| `build.py` and `arch_pkg.py` copy programs from an Arch system. The App Installer in CranOS does not need them. | 6 | 105 |
+
+### How the memory of a container is kept
+
 Every Linux/Wine/AUR container shares the same generic snapshot pipeline — zero per-app hardcoding.
 
 ```mermaid

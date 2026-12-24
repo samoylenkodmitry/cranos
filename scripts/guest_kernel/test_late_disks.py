@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stored guest gets its disks after the wake.
+"""A stored guest gets its disks after the wake, its timers go on, and it rests when nothing runs.
 
 CranOS stores one booted Linux without a disk and gives each copy the disks of its program. QEMU does
 the same here: it stores a guest without disks and loads its memory into two machines with disks.
@@ -16,6 +16,28 @@ import time
 HERE = Path(__file__).resolve().parent
 # The first two devices of a QEMU microvm.
 DEVICES = "virtio_mmio.device=512@0xfeb00000:5 virtio_mmio.device=512@0xfeb00200:6"
+
+
+RATE = """
+#include <stdio.h>
+#include <time.h>
+#include <x86intrin.h>
+int main(void) {
+    struct timespec a, b, wait = {.tv_nsec = 200000000};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &a);
+    unsigned long long from = __rdtsc();
+    nanosleep(&wait, NULL);
+    clock_gettime(CLOCK_MONOTONIC_RAW, &b);
+    unsigned long long cycles = __rdtsc() - from;
+    printf("%llu", cycles * 1000000 / ((b.tv_sec - a.tv_sec) * 1000000000ULL + b.tv_nsec - a.tv_nsec));
+}
+"""
+
+
+def tsc_khz(tmp):
+    """CranOS gives this rate to each guest."""
+    subprocess.run(["cc", "-O2", "-x", "c", "-", "-o", tmp / "rate"], input=RATE, text=True, check=True)
+    return int(subprocess.run([tmp / "rate"], capture_output=True, text=True, check=True).stdout)
 
 
 def start_disk(tmp):
@@ -41,17 +63,17 @@ def disk(path, name):
 
 
 class Machine:
-    def __init__(self, args, tmp, archive, *more):
+    def __init__(self, args, rate, cpus, tmp, archive, *more):
         self.monitor = tmp / "monitor"
         self.monitor.unlink(missing_ok=True)
         self.log = ""
         self.vm = subprocess.Popen(
             ["qemu-system-x86_64", "-nodefaults", "-no-user-config",
              "-machine", "microvm,acpi=off,pic=on,pit=on,rtc=on,auto-kernel-cmdline=off",
-             "-global", "virtio-mmio.force-legacy=false", "-accel", args.accel, "-cpu", args.cpu, "-smp", "2", "-m", "256",
+             "-global", "virtio-mmio.force-legacy=false", "-accel", args.accel, "-cpu", args.cpu, "-smp", str(cpus), "-m", "256",
              "-display", "none", "-no-reboot", "-serial", "stdio", "-monitor", f"unix:{self.monitor},server,nowait",
              "-kernel", args.kernel, "-initrd", archive,
-             "-append", f"console=ttyS0,115200 acpi=off pci=off quiet panic=1 rdinit=/init {DEVICES}", *more],
+             "-append", f"console=ttyS0,115200 acpi=off pci=off quiet panic=1 tsc=reliable tsc_early_khz={rate} rdinit=/init {DEVICES}", *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def __enter__(self):
@@ -96,22 +118,26 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
-        archive, stored = start_disk(tmp), tmp / "stored"
-        with Machine(args, tmp, archive) as machine:
-            machine.until("LATE-STORE")
-            machine.store(stored)
-        print(f"PASS a guest without disks was stored, {stored.stat().st_size >> 20} MiB")
-        for name in ("first", "second"):
-            image, work = disk(tmp / f"{name}.image", name), disk(tmp / f"{name}.work", "")
-            with Machine(args, tmp, archive, "-incoming", f"exec:cat {stored}",
-                         "-drive", f"file={image},id=image,if=none,format=raw,readonly=on",
-                         "-device", "virtio-blk-device,drive=image,bus=virtio-mmio-bus.0",
-                         "-drive", f"file={work},id=work,if=none,format=raw",
-                         "-device", "virtio-blk-device,drive=work,bus=virtio-mmio-bus.1") as machine:
-                took = int(machine.until(r"LATE-DONE (\d+)", b"w\n")[1])
-            copy = subprocess.run(["debugfs", "-R", "cat /copy", work], capture_output=True, text=True, check=True).stdout
-            assert copy == name, (copy, name)
-            print(f"PASS the {name} copy read its own image and wrote its own disk, {took / 1000:.1f} ms for both disks")
+        archive, stored, khz = start_disk(tmp), tmp / "stored", tsc_khz(tmp)
+        for cpus in (1, 2, 3):
+            with Machine(args, khz, cpus, tmp, archive) as machine:
+                machine.until("LATE-STORE")
+                machine.store(stored)
+            print(f"PASS a guest without disks and {cpus} processors was stored, {stored.stat().st_size >> 20} MiB")
+            for name in ("first", "second") if cpus == 2 else ("first",):
+                image, work = disk(tmp / f"{name}-{cpus}.image", name), disk(tmp / f"{name}-{cpus}.work", "")
+                with Machine(args, khz, cpus, tmp, archive, "-incoming", f"exec:cat {stored}",
+                             "-drive", f"file={image},id=image,if=none,format=raw,readonly=on",
+                             "-device", "virtio-blk-device,drive=image,bus=virtio-mmio-bus.0",
+                             "-drive", f"file={work},id=work,if=none,format=raw",
+                             "-device", "virtio-blk-device,drive=work,bus=virtio-mmio-bus.1") as machine:
+                    took, clock, rate = machine.until(r"LATE-DONE (\d+) (\S+) (\d+)", b"w\n").groups()
+                copy = subprocess.run(["debugfs", "-R", "cat /copy", work], capture_output=True, text=True, check=True).stdout
+                assert copy == name, (copy, name)
+                print(f"PASS the {name} copy read its own image and wrote its own disk, {int(took) / 1000:.1f} ms for both disks")
+                print(f"     a sleep from before the wake ended, {rate} ticks in a second for each idle processor, clock {clock}")
+                # The tick of a busy processor is 250 times in a second.
+                assert clock == "tsc" and int(rate) < 50, (clock, rate)
 
 
 if __name__ == "__main__":

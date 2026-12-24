@@ -1122,6 +1122,9 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppInstallStatus {
+        conn_idx: usize,
+    },
     AppInstallCancel {
         conn_idx: usize,
         payload: String,
@@ -2095,7 +2098,8 @@ impl NetStack {
             let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                crate::RELEASE,
                 nic_name,
                 up,
                 mbps,
@@ -3127,12 +3131,12 @@ impl NetStack {
                 query,
             });
         } else if method == "GET" && path_base == "/apps/install/status" {
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/rescan" {
             crate::app_installer::rescan_builder();
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/cancel" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
@@ -3819,6 +3823,7 @@ impl NetStack {
             let content = crate::tools::extract_json_str(trimmed, "content").unwrap_or_default();
             match crate::cranscript::ram_hot_reload(&file_path, &content) {
                 Ok(bytes) => {
+                    crate::work_state::mark_volatile_ram();
                     let body = format!(
                         "{{\"ok\":true,\"path\":\"{}\",\"bytes\":{}}}\n",
                         json_escape(&file_path),
@@ -4080,7 +4085,8 @@ impl NetStack {
             }
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.22 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str(crate::RELEASE);
+            body.push_str(" Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             for iface in self.router.interfaces() {
                 let drv = self
                     .iface_by_id(iface.id)
@@ -4282,6 +4288,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/desktop/controls" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::DesktopControls { conn_idx });
+        } else if method == "GET" && path_base == "/desktop/work_state" {
+            let body = format!("{}\n", crate::work_state::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5958,8 +5967,8 @@ pub fn http_conn_waiting(conn_idx: usize, token: u64) -> bool {
 /// A client that waits for an answer. A later client on the same connection never gets it.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpClient {
-    conn_idx: usize,
-    token: u64,
+    pub conn_idx: usize,
+    pub token: u64,
 }
 
 impl HttpClient {
@@ -5971,6 +5980,7 @@ impl HttpClient {
         self.answer_status("200 OK", body);
     }
 
+    /// `status` is a line like `200 OK`. The body is JSON.
     pub fn answer_status(self, status: &str, body: &str) {
         finish_http_response_for(self.conn_idx, self.token, status, "application/json", body.as_bytes());
     }

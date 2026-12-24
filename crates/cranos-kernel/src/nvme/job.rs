@@ -13,23 +13,46 @@ const FIRST_WAIT: u64 = 1_000_000;
 /// The desktop core waits this long in each later turn.
 const NEXT_WAIT: u64 = 50_000;
 
-/// A job owns its data. The driver never sees the memory of the guest. A guest can stop at any
-/// time: the owner drops the job, then the driver drops the late answer.
-pub struct Job {
-    work: Pin<Box<dyn Future<Output = (OpenDisk, Result<Vec<u8>>)> + Send>>,
+/// The work owns its data. The driver never sees the memory of the guest. A guest can stop at any
+/// time: the owner drops the work, then the driver drops the late answer.
+pub struct Work<T> {
+    work: Pin<Box<dyn Future<Output = T> + Send>>,
     /// The wait of this turn and of each later one.
     wait: u64,
     later: u64,
 }
 
-impl Job {
-    fn new(work: impl Future<Output = (OpenDisk, Result<Vec<u8>>)> + Send + 'static) -> Self {
+/// Returns the disk for the next request and the data of a read.
+pub type Job = Work<(OpenDisk, Result<Vec<u8>>)>;
+
+impl<T> Work<T> {
+    pub fn new(work: impl Future<Output = T> + Send + 'static) -> Self {
         Self {
             work: Box::pin(work),
             wait: FIRST_WAIT,
             later: NEXT_WAIT,
         }
     }
+
+    /// The desktop core does other work until the disk answers. No turn waits.
+    pub fn without_wait(mut self) -> Self {
+        (self.wait, self.later) = (0, 0);
+        self
+    }
+
+    /// Returns the result at the end of the work.
+    pub fn poll(&mut self) -> Option<T> {
+        match poll_for(&mut self.work, self.wait) {
+            Poll::Ready(done) => Some(done),
+            Poll::Pending => {
+                self.wait = self.later;
+                None
+            }
+        }
+    }
+}
+
+impl Job {
 
     /// Reads the ranges of the disk in their order.
     pub fn read(mut disk: OpenDisk, ranges: Vec<(u64, usize)>) -> Self {
@@ -53,23 +76,6 @@ impl Job {
             (disk, result.map(|_| Vec::new()))
         })
     }
-
-    /// The desktop core does other work until the disk answers. No turn waits.
-    pub fn without_wait(mut self) -> Self {
-        (self.wait, self.later) = (0, 0);
-        self
-    }
-
-    /// Returns the disk for the next request and the data of a read.
-    pub fn poll(&mut self) -> Option<(OpenDisk, Result<Vec<u8>>)> {
-        match poll_for(&mut self.work, self.wait) {
-            Poll::Ready(done) => Some(done),
-            Poll::Pending => {
-                self.wait = self.later;
-                None
-            }
-        }
-    }
 }
 
 /// Polls work with disk requests until it ends, or for this time. The answers of the disks come in here.
@@ -90,6 +96,22 @@ pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send>>, wait: u64
 impl OpenDisk {
     pub async fn read_later(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
         data.copy_from_slice(&read(self, &[(offset, data.len())]).await?);
+        Ok(())
+    }
+
+    /// Reads to the end of `data`.
+    pub async fn append_later(&mut self, mut at: u64, mut len: usize, data: &mut Vec<u8>) -> Result<()> {
+        while len > 0 {
+            let Span { start, len: whole, skip, take } = span(self, at, len)?;
+            let sectors = command(self, Request::Read { offset: start, len: whole }).await?;
+            if data.is_empty() && take == whole {
+                *data = sectors;
+            } else {
+                data.extend_from_slice(&sectors[skip..skip + take]);
+            }
+            at += take as u64;
+            len -= take;
+        }
         Ok(())
     }
 
@@ -131,14 +153,8 @@ fn span(disk: &OpenDisk, at: u64, len: usize) -> Result<Span> {
 
 async fn read(disk: &mut OpenDisk, ranges: &[(u64, usize)]) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    for &(mut at, mut len) in ranges {
-        while len > 0 {
-            let Span { start, len: whole, skip, take } = span(disk, at, len)?;
-            let sectors = command(disk, Request::Read { offset: start, len: whole }).await?;
-            data.extend_from_slice(&sectors[skip..skip + take]);
-            at += take as u64;
-            len -= take;
-        }
+    for &(at, len) in ranges {
+        disk.append_later(at, len, &mut data).await?;
     }
     Ok(data)
 }

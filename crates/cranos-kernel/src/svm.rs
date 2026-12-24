@@ -3230,16 +3230,12 @@ impl VmExecState<'_> {
                         }
                     }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL => {
-                        if let Some(Window::Application(id, ..)) = self.window {
-                            crate::live_window::note_snapshot_poll(id);
-                        }
-                        let val = if let Some(Window::Application(id, ..)) = self.window
-                            && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
-                        {
-                            SINGLE_VCPU_SAVE_ORDER.take()
-                        } else {
-                            0
+                        let id = match self.window {
+                            Some(Window::Application(id, ..)) => Some(id),
+                            _ => None,
                         };
+                        let order = id.and_then(|id| save_order(id.surface));
+                        let val = crate::home_mark::guest_asks(id, order, self.regs.rbx, self.regs.rcx);
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
@@ -6177,7 +6173,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::svm_mmio::GuestDiskFile::Ext4(
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(
         crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
             .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
             .map_err(|e| format!("open gpu-service.img: {e}"))?,

@@ -681,6 +681,9 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
         let label = if open { "Return to App Windows" } else { "Open Recovery Desktop" };
         button(&sh, "windows:recovery", label, ButtonKind::Normal, UiAction::SetWinRecoveryDesktop(!open));
     });
+    if ready {
+        rows.note(cranos_runtime::windows_container::CHANGES);
+    }
     if let Some((container, usage)) = crate::svm_uefi::active_temp_disk_usage()
         && usage.cap_pages > 0
     {

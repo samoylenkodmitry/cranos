@@ -12,6 +12,10 @@ use alloc::vec::Vec;
 use crate::block_volume::crc32_ieee;
 use crate::registry::{File, Registry, Value};
 
+/// What the person reads about the changes, on the page of the containers.
+pub const CHANGES: &str = "In a container CranOS opens its own agent in place of the Windows desktop, adds the service \
+    “CranOS” for the clock and stops automatic updates. The installed Windows stays as it is.";
+
 /// The name of the partition with the agent. Windows keeps a drive letter for it.
 const PARTITION: [u8; 16] = *b"CranOS WinAgent1";
 const DISK: [u8; 16] = *b"CranOS WinAgent0";

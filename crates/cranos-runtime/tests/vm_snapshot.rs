@@ -166,6 +166,7 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
             app_key: String::new(),
             image: SnapshotImage::default(),
             home_write_seq: 0,
+            group: None,
         }),
     };
 
@@ -661,10 +662,10 @@ fn an_older_version_reads_an_index_with_marks_as_before() {
     let slots = (0..16)
         .map(|i| SnapshotStoreSlot { app_key: key(i), offset: i as u64, vcpu_count: 7, ..Default::default() })
         .collect();
-    // The largest index has 16 long names and a mark for each row of the catalog.
+    // The largest old index has 16 long names. Each row of the catalog can have two marks.
     let mut index = SnapshotStoreIndex { seq: 9, slots, ..Default::default() };
     let old = encode_store_index(&index).unwrap();
-    index.clean = (0..32).map(|i| u64::MAX - i).collect();
+    index.clean = (0..64).map(|i| u64::MAX - i).collect();
     index.wiping = true;
     let new = encode_store_index(&index).unwrap();
     assert_eq!(decode_store_index(&new).unwrap(), index);
@@ -764,4 +765,42 @@ fn the_memory_of_the_boot_test_has_the_right_format() {
             assert!(verify_disk_chunk(desc, &data[*at as usize..][..desc.byte_len as usize]).is_ok());
         }
     }
+}
+
+#[test]
+fn the_programs_of_a_shared_guest_are_a_part_of_its_copy() {
+    use cranos_runtime::zygote::{SavedApp, SavedGroup};
+    let app = |app_id, program: &str, label: &str| SavedApp {
+        app_id,
+        guest_pid: 40 + app_id,
+        program: program.into(),
+        label: label.into(),
+    };
+    let group = SavedGroup {
+        capabilities: 5,
+        next_app_id: 8,
+        apps: vec![app(2, "writer", "Schreiber \u{e4}\u{f6}"), app(7, "calc", "")],
+    };
+    let image = SnapshotImage { size: 1 << 20, superblock_sha256: [7; 32] };
+    let manifest = |group: Option<SavedGroup>| SnapshotManifest {
+        name: String::from("app:pkg_a/zygote"),
+        mem_mib: 2048,
+        tsc_hz: 3_500_000_000,
+        vcpus: vec![VcpuSnapshot::default()],
+        device: DeviceSnapshot::default(),
+        chunks: Vec::new(),
+        platform: Some(PlatformSnapshot { image, group, ..PlatformSnapshot::default() }),
+    };
+    let bytes = encode_manifest(&manifest(Some(group.clone()))).unwrap();
+    assert_eq!(bytes[8], 5);
+    assert_eq!(decode_manifest(&bytes).unwrap(), manifest(Some(group.clone())));
+    // An older CranOS still reads the copy of a program alone.
+    let alone = encode_manifest(&manifest(None)).unwrap();
+    assert_eq!(alone[8], 4);
+    assert_eq!(decode_manifest(&alone).unwrap(), manifest(None));
+
+    let many = SavedGroup { apps: vec![app(1, "x", "x"); 17], ..group.clone() };
+    assert!(encode_manifest(&manifest(Some(many))).is_err());
+    let long = SavedGroup { apps: vec![app(1, &"x".repeat(256), "x")], ..group };
+    assert!(encode_manifest(&manifest(Some(long))).is_err());
 }

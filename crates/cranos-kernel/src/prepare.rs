@@ -9,6 +9,7 @@
 use crate::cpu::now_nanos;
 use crate::home_mark;
 use crate::live_window::{self, catalog};
+use crate::session_end::{memory_name, own_name};
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host as copies;
 use crate::vm_snapshot_store as store;
@@ -56,7 +57,10 @@ enum Phase {
 
 struct Job {
     entry: Entry,
+    /// The name of the copy. Programs with one home have one copy.
     key: String,
+    /// The name of the program in the notes.
+    own: String,
     version: u64,
     instance: u64,
     surface: u64,
@@ -73,6 +77,7 @@ struct Candidate {
     entry: Entry,
     index: usize,
     key: String,
+    own: String,
     version: u64,
 }
 
@@ -132,25 +137,33 @@ pub fn status_json() -> String {
 }
 
 /// A person starts this program and nothing else. Returns its surface when it already starts or waits.
-/// It then has its window.
-pub fn click(entry: &Entry) -> Option<u64> {
+/// It then has its window. A program that shares its container also takes the guest of another one.
+pub fn click(index: usize, entry: &Entry) -> Option<u64> {
+    let group = crate::app_registry::shares_home(entry).then(|| memory_name(entry));
     let mut slot = JOB.lock();
-    let job = slot.take_if(|job| job.entry == *entry && matches!(job.phase, Phase::Starts))?;
+    let job = slot.take_if(|job| {
+        (job.entry == *entry || group.as_ref() == Some(&job.key)) && matches!(job.phase, Phase::Starts)
+    })?;
     drop(slot);
-    let shown = live_window::reveal(job.surface);
+    if !crate::zygote_bridge::reveal(job.surface, index, entry) {
+        *JOB.lock() = Some(job);
+        return None;
+    }
+    let shown = live_window::reveal(job.surface, entry);
     crate::svm_smp::set_background(job.surface, false);
     crate::svm_smp::set_still(job.surface, false);
     if !shown {
         return None;
     }
-    crate::kprintln!("[prepare] a person opened '{}'", job.entry.label);
-    note_used(&job.key);
+    crate::kprintln!("[prepare] a person opened '{}'", entry.label);
+    note_opened(entry);
     Some(job.surface)
 }
 
 /// The settings of a container as a number that is never 0. The name in the launcher is no setting.
 fn settings(entry: &Entry) -> u32 {
-    let mut unnamed = entry.clone();
+    let host = entry.group_host().filter(|_| crate::app_registry::shares_home(entry));
+    let mut unnamed = host.unwrap_or_else(|| entry.clone());
     unnamed.label = String::from("x");
     let text = cranos_runtime::linux_app::format_catalog(&[unnamed]).unwrap_or_default();
     text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)).max(1)
@@ -158,7 +171,7 @@ fn settings(entry: &Entry) -> u32 {
 
 /// A prepared copy runs with the settings of its own start. After a change of the settings it is worthless.
 fn drop_changed(key: &str) {
-    let Some(now) = catalog().iter().find(|entry| crate::session_end::memory_name(entry) == key).map(settings) else {
+    let Some(now) = catalog().iter().find(|entry| memory_name(entry) == key).map(settings) else {
         return;
     };
     let changed = |note: &ProgramNote| note.key == key && note.settings != 0 && note.settings != now;
@@ -169,7 +182,16 @@ fn drop_changed(key: &str) {
 
 /// A person opens this program. A job of CranOS itself is no use.
 pub fn note_opened(entry: &Entry) {
-    note_used(&crate::session_end::memory_name(entry));
+    let own = own_name(entry);
+    TRIED.lock().retain(|(tried, _)| *tried != own);
+    if catalog().iter().any(|entry| own_name(entry) == own) {
+        let mut used = USED.lock();
+        // The copy of a shared container is as important as its last used program.
+        for name in [memory_name(entry), own] {
+            used.retain(|other| *other != name);
+            used.push(name);
+        }
+    }
 }
 
 /// This program starts now. CranOS uses its home for nothing else.
@@ -198,30 +220,22 @@ pub async fn make_way(target: &Entry, key: &str) {
 }
 
 /// A person starts a program again without its memory. A prepared copy that ended early does not come back.
-pub fn start_fresh(key: &str) {
+pub fn start_fresh(entry: &Entry) {
+    let key = memory_name(entry);
     let mut started = STARTED.lock();
-    let Some(at) = started.iter().position(|(other, _)| other == key) else { return };
+    let Some(at) = started.iter().position(|(other, _)| *other == key) else { return };
     let (_, began_ns) = started.swap_remove(at);
     drop(started);
     if now_nanos().saturating_sub(began_ns) < EARLY_NS {
         crate::kprintln!("[prepare] '{key}' does not go on from its prepared copy");
-        store::change_note(key, |note| note.refused = BUILD);
+        store::change_note(&own_name(entry), |note| note.refused = BUILD);
     }
 }
 
 /// A person installed this program with CranOS.
 pub fn note_installed(entry: &Entry) {
-    INSTALLED.lock().push(crate::session_end::memory_name(entry));
+    INSTALLED.lock().push(own_name(entry));
     look_again();
-}
-
-fn note_used(key: &str) {
-    TRIED.lock().retain(|(tried, _)| tried != key);
-    if copies::program_label(key).is_some() {
-        let mut used = USED.lock();
-        used.retain(|other| other != key);
-        used.push(key.into());
-    }
 }
 
 /// Runs in the main loop. `rests_ns`: the time since the last input of the person.
@@ -296,7 +310,7 @@ async fn next_program() -> Option<Candidate> {
         if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
             continue;
         }
-        let key = crate::session_end::memory_name(entry);
+        let (key, own) = (memory_name(entry), own_name(entry));
         drop_changed(&key);
         let disk = entry.disk();
         let image = crate::read_later::read_later(|| {
@@ -304,7 +318,7 @@ async fn next_program() -> Option<Candidate> {
         });
         let Some(image) = image.await.filter(|image| image.has_identity()) else { continue };
         let version = image.version();
-        if TRIED.lock().iter().any(|(tried, of)| *tried == key && *of == version)
+        if TRIED.lock().iter().any(|(tried, of)| *tried == own && *of == version)
             || !store::can_prepare(&key, version)
             // A closed program waits with its card. A preparation would end this card.
             || crate::gpu_bridge::parking::waits_for(&key)
@@ -312,10 +326,10 @@ async fn next_program() -> Option<Candidate> {
         {
             continue;
         }
-        found.push(Candidate { entry: entry.clone(), index, key, version });
+        found.push(Candidate { entry: entry.clone(), index, key, own, version });
         cranos_runtime::checkpoint().await;
     }
-    let programs: Vec<_> = found.iter().map(|one| (one.key.clone(), one.version)).collect();
+    let programs: Vec<_> = found.iter().map(|one| (one.own.clone(), one.version)).collect();
     let first = *order(&programs, &store::notes(), BUILD).first()?;
     Some(found.swap_remove(first))
 }
@@ -326,8 +340,8 @@ fn leaves_home(entry: &Entry) -> bool {
     entry.has_persistent_home() && crate::system_config::default_temporary(entry)
 }
 
-/// CranOS can start this program alone, without a headset and without a folder of the person. A preparation
-/// saves memory of the program, so the switch "Keep programs after a close" is for it too.
+/// CranOS can start this program without a headset and without a folder of the person. A preparation saves
+/// memory of the program, so the switch "Keep programs after a close" is for it too.
 fn can_prepare(entry: &Entry) -> bool {
     entry.keep_memory
         && entry.mounts.is_empty()
@@ -336,7 +350,6 @@ fn can_prepare(entry: &Entry) -> bool {
         && !entry.vrbus
         && entry.vr_grant.is_none()
         && entry.render != Some(Backend::DirectGpu)
-        && !crate::app_registry::shares_home(entry)
 }
 
 /// A program with the graphics card leaves one place free for the person. CranOS does not start the
@@ -375,18 +388,19 @@ async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
     same
 }
 
-fn start(Candidate { entry, index, key, version }: Candidate, now: u64) {
+fn start(Candidate { entry, index, key, own, version }: Candidate, now: u64) {
     // The list of programs can be another one now.
     if catalog().get(index) != Some(&entry) {
         return;
     }
-    TRIED.lock().push((key.clone(), version));
+    TRIED.lock().push((own.clone(), version));
     match crate::tools::prepare_guest(index, entry.clone()) {
         Ok((instance, surface)) => {
             crate::kprintln!("[prepare] '{}' starts without a window", entry.label);
             *JOB.lock() = Some(Job {
                 entry,
                 key,
+                own,
                 version,
                 instance,
                 surface,
@@ -421,7 +435,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
                 || computer.free_bytes < LEAST_BYTES;
             if needed {
                 crate::kprintln!("[prepare] '{label}' ends. CranOS needs its place.");
-                forget_try(&job.key);
+                forget_try(&job.own);
                 end(job);
                 return true;
             }
@@ -439,7 +453,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
                 Look::Works => {}
                 Look::Again => {
                     crate::kprintln!("[prepare] '{label}' stood still for too long");
-                    forget_try(&job.key);
+                    forget_try(&job.own);
                     end(job);
                 }
                 Look::NoPicture => {
@@ -485,7 +499,7 @@ fn save(job: &mut Job, now: u64) {
 /// CranOS does not try this version again, also not after a restart.
 fn refuse(job: &mut Job) {
     let version = job.version;
-    store::change_note(&job.key, |note| (note.version, note.refused) = (version, BUILD));
+    store::change_note(&job.own, |note| (note.version, note.refused) = (version, BUILD));
     end(job);
 }
 

@@ -2958,7 +2958,9 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
 /// the program runs.
 pub fn keeps_memory(surface: u64) -> bool {
     let app = windows().items.iter().find(|w| w.channel.id.surface == surface).and_then(|w| w.app);
-    app.and_then(|app| catalog().get(app).map(|entry| entry.keep_memory)).unwrap_or(true)
+    let catalog = catalog();
+    let entry = app.and_then(|app| catalog.get(app)).or_else(|| crate::zygote_bridge::member(&catalog, surface));
+    entry.is_none_or(|entry| entry.keep_memory)
 }
 
 /// False for a guest whose own windows come back twice from saved memory.
@@ -3573,13 +3575,14 @@ impl Lease {
     }
 
     /// Opens a guest that no person asked for. See [`reveal`].
-    pub fn hidden(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
+    /// `title`: the name of a shared container. It is no catalog entry.
+    pub fn hidden(instance: u64, index: usize, saved: bool, title: Option<String>) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
-            app: Some(index),
+            app: title.is_none().then_some(index),
             saved,
-            shared_title: None,
+            shared_title: title,
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
@@ -3767,22 +3770,20 @@ impl Drop for Lease {
     }
 }
 
-/// A person wants a guest that started without one. Returns false when it ended before.
-pub fn reveal(surface: u64) -> bool {
+/// A person wants a guest that started without one, for the program `entry`. Returns false when it ended before.
+pub fn reveal(surface: u64, entry: &linux_app::Entry) -> bool {
     let mut slots = windows();
     let Some(at) = slots.hidden.iter().position(|w| w.channel.id.surface == surface) else { return false };
     let mut window = slots.hidden.remove(at);
     slots.publish_hidden();
     window.alive_ns = cpu::now_nanos();
-    let (id, app) = (window.channel.id, window.app);
+    let (id, title) = (window.channel.id, window.shared_title.clone());
     slots.items.push(window);
     let last = slots.items.len() - 1;
     slots.bring_to_front(last);
     drop(slots);
-    let entry = app.and_then(|app| catalog().get(app).cloned());
-    if let Some(entry) = entry {
-        crate::clipboard::register_container(id, entry.label, entry.clipboard_policy);
-    }
+    let label = title.unwrap_or_else(|| entry.label.clone());
+    crate::clipboard::register_container(id, label, entry.clipboard_policy);
     true
 }
 
@@ -3797,7 +3798,7 @@ pub fn hidden_pictures(surface: u64) -> Option<u64> {
 /// Tells the program of a hidden guest to end. Returns false when it takes no such request.
 pub fn end_hidden(surface: u64) -> bool {
     let id = windows().hidden.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
-    id.is_some_and(end_display)
+    id.is_some_and(|id| crate::zygote_bridge::request_shutdown(id) || end_display(id))
 }
 
 /// A program that a person started has no picture yet.

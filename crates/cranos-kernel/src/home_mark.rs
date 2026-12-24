@@ -79,7 +79,7 @@ pub fn why_not(surface: u64) -> Option<&'static str> {
     if !crate::live_window::keeps_memory(surface) {
         Some("its switch \"Keep programs after a close\" is off")
     } else if !save_order(surface).is_some_and(|order| order.copies()) {
-        Some("it has a folder of the computer, shares its container, holds the graphics card or started with the switch off")
+        Some("it has a folder of the computer, holds the graphics card or started with the switch off")
     } else if !crate::live_window::comes_back_whole(surface) {
         Some("its image has an older display program")
     } else if !HOMES.lock().can_watch(surface) {
@@ -159,6 +159,10 @@ pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, p
                 !crate::live_window::is_hidden(id.surface) && crate::gpu_bridge::parking::may_keep(id)
             });
         return if stays { SNAPSHOT_KEEPS_CARD } else { 0 };
+    }
+    if reason == 0 && id.is_some_and(|id| crate::zygote_bridge::saved(id).is_err()) {
+        // The order waits until the table of the group has all its programs.
+        return 0;
     }
     if reason == 0 || !order.refuse() {
         return order.take();

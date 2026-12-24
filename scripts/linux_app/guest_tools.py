@@ -30,7 +30,7 @@ COMMANDS = ("chroot", "insmod", "rm", "umount")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 # Each one goes into an image that has the second file.
 BUS = "usr/bin/dbus-daemon"
-DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS}
+DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS, "vr_audio": "vr_audio"}
 # Each file of the image with its source. An image without the last entry does not get the file.
 SCRIPTS = {
     "launch.sh": ("launch.sh", "launch.sh"),
@@ -84,6 +84,7 @@ def compile_tools(temp):
     run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
     build_compositor(temp, FLAGS)
     build_notify(temp, FLAGS)
+    run("cc", *FLAGS, "-Wl,--as-needed", "vr_audio.c", "-o", temp / "vr_audio", "-lasound")
     run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
     for name in DYNAMIC:

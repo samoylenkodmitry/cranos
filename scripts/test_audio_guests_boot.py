@@ -55,15 +55,16 @@ def fixture(tmp, source, bridge):
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).with_name("test_tone.c"),
                     "-lasound", "-lm", "-o", tmp / "tone"], check=True)
-    # The image can contain an older sound bridge than the source tree.
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", bridge, "-lasound", "-o", tmp / "bridge"], check=True)
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).with_name("test_close_memory.c"),
                     "-lX11", "-o", tmp / "close_memory"], check=True)
     (tmp / "tone.html").write_text(PAGE)
-    commands = ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755",
-                "write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
+    commands = ["write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
                 "write close_memory /close_memory", "sif /close_memory mode 0100755",
                 "write tone.html /tone.html", "sif /tone.html mode 0100644"]
+    if bridge:
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", bridge, "-lasound", "-o", tmp / "bridge"], check=True)
+        (tmp / "own").write_text("1\n")
+        commands += ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755", "write own /etc/cran-own-tools"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")
         commands += [f"write {name}.sh /apps/{name}.sh", f"sif /apps/{name}.sh mode 0100755"]
@@ -320,8 +321,8 @@ def arguments(description):
     for option in ("efi", "image", "initrd", "capture"):
         p.add_argument("--" + option, required=True, type=Path)
     p.add_argument("--kernel", required=True, help="Linux kernel of the guests")
-    p.add_argument("--bridge", type=Path, default=Path(__file__).with_name("linux_app") / "vr_audio.c",
-                   help="source of the sound bridge in the guests")
+    p.add_argument("--bridge", type=Path, metavar="VR_AUDIO_C",
+                   help="use this source of the sound process and the scripts of the image, not the ones of the EFI")
     p.add_argument("--work", type=Path, help="folder for the temporary disks")
     return p
 

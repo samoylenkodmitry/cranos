@@ -345,7 +345,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
             if still != job.still && crate::svm_smp::set_still(job.surface, still) {
                 job.still = still;
             }
-            match job.pictures.look(count, now, still) {
+            match job.pictures.look(count, crate::svm_smp::works_now(job.surface), now, still) {
                 Look::Works => {}
                 Look::NoPicture => {
                     crate::kprintln!("[prepare] '{label}' shows no window");

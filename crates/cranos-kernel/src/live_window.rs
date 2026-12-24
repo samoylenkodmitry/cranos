@@ -2860,6 +2860,19 @@ impl Window {
             .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
     }
 
+    /// A window of a program is open.
+    fn is_open(&self) -> bool {
+        match self.asks {
+            Asks::Nothing => self.channel.frames > 0,
+            Asks::EachWindow => self.asked_windows().next().is_some(),
+            Asks::AllAtOnce { windows } => windows > 0,
+        }
+    }
+
+    fn pictures_drawn(&self) -> u64 {
+        self.channel.frames + self.pictures
+    }
+
     fn has_shown(&self) -> bool {
         self.channel.frames > 0 || self.asked_windows().next().is_some()
     }
@@ -2912,14 +2925,10 @@ pub fn running() -> Vec<Running> {
             name: w.label(&cat),
             app: w.is_app_window(),
             asks_windows: w.asks != Asks::Nothing,
-            open: match w.asks {
-                Asks::Nothing => w.channel.frames > 0,
-                Asks::EachWindow => w.asked_windows().next().is_some(),
-                Asks::AllAtOnce { windows } => windows > 0,
-            },
+            open: w.is_open(),
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
-            picture: w.channel.frames + w.pictures,
+            picture: w.pictures_drawn(),
         })
         .collect()
 }
@@ -3622,11 +3631,12 @@ pub fn reveal(surface: u64) -> bool {
     true
 }
 
-/// The number of pictures of a guest without a person. `None`: it has ended, or a person has it now.
+/// The number of pictures of a guest without a person, 0 without an open window. `None`: it has ended, or
+/// a person has it now.
 pub fn hidden_pictures(surface: u64) -> Option<u64> {
     let slots = windows();
     let window = slots.hidden.iter().find(|w| w.channel.id.surface == surface)?;
-    Some(window.channel.frames + window.pictures)
+    Some(if window.is_open() { window.pictures_drawn() } else { 0 })
 }
 
 /// Tells the program of a hidden guest to end. Returns false when it takes no such request.

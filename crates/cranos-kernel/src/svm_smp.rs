@@ -145,6 +145,11 @@ pub fn set_still(surface_id: u64, still: bool) -> bool {
     app_slot(surface_id).inspect(|&slot| pool::set_still(slot, still)).is_some()
 }
 
+/// A processor of this guest runs now.
+pub fn works_now(surface_id: u64) -> bool {
+    app_slot(surface_id).is_some_and(pool::works_now)
+}
+
 /// A guest that nobody waits for uses the processors after all others.
 pub fn set_background(surface_id: u64, background: bool) {
     if let Some(slot) = app_slot(surface_id) {

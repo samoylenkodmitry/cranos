@@ -10,6 +10,9 @@ const SECOND: u64 = 1_000_000_000;
 pub const QUIET_NS: u64 = 10 * SECOND;
 /// A program that draws nothing for this time waits for the person.
 pub const REST_NS: u64 = 3 * SECOND / 2;
+/// A program can load something for its next picture. It then uses a processor for most of the time. After
+/// this time it waits, and its processor time has another reason.
+pub const WORK_NS: u64 = 3 * REST_NS;
 /// Some programs draw without an end, for example a cursor that blinks. This time after the first
 /// picture is enough.
 pub const LATEST_NS: u64 = 15 * SECOND;
@@ -36,28 +39,33 @@ pub struct Pictures {
     looked_ns: u64,
     /// The work time since the start or since the first picture.
     age_ns: u64,
+    /// The time since the last picture, and the part of it with work on a processor.
     rest_ns: u64,
+    work_ns: u64,
 }
 
 impl Pictures {
-    /// `count`: the number of pictures until now. `still`: the program stood still since the last look.
-    pub fn look(&mut self, count: u64, now_ns: u64, still: bool) -> Look {
+    /// `count`: the number of pictures until now. `works`: a processor of the guest works now. `still`: the
+    /// guest stood still since the last look.
+    pub fn look(&mut self, count: u64, works: bool, now_ns: u64, still: bool) -> Look {
         let passed = now_ns.saturating_sub(self.looked_ns).min(PASS_NS);
         let passed = if self.looked_ns == 0 || still { 0 } else { passed };
         self.looked_ns = now_ns;
         self.age_ns += passed;
         self.rest_ns += passed;
+        self.work_ns += if works { passed } else { 0 };
         if count != self.seen {
             if self.seen == 0 {
                 self.age_ns = 0;
             }
             self.seen = count;
-            self.rest_ns = 0;
+            (self.rest_ns, self.work_ns) = (0, 0);
         }
+        let rests = self.rest_ns >= WORK_NS || (self.rest_ns >= REST_NS && self.work_ns <= self.rest_ns / 2);
         match self.seen {
             0 if self.age_ns >= FIRST_NS => Look::NoPicture,
             0 => Look::Works,
-            _ if self.rest_ns >= REST_NS || self.age_ns >= LATEST_NS => Look::Complete,
+            _ if rests || self.age_ns >= LATEST_NS => Look::Complete,
             _ => Look::Works,
         }
     }
@@ -115,7 +123,7 @@ mod tests {
     fn run(pictures: &mut Pictures, now: &mut u64, seconds: u64, mut count: impl FnMut(u64) -> u64) -> Option<Look> {
         for step in 0..seconds * 10 {
             *now += STEP;
-            match pictures.look(count(step), *now, false) {
+            match pictures.look(count(step), false, *now, false) {
                 Look::Works => {}
                 look => return Some(look),
             }
@@ -135,6 +143,25 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_loads_is_not_ready() {
+        let (mut pictures, mut now) = (Pictures::default(), SECOND);
+        // A picture with its name, then 3 s of work without a picture.
+        for _ in 0..30 {
+            now += STEP;
+            assert_eq!(pictures.look(1, true, now, false), Look::Works);
+        }
+        assert_eq!(pictures.look(2, true, now + STEP, false), Look::Works);
+        assert_eq!(run(&mut pictures, &mut now, 1, |_| 2), None);
+        assert_eq!(run(&mut pictures, &mut now, 1, |_| 2), Some(Look::Complete));
+        // A program can use a processor for ever.
+        let (mut pictures, began) = (Pictures::default(), now);
+        while pictures.look(1, true, now, false) == Look::Works {
+            now += STEP;
+        }
+        assert!((WORK_NS..WORK_NS + 2 * STEP).contains(&(now - began)));
+    }
+
+    #[test]
     fn a_program_that_always_draws_gets_a_limit() {
         let (mut pictures, mut now) = (Pictures::default(), SECOND);
         assert_eq!(run(&mut pictures, &mut now, 30, |step| 1 + step), Some(Look::Complete));
@@ -151,14 +178,14 @@ mod tests {
     #[test]
     fn time_counts_only_while_the_program_works() {
         let (mut pictures, mut now) = (Pictures::default(), SECOND);
-        assert_eq!(pictures.look(1, now, false), Look::Works);
+        assert_eq!(pictures.look(1, true, now, false), Look::Works);
         for _ in 0..1000 {
             now += STEP;
-            assert_eq!(pictures.look(1, now, true), Look::Works);
+            assert_eq!(pictures.look(1, true, now, true), Look::Works);
         }
         // One long pass of the desktop is not a rest of the program.
         now += 60 * SECOND;
-        assert_eq!(pictures.look(1, now, false), Look::Works);
+        assert_eq!(pictures.look(1, true, now, false), Look::Works);
         assert_eq!(run(&mut pictures, &mut now, 2, |_| 1), Some(Look::Complete));
     }
 

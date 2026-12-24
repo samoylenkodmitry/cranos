@@ -500,6 +500,10 @@ pub(super) fn set_still(slot_idx: usize, still: bool) {
     }
 }
 
+pub(super) fn works_now(slot_idx: usize) -> bool {
+    with_pool(|inner| !inner.sched.is_vm_quiesced(slot_idx))
+}
+
 pub(super) fn set_background(slot_idx: usize, background: bool) {
     with_pool(|inner| inner.sched.set_vm_background(slot_idx, background));
 }

@@ -164,6 +164,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     shutil.copyfile(template, variables)
     log = tmp / "serial.log"
     log.write_text("")
+    address = f"IP={net.rpartition('.')[0]}.15"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -266,7 +267,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         if before_start is None:
             # Network clients require an address. The desktop now starts even
             # when the NIC has no link. Older images log the IP at NIC init.
-            wait_for(lambda t: any(line.startswith("[net] ") and "IP=10.0.2.15" in line
+            wait_for(lambda t: any(line.startswith("[net] ") and address in line
                                    for line in t.splitlines()), timeout=90)
         if console_token is not None:
             # User networking can accept TCP even when CranOS drops the SYN.

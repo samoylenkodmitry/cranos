@@ -210,6 +210,80 @@ fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
+fn list_dir_entries(
+    dir: &str,
+    is_ntfs: bool,
+    is_other: bool,
+) -> Result<Vec<(String, bool, u64)>, &'static str> {
+    if is_ntfs {
+        ntfs::list_dir(dir)
+            .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+    } else if is_other {
+        crate::desktop::list_any_dir(dir)
+            .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+            .map_err(|_| "the folder has no list")
+    } else {
+        ext4::list_dir(dir)
+            .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+    }
+}
+
+fn new_index(root_norm: &str) -> RamSearchIndex {
+    RamSearchIndex {
+        root: String::from(root_norm),
+        docs: Vec::new(),
+        total_bytes: 0,
+        total_tokens: 0,
+        skipped: 0,
+        elapsed_ms: 0,
+        trigrams: BTreeMap::new(),
+        terms: BTreeMap::new(),
+    }
+}
+
+fn install_index(mut idx: RamSearchIndex, t0: u64) -> IndexStats {
+    idx.elapsed_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+    let stats = IndexStats {
+        root: idx.root.clone(),
+        docs: idx.docs.len(),
+        bytes: idx.total_bytes,
+        trigrams: idx.trigrams.len(),
+        terms: idx.terms.len(),
+        skipped: idx.skipped,
+        elapsed_ms: idx.elapsed_ms,
+    };
+    unsafe {
+        INDEX = Some(idx);
+    }
+    stats
+}
+
+fn ingest_file_bytes(idx: &mut RamSearchIndex, child: String, raw: Vec<u8>, max_bytes: usize) {
+    if is_probably_binary(&raw) {
+        idx.skipped += 1;
+        return;
+    }
+    match String::from_utf8(raw) {
+        Ok(text) if idx.total_bytes + text.len() <= max_bytes => {
+            index_doc(idx, child, text);
+        }
+        _ => idx.skipped += 1,
+    }
+}
+
+async fn yield_once() {
+    let mut yielded = false;
+    core::future::poll_fn(|_| {
+        if yielded {
+            core::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 /// Walks `root` on a mounted volume (e.g. `/etc`, `/ntfs0/...`, `/esp0`, `/ram`)
 /// and replaces the RAM-resident trigram + BM25 search index.
 pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexStats, String> {
@@ -221,17 +295,7 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
     let max_docs = max_files.clamp(1, 32_000);
     let max_bytes = max_mb.clamp(1, 512) * 1024 * 1024;
 
-    let mut idx = RamSearchIndex {
-        root: String::from(root_norm),
-        docs: Vec::new(),
-        total_bytes: 0,
-        total_tokens: 0,
-        skipped: 0,
-        elapsed_ms: 0,
-        trigrams: BTreeMap::new(),
-        terms: BTreeMap::new(),
-    };
-
+    let mut idx = new_index(root_norm);
     let mut stack: Vec<(String, usize)> = Vec::new();
     stack.push((String::from(root_norm), 0));
     let mut visited_dirs = 0usize;
@@ -244,18 +308,7 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
             continue;
         }
         visited_dirs += 1;
-        let listed: Result<Vec<(String, bool, u64)>, &'static str> = if is_ntfs {
-            ntfs::list_dir(&dir)
-                .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
-        } else if is_other {
-            crate::desktop::list_any_dir(&dir)
-                .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
-                .map_err(|_| "the folder has no list")
-        } else {
-            ext4::list_dir(&dir)
-                .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
-        };
-        let Ok(entries) = listed else {
+        let Ok(entries) = list_dir_entries(&dir, is_ntfs, is_other) else {
             idx.skipped += 1;
             continue;
         };
@@ -281,33 +334,82 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
                 idx.skipped += 1;
                 continue;
             };
-            if is_probably_binary(&raw) {
-                idx.skipped += 1;
-                continue;
-            }
-            match String::from_utf8(raw) {
-                Ok(text) if idx.total_bytes + text.len() <= max_bytes => {
-                    index_doc(&mut idx, child, text);
-                }
-                _ => idx.skipped += 1,
-            }
+            ingest_file_bytes(&mut idx, child, raw, max_bytes);
         }
     }
 
-    idx.elapsed_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
-    let stats = IndexStats {
-        root: idx.root.clone(),
-        docs: idx.docs.len(),
-        bytes: idx.total_bytes,
-        trigrams: idx.trigrams.len(),
-        terms: idx.terms.len(),
-        skipped: idx.skipped,
-        elapsed_ms: idx.elapsed_ms,
+    Ok(install_index(idx, t0))
+}
+
+/// Cooperative variant of [`build_index`] that reads one directory or one file per `read_later`
+/// step and yields between files so the desktop stays responsive on slow disks or large trees.
+pub async fn build_index_later(
+    root: String,
+    max_files: usize,
+    max_mb: usize,
+) -> Result<IndexStats, String> {
+    let t0 = cpu::now_nanos();
+    let root_norm = if root.trim().is_empty() {
+        String::from("/")
+    } else {
+        String::from(root.trim())
     };
-    unsafe {
-        INDEX = Some(idx);
+    let volume = cranos_runtime::volume_path::volume_kind(&root_norm);
+    let is_ntfs = volume == Some("ntfs");
+    let is_other = volume.is_some() && !is_ntfs;
+    let max_docs = max_files.clamp(1, 32_000);
+    let max_bytes = max_mb.clamp(1, 512) * 1024 * 1024;
+
+    let mut idx = new_index(&root_norm);
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    stack.push((root_norm, 0));
+    let mut visited_dirs = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if idx.docs.len() >= max_docs || idx.total_bytes >= max_bytes || visited_dirs >= 8192 {
+            break;
+        }
+        if depth > 14 {
+            continue;
+        }
+        visited_dirs += 1;
+        let Ok(entries) =
+            crate::read_later::read_later(|| list_dir_entries(&dir, is_ntfs, is_other)).await
+        else {
+            idx.skipped += 1;
+            continue;
+        };
+        for (name, is_dir, size) in entries {
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child = join_path(&dir, &name);
+            if is_dir {
+                if !should_skip_dir(&name) {
+                    stack.push((child, depth + 1));
+                }
+                continue;
+            }
+            if idx.docs.len() >= max_docs || idx.total_bytes >= max_bytes {
+                break;
+            }
+            if size == 0 || size as usize > MAX_FILE_BYTES || should_skip_ext(&name) {
+                idx.skipped += 1;
+                continue;
+            }
+            let Ok((raw, _)) =
+                crate::read_later::read_later(|| crate::desktop::read_any_bytes(&child, size as usize))
+                    .await
+            else {
+                idx.skipped += 1;
+                continue;
+            };
+            ingest_file_bytes(&mut idx, child, raw, max_bytes);
+            yield_once().await;
+        }
     }
-    Ok(stats)
+
+    Ok(install_index(idx, t0))
 }
 
 /// Returns current RAM index summary metrics, if built.

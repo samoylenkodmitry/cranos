@@ -502,6 +502,8 @@ fn date_rows(shared: &Shared) {
     let hours = time.clock == ClockStyle::Hours24;
     let next = if hours { ClockStyle::Hours12 } else { ClockStyle::Hours24 };
     rows.switch("time:24h", "24-hour clock", "", hours, act(shared, UiAction::UpdateConfig(ConfigChange::SetClock(next))));
+    let turn = UiAction::UpdateConfig(ConfigChange::SetNetworkTime(!time.network));
+    rows.switch("time:network", "Set the time from the network", &crate::local_time::source_text(), time.network, act(shared, turn));
 }
 
 /// Menu with the containers that can hold an app.

@@ -1,7 +1,43 @@
 use cranos_runtime::vram_layout::{
-    DEFAULT_PT_VRAM_BYTES, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN, VRAM_REGION_ALIGN,
-    VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest, align_up_checked,
+    DEFAULT_PT_VRAM_BYTES, PartClass, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
+    VRAM_REGION_ALIGN, VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest,
+    align_up_checked, divide_parts,
 };
+
+fn memory(counts: &[usize], classes: &[PartClass]) -> u64 {
+    counts.iter().zip(classes).map(|(&n, class)| n as u64 * class.part_bytes as u64).sum()
+}
+
+#[test]
+fn a_smaller_budget_leaves_fewer_parts_in_each_class() {
+    // 40 layers with 256 experts each, two sizes of an expert.
+    let classes = [
+        PartClass { parts: 34 * 256, part_bytes: 1_100_000 },
+        PartClass { parts: 6 * 256, part_bytes: 1_400_000 },
+    ];
+    let mut before = vec![usize::MAX; 2];
+    for mib in [5_873u64, 4_849, 3_825, 1_777] {
+        let budget = mib << 20;
+        let counts = divide_parts(budget, &classes);
+        assert!(counts.iter().zip(&before).all(|(now, before)| now < before), "{mib} MiB: {counts:?}");
+        let used = memory(&counts, &classes);
+        assert!(used <= budget && budget - used < 1_100_000, "{mib} MiB: {used}");
+        // Both classes hold the same share of their experts.
+        let share = |i: usize| counts[i] as f64 / classes[i].parts as f64;
+        assert!((share(0) - share(1)).abs() < 0.01, "{mib} MiB: {counts:?}");
+        before = counts;
+    }
+}
+
+#[test]
+fn a_budget_never_gives_more_parts_than_there_are() {
+    let classes = [PartClass { parts: 3, part_bytes: 100 }, PartClass { parts: 5, part_bytes: 10 }];
+    assert_eq!(divide_parts(u64::MAX, &classes), [3, 5]);
+    assert_eq!(divide_parts(350, &classes), [3, 5]);
+    assert_eq!(divide_parts(9, &classes), [0, 0]);
+    assert_eq!(divide_parts(0, &classes), [0, 0]);
+    assert_eq!(divide_parts(1_000, &[]), [0usize; 0]);
+}
 
 #[test]
 fn layout_supports_1080p_1440p_and_4k_with_strict_non_overlap_and_alignment() {

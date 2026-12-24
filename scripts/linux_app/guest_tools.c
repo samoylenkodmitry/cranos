@@ -18,10 +18,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef CRANOS_TEST
+#define CRANOS_NO_HOST
+#endif
+#include "host_clock.h"
 
 enum { MAX_FAILED = 8, TEST_MS = 3000 };
 
@@ -147,7 +153,20 @@ static int keeps_own_tools(const char *image) {
 }
 
 #ifndef CRANOS_TEST
+/* One small process sets the clock of the guest while programs run, also after a start from memory. */
+static void follow_clock(void) {
+    if (fork() != 0) return;
+    setsid();
+    prctl(PR_SET_NAME, "cranos-clock");
+    for (int fd = 0; fd < 3; fd++) close(fd);
+    for (;;) {
+        follow_host_clock();
+        sleep(1);
+    }
+}
+
 int main(void) {
+    follow_clock();
     const struct place at = {"/image", "/tools", "/mnt"};
     if (keeps_own_tools(at.out)) return 0;
     if (mkdir(at.image, 0755) || mount(at.out, at.image, NULL, MS_MOVE, NULL)) {

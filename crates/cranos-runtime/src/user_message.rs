@@ -274,9 +274,9 @@ pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
     cap_single_line(&format!("{what} will be lost at a restart. {why}"), MAX_TOAST_CHARS)
 }
 
-/// Plain-language toast when local GPU activation is blocked by a running graphics app.
+/// A service can keep driving the display after its last app closes.
 pub fn gpu_busy_notice() -> String {
-    String::from("The graphics card is in use by a running program. Close it to use the GPU here.")
+    String::from("The graphics card is in use. The model can use the processor.")
 }
 
 /// Formats a plain-language Files status line after opening a document in an application.

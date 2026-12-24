@@ -159,6 +159,17 @@ fn parse_fadt_reset(rsdp_addr: u64) -> Option<(u8, u64, u8)> {
     }
 }
 
+/// Returns the port of the ACPI timer.
+pub fn timer_port() -> Option<u16> {
+    let facp = find_sdt(RSDP_PHYS.load(Ordering::Acquire), b"FACP")?;
+    let len = unsafe { core::ptr::read_unaligned(facp as *const SdtHeader) }.length as usize;
+    if !verify_checksum(facp, len) {
+        return None;
+    }
+    let table = unsafe { core::slice::from_raw_parts(facp as *const u8, len) };
+    cranos_runtime::clock_rate::timer_port(table)
+}
+
 /// Returns a short diagnostic description of the cached FADT reset register when present.
 pub fn fadt_reset_info() -> Option<(u8, u64, u8)> {
     let space = FADT_RESET_SPACE.load(Ordering::Acquire);

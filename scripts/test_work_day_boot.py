@@ -417,10 +417,15 @@ def installs(p):
     with steps("install a browser"):
         if not p.catalog():
             wait_for("message about the first program", leads, 30, 1)  # CranOS still looks at the disks.
+        else:
+            time.sleep(15)
+            assert not leads(), "CranOS asks for the first program although programs are there"
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
         wait_for("end of the message about the first program", lambda: not leads(), 20)
     with steps("install a second program into the same container", needs=["install a browser"]):
+        if not args.second:
+            raise NotRun("no --second package")
         steps.ready()
         second = kept[1] or p.install(args.second, into=browser["label"])
         steps.note(f"row: {second}")

@@ -127,6 +127,10 @@ enum Files {
     Closed,
     Rename,
     Trash,
+    /// A copy that runs.
+    Copy,
+    /// A copy that found its name in the folder.
+    Taken,
 }
 
 #[composable]
@@ -134,7 +138,11 @@ fn FilesMenu(scene: Files) {
     let p = palette();
     let closed = scene == Files::Closed;
     let command = |label: &str, hint: &str| Command::new(label, none).hint(hint).enabled(!closed);
-    let mut items = vec![command("Rename", "F2").enabled(false).into(), command("Move 2 Items to Trash", "Del").into()];
+    let mut items = vec![
+        command("Rename", "F2").enabled(false).into(), Command::new("Copy 2 Items", none).hint("Ctrl+C").into(),
+        command("Cut 2 Items", "Ctrl+X").into(), command("Duplicate 2 Items", "Ctrl+D").into(),
+        MenuItem::Separator, command("Move 2 Items to Trash", "Del").into(),
+    ];
     if closed {
         items.push(MenuItem::Separator);
         items.push(MenuItem::Note("Windows is not fully shut down. Start Windows and shut it down completely to change files here.".into()));
@@ -150,6 +158,22 @@ fn FilesMenu(scene: Files) {
         BoxSpec::default(),
         move || Menu(items.clone()),
     );
+}
+
+fn notice(scene: Files) -> Option<Notice> {
+    let button = |tag, label: &str, kind| (tag, label.into(), kind, Action::new(none));
+    let (text, detail, part, buttons) = match scene {
+        Files::Trash => ("Delete 6 items for good? You cannot bring them back.", "", None, vec![
+            button("files:keep", "Cancel", ButtonKind::Normal), button("files:delete", "Delete", ButtonKind::Destructive),
+        ]),
+        Files::Copy => ("Copying", "2.6 GB of 5.8 GB. model.gguf", Some(0.45), vec![button("files:stop", "Stop", ButtonKind::Normal)]),
+        Files::Taken => ("home has items with 2 of these names already.", "Replace moves the old item to the Trash.", None, vec![
+            button("files:cancel", "Cancel", ButtonKind::Normal), button("files:skip", "Skip", ButtonKind::Normal),
+            button("files:replace", "Replace", ButtonKind::Normal), button("files:both", "Keep Both", ButtonKind::Primary),
+        ]),
+        _ => return None,
+    };
+    Some(Notice { text: text.into(), detail: detail.into(), part, buttons })
 }
 
 /// The Files window with a selected file.
@@ -184,7 +208,7 @@ fn FilesWindow(width: f32, scene: Files) {
             items[3].edit = Some((name.clone(), Some(names::selected(&name, false)), no_edit()));
         }
         Files::Trash => drop(items.drain(..8)),
-        Files::Look => {}
+        Files::Look | Files::Copy | Files::Taken => {}
     }
     let status = footer(items.len(), 0, items.iter().filter(|item| item.selected).count(), None);
     let state = Browser {
@@ -200,14 +224,7 @@ fn FilesWindow(width: f32, scene: Files) {
         query: String::new(), cursor: None, edit_query: no_edit(),
         more: Action::new(none),
         items: items.into(), on_row: OnRow::new(|_, _| {}), on_space: Action::new(none),
-        notice: in_trash.then(|| Notice {
-            text: "Delete 6 items for good? You cannot bring them back.".into(),
-            detail: String::new(),
-            buttons: vec![
-                ("files:keep", "Cancel".into(), ButtonKind::Normal, Action::new(none)),
-                ("files:delete", "Delete".into(), ButtonKind::Destructive, Action::new(none)),
-            ],
-        }),
+        notice: notice(scene),
         preview: matches!(scene, Files::Look | Files::Rename).then(|| Preview {
             name: "Notes about the boot order.md".into(), kind: FileKind::Text, detail: "Text, 6 KB".into(),
             text: "# Boot order\n\nThe loader reads the kernel from the boot volume.\nThe kernel then starts the other cores.".into(),
@@ -730,7 +747,9 @@ fn main() {
         save(folder.join(format!("files-narrow-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0, Files::Look));
         });
-        let scenes: [(&str, fn()); 4] = [
+        let scenes: [(&str, fn()); 6] = [
+            ("copy", || FilesWindow(1000.0, Files::Copy)),
+            ("taken", || FilesWindow(1000.0, Files::Taken)),
             ("menu", || FilesWindow(1000.0, Files::Menu)),
             ("closed", || FilesWindow(1000.0, Files::Closed)),
             ("rename", || FilesWindow(1000.0, Files::Rename)),

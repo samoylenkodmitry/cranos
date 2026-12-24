@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
     MAX_TOAST_CHARS, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
-    network_refresh_failure, stick_not_opened, windows_vm_failure,
+    home_closed, network_refresh_failure, stick_not_opened, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -336,7 +336,9 @@ fn an_ended_program_has_its_name_and_no_word_about_the_start() {
         let title = app_ended(name);
         assert_clean_toast(&title);
         assert!(!title.contains("start"), "{title:?}");
+        assert_clean_toast(&home_closed(name));
     }
+    assert_eq!(home_closed("KeePassXC"), "KeePassXC cannot open its saved files");
 }
 
 #[test]

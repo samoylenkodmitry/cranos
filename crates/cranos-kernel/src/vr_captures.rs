@@ -3,22 +3,26 @@
 //!
 //! - Host Ed25519 identity (`CRANVR.ID`) and paired headset keys (`CRANVR.KEY`) persist across
 //!   reboots on the EFI System Partition via `fat32::save`.
-//! - Screenshots, polygon cutouts, MP4 recordings, and synced Quest captures stay in a bounded
-//!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>` without touching or
-//!   risking exhaustion of the boot ESP filesystem.
+//! - Screenshots, polygon cutouts, MP4 recordings, and synced Quest captures go into a bounded
+//!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>`. A job of the desktop core
+//!   gives each of them to a FAT volume with enough space while the desktop goes on. See [`poll`].
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::capture_storage::{
-    RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR, choose_capture_target, classify_capture_file,
+    CaptureTarget, RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR, choose_capture_target, classify_capture_file,
     is_safe_capture_filename,
 };
 use cranos_runtime::host_desktop::DesktopPixelFormat;
+use cranos_runtime::work_state::{
+    DocumentWork, EvictionPlan, SaveOutcome, SaveToken, WorkState, plan_ram_eviction,
+};
 use cranvr_host_core::{
     CutoutOutput, Mp4Summary, Mp4VideoCodec, Mp4Writer, PackedImage, PixelFormat, cut_from_packed,
 };
@@ -26,6 +30,8 @@ use cranvr_proto::identity::{Identity, KEY_LEN, from_hex, to_hex};
 use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureEvent};
 use cranvr_proto::wire::Codec;
 
+use crate::net::HttpClient;
+use crate::read_later::Look;
 use crate::{cpu, fat32, fb, kprintln};
 
 const IDENTITY_ESP_PATH: &str = "/esp/CRANVR.ID";
@@ -137,16 +143,18 @@ struct StoredCapture {
     content_type: &'static str,
     kind: &'static str,
     size_bytes: usize,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<Vec<u8>>>,
     persisted_path: Option<String>,
     persist_error: Option<String>,
     created_ns: u64,
+    work: DocumentWork,
 }
 
 struct CaptureStoreState {
     entries: VecDeque<StoredCapture>,
     ram_bytes: usize,
     seq: u32,
+    next_work_id: u64,
     hydrated: bool,
 }
 
@@ -156,8 +164,36 @@ impl CaptureStoreState {
             entries: VecDeque::new(),
             ram_bytes: 0,
             seq: 0,
+            next_work_id: 1,
             hydrated: false,
         }
+    }
+
+    fn alloc_work_id(&mut self) -> u64 {
+        let id = self.next_work_id;
+        self.next_work_id = self.next_work_id.saturating_add(1).max(1);
+        id
+    }
+
+    fn new_name(&mut self, prefix: &str, ext: &str) -> String {
+        loop {
+            self.seq = self.seq.wrapping_add(1);
+            let name = unique_name(prefix, ext, self.seq);
+            if !self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
+                return name;
+            }
+        }
+    }
+
+    /// Gives a capture another name.
+    fn rename(&mut self, old: &str) -> String {
+        let (stem, ext) = old.rsplit_once('.').unwrap_or((old, "png"));
+        self.seq = self.seq.wrapping_add(1);
+        let name = format!("{stem}-{:03}.{ext}", self.seq);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.name == old) {
+            entry.name = name.clone();
+        }
+        name
     }
 }
 
@@ -174,33 +210,16 @@ fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
             at.year, at.month, at.day, at.hour, at.minute, at.second
         )
     } else {
-        let secs = cpu::now_nanos() / 1_000_000_000;
-        format!("{prefix}-t{secs:06}-{seq:03}.{ext}")
+        let ms = cpu::now_nanos() / 1_000_000;
+        format!("{prefix}-t{ms:09}-{seq:03}.{ext}")
     }
 }
 
-fn try_persist_bytes(kind: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
-    let sizes = fat32::sizes();
-    let target = choose_capture_target(&sizes.data, sizes.esp_free, kind, name, bytes.len() as u64)
-        .map_err(String::from)?;
-    fat32::write_file_verified(
-        &target.full_path,
-        bytes,
-        MAX_SINGLE_CAPTURE_BYTES,
-        target.min_free_reserve,
-    )
-    .map_err(String::from)?;
-    Ok(target.full_path)
-}
-
-/// Scans persisted `Pictures/Screenshots` and `Videos/Recordings` on mounted writable storage
-/// once lazily so captures survive reboot without loading multi-megabyte media into RAM.
-pub fn ensure_hydrated() {
-    {
-        let st = store_lock();
-        if st.hydrated {
-            return;
-        }
+/// Adds the pictures and the recordings of the disks to the list. Only a remote request needs the list. The
+/// first one waits for the disks.
+fn ensure_hydrated() {
+    if store_lock().hydrated {
+        return;
     }
     let mut roots = fat32::data_mounts();
     roots.push(String::from("/esp/CRANOS"));
@@ -228,45 +247,121 @@ pub fn ensure_hydrated() {
                     bytes: None,
                     persist_error: None,
                     created_ns: 0,
+                    work: DocumentWork::new_clean(0),
                 });
             }
         }
     }
 
     let mut st = store_lock();
-    if st.hydrated {
-        return;
-    }
     st.hydrated = true;
-    for item in discovered {
+    for mut item in discovered {
         if !st.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&item.name)) {
+            let id = st.alloc_work_id();
+            item.work = DocumentWork::new_clean(id);
             st.entries.push_back(item);
         }
     }
 }
 
-/// Returns the active CranOS storage root description (or `None` when RAM-only).
-pub fn active_storage_root() -> Option<String> {
-    storage_root(&fat32::sizes())
+static ROOT: Mutex<Option<String>> = Mutex::new(None);
+
+/// A look at the disks has found the volume for captures.
+pub fn set_storage_root(root: Option<String>) {
+    *lock(&ROOT) = root;
 }
 
-/// See [`active_storage_root`].
+/// The volume for captures after the last look at the disks. `None`: captures stay in the memory.
+pub fn active_storage_root() -> Option<String> {
+    lock(&ROOT).clone()
+}
+
+/// Chooses the volume for a small picture.
 pub fn storage_root(sizes: &fat32::Sizes) -> Option<String> {
     choose_capture_target(&sizes.data, sizes.esp_free, "screenshot", "probe.png", 1024)
         .ok()
         .map(|t| t.root_dir)
 }
 
-/// Inserts a finished PNG, JPEG, or MP4 capture, writes it durably to CranOS storage with
-/// readback verification when writable headroom exists, and retains a bounded RAM cache.
-/// If durable persistence fails, the capture stays intact in RAM and `persisted_path` is `None`.
+/// What happens when the disk has a capture or refuses it.
+#[derive(Clone, Copy, Debug)]
+pub enum Then {
+    /// The desktop shows a message that begins with this text.
+    Toast(&'static str),
+    /// The headset shows it, see [`take_headset_note`].
+    Headset(CaptureKind, &'static str),
+    /// The answer to a remote request that asked for this picture.
+    Answer(HttpClient),
+    /// The answer to a remote request that tries all captures in the memory again.
+    AnswerAll(HttpClient),
+    Nothing,
+}
+
+enum Step {
+    New,
+    /// The search for the volume.
+    Search(Look<Result<CaptureTarget, &'static str>>),
+    /// The writer of the volume has the file. The number belongs to [`fat32::result`].
+    Write(u64, CaptureTarget),
+}
+
+/// A capture on its way to the disk.
+struct Job {
+    name: String,
+    kind: &'static str,
+    bytes: Arc<Vec<u8>>,
+    save_token: SaveToken,
+    then: Then,
+    step: Step,
+}
+
+impl Job {
+    /// Gives the file to the writer of the volume.
+    fn write(&mut self, mut target: CaptureTarget) -> Result<Option<String>, &'static str> {
+        target.full_path = format!("{}/{}", target.full_dir, self.name);
+        let number = fat32::save_new(&target.full_path, Arc::clone(&self.bytes), target.min_free_reserve)?;
+        self.step = Step::Write(number, target);
+        Ok(None)
+    }
+}
+
+static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+static HEADSET_NOTES: Mutex<VecDeque<(CaptureKind, String)>> = Mutex::new(VecDeque::new());
+/// The results of the remote request in [`Then::AnswerAll`]: on the disk, refused.
+static TRIED: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+fn lock<T>(what: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    what.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn add_job(name: String, kind: &'static str, bytes: Arc<Vec<u8>>, save_token: SaveToken, then: Then) {
+    lock(&JOBS).push_back(Job { name, kind, bytes, save_token, then, step: Step::New });
+}
+
+/// Aggregate [`WorkState`] across all captures currently tracked in the store.
+///
+/// Empty store resolves to [`WorkState::Unknown`]; any pending, RAM-only, or flush-failed
+/// capture resolves to [`WorkState::Unsaved`].
+pub fn work_state() -> WorkState {
+    WorkState::combine(store_lock().entries.iter().map(|e| e.work.state()))
+}
+
+/// Some captures are not on the disk yet.
+pub fn is_saving() -> bool {
+    !lock(&JOBS).is_empty()
+}
+
+/// Keeps a finished picture or recording in the memory and gives it to the disk in the background. The
+/// person gets the result later, see [`Then`]. A capture that no disk takes stays in the memory. Returns
+/// its name.
 pub fn save_capture(
     prefix: &str,
     ext: &str,
     content_type: &'static str,
     kind: &'static str,
     bytes: Vec<u8>,
-) -> Result<SavedCapture, String> {
+    then: Then,
+) -> Result<String, String> {
     if bytes.is_empty() {
         return Err(String::from("Capture produced no bytes."));
     }
@@ -276,131 +371,220 @@ pub fn save_capture(
             MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024)
         ));
     }
-    ensure_hydrated();
-    let name = {
-        let mut st = store_lock();
-        loop {
-            st.seq = st.seq.wrapping_add(1);
-            let cand = unique_name(prefix, ext, st.seq);
-            if !st.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&cand)) {
-                break cand;
-            }
-        }
-    };
-
+    let bytes = Arc::new(bytes);
     let size_bytes = bytes.len();
-    let (persisted_path, persist_error) = match try_persist_bytes(kind, &name, &bytes) {
-        Ok(path) => {
-            kprintln!("[vr] persisted capture: {path} ({size_bytes} B)");
-            (Some(path), None)
-        }
-        Err(err) => {
-            kprintln!("[vr] capture kept in RAM only ({err}): {name} ({size_bytes} B)");
-            (None, Some(err))
-        }
-    };
-
     let mut st = store_lock();
-    // First evict RAM caches of already-persisted entries so unsaved RAM-only captures are kept.
-    while st.ram_bytes.saturating_add(size_bytes) > MAX_STORE_BYTES {
-        if let Some(entry) = st
-            .entries
-            .iter_mut()
-            .find(|e| e.persisted_path.is_some() && e.bytes.is_some())
-        {
-            if let Some(buf) = entry.bytes.take() {
-                st.ram_bytes = st.ram_bytes.saturating_sub(buf.len());
+    let name = st.new_name(prefix, ext);
+    // Drop cached RAM bytes only from durably Saved captures; never evict unsaved captures.
+    let summary: Vec<(WorkState, usize)> = st
+        .entries
+        .iter()
+        .map(|e| (e.work.state(), e.bytes.as_ref().map_or(0, |b| b.len())))
+        .collect();
+    match plan_ram_eviction(&summary, size_bytes, MAX_STORE_BYTES) {
+        EvictionPlan::DropSavedCaches(indices) => {
+            for idx in indices {
+                if let Some(entry) = st.entries.get_mut(idx)
+                    && let Some(buf) = entry.bytes.take()
+                {
+                    st.ram_bytes = st.ram_bytes.saturating_sub(buf.len());
+                }
             }
-            continue;
         }
-        let Some(old) = st.entries.pop_front() else {
-            break;
-        };
-        if let Some(buf) = old.bytes {
-            st.ram_bytes = st.ram_bytes.saturating_sub(buf.len());
+        EvictionPlan::PreserveUnsaved => {
+            return Err(String::from(
+                "Capture memory is full with unsaved captures. Free disk space and save them first.",
+            ));
         }
     }
+    let work_id = st.alloc_work_id();
+    let mut work = DocumentWork::new_unsaved(work_id);
+    let save_token = work.begin_save();
     st.ram_bytes = st.ram_bytes.saturating_add(size_bytes);
     st.entries.push_back(StoredCapture {
         name: name.clone(),
         content_type,
         kind,
         size_bytes,
-        bytes: Some(bytes),
-        persisted_path: persisted_path.clone(),
-        persist_error: persist_error.clone(),
+        bytes: Some(Arc::clone(&bytes)),
+        persisted_path: None,
+        persist_error: None,
         created_ns: cpu::now_nanos(),
+        work,
     });
-    Ok(SavedCapture {
-        name,
-        bytes: size_bytes,
-        persisted_path,
-        persist_error,
-    })
+    drop(st);
+    add_job(name.clone(), kind, bytes, save_token, then);
+    Ok(name)
 }
 
-/// Captures the live desktop shadow framebuffer immediately as a lossless PNG, persists it,
-/// and returns both the saved metadata and raw PNG bytes (for handoff to apps like `cranshot`).
-pub fn capture_desktop_screenshot_with_bytes(prefix: &str) -> Result<(SavedCapture, Vec<u8>), String> {
+async fn find_target(name: String, kind: &'static str, size: usize) -> Result<CaptureTarget, &'static str> {
+    let sizes = fat32::sizes_later().await;
+    set_storage_root(storage_root(&sizes));
+    choose_capture_target(&sizes.data, sizes.esp_free, kind, &name, size as u64)
+}
+
+/// Works on the first capture on its way to the disk. Returns `true` while there is one.
+pub fn poll() -> bool {
+    let mut jobs = lock(&JOBS);
+    let Some(job) = jobs.front_mut() else { return false };
+    let result = match &mut job.step {
+        Step::New => {
+            let mut look = Look::new();
+            look.start(find_target(job.name.clone(), job.kind, job.bytes.len()));
+            job.step = Step::Search(look);
+            return true;
+        }
+        Step::Search(look) => match look.poll() {
+            None => return true,
+            Some(Ok(target)) => job.write(target).map_err(|why| (SaveOutcome::Failed, why)),
+            Some(Err(why)) => Err((SaveOutcome::Volatile, why)),
+        },
+        Step::Write(number, target) => match fat32::result(*number) {
+            None => return true,
+            Some(Ok(())) => Ok(Some(target.full_path.clone())),
+            // A clock that went back can give the name of an older picture.
+            Some(Err(fat32::EXISTS)) => {
+                let target = target.clone();
+                job.name = store_lock().rename(&job.name);
+                job.write(target).map_err(|why| (SaveOutcome::Failed, why))
+            }
+            Some(Err(why)) => Err((SaveOutcome::Failed, why)),
+        },
+    };
+    let (outcome, path) = match result {
+        Ok(None) => return true,
+        Ok(Some(path)) => (SaveOutcome::Durable, Ok(path)),
+        Err((outcome, why)) => (outcome, Err(String::from(why))),
+    };
+    let Some(Job { name, kind, bytes, save_token, then, .. }) = jobs.pop_front() else { return false };
+    let last_try = !jobs.iter().any(|job| matches!(job.then, Then::AnswerAll(_)));
+    drop(jobs);
+    let (persisted_path, persist_error) = match path {
+        Ok(path) => {
+            kprintln!("[vr] persisted capture: {path} ({} B)", bytes.len());
+            (Some(path), None)
+        }
+        Err(why) => {
+            kprintln!("[vr] capture kept in RAM only ({why}): {name} ({} B)", bytes.len());
+            (None, Some(why))
+        }
+    };
+    {
+        let mut st = store_lock();
+        if let Some(entry) = st.entries.iter_mut().find(|e| e.name == name) {
+            entry.persisted_path = persisted_path.clone();
+            entry.persist_error = persist_error.clone();
+            let _ = entry.work.finish_save(save_token, outcome);
+        } else if persisted_path.is_some() {
+            let content_type = classify_capture_file(&name, kind == "video").map_or("application/octet-stream", |(_, ty)| ty);
+            let work_id = st.alloc_work_id();
+            st.entries.push_back(StoredCapture {
+                name: name.clone(),
+                content_type,
+                kind,
+                size_bytes: bytes.len(),
+                bytes: None,
+                persisted_path: persisted_path.clone(),
+                persist_error: None,
+                created_ns: cpu::now_nanos(),
+                work: DocumentWork::new_clean(work_id),
+            });
+        }
+    }
+    tell(SavedCapture { name, bytes: bytes.len(), persisted_path, persist_error }, then, last_try);
+    true
+}
+
+fn tell(saved: SavedCapture, then: Then, last_try: bool) {
+    match then {
+        Then::Toast(verb) => crate::cranpose_services_host::show_toast(saved.user_note(verb)),
+        Then::Headset(kind, verb) => lock(&HEADSET_NOTES).push_back((kind, saved.user_note(verb))),
+        Then::Answer(client) => {
+            let body = serde_json::json!({
+                "ok": true,
+                "name": saved.name,
+                "bytes": saved.bytes,
+                "persisted": saved.persisted_path.is_some(),
+                "path": saved.persisted_path,
+                "persist_error": saved.persist_error,
+                "note": saved.user_note("Saved"),
+                "url": format!("/vr/captures/{}", saved.name),
+            });
+            answer(client, body);
+        }
+        Then::AnswerAll(client) => {
+            let mut tried = lock(&TRIED);
+            if saved.persisted_path.is_some() { tried.0 += 1 } else { tried.1 += 1 }
+            if last_try {
+                answer_all(client, core::mem::take(&mut tried));
+            }
+        }
+        Then::Nothing => {}
+    }
+}
+
+fn answer(client: HttpClient, body: serde_json::Value) {
+    client.answer(&format!("{body}\n"));
+}
+
+fn answer_all(client: HttpClient, (persisted, failed): (usize, usize)) {
+    let body = serde_json::json!({
+        "ok": failed == 0,
+        "persisted": persisted,
+        "failed": failed,
+        "storage_root": active_storage_root(),
+    });
+    answer(client, body);
+}
+
+/// Waits for the captures. The desktop stands still for this time. Returns false when some of them are
+/// still not on the disk.
+pub fn finish(limit_ns: u64) -> bool {
+    let end = cpu::now_nanos() + limit_ns;
+    while poll() {
+        if cpu::now_nanos() >= end {
+            return false;
+        }
+        crate::nvme::background::poll();
+        fat32::poll();
+    }
+    true
+}
+
+/// The next result for the headset.
+pub fn take_headset_note() -> Option<(CaptureKind, String)> {
+    lock(&HEADSET_NOTES).pop_front()
+}
+
+/// Takes a picture of the desktop and gives it to the disk in the background. See [`save_capture`].
+pub fn capture_desktop_screenshot(prefix: &str, then: Then) -> Result<String, String> {
     let (w, h, stride, fmt, pixels) =
         fb::snapshot_shadow_bytes().ok_or_else(|| String::from("Desktop framebuffer unavailable."))?;
     let png = encode_desktop_screenshot_png(w, h, stride, fmt, &pixels)?;
-    let saved = save_capture(prefix, "png", "image/png", "screenshot", png.clone())?;
-    Ok((saved, png))
+    save_capture(prefix, "png", "image/png", "screenshot", png, then)
 }
 
-/// Captures the live desktop shadow framebuffer immediately as a lossless PNG and stores it.
-pub fn capture_desktop_screenshot_now() -> Result<SavedCapture, String> {
-    capture_desktop_screenshot_with_bytes("cranvr-screenshot").map(|(saved, _)| saved)
-}
-
-/// Retries durable persistence for all captures currently held only in RAM.
-pub fn retry_persist_pending_json() -> String {
-    ensure_hydrated();
-    let pending: Vec<(String, &'static str, Vec<u8>)> = {
-        let st = store_lock();
+/// Tries all captures again that are only in the memory. The answer comes after the last one.
+pub fn retry_unsaved(client: HttpClient) {
+    let unsaved: Vec<_> = {
+        let jobs = lock(&JOBS);
+        let mut st = store_lock();
         st.entries
-            .iter()
+            .iter_mut()
+            .filter(|e| e.persisted_path.is_none() && !jobs.iter().any(|job| job.name == e.name))
             .filter_map(|e| {
-                if e.persisted_path.is_none()
-                    && let Some(ref bytes) = e.bytes
-                {
-                    Some((e.name.clone(), e.kind, bytes.clone()))
-                } else {
-                    None
-                }
+                let bytes = Arc::clone(e.bytes.as_ref()?);
+                let token = e.work.begin_save();
+                Some((e.name.clone(), e.kind, bytes, token))
             })
             .collect()
     };
-
-    let mut persisted_now = 0usize;
-    let mut failed_now = 0usize;
-    for (name, kind, bytes) in pending {
-        match try_persist_bytes(kind, &name, &bytes) {
-            Ok(path) => {
-                persisted_now += 1;
-                let mut st = store_lock();
-                if let Some(entry) = st.entries.iter_mut().find(|e| e.name == name) {
-                    entry.persisted_path = Some(path);
-                    entry.persist_error = None;
-                }
-            }
-            Err(err) => {
-                failed_now += 1;
-                let mut st = store_lock();
-                if let Some(entry) = st.entries.iter_mut().find(|e| e.name == name) {
-                    entry.persist_error = Some(err);
-                }
-            }
-        }
+    if unsaved.is_empty() {
+        return answer_all(client, (0, 0));
     }
-    serde_json::json!({
-        "ok": failed_now == 0,
-        "persisted": persisted_now,
-        "failed": failed_now,
-        "storage_root": active_storage_root(),
-    })
-    .to_string()
+    for (name, kind, bytes, token) in unsaved {
+        add_job(name, kind, bytes, token, Then::AnswerAll(client));
+    }
 }
 
 /// Returns a JSON listing of all stored captures (both durable and RAM-only) for `GET /vr/captures`.
@@ -409,6 +593,7 @@ pub fn list_captures_json() -> String {
     let storage_root = active_storage_root();
     let st = store_lock();
     let mut ram_only_count = 0usize;
+    let store_work = WorkState::combine(st.entries.iter().map(|e| e.work.state()));
     let items: Vec<serde_json::Value> = st
         .entries
         .iter()
@@ -422,6 +607,7 @@ pub fn list_captures_json() -> String {
                 "content_type": e.content_type,
                 "bytes": e.size_bytes,
                 "persisted": e.persisted_path.is_some(),
+                "work_state": e.work.state().as_str(),
                 "path": e.persisted_path,
                 "persist_error": e.persist_error,
                 "created_ns": e.created_ns,
@@ -432,6 +618,7 @@ pub fn list_captures_json() -> String {
     serde_json::json!({
         "count": items.len(),
         "ram_only_count": ram_only_count,
+        "work_state": store_work.as_str(),
         "storage_root": storage_root,
         "total_bytes": st.ram_bytes,
         "limit_bytes": MAX_STORE_BYTES,
@@ -441,7 +628,7 @@ pub fn list_captures_json() -> String {
 }
 
 /// Retrieves one stored capture by exact sanitized filename for `GET /vr/captures/<name>`.
-pub fn read_capture(name: &str) -> Option<(&'static str, Vec<u8>)> {
+pub fn read_capture(name: &str) -> Option<(&'static str, Arc<Vec<u8>>)> {
     let clean = name.trim().trim_start_matches('/');
     if !is_safe_capture_filename(clean) {
         return None;
@@ -464,21 +651,12 @@ pub fn read_capture(name: &str) -> Option<(&'static str, Vec<u8>)> {
     let limit = size_bytes.max(1).min(MAX_SINGLE_CAPTURE_BYTES);
     fat32::read_complete(&path, limit)
         .ok()
-        .map(|bytes| (content_type, bytes))
+        .map(|bytes| (content_type, Arc::new(bytes)))
 }
 
 pub fn capture_count() -> usize {
     ensure_hydrated();
     store_lock().entries.len()
-}
-
-pub fn ram_only_capture_count() -> usize {
-    ensure_hydrated();
-    store_lock()
-        .entries
-        .iter()
-        .filter(|e| e.persisted_path.is_none())
-        .count()
 }
 
 // ============================================================================
@@ -734,13 +912,13 @@ impl ActiveMp4Recording {
         }
     }
 
-    /// Finalizes `moov`, persists the MP4 when writable storage exists, and returns `(saved, summary)`.
-    pub fn finish_and_store(self) -> Result<(SavedCapture, Mp4Summary), String> {
+    /// Finalizes `moov` and gives the MP4 to the disk in the background. See [`save_capture`].
+    pub fn finish_and_store(self, then: Then) -> Result<Mp4Summary, String> {
         let prefix = self.prefix;
         let (summary, cursor) = self.writer.finish()?;
         let bytes = cursor.into_inner();
-        let saved = save_capture(prefix, "mp4", "video/mp4", "video", bytes)?;
-        Ok((saved, summary))
+        save_capture(prefix, "mp4", "video/mp4", "video", bytes, then)?;
+        Ok(summary)
     }
 }
 
@@ -765,11 +943,8 @@ pub enum ClientCaptureNotice {
         kind: CaptureKind,
         message: String,
     },
-    Saved {
-        kind: CaptureKind,
-        origin: CaptureOrigin,
-        saved: SavedCapture,
-    },
+    /// The file is here and goes to the disk. [`take_headset_note`] has the result.
+    Received(CaptureKind),
 }
 
 struct InFlightTransfer {
@@ -889,12 +1064,13 @@ impl BareMetalClientCaptureReceiver {
                     CaptureKind::Screenshot => "screenshot",
                     CaptureKind::Video => "video",
                 };
-                match save_capture(tx.prefix, tx.ext, tx.content_type, kind_str, tx.data) {
-                    Ok(saved) => Some(ClientCaptureNotice::Saved {
-                        kind: tx.kind,
-                        origin: tx.origin,
-                        saved,
-                    }),
+                let verb = match tx.origin {
+                    CaptureOrigin::ScreenShare => "Saved",
+                    CaptureOrigin::LibrarySync => "Synced",
+                };
+                let then = Then::Headset(tx.kind, verb);
+                match save_capture(tx.prefix, tx.ext, tx.content_type, kind_str, tx.data, then) {
+                    Ok(_) => Some(ClientCaptureNotice::Received(tx.kind)),
                     Err(message) => Some(ClientCaptureNotice::Error {
                         kind: tx.kind,
                         message,

@@ -11,6 +11,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::wifi::frame::AssocLinkConfig;
 use crate::wifi::mlme::{MlmeAction, MlmeState, WifiMlme, WifiStatusSnapshot};
 use crate::wifi::profile::WifiProfile;
 
@@ -55,6 +56,7 @@ pub trait WifiHardware {
         bssid: [u8; 6],
         aid: u16,
         beacon_interval: u16,
+        link: AssocLinkConfig,
     ) -> Result<(), String>;
     fn send_mgmt(&mut self, frame: &[u8]) -> Result<(), String>;
     fn send_eapol(
@@ -228,9 +230,9 @@ impl<H: WifiHardware> WifiController<H> {
                         return;
                     }
                 }
-                MlmeAction::ConfigureBss { bssid, aid } => {
+                MlmeAction::ConfigureBss { bssid, aid, link } => {
                     let bi = self.mlme.active_bss().map_or(100, |b| b.beacon_interval);
-                    if let Err(err) = self.hw.configure_associated(bssid, aid, bi) {
+                    if let Err(err) = self.hw.configure_associated(bssid, aid, bi, link) {
                         self.abort_on_hw_failure(err, now_ns);
                         return;
                     }

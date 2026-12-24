@@ -2243,8 +2243,11 @@ impl<'a> Qwen4ExpModel<'a> {
 
         let mut inject = [0.0f32; 8];
         for il in 0..c.n_layers {
-            if (il & 3) == 0 {
+            if runner.worker_count() == 1 || (il & 3) == 0 {
                 runner.poll_progress();
+            }
+            if runner.is_cancelled() {
+                return Err(crate::model::CANCELLED_ERR);
             }
             let layer = &self.layers[il];
             if let Some(ple) = &layer.ple {

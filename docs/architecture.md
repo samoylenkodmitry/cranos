@@ -1,6 +1,6 @@
 # CranOS Architecture
 
-CranOS is a bare-metal x86_64 Rust operating system designed for full software ownership: native Cranpose desktop and isolated processes, direct bare-metal GPU compute for local LLMs, hardware-accelerated isolated Linux/Wine/SteamVR containers with `<80 ms` persistent CoW snapshots, bare-metal CranVR headset streaming, and an offline self-hosting compiler/driver path.
+CranOS owns the x86_64 hardware from UEFI boot onward. The goal for the post-ASI era is to let each person write their own native software and run it with full hardware acceleration. Legacy Linux and Windows apps fill gaps until the person has a native app for the task. The [container model](#the-container-model) governs every legacy app.
 
 ## 1. System Layer Overview
 
@@ -24,7 +24,7 @@ flowchart LR
         USER["Native User Processes<br/>Ring-3 W^X+NX · Private Files"]
         LLM["Native GGUF LLM Engine<br/>GSP-RM 570.144 + sm_75 SASS<br/>40L MoE Cache + DFlash2 + 16c AVX2"]
         VR["Bare-Metal CranVR Host<br/>Proto v26 · Wi-Fi/USB<br/>Desktop + Stereo VR"]
-        CONT["Linux / Wine / SteamVR Containers<br/>Dynamic vCPUs & RAM · Mesa Venus<br/>Live Snapshots · Host VFS Grants"]
+        CONT["Legacy app containers<br/>Linux or Windows · Dedicated or shared<br/>Stored templates · App sessions"]
     end
 
     UEFI --> BOOT --> HW
@@ -59,6 +59,7 @@ sequenceDiagram
 - **Clock**: The time since the boot comes from the TSC. The first rate comes from the hypervisor, the table of the processor or a measurement of 2 ms. The nominal rate of a processor can be 0.2 % wrong. The short measurement in a loaded virtual machine was up to 1.6 % wrong. The firmware or the host can also stop the processor during it, and one such result was 35 % too high. A stop makes a result higher. A short measurement thus counts when it is the lowest one and a second one agrees with it. CranOS then [measures the rate](../crates/cranos-runtime/src/clock_rate.rs) against the ACPI timer until its readings allow an error of 20 ppm. This takes about 0.1 s on hardware and 1 s in QEMU. The quartz of the timer adds up to about 50 ppm. The clock goes on at the same value with the new rate, so it never jumps. A result more than 5 % away from the first rate needs a second measurement of at least four times the length. When both agree, the new rate counts. CranOS keeps the first rate when no two results agree or when the timer is missing. `GET /health` shows both rates and their source in `clock`. The Diagnostics page has a line for them.
   - A guest takes the rate at its start, so each guest waits for the end of the measurement. It ends about 2 s after the boot at the latest, then with a larger error if necessary. When the results do not agree, it can take 12 s. A program from a saved memory still knows the rate of its own boot. The processor then [scales the TSC](../crates/cranos-kernel/src/guest_clock.rs) of this guest. The [boot test](../scripts/test_clock_rate_boot.py) compares the clocks of CranOS and of such a program with the clock of the host.
   - Linux reads its first time from the [clock registers](../crates/cranos-runtime/src/win_platform.rs) of the computer. CranOS answers with the hardware clock in UTC. The storage service has no other source of the time, so this gives the dates of new files. A program also asks CranOS for the time after its start. Neither gets the time from the network. While CranOS does not know the time, the registers are zero. Linux then starts in 1999. The [date test](../scripts/test_file_dates_boot.py) makes files in each way.
+  - The hardware clock has the UTC time. The desktop takes the time zone from the choice of the person. Without a choice it [reads the link](../crates/cranos-runtime/src/zone_search.rs) `/etc/localtime` of each Linux system on the disks of the computer. The kernel reads ext4. The storage service reads Btrfs, XFS and F2FS, also inside the subvolumes in the top folder of a Btrfs disk. CranOS does not start the service for this search. It sends nothing over the network. Two systems with different zones give no zone. The desktop then shows UTC and asks for the city once after each start. It does not ask behind the lock screen. The [local time test](../scripts/test_local_time_boot.py) covers ext4 and the question. The [disk test](../scripts/test_zone_disks_boot.py) covers Btrfs and XFS.
   - The desktop, the dates in Files and each guest use one [table of time zones](../crates/cranos-runtime/src/time_zones.txt). A [script](../scripts/make_time_zones.py) writes it from the public zone data. The table has the present rule of a zone and at most one rule before it. A date under an older law can thus be an hour off. This is the case for Cuba in the winter before March 2026 and for Morocco in the month of Ramadan.
 - **Three-generation kernel safety**: Immutable embedded **Recovery** + **Stable** (last-known-good) + **Candidate** (trial with durable debit counter and hardware watchdog). Failed trial automatically rolls back to Stable; failed Stable boots Recovery.
 
@@ -132,9 +133,86 @@ flowchart TB
   - **Hardware constraint on Turing**: Once `gpu-service` owns the physical display GPU, tearing it down via PCIe FLR resets `PDISP` (blanking eDP/HDMI until reboot), so `gpu-service` stays resident for the rest of the session (LLMs loaded afterward fall back cleanly to 16-core AVX2 CPU).
   - **Target unification**: Replace the `gpu-service` Linux VM with a single native CranOS GPU/Vulkan driver owning display scanout, native Cranpose shaders, bare-metal LLM compute, and guest Venus queues simultaneously under one VRAM arbiter with zero mode switching.
 
-## 5. Isolated Containers & Instant (`<80 ms`) Live Snapshots
+## 5. Containers and app sessions
 
-Every Linux/Wine/AUR container shares the same generic snapshot pipeline — zero per-app hardcoding.
+### The container model
+
+CranOS borrows the principle of Android's Zygote. The system prepares a runtime before a program needs it. CranOS stores that ready state on disk so the first launch after a complete power-off can be instant. **An empty container is a valid starting point.** The guest has initialized its operating system. No user app needs to have run yet.
+
+```mermaid
+flowchart TD
+    IMG["Managed Linux or Windows image"] -->|"Install or update"| BASE["Stored prewarmed container<br/>No app or home attached"]
+    BASE -->|"Copy-on-write fork"| READY["Ready container"]
+    GROUP["Compatible running group"] -->|"Reuse"| READY
+    READY -->|"Start app"| APP["App with its own windows"]
+    KEPT["Stored container with a saved app session"] -->|"Resume"| APP
+    APP -->|"Close one app in a group"| OTHERS["Other apps keep running"]
+    APP -->|"Keep a session on close"| KEPT
+    APP -->|"Quit"| QUIT["App ends and its saved session is discarded"]
+```
+
+| State | Lifetime | Linux implementation |
+| --- | --- | --- |
+| Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
+| Stored container | A reusable template survives power-off. A launch attaches the selected home and file grants to the new instance. | [`base:<image>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
+| Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
+
+These rules define the target for every change.
+
+1. **Native apps come first.** CranOS runs its own software directly on the machine. Users can choose a legacy app for a capability they still need.
+2. **Every legacy app runs in a container.** A person can give an app its own container or assign it to a shared group. A Windows executable can use Wine inside a Linux container or run inside a Windows container.
+3. **A launch begins with a ready container.** CranOS reuses a compatible running group or creates an instance from stored state. The app then starts or resumes its saved session. The first click after a cold power-on must follow the same path, even for a new app.
+4. **Installation prepares the template.** An image or guest tools update rebuilds it. A missing or incompatible template may force a cold guest boot today. CranOS must record the cause and rebuild from the managed image.
+5. **Each app has its own lifecycle.** The desktop tracks each launch and its windows. Closing the last normal window keeps the session when the container allows it. Quit ends the app and discards its saved memory. A persistent home survives either action. A cancelled launch must preserve the last usable saved session. An editor can close without interrupting a viewer in the same container. The target is one memory setting per container, on by default, with encryption for every session saved to disk.
+6. **CranOS must work without an installed Linux system.** CranOS must never mount the user's Arch Linux installation as a system root or enter it with `chroot`. The installation supplies no kernel or runtime libraries. Its partition can store CranOS images and homes under `cranos`, including the stored containers. A user can still open a document or grant a folder to an app.
+7. **An installed Windows system can provide a prewarmed container and storage.** The guest reads the installed system image and keeps its changes in a separate layer. The storage service can grant access to data folders on the volume. Mounting that volume gives access to files. The Windows app still needs a container.
+8. **Linux and Windows follow the same rules.** A new container type needs a stored form before the launcher offers it. A Windows firmware boot alone cannot demonstrate a ready app.
+9. **Window controls mean the same thing in every app.** CranOS draws the frame and buttons around each app window. A menu item, shortcut or button for the same action must give the same result. The desktop uses declared capabilities and standard metadata. It must never infer behavior from an app name, executable name or window title. A container profile can declare a runtime such as Wine. Any setting for that runtime must be available to every compatible app.
+
+The [guest startup script](../scripts/linux_app/launch.sh) can use `chroot` inside a Linux guest to enter the root of its own managed image. This step never targets the installed Arch Linux system.
+
+### Application routing
+
+The desktop must handle legacy windows like native windows. The launcher and Files select the app. The desktop routes input to the focused window of that app. The dock shows the app's identity. The desktop must respect an app's request to discard a window. A restore must never reopen a window that the user discarded. The container remains visible in settings because it governs sharing and permissions.
+
+The [native application tool](../crates/cranos-kernel/src/applications.rs) lists app handles. A caller opens an app by handle and requests `metrics` with its handle and current run. A launch ID alone says nothing about the first usable frame. The [Linux bridge](../crates/cranos-kernel/src/zygote_bridge.rs) tracks each launch in a warm group. The [Windows agent adapter](../crates/cranos-kernel/src/win_agent_host.rs) waits for the matching guest desktop to be ready before it dispatches a launch.
+
+#### Cold power-on test
+
+A hardware test starts with the machine off and no guest in RAM. The test measures the time from the launch request to container readiness and to the first window that accepts input. It records background prefetch separately.
+
+| Case | Expected result |
+| --- | --- |
+| First launch after power-on | An empty stored template supplies the ready guest. The app opens without a guest OS boot. |
+| Restore after power-off | The app resumes with its saved draft. Cancelling the restore leaves that draft available at the next launch. |
+| Two dedicated containers from one template | A change to one app's private state leaves the other instance unchanged. |
+| Two apps in one shared container | The second launch reuses the running group. Closing the first app leaves the second window responsive. |
+| A guest cannot save a session with the GPU active | The app keeps its unsaved work available. The desktop offers a chance to save it or cancel the close. |
+
+Each guest system needs its own results. The [Linux template test](../scripts/test_base_template_boot.py) exercises separate groups from one template. The [Windows boot test](../scripts/test_uefi_vm_boot.py) exercises the guest platform.
+
+### Implementation gaps
+
+[Issue 415](https://github.com/samoylenkodmitry/cranos/issues/415) tracks the remaining work against these rules.
+
+| Gap | Rule | Point |
+| --- | --- | --- |
+| The startup task tries only the first eligible image when no app is open. A template with default resources cannot serve a request for different RAM or CPU counts. | 3, 4 | 85 |
+| The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101 |
+| Windows 11 starts cold. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
+| Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot preserve the proof of unchanged files across a restart. | 3 | 84, 87 |
+| The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
+| A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
+| Some paths still infer file types or display names from the program name. | 9 | 109 |
+| The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. A close on this path can lose unsaved work. | 5, 9 | 111 |
+| A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
+| Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
+| The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
+| `build.py` and `arch_pkg.py` copy programs from an Arch system. The App Installer in CranOS does not need them. | 6 | 105 |
+
+### How the memory of a container is kept
+
+The sequence below shows how CranOS resumes a saved Linux app session. The [Chrome measurements](../README.md#system-boot-containers--snapshots) cover the first frame of that session. A fresh launch and a Windows restore need separate measurements.
 
 ```mermaid
 sequenceDiagram
@@ -151,11 +229,12 @@ sequenceDiagram
     H->>H: Quiesce all vCPUs (defer if VMCB_EVENTINJ armed), the snapshot takes over the populated 2 MiB chunks
     H-->>S: In steps of the main loop: remove the old entry, SHA-256 and write each chunk, flush, flip A/B CRANIDX1 bank
 
-    Note over U,G: Instant Restore — 60.8 ms warm / 64.7 ms post-reboot first click
+    Note over U,G: Chrome first frame in 60.8 ms warm or 64.7 ms after reboot
     U->>H: Click app in Launcher
     H->>H: Check the guest image fingerprint and home write sequence before restore
     H->>H: Fork read-only 2 MiB NPT leaves (8–28 us), restore all vCPUs/LAPIC/VirtIO, inject fresh cookie
-    H->>G: Resume vCPUs (rax = 1); re-inject VMCB_EXITINTINFO on CoW NPF stack faults
+    H->>G: Resume vCPUs (rax = 1)
+    H->>H: Re-inject VMCB_EXITINTINFO on CoW NPF stack faults
     G->>U: SIGHUP wl_headless/x11 -> immediate HC_PRESENT_XRGB cached frame (<20 ms)
     G->>G: Rebind virtio_gpu -> SIGUSR2 vk_init -> SIGCONT app -> dispatch open_file/open_url
 ```
@@ -188,6 +267,7 @@ sequenceDiagram
 - **File requests without the desktop core**: The processor of a program guest sends its file request to the storage service itself and waits up to 3 ms for the answer. The desktop core continues with a request that needs longer, for example for a disk. It also does the requests for a disk without the storage service. Only the desktop core uses the disk drivers. `GET /storage/service` counts how the requests ended. Code: `svm_smp/direct_vfs.rs` and `storage_rpc.rs`.
 - **USB sticks**: Each open stick has its own storage guest with 256 MiB at most. The guest gets the blocks of this stick only. It has no network and no other volume. So a damaged file system or a slow stick never stops the disks of the computer. At most four sticks are open at a time. CranOS looks at a new stick with a few reads of the desktop core and gives its volumes the names `usb1`, `usb2` and so on. A name and the number of a disk never come back in a session, so an old request never reaches another stick. The guest starts when a person or a program opens the stick for the first time. A guest that ends by itself gets one more try, and after that the stick stays closed until it is plugged in again. Files shows a stick only for reading now, and CranOS writes no byte to it. The driver does its work in small steps beside the desktop. Code: `sticks.rs` (runtime and kernel) and `xhci/storage.rs`. The [boot test](../scripts/test_usb_files_boot.py) covers a pull during a copy and under a program, two sticks that change their places, the fifth stick, a guest that ends and a slow stick. Limits: a stick behind a USB hub does not appear. CranOS notices a card that leaves its reader at the next request.
 - **Home folder of the person**: `/<volume>/cranos/user` with Documents, Downloads and Pictures. Files opens there and calls it Home. CranOS makes it at the first look, on the volume where new programs have their homes. It never changes a folder that is there, so a `/home` of Linux on the same disk stays alone. CranOS builds the folder under the name `.user-new` and renames it at the end, so a loss of power leaves the whole folder or none. `CRANCFG.DAT` keeps the identity of the file system. With two such folders the volume from the last time counts, also under another name. When its disk is away and no other disk has the folder, CranOS asks before it makes a new one. Each part of CranOS that saves a file for the person asks `user_folder::place`. **No script, installer or repair may delete or replace `/cranos/user`.** The [boot test](../scripts/test_home_folder_boot.py) covers the first use, two disks, a disk that is away, a full disk and a loss of power.
+- **Windows disks**: The storage service opens NTFS with the driver `ntfs3` of Linux 6.18. This driver does not look for `hiberfil.sys`. A mount for writing fills the log of the volume with ones, and only after that the driver looks at the mark of an unclean volume. So CranOS looks at each NTFS volume before the service mounts it. It reads the hibernation file, the flags of the volume and the state of the log. A sleeping Windows closes NTFS, exFAT and FAT volumes for changes, because Windows keeps parts of them in its memory. Fast Startup is such a sleep. A volume that Windows did not close stays read-only too. The same holds for a volume after a power cut in the middle of a change and for a volume that CranOS cannot read. A program whose home is on such a volume does not start. A panel gives the reason and offers a temporary session. The storage service is the only part of CranOS that mounts NTFS for writing. Code: `windows_disk.rs`. The [boot test](../scripts/test_ntfs_boot.py) needs the tools of `ntfsprogs`.
 - **Owner of new files**: The storage service runs as root. A new file, folder or link gets the user and the group of its folder, so a person can change it in another system on the same disk. An existing file keeps its owner. FAT and NTFS volumes keep no owner.
 - **Clipboard**: Container → CranOS history updates immediately; CranOS → container requires explicit manual approval (`Paste Clip`) unless set to `Auto` per container.
 

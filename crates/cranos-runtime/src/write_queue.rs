@@ -6,19 +6,33 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 pub type Error = &'static str;
 
 pub const FULL: Error = "the boot disk is too slow for more changes";
 const MAX_CHANGES: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NEW_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FAILURES: usize = 16;
+
+/// How a queued FAT32 file change is written and tracked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// Small file replacement (settings/configs, `.BAK` backup, retried once, desktop failure toast).
+    SmallReplace,
+    /// Large new file (captures/recordings); fails if target exists and keeps `free` bytes free.
+    New { free: u64 },
+    /// Verified copy-on-write replacement (system updates, up to 128 MiB); no blind retry, caller tracks result.
+    VerifiedReplace,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The whole path. Upper and lower case are the same.
     pub path: String,
-    pub data: Arc<[u8]>,
+    pub data: Arc<Vec<u8>>,
+    pub kind: ChangeKind,
 }
 
 impl Change {
@@ -34,6 +48,8 @@ pub struct WriteQueue {
     changes: VecDeque<(u64, Change)>,
     writes: bool,
     pushed: u64,
+    /// The number of the newest change that is no new large file.
+    small: u64,
     ended: u64,
     /// The first and the last number of a change that did not reach the disk.
     failures: VecDeque<(u64, u64, Error)>,
@@ -45,6 +61,7 @@ impl WriteQueue {
             changes: VecDeque::new(),
             writes: false,
             pushed: 0,
+            small: 0,
             ended: 0,
             failures: VecDeque::new(),
         }
@@ -53,14 +70,34 @@ impl WriteQueue {
     /// Takes a change. A full queue refuses it and keeps the others.
     pub fn push(&mut self, change: Change) -> Result<(), Error> {
         let first = usize::from(self.writes);
-        let same = self.changes.len() > first && self.changes.back().is_some_and(|(_, last)| last.is_for(&change.path));
+        let is_small = change.kind == ChangeKind::SmallReplace;
+        let same = is_small
+            && self.changes.len() > first
+            && self.changes.back().is_some_and(|(_, last)| {
+                last.kind == ChangeKind::SmallReplace && last.is_for(&change.path)
+            });
         let others = self.changes.len() - usize::from(same);
-        let bytes: usize = self.changes.iter().take(others).map(|(_, change)| change.data.len()).sum();
-        if others == MAX_CHANGES || bytes + change.data.len() > MAX_BYTES {
+        // Each write class keeps its own byte budget so captures and kernel updates leave settings their place.
+        let bucket = core::mem::discriminant(&change.kind);
+        let bytes: usize = self
+            .changes
+            .iter()
+            .take(others)
+            .filter(|(_, other)| core::mem::discriminant(&other.kind) == bucket)
+            .map(|(_, other)| other.data.len())
+            .sum();
+        let limit = match change.kind {
+            ChangeKind::SmallReplace => MAX_BYTES,
+            ChangeKind::New { .. } | ChangeKind::VerifiedReplace => MAX_NEW_BYTES,
+        };
+        if others == MAX_CHANGES || bytes.saturating_add(change.data.len()) > limit {
             return Err(FULL);
         }
         self.changes.truncate(others);
         self.pushed += 1;
+        if is_small {
+            self.small = self.pushed;
+        }
         self.changes.push_back((self.pushed, change));
         Ok(())
     }
@@ -102,7 +139,7 @@ impl WriteQueue {
     }
 
     /// The contents that the file gets. `None`: the disk has the newest ones.
-    pub fn newest(&self, path: &str) -> Option<&Arc<[u8]>> {
+    pub fn newest(&self, path: &str) -> Option<&Arc<Vec<u8>>> {
         self.changes.iter().rev().find(|(_, change)| change.is_for(path)).map(|(_, change)| &change.data)
     }
 
@@ -114,6 +151,12 @@ impl WriteQueue {
     /// The number of the newest change. See [`Self::result`].
     pub fn number(&self) -> u64 {
         self.pushed
+    }
+
+    /// The number of the newest change of a small file. A picture has its own caller, so nobody else waits
+    /// for it.
+    pub fn number_of_small(&self) -> u64 {
+        self.small
     }
 
     /// The result of a change. `None`: it still waits.

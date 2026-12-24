@@ -30,11 +30,11 @@ static void fill(size_t page) {
         words[i] = value += 0xd1b54a32d192ed03u;
 }
 
-// One wrong bit in one word points to the memory of the computer. A whole wrong page is an old or a
-// foreign one.
+// One wrong bit in one word points to the memory of the computer. Then each run has the same place in the
+// page and the same bit. A whole wrong page is an old or a foreign one.
 struct damage {
-    size_t pages, words, last_page;
-    uint64_t bits;
+    size_t pages, words, last_page, last_place;
+    uint64_t bits, last_value;
 };
 
 static void check(size_t page, struct damage *damage) {
@@ -44,6 +44,10 @@ static void check(size_t page, struct damage *damage) {
         uint64_t wrong = words[i] ^ (value += 0xd1b54a32d192ed03u);
         damage->words += wrong != 0;
         damage->bits |= wrong;
+        if (wrong) {
+            damage->last_place = i * sizeof(*words);
+            damage->last_value = words[i];
+        }
     }
     if (damage->words != before) {
         damage->pages++;
@@ -57,9 +61,11 @@ static int report(int checks, int keys, struct damage damage) {
         return 0;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu words=%zu bits=%016llx last_page=%zu ms=%lld\n",
+    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu words=%zu bits=%016llx last_page=%zu "
+            "last_place=%zu last_value=%016llx ms=%lld\n",
             (unsigned long long)run, checks, keys, pages, damage.pages, damage.words,
-            (unsigned long long)damage.bits, damage.last_page, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
+            (unsigned long long)damage.bits, damage.last_page, damage.last_place,
+            (unsigned long long)damage.last_value, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
     return !fclose(file) && !rename("report.part", "report");
 }
 

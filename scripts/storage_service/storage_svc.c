@@ -32,6 +32,7 @@
 
 #include "file_claims.h"
 #include "home_marks.h"
+#include "home_sum.h"
 #include "../linux_app/host_clock.h"
 
 #define HC_SHUTDOWN          0xC4A00003ULL
@@ -84,6 +85,7 @@
 #define GUEST_BASE_FEATURE "guest-base-v1"
 #define FOLDER_OWNER_FEATURE "folder-owner-v1"
 #define HOME_MARK_FEATURE "home-mark-v1"
+#define HOME_SUM_FEATURE "home-sum-v1"
 #define FILE_CLAIM_FEATURE "file-claim-v1"
 #define REPLACE_FEATURE "replace-v1"
 
@@ -99,11 +101,14 @@
 struct mounted_part {
     char vol[32];
     char fs[16];
+    char device[300];
     char mp[96];
     int rw;
     /* The real path of `mp`. */
     char root[128];
-    /* Only ext4 tells whether another system mounted the volume. Its marks survive an eject. */
+    /* The marks lie on this volume, so they survive an eject. */
+    int marked;
+    /* Only ext4 tells whether another system mounted the volume. Other marks need the sum over the home. */
     int stamped;
     struct mount_stamp stamp;
 };
@@ -337,8 +342,8 @@ static int replace_document(const struct place *from, const struct place *to, in
     return error;
 }
 
-/* Reads the superblock of an ext4 file system, mounted or not. */
-static int read_stamp(const char *device, struct mount_stamp *stamp) {
+/* Reads the superblock of an ext4 file system, mounted or not. `clean`: the last system unmounted it. */
+static int read_stamp(const char *device, struct mount_stamp *stamp, int *clean) {
     uint8_t sb[1024];
     int fd = open(device, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -348,7 +353,34 @@ static int read_stamp(const char *device, struct mount_stamp *stamp) {
     stamp->mounted = (uint64_t)rd_u32(sb + 0x2C) | (uint64_t)sb[0x275] << 32;
     stamp->checked = rd_u32(sb + 0x40);
     stamp->mounts = rd_u16(sb + 0x34);
+    /* An open journal, a volume without a journal that is in use, and a volume with an error. */
+    *clean = !(rd_u32(sb + 0x60) & 4) && (rd_u16(sb + 0x3A) & 3) == 1;
     return 1;
+}
+
+/* NTFS finds a folder under other spellings too. The number of a folder is always the same. */
+static int has_spellings(const char *fs) {
+    return strcmp(fs, "ntfs3") == 0;
+}
+
+/* Adds the numbers of `folder` and of the folders around it, up to the root of the volume. */
+static int climb(const char *folder, const struct mounted_part *part, struct way *way) {
+    struct stat root, st;
+    int fd = open(folder, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int status = fd >= 0 && stat(part->mp, &root) == 0 ? 0 : -errno;
+    while (status == 0) {
+        if (fstat(fd, &st) != 0) status = -errno;
+        else if (st.st_dev != root.st_dev) status = -EXDEV;
+        else if (way->count == MAX_WAY) status = -ENAMETOOLONG;
+        if (status != 0) break;
+        way->number[way->count++] = st.st_ino;
+        if (st.st_ino == root.st_ino) break;
+        int above = openat(fd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (above < 0) status = -errno;
+        else close(fd), fd = above;
+    }
+    if (fd >= 0) close(fd);
+    return status;
 }
 
 /* Brings the disk to the state of the list. `wait` returns after the disk has it. */
@@ -378,22 +410,96 @@ static int save_lost(unsigned lost, unsigned needed) {
     g_unsaved |= lost;
     for (int i = 0; i < g_part_count; i++) {
         if (!(g_unsaved & 1U << i)) continue;
-        int rc = g_parts[i].stamped ? save_marks(&g_parts[i], 1) : 0;
+        int rc = g_parts[i].marked ? save_marks(&g_parts[i], 1) : 0;
         if (rc == 0) g_unsaved &= ~(1U << i);
         else if (status == 0 && (needed & 1U << i)) status = rc;
     }
     return status;
 }
 
-/* Takes the marks that this service left on the volume. `before` is NULL or the stamp from before the
- * mount. */
-static void load_marks(int index, const struct mount_stamp *before) {
+/* The work on one sum, and the number of its mark. */
+static struct home_sum g_sum = {.home = -1, .table.disk = -1};
+static uint64_t g_sum_number;
+static uint64_t g_sum_began;
+/* A program waits for the sum of this mark. */
+static uint64_t g_sum_wanted;
+/* The last comparison. The answer to the program has its size and its time. */
+static struct { uint64_t number, us; uint32_t entries; } g_compared;
+
+/* One step. Another request waits for its end. */
+#define SUM_ENTRIES 32
+/* An eject gives the sums this time. The desktop waits 15 s for an eject. */
+#define EJECT_SUM_NS 3000000000ULL
+/* An older desktop cannot ask again, so its question waits here. */
+#define ASK_SUM_NS 10000000000ULL
+
+static uint64_t now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+/* Does one step for a mark without a proof or without a sum. A change of the home removes its mark, so the
+ * work on it ends here too. Returns 0 without work. */
+static int work_on_sums(void) {
+    struct mark *mark = next_for_sum(&g_marks, g_sum_wanted);
+    if (!mark) {
+        sum_end(&g_sum);
+        g_sum_wanted = 0;
+        return 0;
+    }
+    int rc = 0;
+    if (g_sum.home < 0 || g_sum_number != mark->number) {
+        sum_end(&g_sum);
+        g_sum_number = mark->number;
+        g_sum_began = now_ns();
+        struct file_table table = {.disk = -1};
+        const struct mounted_part *home = &g_parts[mark->part];
+        if (has_spellings(home->fs)) table_open(&table, home->device, home->mp);
+        rc = sum_begin(&g_sum, mark->folder, table);
+    }
+    if (rc == 0) rc = sum_step(&g_sum, SUM_ENTRIES);
+    if (rc == 0) return 1;
+    int part = mark->part, proves = mark->kept == MARK_OPEN;
+    uint64_t us = (now_ns() - g_sum_began) / 1000;
+    unsigned lost = take_sum(&g_marks, mark, g_sum.sum, rc < 0 ? rc : 0);
+    fprintf(stderr, "[storage-svc] home %016" PRIx64 ": %s, %u entries in %llu us\n", g_sum_number,
+            rc < 0 ? strerror(-rc) : lost ? "its files changed" : proves ? "no file changed" : "has a sum",
+            g_sum.entries, (unsigned long long)us);
+    if (proves) {
+        g_compared.number = g_sum_number;
+        g_compared.us = us;
+        g_compared.entries = g_sum.entries;
+    }
+    sum_end(&g_sum);
+    if (g_sum_wanted == g_sum_number) g_sum_wanted = 0;
+    if (lost) (void)save_lost(lost, 0);
+    else (void)save_marks(&g_parts[part], 0);
+    return 1;
+}
+
+/* Works until the sum of `number` is ready. 0 means every sum. */
+static void finish_sums(uint64_t number, uint64_t limit_ns) {
+    uint64_t end = now_ns() + limit_ns;
+    g_sum_wanted = number;
+    while (now_ns() < end && work_on_sums() && (number == 0 || g_sum_wanted != 0)) {}
+    g_sum_wanted = 0;
+}
+
+/* Takes the marks that this service left on the volume. See `marks_from_text`. */
+static void load_marks(int index, const struct mount_stamp *before, int clean) {
     struct mounted_part *part = &g_parts[index];
     char text[MARKS_TEXT + 1];
     ssize_t n = getxattr(part->mp, MARKS_ATTRIBUTE, text, MARKS_TEXT);
     if (n < 0) return;
     text[n] = '\0';
-    if (before) marks_from_text(&g_marks, index, part->root, before, text);
+    marks_from_text(&g_marks, index, part->root, before, clean, text);
+    for (int i = g_marks.count - 1; i >= 0; i--) {
+        struct mark *mark = &g_marks.list[i];
+        /* Without the numbers of the folders a change could miss this mark. */
+        if (mark->part == index && has_spellings(part->fs) && climb(mark->folder, part, &mark->way) != 0)
+            (void)remove_mark(&g_marks, i);
+    }
     (void)save_marks(part, 0);
 }
 
@@ -401,10 +507,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
-     * gets the owner of its folder, a change of a home folder removes its marks, a file of the desktop
-     * keeps its blocks and a new file can replace a document in one step. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
-                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, FILE_CLAIM_FEATURE,
+     * gets the owner of its folder, a change of a home folder removes its marks, a sum proves a mark after
+     * another system used the volume, a file of the desktop keeps its blocks and a new file can replace a
+     * document in one step. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, HOME_SUM_FEATURE, FILE_CLAIM_FEATURE,
                                    REPLACE_FEATURE);
 
     DIR *d = opendir("/sys/block");
@@ -465,7 +572,8 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         }
 
         struct mount_stamp before;
-        int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before);
+        int clean = 0, still = 0;
+        int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before, &clean);
         int actual_rw = want_rw;
         int rc = mount(dev_path, mp, fs, mflags, opts);
         if (rc != 0 && opts[0] != '\0') {
@@ -494,12 +602,16 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         snprintf(p->vol, sizeof(p->vol), "%s", vol);
         snprintf(p->fs, sizeof(p->fs), "%s", fs);
         snprintf(p->mp, sizeof(p->mp), "%s", mp);
+        snprintf(p->device, sizeof(p->device), "%s", dev_path);
         p->rw = actual_rw;
         char *root = realpath(mp, NULL);
         snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);
         free(root);
-        p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp);
-        if (p->stamped) load_marks(g_part_count - 1, known ? &before : NULL);
+        p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp, &still);
+        /* The desktop gives an NTFS volume for writing only when the last system unmounted it. */
+        int ntfs = actual_rw && has_spellings(fs);
+        p->marked = p->stamped || ntfs;
+        if (p->marked) load_marks(g_part_count - 1, known ? &before : NULL, clean || ntfs);
         fprintf(stderr, "[storage-svc] mounted %s (%s %s) at %s\n",
                 dev_path, fs, actual_rw ? "rw" : "ro", mp);
         int wrote = snprintf(report + rlen, report_cap - rlen, "%s:%s\n",
@@ -534,6 +646,8 @@ static int sync_and_unmount_all(char *failed, size_t cap) {
     size_t len = 0;
     if (cap > 0) failed[0] = '\0';
     if (g_part_count == 0) return 0;
+    finish_sums(0, EJECT_SUM_NS);
+    sum_end(&g_sum);
     for (int i = g_part_count - 1; i >= 0; i--) {
         int error = eject(&g_parts[i]);
         if (error == 0) continue;
@@ -587,31 +701,6 @@ static int real_place(const struct place *p, char *out, size_t cap) {
     if (n > 0 && (size_t)n < cap) return 0;
     errno = ENAMETOOLONG;
     return -1;
-}
-
-/* NTFS finds a folder under other spellings too. The number of a folder is always the same. */
-static int has_spellings(const char *fs) {
-    return strcmp(fs, "ntfs3") == 0;
-}
-
-/* Adds the numbers of `folder` and of the folders around it, up to the root of the volume. */
-static int climb(const char *folder, const struct mounted_part *part, struct way *way) {
-    struct stat root, st;
-    int fd = open(folder, O_PATH | O_DIRECTORY | O_CLOEXEC);
-    int status = fd >= 0 && stat(part->mp, &root) == 0 ? 0 : -errno;
-    while (status == 0) {
-        if (fstat(fd, &st) != 0) status = -errno;
-        else if (st.st_dev != root.st_dev) status = -EXDEV;
-        else if (way->count == MAX_WAY) status = -ENAMETOOLONG;
-        if (status != 0) break;
-        way->number[way->count++] = st.st_ino;
-        if (st.st_ino == root.st_ino) break;
-        int above = openat(fd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
-        if (above < 0) status = -errno;
-        else close(fd), fd = above;
-    }
-    if (fd >= 0) close(fd);
-    return status;
 }
 
 /* Removes the marks that a change of the entry at this real path makes wrong. `number` is 0 for a new
@@ -686,7 +775,7 @@ static int has_exact_names(const char *fs) {
 
 /* The desktop sends `watch` before the program stops, `keep` when it stands still and `ask` before it
  * continues. */
-static int handle_mark(const struct place *p, uint32_t step, uint64_t number, uint16_t origin) {
+static int handle_mark(const struct place *p, uint32_t step, uint64_t number, uint16_t origin, int asks_again) {
     char folder[PATH_MAX];
     if (step == MARK_FORGET) return save_lost(forget_mark(&g_marks, number), ~0U);
     if (!realpath(p->name, folder)) return -errno;
@@ -694,9 +783,15 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     int found = mark && strcmp(mark->folder, folder) == 0;
     int part = part_of(folder);
     if (step == MARK_ASK) {
-        if (found && mark->kept) return 0;
-        /* A volume without a stamp lost its marks at the last restart. It cannot tell this from a change. */
-        return part >= 0 && !g_parts[part].stamped ? -ESTALE : -ENOENT;
+        if (found && mark->kept == MARK_OPEN) {
+            g_sum_wanted = number;
+            if (asks_again) return -EAGAIN;
+            finish_sums(number, ASK_SUM_NS);
+            mark = find_mark(&g_marks, number);
+        }
+        if (found && mark && mark->kept == MARK_KEPT) return 0;
+        /* A mark can also be lost without a change. */
+        return has_changed(&g_marks, number) ? -ENOENT : -ESTALE;
     }
     if (part < 0 || !g_parts[part].rw) return -EROFS;
     if (step == MARK_WATCH) {
@@ -719,8 +814,8 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     int status = fd >= 0 && syncfs(fd) == 0 ? 0 : -errno;
     if (fd >= 0) close(fd);
     if (status == 0) {
-        mark->kept = 1;
-        if (g_parts[part].stamped) status = save_marks(&g_parts[part], 0);
+        mark->kept = MARK_KEPT;
+        if (g_parts[part].marked) status = save_marks(&g_parts[part], 0);
     }
     if (status != 0) (void)forget_mark(&g_marks, number);
     return status;
@@ -985,9 +1080,12 @@ static int handle_rpc(uint8_t *buf) {
     if (!only_reads(op) && !changes_places(op)) (void)save_lost(drop_part(&g_marks, -1), 0);
     switch (op) {
     case OP_HOME_MARK: {
+        uint64_t number = rd_u64(buf + 8);
         int status = find_place(pay, len, 0, &from);
-        if (status == 0) status = handle_mark(&from, arg1, rd_u64(buf + 8), origin);
-        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        if (status == 0) status = handle_mark(&from, arg1, number, origin, aux0 != 0);
+        int compared = arg1 == MARK_ASK && status != -EAGAIN && number != 0 && g_compared.number == number;
+        write_reply_hdr(buf, op, (int16_t)status, compared ? g_compared.us : 0, compared ? g_compared.entries : 0, 0, 0, 0);
+        if (compared) g_compared.number = 0;
         return 0;
     }
     case OP_CLAIM_FILE: {
@@ -1116,6 +1214,7 @@ int main(void) {
     for (;;) {
         uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf, VFS_BUF_BYTES);
         if (got == 0) {
+            if (work_on_sums()) continue;
             idle_spins++;
             if (idle_spins < 64) {
                 __asm__ volatile("pause");
@@ -1149,6 +1248,8 @@ int main(void) {
         if (should_exit) {
             break;
         }
+        /* Other programs can keep the service busy. The program that waits still gets its sum. */
+        if (g_sum_wanted != 0) (void)work_on_sums();
     }
 
     char failed[256];

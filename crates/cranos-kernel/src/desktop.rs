@@ -20,7 +20,7 @@ use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
 pub const TOP_BAR_H: f32 = 30.0;
 pub const DOCK_AREA_H: f32 = 74.0;
-pub const TITLE_BAR_H: f32 = 34.0;
+pub const TITLE_BAR_H: f32 = 28.0;
 pub const MIN_WIN_W: f32 = 460.0;
 pub const MIN_WIN_H: f32 = 300.0;
 pub const TILE_GAP: f32 = 10.0;

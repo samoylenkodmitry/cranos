@@ -55,6 +55,11 @@ else
     echo "set CRANOS_GUEST_TOOLS to the archive from CI" >&2
     exit 1
   fi
+  # An installed kernel without its Linux kernel would start no program and no storage service.
+  if [[ "${CRANOS_GUEST_KERNEL:-}" == none ]]; then
+    echo "set CRANOS_GUEST_KERNEL to the bzImage from CI" >&2
+    exit 1
+  fi
   CRANOS_FEATURES="$FEATURES" CARGO_NET_OFFLINE=true bash "$ROOT/scripts/build.sh"
   KERNEL_ELF="$ROOT/target/x86_64-cranos/release/cranos-kernel"
 fi

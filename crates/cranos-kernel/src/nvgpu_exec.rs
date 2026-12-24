@@ -1076,6 +1076,11 @@ impl ComputeState {
         Ok(())
     }
 
+    /// A returning model must never rewind over allocations made by the desktop.
+    pub fn model_arena_empty(&self) -> bool {
+        self.mmu.model_vram_mark != 0 && self.mmu.vram_cur == self.mmu.model_vram_mark
+    }
+
     pub fn reset_model_arena(&mut self) {
         if self.mmu.model_vram_mark != 0 {
             self.mmu.vram_cur = self.mmu.model_vram_mark;

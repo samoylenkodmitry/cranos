@@ -3,11 +3,12 @@ use core::mem::{offset_of, size_of};
 use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
-    MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PICTURE_NS, PLACEHOLDER_NS,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT,
+    MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PICTURE_NS, PLACE,
+    PLACEHOLDER_NS,
     Placeholder, PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
     PresentV2, REQUEST_SHIFT, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN, STATE_MAXIMIZED,
-    WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2, opening_size,
+    WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2, opening_size, place_event,
 };
 
 fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
@@ -182,7 +183,7 @@ fn wire_abi_v2_sizes_and_offsets_match_shared_c_header() {
 }
 
 #[test]
-fn multi_window_csd_and_bordered_siblings_present_crop_and_reject_stale_tokens() {
+fn windows_of_two_programs_present_crop_and_reject_stale_tokens() {
     let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
     let mut next_host = 100u64;
     let mut alloc = || {
@@ -191,9 +192,9 @@ fn multi_window_csd_and_bordered_siblings_present_crop_and_reject_stale_tokens()
         id
     };
 
-    // Window 1: Chrome CSD borderless surface with 2px shadow margin on all sides.
+    // Window 1: a program with a shadow of 2 pixels outside of its window.
     let mut m_chrome = zero_meta(MetaOpV2::Map, 1);
-    m_chrome.flags = META_FLAG_CSD | META_FLAG_RESIZABLE;
+    m_chrome.flags = META_FLAG_RESIZABLE;
     m_chrome.launch_id = 10;
     m_chrome.title = copy_cstr("Google Chrome");
     m_chrome.app_id = copy_cstr("google-chrome");
@@ -205,7 +206,7 @@ fn multi_window_csd_and_bordered_siblings_present_crop_and_reject_stale_tokens()
         panic!("expected Chrome map");
     };
 
-    // Window 2: KeePassXC bordered sibling in the SAME container session.
+    // Window 2: a program without a shadow in the same guest.
     let mut m_kp = zero_meta(MetaOpV2::Map, 2);
     m_kp.flags = META_FLAG_RESIZABLE;
     m_kp.launch_id = 11;
@@ -220,8 +221,7 @@ fn multi_window_csd_and_bordered_siblings_present_crop_and_reject_stale_tokens()
     };
     assert_ne!(h_chrome, h_kp);
     assert_ne!(t_chrome, t_kp);
-    assert!(table.by_host_id(h_chrome).unwrap().csd);
-    assert!(!table.by_host_id(h_kp).unwrap().csd);
+    assert!(!table.by_host_id(h_chrome).unwrap().has_frame);
 
     // Chrome presents 8x6 buffer where visible geometry excludes 2px shadow border -> 4x2 content.
     let mut px1 = vec![0x00u8; 8 * 6 * 4];
@@ -327,7 +327,7 @@ fn popup_clamp_modal_scope_budget_cap_and_targeted_poll_v2() {
     let mut pop = zero_meta(MetaOpV2::Map, 3);
     pop.parent_local_id = 1;
     pop.kind = 2; // Popup
-    pop.flags = META_FLAG_CSD | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
+    pop.flags = META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
     pop.anchor_x = 1850;
     pop.anchor_y = 1020;
     pop.anchor_w = 220;
@@ -879,6 +879,29 @@ fn a_request_that_the_guest_never_saw_needs_no_answer() {
     let events = window.poll();
     assert!(matches!(events[..], [(KEY, ..), (KEY, ..), (RESIZE, 300, 200, _), (KEY, ..)]), "{events:?}");
     assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_program_learns_only_the_newest_place_of_its_window() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    let work = (1920, 1050);
+    for x in [-300, 20, 640] {
+        let (a, b, size) = place_event((x, 29), work);
+        window.push(window.id, PLACE, a, b, size);
+        window.push(window.id, KEY, 30, 1, 0);
+    }
+    let events = window.poll();
+    let [(KEY, ..), (KEY, ..), (PLACE, a, b, size), (KEY, ..)] = events[..] else { panic!("{events:?}") };
+    let zero = 1 << 20;
+    assert_eq!((a, b, size), (zero + 640, zero + 29, 1920 | 1050 << 16));
+    assert_eq!(place_event((-300, -30), work).0, zero - 300);
+    // A place is no size, so a request for a size still waits for its answer.
+    window.push(window.id, RESIZE, LARGE.0, LARGE.1, 0);
+    let (a, b, size) = place_event((0, 29), work);
+    window.push(window.id, PLACE, a, b, size);
+    assert!(matches!(window.poll()[..], [(RESIZE, ..), (PLACE, ..)]));
+    assert_eq!(window.show(OWN), None);
 }
 
 #[test]

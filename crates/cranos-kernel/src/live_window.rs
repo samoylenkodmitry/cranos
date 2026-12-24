@@ -24,9 +24,10 @@ use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
+    POINTER_LEAVE,
     Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
-    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -589,7 +590,6 @@ struct Window {
     render: Option<(Backend, Stats)>,
     inbox_supported: bool,
     live_grants_supported: bool,
-    client_decorations: bool,
     active_windows: u32,
     pending_move_drag: bool,
     meta_dirty: bool,
@@ -646,7 +646,8 @@ struct V2HostWindow {
     launch_id: u32,
     kind: WindowKind,
     modal_scope: ModalScope,
-    csd: bool,
+    /// The picture has the title bar of Windows, so the desktop draws none.
+    has_frame: bool,
     resizable: bool,
     min_size: (u32, u32),
     grab_input: bool,
@@ -666,6 +667,8 @@ struct V2HostWindow {
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
+    /// Place of the picture and size of the work area that the program knows.
+    told_place: Option<((i32, i32), (u32, u32))>,
     window_state: Option<cranpose::WindowState>,
 }
 
@@ -676,7 +679,7 @@ impl V2HostWindow {
 
     /// Height of the title bar that the desktop draws.
     fn bar(&self) -> f32 {
-        if self.csd || self.is_overlay() || self.fullscreen { 0.0 } else { TITLE_BAR_H + 1.0 }
+        if self.has_frame || self.is_overlay() || self.fullscreen { 0.0 } else { TITLE_BAR_H + 1.0 }
     }
 
     /// Screen-space top-left origin of this window. Full-screen windows start at `(0, 0)` over the menu bar.
@@ -688,13 +691,34 @@ impl V2HostWindow {
         }
     }
 
+    /// Place of the picture of the program in the work area. The program counts the place of a menu
+    /// from here.
+    fn picture_pos(&self) -> (f32, f32) {
+        let (x, y) = self.screen_pos();
+        (x, y - TOP_BAR_H + self.bar())
+    }
+
     /// Smallest size of the window. The three lights and a short title fit into the title bar.
     fn least(&self) -> (f32, f32) {
         if self.is_overlay() {
             return (16.0, 16.0);
         }
         let (w, h) = (self.min_size.0 as f32, self.min_size.1 as f32);
-        (w.max(if self.csd { 64.0 } else { 160.0 }), h.max(64.0) + self.bar())
+        (w.max(if self.has_frame { 64.0 } else { 160.0 }), h.max(64.0) + self.bar())
+    }
+
+    /// Makes the window as large as its program needs. A program can name its smallest size late, and
+    /// the window can come back with an older size. Returns true for a window that was too small.
+    fn grow_to_least(&mut self) -> bool {
+        let (w, h) = self.least();
+        let grows = !self.is_overlay()
+            && !self.maximized
+            && !self.fullscreen
+            && (self.rect.w < w || self.rect.h < h);
+        if grows {
+            (self.rect.w, self.rect.h) = (self.rect.w.max(w), self.rect.h.max(h));
+        }
+        grows
     }
 
     /// Takes the smallest size that the program named, up to the size of the work area.
@@ -804,7 +828,8 @@ static GRAB_DISMISS_GATE_VR_TARGETED: SpinMutex<GrabDismissGate> =
     SpinMutex::new(GrabDismissGate::new());
 
 /// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
-pub const SURFACE_META_CSD: u64 = 1 << 0;
+/// Bit 0 comes from an older image, for a program with a title bar of its own. The desktop draws the
+/// same title bar for each program, so it does not ask.
 pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
 /// The guest knows the event `KEYBOARD`. It sends this at its start and after its saved memory returns.
 pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
@@ -821,7 +846,6 @@ pub struct FocusedContainerInfo {
     pub label: String,
     pub image: String,
     pub saved: bool,
-    pub client_decorations: bool,
     pub active_windows: u32,
 }
 
@@ -835,7 +859,7 @@ pub struct V2WindowSnapshot {
     pub launch_id: u32,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
-    pub csd: bool,
+    pub has_frame: bool,
     pub resizable: bool,
     pub min_size: (u32, u32),
     /// Size of the newest picture when the program chose it.
@@ -900,9 +924,12 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
 /// Returns the allocated `host_token` (> 0) on `OP_MAP`, `0` on other accepted ops,
 /// or `u64::MAX` on rejection.
 pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
-    let Some(meta) = WindowMetaV2::from_bytes(raw) else {
+    let Some(mut meta) = WindowMetaV2::from_bytes(raw) else {
         return u64::MAX;
     };
+    // An older image sends this flag for a program with a title bar of its own. The desktop draws the
+    // same title bar for each program.
+    meta.flags &= !META_FLAG_HAS_FRAME;
     match handle_meta_v2_result(id, &meta) {
         MetaResultV2::Mapped { host_token, .. } => host_token,
         MetaResultV2::StartMove(_)
@@ -998,7 +1025,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     launch_id: v.launch_id,
                     kind: v.kind,
                     modal_scope: v.modal_scope,
-                    csd: v.csd,
+                    has_frame: v.has_frame,
                     resizable: v.resizable,
                     min_size: v.min_size,
                     chosen_size: v.chosen_size(),
@@ -1554,7 +1581,7 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 "app_label": app_label,
                 "title": w.title,
                 "kind": kind,
-                "csd": w.csd,
+                "has_frame": w.has_frame,
                 "focused": focused_id == Some(w.host_id.0),
                 "hidden_by_recovery": rec_binding == Some(w.binding),
                 "minimized": w.minimized,
@@ -1635,6 +1662,7 @@ fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
     w.pre_fullscreen_maximized = false;
     if let Some(prev) = w.pre_fullscreen_rect.take() {
         w.rect = prev;
+        w.grow_to_least();
     }
 }
 
@@ -1785,6 +1813,7 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
                 w.maximized = false;
                 if let Some(prev) = w.saved_rect.take() {
                     w.rect = prev;
+                    w.grow_to_least();
                 }
             } else if !w.resizable {
                 return;
@@ -1875,22 +1904,17 @@ pub fn has_grabbing_v2_popup() -> bool {
         .any(|w| matches!(w.kind, WindowKind::Popup) && w.grab_input)
 }
 
+/// The point in the picture of a program for a point in its window. The panel in the headset shows only
+/// the picture, without the title bar, and stretches it over the whole window.
 fn map_v2_targeted_coords(host_id: HostWindowId, local_x: i32, local_y: i32) -> Option<(u32, u32)> {
     let st = V2_HOST_WINDOWS.lock();
     // A headset can still point at a window that went to the dock.
     let w = st.windows.iter().find(|w| w.host_id == host_id && !w.minimized)?;
-    let chrome = if w.csd || !matches!(w.kind, WindowKind::Normal | WindowKind::Dialog) {
-        0.0
-    } else {
-        TITLE_BAR_H + 1.0
-    };
-    let vw = w.rect.w.max(1.0);
-    let vh = (w.rect.h - chrome).max(1.0);
+    let (vw, vh) = (w.rect.w.max(1.0), w.rect.h.max(1.0));
     let fw = w.frame_geom_w.max(1);
     let fh = w.frame_geom_h.max(1);
-    let body_y = (local_y as f32 - chrome).max(0.0);
     let x = ((local_x.max(0) as f32 * fw as f32 / vw) as u32).min(fw.saturating_sub(1));
-    let y = ((body_y * fh as f32 / vh) as u32).min(fh.saturating_sub(1));
+    let y = ((local_y.max(0) as f32 * fh as f32 / vh) as u32).min(fh.saturating_sub(1));
     Some((x, y))
 }
 
@@ -2311,7 +2335,7 @@ fn sync_v2_windows(
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
     let mut focus_cleared = false;
-    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, bool, bool, bool)> = Vec::new();
+    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, u32, bool, bool)> = Vec::new();
     let focused_before;
 
     {
@@ -2342,6 +2366,7 @@ fn sync_v2_windows(
                 .parent_host_id
                 .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid));
             let parent_rect = parent.map(|w| w.rect);
+            let parent_picture = parent.map(V2HostWindow::picture_pos);
             let minimized = parent.is_some_and(|w| w.minimized);
 
             if let Some(idx) = existing {
@@ -2349,7 +2374,7 @@ fn sync_v2_windows(
                 if hw.title != sn.title
                     || hw.app_id != sn.app_id
                     || hw.app_label != *app_label
-                    || hw.csd != sn.csd
+                    || hw.has_frame != sn.has_frame
                     || hw.kind != sn.kind
                     || hw.parent_host_id != sn.parent_host_id
                     || hw.modal_scope != sn.modal_scope
@@ -2357,7 +2382,7 @@ fn sync_v2_windows(
                     hw.title = sn.title.clone();
                     hw.app_id = sn.app_id.clone();
                     hw.app_label = app_label.clone();
-                    hw.csd = sn.csd;
+                    hw.has_frame = sn.has_frame;
                     hw.kind = sn.kind;
                     hw.parent_host_id = sn.parent_host_id;
                     hw.modal_scope = sn.modal_scope;
@@ -2365,13 +2390,14 @@ fn sync_v2_windows(
                 }
                 hw.resizable = sn.resizable;
                 hw.set_min_size(sn.min_size, work_w, work_h);
+                let grew = hw.grow_to_least();
                 hw.grab_input = sn.grab_input;
                 if is_overlay
-                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                    && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
                 {
                     let clamped = LogicalRect {
-                        x: pr.x as i32 + anc.x,
-                        y: pr.y as i32 + anc.y,
+                        x: px as i32 + anc.x,
+                        y: py as i32 + anc.y,
                         w: sn.front.as_ref().map_or(anc.w, |f| f.geom_w).max(1),
                         h: sn.front.as_ref().map_or(anc.h, |f| f.geom_h).max(1),
                     }
@@ -2392,6 +2418,10 @@ fn sync_v2_windows(
                         changed = true;
                     }
                 }
+                if grew {
+                    st.layout_rev = st.layout_rev.wrapping_add(1);
+                    changed = true;
+                }
             } else {
                 let step = (st.windows.len() % 6) as f32;
                 let (fw, fh) = sn.front.as_ref().map_or(USUAL_SIZE, |f| (f.geom_w, f.geom_h));
@@ -2410,7 +2440,7 @@ fn sync_v2_windows(
                     launch_id: sn.launch_id,
                     kind: sn.kind,
                     modal_scope: sn.modal_scope,
-                    csd: sn.csd,
+                    has_frame: sn.has_frame,
                     resizable: sn.resizable,
                     min_size: (0, 0),
                     grab_input: sn.grab_input,
@@ -2429,15 +2459,16 @@ fn sync_v2_windows(
                     frame_geom_w: fw,
                     frame_geom_h: fh,
                     last_sent_resize: (0, 0),
+                    told_place: None,
                     window_state: None,
                 };
                 hw.set_min_size(sn.min_size, work_w, work_h);
                 if is_overlay
-                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                    && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
                 {
                     let clamped = LogicalRect {
-                        x: pr.x as i32 + anc.x,
-                        y: pr.y as i32 + anc.y,
+                        x: px as i32 + anc.x,
+                        y: py as i32 + anc.y,
                         w: fw.max(anc.w).max(1),
                         h: fh.max(anc.h).max(1),
                     }
@@ -2480,7 +2511,7 @@ fn sync_v2_windows(
                     frame.geom_w,
                     frame.geom_h,
                     cropped,
-                    hw.csd || hw.fullscreen,
+                    hw.bar() as u32,
                     can_fb,
                     sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
                 ));
@@ -2530,13 +2561,12 @@ fn sync_v2_windows(
         changed = true;
     }
 
-    for (hid, seq, gw, gh, pixels, csd, can_fb, chosen) in frames_to_build {
-        let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
+    for (hid, seq, gw, gh, pixels, bar, can_fb, chosen) in frames_to_build {
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
                 ws,
-                top_chrome_px,
+                bar,
                 gw,
                 gh,
                 &pixels,
@@ -2591,8 +2621,26 @@ fn sync_v2_windows(
             }
         }
     }
+    tell_v2_places((work_w as u32, work_h as u32));
 
     changed
+}
+
+/// Tells each program the new places of its windows. A program without them opens a menu of a large
+/// window at a wrong place. Windows places its menus itself and ignores this event.
+fn tell_v2_places(work: (u32, u32)) {
+    let mut moved = Vec::new();
+    for w in &mut V2_HOST_WINDOWS.lock().windows {
+        let (x, y) = w.picture_pos();
+        let place = Some(((x as i32, y as i32), work));
+        if w.told_place != place && !w.is_overlay() {
+            w.told_place = place;
+            moved.push((w.host_id, place_event((x as i32, y as i32), work)));
+        }
+    }
+    for (host_id, (a, b, work)) in moved {
+        let _ = push_v2_event_by_host_id(host_id, PLACE, a, b, work);
+    }
 }
 
 /// Renders every mapped Wire ABI v2 guest window as an independent CranOS floating/CSD/popup window.
@@ -2656,7 +2704,8 @@ fn V2GuestWindowFrame(
     let setup = WindowSetup::new(move |config| {
         let sh_res = Rc::clone(&sh_res);
         let config = config
-            .with_shadow(!is_overlay && !maximized && !fullscreen)
+            // The shadow that a program draws around its menu is outside of the picture.
+            .with_shadow(!maximized && !fullscreen)
             .with_resizable(can_resize)
             .with_min_size(least.0, least.1)
             .on_moved(move |sx, sy| {
@@ -2671,7 +2720,7 @@ fn V2GuestWindowFrame(
                 request_v2_window_close(hid);
             });
         if is_overlay {
-            // A menu of a guest draws its own shape.
+            // A menu can have clear corners.
             config.with_transparent(true).with_level(WindowLevel::AlwaysOnTop)
         } else {
             config
@@ -2695,7 +2744,7 @@ fn V2GuestWindowFrame(
             sh_min.borrow_mut().notify();
         })
     });
-    let bar = (!win.csd && !is_overlay && !fullscreen).then(|| {
+    let bar = (win.bar() > 0.0).then(|| {
         let mut drag = Modifier::empty();
         if !maximized {
             drag = drag.window_drag_area(|| {}, || {});
@@ -2768,14 +2817,12 @@ fn GuestPicture(hid: HostWindowId, bitmap: Option<ImageBitmap>) {
     );
 }
 
-/// Updates CSD decoration mode, active window count, and interactive move requests from `wl_headless` / `x11`.
+/// Updates the number of windows and the interactive move requests from `wl_headless` / `x11`.
 pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
     let mut slot = windows();
     if let Some(w) = slot.find(id) {
-        let csd = (flags & SURFACE_META_CSD) != 0;
         let wins = active_windows.max(1);
-        if w.client_decorations != csd || w.active_windows != wins {
-            w.client_decorations = csd;
+        if w.active_windows != wins {
             w.active_windows = wins;
             w.meta_dirty = true;
         }
@@ -2802,11 +2849,6 @@ pub fn comes_back_whole(surface: u64) -> bool {
     let slots = windows();
     let window = slots.items.iter().find(|w| w.channel.id.surface == surface);
     window.is_some_and(|w| w.restores || w.asks != Asks::EachWindow)
-}
-
-/// Returns `true` when the guest in the common window draws its own client-side decorations.
-pub fn is_client_decorated() -> bool {
-    windows().shown_guest().is_some_and(|w| w.front.is_some() && w.client_decorations)
 }
 
 /// Returns `true` and clears any pending `xdg_toplevel.move` drag request of the guest in the
@@ -2838,7 +2880,6 @@ pub fn container_info(window: Option<HostWindowId>) -> Option<FocusedContainerIn
         label: w.label(&cat),
         image: entry.map_or_else(String::new, |e| String::from(e.image())),
         saved: w.saved,
-        client_decorations: w.client_decorations,
         active_windows: w.active_windows.max(1),
     })
 }
@@ -3481,7 +3522,6 @@ impl Lease {
             render: None,
             inbox_supported: false,
             live_grants_supported: false,
-            client_decorations: false,
             active_windows: 1,
             pending_move_drag: false,
             meta_dirty: false,
@@ -4170,12 +4210,7 @@ pub fn sync(
         }
         let show_strip = w.active_windows >= 2 || guests >= 2;
         let strip_h = if show_strip { ACTIVE_STRIP_H } else { 0.0 };
-        let csd_active = w.front.is_some()
-            && w.client_decorations
-            && d.layout == crate::desktop::LayoutMode::Floating
-            && !host.maximized;
-        let title_h = if csd_active { 0.0 } else { TITLE_BAR_H + 1.0 };
-        top_chrome_px = title_h + strip_h;
+        top_chrome_px = TITLE_BAR_H + 1.0 + strip_h;
         let size = (
             rect.w as u32,
             (rect.h - top_chrome_px).max(64.0) as u32,
@@ -4414,7 +4449,7 @@ pub fn status_json() -> String {
                     "host_id": w.host_id.0,
                     "local_win_id": w.local_win_id,
                     "launch_id": w.launch_id,
-                    "csd": w.csd,
+                    "has_frame": w.has_frame,
                     "title": w.title,
                     "app_id": w.app_id,
                     "x": w.rect.x,

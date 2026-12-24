@@ -23,6 +23,7 @@ use crate::storage_bridge::{Service, main_service, stick_service};
 pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::guest::{Budget, Exhausted};
+use cranos_runtime::guest_kernel;
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
@@ -5252,7 +5253,11 @@ pub fn boot_linux_bzimage_from_ext4(
             crate::fat32::read_file(p, max).map_err(|e| format!("fat32 read {p}: {e}"))
         }
     };
-    let bzimage = read_vm_file(path, MAX_BZIMAGE_BYTES)?;
+    let bzimage = if path == guest_kernel::OWN {
+        own_kernel()?
+    } else {
+        KernelImage::Read(alloc::sync::Arc::new(read_vm_file(path, MAX_BZIMAGE_BYTES)?))
+    };
     let initrd = match initrd_path {
         Some(p) if !p.is_empty() => read_vm_file(p, MAX_INITRD_BYTES)?,
         _ => Vec::new(),
@@ -5284,13 +5289,9 @@ pub fn boot_linux_bzimage_from_ext4(
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
     let max_exits = max_exits.clamp(64, 4_000_000);
-    let cmd = cmdline
-        .unwrap_or(if gpu_passthrough {
-            GPU_SERVICE_LINUX_CMDLINE
-        } else {
-            DEFAULT_LINUX_CMDLINE
-        })
-        .as_bytes();
+    let given = cmdline.unwrap_or(if gpu_passthrough { GPU_SERVICE_LINUX_CMDLINE } else { DEFAULT_LINUX_CMDLINE });
+    let command_line = guest_kernel::command_line(path, given)?;
+    let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
@@ -5649,7 +5650,7 @@ pub async fn run_installed_with_handoff(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
-    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let avail_aps = crate::smp::guest_aps();
     let desired_vcpus = if target.vcpus == 0 && target.vrbus {
         // VR game containers (Wine + DXVK + OpenXR + NVENC) benefit directly from full SMP
         // concurrency (clamped to MAX_VM_VCPUS = 8 by auto_guest_resources).
@@ -5664,15 +5665,11 @@ pub async fn run_installed_with_handoff(
         target.memory_mib,
         desired_vcpus,
     );
-    let guest_kernel = if direct_gpu_hw.is_none() && has_trimmed_kernel().await {
-        TRIMMED_APP_KERNEL_PATH
-    } else {
-        STOCK_GUEST_KERNEL_PATH
-    };
+    let guest_kernel = if direct_gpu_hw.is_none() { guest_kernel::OWN } else { GRAPHICS_KERNEL_PATH };
     let prior = (sized.virtual_ram_mib, sized.vcpus);
     let layout = crate::tools::template_size();
     // Every new clone has the CPU topology and physical address map of the same system.
-    let common = guest_kernel == TRIMMED_APP_KERNEL_PATH && !GUEST_TOOLS.is_empty() && layout.1 >= 2;
+    let common = guest_kernel == guest_kernel::OWN && !GUEST_TOOLS.is_empty() && layout.1 >= 2;
     let (guest_mem_mib, requested_vcpus) = if common { layout } else { prior };
     let open_path_arg = match (&initial_grant_path, &handoff) {
         (Some(p), _) => Some(p.as_str()),
@@ -5717,6 +5714,9 @@ pub async fn run_installed_with_handoff(
     // Mount grants and group membership can change between launches.
     let allow_app_snap = !is_zygote && target.mounts.is_empty();
     crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
+    // A kept program continues with the size that it has, unless the person chose another one.
+    let kept = |(mem_mib, vcpus)| (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib), vcpus);
+    let (size, before) = (kept((guest_mem_mib, requested_vcpus)), kept(prior));
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {
@@ -5724,9 +5724,9 @@ pub async fn run_installed_with_handoff(
             &app_key,
             image,
             home_proof,
-            guest_mem_mib,
-            requested_vcpus,
-            (prior != (guest_mem_mib, requested_vcpus)).then_some(prior),
+            size.0,
+            size.1,
+            (before != size).then_some(before),
         )
         .await
         .filter(|snap| {
@@ -6003,11 +6003,47 @@ fn application_result(
     Ok(())
 }
 
-const STOCK_GUEST_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
-const TRIMMED_APP_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-cranos-app";
+/// The modules in the images with a graphics driver fit only to this kernel. The next images bring
+/// their own one (point 104 of issue 415).
+const GRAPHICS_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
 
-async fn has_trimmed_kernel() -> bool {
-    read_later(|| crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()).await
+pub(crate) const GRAPHICS_IMAGE: &str = "vol0:/cranos/gpu-service.img";
+
+/// The Linux kernel of all other guests.
+static OWN_KERNEL: &[u8] = include_bytes!(env!("CRANOS_GUEST_KERNEL_FILE"));
+
+/// Checksum of [`OWN_KERNEL`] from the build. It is a part of the identity of the common Linux.
+const OWN_KERNEL_ID: &str = env!("CRANOS_GUEST_KERNEL_ID");
+
+enum KernelImage {
+    Own(&'static [u8]),
+    Read(alloc::sync::Arc<Vec<u8>>),
+}
+
+impl core::ops::Deref for KernelImage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Own(bytes) => bytes,
+            Self::Read(bytes) => bytes,
+        }
+    }
+}
+
+fn own_kernel() -> Result<KernelImage, String> {
+    if OWN_KERNEL.is_empty() { Err(guest_kernel::MISSING.into()) } else { Ok(KernelImage::Own(OWN_KERNEL)) }
+}
+
+/// The kernel `name` for a guest, and true when it was already in the memory.
+async fn read_guest_kernel(name: &str) -> Result<(KernelImage, bool), String> {
+    if name == guest_kernel::OWN {
+        // The guest gets the rate of the TSC on its command line and keeps it.
+        crate::cpu::final_rate().await;
+        return own_kernel().map(|kernel| (kernel, true));
+    }
+    let (bytes, cached) = read_vm_boot_asset(name, MAX_BZIMAGE_BYTES).await?;
+    Ok((KernelImage::Read(bytes), cached))
 }
 
 struct CachedBootAsset {
@@ -6019,9 +6055,7 @@ static BOOT_ASSET_CACHE: crate::sync::SpinMutex<Vec<CachedBootAsset>> =
     crate::sync::SpinMutex::new(Vec::new());
 
 fn is_cacheable_boot_asset(path: &str) -> bool {
-    path.ends_with("/vmlinuz-linux-lts")
-        || path.ends_with("/vmlinuz-cranos-app")
-        || path.ends_with("/CRANOSBL.CPO")
+    path == GRAPHICS_KERNEL_PATH || path.ends_with("/CRANOSBL.CPO")
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
@@ -6058,6 +6092,10 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
     Ok((arc, false))
 }
 
+/// The graphics service for a computer without a card that CranOS can pass on. Its Vulkan driver uses the
+/// processor. The emulator tests draw with it.
+const SOFTWARE_GPU_SERVICE: &str = "vol0:/cranos/software-gpu-service.img";
+
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
 pub async fn run_gpu_service_vm() -> Result<(), String> {
@@ -6067,21 +6105,23 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     if crate::iommu::is_quarantined() {
         return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
     }
-    let info = crate::iommu::probe_ivrs()?;
-    crate::nvgpu_qwen4::unload_active();
-    let _ = crate::nvgpu::unload_gsp()?;
-    crate::vram_arbiter::reset_gop_scratch();
-    #[cfg(feature = "wgpu-custom")]
-    crate::wgpu_custom::reset_gr_fault();
+    // An image with a processor driver works without a card.
+    let software = || crate::ext4::OpenFile::open(SOFTWARE_GPU_SERVICE).ok();
+    let (card, software) = match crate::iommu::probe_ivrs() {
+        Ok(info) => (Some(info), None),
+        Err(why) => (None, Some(software().ok_or(why)?)),
+    };
+    if card.is_some() {
+        crate::nvgpu_qwen4::unload_active();
+        let _ = crate::nvgpu::unload_gsp()?;
+        crate::vram_arbiter::reset_gop_scratch();
+        #[cfg(feature = "wgpu-custom")]
+        crate::wgpu_custom::reset_gr_fault();
+    }
 
     let assets_start_ns = crate::cpu::now_nanos();
-    let (bzimage, k_cached) = read_vm_boot_asset(STOCK_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
-    let (initrd, i_cached) = match read_vm_boot_asset("/EFI/cranos/CRANOSBL.CPO", MAX_INITRD_BYTES).await {
-        Ok(b) => b,
-        Err(_) => {
-            read_vm_boot_asset("vol0:/home/s/cranos-gpu-stage/CRANOSBL.CPO", MAX_INITRD_BYTES).await?
-        }
-    };
+    let (bzimage, k_cached) = read_guest_kernel(GRAPHICS_KERNEL_PATH).await?;
+    let (initrd, i_cached) = read_vm_boot_asset("/EFI/cranos/CRANOSBL.CPO", MAX_INITRD_BYTES).await?;
     let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
     crate::kprintln!(
         "[guest-boot-ms] role=gpu-service assets_ms={} kernel_cached={} initrd_cached={}",
@@ -6089,11 +6129,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(
-        crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
-            .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
-            .map_err(|e| format!("open gpu-service.img: {e}"))?,
-    );
+    let image = software.map_or_else(
+        || crate::ext4::OpenFile::open(GRAPHICS_IMAGE).map_err(|e| format!("open {GRAPHICS_IMAGE}: {e}")),
+        Ok,
+    )?;
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(image);
 
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
@@ -6109,7 +6149,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
-    let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
+    let passthrough_funcs = card
+        .as_ref()
+        .map(|info| cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs))
+        .transpose()?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let arena_cap = crate::mem::model_arena_cap_range().1;
@@ -6226,8 +6269,8 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 deadline_ns: None,
-                gpu_iommu: Some(&info),
-                pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
+                gpu_iommu: card.as_ref(),
+                pci_passthrough: passthrough_funcs.as_ref().map(|funcs| PciPassthroughMode::BareMetal(funcs)),
                 gpu_service_ctrl: true,
                 direct_gpu: false,
                 dedicated_ap,
@@ -6382,13 +6425,13 @@ async fn workspace_job_ex(
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
-    let (bzimage, k_cached) = read_vm_boot_asset(kernel_path, MAX_BZIMAGE_BYTES).await?;
+    let (bzimage, k_cached) = read_guest_kernel(kernel_path).await?;
     let (mut initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
     let diskless = smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY);
     if diskless && (window.is_some() || blk_ro_path.is_some() || direct_gpu_hw.is_some()
         || !files.is_empty() || GUEST_TOOLS.is_empty() || requested_vcpus < 2
-        || kernel_path != TRIMMED_APP_KERNEL_PATH
-        || smp_snapshot_capture.as_ref().unwrap().image != linux_base::identity(&bzimage, &initrd).await)
+        || kernel_path != guest_kernel::OWN
+        || smp_snapshot_capture.as_ref().unwrap().image != linux_base::identity(&initrd).await)
     {
         return Err(String::from("expected an empty Linux guest with matching boot files"));
     }
@@ -6396,12 +6439,12 @@ async fn workspace_job_ex(
     // A common checkpoint has no mounted disk, so it can use the ordinary workspace
     // protocol, including a file, a Wine command or a shared group's first launch.
     let linux_restore = if let Some(allowed) = linux_affinity {
-        if !matches!(window, Some(Window::Application(..))) || kernel_path != TRIMMED_APP_KERNEL_PATH
+        if !matches!(window, Some(Window::Application(..))) || kernel_path != guest_kernel::OWN
             || direct_gpu_hw.is_some() || diskless
         {
             return Err(String::from("invalid Linux clone request"));
         }
-        Some(linux_base::restore(&bzimage, &initrd, mem_mib, requested_vcpus, allowed).await?)
+        Some(linux_base::restore(&initrd, mem_mib, requested_vcpus, allowed).await?)
     } else {
         None
     };
@@ -6503,7 +6546,12 @@ async fn workspace_job_ex(
             }
         } else {
             let pool_cap = crate::svm_smp::shared_pool_capacity_aps();
-            let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap);
+            // The stored Linux has a fixed number of processors. They can share the cores of the pool.
+            let target_n = if (linux_restore.is_some() || diskless) && pool_cap > 0 {
+                requested_vcpus as usize
+            } else {
+                cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap)
+            };
             if target_n >= 2 {
                 crate::kprintln!(
                     "[guest-smp] slot={} {} {}-vCPU Linux guest on shared AP pool (pool_cap={})",
@@ -6585,6 +6633,7 @@ async fn workspace_job_ex(
             crate::cpu::tsc_hz() / 1000
         )
     };
+    let command_line = guest_kernel::command_line(kernel_path, &command_line)?;
     let command_line = if diskless {
         format!("{command_line} rdinit=/tools/cranos_snap_wait -- --linux-base")
     } else {
@@ -7749,7 +7798,6 @@ pub fn run_venus_probe() -> Result<String, String> {
     ))
 }
 
-const STORAGE_GUEST_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-cranos-storage";
 const STORAGE_GUEST_INITRD_PATH: &str = "vol0:/cranos/initrd-storage.cpio";
 const STORAGE_GUEST_INITRD_ESP_PATH: &str = "/EFI/cranos/STORAGE.CPO";
 /// Memory of the storage guest for one USB stick.
@@ -7778,10 +7826,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err(String::from("storage-service requires host LAPIC preemption timer"));
     }
-    let (bzimage, k_cached) = match read_vm_boot_asset(STORAGE_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await {
-        Ok(b) => b,
-        Err(_) => read_vm_boot_asset(STOCK_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?,
-    };
+    let (bzimage, k_cached) = read_guest_kernel(guest_kernel::OWN).await?;
     let (initrd, i_cached) = match read_vm_boot_asset(STORAGE_GUEST_INITRD_PATH, MAX_INITRD_BYTES).await {
         Ok(b) => b,
         Err(_) => read_vm_boot_asset(STORAGE_GUEST_INITRD_ESP_PATH, MAX_INITRD_BYTES).await?,
@@ -7830,6 +7875,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     for s in &slots {
         command_line.push_str(&format!(" virtio_mmio.device=4K@{:#x}:3", s.mmio_base));
     }
+    let command_line = guest_kernel::command_line(guest_kernel::OWN, &command_line)?;
     crate::kprintln!(
         "[storage-service] launching gen={} parts={} k_cached={} i_cached={} pool_slot={}",
         generation,
@@ -7973,15 +8019,14 @@ pub async fn capture_linux_snapshot_http(
     let _caps = require_svm_caps()?;
     let kpath = match kernel_path {
         Some(p) if !p.is_empty() => p,
-        _ if has_trimmed_kernel().await => TRIMMED_APP_KERNEL_PATH,
-        _ => STOCK_GUEST_KERNEL_PATH,
+        _ => guest_kernel::OWN,
     };
     let ipath = match initrd_path {
         Some(p) if !p.is_empty() => p,
         _ => "/EFI/cranos/SNAPINIT.CPO",
     };
     let t_start = crate::cpu::now_nanos();
-    let (bzimage, _) = read_vm_boot_asset(kpath, MAX_BZIMAGE_BYTES).await?;
+    let (bzimage, _) = read_guest_kernel(kpath).await?;
     let (initrd, _) = read_vm_boot_asset(ipath, MAX_INITRD_BYTES).await?;
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage for snapshot capture"));
@@ -8015,6 +8060,7 @@ pub async fn capture_linux_snapshot_http(
         calibrated_lpj,
         crate::cpu::tsc_hz() / 1000,
     );
+    let command_line = guest_kernel::command_line(kpath, &command_line)?;
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;

@@ -1,4 +1,4 @@
-"""Fast offline checks for the app kernel build and its guest test."""
+"""Fast offline checks for the build of the guest kernel and its test."""
 from pathlib import Path
 import re
 import tempfile
@@ -12,12 +12,10 @@ from test_boot import Probe
 class BuilderTest(unittest.TestCase):
     fragment = build.CONFIG.read_text()
 
-    def test_transport_layout(self):
-        init = (build.HERE.parent / "cranos_builder_init.c").read_text()
-        expected = re.findall(r"\bdevice=(4K@0x[0-9a-f]+:[0-9]+)", init)
-        self.assertEqual(len(expected), 7)
+    def test_command_line(self):
         command = re.search(r'^CONFIG_CMDLINE="(.+)"$', self.fragment, re.M)[1]
-        self.assertEqual(re.findall(r"virtio_mmio\.device=(\S+)", command), expected)
+        # A container and the storage service have other devices. CranOS names them at each start.
+        self.assertNotIn("virtio_mmio", command)
         for param in ("index=0", "id=Loopback", "pcm_substreams=1"):
             self.assertIn(f"snd_aloop.{param}", command.split())
 
@@ -54,6 +52,26 @@ class BuilderTest(unittest.TestCase):
                 build.build(Path(tmp) / "result", archive, 1)
             run.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [archive])
+
+    def test_checkouts_share_a_result_until_the_sources_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", XDG_CACHE_HOME=tmp), \
+                patch("build.build") as run:
+            archives = []
+
+            def fake(output, archive, _jobs):
+                archives.append(archive)
+                (output / "source").mkdir(parents=True)
+                (output / "source" / build.ARCHIVE).touch()
+
+            run.side_effect = fake
+            first = build.cached(1)
+            self.assertEqual(build.cached(1), first)
+            config = Path(tmp) / "linux.config"
+            config.write_text(self.fragment + "# changed\n")
+            with patch("build.CONFIG", config):
+                self.assertNotEqual(build.cached(1), first)
+            # The second build does not load the archive again.
+            self.assertEqual(archives, [None, first / "source" / build.ARCHIVE])
 
     def test_leave_existing_output_intact(self):
         with tempfile.TemporaryDirectory() as tmp:

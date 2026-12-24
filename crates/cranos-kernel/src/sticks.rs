@@ -211,6 +211,7 @@ fn add(sticks: &mut Sticks, number: usize, product: &str, size: u64, found: Opti
             is_esp: false,
             // The first change of a person opens the stick again, see [`open_for_changes`].
             writable_backing: false,
+            volume_id: volume.id.clone(),
         });
     }
 }

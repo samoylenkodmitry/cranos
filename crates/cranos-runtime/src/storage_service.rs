@@ -91,6 +91,38 @@ impl FsKind {
     }
 }
 
+/// The first bytes of a partition at the places where file systems keep their names.
+pub struct FsProbe {
+    pub off_0: [u8; 512],
+    pub off_1024: [u8; 128],
+    pub off_32768: [u8; 16],
+    pub off_65536: [u8; 128],
+}
+
+impl FsProbe {
+    pub const EMPTY: Self = Self { off_0: [0; 512], off_1024: [0; 128], off_32768: [0; 16], off_65536: [0; 128] };
+
+    pub fn kind(&self) -> FsKind {
+        detect_fs_from_probe(&self.off_0, &self.off_1024, &self.off_32768, &self.off_65536)
+    }
+
+    /// The number that the format of this volume gave to it. It stays when the disks change their
+    /// order. A volume without a number gives an empty slice.
+    pub fn volume_id(&self) -> &[u8] {
+        match self.kind() {
+            FsKind::Ext4 => &self.off_1024[0x68..0x78],
+            FsKind::F2fs => &self.off_1024[0x6c..0x7c],
+            FsKind::Btrfs => &self.off_65536[0x20..0x30],
+            FsKind::Xfs => &self.off_0[0x20..0x30],
+            FsKind::Ntfs => &self.off_0[0x48..0x50],
+            FsKind::Exfat => &self.off_0[0x64..0x68],
+            FsKind::Vfat if &self.off_0[82..87] == b"FAT32" => &self.off_0[0x43..0x47],
+            FsKind::Vfat => &self.off_0[0x27..0x2b],
+            FsKind::Iso9660 | FsKind::Unknown => &[],
+        }
+    }
+}
+
 /// Identifies the filesystem on a partition from its standard superblock windows:
 /// - `off_0`: bytes `[0..512]` (boot sector / XFS superblock / NTFS / exFAT / FAT BPB)
 /// - `off_1024`: bytes `[1024..1152]` (ext2/3/4 magic at `+56`, F2FS magic at `+0`)
@@ -158,6 +190,8 @@ pub struct PartitionDesc {
     pub fs_kind: FsKind,
     pub is_esp: bool,
     pub writable_backing: bool,
+    /// See [`FsProbe::volume_id`].
+    pub volume_id: Vec<u8>,
 }
 
 impl PartitionDesc {

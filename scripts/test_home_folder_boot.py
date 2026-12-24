@@ -131,7 +131,10 @@ def first(pc):
     assert after.read("/home/anna/letter.txt") == b"home/anna/letter.txt"
     assert after.read("/cranos/homes/walrus/state") == b"cranos/homes/walrus/state"
     mode = after.ask("stat /cranos/user/Documents").decode()
-    assert re.search(r"Mode:\s+0755", mode) and re.search(r"User:\s+0\s", mode), mode
+    assert re.search(r"Mode:\s+0755", mode), mode
+    # The storage service gives a new folder the owner of the folder that holds it.
+    owner = [re.search(r"User:\s+(\d+)\s+Group:\s+(\d+)", after.ask(f"stat {path}").decode()).groups() for path in ("/cranos", "/cranos/user/Documents")]
+    assert owner[0] == owner[1], owner
 
     def again(w):
         w.is_home()

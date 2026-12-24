@@ -6,6 +6,7 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
 const MIB: usize = 1 << 20;
+const EXFAT_ID: [u8; 4] = [0x7A, 1, 0, 0x5C];
 
 fn now<T>(job: impl Future<Output = T>) -> T {
     match std::pin::pin!(job).poll(&mut Context::from_waker(Waker::noop())) {
@@ -80,6 +81,7 @@ fn exfat(label: &str) -> Vec<u8> {
     put(&mut fs, 3, b"EXFAT   ");
     put(&mut fs, 88, &256u32.to_le_bytes());
     put(&mut fs, 96, &4u32.to_le_bytes());
+    put(&mut fs, 100, &EXFAT_ID);
     (fs[108], fs[109]) = (9, 3);
     put(&mut fs, 510, &[0x55, 0xAA]);
     let units: Vec<u8> = label.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -153,6 +155,7 @@ fn a_stick_from_the_shop_has_one_volume() {
     for sector in [512, 4096] {
         let found = survey(mbr(sector, &[(0x07, exfat("Фото 2026"))]), sector);
         assert_eq!(brief(&found), [(1, FsKind::Exfat, "Фото 2026")]);
+        assert_eq!(found[0].id, EXFAT_ID);
     }
 }
 

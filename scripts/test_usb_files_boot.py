@@ -554,10 +554,9 @@ def program_case(tmp, args, images):
         opens("/vol0/docs/report.txt", "worker")
         p.wait(lambda: p.text("/vol0/photos/alive"), "the first program does not start", 60)
         vol = p.plug("PHOTOS", counted, 1)
-        without, memory = load(), live_bytes(p.d)
+        memory = live_bytes(p.d)
         p.look_into(vol, "shopping list.txt")
-        opened = live_bytes(p.d)
-        print(f"  the service of a stick: {(opened - memory) >> 20} MiB, and it takes {load() - without:+.3f} processors", flush=True)
+        print(f"  the service of a stick: {(live_bytes(p.d) - memory) >> 20} MiB", flush=True)
         opens(f"/{vol}/pictures/lamp.bin", "reader")
         for _ in range(2):
             reads = counted.count["read"]
@@ -574,6 +573,12 @@ def program_case(tmp, args, images):
         again = p.plug("Camera", images["Camera"], 2)
         p.look_into(again, "shopping list.txt")
         works()
+        # The window shows the same folder in both measurements.
+        p.d.press(tag="files:place:vol0")
+        p.wait(lambda: "files:item:docs" in p.shown(), "the disk of the person does not open")
+        with_it = load(20)
+        p.eject(again, "Camera")
+        print(f"  a service without work takes {with_it - load(20):.2f} processors in the emulator", flush=True)
 
     boot(tmp, args, disk, exercise, name="program",
          files=[(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO")])

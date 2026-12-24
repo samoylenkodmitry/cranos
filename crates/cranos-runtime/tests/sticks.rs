@@ -4,7 +4,7 @@ use cranos_runtime::sticks::{End, OPEN, StartDisk, Step, Sticks, is_stick};
 use cranos_runtime::storage_service::FsKind;
 
 fn volume(label: &str) -> Volume {
-    Volume { part: 1, start: 1 << 20, len: 1 << 30, fs: FsKind::Exfat, label: label.into() }
+    Volume { part: 1, start: 1 << 20, len: 1 << 30, fs: FsKind::Exfat, id: vec![1, 2, 3, 4], label: label.into() }
 }
 
 /// The stick `first` has another first sector than all others.

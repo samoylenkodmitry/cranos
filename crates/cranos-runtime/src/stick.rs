@@ -1,7 +1,7 @@
 //! What is on a USB stick: its volumes and their names. A stick comes and goes while CranOS runs, so
 //! each function here waits for its blocks and never stops the desktop.
 use crate::sleeping_linux::{self, Memory};
-use crate::storage_service::{FsKind, detect_fs_from_probe};
+use crate::storage_service::{FsKind, FsProbe};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -23,6 +23,8 @@ pub struct Volume {
     pub start: u64,
     pub len: u64,
     pub fs: FsKind,
+    /// See [`FsProbe::volume_id`].
+    pub id: Vec<u8>,
     /// The name that a person gave to the volume. It can be empty.
     pub label: String,
 }
@@ -78,7 +80,7 @@ fn le64(bytes: &[u8], at: usize) -> u64 {
 pub async fn look(disk: &impl Blocks, sector: usize, size: u64, hibernation: Option<&str>) -> Option<Found> {
     let whole = Row { part: 0, start: 0, len: size, starts_computer: false, guid: [0; 16] };
     let first = disk.read(0, sector.max(512)).await?;
-    let fs = file_system(disk, &whole).await?;
+    let fs = probe(disk, &whole).await?.kind();
     // These file systems use the first sector themselves, so there is no table in it.
     let mut rows = Vec::new();
     if !matches!(fs, FsKind::Vfat | FsKind::Exfat | FsKind::Ntfs) {
@@ -94,10 +96,11 @@ pub async fn look(disk: &impl Blocks, sector: usize, size: u64, hibernation: Opt
     let mut found = Found { guids: rows.iter().map(|row| row.guid).filter(|guid| *guid != [0; 16]).collect(), first, ..Found::default() };
     for row in &rows {
         found.linux_sleeps |= sleeping_linux::look(hibernation, disk, row.start, row.len).await == Memory::Asleep;
-        let fs = file_system(disk, row).await?;
+        let probe = probe(disk, row).await?;
+        let fs = probe.kind();
         if fs != FsKind::Unknown && !row.starts_computer {
             let label = tidy(&label(disk, row, fs).await?);
-            found.volumes.push(Volume { part: row.part, start: row.start, len: row.len, fs, label });
+            found.volumes.push(Volume { part: row.part, start: row.start, len: row.len, fs, id: probe.volume_id().to_vec(), label });
         }
     }
     Some(found)
@@ -178,15 +181,15 @@ async fn table(disk: &impl Blocks, first: &[u8], sector: usize, size: u64) -> Op
     Some(rows)
 }
 
-async fn file_system(disk: &impl Blocks, row: &Row) -> Option<FsKind> {
-    let mut parts = [const { Vec::new() }; 4];
-    for (part, (at, len)) in parts.iter_mut().zip([(0, 512), (1024, 128), (32 * 1024, 16), (64 * 1024, 128)]) {
-        if at + len as u64 <= row.len {
-            *part = disk.read(row.start + at, len).await?;
+async fn probe(disk: &impl Blocks, row: &Row) -> Option<FsProbe> {
+    let mut probe = FsProbe::EMPTY;
+    let FsProbe { off_0, off_1024, off_32768, off_65536 } = &mut probe;
+    for (at, bytes) in [(0, &mut off_0[..]), (1024, off_1024), (32 * 1024, off_32768), (64 * 1024, off_65536)] {
+        if at + bytes.len() as u64 <= row.len {
+            bytes.copy_from_slice(disk.read(row.start + at, bytes.len()).await?.get(..bytes.len())?);
         }
     }
-    let [boot, second, cd, btrfs] = &parts;
-    Some(detect_fs_from_probe(boot, second, cd, btrfs))
+    Some(probe)
 }
 
 async fn label(disk: &impl Blocks, row: &Row, fs: FsKind) -> Option<String> {

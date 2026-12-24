@@ -610,6 +610,13 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     service_with(found.0)?.is_ready().then_some(found)
 }
 
+/// The volumes that the running service can write.
+pub fn writable_volumes() -> Vec<String> {
+    let volumes = LEASES.lock().snapshot();
+    let can_write = |owner| matches!(owner, PartitionOwner::StorageService { rw: true, mounted: true, .. });
+    volumes.into_iter().filter(|(disk, owner)| !disk.is_esp && can_write(*owner)).map(|(disk, _)| disk.vol_name).collect()
+}
+
 /// The service writes the last changes of this volume. Its files are on the disk after that.
 pub fn is_unmounting(vol_name: &str) -> bool {
     LEASES.lock().is_unmounting(vol_name)
@@ -957,7 +964,13 @@ pub fn submit_while(
 
 fn generation_for(vol_name: &str, require_rw: bool) -> Result<u64, i16> {
     let (generation, rw) = active_service_vol(vol_name).ok_or(STATUS_EIO)?;
-    if require_rw && !rw { Err(STATUS_EROFS) } else { Ok(generation) }
+    if require_rw && !rw {
+        return Err(STATUS_EROFS);
+    }
+    if require_rw {
+        crate::disk_space::written();
+    }
+    Ok(generation)
 }
 
 /// Returns true when the service of this request waits for a disk. Only the desktop core reads it.

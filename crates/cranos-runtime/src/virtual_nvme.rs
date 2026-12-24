@@ -7,9 +7,12 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
+
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 
 pub const VIRTUAL_NVME_BAR0_GPA: u64 = 0xC200_0000;
 pub const VIRTUAL_NVME_BAR0_SIZE: u64 = 0x4000;
@@ -620,6 +623,256 @@ impl CowOverlay {
             pos += take;
         }
         Ok(())
+    }
+    /// Inserts or overwrites one full 4 KiB page directly into slab storage without reading backing.
+    pub(crate) fn push_page(&mut self, page_idx: u64, page: &[u8; COW_PAGE_BYTES]) -> bool {
+        if let Some(&existing) = self.pages.get(&page_idx) {
+            self.slot_slice_mut(existing).copy_from_slice(page);
+            return true;
+        }
+        if self.pages.len() >= self.max_pages {
+            return false;
+        }
+        if self.tail_free_slots() == 0 {
+            let next_chunk_idx = self.chunks.len();
+            if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
+                return false;
+            }
+            let ramp = (16usize << next_chunk_idx.min(4)).min(self.slab_max_pages);
+            let slab_bytes = ramp * COW_PAGE_BYTES;
+            let Some(slab) = try_alloc_zeroed(slab_bytes) else {
+                return false;
+            };
+            self.chunks.push(slab);
+            self.slab_bytes = self.slab_bytes.saturating_add(slab_bytes);
+        }
+        let slot = self.take_preallocated_slot();
+        self.slot_slice_mut(slot).copy_from_slice(page);
+        self.pages.insert(page_idx, slot);
+        true
+    }
+
+    /// Consumes this overlay and moves its `BTreeMap` and 1 MiB slabs directly into an immutable
+    /// [`FrozenCowLayer`] in O(1) with zero page copies or heap reallocations.
+    pub fn into_frozen(self) -> FrozenCowLayer {
+        FrozenCowLayer {
+            pages: self.pages,
+            chunks: self.chunks,
+            slab_bytes: self.slab_bytes,
+        }
+    }
+
+    /// Clones this overlay's map and 1 MiB slabs into an immutable [`FrozenCowLayer`] suitable
+    /// for sharing read-only across clones restored from the same base snapshot.
+    pub fn freeze_layer(&self) -> FrozenCowLayer {
+        FrozenCowLayer {
+            pages: self.pages.clone(),
+            chunks: self.chunks.clone(),
+            slab_bytes: self.slab_bytes,
+        }
+    }
+}
+
+/// Immutable slab-backed set of frozen 4 KiB dirty disk pages captured at a base snapshot boundary.
+///
+/// Reuses the same `BTreeMap<u64, u32>` + contiguous 1 MiB slab storage as [`CowOverlay`] so real
+/// multi-hundred-MiB Windows base boot layers freeze in O(1) via [`CowOverlay::into_frozen`] and
+/// restore without any single giant contiguous heap allocation. Multiple clones share an
+/// `Arc<FrozenCowLayer>` read-only while routing all new writes into each clone's private
+/// [`CowOverlay`].
+#[derive(Clone, Debug, Default)]
+pub struct FrozenCowLayer {
+    pages: BTreeMap<u64, u32>,
+    chunks: Vec<Box<[u8]>>,
+    slab_bytes: usize,
+}
+
+impl PartialEq for FrozenCowLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.pages.len() == other.pages.len() && self.pages().eq(other.pages())
+    }
+}
+
+impl Eq for FrozenCowLayer {}
+
+impl FrozenCowLayer {
+    /// Creates an empty frozen CoW layer.
+    pub const fn empty() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            chunks: Vec::new(),
+            slab_bytes: 0,
+        }
+    }
+
+    /// Builds a slab-backed [`FrozenCowLayer`] from any iterator of `(page_idx, page_bytes)`
+    /// entries, packing into 1 MiB slabs (keeping the last entry if duplicate `page_idx` values
+    /// appear).
+    pub fn from_pages<I>(pages: I) -> Self
+    where
+        I: IntoIterator<Item = (u64, [u8; COW_PAGE_BYTES])>,
+    {
+        let mut overlay = CowOverlay::new(usize::MAX);
+        for (page_idx, page) in pages {
+            let _ = overlay.push_page(page_idx, &page);
+        }
+        overlay.into_frozen()
+    }
+
+    fn slot_array(&self, slot: u32) -> &[u8; COW_PAGE_BYTES] {
+        let chunk = (slot >> 8) as usize;
+        let page = (slot & 0xFF) as usize;
+        let start = page * COW_PAGE_BYTES;
+        self.chunks[chunk][start..start + COW_PAGE_BYTES]
+            .try_into()
+            .expect("CoW slab page slice is always 4096 bytes")
+    }
+
+    /// Number of frozen 4 KiB pages stored in this layer.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Number of contiguous slab allocations owned by this layer.
+    pub fn slab_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Total slab payload bytes owned by this layer.
+    pub const fn slab_bytes(&self) -> usize {
+        self.slab_bytes
+    }
+
+    /// Sorted iterator over `(page_idx, page_bytes)` entries for deterministic snapshot encoding.
+    pub fn pages(&self) -> impl Iterator<Item = (u64, &[u8; COW_PAGE_BYTES])> + '_ {
+        self.pages.iter().map(|(&page_idx, &slot)| (page_idx, self.slot_array(slot)))
+    }
+
+    /// Looks up a single frozen 4 KiB page by `page_idx`.
+    pub fn get_page(&self, page_idx: u64) -> Option<&[u8; COW_PAGE_BYTES]> {
+        self.pages.get(&page_idx).map(|&slot| self.slot_array(slot))
+    }
+
+    /// Reads `dst.len()` bytes starting at `byte_off`, serving frozen base pages from this layer
+    /// and coalescing clean spans into `read_backing`.
+    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], mut read_backing: F) -> bool
+    where
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        if self.pages.is_empty() {
+            return read_backing(byte_off, dst);
+        }
+        let mut off = byte_off;
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let page_idx = off >> 12;
+            let page_off = (off & 4095) as usize;
+            let take = (dst.len() - pos).min(COW_PAGE_BYTES - page_off);
+            if let Some(page) = self.get_page(page_idx) {
+                dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
+                off = off.saturating_add(take as u64);
+                pos += take;
+                continue;
+            }
+            let run_start_off = off;
+            let run_start_pos = pos;
+            off = off.saturating_add(take as u64);
+            pos += take;
+            while pos < dst.len() {
+                let next_page = off >> 12;
+                if self.get_page(next_page).is_some() {
+                    break;
+                }
+                let next_off = (off & 4095) as usize;
+                let step = (dst.len() - pos).min(COW_PAGE_BYTES - next_off);
+                off = off.saturating_add(step as u64);
+                pos += step;
+            }
+            if !read_backing(run_start_off, &mut dst[run_start_pos..pos]) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Per-clone private writable [`CowOverlay`] stacked over a shared immutable [`FrozenCowLayer`]
+/// and read-only source disk backing (`private -> base -> backing`).
+#[derive(Clone, Debug)]
+pub struct LayeredCowOverlay {
+    base: Arc<FrozenCowLayer>,
+    private: CowOverlay,
+}
+
+impl LayeredCowOverlay {
+    /// Creates a fresh clone overlay with a standalone `max_pages` private budget.
+    pub fn new(base: Arc<FrozenCowLayer>, max_pages: usize) -> Self {
+        Self { base, private: CowOverlay::new(max_pages) }
+    }
+
+    /// Creates a fresh clone overlay governed by an external shared [`CowBudget`].
+    pub fn new_shared(base: Arc<FrozenCowLayer>) -> Self {
+        Self { base, private: CowOverlay::new_shared() }
+    }
+
+    /// Number of dirty 4 KiB pages written privately by this clone.
+    pub fn private_page_count(&self) -> usize {
+        self.private.page_count()
+    }
+
+    /// Number of frozen 4 KiB pages in the shared immutable base layer.
+    pub fn base_page_count(&self) -> usize {
+        self.base.page_count()
+    }
+
+    /// Borrows this clone's private writable [`CowOverlay`].
+    pub const fn private_overlay(&self) -> &CowOverlay {
+        &self.private
+    }
+
+    /// Consumes this layered overlay and returns its private writable [`CowOverlay`] with zero
+    /// copies (e.g. `cow.into_private().into_frozen()` when freezing a base boot layer).
+    pub fn into_private(self) -> CowOverlay {
+        self.private
+    }
+
+    /// Reads `dst` through `private -> base -> read_backing` without mutating any layer.
+    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], mut read_backing: F) -> bool
+    where
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        self.private.read_range(byte_off, dst, |off, buf| {
+            self.base.read_range(off, buf, &mut read_backing)
+        })
+    }
+
+    /// Atomically writes `src` strictly into this clone's private overlay, staging clean partial
+    /// edge pages through `base -> read_backing` so neither `base` nor `read_backing` is mutated.
+    pub fn write_range<F>(&mut self, byte_off: u64, src: &[u8], mut read_backing: F) -> bool
+    where
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        self.private.write_range(byte_off, src, |off, buf| {
+            self.base.read_range(off, buf, &mut read_backing)
+        })
+    }
+
+    /// Budgeted variant of [`Self::write_range`] governed by a shared [`CowBudget`].
+    pub fn write_range_budgeted<H, F>(
+        &mut self,
+        byte_off: u64,
+        src: &[u8],
+        budget: &mut CowBudget,
+        host_free_bytes: H,
+        mut read_backing: F,
+    ) -> Result<(), CowRejectReason>
+    where
+        H: FnMut() -> usize,
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        self.private.write_range_budgeted(byte_off, src, budget, host_free_bytes, |off, buf| {
+            self.base.read_range(off, buf, &mut read_backing)
+        })
     }
 }
 
@@ -1671,6 +1924,184 @@ impl VirtualNvme {
                 self.csts |= CSTS_CFS;
             }
         }
+    }
+
+    /// Serializes controller registers, queue pointers, pending AERs/CQEs, and namespace specs.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(512);
+        let put_q = |w: &mut BinWriter, q: &QueueState| {
+            w.put_u64(q.base_gpa);
+            w.put_u16(q.size);
+            w.put_u16(q.head);
+            w.put_u16(q.tail);
+            w.put_u16(q.cq_idx);
+            w.put_bool(q.phase);
+            w.put_bool(q.ien);
+            w.put_bool(q.enabled);
+        };
+        w.put_u32(self.namespaces.len() as u32);
+        for ns in &self.namespaces {
+            w.put_u64(ns.sectors);
+            w.put_raw(&ns.nguid);
+            w.put_raw(&ns.uuid);
+        }
+        w.put_u32(self.cc);
+        w.put_u32(self.csts);
+        w.put_u32(self.intms);
+        w.put_u32(self.aqa);
+        w.put_u64(self.asq);
+        w.put_u64(self.acq);
+        put_q(&mut w, &self.admin_sq);
+        put_q(&mut w, &self.admin_cq);
+        for q in &self.io_sq {
+            put_q(&mut w, q);
+        }
+        for q in &self.io_cq {
+            put_q(&mut w, q);
+        }
+        for &n in &self.next_sq {
+            w.put_u32(n as u32);
+        }
+        match self.num_queues_granted {
+            None => w.put_u8(0),
+            Some((a, b)) => {
+                w.put_u8(1);
+                w.put_u16(a);
+                w.put_u16(b);
+            }
+        }
+        w.put_bool(self.io_queues_created);
+        w.put_u32(self.pending_aers.len() as u32);
+        for &cid in &self.pending_aers {
+            w.put_u16(cid);
+        }
+        w.put_u32(self.pending_admin_cqes.len() as u32);
+        for &(sq_head, cid, dw0, status) in &self.pending_admin_cqes {
+            w.put_u16(sq_head);
+            w.put_u16(cid);
+            w.put_u32(dw0);
+            w.put_u16(status);
+        }
+        w.put_u32(self.features.arbitration);
+        w.put_u32(self.features.power_mgmt);
+        w.put_u32(self.features.temp_thresh);
+        w.put_u32(self.features.error_recovery);
+        w.put_u32(self.features.irq_coalescing);
+        w.put_u32(self.features.irq_vec_cfg);
+        w.put_u32(self.features.write_atomicity);
+        w.put_u32(self.features.async_event_cfg);
+        w.put_u64(self.interrupting_cqe_posts);
+        w.put_bool(self.irq_pending);
+        w.into_vec()
+    }
+
+    /// Restores a [`VirtualNvme`] controller from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let take_q = |r: &mut BinReader<'_>| -> Result<QueueState, &'static str> {
+            Ok(QueueState {
+                base_gpa: r.take_u64()?,
+                size: r.take_u16()?,
+                head: r.take_u16()?,
+                tail: r.take_u16()?,
+                cq_idx: r.take_u16()?,
+                phase: r.take_bool()?,
+                ien: r.take_bool()?,
+                enabled: r.take_bool()?,
+            })
+        };
+        let ns_len = r.take_u32()? as usize;
+        if ns_len == 0 || ns_len > 64 {
+            return Err("invalid NVMe namespace count in snapshot");
+        }
+        let mut namespaces = Vec::with_capacity(ns_len);
+        for _ in 0..ns_len {
+            namespaces.push(NvmeNamespaceSpec {
+                sectors: r.take_u64()?,
+                nguid: r.take_array::<16>()?,
+                uuid: r.take_array::<16>()?,
+            });
+        }
+        let cc = r.take_u32()?;
+        let csts = r.take_u32()?;
+        let intms = r.take_u32()?;
+        let aqa = r.take_u32()?;
+        let asq = r.take_u64()?;
+        let acq = r.take_u64()?;
+        let admin_sq = take_q(&mut r)?;
+        let admin_cq = take_q(&mut r)?;
+        let mut io_sq = [QueueState::default(); MAX_IO_QUEUES];
+        for q in &mut io_sq {
+            *q = take_q(&mut r)?;
+        }
+        let mut io_cq = [QueueState::default(); MAX_IO_QUEUES];
+        for q in &mut io_cq {
+            *q = take_q(&mut r)?;
+        }
+        let mut next_sq = [0usize; MAX_IO_QUEUES];
+        for n in &mut next_sq {
+            let v = r.take_u32()? as usize;
+            if v >= MAX_IO_QUEUES {
+                return Err("invalid NVMe next_sq index in snapshot");
+            }
+            *n = v;
+        }
+        let num_queues_granted = match r.take_u8()? {
+            0 => None,
+            1 => Some((r.take_u16()?, r.take_u16()?)),
+            _ => return Err("invalid NVMe num_queues_granted tag"),
+        };
+        let io_queues_created = r.take_bool()?;
+        let aer_len = r.take_u32()? as usize;
+        if aer_len > MAX_PENDING_AERS {
+            return Err("invalid NVMe pending_aers count");
+        }
+        let mut pending_aers = Vec::with_capacity(aer_len);
+        for _ in 0..aer_len {
+            pending_aers.push(r.take_u16()?);
+        }
+        let cqe_len = r.take_u32()? as usize;
+        if cqe_len > 64 {
+            return Err("invalid NVMe pending_admin_cqes count");
+        }
+        let mut pending_admin_cqes = VecDeque::with_capacity(cqe_len);
+        for _ in 0..cqe_len {
+            pending_admin_cqes.push_back((r.take_u16()?, r.take_u16()?, r.take_u32()?, r.take_u16()?));
+        }
+        let features = FeatureRegs {
+            arbitration: r.take_u32()?,
+            power_mgmt: r.take_u32()?,
+            temp_thresh: r.take_u32()?,
+            error_recovery: r.take_u32()?,
+            irq_coalescing: r.take_u32()?,
+            irq_vec_cfg: r.take_u32()?,
+            write_atomicity: r.take_u32()?,
+            async_event_cfg: r.take_u32()?,
+        };
+        let interrupting_cqe_posts = r.take_u64()?;
+        let irq_pending = r.take_bool()?;
+        r.finish()?;
+        Ok(Self {
+            namespaces,
+            cc,
+            csts,
+            intms,
+            aqa,
+            asq,
+            acq,
+            admin_sq,
+            admin_cq,
+            io_sq,
+            io_cq,
+            next_sq,
+            num_queues_granted,
+            io_queues_created,
+            pending_aers,
+            pending_admin_cqes,
+            features,
+            interrupting_cqe_posts,
+            irq_pending,
+        })
     }
 }
 

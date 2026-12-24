@@ -29,11 +29,10 @@ use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier;
 
 use crate::cpu;
+use crate::local_time;
 use crate::net::AsyncTcpStream;
-use crate::openai::rtc_to_unix_secs;
-use crate::power;
 
-/// Hardware-seeded SHA-256 counter-mode CSPRNG (`RDRAND` when supported + RDTSC + RTC).
+/// Hardware-seeded SHA-256 counter-mode CSPRNG (`RDRAND` when supported + RDTSC + the time).
 struct HwRng {
     state: [u8; 32],
     counter: u64,
@@ -53,9 +52,7 @@ impl HwRng {
             h.update(rdtsc().to_le_bytes());
             h.update(i.to_le_bytes());
         }
-        let rtc = power::rtc_utc();
-        h.update(rtc.year.to_le_bytes());
-        h.update([rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second]);
+        h.update(local_time::unix_now_ns().unwrap_or_default().to_le_bytes());
         let digest = h.finalize();
         let mut state = [0u8; 32];
         state.copy_from_slice(&digest);
@@ -363,15 +360,11 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
             rest.iter().map(|&d| CertificateDer::from(d)).collect();
         let ee = EndEntityCert::try_from(&leaf_cert).map_err(|_| TlsError::InvalidCertificate)?;
 
-        let rtc = power::rtc_utc();
-        let unix_secs = rtc_to_unix_secs(
-            rtc.year,
-            rtc.month,
-            rtc.day,
-            rtc.hour,
-            rtc.minute,
-            rtc.second,
-        );
+        // Without a time nobody can tell a good certificate from an old one.
+        let Some(unix_secs) = local_time::unix_now().and_then(|now| u64::try_from(now).ok()) else {
+            crate::kprintln!("[tls] the time is unknown, so no certificate counts");
+            return Err(TlsError::InvalidCertificate);
+        };
         let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(unix_secs));
         ee.verify_for_usage(
             ALL_ALGS,

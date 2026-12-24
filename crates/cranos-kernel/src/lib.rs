@@ -35,6 +35,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod disk_space;
 mod dock_ui;
 mod elf_loader;
 mod elf_store;
@@ -1325,8 +1326,7 @@ struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
-    warmed_base_pool: bool,
-    base_pool_after_ns: u64,
+    prepare_linux: bool,
 }
 
 impl BootAutostart {
@@ -1339,8 +1339,7 @@ impl BootAutostart {
             },
             net_deadline_ns: None,
             prewarmed_gpu: false,
-            warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
-            base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
+            prepare_linux: enabled,
         }
     }
 
@@ -1349,30 +1348,12 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
+        // The first launch of any app can use the same guest, even after a power-off.
+        // Check again after installation when the catalog was empty at startup.
+        if self.prepare_linux {
+            svm::linux_base::poll();
+        }
         if self.pending.is_empty() {
-            if !live_window::has_apps() {
-                tools::renew_old_template();
-            }
-            if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
-                self.warmed_base_pool = true;
-                if !live_window::has_apps() {
-                    let catalog = live_window::catalog();
-                    if let Some(primary) = catalog.iter().find(|e| {
-                        e.vr_grant.is_none()
-                            && !e.vrbus
-                            && e.render != Some(cranos_runtime::render::Backend::DirectGpu)
-                            && !cranos_runtime::app_model::is_demo_or_combo_entry(e)
-                    }) {
-                        let image = primary.image();
-                        if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::make_template(image, false) {
-                                Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
-                                Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
-                            }
-                        }
-                    }
-                }
-            }
             return false;
         }
         let now = cpu::now_nanos();
@@ -2332,6 +2313,7 @@ fn kernel_main(
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
+    local_time::follow_hardware_clock();
     trace.mark("smp_init");
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
@@ -4248,15 +4230,7 @@ fn kernel_main(
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
                 let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
-                let rtc = power::rtc_utc();
-                let created = openai::rtc_to_unix_secs(
-                    rtc.year,
-                    rtc.month,
-                    rtc.day,
-                    rtc.hour,
-                    rtc.minute,
-                    rtc.second,
-                );
+                let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
                 let stream_ok = if req.stream {
@@ -6016,10 +5990,9 @@ fn kernel_main(
                         open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
-                    let result = tools::start_guest(entry, temporary);
-                    if result.starts_with("error:") {
+                    if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
                         let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(result, cpu::now_nanos());
+                        s.desktop.show_toast(text, cpu::now_nanos());
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
@@ -6042,10 +6015,10 @@ fn kernel_main(
                         let temporary = catalog
                             .get(idx)
                             .is_some_and(system_config::default_temporary);
-                        let result = tools::start_guest(Some(idx), temporary);
-                        if result.starts_with("error:") {
+                        let answer = tools::start_guest(Some(idx), temporary);
+                        if let Some(text) = tools::start_error(Some(idx), &answer) {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(result, cpu::now_nanos());
+                            s.desktop.show_toast(text, cpu::now_nanos());
                             s.notify();
                         } else {
                             open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
@@ -6920,6 +6893,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
+        force_render |= disk_space::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

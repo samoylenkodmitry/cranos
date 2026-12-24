@@ -31,6 +31,7 @@ pub mod file_ops;
 pub mod files;
 pub mod focus_contract;
 pub mod window_protocol_v2;
+pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
 pub mod gpu_protocol;

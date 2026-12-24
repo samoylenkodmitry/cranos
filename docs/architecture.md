@@ -200,7 +200,7 @@ Each guest system needs its own results. The [Linux template test](../scripts/te
 | The startup task tries only the first eligible image when no app is open. A template with default resources cannot serve a request for different RAM or CPU counts. | 3, 4 | 85 |
 | The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101 |
 | Windows 11 starts cold. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
-| Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot preserve the proof of unchanged files across a restart. | 3 | 84, 87 |
+| Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot hold the proof of unchanged files. Its program keeps its memory only until the storage service ends, so it starts new after a restart. | 3 | 84, 87 |
 | The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |

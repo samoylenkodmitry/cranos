@@ -9,7 +9,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use cranos_runtime::storage_rpc::{DirectEnd, DirectWait, PooledVfsReq};
+use cranos_runtime::storage_rpc::{DirectEnd, DirectWait, PooledVfsReq, STATUS_NOT_SENT};
 
 use super::{BspPendingVfs, SMP_VFS_PENDING, SmpShared, pool, wake_vcpu_mask};
 use crate::cpu::now_nanos;
@@ -80,15 +80,14 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
     let op = forward.opcode();
     let (ticket, pending_reply) = match forward.submit_while(req.binding, Some(&mut go_on)) {
         None => return give_back(slot, shared, DirectEnd::Locked),
+        Some(Err(STATUS_NOT_SENT)) => return give_back(slot, shared, DirectEnd::Local),
         Some(Err(status)) => return answer(out_magic, &VfsReply::error(op, status)),
         Some(Ok(sent)) => sent,
     };
     sent_ticket.set(Some(ticket));
     // The end of this value cancels a request without an answer.
     let mut open = BspPendingVfs {
-        vcpu_id: req.vcpu_id,
-        cr3: req.cr3,
-        gva: req.gva,
+        req,
         max_payload,
         out_magic,
         ticket,
@@ -98,6 +97,10 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
     loop {
         if let Some(result) = try_take_reply(ticket) {
             open.completed = true;
+            if result == Err(STATUS_NOT_SENT) {
+                open.pending_reply.not_sent();
+                return give_back(slot, shared, DirectEnd::Local);
+            }
             return answer(out_magic, &open.pending_reply.finish(result));
         }
         if !go_on() {

@@ -21,7 +21,7 @@ use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
 use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
-    EJECT_STILL_SAVES, RpcTicket, StorageRpcBroker, VfsMessage,
+    EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
     CLAIMED_WRITE, DirectRead, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
@@ -91,6 +91,8 @@ pub struct Service {
     /// The desktop core waited in vain for a stick behind this service.
     slow: AtomicBool,
     restarts: SpinMutex<Restarts>,
+    /// The last start that ended.
+    ended: AtomicU64,
     /// The time of the next start after a crash. 0 means none.
     restart_ns: AtomicU64,
     /// The programs wait for this start until this time.
@@ -319,6 +321,7 @@ impl Service {
             eject_received: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             restarts: SpinMutex::new(Restarts::new()),
+            ended: AtomicU64::new(0),
             restart_ns: AtomicU64::new(0),
             back_until_ns: AtomicU64::new(0),
             eject_gen: AtomicU64::new(0),
@@ -630,6 +633,25 @@ impl Service {
         self.end_eject(generation, reply, true)
     }
 
+    /// The guest ended. A program that finds its volume closed must find the crash and the plan too, so
+    /// this comes before all other steps.
+    fn note_end(&self, generation: u64) {
+        let mut leases = LEASES.lock();
+        if generation == 0 || self.ended.swap(generation, Ordering::AcqRel) == generation {
+            return;
+        }
+        self.ready.store(false, Ordering::Release);
+        let asked = leases.is_asked_to_end(generation);
+        leases.service_ended(generation, unsaved_files::time(crate::cpu::now_nanos()));
+        // CranOS only reads a stick, so its service leaves no open change.
+        if core::ptr::eq(self, main_service()) && leases.needs_mount() {
+            crate::unsaved_files::look_for_losses();
+            if !asked {
+                self.plan_restart();
+            }
+        }
+    }
+
     /// A program can wait for its files, so the service must not wait for the next click of a person.
     fn plan_restart(&self) {
         let now = crate::cpu::now_nanos();
@@ -664,25 +686,14 @@ impl Service {
 
     /// Releases all partition leases and aborts any waiting RPC when `storage-service` exits.
     pub(crate) fn end(&self, generation: u64) {
+        self.note_end(generation);
         self.close_volumes();
         self.stopping.store(false, Ordering::Release);
         self.set_polling(false);
         self.set_pooled_slot(None);
         self.disks.abort();
         self.rpc.abort(generation);
-        {
-            // A program that finds the volume closed must find the plan too.
-            let mut leases = LEASES.lock();
-            let asked = leases.is_asked_to_end(generation);
-            leases.release_service_generation(generation, unsaved_files::time(crate::cpu::now_nanos()));
-            // CranOS only reads a stick, so its service leaves no open change.
-            if core::ptr::eq(self, main_service()) && leases.needs_mount() {
-                crate::unsaved_files::look_for_losses();
-                if !asked {
-                    self.plan_restart();
-                }
-            }
-        }
+        LEASES.lock().release_service_generation(generation, unsaved_files::time(crate::cpu::now_nanos()));
         let _ = self.generation.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
         UI_CHANGED.store(true, Ordering::Release);
     }
@@ -936,9 +947,10 @@ impl Service {
     /// session, because it polls each guest that is not ready.
     pub(crate) fn stopped(&self) {
         let generation = self.generation();
+        self.note_end(generation);
         self.close_volumes();
-        self.rpc.abort(generation);
         self.broker.lock().abort_generation(generation);
+        self.rpc.abort(generation);
     }
 
     /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
@@ -1105,7 +1117,7 @@ pub fn disks_have_work(ticket: Option<RpcTicket>) -> bool {
     ticket.map_or(main_service(), service_for).disks.has_pending()
 }
 
-/// Looks for the answer to `ticket` from the processor of a guest. Unlike [`poll_vfs2_rpc`] it waits
+/// Looks for the answer to `ticket` from the processor of a guest. Unlike [`poll_guest_rpc`] it waits
 /// for no lock and does nothing for the disks of the service, because only the desktop core uses them.
 pub fn try_take_reply(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
     let service = service_for(ticket);
@@ -1121,6 +1133,13 @@ pub fn try_take_reply(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
 
 /// Advances the service of the request, returning `Some(result)` once `ticket` resolves.
 pub fn poll_vfs2_rpc(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
+    let sent = |status| if status == STATUS_NOT_SENT { STATUS_EIO } else { status };
+    poll_guest_rpc(ticket).map(|result| result.map_err(sent))
+}
+
+/// Like [`poll_vfs2_rpc`] for the request of a guest, which can go to the next service after
+/// [`STATUS_NOT_SENT`].
+pub fn poll_guest_rpc(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
     let service = service_for(ticket);
     service.pump();
     service.broker.lock().take_completed(ticket)

@@ -675,6 +675,12 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     # 2. Warm base:btst (v2 cookie).
     warm_base_ms = warm_base(d, log, "btst")
     print(f"PASS [2/6] base:btst (v2) warm template captured in {warm_base_ms:.1f}ms", flush=True)
+    # CranOS makes its file for saved memories now. The storage service keeps a part of it in its memory.
+    deadline = time.monotonic() + 60
+    while "[vm-snapshot-store] mounted" not in log.read_text(errors="replace"):
+        assert time.monotonic() < deadline, "no file for saved memories"
+        time.sleep(0.2)
+    baseline = live_bytes(d)
     # The programs that start from the template get the zone of today, not the zone of the template.
     d.post("/config", {"time_zone": "Asia/Tokyo"})
 

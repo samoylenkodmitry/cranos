@@ -135,6 +135,11 @@ impl GuestDiskFile {
         Self::open_checked(path, None)
     }
 
+    /// Opens an image while the desktop goes on. See [`Self::open`].
+    pub async fn open_later(path: &str) -> Result<Self, alloc::string::String> {
+        crate::read_later::read_later(|| Self::open(path)).await
+    }
+
     /// Opens a guest container image path while preserving ext4 I/O errors, `storage-service`
     /// `OP_STAT` failures, and unavailable-storage diagnostics instead of misreporting them as a
     /// confirmed missing image.

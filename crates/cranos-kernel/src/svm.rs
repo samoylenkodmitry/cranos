@@ -17,6 +17,7 @@ use core::ptr::write_volatile;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::mem;
+use crate::read_later::read_later;
 use crate::ring0;
 use crate::storage_bridge::Service;
 pub(crate) use cranos_runtime::guest::Window;
@@ -5499,7 +5500,7 @@ pub enum OpenHandoff {
     /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
     CopiedFile(String, Vec<u8>),
     /// Zero-copy live VFS capability grant mounted at `/grants/1/<name>`.
-    LiveGrant { host_path: String, is_dir: bool },
+    LiveGrant(crate::vfs_ro::PendingGrant),
     /// The address of a page or a mail.
     Link(String),
 }
@@ -5526,16 +5527,13 @@ pub async fn run_installed_with_handoff(
         None
     };
     let initial_grant = match handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => Some(crate::vfs_ro::PendingGrant {
-            host_path: host_path.clone(),
-            is_dir: *is_dir,
-        }),
+        Some(OpenHandoff::LiveGrant(grant)) => Some(grant.clone()),
         _ => None,
     };
     let _vr_guest_guard = ActiveVrGuestGuard::new(target.vrbus);
     let disk_path_check = target.disk();
     let needs_storage_image =
-        !disk_path_check.is_empty() && crate::ext4::OpenFile::open(&disk_path_check).is_err();
+        !disk_path_check.is_empty() && read_later(|| crate::ext4::OpenFile::open(&disk_path_check).is_err()).await;
     let needs_storage_rw = target.home_dir.is_some()
         || target
             .mounts
@@ -5544,10 +5542,8 @@ pub async fn run_installed_with_handoff(
     if needs_storage_rw || needs_storage_image {
         let storage_ready = crate::storage_bridge::ensure_service_ready().await;
         if needs_storage_image {
-            crate::svm_mmio::GuestDiskFile::open_checked(
-                &disk_path_check,
-                storage_ready.as_ref().err().map(String::as_str),
-            )?;
+            let error = storage_ready.as_ref().err().map(String::as_str);
+            read_later(|| crate::svm_mmio::GuestDiskFile::open_checked(&disk_path_check, error)).await?;
         }
         if needs_storage_rw {
             storage_ready?;
@@ -5696,15 +5692,19 @@ pub async fn run_installed_with_handoff(
         8
     };
     let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
-    let mut opened_blk_ro = if direct_gpu_hw.is_none() {
-        crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
+    let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
+        read_later(|| {
+            let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
+            let image = file.as_mut().and_then(|file| file.snapshot_image());
+            (file, image)
+        })
+        .await
     } else {
-        None
+        (None, None)
     };
-    let snapshot_image = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
-        Some(crate::guest_volume::ready(home_id).await?.superblock_fingerprint())
+        Some(crate::guest_volume::ready(home_id).await?.read_fingerprint().await.unwrap_or(0))
     } else {
         home_number
     };
@@ -5992,7 +5992,7 @@ pub async fn run_installed_with_handoff(
         let _ = crate::vm_snapshot_store::delete_slot(&app_key);
     }
     let guest_kernel = if direct_gpu_hw.is_none()
-        && crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()
+        && has_trimmed_kernel().await
     {
         TRIMMED_APP_KERNEL_PATH
     } else {
@@ -6005,6 +6005,7 @@ pub async fn run_installed_with_handoff(
         && !target.vrbus
     {
         let ctl_list = crate::app_registry::programs_for_image(target.image())
+            .await
             .into_iter()
             .map(|(p, _)| p)
             .collect::<Vec<_>>()
@@ -6099,6 +6100,10 @@ fn application_result(
 const STOCK_GUEST_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
 const TRIMMED_APP_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-cranos-app";
 
+async fn has_trimmed_kernel() -> bool {
+    read_later(|| crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()).await
+}
+
 struct CachedBootAsset {
     path: String,
     bytes: alloc::sync::Arc<Vec<u8>>,
@@ -6125,18 +6130,11 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
     }
     let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
     let bytes = if esp_path.is_some() || !path.contains(':') {
-        let raw = crate::fat32::read_file(esp_path.unwrap_or(path), max)
-            .map_err(|e| format!("fat32 read {path}: {e}"))?;
-        cranos_runtime::checkpoint().await;
-        raw
+        crate::fat32::read_complete_later(esp_path.unwrap_or(path), max)
+            .await
+            .map_err(|e| format!("fat32 read {path}: {e}"))?
     } else {
-        let mut file =
-            crate::ext4::OpenFile::open(path).map_err(|e| format!("ext4 open {path}: {e}"))?;
-        cranos_runtime::builder::read_image(file.size(), max, |offset, chunk| {
-            file.read_at(offset, chunk)
-        })
-        .await
-        .map_err(|e| format!("ext4 read {path}: {e}"))?
+        crate::read_later::ext4_file(path, max).await.map_err(|e| format!("ext4 read {path}: {e}"))?
     };
     let arc = alloc::sync::Arc::new(bytes);
     if cacheable {
@@ -6492,11 +6490,14 @@ async fn workspace_job_ex(
         i_cached,
     );
     let mut opened_blk_ro = match blk_ro_path {
-        Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open(p)?),
+        Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?),
         _ => None,
     };
     if let Some(cfg) = &smp_snapshot_capture {
-        let mut current = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
+        let mut current = match opened_blk_ro.as_mut() {
+            Some(file) => read_later(|| file.snapshot_image()).await,
+            None => None,
+        };
         if is_template {
             current = current.map(|image| image.with_tools(&GUEST_TOOLS));
         }
@@ -7971,13 +7972,13 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
 /// in <150 ms with a pristine Venus GPU even after closing and relaunching (`#2`, `#8`).
 pub async fn capture_base_container_template(image: &str) -> Result<(), String> {
     let disk = cranos_runtime::linux_app::image_disk(image);
-    let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
-        .snapshot_image()
+    let snapshot_image = read_later(|| Ok::<_, String>(crate::svm_mmio::GuestDiskFile::open(&disk)?.snapshot_image()))
+        .await?
         .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
-    let guest_kernel = if crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok() {
+    let guest_kernel = if has_trimmed_kernel().await {
         TRIMMED_APP_KERNEL_PATH
     } else {
         STOCK_GUEST_KERNEL_PATH
@@ -8061,7 +8062,7 @@ pub async fn capture_linux_snapshot_http(
     let _caps = require_svm_caps()?;
     let kpath = match kernel_path {
         Some(p) if !p.is_empty() => p,
-        _ if crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok() => TRIMMED_APP_KERNEL_PATH,
+        _ if has_trimmed_kernel().await => TRIMMED_APP_KERNEL_PATH,
         _ => STOCK_GUEST_KERNEL_PATH,
     };
     let ipath = match initrd_path {
@@ -8091,7 +8092,7 @@ pub async fn capture_linux_snapshot_http(
     let blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => {
             crate::svm_mmio::BlkBacking::File(
-                crate::svm_mmio::GuestDiskFile::open(p)?,
+                crate::svm_mmio::GuestDiskFile::open_later(p).await?,
             )
         }
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
@@ -8241,7 +8242,7 @@ pub async fn restore_linux_snapshot_http(
     let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
     let blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => crate::svm_mmio::BlkBacking::File(
-            crate::svm_mmio::GuestDiskFile::open(p)?,
+            crate::svm_mmio::GuestDiskFile::open_later(p).await?,
         ),
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
     };

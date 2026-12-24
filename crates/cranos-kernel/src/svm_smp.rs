@@ -884,7 +884,7 @@ fn poll_pooled_vfs(
         && let Some(res) = crate::storage_bridge::poll_vfs2_rpc(cur.ticket)
     {
         cur.completed = true;
-        let cur = pending.take().expect("pending checked");
+        let mut cur = pending.take().expect("pending checked");
         let reply = cur.pending_reply.finish(res);
         let ret = unsafe {
             write_vfs_ro_reply(

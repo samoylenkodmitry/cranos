@@ -81,29 +81,44 @@ def exercise(port, capture):
     wait(lambda: config()["boot_apps"] == before, "the second click changed nothing")
     print("PASS A switch writes one setting and restores it", flush=True)
 
-    # The window follows the look at once. The store keeps it.
-    def sidebar_color():
-        row = d.control(tag="settings:general")
+    # The window follows the look at once. The wallpaper follows some frames later. The store keeps the look.
+    def brightness(x, y):
         bmp = d.screen("settings-look")
         off, _, width, height = struct.unpack_from("<IIii", bmp, 10)
-        x, y = round(row["x"] + row["w"] - 4), round(row["y"] + row["h"] / 2)
         row_at = height - 1 - y if height > 0 else y
         at = off + row_at * ((width * 3 + 3) & ~3) + x * 3
         return max(bmp[at:at + 3])
 
+    def sidebar():
+        row = d.control(tag="settings:general")
+        return brightness(round(row["x"] + row["w"] - 4), round(row["y"] + row["h"] / 2))
+
+    def wallpaper():
+        return brightness(8, 200)
+
     page("appearance")
     assert config()["desktop"] == {"appearance": "dark", "accent": "blue"}, config()["desktop"]
-    assert sidebar_color() < 80
+    assert sidebar() < 80
+    dark = wallpaper()
     d.press(tag="look:light")
     wait(lambda: config()["desktop"]["appearance"] == "light", "the look is not stored")
-    wait(lambda: sidebar_color() > 200, "the sidebar stays dark")
+    wait(lambda: sidebar() > 200, "the sidebar stays dark")
+    wait(lambda: wallpaper() > dark + 60, lambda: ("the wallpaper stays dark", dark, wallpaper()))
+    # A new look stops the drawing of the one before.
+    light = wallpaper()
+    for look in ("look:dark", "look:light"):
+        d.press(tag=look)
+    time.sleep(2)
+    assert config()["desktop"]["appearance"] == "light" and sidebar() > 200, config()["desktop"]
+    assert wallpaper() == light, ("the wallpaper of the wrong look", light, wallpaper())
     d.press(tag="accent:green")
     wait(lambda: config()["desktop"]["accent"] == "green", "the accent is not stored")
     d.screen("settings-light")
     d.press(tag="look:dark")
     d.press(tag="accent:blue")
     wait(lambda: config()["desktop"] == {"appearance": "dark", "accent": "blue"}, "the old look does not come back")
-    wait(lambda: sidebar_color() < 80, "the sidebar stays light")
+    wait(lambda: sidebar() < 80, "the sidebar stays light")
+    wait(lambda: wallpaper() == dark, lambda: ("the dark wallpaper does not come back", dark, wallpaper()))
     print("PASS The desktop follows the appearance and the accent color", flush=True)
 
     # Escape closes a pop-up menu without a change. A row of the menu changes the container.

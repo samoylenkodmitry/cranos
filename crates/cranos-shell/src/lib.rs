@@ -17,6 +17,8 @@ pub mod menu;
 pub mod notices;
 pub mod picture;
 pub mod shell;
+pub mod text_mouse;
+pub mod text_page;
 pub mod theme;
 pub mod wallpaper;
 

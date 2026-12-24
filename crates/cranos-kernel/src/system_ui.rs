@@ -48,7 +48,7 @@ use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui_kit::{PopUp, Shared, act, choice, edit, open_choices};
+use crate::ui_kit::{PopUp, Shared, act, choice, edit, open_choices, type_into};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -534,6 +534,27 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
         }
     });
 
+    let files = crate::vfs_ro::open_files();
+    if !files.is_empty() {
+        SectionTitle("Open Files".into());
+        let sh = Rc::clone(shared);
+        Group(move || {
+            let rows = Rows::default();
+            for file in files.clone() {
+                let program = crate::live_window::trusted_label(file.guest, 0);
+                let right = if file.change { "can change this file" } else { "can only read this file" };
+                let sh = Rc::clone(&sh);
+                rows.row(file.name, format!("{program} {right}. {}", file.path), move || {
+                    if file.change {
+                        let stop = UiAction::StopFileChanges { guest: file.guest, grant: file.grant };
+                        let tag = format!("file:stop:{}:{}", file.guest.instance, file.grant);
+                        button(&sh, &tag, "Make Read-Only", ButtonKind::Normal, stop);
+                    }
+                });
+            }
+        });
+    }
+
     SectionTitle(format!("Linux Apps ({})", linux.len()));
     let (sh, profs, cfg) = (Rc::clone(shared), Rc::clone(&profiles), props.cfg.clone());
     Group(move || {
@@ -1013,7 +1034,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         let rows = Rows::default();
         let (label, sh2) = (dr.label.clone(), Rc::clone(&sh));
         rows.row("Name", "", move || {
-            let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::ContainerLabel);
+            let focus = type_into(&sh2, InputTarget::ContainerLabel);
             TextField("container:label".into(), None, label.clone(), "Name in the launcher".into(), typing, Modifier::empty().width(280.0), focus);
         });
         rows.value("Program", format!("{} in {}.img", dr.program, dr.image));
@@ -1361,13 +1382,13 @@ fn wifi_join(props: &SystemViewProps, shared: &Shared) {
         let rows = Rows::default();
         let (sh2, ssid) = (Rc::clone(&sh), form.ssid_input.clone());
         rows.row("Network name", "", move || {
-            let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiSsid);
+            let focus = type_into(&sh2, InputTarget::WifiSsid);
             TextField("wifi:ssid".into(), None, ssid.clone(), "Name".into(), name, Modifier::empty().width(260.0), focus);
         });
         if !form.open_network {
             let (sh2, dots) = (Rc::clone(&sh), "•".repeat(form.passphrase_len));
             rows.row("Password", "", move || {
-                let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiPassphrase);
+                let focus = type_into(&sh2, InputTarget::WifiPassphrase);
                 TextField("wifi:password".into(), None, dots.clone(), "Password".into(), password, Modifier::empty().width(260.0), focus);
             });
         }
@@ -1448,7 +1469,7 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            let focus = edit(&sh, |s| s.desktop.active_input = InputTarget::InstallerQuery);
+            let focus = type_into(&sh, InputTarget::InstallerQuery);
             let field = Modifier::empty().weight(1.0);
             TextField("installer:query".into(), Some(Symbol::Search), query.clone(), "Search Arch packages and the AUR".into(), focused, field, focus);
             let label = if searching { "Searching" } else { "Search" };
@@ -1797,8 +1818,9 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
         snapshot_store_row(&rows);
     });
     let report = props.report.clone();
+    let checking = crate::triage_look::is_running();
     Group(move || {
-        if report.is_empty() {
+        if report.is_empty() || checking {
             Rows::default().note("The check of the hardware runs.");
         }
         for line in report.lines().filter(|line| !line.trim().is_empty()) {

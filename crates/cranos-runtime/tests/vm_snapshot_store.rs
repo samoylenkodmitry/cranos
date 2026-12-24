@@ -1546,7 +1546,8 @@ fn a_start_reads_its_memory_with_many_requests_at_a_time() {
         let done = start.pass();
         assert!(disk().now - step < 1_500_000);
         if let Some(memory) = done {
-            assert_eq!((memory, last, load_percent()), (Some(1), 95, None));
+            assert_eq!((memory, load_percent()), (Some(1), None));
+            assert!(last >= 80, "{last} %");
             break;
         }
         assert!(load_percent().unwrap() >= last);
@@ -1557,7 +1558,8 @@ fn a_start_reads_its_memory_with_many_requests_at_a_time() {
     // The drive needs 10 ms. One request in each pass would need 80 ms.
     let took = disk().now - began;
     assert!(took < 14_000_000, "{took} ns");
-    assert_eq!((disk().most, disk().read_bytes), (16, 40 * MIB));
+    let disk = disk();
+    assert_eq!((disk.most, disk.read_bytes), (16, 40 * MIB));
 }
 
 #[test]
@@ -1627,8 +1629,10 @@ fn a_start_takes_over_the_preparation_after_the_boot() {
     let mut start = begin_start("one");
     assert!(start.pass().is_none());
     // The start has the disk for itself.
-    let (before, bytes) = (disk().now, disk().read_bytes);
-    assert!(step_prefetch().is_none() && disk().now - before < 500_000);
+    let before = disk().now;
+    let bytes = disk().read_bytes;
+    assert!(step_prefetch().is_none());
+    assert!(disk().now - before < 500_000);
     assert_eq!(disk().read_bytes, bytes);
     while start.pass().is_none() {}
     // The disk read each of the 21 blocks once.

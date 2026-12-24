@@ -629,6 +629,34 @@ impl WindowSizes {
     }
 }
 
+/// Some programs show a placeholder of a few points before their first real picture. No side is longer.
+const PLACEHOLDER: u32 = 64;
+/// A window with such a small picture opens after this time, because it can be a very small program.
+pub const PLACEHOLDER_NS: u64 = 5_000_000_000;
+/// The first picture comes shortly after the window. A window without a picture opens after this time.
+pub const PICTURE_NS: u64 = 200_000_000;
+
+/// The desktop must not ask a program to keep the size of such a picture. The program would save it as
+/// the size of its window.
+pub fn is_placeholder((w, h): (u32, u32)) -> bool {
+    w <= PLACEHOLDER && h <= PLACEHOLDER
+}
+
+/// The size of a new window with this first picture. A program can come back with the least size that it
+/// accepts, because an earlier CranOS made its window too small. Such a flat strip gets the `usual` size.
+pub fn opening_size(picture: (u32, u32), least: (u32, u32), usual: (u32, u32)) -> (u32, u32) {
+    let (w, h) = picture;
+    let is_strip = h < 160 && w >= 3 * h;
+    if is_strip && w <= least.0 && h <= least.1 { usual } else { picture }
+}
+
+/// What a window showed before it opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placeholder {
+    pub size: (u32, u32),
+    pub since_ns: u64,
+}
+
 /// Live mapped guest window tracked inside one [`WindowSurfaceTableV2`].
 #[derive(Clone, Debug)]
 pub struct MappedSurfaceV2 {
@@ -650,10 +678,35 @@ pub struct MappedSurfaceV2 {
     pub newest_accepted_seq: u64,
     pub front: Option<Arc<FrameV2>>,
     pub pending: Option<Arc<FrameV2>>,
+    pub placeholder: Option<Placeholder>,
+    seen_ns: Option<u64>,
+    is_open: bool,
     sizes: WindowSizes,
 }
 
 impl MappedSurfaceV2 {
+    /// Returns false while the program shows only a placeholder. A window that is open stays open.
+    fn opens(&mut self, now_ns: u64) -> bool {
+        if !self.is_open {
+            let wait_ns = match self.front.as_ref().map(|frame| (frame.geom_w, frame.geom_h)) {
+                _ if matches!(self.kind, WindowKind::Popup | WindowKind::Tooltip) => 0,
+                None => PICTURE_NS,
+                Some(size) if is_placeholder(size) => {
+                    self.placeholder.get_or_insert(Placeholder { size, since_ns: now_ns });
+                    PLACEHOLDER_NS
+                }
+                Some(_) => 0,
+            };
+            self.is_open = now_ns.saturating_sub(*self.seen_ns.get_or_insert(now_ns)) >= wait_ns;
+        }
+        self.is_open
+    }
+
+    /// The answer of the last [`WindowSurfaceTableV2::opens`].
+    pub fn is_open(&self) -> bool {
+        self.is_open
+    }
+
     /// Size of the newest picture when the program chose it without a request of the desktop.
     pub fn chosen_size(&self) -> Option<(u32, u32)> {
         self.sizes.chosen
@@ -698,6 +751,18 @@ pub enum MetaResultV2 {
         on: bool,
     },
     Rejected,
+}
+
+impl MetaResultV2 {
+    /// The window that a program wants in the dock, large or on the whole screen.
+    pub fn window(&self) -> Option<HostWindowId> {
+        match *self {
+            Self::Minimize(host_id) | Self::SetMaximized { host_id, .. } | Self::SetFullscreen { host_id, .. } => {
+                Some(host_id)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Per-session Wire ABI v2 window manager backing multiple independent guest windows
@@ -816,6 +881,9 @@ impl WindowSurfaceTableV2 {
                     newest_accepted_seq: 0,
                     front: None,
                     pending: None,
+                    placeholder: None,
+                    seen_ns: None,
+                    is_open: false,
                     sizes: WindowSizes::new(),
                 });
                 MetaResultV2::Mapped { host_id, host_token }
@@ -1084,6 +1152,11 @@ impl WindowSurfaceTableV2 {
                 .saturating_sub(prev_front.retained_bytes());
         }
         win.front.clone()
+    }
+
+    /// Returns true when the desktop should show this window.
+    pub fn opens(&mut self, host_id: HostWindowId, now_ns: u64) -> bool {
+        self.windows.iter_mut().find(|w| w.host_id == host_id).is_some_and(|w| w.opens(now_ns))
     }
 
     /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.

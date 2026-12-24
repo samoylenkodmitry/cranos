@@ -107,7 +107,7 @@ def exercise(port, capture):
     d.shows("alpha beta gamma")
     print("PASS Ctrl+Z takes a change back, and Ctrl+Y makes it again", flush=True)
 
-    # The text begins after the symbol of the field.
+    # The text begins after the symbol of the field. A press before it gives only the keyboard.
     field = d.control(tag="installer:query")
     left, right = field["x"] + 30, field["x"] + field["w"] - 12
     y = field["y"] + field["h"] / 2
@@ -121,7 +121,7 @@ def exercise(port, capture):
     d.shows("1")
     d.key("z", ctrl=True)
     d.shows("alpha beta gamma")
-    d.clicks(left - 2, y, 1)
+    d.clicks(left + 1, y, 1)
     d.key("Right", 6)
     # The key without a letter holds Shift for the click.
     d.key("F13", action="down", shift=True)

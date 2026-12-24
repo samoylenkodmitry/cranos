@@ -229,6 +229,7 @@ fn a_host_on_demand_queues_early_and_ends_with_its_last_application() {
     let two = spawn(&mut table, "two").unwrap();
     assert!(table.is_running("two") && !table.is_running("three"));
     table.mark_ready(CAP_X11);
+    assert!(!table.cancel_before_ready());
     for id in [one, two] {
         assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id, .. }) if app_id == id));
         table.apply_event(&spawned(id));
@@ -241,11 +242,15 @@ fn a_host_on_demand_queues_early_and_ends_with_its_last_application() {
     assert!(table.is_closing() && spawn(&mut table, "one").is_err());
     assert_eq!(table.pop_command(), None);
 
-    // A close during the start drops the waiting launches.
+    // A close during restore drops both launches even if the supervisor reports ready late.
     let mut table = host(true);
     spawn(&mut table, "one").unwrap();
-    table.begin_shutdown();
-    table.begin_shutdown();
+    spawn(&mut table, "two").unwrap();
+    assert!(table.cancel_before_ready());
+    assert!(table.cancel_before_ready());
+    table.mark_ready(CAP_X11);
+    assert_eq!(table.active_app_count(), 0);
+    assert!(spawn(&mut table, "three").is_err());
     assert_eq!(table.pop_command(), Some(ZygoteCommand::Shutdown));
     assert_eq!(table.pop_command(), None);
 

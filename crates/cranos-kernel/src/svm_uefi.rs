@@ -36,6 +36,7 @@ use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
+use cranos_runtime::time_zone::Zone;
 use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
 use cranos_runtime::virtual_e1000::{
     VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
@@ -3862,6 +3863,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     port,
                                     width,
                                     io_now,
+                                    clock_zone(cfg.role),
                                     &mut exec.uart,
                                     &mut exec.cmos,
                                     &mut exec.fw_cfg,
@@ -4044,6 +4046,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             port,
                             width,
                             io_now,
+                            clock_zone(cfg.role),
                             &mut exec.uart,
                             &mut exec.cmos,
                             &mut exec.fw_cfg,
@@ -5254,11 +5257,18 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     }
 }
 
+/// The zone of the clock of the computer. Windows reads this clock as local time in its normal settings, and
+/// as UTC with the settings of a container (`windows_container::set_clock`).
+fn clock_zone(role: Role) -> Zone {
+    if role == Role::Desktop { crate::local_time::zone() } else { Zone::UTC }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn uefi_io_read(
     port: u16,
     width: u8,
     now_ns: u64,
+    clock_zone: Zone,
     uart: &mut Uart16550,
     cmos: &mut VirtualCmos,
     fw_cfg: &mut FwCfg,
@@ -5270,11 +5280,9 @@ fn uefi_io_read(
     match port {
         0x03F8..=0x03FF => uart.read_port(port) as u32,
         0x0402 => 0xE9, // QEMU/OVMF debugcon presence probe!
-        // Windows reads the hardware RTC as local wall-clock time in its default configuration.
-        0x0071 => u32::from(cmos.answer(
-            crate::local_time::unix_now()
-                .map(|unix| RtcUtc::from_local(unix, crate::local_time::zone())),
-        )),
+        0x0071 => u32::from(
+            cmos.answer(crate::local_time::unix_now().map(|unix| RtcUtc::from_local(unix, clock_zone))),
+        ),
         0x0CF8 => pci.read_cf8(),
         0x0CFC..=0x0CFF => pci.read_cfc(port - 0x0CFC, width),
         p if p == VBE_DISPI_DATA_PORT => u32::from(vbe.read_data()),

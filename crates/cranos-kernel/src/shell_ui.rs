@@ -629,6 +629,11 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
                 Command::new(format!("Quit {name}"), act(shared, quit(*id))).tag("menu:quit").into(),
             ]
         }
+        Front::Guest(window, name) => vec![
+            Command::new(format!("Quit {name}"), act(shared, UiAction::QuitProgram(*window)))
+                .tag("menu:quit")
+                .into(),
+        ],
         _ => vec![
             Command::new("Open Files", act(shared, UiAction::WinOpen(AppId::Files))).into(),
             Command::new("Open Terminal", act(shared, UiAction::WinOpen(AppId::Terminal))).into(),

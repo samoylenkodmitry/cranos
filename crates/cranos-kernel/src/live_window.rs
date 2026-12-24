@@ -3406,6 +3406,43 @@ pub fn quit(surface: u64) -> bool {
     end_guest(surface, |_| false)
 }
 
+/// Quits the programs of these windows in order. The other programs of a shared guest go on.
+pub fn quit_programs(hosts: &[HostWindowId]) {
+    let mut programs = Vec::new();
+    for window in V2_HOST_WINDOWS.lock().windows.iter().filter(|w| hosts.contains(&w.host_id)) {
+        let program = (window.binding, window.launch_id);
+        if !programs.contains(&program) {
+            programs.push(program);
+        }
+    }
+    let catalog = catalog();
+    for (id, launch) in programs {
+        if windows().find(id).is_none_or(|w| w.fixed_mode) {
+            // A program of Windows.
+            ask_program_to_close(id, launch);
+        } else if crate::zygote_bridge::programs_of(&catalog, id).iter().any(|other| other.0 != launch) {
+            crate::session_end::quit_one_of(id, launch);
+        } else {
+            quit(id.surface);
+        }
+    }
+}
+
+/// Asks the windows of one program to close. The program can show a question and stay.
+pub fn ask_program_to_close(id: Binding, launch: u32) {
+    let own: Vec<HostWindowId> = V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .filter(|w| w.binding == id && w.launch_id == launch)
+        .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+        .map(|w| w.host_id)
+        .collect();
+    for window in own {
+        request_v2_window_close(window);
+    }
+}
+
 /// `closes`: tries another way than the ordinary end and returns true when it works.
 fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     let target = windows()

@@ -21,7 +21,7 @@ use cranos_runtime::vfs_bridge::parse_host_path;
 use crate::desktop::{self, AppId};
 use crate::system_config::{self, ConfigChange};
 use crate::ui::{UiAction, UiShared};
-use crate::open_wait::{self, Open};
+use crate::open_wait::{self, Image, Open};
 use crate::{live_window, tools};
 
 #[derive(Clone, Debug)]
@@ -334,7 +334,8 @@ fn dispatch(
             let is_dir = res.media == MediaType::Directory;
             let host_grantable = parse_host_path(p).is_ok();
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
-            if open_wait::must_wait(idx, entry, waited)? {
+            let image = open_wait::image(idx, entry, waited);
+            if image == Image::Later {
                 let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
                 let detail = open_wait::hold(entry, open, base)?;
                 let mut s = shared.borrow_mut();
@@ -357,7 +358,7 @@ fn dispatch(
                 format!("opened {grant_path} (zero-copy grant) in running {}", entry.label)
             } else if host_grantable
                 && !live_window::is_app_running(idx)
-                && crate::ext4::container_image_has_vfs_ro(&entry.disk())
+                && (image == Image::Unreadable || crate::ext4::container_image_has_vfs_ro(&entry.disk()))
             {
                 // 2. Cold-launch a VFS-capable container with an initial zero-copy live grant.
                 let temporary = system_config::default_temporary(entry);

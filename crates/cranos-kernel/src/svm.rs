@@ -5692,7 +5692,7 @@ pub async fn run_installed_with_handoff(
         8
     };
     let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
-    let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
+    let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
             let image = file.as_mut().and_then(|file| file.snapshot_image());
@@ -5704,7 +5704,7 @@ pub async fn run_installed_with_handoff(
     };
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
-        Some(crate::guest_volume::ready(home_id).await?.superblock_fingerprint())
+        Some(crate::guest_volume::ready(home_id).await?.read_fingerprint().await.unwrap_or(0))
     } else {
         home_number
     };
@@ -6005,6 +6005,7 @@ pub async fn run_installed_with_handoff(
         && !target.vrbus
     {
         let ctl_list = crate::app_registry::programs_for_image(target.image())
+            .await
             .into_iter()
             .map(|(p, _)| p)
             .collect::<Vec<_>>()

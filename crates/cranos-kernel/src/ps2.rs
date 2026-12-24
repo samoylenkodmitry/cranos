@@ -1,7 +1,7 @@
-use cranos_runtime::keyboard::ps2_usage;
+use cranos_runtime::keyboard::{Ps2Light, ps2_usage};
 
-use crate::input;
-use crate::serial::inb;
+use crate::serial::{inb, outb};
+use crate::{cpu, input};
 
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
@@ -10,6 +10,7 @@ static mut PRESENT: bool = false;
 /// The held modifier keys, as in the first byte of a USB keyboard report.
 static mut MODIFIERS: u8 = 0;
 static mut EXTENDED: bool = false;
+static mut LIGHT: Ps2Light = Ps2Light::new();
 
 pub fn init() {
     let status = unsafe { inb(STATUS_PORT) };
@@ -49,6 +50,15 @@ pub fn poll() {
                 continue;
             }
 
+            if (*(&raw mut LIGHT)).answer(byte) {
+                continue;
+            }
+            // The keyboard had no more room for its codes.
+            if byte == 0x00 || byte == 0xFF {
+                EXTENDED = false;
+                input::keys_lost();
+                continue;
+            }
             if byte == 0xE0 {
                 EXTENDED = true;
                 continue;
@@ -70,6 +80,12 @@ pub fn poll() {
                 Some(usage) => input::push_key(usage, !released),
                 None => {}
             }
+        }
+        // The controller takes a byte when it passed on the last one.
+        if (inb(STATUS_PORT) & 0x02) == 0
+            && let Some(byte) = (*(&raw mut LIGHT)).next(input::caps_lock(), cpu::now_nanos())
+        {
+            outb(DATA_PORT, byte);
         }
     }
 }

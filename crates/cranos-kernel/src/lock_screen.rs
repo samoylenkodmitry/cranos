@@ -23,7 +23,7 @@ use cranpose::prelude::*;
 pub use cranos_runtime::lock::Task;
 
 use crate::cranpose_host::CranposeHost;
-use crate::input::{self, InputEvent, KeyCode};
+use crate::input::{self, InputEvent, KeyCode, KeyedEvent};
 use crate::sync::SpinMutex;
 use crate::ui_kit::counted;
 use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
@@ -126,10 +126,12 @@ pub fn work() -> bool {
     }
     with(|screen| {
         let until = cpu::now_nanos() + WORK_NS;
-        while screen.is_busy() && cpu::now_nanos() < until {
-            screen.work(2_000, cpu::now_nanos(), &mut Files);
+        let mut now = cpu::now_nanos();
+        while screen.has_work(now) && now < until {
+            screen.work(2_000, now, &mut Files);
+            now = cpu::now_nanos();
         }
-        screen.is_busy()
+        screen.has_work(now)
     })
 }
 
@@ -239,17 +241,19 @@ impl Cover {
     }
 
     /// Takes a key. The other events go to the user interface.
-    pub fn takes(&mut self, event: InputEvent) -> bool {
-        let press = match event {
+    pub fn takes(&mut self, keyed: &KeyedEvent) -> bool {
+        let press = match keyed.event {
             InputEvent::KeyDown { key, ctrl, shift, alt } if switches_layout(key, ctrl, shift, alt) => {
-                input::next_layout();
+                if !keyed.repeat {
+                    input::next_layout();
+                }
                 return true;
             }
             InputEvent::KeyDown { ctrl: true, .. } | InputEvent::KeyDown { alt: true, .. } => return true,
             InputEvent::KeyDown { key, .. } => match key {
                 KeyCode::Char(letter) => Press::Char(letter),
                 KeyCode::Backspace => Press::Backspace,
-                KeyCode::Enter => Press::Enter,
+                KeyCode::Enter if !keyed.repeat => Press::Enter,
                 KeyCode::Escape => Press::Escape,
                 _ => return true,
             },
@@ -362,7 +366,7 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
                 TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), || {});
             }
             // The line keeps its place, so nothing moves when a message appears.
-            let message = if view.busy { "Checking…".into() } else { view.message.clone() };
+            let message = if view.busy && view.message.is_empty() { "Checking…".into() } else { view.message.clone() };
             Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
             let (enter, cancel) = (view.field.is_some() && !view.busy && view.letters > 0, view.cancel);
             if view.field.is_some() {

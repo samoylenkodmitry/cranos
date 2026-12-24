@@ -17,9 +17,9 @@ use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::sleeping_linux::ASLEEP;
 use cranos_runtime::snapshot_store_init::{
-    ChunkStep, LINUX_O_TRUNC, RENAME_NOREPLACE, STORE_DIR, STORE_PATH, STORE_REL_PATH,
-    STORE_TMP_PATH, STORE_VOL, StoreInitError, StoreInitPhase, next_chunk_step, plan_store_size,
-    validate_existing_store,
+    CreateActivity, CreatePacer, CreateStep, GuestSample, LINUX_O_TRUNC, RENAME_NOREPLACE,
+    STORE_DIR, STORE_PATH, STORE_REL_PATH, STORE_TMP_PATH, STORE_VOL, StoreInitError,
+    StoreInitPhase, plan_store_size, validate_existing_store,
 };
 use cranos_runtime::storage_service::FileMap;
 use cranos_runtime::vfs_bridge::{
@@ -36,17 +36,64 @@ type Creator = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 static CREATOR: SpinMutex<Option<Creator>> = SpinMutex::new(None);
 static PHASE: SpinMutex<StoreInitPhase> = SpinMutex::new(StoreInitPhase::Idle);
+static ACTIVITY: SpinMutex<CreateActivity> = SpinMutex::new(CreateActivity::IdleOrEnding);
 static ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static ATTEMPTED_GEN: AtomicU64 = AtomicU64::new(0);
 static NOTIFIED: AtomicBool = AtomicBool::new(false);
+static UI_CHANGED: AtomicBool = AtomicBool::new(false);
+static LAST_UI_MIB: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Resets creation state (used after disk reset / probe reset).
 pub(super) fn reset() {
     *CREATOR.lock() = None;
     *PHASE.lock() = StoreInitPhase::Idle;
+    *ACTIVITY.lock() = CreateActivity::IdleOrEnding;
     ATTEMPTED.store(false, Ordering::Release);
     ATTEMPTED_GEN.store(0, Ordering::Release);
     NOTIFIED.store(false, Ordering::Release);
+    UI_CHANGED.store(true, Ordering::Release);
+    LAST_UI_MIB.store(u64::MAX, Ordering::Release);
+}
+
+/// Returns true once whenever visible creation state or progress changed for Diagnostics/Storage.
+pub fn take_ui_changed() -> bool {
+    UI_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+fn set_phase(next: StoreInitPhase) {
+    let should_notify = {
+        let mut cur = PHASE.lock();
+        let notify = match (&*cur, &next) {
+            (
+                StoreInitPhase::Creating { paused: prev_paused, .. },
+                StoreInitPhase::Creating { done_bytes, total_bytes, paused },
+            ) => {
+                let mib = done_bytes >> 20;
+                let prev_mib = LAST_UI_MIB.load(Ordering::Acquire);
+                let step_hit =
+                    prev_mib == u64::MAX || mib.saturating_sub(prev_mib) >= 16 || *done_bytes >= *total_bytes;
+                if step_hit || prev_paused != paused {
+                    LAST_UI_MIB.store(mib, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+            (a, b) => {
+                if let StoreInitPhase::Creating { done_bytes, .. } = b {
+                    LAST_UI_MIB.store(done_bytes >> 20, Ordering::Release);
+                } else {
+                    LAST_UI_MIB.store(u64::MAX, Ordering::Release);
+                }
+                a != b
+            }
+        };
+        *cur = next;
+        notify
+    };
+    if should_notify {
+        UI_CHANGED.store(true, Ordering::Release);
+    }
 }
 
 /// Returns the current lifecycle phase of `/cranos/snapshots.img` initialization.
@@ -68,7 +115,7 @@ pub(super) fn abandon() {
 /// Returns `(done_mib, total_mib)` while creation is actively writing chunks.
 pub(super) fn progress_mib() -> Option<(u64, u64)> {
     match &*PHASE.lock() {
-        StoreInitPhase::Creating { done_bytes, total_bytes } => {
+        StoreInitPhase::Creating { done_bytes, total_bytes, .. } => {
             Some((done_bytes >> 20, total_bytes >> 20))
         }
         _ => None,
@@ -85,7 +132,8 @@ pub(super) fn unavailable_reason() -> Option<String> {
 
 /// Records that an existing `/cranos/snapshots.img` was opened with usable `capacity_bytes`.
 pub(super) fn note_ready(capacity_bytes: u64) {
-    *PHASE.lock() = StoreInitPhase::Ready { capacity_bytes };
+    set_phase(StoreInitPhase::Ready { capacity_bytes });
+    *ACTIVITY.lock() = CreateActivity::IdleOrEnding;
     ATTEMPTED.store(false, Ordering::Release);
     NOTIFIED.store(false, Ordering::Release);
 }
@@ -103,7 +151,8 @@ pub(super) fn note_unavailable(message: String, notify_user: bool) {
         StoreInitPhase::Unavailable { message: prev } => prev != &message,
         _ => true,
     };
-    *PHASE.lock() = StoreInitPhase::Unavailable { message: message.clone() };
+    set_phase(StoreInitPhase::Unavailable { message: message.clone() });
+    *ACTIVITY.lock() = CreateActivity::IdleOrEnding;
     ATTEMPTED.store(true, Ordering::Release);
     if let Some((generation, _)) = crate::storage_bridge::active_service_vol(STORE_VOL) {
         ATTEMPTED_GEN.store(generation, Ordering::Release);
@@ -123,11 +172,14 @@ pub(super) fn unmounted_status_json() -> String {
         StoreInitPhase::Idle => {
             String::from("{\"mounted\":false,\"state\":\"idle\",\"slots\":[]}")
         }
-        StoreInitPhase::Creating { done_bytes, total_bytes } => format!(
-            "{{\"mounted\":false,\"state\":\"creating\",\"done_mib\":{},\"total_mib\":{},\"slots\":[]}}",
-            done_bytes >> 20,
-            total_bytes >> 20,
-        ),
+        StoreInitPhase::Creating { done_bytes, total_bytes, paused } => {
+            let activity = ACTIVITY.lock().as_str();
+            format!(
+                "{{\"mounted\":false,\"state\":\"creating\",\"done_mib\":{},\"total_mib\":{},\"paused\":{paused},\"activity\":\"{activity}\",\"slots\":[]}}",
+                done_bytes >> 20,
+                total_bytes >> 20,
+            )
+        }
         StoreInitPhase::Ready { capacity_bytes } => format!(
             "{{\"mounted\":false,\"state\":\"opening\",\"capacity_mib\":{},\"slots\":[]}}",
             capacity_bytes >> 20,
@@ -431,7 +483,7 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
         }
     }
 
-    *PHASE.lock() = StoreInitPhase::Creating { done_bytes: 0, total_bytes: target_bytes };
+    set_phase(StoreInitPhase::Creating { done_bytes: 0, total_bytes: target_bytes, paused: false });
     crate::kprintln!(
         "[vm-snapshot-store] creating /cranos/snapshots.img ({} MiB, {} MiB free on vol0)...",
         target_bytes >> 20,
@@ -514,15 +566,106 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
     Ok(target_bytes)
 }
 
+#[cfg(not(test))]
+fn guest_samples() -> Vec<GuestSample> {
+    crate::live_window::running()
+        .into_iter()
+        .map(|g| GuestSample { id: (g.id.surface, g.id.instance), open: g.open })
+        .collect()
+}
+
+#[cfg(test)]
+fn guest_samples() -> Vec<GuestSample> {
+    Vec::new()
+}
+
+#[cfg(not(test))]
+fn other_guest_running() -> bool {
+    crate::svm_uefi::is_running() || crate::svm::has_active_vr_guest()
+}
+
+#[cfg(test)]
+fn other_guest_running() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+fn file_transfer_busy() -> bool {
+    crate::file_ops::is_busy()
+}
+
+#[cfg(test)]
+fn file_transfer_busy() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+fn session_is_ending() -> bool {
+    crate::session_end::is_active()
+}
+
+#[cfg(test)]
+fn session_is_ending() -> bool {
+    false
+}
+
+fn sample_activity(pacer: &mut CreatePacer, now_ns: u64) -> CreateActivity {
+    let guests = guest_samples();
+    let activity = pacer.classify(
+        &guests,
+        other_guest_running(),
+        file_transfer_busy(),
+        session_is_ending(),
+        now_ns,
+    );
+    *ACTIVITY.lock() = activity;
+    activity
+}
+
 async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
     let path_bytes = STORE_TMP_PATH.as_bytes();
     let path_len = path_bytes.len() as u32;
     let mut written = 0u64;
     let mut since_sync = 0u64;
+    let initial = guest_samples();
+    let mut pacer = CreatePacer::with_initial_guests(&initial, crate::cpu::now_nanos());
 
     loop {
-        match next_chunk_step(written, target_bytes, since_sync) {
-            ChunkStep::Write { offset, len } => {
+        let now_ns = crate::cpu::now_nanos();
+        let activity = sample_activity(&mut pacer, now_ns);
+        match pacer.next_step(written, target_bytes, since_sync, activity, now_ns) {
+            CreateStep::Pause { wait_ns } => {
+                let deferred = activity == CreateActivity::ProgramStarting;
+                set_phase(StoreInitPhase::Creating {
+                    done_bytes: written,
+                    total_bytes: target_bytes,
+                    paused: deferred,
+                });
+                let resume_at = now_ns.saturating_add(wait_ns);
+                let mut next_sample = now_ns.saturating_add(50_000_000);
+                while crate::cpu::now_nanos() < resume_at {
+                    cranos_runtime::checkpoint().await;
+                    if session_is_ending() {
+                        break;
+                    }
+                    let now = crate::cpu::now_nanos();
+                    if now >= next_sample {
+                        next_sample = now.saturating_add(50_000_000);
+                        let next_activity = sample_activity(&mut pacer, now);
+                        if next_activity == CreateActivity::IdleOrEnding
+                            || (deferred && next_activity == CreateActivity::ProgramRunning)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            CreateStep::Write { offset, len } => {
+                set_phase(StoreInitPhase::Creating {
+                    done_bytes: written,
+                    total_bytes: target_bytes,
+                    paused: false,
+                });
                 let mut payload = vec![0u8; path_bytes.len() + len];
                 payload[..path_bytes.len()].copy_from_slice(path_bytes);
                 let rep = crate::storage_bridge::execute_vfs2_rpc_async(
@@ -545,10 +688,14 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
                 }
                 written = written.saturating_add(rep.arg0);
                 since_sync = since_sync.saturating_add(rep.arg0);
-                *PHASE.lock() =
-                    StoreInitPhase::Creating { done_bytes: written, total_bytes: target_bytes };
+                pacer.note_io_done(crate::cpu::now_nanos());
+                set_phase(StoreInitPhase::Creating {
+                    done_bytes: written,
+                    total_bytes: target_bytes,
+                    paused: false,
+                });
             }
-            ChunkStep::Sync => {
+            CreateStep::Sync => {
                 let rep = crate::storage_bridge::execute_vfs2_rpc_async(
                     STORE_VOL,
                     true,
@@ -565,8 +712,9 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
                     return Err(map_write_status(rep.status));
                 }
                 since_sync = 0;
+                pacer.note_io_done(crate::cpu::now_nanos());
             }
-            ChunkStep::Done => return Ok(()),
+            CreateStep::Done => return Ok(()),
         }
     }
 }

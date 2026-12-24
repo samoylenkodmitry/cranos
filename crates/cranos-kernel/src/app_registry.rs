@@ -31,8 +31,8 @@ use crate::{ext4, live_window, ntfs, system_config, tools, vr_games};
 pub struct Found {
     /// The images that a person copied to the disk.
     images: Vec<ext4::DiscoveredContainerImage>,
-    /// The other images of the catalog by their names. The App Installer has its own folder.
-    installed: Vec<(String, Option<ext4::DiscoveredContainerImage>)>,
+    /// The other images of the catalog. The App Installer has its own folder.
+    installed: Vec<ext4::DiscoveredContainerImage>,
     windows_apps: Vec<AppRecord>,
     /// Images of a managed Windows that CranOS can read.
     windows_images: Vec<String>,
@@ -46,8 +46,6 @@ struct RegistryCache {
     apps: Vec<AppRecord>,
     win11_vm_available: bool,
     program_types: Vec<ProgramTypes>,
-    /// Images of the catalog that the last scan could not read.
-    unread: Vec<String>,
 }
 
 static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
@@ -56,7 +54,6 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
     apps: Vec::new(),
     win11_vm_available: false,
     program_types: Vec::new(),
-    unread: Vec::new(),
 });
 
 fn native_apps() -> Vec<AppRecord> {
@@ -433,7 +430,7 @@ fn is_internal_container_program(prog: &str) -> bool {
 
 impl Found {
     pub fn all_images(&self) -> Vec<ext4::DiscoveredContainerImage> {
-        self.images.iter().chain(self.installed.iter().filter_map(|(_, img)| img.as_ref())).cloned().collect()
+        self.images.iter().chain(&self.installed).cloned().collect()
     }
 }
 
@@ -451,7 +448,7 @@ pub fn find() -> Found {
     let images = ext4::discover_container_images();
     let installed = installed_images(&images)
         .into_iter()
-        .filter_map(|name| ext4::inspect_installed_image(&name).ok().map(|img| (name, img)))
+        .filter_map(|name| ext4::inspect_installed_image(&name).ok()?)
         .collect();
     let mut found = Found {
         images,
@@ -615,10 +612,8 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
     apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
     let win11_vm_available = found.has_firmware && has_any_managed_windows_image(&profiles, readable);
-    program_types.extend(found.installed.iter().filter_map(|(_, img)| img.as_ref()).flat_map(|img| img.program_types.iter().cloned()));
-    let mut unread = installed_images(&found.images);
-    unread.retain(|image| found.installed.iter().all(|(known, _)| known != image));
-    RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types, unread }
+    program_types.extend(found.installed.iter().flat_map(|img| img.program_types.iter().cloned()));
+    RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types }
 }
 
 /// The desktop looks at the disks after its start. A use before the end of this look reads the disks at
@@ -635,22 +630,10 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     (c.profiles.clone(), c.apps.clone(), c.win11_vm_available)
 }
 
-/// Returns what the packages say about the files of the installed programs. The last scan of the
-/// images found it. This reads the disk only for an image that the scan could not read, for example
-/// before the storage service held its volume.
+/// Returns what the packages say about the files of the installed programs. The last look at the
+/// images found it.
 pub fn program_types() -> Vec<ProgramTypes> {
     look_first();
-    // A reader beside the desktop can get wrong errors, so it does not look here.
-    let unread = if crate::read_later::is_reading() { Vec::new() } else { CACHE.lock().unread.clone() };
-    for image in unread {
-        let Ok(found) = ext4::inspect_installed_image(&image) else { continue };
-        let mut cache = CACHE.lock();
-        cache.program_types.extend(found.iter().flat_map(|img| img.program_types.iter().cloned()));
-        cache.unread.retain(|known| *known != image);
-        if let Some(known) = &mut cache.found {
-            known.installed.push((image, found));
-        }
-    }
     CACHE.lock().program_types.clone()
 }
 
@@ -673,7 +656,8 @@ pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
 
 /// Lists sorted real app program names installed inside container image `image` (excluding demos/combos),
 /// used by the in-container app icon bar (`#14`) so users can relaunch closed apps or launch sibling apps.
-pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
+pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
+    let installed = crate::read_later::read_later(|| ext4::inspect_installed_image(image)).await;
     let (profiles, apps, _) = snapshot();
     let mut progs: Vec<String> = Vec::new();
     for app in &apps {
@@ -691,7 +675,7 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
             progs.push(app.command.clone());
         }
     }
-    if let Ok(Some(img)) = ext4::inspect_installed_image(image) {
+    if let Ok(Some(img)) = installed {
         for prog in img.programs {
             if !is_internal_container_program(&prog) && !progs.iter().any(|p| p == &prog) {
                 progs.push(prog);

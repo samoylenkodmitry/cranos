@@ -46,20 +46,26 @@ struct Waiting {
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
 static WAS_READY: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` when an open in this program has to wait, because the desktop cannot read the image
-/// yet. The error tells the person why a wait does not help. `waited` means that the open waited once.
-pub fn must_wait(index: usize, entry: &Entry, waited: bool) -> Result<bool, String> {
+/// What the desktop knows about the image of a program before an open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Image {
+    Readable,
+    /// The storage service can have the image. The open has to wait for it.
+    Later,
+    /// A wait does not help. The start of the program tells the person why. The desktop does not know
+    /// what the image can do, so the open must not use a way for older images.
+    Unreadable,
+}
+
+/// `waited` means that the open waited once.
+pub fn image(index: usize, entry: &Entry, waited: bool) -> Image {
     if live_window::is_in_use(index) || GuestDiskFile::look(&entry.disk()).is_ok() {
-        return Ok(false);
-    }
-    let reason = if storage_bridge::is_service_ready() {
-        "It is damaged or not there."
-    } else if waited {
-        "The storage service did not start."
+        Image::Readable
+    } else if !waited && !storage_bridge::is_service_ready() && GuestDiskFile::needs_service(&entry.disk()) {
+        Image::Later
     } else {
-        return Ok(true);
-    };
-    Err(format!("CranOS cannot read the image of {}. {reason}", entry.label))
+        Image::Unreadable
+    }
 }
 
 /// Starts the storage service and keeps the open until it runs. Returns a text for the person.
@@ -77,14 +83,16 @@ pub fn hold(entry: &Entry, open: Open, what: &str) -> Result<String, String> {
 pub fn poll(shared: &Shared) -> bool {
     let ready = storage_bridge::is_service_ready();
     if !WAS_READY.swap(ready, Ordering::Relaxed) && ready {
-        // The pictures of some programs can be on a volume that only the service reads.
+        // Some images can be on a volume that only the service reads.
+        crate::disk_look::start();
         crate::program_icons::retry();
     }
     if WAITING.lock().is_empty() {
         return false;
     }
     let now = now_nanos();
-    let ended = ready || !crate::tools::is_storage_service_running();
+    // The look tells if a program takes links.
+    let ended = if ready { !crate::disk_look::is_running() } else { !crate::tools::is_storage_service_running() };
     let ready: Vec<Waiting> = WAITING.lock().extract_if(.., |w| ended || now >= w.until_ns).collect();
     let changed = !ready.is_empty();
     for waiting in ready {

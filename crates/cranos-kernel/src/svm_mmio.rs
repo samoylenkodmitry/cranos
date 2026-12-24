@@ -301,18 +301,34 @@ impl GuestDiskFile {
     /// storage service holds the volume. A guest needs [`Self::open`], because the service can take
     /// the volume while the guest runs.
     pub fn look(path: &str) -> Result<Self, alloc::string::String> {
-        let reason = match Self::open(path) {
-            Ok(file) => return Ok(file),
-            Err(reason) => reason,
-        };
+        Self::open(path).or_else(|reason| Self::look_itself(path).ok().map(Self::Ext4).ok_or(reason))
+    }
+
+    /// Returns `true` when only the storage service can tell if this image is there. A disk without a
+    /// known file system holds no image.
+    pub fn needs_service(path: &str) -> bool {
+        Self::look_itself(path).is_err_and(|unread| unread)
+    }
+
+    /// Reads `cranos/images` without the storage service. The error tells if there is a volume that the
+    /// desktop cannot read itself.
+    fn look_itself(path: &str) -> Result<crate::ext4::OpenFile, bool> {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let volumes = crate::storage_bridge::snapshot_status().partitions;
-        volumes
-            .iter()
-            .filter(|p| p.owner == "host_ro" && p.fs == "ext4" && !p.esp)
-            .find_map(|p| crate::ext4::OpenFile::open(&alloc::format!("{}:/cranos/images/{name}", p.vol)).ok())
-            .map(Self::Ext4)
-            .ok_or(reason)
+        let mut unread = false;
+        for p in crate::storage_bridge::snapshot_status().partitions {
+            if p.esp || p.fs == "unknown" {
+                continue;
+            }
+            if p.owner != "host_ro" || p.fs != "ext4" {
+                unread = true;
+                continue;
+            }
+            match crate::ext4::OpenFile::open(&alloc::format!("{}:/cranos/images/{name}", p.vol)) {
+                Ok(file) => return Ok(file),
+                Err(reason) => unread |= !reason.starts_with("path not found"),
+            }
+        }
+        Err(unread)
     }
 
     pub fn size(&self) -> u64 {

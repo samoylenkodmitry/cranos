@@ -549,6 +549,7 @@ jobs:
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
+          python3 scripts/test_dock_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/dock"
       - name: Exercise private files with disposable NVMe storage
         if: matrix.suite == 'storage'
         run: |

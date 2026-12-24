@@ -66,6 +66,7 @@ storage() {
 updates() {
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group updates
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group compatibility
+  boot update_slow_disk "${efi[@]}" --kernel "$kernel"
   boot files "${efi[@]}" --capture "$tmp/files"
   boot files_slow_disk "${efi[@]}"
   boot tools_slow_disk "${efi[@]}"

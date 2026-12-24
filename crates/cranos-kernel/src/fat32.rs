@@ -14,7 +14,7 @@ use crate::nvme::{self, OpenDisk};
 use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_unique_short_name};
 
-#[path = "fat32/snapshot.rs"]
+#[path = "fat32/snapshot.rs"] // The host tests include this file by its path.
 mod snapshot;
 pub(crate) use snapshot::Snapshot;
 
@@ -27,7 +27,14 @@ pub(crate) fn revision() -> u64 {
 const FAT32_EOC: u32 = 0x0FFF_FFF8;
 const FAT32_EOF_WRITE: u32 = 0x0FFF_FFFF;
 const FAT32_MASK: u32 = 0x0FFF_FFFF;
+const DAMAGED: &str = "the folder on the EFI partition has unknown bytes after its end";
 pub(crate) const NOT_FOUND: &str = "path not found on ESP FAT32";
+/// The driver uses at most this number of clusters of one folder.
+const MAX_FOLDER_CLUSTERS: usize = 64;
+/// The first byte of a deleted entry.
+const DELETED: u8 = 0xE5;
+/// The type of an entry with a part of a long name.
+const LONG_NAME: u8 = 0x0F;
 const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
@@ -52,6 +59,19 @@ struct FatDirEntry {
     first_cluster: u32,
     size: u32,
     entry_disk_byte: u64,
+}
+
+/// A free place in a folder for one name.
+struct Place {
+    /// The parts of the long name, then the entry with the short name.
+    entries: Vec<[u8; 32]>,
+    cluster: u32,
+    /// The entries of `cluster` after the change.
+    bytes: Vec<u8>,
+    /// The first free entry. `None`: the folder gets new clusters after `cluster`.
+    start: Option<usize>,
+    /// `bytes` is different from the cluster on the disk.
+    changed: bool,
 }
 
 static mut ESP_VOLUMES: Vec<Fat32Volume> = Vec::new();
@@ -164,7 +184,7 @@ impl Fat32Volume {
     }
 
     fn existing_short_names(&self, dir_cluster: u32) -> Result<Vec<[u8; 11]>, &'static str> {
-        let chain = self.cluster_chain(dir_cluster, 64)?;
+        let chain = self.cluster_chain(dir_cluster, MAX_FOLDER_CLUSTERS)?;
         let mut out = Vec::new();
         let mut cbuf = vec![0u8; self.cluster_bytes];
         for &cl in &chain {
@@ -176,7 +196,7 @@ impl Fat32Volume {
                 if d[0] == 0x00 {
                     return Ok(out);
                 }
-                if d[0] != 0xE5 && d[11] != 0x0F && (d[11] & 0x08) == 0 {
+                if d[0] != DELETED && d[11] != LONG_NAME && (d[11] & 0x08) == 0 {
                     let mut raw = [0u8; 11];
                     raw.copy_from_slice(&d[0..11]);
                     out.push(raw);
@@ -269,7 +289,7 @@ impl Fat32Volume {
     }
 
     fn list_dir_cluster(&self, dir_cluster: u32) -> Result<Vec<FatDirEntry>, &'static str> {
-        let chain = self.cluster_chain(dir_cluster, 64)?;
+        let chain = self.cluster_chain(dir_cluster, MAX_FOLDER_CLUSTERS)?;
         let mut entries = Vec::new();
         let mut lfn_parts: Vec<(u8, String)> = Vec::new();
         let mut cbuf = vec![0u8; self.cluster_bytes];
@@ -296,14 +316,18 @@ impl Fat32Volume {
             if d[0] == 0x00 {
                 return true;
             }
-            if d[0] == 0xE5 {
+            if d[0] == DELETED {
                 lfn_parts.clear();
                 off += 32;
                 continue;
             }
             let attr = d[11];
-            if attr == 0x0F {
+            if attr == LONG_NAME {
                 // VFAT Long File Name entry
+                if d[0] & 0x40 != 0 {
+                    // A name starts here. A power loss can leave parts of another name before it.
+                    lfn_parts.clear();
+                }
                 let seq = d[0] & 0x3F;
                 let mut seg = String::new();
                 let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
@@ -426,77 +450,231 @@ impl Fat32Volume {
         Ok(chain[0])
     }
 
-    fn append_dir_entry(
-        &self,
-        disk: &mut OpenDisk,
-        dir_cluster: u32,
-        name: &str,
-        attr: u8,
-        first_cluster: u32,
-        size: u32,
-    ) -> Result<(), &'static str> {
-        let existing_shorts = self.existing_short_names(dir_cluster)?;
+    /// Looks for enough free entries in one cluster. It changes nothing.
+    fn find_place(&self, folder: u32, name: &str) -> Result<Place, &'static str> {
+        if name.encode_utf16().count() > 255 {
+            return Err("the file name has more than 255 characters");
+        }
+        let existing_shorts = self.existing_short_names(folder)?;
         let short11 = make_unique_short_name(name, &existing_shorts);
         let need_lfn = !is_strict_83(name)
             || existing_shorts.contains(&short11)
             || !format_short_name(&short11).eq_ignore_ascii_case(name);
-        let lfn_entries = if need_lfn {
+        let mut entries = if need_lfn {
             build_lfn_entries(name, &short11)
         } else {
             Vec::new()
         };
-        let total_slots = lfn_entries.len() + 1;
-
         let mut short_ent = [0u8; 32];
         short_ent[0..11].copy_from_slice(&short11);
+        entries.push(short_ent);
+
+        let chain = self.cluster_chain(folder, MAX_FOLDER_CLUSTERS)?;
+        let mut bytes = vec![0u8; self.cluster_bytes];
+        let slots = bytes.len() / 32;
+        let mut changed = false;
+        for (i, &cluster) in chain.iter().enumerate() {
+            nvme::read_bytes(self.disk_idx, self.cluster_disk_byte(cluster)?, &mut bytes)?;
+            // The first zero byte ends the folder. All entries after it are free.
+            let used = used_entries(&bytes);
+            bytes[used * 32..].fill(0);
+            let mut free = 0;
+            for slot in 0..slots {
+                free = if matches!(bytes[slot * 32], 0x00 | DELETED) { free + 1 } else { 0 };
+                if free == entries.len() {
+                    // Without the end mark, readers go on to unknown bytes in the next cluster.
+                    if used < slots && slot + 1 == slots && i + 1 < chain.len() {
+                        return Err(DAMAGED);
+                    }
+                    return Ok(Place { entries, cluster, bytes, start: Some(slot + 1 - free), changed: true });
+                }
+            }
+            changed = used < slots;
+            if changed && i + 1 < chain.len() {
+                return Err(DAMAGED);
+            }
+            // Readers must not stop here after the folder grows.
+            delete_entries(&mut bytes[used * 32..]);
+        }
+        if chain.len() + entries.len().div_ceil(slots) > MAX_FOLDER_CLUSTERS {
+            return Err("the folder on the EFI partition is full");
+        }
+        let cluster = *chain.last().ok_or("FAT32 directory without a cluster")?;
+        Ok(Place { entries, cluster, bytes, start: None, changed })
+    }
+
+    fn add_entry(
+        &self,
+        disk: &mut OpenDisk,
+        place: Place,
+        attr: u8,
+        first_cluster: u32,
+        size: u32,
+    ) -> Result<(), &'static str> {
+        let Place { mut entries, cluster, mut bytes, start, changed } = place;
+        let short_ent = entries.last_mut().ok_or("FAT32 name without an entry")?;
         short_ent[11] = attr;
         short_ent[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
         short_ent[26..28].copy_from_slice(&((first_cluster & 0xFFFF) as u16).to_le_bytes());
         short_ent[28..32].copy_from_slice(&size.to_le_bytes());
+        let mut entries = entries.concat();
+        if let Some(start) = start {
+            bytes[start * 32..][..entries.len()].copy_from_slice(&entries);
+        } else {
+            // The new clusters are complete before the folder gets them.
+            entries.resize(entries.len().next_multiple_of(self.cluster_bytes), 0);
+            let new = self.free_clusters(entries.len() / self.cluster_bytes)?;
+            for (cluster, part) in new.iter().zip(entries.chunks(self.cluster_bytes)) {
+                disk.write(self.cluster_disk_byte(*cluster)?, part)?;
+            }
+            self.set_chain(disk, &new, true)?;
+            self.link(disk, cluster, new[0])?;
+        }
+        if changed {
+            // This write makes the name visible.
+            commit(disk, [self.cluster_disk_byte(cluster)?], &bytes)?;
+        }
+        Ok(())
+    }
 
-        // Find `total_slots` consecutive free slots in the directory cluster chain
-        let chain = self.cluster_chain(dir_cluster, 64)?;
-        let mut cbuf = vec![0u8; self.cluster_bytes];
-        for &cl in &chain {
-            let base = self.cluster_disk_byte(cl)?;
-            nvme::read_bytes(self.disk_idx, base, &mut cbuf)?;
-            let nslots = cbuf.len() / 32;
-            let mut run = 0usize;
-            let mut run_start = 0usize;
-            for s in 0..nslots {
-                let b0 = cbuf[s * 32];
-                if b0 == 0x00 || b0 == 0xE5 {
-                    if run == 0 {
-                        run_start = s;
-                    }
-                    run += 1;
-                    if run >= total_slots {
-                        let write_off = run_start * 32;
-                        for (i, lfn) in lfn_entries.iter().enumerate() {
-                            cbuf[write_off + i * 32..write_off + (i + 1) * 32].copy_from_slice(lfn);
-                        }
-                        let s_off = write_off + lfn_entries.len() * 32;
-                        cbuf[s_off..s_off + 32].copy_from_slice(&short_ent);
-                        return commit(disk, [base], &cbuf);
-                    }
-                } else {
-                    run = 0;
+    /// The entries of a folder before a change. It shows hidden files again.
+    fn open_folder(&self, disk: &mut OpenDisk, folder: u32) -> Result<Vec<FatDirEntry>, &'static str> {
+        self.show_hidden_files(disk, folder)?;
+        self.list_dir_cluster(folder)
+    }
+
+    /// Older versions of CranOS left the end mark in place when a folder grew. Readers stop at this
+    /// mark, so the files in the next clusters are hidden. A folder with other bytes after its end
+    /// mark stays as it is.
+    fn show_hidden_files(&self, disk: &mut OpenDisk, folder: u32) -> Result<(), &'static str> {
+        let chain = self.cluster_chain(folder, MAX_FOLDER_CLUSTERS)?;
+        let mut old = vec![0u8; self.cluster_bytes];
+        for (i, &cluster) in chain.iter().enumerate() {
+            nvme::read_bytes(self.disk_idx, self.cluster_disk_byte(cluster)?, &mut old)?;
+            let end = used_entries(&old) * 32;
+            if end == old.len() {
+                continue;
+            }
+            let chain = &chain[i..];
+            if chain.len() == 1 {
+                return Ok(());
+            }
+            old.resize(chain.len() * self.cluster_bytes, 0);
+            for (cluster, part) in chain.iter().zip(old.chunks_mut(self.cluster_bytes)).skip(1) {
+                nvme::read_bytes(self.disk_idx, self.cluster_disk_byte(*cluster)?, part)?;
+            }
+            let mut new = old.clone();
+            let Some(copies) = self.repair_hidden_entries(folder, &mut new, end)? else {
+                return Ok(());
+            };
+            let parts = new.chunks(self.cluster_bytes).zip(old.chunks(self.cluster_bytes));
+            for (cluster, (new, old)) in chain.iter().zip(parts).skip(1) {
+                if new != old {
+                    disk.write(self.cluster_disk_byte(*cluster)?, new)?;
                 }
             }
+            // The cluster with the end mark is the last one. The files are visible after its write.
+            commit(disk, [self.cluster_disk_byte(cluster)?], &new[..self.cluster_bytes])?;
+            for file in copies {
+                self.free_chain(disk, file.first_cluster, file.size)?;
+            }
+            return Ok(());
         }
+        Ok(())
+    }
 
-        // Extend directory by one fresh zeroed cluster
-        let last = *chain.last().ok_or("FAT32 directory without a cluster")?;
-        let ext_cl = self.free_clusters(1)?[0];
-        cbuf.fill(0);
-        for (i, lfn) in lfn_entries.iter().enumerate() {
-            cbuf[i * 32..(i + 1) * 32].copy_from_slice(lfn);
+    /// Prepares the entries of a folder after its end mark. Returns `None` when some bytes are no
+    /// entries of good files.
+    ///
+    /// Each save of a hidden file failed, and the next save added the same name again. The last copy
+    /// stays. The result has the other copies. Hidden files can also have the same short name.
+    fn repair_hidden_entries(
+        &self,
+        folder: u32,
+        data: &mut [u8],
+        end: usize,
+    ) -> Result<Option<Vec<FatDirEntry>>, &'static str> {
+        let last = data.chunks(32).rposition(|entry| !matches!(entry[0], 0x00 | DELETED));
+        let Some(last) = last.filter(|last| last * 32 >= self.cluster_bytes) else {
+            return Ok(None);
+        };
+        let data = &mut data[end..(last + 1) * 32];
+        for entry in data.chunks_mut(32).filter(|entry| entry[0] == 0) {
+            entry[0] = DELETED;
         }
-        let s_off = lfn_entries.len() * 32;
-        cbuf[s_off..s_off + 32].copy_from_slice(&short_ent);
-        disk.write(self.cluster_disk_byte(ext_cl)?, &cbuf)?;
-        self.set_chain(disk, &[ext_cl], true)?;
-        self.link(disk, last, ext_cl)
+        let mut files = Vec::new();
+        Self::decode_directory(0, data, &mut files, &mut Vec::new());
+        if files.is_empty() || !data.chunks(32).all(is_entry) {
+            return Ok(None);
+        }
+        let visible = self.list_dir_cluster(folder)?;
+        let mut shorts = self.existing_short_names(folder)?;
+        // An empty file has no cluster.
+        let mut clusters: Vec<_> = visible.iter().map(|file| file.first_cluster).filter(|at| *at != 0).collect();
+        let mut copies = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            let same = |other: &FatDirEntry| other.name.eq_ignore_ascii_case(&file.name);
+            // Nothing shows which one is newer when a visible file has the same name.
+            if visible.iter().any(same) || !self.has_whole_chain(file) || clusters.contains(&file.first_cluster) {
+                return Ok(None);
+            }
+            if file.first_cluster != 0 {
+                clusters.push(file.first_cluster);
+            }
+            let at = file.entry_disk_byte as usize;
+            let parts = data[..at].rchunks(32).take_while(|entry| entry[0] != DELETED && entry[11] == LONG_NAME);
+            let start = at - parts.count() * 32;
+            if files[i + 1..].iter().any(same) {
+                if !file.is_dir {
+                    copies.push(file.clone());
+                } else if self.has_files(file.first_cluster, 8)? {
+                    return Ok(None);
+                }
+                delete_entries(&mut data[start..at + 32]);
+                continue;
+            }
+            let mut short11 = [0u8; 11];
+            short11.copy_from_slice(&data[at..at + 11]);
+            if shorts.contains(&short11) {
+                if start == at {
+                    return Ok(None);
+                }
+                short11 = make_unique_short_name(&file.name, &shorts);
+                data[at..at + 11].copy_from_slice(&short11);
+                for part in data[start..at].chunks_mut(32) {
+                    part[13] = lfn_checksum(&short11);
+                }
+            }
+            shorts.push(short11);
+        }
+        Ok(Some(copies))
+    }
+
+    /// Looks for files in a folder and in the folders below it.
+    fn has_files(&self, folder: u32, levels: usize) -> Result<bool, &'static str> {
+        for entry in self.list_dir_cluster(folder)? {
+            if !entry.is_dir || levels == 0 || self.has_files(entry.first_cluster, levels - 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The clusters of the file are in use, and their number fits to its size.
+    fn has_whole_chain(&self, file: &FatDirEntry) -> bool {
+        let len = (file.size as usize).div_ceil(self.cluster_bytes);
+        let limit = if file.is_dir { MAX_FOLDER_CLUSTERS } else { len + 1 };
+        let Ok(chain) = self.cluster_chain(file.first_cluster, limit) else { return false };
+        let mut next = [0u8; 4];
+        let ends = match chain.last() {
+            Some(last) => {
+                let at = self.fat_byte_start + *last as u64 * 4;
+                nvme::read_bytes(self.disk_idx, at, &mut next).is_ok()
+                    && u32::from_le_bytes(next) & FAT32_MASK >= FAT32_EOC
+            }
+            None => file.first_cluster == 0,
+        };
+        ends && if file.is_dir { file.size == 0 && !chain.is_empty() } else { chain.len() == len }
     }
 
     fn ensure_subdir(
@@ -505,11 +683,13 @@ impl Fat32Volume {
         parent_cluster: u32,
         dir_name: &str,
     ) -> Result<u32, &'static str> {
-        let entries = self.list_dir_cluster(parent_cluster)?;
-        if let Some(existing) = entries
-            .into_iter()
-            .find(|e| e.name.eq_ignore_ascii_case(dir_name))
-        {
+        let find = |entries: Vec<FatDirEntry>| entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(dir_name));
+        // A save goes through this folder. Change it only when the name is not there.
+        let mut existing = find(self.list_dir_cluster(parent_cluster)?);
+        if existing.is_none() {
+            existing = find(self.open_folder(disk, parent_cluster)?);
+        }
+        if let Some(existing) = existing {
             if !existing.is_dir {
                 return Err("path component is not a directory");
             }
@@ -519,6 +699,7 @@ impl Fat32Volume {
                 self.root_cluster
             });
         }
+        let place = self.find_place(parent_cluster, dir_name)?;
         let new_cl = self.free_clusters(1)?[0];
         let mut cbuf = vec![0u8; self.cluster_bytes];
         // "." entry pointing to self
@@ -538,7 +719,7 @@ impl Fat32Volume {
         cbuf[58..60].copy_from_slice(&((dotdot_cl & 0xFFFF) as u16).to_le_bytes());
         disk.write(self.cluster_disk_byte(new_cl)?, &cbuf)?;
         self.set_chain(disk, &[new_cl], true)?;
-        self.append_dir_entry(disk, parent_cluster, dir_name, 0x10, new_cl, 0)?;
+        self.add_entry(disk, place, 0x10, new_cl, 0)?;
         Ok(new_cl)
     }
 
@@ -551,7 +732,7 @@ impl Fat32Volume {
         file_name: &str,
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let entries = self.list_dir_cluster(dir_cluster)?;
+        let entries = self.open_folder(disk, dir_cluster)?;
         if let Some(existing) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(file_name)) {
             if existing.is_dir {
                 return Err("target path is a directory");
@@ -572,8 +753,9 @@ impl Fat32Volume {
             return Ok(());
         }
 
+        let place = self.find_place(dir_cluster, file_name)?;
         let new_first = self.write_chain_data(disk, data)?;
-        self.append_dir_entry(disk, dir_cluster, file_name, 0x20, new_first, data.len() as u32)
+        self.add_entry(disk, place, 0x20, new_first, data.len() as u32)
     }
 }
 
@@ -591,6 +773,31 @@ fn commit(
         disk.write(place, bytes)?;
     }
     disk.flush()
+}
+
+/// The number of entries before the end mark of a folder.
+fn used_entries(cluster: &[u8]) -> usize {
+    cluster.chunks(32).position(|entry| entry[0] == 0).unwrap_or(cluster.len() / 32)
+}
+
+fn delete_entries(entries: &mut [u8]) {
+    for entry in entries.chunks_mut(32) {
+        entry[0] = DELETED;
+    }
+}
+
+/// These 32 bytes can be an entry of a file, of a folder or of a long name, or a deleted entry.
+fn is_entry(entry: &[u8]) -> bool {
+    if entry[0] == DELETED {
+        return true;
+    }
+    if entry[11] == LONG_NAME {
+        return (1..=20).contains(&(entry[0] & 0x3F)) && entry[12] == 0 && entry[26..28] == [0, 0];
+    }
+    // The volume label and unknown bits have no place here.
+    entry[11] & 0xC8 == 0
+        && entry[0] != b' '
+        && entry[..11].iter().all(|byte| *byte >= b' ' && !b"\"*+,./:;<=>?[\\]|".contains(byte))
 }
 
 fn format_short_name(raw: &[u8]) -> String {
@@ -934,7 +1141,7 @@ pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<
     // Automatic `.BAK` backup whenever overwriting an existing file
     let mut backup_note = String::new();
     let existing = vol
-        .list_dir_cluster(parent_cluster)?
+        .open_folder(&mut disk, parent_cluster)?
         .into_iter()
         .find(|e| e.name.eq_ignore_ascii_case(file_name));
     if let Some(ex) = existing {

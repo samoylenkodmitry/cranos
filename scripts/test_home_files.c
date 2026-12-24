@@ -4,6 +4,7 @@
 //
 // The program prints one line for each check and exits with 3. CranOS then logs the lines.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -116,6 +117,42 @@ static void mapped_growth(void) {
     same(file, new_text);
 }
 
+// The file service sleeps before each request, and Linux counts these sleeps.
+static long service_sleeps(void) {
+    long sum = 0;
+    DIR *processes = opendir("/proc");
+    for (struct dirent *entry; processes && (entry = readdir(processes));) {
+        char path[300], line[128] = "";
+        long count;
+        snprintf(path, sizeof(path), "/proc/%s/status", entry->d_name);
+        FILE *status = *entry->d_name >= '0' && *entry->d_name <= '9' ? fopen(path, "r") : NULL;
+        int service = status && fgets(line, sizeof(line), status) && !strcmp(line, "Name:\tvfs_ro\n");
+        while (service && fgets(line, sizeof(line), status))
+            if (sscanf(line, "voluntary_ctxt_switches: %ld", &count) == 1)
+                sum += count;
+        if (status)
+            fclose(status);
+    }
+    if (processes)
+        closedir(processes);
+    return sum;
+}
+
+// One write of the program must not become one request for each page of 4 KiB.
+static void large_write(void) {
+    enum { MIB = 1 << 20 };
+    unsigned char *text = malloc(MIB);
+    int file = open("large", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    need(file >= 0 && text, "create");
+    memset(text, 7, MIB);
+    long before = service_sleeps();
+    need(before > 0, "file service");
+    need(write(file, text, MIB) == MIB, "write");
+    long requests = service_sleeps() - before;
+    fprintf(stderr, "%ld requests for 1 MiB; ", requests);
+    need(requests < MIB / 4096 / 4, "size of a request");
+}
+
 int main(void) {
     static const struct {
         const char *name;
@@ -124,6 +161,7 @@ int main(void) {
         {"plain", plain}, {"renamed", renamed}, {"replaced-name", replaced_name},
         {"replaced-open", replaced}, {"deleted-read", deleted_read}, {"deleted-write", deleted_write},
         {"deleted-map", deleted_map}, {"mapped-write", mapped_write}, {"mapped-growth", mapped_growth},
+        {"large-write", large_write},
     };
     for (size_t i = 0; i < SIZE; i++)
         old_text[i] = (unsigned char)(i * 7 + i / 4096), new_text[i] = (unsigned char)(i * 11 + i / 4096 + 1);

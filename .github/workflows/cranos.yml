@@ -321,6 +321,8 @@ jobs:
               export CARGO_PROFILE_TEST_OPT_LEVEL=0
             fi
           fi
+          # A test of FAT32 folders uses fsck.fat.
+          command -v fsck.fat || bash .github/scripts/install-ubuntu.sh dosfstools
           cargo +nightly test --locked "${args[@]}"
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
@@ -547,6 +549,7 @@ jobs:
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
+          python3 scripts/test_dock_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/dock"
       - name: Exercise private files with disposable NVMe storage
         if: matrix.suite == 'storage'
         run: |

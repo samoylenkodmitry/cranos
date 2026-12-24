@@ -113,9 +113,8 @@ def boot(tmp, efi, capture, with_stops):
         desktop.post("/desktop", {"action": "system_tab", "tab": "triage"})
         desktop.press(tag="diagnostics:details")
         end = time.monotonic() + 15
-        while not (rows := [c["label"] for c in desktop.controls() if "Processor clock" in c["label"]]):
+        while not (rows := [text for text in desktop.read_settings() if "Processor clock" in text]):
             assert time.monotonic() < end, desktop.controls()
-            time.sleep(0.2)
         print(rows[0])
         assert "from the ACPI timer. At the start" in rows[0], rows
         desktop.screen("diagnostics")

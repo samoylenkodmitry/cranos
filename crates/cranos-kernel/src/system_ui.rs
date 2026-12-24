@@ -200,8 +200,13 @@ impl Rows {
         });
     }
 
+    /// The value stands at the end of the row. A long one stands below the title, so that it leaves
+    /// room for the title.
     fn value(&self, title: impl Into<String>, value: impl Into<String>) {
-        let value = value.into();
+        let (title, value) = (title.into(), value.into());
+        if title.chars().count() + value.chars().count() > if is_narrow() { 34 } else { 60 } {
+            return self.row(title, value, || {});
+        }
         self.row(title, "", move || {
             Text(value.clone(), Modifier::empty(), text(palette().label_secondary, size::BODY));
         });
@@ -215,6 +220,11 @@ impl Rows {
             text(palette().label_secondary, size::CAPTION),
         );
     }
+}
+
+/// A window of the settings has only 300 points for its page on such a screen.
+fn is_narrow() -> bool {
+    crate::fb::screen_dims().0 < 1000
 }
 
 fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiAction) {
@@ -821,7 +831,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             if running {
                 button(&sh, "storage:stop", "Eject All", ButtonKind::Normal, UiAction::StopStorageService);
             } else {
-                button(&sh, "storage:start", "Start", ButtonKind::Primary, UiAction::StartStorageService);
+                button(&sh, "storage:start", "Open", ButtonKind::Primary, UiAction::StartStorageService);
             }
         });
         if let (Some(free), Some(total)) = (st.esp_free_mib, st.esp_total_mib) {
@@ -925,7 +935,8 @@ fn place_name(path: &str) -> String {
     let (vol, folder) = path.split_once('/').unwrap_or((path, ""));
     let vol = numbered_name(vol.trim_end_matches(':'), &crate::storage_bridge::snapshot_status().partitions);
     match folder.rsplit('/').next() {
-        Some(name) if !name.is_empty() => format!("{name} on {vol}"),
+        // The folder of CranOS is no place that a person knows.
+        Some(name) if !name.is_empty() && !folder.eq_ignore_ascii_case("cranos") => format!("{name} on {vol}"),
         _ => vol,
     }
 }
@@ -1029,7 +1040,7 @@ fn image_rows(store: &Rc<StorageSnapshot>, shared: &Shared) {
         let rows = Rows::default();
         if st.discovered_images.is_empty() {
             let sh = Rc::clone(&sh);
-            rows.row("No image was found", "The App Installer makes an image for a new app.", move || {
+            rows.row("No image was found", "App Installer makes one for each new program.", move || {
                 button(&sh, "storage:installer", "Open App Installer", ButtonKind::Normal, UiAction::OpenAppInstaller);
             });
         }
@@ -1531,7 +1542,8 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             hint("Examples");
-            for name in ["keepassxc", "firefox", "vlc", "gimp", "obsidian"] {
+            let names = ["keepassxc", "firefox", "vlc", "gimp", "obsidian"];
+            for name in names.into_iter().take(if is_narrow() { 3 } else { 5 }) {
                 let search = edit(&sh, move |s| {
                     s.installer_query = name.into();
                     s.actions.push(UiAction::InstallerSearch);

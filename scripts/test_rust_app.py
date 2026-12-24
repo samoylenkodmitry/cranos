@@ -77,6 +77,20 @@ class Desktop:
         self.click(point)
         return point
 
+    def read_settings(self):
+        """Every text of a page of System Settings. The list of the controls has only those on the screen."""
+        row = self.control(tag="settings:general")
+        at = dict(type="mouse", action="wheel", x=round(row["x"] + row["w"] + 100), y=round(row["y"] + 200))
+        seen, before = [], None
+        for delta in (-3, 12):
+            while before != (now := [c["label"] for c in self.controls(owner="desktop:system")]):
+                before = now
+                seen += [text for text in now if text not in seen]
+                self.post("/input", dict(at, delta=delta))
+                time.sleep(0.3)
+            before = None
+        return seen
+
     def view(self, surface):
         """Return the screen rectangle of the content of a native app window."""
         found = self.controls(tag="app:view", owner=f"app:{surface}")

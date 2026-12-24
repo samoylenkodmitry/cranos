@@ -991,6 +991,10 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/EFI/cranos/TOKEN.BAK",
         "/EFI/cranos/sub/../token",
         "/vfat1/EFI/cranos/token",
+        "/esp/EFI/cranos/LOCK.KEY",
+        "/EFI/cranos/lock.bak",
+        "/esp0/EFI/cranos/LOCKTRY.DAT",
+        "/esp/EFI/cranos/locktry.bak.",
     ] {
         assert!(
             is_restricted_secret_path(blocked_all),
@@ -1008,6 +1012,8 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "esp0:/EFI/cranos/WIFI.TXT",
         "/esp/EFI/cranos/sub/../WIFI.TXT",
         "/esp/EFI/./cranos//WIFI.TXT/",
+        "/esp/EFI/cranos/lock.txt",
+        "/esp/EFI/cranos/LOCKTRY",
     ] {
         assert!(
             !is_restricted_secret_path(blocked_write_only),
@@ -1031,6 +1037,8 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/esp/cranos/token",
         "/esp/EFI/cranos/sub/token",
         "/esp/EFI/cranos/tokens",
+        "/vol0/home/s/project/lock.key",
+        "/esp/docs/LOCK.TXT",
     ] {
         assert!(
             !is_restricted_secret_path(allowed),

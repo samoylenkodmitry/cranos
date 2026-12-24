@@ -1095,6 +1095,13 @@ pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_FB_PTR.store(fb as *mut Framebuffer, Ordering::Release);
 }
 
+/// The display is black because nobody uses the computer. It shows no pointer then.
+static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::Release);
+}
+
 pub fn sync_live_cursor(cx: u32, cy: u32) {
     LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
     LIVE_CURSOR_Y.store(cy, Ordering::Relaxed);
@@ -2123,6 +2130,10 @@ impl Framebuffer {
     fn draw_cursor_inner(&mut self, x: u32, y: u32, use_shadow: bool) {
         let clamped_x = x.min(self.width.saturating_sub(1));
         let clamped_y = y.min(self.height.saturating_sub(1));
+        if DARK.load(Ordering::Acquire) {
+            self.hide_cursor();
+            return;
+        }
         if !bar1_writes_allowed() {
             let moved = self.cursor_x != clamped_x || self.cursor_y != clamped_y;
             self.cursor_x = clamped_x;

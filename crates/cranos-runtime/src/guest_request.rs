@@ -30,9 +30,21 @@ pub const MAX_FRAME_BYTES: usize = 48 * 1024;
 pub const MAX_LINK_BYTES: usize = 2048;
 
 pub const KIND_LINK: u16 = 1;
+/// A message for the person. See `notices.rs`. The same number replaces an earlier message.
+pub const KIND_NOTICE: u16 = 2;
+/// The program takes the message with this number back.
+pub const KIND_NOTICE_BACK: u16 = 3;
+/// Asks if this desktop shows messages. It has no fields.
+pub const KIND_NOTICE_ASK: u16 = 4;
 
 /// The address of a link.
 pub const FIELD_ADDRESS: u16 = 1;
+/// The number of the program in a guest with several programs, u32. The guest only claims it.
+pub const FIELD_LAUNCH: u16 = 2;
+pub const FIELD_TITLE: u16 = 3;
+pub const FIELD_TEXT: u16 = 4;
+/// Width u16, height u16, then RGBA bytes.
+pub const FIELD_PICTURE: u16 = 5;
 
 /// The answers to a frame. An old desktop gives `ANSWER_UNKNOWN` to every frame.
 pub const ANSWER_TAKEN: u64 = 1;
@@ -103,9 +115,12 @@ impl Frame {
         Ok(out)
     }
 
+    pub fn bytes(&self, tag: u16) -> Option<&[u8]> {
+        self.fields.iter().find(|(t, _)| *t == tag).map(|(_, bytes)| bytes.as_slice())
+    }
+
     pub fn text(&self, tag: u16) -> Option<&str> {
-        let (_, bytes) = self.fields.iter().find(|(t, _)| *t == tag)?;
-        core::str::from_utf8(bytes).ok()
+        core::str::from_utf8(self.bytes(tag)?).ok()
     }
 }
 

@@ -95,8 +95,13 @@ def open_program(d, entry, saved, folder):
     return surface
 
 
-def close(d, surface, idle):
+def close(d, surface, idle, force=False):
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+    if force:
+        # The program answers no request to close, so the person ends it in the middle of its work.
+        button = wait("Force Quit", 40, lambda: next(
+            (c for c in d.controls(clickable=True) if c["label"] == "Force Quit"), None))
+        d.click(d.center(button))
     wait_app_released(d, idle)
 
 
@@ -134,12 +139,15 @@ def exercise(d, cycles, few_cores):
     idle = live_bytes(d)
     surface = open_program(d, 0, True, KEPT)
     answers(d, few_cores)
-    for cycle in range(cycles):
+    cycle = 0
+    # At least one close must come during the wait of a request. This is a matter of chance.
+    while cycle < cycles or not (few_cores or counts(d)["stopped"] or cycle >= 40):
         close(d, surface, idle)
         rounds(d, KEPT)
         surface = open_program(d, 0, True, KEPT)
-        assert starts(d, KEPT) == 1, f"the program started again after close {cycle + 1}"
-    print(f"  {cycles} closes with kept memory: the files are whole and the program goes on", flush=True)
+        cycle += 1
+        assert starts(d, KEPT) == 1, f"the program started again after close {cycle}"
+    print(f"  {cycle} closes with kept memory: the files are whole and the program goes on", flush=True)
     for cycle in range(cycles):
         restart_service(d, cycle % 2)
         go_on(d, KEPT, 60)
@@ -149,7 +157,7 @@ def exercise(d, cycles, few_cores):
     for cycle in range(cycles):
         surface = open_program(d, 1, False, PLAIN)
         assert starts(d, PLAIN) == cycle + 1, "a temporary program has kept memory"
-        close(d, surface, idle)
+        close(d, surface, idle, force=True)
         rounds(d, PLAIN)
     print(f"  {cycles} closes without kept memory: the files are whole", flush=True)
     ends = counts(d)

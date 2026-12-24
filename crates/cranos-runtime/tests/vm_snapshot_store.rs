@@ -734,7 +734,9 @@ fn a_restart_sees_each_copy_until_it_is_on_the_disk() {
     assert_eq!(last, 0);
     start("one", 4);
     start("two", 5);
-    save::finish();
+    while save::holds_eject(true) {
+        pass();
+    }
     assert!(names().is_empty());
     power_cut(|_, _| false);
     assert_eq!((load("one"), load("two")), (Some(4), Some(5)));
@@ -1013,20 +1015,6 @@ fn a_copy_never_takes_the_place_of_a_starting_program() {
 }
 
 #[test]
-fn a_restart_does_not_wait_for_a_starting_program() {
-    let _lock = boot();
-    save_large("one", 1, 6).unwrap();
-    start_large("two", 2, 6);
-    let mut start = begin_start("one");
-    assert!(start.pass().is_none());
-    save::finish();
-    assert!(save::busy().is_empty());
-    // The program did not run, so its copy is still there.
-    drop(start);
-    assert_eq!((load("one"), load("two")), (Some(1), Some(2)));
-}
-
-#[test]
 fn a_start_goes_on_after_a_reset_of_the_disk() {
     let _lock = boot();
     save_large("one", 1, 6).unwrap();
@@ -1043,11 +1031,11 @@ fn a_start_goes_on_after_a_reset_of_the_disk() {
 }
 
 #[test]
-fn a_restart_does_not_wait_for_the_storage_service() {
+fn a_restart_waits_only_for_a_storage_service_that_runs() {
     let _lock = boot();
     start("one", 1);
+    assert!(save::holds_eject(false));
     disk().service_thinks = true;
-    let before = disk().now;
-    save::finish();
-    assert!(disk().now - before < 1_000_000_000);
+    assert!(pass());
+    assert!(save::holds_eject(true) && !save::holds_eject(false));
 }

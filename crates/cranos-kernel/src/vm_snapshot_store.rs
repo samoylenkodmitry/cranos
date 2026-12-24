@@ -684,6 +684,11 @@ pub fn clear_slots() -> usize {
     removed
 }
 
+/// Returns whether a copy of a program can go to the disk now.
+pub fn is_open() -> bool {
+    ensure_store_open(&mut STORE.lock()).is_some()
+}
+
 /// Returns whether `app_key` has a persisted slot in `vol0:/cranos/snapshots.img`.
 pub fn has_slot(app_key: &str) -> bool {
     home_seq(app_key).is_some()

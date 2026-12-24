@@ -62,15 +62,11 @@ struct Job {
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
 
-/// A drive without an answer does not hold a restart longer.
-const RESTART_WAIT_NS: u64 = 60_000_000_000;
 
 /// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
 /// The jobs of these copies failed. The disk can still have an older copy of the same program.
 static FAILED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
-/// [`finish`] runs, so nothing else moves on.
-static RESTARTS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 
@@ -141,17 +137,10 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
-/// Completes all jobs before a restart. The computer restarts also when the drive does not answer.
-pub fn finish() {
-    RESTARTS.store(true, Ordering::Release);
-    let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
-    // The storage service stands still now, so a store that waits for it does not open.
-    while step() && now_nanos() < limit && !STORE_COMES.load(Ordering::Acquire) {
-        // The main loop stands still too, and it is the one that takes the answers of the drive.
-        let _ = nvme::background::poll();
-        core::hint::spin_loop();
-    }
-    RESTARTS.store(false, Ordering::Release);
+/// Returns true while a copy can still reach the disk. The last eject before a restart waits for it.
+/// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
+pub fn holds_eject(service_runs: bool) -> bool {
+    !JOBS.lock().is_empty() && (service_runs || !STORE_COMES.load(Ordering::Acquire))
 }
 
 /// Ends all jobs. These programs start fresh after a restart.
@@ -185,8 +174,8 @@ async fn write(copy: Copy) -> Result<(), String> {
 
     let mut out = Output::open().await?;
     // The new copy can need the place of another one. A program that starts now may still read it.
-    // Such a start does not go on during a restart.
-    while super::LOADS.load(Ordering::Acquire) > 0 && !RESTARTS.load(Ordering::Acquire) {
+    // Such a start ends before the last eject.
+    while super::LOADS.load(Ordering::Acquire) > 0 {
         checkpoint().await;
     }
     let place =

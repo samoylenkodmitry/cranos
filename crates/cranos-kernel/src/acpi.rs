@@ -3,7 +3,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use cranos_runtime::acpi_sleep::{
+    ACPI_MODE, PowerPorts, SleepType, WAKE_STATUS, find_s5, power_ports, sleep_writes,
+};
+
 use crate::kprintln;
+use crate::pci::{inw, outw};
 use crate::serial::outb;
 
 static RSDP_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -205,6 +210,58 @@ pub fn try_fadt_reset() -> bool {
         }
     }
     true
+}
+
+/// What the firmware tells about power off.
+#[derive(Clone, Copy)]
+pub struct PowerOff {
+    ports: PowerPorts,
+    sleep: SleepType,
+}
+
+/// Returns `None` when CranOS cannot turn this computer off.
+pub fn power_off_plan() -> Option<PowerOff> {
+    let ports = power_ports(&find_table_bytes(b"FACP")?)?;
+    let mut tables: Vec<Vec<u8>> = find_table_bytes(b"DSDT").into_iter().collect();
+    tables.extend((0..64).map_while(|i| find_table_bytes_nth(b"SSDT", i)));
+    match find_s5(tables.iter().map(Vec::as_slice)) {
+        Ok(sleep) => Some(PowerOff { ports, sleep }),
+        Err(why) => {
+            kprintln!("[acpi] no power off: {why:?}");
+            None
+        }
+    }
+}
+
+/// Turns the computer off. Returns when the computer does not react. No device may work any more.
+pub fn power_off(plan: PowerOff) {
+    let PowerOff { ports, sleep } = plan;
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+        if inw(ports.control_a) & ACPI_MODE == 0
+            && let Some((port, value)) = ports.enable
+        {
+            outb(port, value);
+            for _ in 0..3000 {
+                if inw(ports.control_a) & ACPI_MODE != 0 {
+                    break;
+                }
+                crate::cpu::busy_wait_us(1000);
+            }
+        }
+        for status in [ports.status_a, ports.status_b].into_iter().flatten() {
+            outw(status, WAKE_STATUS);
+        }
+        let blocks = [(Some(ports.control_a), sleep.a), (ports.control_b, sleep.b)];
+        for step in 0..2 {
+            for (port, kind) in blocks {
+                if let Some(port) = port {
+                    outw(port, sleep_writes(inw(port), kind)[step]);
+                }
+            }
+        }
+    }
+    crate::cpu::busy_wait_us(3_000_000);
 }
 
 /// Returns the PCIe ECAM (MMCONFIG) base address for segment 0 (bus 0..N) from ACPI `MCFG`, if present.

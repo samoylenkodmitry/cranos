@@ -170,6 +170,7 @@ pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
 
 /// Handles `HC_ZYGOTE_RECV`: pops and encodes the next queued host command for `binding`.
 pub(crate) fn handle_recv(binding: Binding, max_cap: usize) -> Option<Vec<u8>> {
+    crate::live_window::note_alive(binding);
     let mut guard = GROUPS.lock();
     let slot = guard.iter_mut().find(|g| g.binding == binding)?;
     let cmd = slot.table.pop_command()?;
@@ -329,6 +330,7 @@ pub fn enqueue_spawn_entry_on_binding(
     entry: &Entry,
     open_file: Option<&str>,
 ) -> Result<(Binding, u32), String> {
+    crate::session_end::may_start()?;
     let mut flags = 0u32;
     if entry.render == Some(Backend::Venus) {
         flags |= SPAWN_FLAG_WAYLAND | SPAWN_FLAG_VENUS;
@@ -440,6 +442,7 @@ pub fn enqueue_spawn_raw_with_wine(
     wine_workdir: &str,
     wine_args: &str,
 ) -> Result<(Binding, u32), String> {
+    crate::session_end::may_start()?;
     let mut guard = GROUPS.lock();
     let slot = by_name(&mut guard, group)?;
     if !slot.table.ready {
@@ -528,6 +531,16 @@ pub fn request_shutdown(binding: Binding) -> bool {
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }
+    true
+}
+
+/// The second order to a group that ends already. It ends its programs at once and writes its files.
+pub fn end_programs(binding: Binding) -> bool {
+    let mut groups = GROUPS.lock();
+    let Some(slot) = groups.iter_mut().find(|g| g.binding == binding && g.table.is_closing()) else {
+        return false;
+    };
+    slot.table.enqueue_shutdown();
     true
 }
 

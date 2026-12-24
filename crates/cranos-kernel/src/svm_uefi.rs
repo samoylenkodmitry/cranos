@@ -83,7 +83,6 @@ use crate::sync::SpinMutex;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem};
 
-#[path = "svm_uefi/stored.rs"]
 pub mod stored;
 
 const MAX_OVMF_BYTES: usize = 8 << 20;

@@ -177,8 +177,24 @@ static void follow_look(char *shown) {
  * asks for the look of the desktop in the same wake. */
 static void follow_clock(void) {
     char shown = 0;
+    int asked[2];
+    int waits = pipe2(asked, O_CLOEXEC) == 0;
+    pid_t child = fork();
+    if (child != 0) {
+        /* The programs start after the first answer. Outside of CranOS the call ends the child, and the pipe
+         * closes too. */
+        if (waits) {
+            close(asked[1]);
+            while (child > 0 && read(asked[0], &shown, 1) < 0 && errno == EINTR) {}
+            close(asked[0]);
+        }
+        return;
+    }
     follow_look(&shown);
-    if (fork() != 0) return;
+    if (waits) {
+        close(asked[0]);
+        close(asked[1]);
+    }
     setsid();
     prctl(PR_SET_NAME, "cranos-clock");
     for (int fd = 0; fd < 3; fd++) close(fd);

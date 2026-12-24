@@ -472,16 +472,24 @@ impl ClockStyle {
 }
 
 /// Settings of the clock.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeConfig {
     /// Zone that the user chose. Without a choice the system uses what it finds on the disks.
     pub zone: Option<Zone>,
     pub clock: ClockStyle,
+    /// CranOS asks time servers.
+    pub network: bool,
+}
+
+impl Default for TimeConfig {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TimeConfig {
     pub const fn new() -> Self {
-        Self { zone: None, clock: ClockStyle::Hours24 }
+        Self { zone: None, clock: ClockStyle::Hours24, network: true }
     }
 }
 

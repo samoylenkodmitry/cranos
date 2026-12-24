@@ -3,7 +3,7 @@ extern crate alloc;
 
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::session_end::Disks;
-use cranos_runtime::storage_rpc::{EJECT_STILL_SAVES, RpcTicket, StorageRpcBroker, VfsMessage};
+use cranos_runtime::storage_rpc::{EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, PartitionOwner, StorageLeaseTable};
 use cranos_runtime::vfs_bridge::{OP_READ, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
 use std::convert::Infallible;
@@ -219,8 +219,8 @@ fn broker_restarting_storage_finishes_old_tickets_and_admits_a_new_request() {
     mailbox.start(2);
     let next = broker.enqueue(2, OP_READ, message(5), 36).unwrap();
     assert!(broker.advance(7, &mailbox));
-    for ticket in [active, queued] {
-        assert_eq!(broker.take_completed(ticket), Some(Err(STATUS_EIO)));
+    for (ticket, status) in [(active, STATUS_EIO), (queued, STATUS_NOT_SENT)] {
+        assert_eq!(broker.take_completed(ticket), Some(Err(status)));
     }
 
     read(&mailbox, 5);

@@ -793,18 +793,29 @@ impl StorageLeaseTable {
         self.entries.iter().any(|entry| entry.needs_mount)
     }
 
-    /// Ends the lease of `generation`. A disk without [`Self::unmounted`] needs the next mount.
+    /// The guest of this start ended. A disk without [`Self::unmounted`] needs the next mount. The lease
+    /// goes on until [`Self::release_service_generation`], because CranOS can have open work for the disk.
+    pub fn service_ended(&mut self, generation: u64, now: Time) {
+        for entry in &mut self.entries {
+            let known = entry.crashes.last().is_some_and(|(crashed, _)| *crashed == generation);
+            if let PartitionOwner::StorageService { generation: g, rw: true, mounted: true }
+            | PartitionOwner::Unmounting { generation: g, rw: true, mounted: true } = entry.owner
+                && g == generation
+                && !known
+            {
+                entry.needs_mount = true;
+                entry.crashes.push((generation, now));
+            }
+        }
+    }
+
+    /// Ends the lease of `generation`.
     pub fn release_service_generation(&mut self, generation: u64, now: Time) -> usize {
+        self.service_ended(generation, now);
         self.protectors.retain(|&protector| protector != generation);
         let mut released = 0;
         for entry in &mut self.entries {
             if entry.owner.generation() == Some(generation) {
-                if let PartitionOwner::StorageService { rw: true, mounted: true, .. }
-                | PartitionOwner::Unmounting { rw: true, mounted: true, .. } = entry.owner
-                {
-                    entry.needs_mount = true;
-                    entry.crashes.push((generation, now));
-                }
                 entry.owner = PartitionOwner::HostReadOnly;
                 entry.service_slot = None;
                 released += 1;

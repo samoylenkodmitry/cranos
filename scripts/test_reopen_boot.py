@@ -109,7 +109,10 @@ class Desk(Person):
 
     def close(self, name):
         """Close like the menu of the Dock. The program keeps its memory."""
-        self.post("/desktop", dict(action="close", app="guest", surface_id=self.sessions.pop(name)))
+        guest = dict(app="guest", surface_id=self.sessions.pop(name))
+        # Only the program in front takes the order to close.
+        self.post("/desktop", dict(guest, action="focus"))
+        self.post("/desktop", dict(guest, action="close"))
 
     def saves(self, count):
         """The disk has this number of copies, and nothing waits for it."""

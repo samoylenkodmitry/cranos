@@ -6,6 +6,8 @@
 use alloc::{format, string::String, vec::Vec};
 
 const TABLE: &str = include_str!("time_zones.txt");
+/// First bytes of the zone in the memory page of a guest.
+const GUEST_BLOCK_MARK: &[u8] = b"CRNZONE1";
 
 /// Rules of the table with their zones.
 fn table() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -107,6 +109,27 @@ impl Zone {
         file.extend_from_slice(self.rule.as_bytes());
         file.push(b'\n');
         file
+    }
+
+    /// Zone for a guest that starts from its saved memory. `cranos_snap_wait.c` reads it.
+    ///
+    /// The mark comes first, then the name in 64 bytes, the length of the zone file and the file.
+    /// UTC has an empty name, because the saved memory can still have another zone.
+    pub fn guest_block(self) -> Vec<u8> {
+        let (name, file) = if self == Self::UTC { ("", Vec::new()) } else { (self.name, self.file()) };
+        let mut block = GUEST_BLOCK_MARK.to_vec();
+        block.extend_from_slice(name.as_bytes());
+        block.resize(GUEST_BLOCK_MARK.len() + 64, 0);
+        block.extend_from_slice(&(file.len() as u32).to_le_bytes());
+        block.extend_from_slice(&file);
+        block
+    }
+
+    /// Reads the name back from a block.
+    pub fn from_guest_block(block: &[u8]) -> Option<Self> {
+        let name = block.strip_prefix(GUEST_BLOCK_MARK)?.get(..64)?;
+        let name = core::str::from_utf8(name.split(|byte| *byte == 0).next()?).ok()?;
+        if name.is_empty() { Some(Self::UTC) } else { Self::find(name) }
     }
 
     /// Start script of a Linux guest with this zone. The new lines follow the first line.

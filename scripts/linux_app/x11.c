@@ -33,13 +33,15 @@ static int is_app_window(const XWindowAttributes *attr) {
            attr->width >= 64 && attr->height >= 64;
 }
 
-/* Sleep before the next question to the host. An event of the display ends a longer sleep. The first
- * millisecond is for the other programs of the guest, also when the display sends events all the time. */
+/* Sleep before the next question to the host. An event of the display ends a longer sleep. A display that
+ * sends events all the time still leaves a millisecond for the other programs of the guest. */
 static void x11_rest(Display *d, uint64_t quiet_ms) {
     int wait = cranos_idle_wait_ms(quiet_ms);
-    usleep(1000);
     struct pollfd events = {.fd = ConnectionNumber(d), .events = POLLIN};
-    if (wait > 1 && !XPending(d)) (void)poll(&events, 1, wait - 1);
+    if (wait == 1 || XPending(d))
+        usleep(1000);
+    else
+        (void)poll(&events, 1, wait);
 }
 
 #ifndef CRANOS_X11_TEST

@@ -297,6 +297,9 @@ def crash(d):
     d.screen("closed")
     check((now.count(CLOSED), now.count(LOST)) == (1, 1), f"the service stays off, but the person reads {now}")
 
+    # Without a start by itself the first start of a person ends in the test build.
+    d.post("/storage/service/start", {})
+    time.sleep(5)
     wait_storage_ready(d)
     starts = service()["generation"] - first
     check(starts == 2, f"the service had {starts} starts, one by itself and one by a person are right")

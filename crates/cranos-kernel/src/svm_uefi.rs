@@ -2331,8 +2331,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
     // The guest can use all its memory later. Then it would stand still in the middle of its work.
-    let rest = fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
-    crate::vm_snapshot_host::make_room("", ram_bytes + rest, ram_bytes + rest).await?;
+    let firmware = fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize;
+    let need = ram_bytes + firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
+    crate::vm_snapshot_host::make_room("", need).await;
+    crate::vm_snapshot_host::has_room(need)?;
     let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, agent_mode) {
         Ok(copy) => (copy, String::new()),
         Err(why) => {

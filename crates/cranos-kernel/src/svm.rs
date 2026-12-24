@@ -5713,9 +5713,7 @@ pub async fn run_installed_with_handoff(
     let is_zygote = target.program() == "zygote";
     // Mount grants and group membership can change between launches.
     let allow_app_snap = !is_zygote && target.mounts.is_empty();
-    // A Linux guest takes its memory in small parts. Most programs never use the whole of it.
-    let (want, need) = (guest_mem_mib.min(2048) << 20, guest_mem_mib.min(512) << 20);
-    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), want, need).await?;
+    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     // A kept program continues with the size that it has, unless the person chose another one.
     let kept = |(mem_mib, vcpus)| (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib), vcpus);
     let (size, before) = (kept((guest_mem_mib, requested_vcpus)), kept(prior));
@@ -5743,6 +5741,8 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
+    // From here on this start uses up the copy of the program, so a refusal comes before.
+    crate::vm_snapshot_host::has_room_for_linux(guest_mem_mib)?;
     // The program changes its home without a trace in the proof. After a loss of power the same
     // copy must not continue again. The mark does this work for a home folder.
     let stays = app_snap_candidate.is_some()
@@ -6450,6 +6450,7 @@ async fn workspace_job_ex(
     } else {
         None
     };
+    crate::vm_snapshot_host::has_room_for_linux(mem_mib)?;
     // A build job has no programs. It keeps the files of its image.
     if linux_restore.is_none() && (window.is_some() || diskless) && !GUEST_TOOLS.is_empty() {
         initrd = alloc::sync::Arc::new(GUEST_TOOLS.append_to(&initrd));

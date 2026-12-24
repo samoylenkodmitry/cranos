@@ -119,8 +119,8 @@ def exercise(cranos: Cranos) -> None:
     cranos.until("the question", lambda: "Hungry guest stands still" in cranos.labels())
     [button] = [one for one in cranos.call("/desktop/controls")["controls"] if one["tag"].startswith("ended:open:")]
     assert button["label"] == "End It", button
-    x, y, width, height = button["rect"]
-    cranos.call("/input", {"type": "mouse", "action": "click", "x": round(x + width / 2), "y": round(y + height / 2)})
+    x, y = (round(button[side] + button[size] / 2) for side, size in ("xw", "yh"))
+    cranos.call("/input", {"type": "mouse", "action": "click", "x": x, "y": y})
     cranos.until("the end by the person", lambda: not cranos.status()["running"])
     cranos.until("the end of the question", lambda: "stands still" not in cranos.labels())
     print("PASS the person ends a guest that stands still", flush=True)

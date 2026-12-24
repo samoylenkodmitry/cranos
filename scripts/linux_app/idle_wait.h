@@ -23,4 +23,11 @@ static inline int cranos_idle_wait_ms(uint64_t quiet_ms) {
     return quiet_ms < 2000 ? 4 : CRANOS_LONGEST_WAIT_MS;
 }
 
+/* Tells every `period_ms` that this time is over. This adds no wake of an idle guest. */
+static inline int cranos_is_due(uint64_t *last, uint64_t now_ms, unsigned period_ms) {
+    if (now_ms - *last < period_ms) return 0;
+    *last = now_ms;
+    return 1;
+}
+
 #endif

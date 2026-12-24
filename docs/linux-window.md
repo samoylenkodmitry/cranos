@@ -125,7 +125,7 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
-- The X11 bridge and the network program ask the desktop for input and packets, because the desktop cannot wake them. They ask each millisecond while something happens. After two seconds without an input, a packet or a new picture they ask each 16 ms. So the first key or the first packet from outside can wait for one frame. A packet of the guest itself never waits.
+- The X11 bridge, the Wayland server and the network program ask the desktop for input and packets, because the desktop cannot wake them. They ask each millisecond while something happens. After two seconds without an input or a packet they ask each 16 ms, or each 4 ms while the program draws. So the first key or the first packet from outside can wait for one frame. A packet of the guest itself never waits.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
 

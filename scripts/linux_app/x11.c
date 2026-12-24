@@ -56,13 +56,6 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 }
 #endif
 
-/* Tells every `period_ms` that this time is over. This adds no wake of an idle guest. */
-static int is_due(uint64_t *last, uint64_t now, unsigned period_ms) {
-    if (now - *last < period_ms) return 0;
-    *last = now;
-    return 1;
-}
-
 struct x11_clip_state {
     Window win;
     Atom a_clipboard;
@@ -302,7 +295,7 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc, uint64_t now_ms) {
     }
 
     /* 2. Guest -> Host immediate capture whenever an X11 client owns CLIPBOARD. */
-    if (!xc->capturing && is_due(&xc->looked_ms, now_ms, 200)) {
+    if (!xc->capturing && cranos_is_due(&xc->looked_ms, now_ms, 200)) {
         Window owner = XGetSelectionOwner(d, xc->a_clipboard);
         if (owner != None && owner != xc->win) {
             xc->last_owner = owner;
@@ -965,7 +958,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         const uint64_t now_ms = probe_clock() / 1000000;
         xclip_tick(d, &xclip, now_ms);
         // The desktop leaves a file or a link here that the person opened in this program.
-        if (is_due(&inbox_ms, now_ms, 100))
+        if (cranos_is_due(&inbox_ms, now_ms, 100))
             (void)cranos_inbox_poll(call);
         if ((++meta_ticks % 20u) == 1u) {
             x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);

@@ -125,6 +125,7 @@ pub mod usb_adb;
 pub mod usb_generic;
 pub mod usb_ipv6;
 pub mod usb_ncm;
+pub mod usb_storage;
 pub mod user_message;
 pub mod vcpu_sched;
 pub mod vlapic;

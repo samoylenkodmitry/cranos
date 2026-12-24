@@ -835,27 +835,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
         }
         rows.value("Settings file", STORE_PATH);
         rows.value("Container list", "/esp/EFI/cranos/LINUX.CFG");
-        match crate::vm_snapshot_store::create::phase() {
-            cranos_runtime::snapshot_store_init::StoreInitPhase::Idle => {
-                rows.value("Saved program memory", "Created automatically when you close a program");
-            }
-            cranos_runtime::snapshot_store_init::StoreInitPhase::Creating { done_bytes, total_bytes } => {
-                let progress = format!(
-                    "Preparing file ({} of {})",
-                    gigabytes(done_bytes >> 20),
-                    gigabytes(total_bytes >> 20),
-                );
-                rows.row("Saved program memory", progress, || Badge("Preparing".into(), palette().accent));
-            }
-            cranos_runtime::snapshot_store_init::StoreInitPhase::Ready { capacity_bytes } => {
-                rows.row("Saved program memory", format!("{} on disk", gigabytes(capacity_bytes >> 20)), || {
-                    Badge("Ready".into(), palette().green)
-                });
-            }
-            cranos_runtime::snapshot_store_init::StoreInitPhase::Unavailable { message } => {
-                rows.row("Saved program memory", message, || Badge("Not saved".into(), palette().orange));
-            }
-        }
+        snapshot_store_row(&rows);
     });
 
     SectionTitle("Volumes".into());
@@ -1832,6 +1812,27 @@ fn output_rows(rows: &Rows, output: &Connector, saved: Option<&DisplayOutputPref
     });
 }
 
+fn snapshot_store_row(rows: &Rows) {
+    use cranos_runtime::snapshot_store_init::StoreInitPhase;
+    let phase = crate::vm_snapshot_store::create::phase();
+    let detail = phase.detail();
+    match phase {
+        StoreInitPhase::Idle => rows.value("Saved program memory", detail),
+        StoreInitPhase::Creating { paused: true, .. } => {
+            rows.row("Saved program memory", detail, || Badge("Paused".into(), palette().orange));
+        }
+        StoreInitPhase::Creating { paused: false, .. } => {
+            rows.row("Saved program memory", detail, || Badge("Preparing".into(), palette().accent));
+        }
+        StoreInitPhase::Ready { .. } => {
+            rows.row("Saved program memory", detail, || Badge("Ready".into(), palette().green));
+        }
+        StoreInitPhase::Unavailable { .. } => {
+            rows.row("Saved program memory", detail, || Badge("Not saved".into(), palette().orange));
+        }
+    }
+}
+
 fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
     let (sh, has_model) = (Rc::clone(shared), props.has_model);
     title(SystemTab::Triage, move || {
@@ -1842,12 +1843,14 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
     });
     let (memory, sh) = (props.memory.clone(), Rc::clone(shared));
     Group(move || {
+        let rows = Rows::default();
         let (runs, sh) = (memory.runs, Rc::clone(&sh));
-        Rows::default().row(memory.line(), memory.detail(), move || {
+        rows.row(memory.line(), memory.detail(), move || {
             if !runs {
                 button(&sh, "diagnostics:memory", "Check Memory Again", ButtonKind::Normal, UiAction::CheckMemory);
             }
         });
+        snapshot_store_row(&rows);
     });
     let report = props.report.clone();
     Group(move || {

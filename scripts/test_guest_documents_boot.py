@@ -74,7 +74,7 @@ esac
 CATALOG = "docs editor Editor\ndocs second Second\nolder editor Older editor\n"
 
 
-def build_app_image(out, *, own_tools):
+def build_app_image(out, *, own_tools, programs=("editor", "second"), text=PROGRAM):
     """An image from an earlier builder. Its file bridge cannot save a document."""
     with tempfile.TemporaryDirectory(prefix="cranos-documents-", dir=out.parent) as directory:
         temp = Path(directory)
@@ -89,8 +89,8 @@ def build_app_image(out, *, own_tools):
             image.write("etc/cran-own-tools", "1\n")
         for command in ("head", "ls", "mktemp", "mv", "sleep", "sync", "touch", "tr", "wc"):
             image.binary(f"/usr/bin/{command}")
-        for name in ("editor", "second"):
-            image.write(f"apps/{name}.sh", PROGRAM)
+        for name in programs:
+            image.write(f"apps/{name}.sh", text)
             (tree / f"apps/{name}.sh").chmod(0o755)
         files = sum(path.stat().st_size for path in tree.rglob("*") if path.is_file())
         with out.open("xb") as file:

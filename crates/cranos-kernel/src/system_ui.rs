@@ -623,7 +623,7 @@ fn earlier_files(shared: &Shared, shown: Option<String>) {
         for program in &programs {
             let open = shown.as_ref() == Some(&program.key);
             let count = program.files.len();
-            let files = if count == 1 { "1 file" } else { &format!("{count} files") };
+            let files = if count == 1 { String::from("1 file") } else { format!("{count} files") };
             let detail = format!("The program can read {files} again after its next start.");
             let (view, key) = (Rc::clone(&sh), program.key.clone());
             rows.row(program.label.clone(), detail, move || {

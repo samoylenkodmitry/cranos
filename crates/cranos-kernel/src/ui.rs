@@ -1152,7 +1152,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     storage: stor_snap,
                                     container_editor: cont_ed,
                                     installer_query: inst_q,
-                                    files_of: shared.borrow().files_of.clone(),
+                                    files_of: s_ws.borrow().files_of.clone(),
                                     installer: Rc::new(crate::app_installer::snapshot()),
                                     report: tr,
                                     memory: crate::memory_check::report(),

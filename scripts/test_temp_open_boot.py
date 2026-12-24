@@ -227,6 +227,9 @@ def exercise(client: CranosClient, log: Path, capture: Path) -> None:
     print(f"PASS [2/4] Saved -> Temporary via Launcher (fork {fork3}us); Temporary survived Saved close", flush=True)
 
     # 3. Reverse order: Temporary -> Saved via Settings -> Apps -> Open, and via All Containers -> Open Saved.
+    #    Because Stage 2 closed Saved (capturing app:desktop/note with saved_keys2 == 2) and Temporary
+    #    never clobbered or deleted Saved's snapshot, reopening Saved must restore app:desktop/note
+    #    with its preserved key count alongside the running Temporary window.
     set_container_session_mode(d, 0, temporary=False)
     known_sids = surfaces(d.get("/vm/window"))
     known_wins = set(windows(d))
@@ -234,10 +237,11 @@ def exercise(client: CranosClient, log: Path, capture: Path) -> None:
     click_apps_open(d, app_id)
     saved_sid2 = new_surface(d, known_sids, timeout=30)
     saved_win2 = wait_new_window(d, known_wins, "Saved window alongside Temporary")
-    fork_rev1 = wait_fork(log, off)
+    fork_rev1 = wait_fork(log, off, "app:desktop/note")
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid2: True}
-    assert key_count(windows(d)[saved_win2]["title"]) == 0, windows(d)[saved_win2]
-    assert prove_responsive(d, saved_sid2, saved_win2, "saved2") == 1
+    assert key_count(windows(d)[saved_win2]["title"]) == saved_keys2, windows(d)[saved_win2]
+    saved_keys3 = prove_responsive(d, saved_sid2, saved_win2, "saved2")
+    assert saved_keys3 == saved_keys2 + 1
     close_surface(d, saved_sid2)
     wait_sessions(d, lambda info: session_modes(info) == {temp_sid2: False}, "temp2 survivor after reverse")
     temp2_keys3 = prove_responsive(d, temp_sid2, temp_win2, "temp2-after-reverse")
@@ -247,16 +251,19 @@ def exercise(client: CranosClient, log: Path, capture: Path) -> None:
     known_sids = surfaces(d.get("/vm/window"))
     known_wins = set(windows(d))
     off = len(log.read_text(errors="replace"))
-    d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 200, "y": 72, "w": 1000, "h": 700})
+    d.press(tag="dock:launcher")
+    d.press(tag="launcher:containers")
     d.press(tag="guest:saved:0")
     saved_sid3 = new_surface(d, known_sids, timeout=30)
     saved_win3 = wait_new_window(d, known_wins, "Saved window from All Containers")
-    fork_rev2 = wait_fork(log, off)
+    fork_rev2 = wait_fork(log, off, "app:desktop/note")
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid3: True}
+    assert key_count(windows(d)[saved_win3]["title"]) == saved_keys3, windows(d)[saved_win3]
     saved3_keys = prove_responsive(d, saved_sid3, saved_win3, "saved3")
-    assert saved3_keys == 1
+    assert saved3_keys == saved_keys3 + 1
     print(
-        f"PASS [3/4] Temporary -> Saved via Settings Open ({fork_rev1}us) and All Containers ({fork_rev2}us)",
+        f"PASS [3/4] Temporary -> Saved restored app:desktop/note via Settings Open ({fork_rev1}us) "
+        f"and All Containers ({fork_rev2}us)",
         flush=True,
     )
 

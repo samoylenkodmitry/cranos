@@ -6,13 +6,14 @@
 //!
 //! This code uses no disk and calls no function that does. Only the desktop core does that.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::storage_rpc::{DirectEnd, DirectWait, PooledVfsReq};
 
 use super::{BspPendingVfs, SMP_VFS_PENDING, SmpShared, pool, wake_vcpu_mask};
 use crate::cpu::now_nanos;
-use crate::storage_bridge::{STORAGE_PART_BLK_CHANNEL, try_take_reply};
+use crate::storage_bridge::{disks_have_work, try_take_reply};
 use crate::svm::{DecodedVfsHypercall, decode_vfs_ro_hypercall, write_vfs_ro_reply};
 use crate::vfs_ro::{VfsReply, VfsRpcDispatch, prepare_rpc_v2};
 
@@ -45,10 +46,11 @@ pub(crate) fn counts_json() -> alloc::string::String {
 pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: PooledVfsReq) -> Direct {
     let mut wait = DirectWait::new(now_nanos());
     let mut end = DirectEnd::Late;
+    let sent_ticket = Cell::new(None);
     let mut go_on = || {
         let stopped = shared.is_stopping_or_frozen() || pool::is_worker_draining_fast(ap);
         let core_needed = pool::needs_worker(unsafe { core::arch::x86_64::_rdtsc() });
-        let disk_needed = STORAGE_PART_BLK_CHANNEL.has_pending();
+        let disk_needed = disks_have_work(sent_ticket.get());
         match wait.end(now_nanos(), stopped, core_needed, disk_needed) {
             Some(reason) => {
                 end = reason;
@@ -81,6 +83,7 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
         Some(Err(status)) => return answer(out_magic, &VfsReply::error(op, status)),
         Some(Ok(sent)) => sent,
     };
+    sent_ticket.set(Some(ticket));
     // The end of this value cancels a request without an answer.
     let mut open = BspPendingVfs {
         vcpu_id: req.vcpu_id,

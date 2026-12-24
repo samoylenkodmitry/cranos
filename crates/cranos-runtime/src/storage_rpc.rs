@@ -26,6 +26,16 @@ const _: () = assert!(crate::mp_table::MAX_VM_VCPUS <= u8::BITS as usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RpcTicket(pub u64);
 
+/// The bits of a ticket below the number of its broker.
+const TICKET_BITS: u32 = 56;
+
+impl RpcTicket {
+    /// The number of the broker that gave the ticket. See [`StorageRpcBroker::numbered`].
+    pub const fn broker(self) -> usize {
+        (self.0 >> TICKET_BITS) as usize
+    }
+}
+
 /// Arguments and payload of a single `VFS2` storage-service operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VfsMessage {
@@ -121,8 +131,13 @@ pub struct StorageRpcBroker {
 impl StorageRpcBroker {
     /// Creates an empty broker with monotonic ticket numbering starting at `1`.
     pub const fn new() -> Self {
+        Self::numbered(0)
+    }
+
+    /// Like [`Self::new`]. No two brokers with different numbers give the same ticket.
+    pub const fn numbered(broker: usize) -> Self {
         Self {
-            next_ticket: 1,
+            next_ticket: (broker as u64) << TICKET_BITS | 1,
             in_flight: None,
             queue: VecDeque::new(),
             completed: Vec::new(),

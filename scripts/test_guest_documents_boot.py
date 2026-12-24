@@ -206,7 +206,8 @@ def first_boot(t, disk):
     t.d.screen("open-files")
     [stop] = [c for c in t.d.controls(clickable=True) if c["tag"].startswith("file:stop:")]
     t.d.press(tag=stop["tag"])
-    assert t.report("hold.txt").startswith("stopped"), "the program still writes"
+    t.wait("the end of the writes of the first program",
+           lambda: "REPORT hold.txt stopped" in t.log.read_text(errors="replace"))
     print("PASS the second program could only read, and the person stopped the first one", flush=True)
 
     # The power goes away while the program writes the new document.

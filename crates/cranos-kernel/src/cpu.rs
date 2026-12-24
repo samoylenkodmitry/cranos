@@ -471,7 +471,7 @@ pub fn finish(goal: Goal) -> ! {
             }
             None
         }
-        Goal::Restart { entry: None } => None,
+        Goal::Restart { entry: None } | Goal::Quit => None,
         Goal::PowerOff => crate::acpi::power_off_plan(),
     };
     let by_hand = goal == Goal::PowerOff && plan.is_none();

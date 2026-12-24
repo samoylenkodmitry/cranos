@@ -688,17 +688,17 @@ static void check_keyboard_layouts(void) {
     struct wl_resource *keyboard = link->res;
     uint32_t mods[4] = {0};
 
-    // The guest offers the feature at its start and after its memory comes back.
+    // The guest offers its features at its start and after its memory comes back.
     int hypercall = srv.hypercall, wm_v2 = srv.wm_v2;
     srv.hypercall = srv.wm_v2 = 1;
     struct surface_state *s = toplevel_surface("Keys", "org.example.keys");
     assert(wm_v2_ensure_mapped(s));
     surface_flags = 0;
     offer_layouts(&srv);
-    assert(surface_flags & SURFACE_META_LAYOUTS);
+    assert(surface_flags & SURFACE_META_LAYOUTS && surface_flags & SURFACE_META_RESTORES);
     surface_flags = 0;
     on_instant_present(SIGHUP, &srv);
-    assert(surface_flags & SURFACE_META_LAYOUTS);
+    assert(surface_flags & SURFACE_META_LAYOUTS && surface_flags & SURFACE_META_RESTORES);
 
     wm_v2_dispatch_event(&srv, 6ULL << 48 | 1ULL << 24, s->local_win_id, s->host_token, 1000, 0);
     assert(keyboard_messages(keyboard, mods) == 1 && !mods[3]);

@@ -22,7 +22,8 @@ use controller::NvmeController;
 use cranos_runtime::nvme_recovery::{
     BootPollState, Controller, Event, poll_boot_controllers, shutdown_controllers_concurrent,
 };
-pub use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
+pub use background::WAIT as RECOVERY_WAIT;
+pub use disk::{OpenDisk, is_recovering, read_bytes, read_bytes_phys};
 pub use job::Job;
 use queue::{NvmeCmd, NvmeQueue};
 

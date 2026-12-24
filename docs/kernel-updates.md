@@ -82,8 +82,21 @@ python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf \
   --kernel target/x86_64-cranos/release/cranos-kernel --boundary
 ```
 
-These tests do not simulate arbitrary power cuts during FAT updates.
-The [self-hosting roadmap](https://github.com/samoylenkodmitry/cranos/issues/173)
+The kernel replaces a file on a FAT volume in a fixed order. It writes the
+contents and both copies of the allocation table. A flush follows. Then it
+writes the directory entry. A second flush follows. The kernel reports
+success after this flush. It marks the old clusters as free at the end. This
+mark has no flush of its own. A power loss before the next flush of the drive
+can leave these clusters without a file. A folder that needs another cluster
+gets it after the contents of this cluster are durable.
+
+A [host test](../crates/cranos-runtime/tests/esp_volume.rs) runs this code on
+a model of a drive with a write cache. It cuts the power before each command.
+It tries 12 results of the cache for each cut. The name must have its old
+contents or its new ones. The [boot test](../scripts/test_esp_power_boot.py)
+does the same with a running kernel and checks the disk with `fsck.fat`. CI
+runs the host test. No test cuts the power of a real drive. The
+[self-hosting roadmap](https://github.com/samoylenkodmitry/cranos/issues/173)
 tracks power interruption and watchdog expiry separately.
 
 The [builder integration test](../scripts/test_kernel_staging.py) requires

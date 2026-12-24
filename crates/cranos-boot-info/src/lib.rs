@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod bad_memory;
 pub mod digest;
 pub mod pci;
 pub mod slots;
@@ -54,7 +55,8 @@ pub struct MemoryRegion {
     pub start: u64,
     pub len: u64,
     pub kind: MemoryKind,
-    pub _pad: u32,
+    /// Former padding. 0, or [`bad_memory::NOTE`].
+    pub note: u32,
 }
 
 #[repr(C)]

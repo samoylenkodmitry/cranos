@@ -92,13 +92,62 @@ impl FreeList {
         }
         null_mut()
     }
+
+    /// The first free part of at least `least` bytes in `start..end`. The first page of a range holds
+    /// its header, so it never belongs to a part. Call [`Self::take`] only after the user of the part
+    /// has ended, because a header can move into it.
+    pub(crate) unsafe fn part(&self, start: usize, end: usize, least: usize) -> Option<(usize, usize)> {
+        let mut block = self.head;
+        unsafe {
+            while !block.is_null() && (block as usize) < end {
+                let from = start.max(block as usize + PAGE);
+                let to = end.min(block as usize + (*block).size);
+                if from + least <= to {
+                    return Some((from, to));
+                }
+                block = (*block).next;
+            }
+        }
+        None
+    }
+
+    /// Takes the page at `page` out of use. Returns `false` when the page is not free.
+    pub(crate) unsafe fn cut(&mut self, page: usize) -> bool {
+        let mut link = &mut self.head as *mut *mut Block;
+        unsafe {
+            while !(*link).is_null() && (*link as usize) <= page {
+                let block = *link;
+                let end = block as usize + (*block).size;
+                if page >= end {
+                    link = &raw mut (*block).next;
+                    continue;
+                }
+                let mut next = (*block).next;
+                if page + PAGE < end {
+                    let tail = (page + PAGE) as *mut Block;
+                    tail.write(Block { size: end - page - PAGE, next });
+                    next = tail;
+                }
+                if block as usize == page {
+                    *link = next;
+                } else {
+                    (*block).size = page - block as usize;
+                    (*block).next = next;
+                }
+                self.free_bytes = self.free_bytes.saturating_sub(PAGE);
+                return true;
+            }
+        }
+        false
+    }
 }
+
+const PAGE: usize = 4096;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PAGE: usize = 4096;
     const PAGES: usize = 32;
 
     #[repr(align(65536))]
@@ -189,5 +238,55 @@ mod tests {
         assert_eq!(free.free_bytes(), PAGES * PAGE);
         assert_eq!(unsafe { free.take(PAGES * PAGE, PAGE) }, base);
         assert_eq!(free.free_bytes(), 0);
+    }
+
+    #[test]
+    fn a_cut_page_never_comes_back_and_its_neighbors_stay_free() {
+        let mut region = Region([0; PAGES * PAGE]);
+        let base = region.0.as_mut_ptr();
+        // The page of the header, a page in the middle and the last page.
+        for cut in [0, 5, 9] {
+            let mut free = FreeList::new();
+            unsafe {
+                free.release(base, 10 * PAGE);
+                assert!(!free.cut(base as usize + 10 * PAGE));
+                assert!(free.cut(base as usize + cut * PAGE));
+                assert!(!free.cut(base as usize + cut * PAGE));
+                assert_eq!(free.free_bytes(), 9 * PAGE);
+                let mut pages = Vec::new();
+                loop {
+                    let page = free.take(PAGE, PAGE);
+                    if page.is_null() {
+                        break;
+                    }
+                    pages.push((page as usize - base as usize) / PAGE);
+                }
+                assert_eq!(pages, (0..10).filter(|&page| page != cut).collect::<Vec<_>>());
+                // The pages come back one by one. The two sides never join over the hole.
+                for page in pages {
+                    free.release(base.add(page * PAGE), PAGE);
+                }
+                assert!(free.take(10 * PAGE, PAGE).is_null());
+                assert_eq!(free.free_bytes(), 9 * PAGE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_is_free_and_holds_no_header() {
+        let mut region = Region([0; PAGES * PAGE]);
+        let base = region.0.as_mut_ptr();
+        let at = |page: usize| base as usize + page * PAGE;
+        let mut free = FreeList::new();
+        unsafe {
+            free.release(base.add(2 * PAGE), 2 * PAGE);
+            free.release(base.add(8 * PAGE), 10 * PAGE);
+            assert_eq!(free.part(at(0), at(32), 2 * PAGE), Some((at(9), at(18))));
+            assert_eq!(free.part(at(0), at(32), PAGE), Some((at(3), at(4))));
+            assert_eq!(free.part(at(10), at(16), 2 * PAGE), Some((at(10), at(16))));
+            assert_eq!(free.part(at(0), at(8), 2 * PAGE), None);
+            assert_eq!(free.part(at(18), at(32), PAGE), None);
+            assert_eq!(FreeList::new().part(0, usize::MAX, PAGE), None);
+        }
     }
 }

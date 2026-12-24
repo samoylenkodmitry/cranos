@@ -139,6 +139,11 @@ pub fn pending_launches() -> Vec<(RunId, String)> {
         .collect()
 }
 
+/// A person opened a program that did not start yet.
+pub fn is_waited_for() -> bool {
+    QUEUE.lock().launches.pending().next().is_some()
+}
+
 pub fn cancel_launch(run: RunId) -> bool {
     QUEUE.lock().launches.cancel(run)
 }

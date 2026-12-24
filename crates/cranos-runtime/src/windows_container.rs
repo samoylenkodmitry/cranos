@@ -28,7 +28,8 @@ fn put(to: &mut [u8], at: usize, bytes: &[u8]) {
 }
 
 /// Finds the moment to store a started Windows. After the sign-in Windows still reads its disk and starts
-/// services. A copy from this time would repeat the rest of this work in each container.
+/// services. A copy from this time would repeat the rest of this work in each container. When a person waits
+/// for a program, CranOS stores Windows directly after the sign-in.
 pub struct Preparation {
     begin_ns: u64,
     ready_ns: Option<u64>,
@@ -53,15 +54,18 @@ impl Preparation {
     /// Windows wakes for each tick of its clock, so a processor without work halts often.
     const MANY_HALTS: u64 = 20;
     /// Some computers always work. Then CranOS stores Windows this long after the sign-in.
-    pub const LONGEST_WORK_NS: u64 = 180_000_000_000;
+    pub const LONGEST_WORK_NS: u64 = 900_000_000_000;
     pub const LONGEST_START_NS: u64 = 1_200_000_000_000;
 
     pub fn new(now_ns: u64) -> Self {
         Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), quiet_looks: 0 }
     }
 
-    /// `ready`: a program could open now.
-    pub fn look(&mut self, now_ns: u64, ready: bool, requests: u64, halts: u64) -> Next {
+    /// `ready`: a program could open now. `wanted`: a program waits for the copy.
+    pub fn look(&mut self, now_ns: u64, ready: bool, wanted: bool, requests: u64, halts: u64) -> Next {
+        if ready && wanted {
+            return Next::Store;
+        }
         let (then_ns, old_requests, old_halts) = self.last;
         if now_ns.saturating_sub(then_ns) < Self::LOOK_NS {
             return Next::Wait;
@@ -294,7 +298,7 @@ mod tests {
         for &(seconds, ready, new_requests, new_halts) in work {
             for _ in 0..2 * seconds {
                 (now, requests, halts) = (now + SECOND / 2, requests + new_requests / 2, halts + new_halts / 2);
-                let next = preparation.look(now, ready, requests, halts);
+                let next = preparation.look(now, ready, false, requests, halts);
                 if next != Next::Wait {
                     return (next, now / SECOND);
                 }
@@ -315,10 +319,17 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_program_gets_its_windows_after_the_sign_in() {
+        let mut preparation = Preparation::new(0);
+        assert_eq!(preparation.look(60 * SECOND, false, true, 0, 0), Next::Wait);
+        assert_eq!(preparation.look(60 * SECOND + 1, true, true, 9000, 0), Next::Store);
+    }
+
+    #[test]
     fn a_windows_that_never_rests_or_never_signs_in_has_a_limit() {
         let (next, at) = answers(&[(10, false, 0, 0), (1000, true, 900, 0)]);
         assert_eq!(next, Next::Store);
-        assert!((190..=195).contains(&at), "{at}");
+        assert!((910..=915).contains(&at), "{at}");
         let (next, at) = answers(&[(5000, false, 0, 64)]);
         assert_eq!(next, Next::GiveUp);
         assert!((1200..=1202).contains(&at), "{at}");

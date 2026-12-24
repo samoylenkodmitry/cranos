@@ -3083,7 +3083,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
         if cfg.role == Role::Preparation {
             let (reads, writes) = disk.stats();
-            match preparation.look(now_ns, agent_host.is_ready(), reads + writes, hlt_ctrl.hlt_count()) {
+            let wanted = crate::win_agent_host::is_waited_for();
+            match preparation.look(now_ns, agent_host.is_ready(), wanted, reads + writes, hlt_ctrl.hlt_count()) {
                 Next::Wait => {}
                 Next::Store => UEFI_STORE_REQ.store(true, Ordering::Release),
                 Next::GiveUp => {

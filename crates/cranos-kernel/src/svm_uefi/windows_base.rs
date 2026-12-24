@@ -120,7 +120,7 @@ pub fn poll() {
     if crate::session_end::may_start().is_err() {
         return;
     }
-    if crate::win_agent_host::pending_launches().is_empty() {
+    if !crate::win_agent_host::is_waited_for() {
         base.wanted = None;
     }
     let next = match &base.wanted {

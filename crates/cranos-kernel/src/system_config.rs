@@ -429,12 +429,13 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
         Some(idx) if idx >= next.len() => return Err("container index out of range".into()),
         Some(idx) => {
             cranos_runtime::linux_app::replace_entry(&mut next, idx, entry);
-            // Focus and file delivery find the running guest by its index. Only the display label
-            // can change while a guest uses the row. A new home also changes the other rows of the
-            // group.
+            // Focus and file delivery find the running guest by its index. Only the display label and
+            // the switch for the memory can change while a guest uses the row, see
+            // [`live_window::keeps_memory`]. A new home also changes the other rows of the group.
             for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
                 let mut old = old.clone();
                 old.label.clone_from(&new.label);
+                old.keep_memory = new.keep_memory;
                 if old != *new && live_window::is_in_use(i) {
                     return Err(String::from(
                         "Stop the running container before changing its program or settings",

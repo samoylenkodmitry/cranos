@@ -190,10 +190,15 @@ def exercise(client: CranosClient, log: Path, capture: Path) -> None:
     assert prove_responsive(d, temp_sid, temp_win, "temp1") == 1
     d.screen("stage1-saved-and-temp")
 
-    # Closing Temporary must leave Saved alive and interactive with its previous state.
+    # Closing Temporary must leave Saved alive and interactive with its previous state,
+    # and must never capture the Temporary session into app:desktop/note.
+    close_off = len(log.read_text(errors="replace"))
     close_surface(d, temp_sid)
     wait_sessions(d, lambda info: session_modes(info) == {saved_sid: True}, "saved survivor")
     wait_windows(d, "only saved window remains", lambda ws: set(ws) == {saved_win})
+    assert "captured 'app:desktop/note'" not in log.read_text(errors="replace")[close_off:], (
+        "closing a Temporary session of a persistent-home app captured app:desktop/note"
+    )
     assert key_count(windows(d)[saved_win]["title"]) == saved_keys1
     saved_keys2 = prove_responsive(d, saved_sid, saved_win, "saved1-survivor")
     assert saved_keys2 == 2

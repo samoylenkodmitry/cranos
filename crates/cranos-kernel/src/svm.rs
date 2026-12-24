@@ -5512,6 +5512,15 @@ pub async fn run_installed_with_handoff(
     id: cranos_runtime::surface::Binding,
     handoff: Option<&OpenHandoff>,
 ) -> Result<(), String> {
+    run_installed_with_handoff_mode(target, id, handoff, false).await
+}
+
+pub async fn run_installed_with_handoff_mode(
+    target: &cranos_runtime::linux_app::Entry,
+    id: cranos_runtime::surface::Binding,
+    handoff: Option<&OpenHandoff>,
+    ephemeral: bool,
+) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
@@ -5695,7 +5704,9 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
-    let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
+    // An ephemeral Temporary session of a persistent-home app must never delete or overwrite
+    // the Saved session's kept memory on Quit or close.
+    let _kept_memory = (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
     let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
@@ -5713,8 +5724,9 @@ pub async fn run_installed_with_handoff(
         home_number
     };
     let is_zygote = target.program() == "zygote";
-    // Mount grants and group membership can change between launches.
-    let allow_app_snap = !is_zygote && target.mounts.is_empty();
+    // Mount grants, group membership, and ephemeral Temporary overrides of persistent-home apps
+    // skip app close-snapshots so they always start fresh and never clobber Saved state.
+    let allow_app_snap = !is_zygote && !ephemeral && target.mounts.is_empty();
     crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
@@ -5753,7 +5765,7 @@ pub async fn run_installed_with_handoff(
     if let (Some(snap), Some(image)) = (app_snap_candidate, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
-        if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
+        if !ephemeral && (target.has_persistent_home() || (!allow_app_snap && !is_zygote)) {
             let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
             let _ = crate::vm_snapshot_store::forget(&app_key).await;
         }
@@ -5898,7 +5910,7 @@ pub async fn run_installed_with_handoff(
             }
         }
     }
-    if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
+    if !ephemeral && (target.has_persistent_home() || (!allow_app_snap && !is_zygote)) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }

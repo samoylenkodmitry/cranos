@@ -503,6 +503,53 @@ fn a_slow_drive_does_not_stop_the_desktop() {
     assert!(drive(|d| d.now) - start > 4 * 2_000 * MS);
 }
 
+/// A picture is large. The desktop writes it to new folders and goes on.
+#[test]
+fn a_picture_does_not_stop_the_desktop() {
+    const PATH: &str = "/esp/Pictures/Screenshots/picture 1.png";
+    let _guard = format(8);
+    drive(|d| d.flush_ns = 2_000 * MS);
+    let picture = contents(3, 5 << 20);
+    let number = fat32::save_new(PATH, picture.clone().into(), 0).unwrap();
+    // The next change of a setting waits behind it.
+    fat32::save("/esp/SOUND.CFG", b"after").unwrap();
+    let longest = work_until(|| fat32::result(number).is_some());
+    assert_eq!((longest, fat32::result(number)), (0, Some(Ok(()))));
+    assert_eq!(work_until(|| !fat32::is_saving()), 0);
+    assert!(fat32::read_complete(PATH, 8 << 20).unwrap() == picture);
+    assert_eq!(read("/esp/SOUND.CFG").unwrap(), b"after");
+    check_filesystem();
+    // An older file with this name stays.
+    let number = fat32::save_new(PATH, contents(4, 100).into(), 0).unwrap();
+    work_until(|| !fat32::is_saving());
+    assert_eq!(fat32::result(number), Some(Err(fat32::EXISTS)));
+    assert!(fat32::read_complete(PATH, 8 << 20).unwrap() == picture);
+    // The volume keeps its free space for the settings and the kernel. The caller tells the person.
+    let number = fat32::save_new("/esp/Pictures/2.png", picture.into(), 256 << 20).unwrap();
+    work_until(|| !fat32::is_saving());
+    assert!(fat32::result(number).unwrap().is_err() && read("/esp/Pictures/2.png").is_none());
+    assert_eq!(fat32::take_failure(), None);
+    check_filesystem();
+}
+
+#[test]
+fn a_power_loss_leaves_a_whole_picture_or_none() {
+    let _guard = format(8);
+    let (path, picture) = ("/esp/Pictures/1.png", contents(4, 9000));
+    cut_everywhere(
+        "a picture in a new folder",
+        || {
+            let number = fat32::save_new(path, picture.clone().into(), 0)?;
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(number).unwrap()
+        },
+        |done| match read(path) {
+            Some(data) => assert!(data == picture),
+            None => assert!(!done),
+        },
+    );
+}
+
 /// A record names an image. After a power loss the image of each record is there.
 #[test]
 fn a_power_loss_keeps_the_order_of_the_files() {
@@ -642,4 +689,78 @@ fn a_report_after_a_fault_waits_only_a_short_time() {
         assert!(now == contents(b'a', 5000) || now == contents(b'f', 5000));
         check_filesystem();
     }
+}
+
+#[test]
+fn a_kernel_update_does_not_stop_the_desktop() {
+    const IMAGE: &str = "/esp/EFI/cranos/STABLE0.ELF";
+    const RECORD: &str = "/esp/EFI/cranos/STABLE0.MET";
+    let _guard = format(8);
+    fat32::ensure_dir("/esp/EFI/cranos").unwrap();
+    let old_img = contents(1, 512 << 10);
+    fat32::replace_verified(IMAGE, &old_img, 128 << 20).unwrap();
+    fat32::write_file_safe(RECORD, b"gen=1").unwrap();
+
+    drive(|d| d.flush_ns = 2_000 * MS);
+    let new_img = contents(2, 5 << 20);
+    let img_num = fat32::replace_verified_later(IMAGE, new_img.clone().into(), 128 << 20).unwrap();
+    // Settings still queue cleanly behind an in-flight kernel write.
+    fat32::save("/esp/SOUND.CFG", b"after-update").unwrap();
+    let longest = work_until(|| fat32::result(img_num).is_some());
+    assert_eq!((longest, fat32::result(img_num)), (0, Some(Ok(()))));
+    let rec_num = fat32::replace_verified_later(RECORD, b"gen=2".to_vec().into(), 512 << 10).unwrap();
+    assert_eq!(work_until(|| fat32::result(rec_num).is_some()), 0);
+    assert_eq!(fat32::result(rec_num), Some(Ok(())));
+    assert_eq!(work_until(|| !fat32::is_saving()), 0);
+    assert!(fat32::read_complete(IMAGE, 8 << 20).unwrap() == new_img);
+    assert_eq!(read(RECORD).unwrap(), b"gen=2");
+    assert_eq!(read("/esp/SOUND.CFG").unwrap(), b"after-update");
+    assert_eq!(fat32::take_failure(), None);
+    check_filesystem();
+
+    // A failed verified replacement returns its error to the caller without a toast or damaging the old image.
+    drive(|d| d.off = true);
+    let fail_num = fat32::replace_verified_later(IMAGE, contents(3, 600 << 10).into(), 128 << 20).unwrap();
+    assert!(fat32::finish(u64::MAX / 2));
+    assert_eq!(fat32::result(fail_num), Some(Err(OFF)));
+    assert_eq!(fat32::take_failure(), None);
+    drive(|d| d.off = false);
+    assert!(fat32::read_complete(IMAGE, 8 << 20).unwrap() == new_img);
+}
+
+#[test]
+fn a_power_loss_leaves_the_old_or_new_kernel_update() {
+    const IMAGE: &str = "/esp/EFI/cranos/STABLE0.ELF";
+    const RECORD: &str = "/esp/EFI/cranos/STABLE0.MET";
+    let _guard = format(8);
+    fat32::ensure_dir("/esp/EFI/cranos").unwrap();
+    let old_img = contents(1, 9000);
+    let new_img = contents(2, 12_000);
+    let first = fat32::replace_verified_later(IMAGE, old_img.clone().into(), 128 << 20).unwrap();
+    assert!(fat32::finish(u64::MAX / 2) && fat32::result(first) == Some(Ok(())));
+    let first_rec = fat32::replace_verified_later(RECORD, b"gen=1".to_vec().into(), 512 << 10).unwrap();
+    assert!(fat32::finish(u64::MAX / 2) && fat32::result(first_rec) == Some(Ok(())));
+
+    cut_everywhere(
+        "verified kernel update",
+        || {
+            let n1 = fat32::replace_verified_later(IMAGE, new_img.clone().into(), 128 << 20)?;
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(n1).unwrap()?;
+            let n2 = fat32::replace_verified_later(RECORD, b"gen=2".to_vec().into(), 512 << 10)?;
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(n2).unwrap()
+        },
+        |done| {
+            let rec = read(RECORD).unwrap();
+            let img = read(IMAGE).unwrap();
+            if rec == b"gen=2" {
+                assert_eq!(img, new_img, "record gen=2 must never point at old image");
+            } else {
+                assert_eq!(rec, b"gen=1");
+                assert!(img == old_img || img == new_img);
+                assert!(!done);
+            }
+        },
+    );
 }

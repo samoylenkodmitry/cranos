@@ -76,6 +76,9 @@ class Person(Desktop):
         assert found and all(c["tag"].startswith("lock:") or not c["clickable"] for c in found), found
         return found
 
+    def asks_for_city(self):
+        return any("Choose your city" in c["label"] for c in self.controls())
+
     def opened(self, seconds=15):
         end = time.monotonic() + seconds
         while not self.controls(tag="dock:launcher"):
@@ -115,6 +118,13 @@ def number_at_the_bell(d):
 
 
 def lock_and_open(d):
+    # The bell also counts the question for the city until somebody opens the list.
+    for shown in True, False:
+        d.press(tag="bar:notices")
+        end = time.monotonic() + 5
+        while bool(d.controls(window="__notices")) != shown:
+            assert time.monotonic() < end, d.controls()
+            time.sleep(0.1)
     before = d.controls(tag="lock:change")
     d.chord("meta_l", "l")
     d.control(tag="lock:password")
@@ -160,6 +170,8 @@ def lock_and_open(d):
 def guess(d):
     """The computer starts locked. A person tries passwords."""
     d.shows_only_the_lock()
+    time.sleep(3)
+    assert not d.asks_for_city(), "a question shows behind the lock screen"
     for _ in range(5):
         d.type("guess\n")
         d.says("lock:message", "Wrong password.")
@@ -179,9 +191,16 @@ def open_after_wait(d, log):
         assert time.monotonic() < end
         time.sleep(0.5)
     # The typed letters stay in the field during the wait.
+    assert not d.asks_for_city(), "a question shows behind the lock screen"
     d.type("\n")
     d.opened()
     print("PASS a new start gives no new attempt", flush=True)
+    end = time.monotonic() + 5
+    while not d.asks_for_city():
+        assert time.monotonic() < end, "nothing asks for the city"
+        time.sleep(0.1)
+    d.screen("lock-question")
+    print("PASS the question for the city waits for the open desktop", flush=True)
     d.press(tag="bar:system")
     d.press(tag="menu:lock")
     d.control(tag="lock:password")

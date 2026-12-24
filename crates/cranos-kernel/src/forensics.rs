@@ -29,6 +29,8 @@ use crate::ring0;
 use crate::serial;
 use crate::smp;
 
+mod thermal;
+
 static SMBIOS_ADDR: AtomicU64 = AtomicU64::new(0);
 static UEFI_RT_ADDR: AtomicU64 = AtomicU64::new(0);
 static BOOT_CURRENT: AtomicU16 = AtomicU16::new(0);
@@ -846,11 +848,7 @@ fn build_triage_report(nvme_health: &[nvme::ControllerHealth], nvme_gpt: &str) -
 
     let pwr = power::snapshot();
     if let Some(tc) = pwr.temp_c {
-        if tc >= 95 {
-            findings.push(format!("[WARN] CPU temperature elevated: {} C (P-state {} MHz)", tc, pwr.pstate_mhz));
-        } else {
-            findings.push(format!("[OK] CPU thermal: {} C @ {} MHz", tc, pwr.pstate_mhz));
-        }
+        findings.push(thermal::cpu_line(tc, power::thermal_tier(), pwr.pstate_mhz, pwr.fan_duty));
     }
     if let Some(gt) = pwr.gpu_temp_c {
         if gt >= 88 {

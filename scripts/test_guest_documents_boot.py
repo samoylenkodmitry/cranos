@@ -126,11 +126,15 @@ def mode(image, path):
 
 
 def replay_journal(data):
-    """`debugfs` reads the volume without its journal, so `e2fsck` writes the journal to its place first."""
-    for _ in range(2):
-        # After the journal the program opens the file again without the offset and fails. The second run checks.
-        done = subprocess.run(["e2fsck", "-fp", f"{data}?offset=1048576"], capture_output=True, text=True)
+    """`debugfs` reads the volume without its journal, so `e2fsck` writes the journal to its place first.
+    It cannot finish on a volume inside a disk, so it gets a copy of the volume."""
+    volume = data.with_suffix(".volume")
+    copy = ["dd", "bs=1M", "status=none"]
+    subprocess.run([*copy, f"if={data}", f"of={volume}", "skip=1", "conv=sparse"], check=True)
+    done = subprocess.run(["e2fsck", "-fp", volume], capture_output=True, text=True)
     assert done.returncode in (0, 1), done.stdout + done.stderr
+    subprocess.run([*copy, f"if={volume}", f"of={data}", "seek=1", "conv=notrunc"], check=True)
+    volume.unlink()
 
 
 def names(image):

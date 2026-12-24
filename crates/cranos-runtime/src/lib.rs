@@ -14,6 +14,7 @@ pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
 pub mod capture_storage;
+pub mod card_queue;
 pub mod clipboard;
 pub mod clock_rate;
 pub mod close_wait;

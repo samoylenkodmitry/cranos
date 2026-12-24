@@ -44,7 +44,8 @@ OLD, NEW = "the old text", "the new text"
 PROGRAM = r"""#!/bin/bash
 f=$CRANOS_OPEN_FILE d=${f%/*} name=${f##*/} new='the new text'
 report() { echo "REPORT $name $*" | tr "\n\047" "  " >&2; exit 3; }
-[[ $(< "$f") == "the old text" ]] || report "wrong text"
+# The first program already adds text to the held document when the second one opens it.
+[[ $name == hold* || $(< "$f") == "the old text" ]] || report "wrong text"
 case $name in
 in-place*) { printf '%s' "$new" > "$f"; } 2>/tmp/e; report "code=$? $(< /tmp/e)" ;;
 rename*)

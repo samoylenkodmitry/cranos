@@ -340,6 +340,8 @@ pub struct StorageLeaseTable {
     files: Vec<FileClaim>,
     last_file: u64,
     last_generation: u64,
+    /// The starts of the service that refuse requests for claimed files.
+    protectors: Vec<u64>,
     /// No partition may change now. See [`crate::sleeping_linux`].
     pub linux_is_asleep: bool,
 }
@@ -352,6 +354,7 @@ impl StorageLeaseTable {
             files: Vec::new(),
             last_file: 0,
             last_generation: 0,
+            protectors: Vec::new(),
             linux_is_asleep: false,
         }
     }
@@ -468,6 +471,29 @@ impl StorageLeaseTable {
             }
         }
         found
+    }
+
+    /// Notes that this start of the service protects claimed files until it ends.
+    pub fn add_protector(&mut self, generation: u64) {
+        // A service can report twice.
+        if !self.protects_files(generation) {
+            self.protectors.push(generation);
+        }
+    }
+
+    pub fn protects_files(&self, generation: u64) -> bool {
+        self.protectors.contains(&generation)
+    }
+
+    pub fn has_protector(&self) -> bool {
+        !self.protectors.is_empty()
+    }
+
+    /// Returns the start of the service that has the volume of this path and protects claimed files.
+    pub fn protector_of(&self, path: &str) -> Option<u64> {
+        let vol = path.split('/').nth(1)?;
+        let entry = self.entries.iter().find(|e| e.desc.vol_name == vol)?;
+        entry.owner.generation().filter(|&generation| self.protects_files(generation))
     }
 
     /// Reserves a legacy `CRANVOL1` byte range; fails if `storage-service` owns an overlapping partition.
@@ -641,6 +667,7 @@ impl StorageLeaseTable {
     /// Releases all partitions belonging to `generation` back to `HostReadOnly` after clean
     /// `storage-service` shutdown/unmount.
     pub fn release_service_generation(&mut self, generation: u64) -> usize {
+        self.protectors.retain(|&protector| protector != generation);
         let mut released = 0;
         for entry in &mut self.entries {
             if entry.owner.generation() == Some(generation) {

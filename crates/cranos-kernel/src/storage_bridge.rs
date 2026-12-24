@@ -85,12 +85,6 @@ pub(crate) fn main_service() -> &'static Service {
     &SERVICES[0]
 }
 
-/// The service that has the volume now.
-fn service_of(vol_name: &str) -> Option<&'static Service> {
-    let (generation, _) = LEASES.lock().active_service_vol(vol_name)?;
-    service_with(generation)
-}
-
 fn service_with(generation: u64) -> Option<&'static Service> {
     SERVICES.iter().find(|service| generation != 0 && service.generation() == generation)
 }

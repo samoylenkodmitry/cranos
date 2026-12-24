@@ -173,6 +173,12 @@ fn two_services_cannot_use_the_volumes_of_each_other() {
     assert!(table.bounds_check_io(second, 1, 512, 512, false).is_err());
     assert_eq!((table.files_of_service(first).len(), table.files_of_service(second).len()), (1, 0));
 
+    // The protection of a claimed file belongs to one service.
+    table.add_protector(first);
+    let protectors = ["/vol0/a", "/vol2/a", "/vol9/a"].map(|path| table.protector_of(path));
+    assert_eq!(protectors, [Some(first), None, None]);
+    assert!(table.protects_files(first) && !table.protects_files(second));
+
     // A service cannot open a volume of the other one.
     assert!(!table.confirm_mounted(second, "vol0", true));
     assert!(table.confirm_mounted(first, "vol0", true) && table.confirm_mounted(second, "vol2", true));
@@ -180,6 +186,9 @@ fn two_services_cannot_use_the_volumes_of_each_other() {
     // Its end takes away only its own volumes.
     assert_eq!(table.release_service_generation(second), 1);
     assert_eq!((table.active_service_vol("vol0"), table.active_service_vol("vol2")), (Some((first, true)), None));
+    assert_eq!(table.protector_of("/vol0/a"), Some(first));
+    table.release_service_generation(first);
+    assert!(!table.has_protector());
 }
 
 #[test]

@@ -37,7 +37,7 @@ from test_snapshot_store_create_boot import BootRun, check_fs_clean, make_data_d
 HERE = Path(__file__).resolve().parent
 # The disk for the tests has a small NTFS volume already, so the one of this test is the second.
 CATALOG = "pvfs calc_persist+home=dir:/vol0/homes/one Keeps\n"
-ON_NTFS = "pvfs calc_persist+home=dir:/ntfs1/homes/one Windows\n"
+ON_NTFS = "pvfs calc_shared2+home=dir:/ntfs1/homes/one Windows\n"
 CHANGED, MAYBE = "because its files changed.", "because its files may have changed."
 # The text for the person when the program starts fresh.
 STEPS = [(None, None), ("look", None), ("beside", None), ("same-size", CHANGED), ("replace", CHANGED),

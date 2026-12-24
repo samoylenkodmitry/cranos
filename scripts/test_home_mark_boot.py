@@ -43,7 +43,9 @@ CATALOG = """pvfs calc_persist+home=dir:/vol0/homes/one Keeps
 pvfs calc_replace+mount=one=/vol0/homes/one:rw Replaces
 pvfs calc_shared1+home={volume} Volume
 """
-ON_NTFS = "pvfs calc_persist+home=dir:/ntfs0/homes/one Windows\n"
+# The disk with the guest images has an NTFS volume already, so the first one here is the second. The catalog
+# takes each program once.
+ON_NTFS = "pvfs calc_shared2+home=dir:/ntfs1/homes/one Windows\n"
 MANY = "pvfs calc_persist+home=dir:/vol0/homes/many Many\n"
 SUM = r"\[storage-svc\] home ([0-9a-f]{16}): (.*), (\d+) entries in (\d+) us"
 
@@ -168,9 +170,9 @@ def marks(test):
 def ntfs(test):
     """A home on an NTFS disk. The disk does not tell whether another system used it, so each start of the
     storage service needs the sum over the files."""
-    d, test.index, test.vol = test.d, 3, "ntfs0"
+    d, test.index, test.vol = test.d, 3, "ntfs1"
     for folder in ("", "/one", "/two"):
-        test.ok(vfs(d, "mkdir", f"/ntfs0/homes{folder}"))
+        test.ok(vfs(d, "mkdir", f"/ntfs1/homes{folder}"))
     for processors in (2, 1):
         print(f"NTFS, {processors} processors", flush=True)
         test.set_up(3, vcpus=processors)
@@ -178,13 +180,13 @@ def ntfs(test):
         test.expect("no saved memory", "one", False)
         test.expect("no change", "one", True)
         test.expect("no change again", "one", True)
-        test.ok(vfs(d, "write", "/ntfs0/homes/two/note", "beside the home"))
+        test.ok(vfs(d, "write", "/ntfs1/homes/two/note", "beside the home"))
         test.expect("a change beside the home", "one", True)
-        test.ok(vfs(d, "write", "/ntfs0/homes/one/note", "in the home"))
+        test.ok(vfs(d, "write", "/ntfs1/homes/one/note", "in the home"))
         text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(NTFS_CHANGED))
         test.check(f"[home-mark] {NTFS_CHANGED}" in text, "the log has no message")
         test.expect("no change", "one", True)
-        found = vfs(d, "write", "/ntfs0/HOMES/One/note", "another spelling").get("ok")
+        found = vfs(d, "write", "/ntfs1/HOMES/One/note", "another spelling").get("ok")
         print(f"  this disk {'finds' if found else 'does not find'} the home under another spelling", flush=True)
         test.expect("a change under another spelling", "one", not found)
         test.expect("no change", "one", True)
@@ -195,16 +197,13 @@ def ntfs(test):
             sums = re.findall(SUM, test.log.read_text(errors="replace")[at:])
             test.check(any(state == "no file changed" for _, state, *_ in sums), f"no proof in the log: {sums}")
     # The last system did not unmount this disk. CranOS only reads it, so no home on it has a mark.
-    test.check(vfs(d, "write", "/ntfs1/note", "x").get("ok") is not True, "CranOS writes on a dirty disk")
+    test.check(vfs(d, "write", "/ntfs2/note", "x").get("ok") is not True, "CranOS writes on a dirty disk")
 
 
 def many(test):
     """The time of a sum over many files."""
+    test.use(0)
     deadline = time.monotonic() + 60
-    while len(test.d.get("/config")["catalog"]) < 4:
-        assert time.monotonic() < deadline, "no catalog"
-        time.sleep(0.1)
-    test.use(3)
     while not (sums := re.findall(SUM, test.log.read_text(errors="replace"))):
         assert time.monotonic() < deadline, "no sum in the log"
         time.sleep(0.1)
@@ -292,8 +291,8 @@ def main():
         build_test_image(tmp / "pvfs.img")
         volume = tmp / "volume.img"
         windows = ntfs_disk(tmp) if not args.old_storage and not args.files else None
-        (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=create(volume, 256)) + (ON_NTFS if windows else "")
-                                       + (MANY if args.files else ""))
+        rows = CATALOG.format(volume=create(volume, 256)) + (ON_NTFS if windows else "")
+        (tmp / "LINUX.CFG").write_text(MANY if args.files else rows)
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         build_data_disk(tmp / "pvfs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,

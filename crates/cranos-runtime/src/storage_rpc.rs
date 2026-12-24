@@ -503,6 +503,13 @@ impl PooledVfsChannel {
         Some(req)
     }
 
+    /// The desktop core cannot work on this request now. [`Self::take_submitted`] returns it again.
+    pub fn put_back(&mut self, req: PooledVfsReq) {
+        if matches!(self.state, PooledVfsState::InFlight { vcpu_id, .. } if vcpu_id == req.vcpu_id) {
+            self.state = PooledVfsState::Submitted(req);
+        }
+    }
+
     /// Records the BSP hypercall return value for `vcpu_id`, transitioning `InFlight -> Completed`.
     ///
     /// Returns `true` when `vcpu_id` should be woken via `PoolScheduler::wake_vcpu`.

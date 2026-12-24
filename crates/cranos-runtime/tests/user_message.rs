@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
-    network_refresh_failure, windows_vm_failure,
+    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
+    network_refresh_failure, stick_not_opened, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -324,5 +324,32 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
     let long = format!("/data0/{}.txt", "a long name ".repeat(20));
     for path in ["/esp0/NEW.CFG", "", &long] {
         assert_clean_toast(&file_not_saved(path, "the NVMe disk is busy"));
+    }
+}
+
+#[test]
+fn an_ended_program_has_its_name_and_no_word_about_the_start() {
+    assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
+    for name in ["", "Two\nlines", &"long name ".repeat(30)] {
+        let title = app_ended(name);
+        assert_clean_toast(&title);
+        assert!(!title.contains("start"), "{title:?}");
+    }
+}
+
+#[test]
+fn a_stick_that_does_not_open_says_what_to_do() {
+    for (raw, text) in [
+        ("all SMP pool slots are busy", "Too many programs are open. Close one of them"),
+        ("no physical arena for micro-VM", "The memory is low. Close a program"),
+        ("out of 2 MiB frames", "The memory is low. Close a program"),
+        ("fat32 read /esp/EFI/cranos/STORAGE.CPO: not found", "Reinstall the CranOS boot files"),
+        ("invalid storage-service bzImage", "Reinstall the CranOS boot files"),
+        ("storage-service requires host LAPIC preemption timer", "hardware virtualization is off"),
+        ("something else", "Open the stick again"),
+    ] {
+        let said = stick_not_opened(raw);
+        assert!(said.contains(text), "{raw}: {said}");
+        assert!(!said.contains(raw));
     }
 }

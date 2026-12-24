@@ -342,7 +342,8 @@ pub fn start_stick_service(place: usize, number: usize) -> Result<(), String> {
         if let Err(why) = &result {
             crate::kprintln!("[storage-service] no service for usb disk {number}: {why}");
         }
-        crate::sticks::ended(place, result.map_or_else(End::NotStarted, |()| End::Ran));
+        let not_started = |why: String| End::NotStarted(cranos_runtime::user_message::stick_not_opened(&why).into());
+        crate::sticks::ended(place, result.map_or_else(not_started, |()| End::Ran));
     })
 }
 
@@ -3199,6 +3200,7 @@ fn start_with_shared_home(
     )?;
     slot.start(|| {
         (id, async move {
+            let mut programs = alloc::vec![(target.label.clone(), Some(target.clone()))];
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
                 if crate::ext4::container_image_has_root_file(&target.disk(), GROUP_HOME_MARKER) {
@@ -3206,6 +3208,14 @@ fn start_with_shared_home(
                     // give it to the next applications.
                     let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
                     let result = crate::svm::run_installed_with_handoff(&host, binding, first).await;
+                    let catalog = crate::live_window::catalog();
+                    if crate::live_window::has_shown(binding, None) {
+                        // A program that ended before the guest has its own panel.
+                        programs = crate::zygote_bridge::programs_of(&catalog, binding)
+                            .into_iter()
+                            .map(|(_, name, app)| (name, app.and_then(|app| catalog.get(app).cloned())))
+                            .collect();
+                    }
                     drop(group);
                     return result;
                 }
@@ -3219,9 +3229,7 @@ fn start_with_shared_home(
             .await;
             if let Err(reason) = result {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
-                let notice =
-                    cranos_runtime::user_message::app_launch_failure(&target.label, &reason);
-                lease.failed(&notice);
+                lease.ended(programs, &reason);
             }
         })
     })?;
@@ -3308,9 +3316,11 @@ fn start_entry(
             let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
             if let Err(reason) = run.await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
-                let notice =
-                    cranos_runtime::user_message::app_launch_failure(&target.label, &reason);
-                lease.failed(&notice);
+                if builder.is_some() {
+                    lease.failed(&cranos_runtime::user_message::app_launch_failure(&target.label, &reason));
+                } else {
+                    lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+                }
             }
             if let Some(ref mut b) = builder {
                 b.mark_exited();
@@ -3394,8 +3404,7 @@ pub fn start_zygote_group_vm(
                 crate::svm::run_zygote_group_vm(&group_s, &image_s, venus, web, lease.0).await
             {
                 crate::kprintln!("[zygote] group '{group_s}' failed: {err}");
-                let notice = cranos_runtime::user_message::app_launch_failure(&group_s, &err);
-                lease.failed(&notice);
+                lease.ended(alloc::vec![(group_s.clone(), None)], &err);
             }
         })
     })
@@ -3490,8 +3499,7 @@ fn start_guest_inner(
         let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
         if let Err(reason) = run.await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
-            let notice = cranos_runtime::user_message::app_launch_failure(&target.label, &reason);
-            lease.failed(&notice);
+            lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
         }
     }));
     match result {

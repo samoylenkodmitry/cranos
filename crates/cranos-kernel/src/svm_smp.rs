@@ -5,6 +5,7 @@
 //! network, USB, storage, and host-side proxy service. Works identically for both
 //! Shared Venus (`render=venus+vcpus=N`) and Exclusive Direct-GPU (`render=direct+vcpus=N`).
 
+pub(crate) mod direct_vfs;
 mod pool;
 
 use alloc::boxed::Box;
@@ -772,6 +773,9 @@ fn poll_pooled_vfs(
     let mut progressed = false;
 
     if pending.is_none() {
+        *pending = shared.handed_vfs.lock().take();
+    }
+    if pending.is_none() {
         let submitted = shared.pooled_vfs.lock().take_submitted();
         if let Some(req) = submitted {
             progressed = true;
@@ -812,8 +816,9 @@ fn poll_pooled_vfs(
                     return true;
                 }
                 Ok((out_magic, vfs_req)) => {
-                    match crate::vfs_ro::prepare_rpc_v2(req.binding, vfs_req, max_payload) {
-                        crate::vfs_ro::VfsRpcDispatch::Immediate(reply) => {
+                    let dispatch = crate::vfs_ro::prepare_rpc_v2(req.binding, vfs_req, max_payload);
+                    match dispatch.run_local() {
+                        crate::vfs_ro::DesktopDispatch::Reply(reply) => {
                             let ret = unsafe {
                                 write_vfs_ro_reply(
                                     &shared.mem,
@@ -828,7 +833,7 @@ fn poll_pooled_vfs(
                             finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
                             return true;
                         }
-                        crate::vfs_ro::VfsRpcDispatch::StorageService(fwd) => {
+                        crate::vfs_ro::DesktopDispatch::StorageService(fwd) => {
                             let op = fwd.opcode();
                             match fwd.submit(req.binding) {
                                 Ok((ticket, pending_reply)) => {
@@ -978,9 +983,16 @@ pub(super) struct SmpShared<'a> {
     notify: [VcpuNotify; MAX_VM_VCPUS],
     proxy: BspVmProxy,
     pooled_vfs: SpinMutex<PooledVfsChannel>,
+    /// An open request from the processor of the guest for the desktop core. See [`direct_vfs`].
+    handed_vfs: SpinMutex<Option<BspPendingVfs>>,
 }
 
 impl<'a> SmpShared<'a> {
+    #[inline]
+    fn is_stopping_or_frozen(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.snapshot_freeze.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub(super) fn is_snapshot_frozen(&self) -> bool {
         self.snapshot_freeze.load(Ordering::Acquire)
@@ -1366,6 +1378,8 @@ impl Drop for PooledVmGuard<'_, '_> {
         SMP_VFS_PENDING[self.slot_idx].store(false, Ordering::Release);
         wake_vcpu_mask(self.slot_idx, vfs_wakes);
         pool::stop_and_detach_pooled_vm(self.slot_idx);
+        // No processor of the guest runs any more. A request that nobody took ends here.
+        drop(self.shared.handed_vfs.lock().take());
         crate::gpu_bridge::set_smp_client_wake_apic(self.slot_idx, None);
         release_smp_slot_for(self.shared.slot);
     }
@@ -3285,35 +3299,41 @@ pub(super) unsafe fn run_vcpu_slice(
                         }
                         HC_VFS_RO => {
                             let cr3 = rd_u64(v, SAVE_CR3);
-                            if pool_ap_idx.is_some()
+                            if let Some(ap_idx) = pool_ap_idx
                                 && let Some(slot_idx) = shared.pooled_slot
                             {
                                 if let Some(Window::Application(id, ..)) = shared.window {
                                     shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
-                                    let submit = {
-                                        let mut ch = shared.pooled_vfs.lock();
-                                        let sub = ch.submit(PooledVfsReq {
-                                            vcpu_id,
-                                            binding: id,
-                                            cr3,
-                                            gva: regs.rbx,
-                                            len: regs.rcx as usize,
-                                            next_rip: next_pc,
-                                        });
-                                        if matches!(sub, PooledVfsSubmit::SubmittedYield) {
-                                            SMP_VFS_PENDING[slot_idx].store(true, Ordering::Release);
-                                        }
-                                        sub
+                                    let req = PooledVfsReq {
+                                        vcpu_id,
+                                        binding: id,
+                                        cr3,
+                                        gva: regs.rbx,
+                                        len: regs.rcx as usize,
+                                        next_rip: next_pc,
                                     };
+                                    let submit = shared.pooled_vfs.lock().submit_direct(req);
                                     match submit {
                                         PooledVfsSubmit::SubmittedYield => {
-                                            waiting_pooled_vfs = true;
-                                            crate::smp::wake_bsp();
-                                            slice_result = VcpuSliceResult::Halted {
-                                                deadline_tsc: None,
-                                                poll_1ms: false,
-                                            };
-                                            break;
+                                            match direct_vfs::run(slot_idx, ap_idx, shared, req) {
+                                                direct_vfs::Direct::Done(ret) => {
+                                                    wr_u64(v, SAVE_RAX, ret);
+                                                    wr_u64(v, SAVE_RIP, next_pc);
+                                                }
+                                                direct_vfs::Direct::Desktop => {
+                                                    waiting_pooled_vfs = true;
+                                                    crate::smp::wake_bsp();
+                                                    slice_result = VcpuSliceResult::Halted {
+                                                        deadline_tsc: None,
+                                                        poll_1ms: false,
+                                                    };
+                                                    break;
+                                                }
+                                                direct_vfs::Direct::Ended => {
+                                                    wr_u64(v, SAVE_RAX, u64::MAX);
+                                                    wr_u64(v, SAVE_RIP, next_pc);
+                                                }
+                                            }
                                         }
                                         PooledVfsSubmit::BusyYield => {
                                             slice_result = VcpuSliceResult::Halted {
@@ -4364,6 +4384,7 @@ pub(crate) async fn run_smp_guest<'a>(
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],
         proxy: BspVmProxy::new(slot),
         pooled_vfs: SpinMutex::new(PooledVfsChannel::new()),
+        handed_vfs: SpinMutex::new(None),
     });
 
     if let Some(slot_idx) = pooled_slot {

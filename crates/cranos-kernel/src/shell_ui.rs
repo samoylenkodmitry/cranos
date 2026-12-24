@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::time::Duration;
 
 use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
@@ -1478,6 +1479,14 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
+    for (panel, title, opens) in crate::ended_programs::panels() {
+        let rect = place(64.0 + 17.0 * banner_rows(ENDED_TEXT) as f32 + 34.0);
+        let shared = Rc::clone(shared);
+        cranpose::key(("ended", panel), move || {
+            let (shared, title) = (Rc::clone(&shared), title.clone());
+            Banner(format!("__ended:{panel}"), rect, move || EndedPanel(&shared, panel, title.clone(), opens));
+        });
+    }
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
         return;
     }
@@ -1590,6 +1599,34 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));
                     let tag = end_tag(panel, "session-end:anyway");
                     PushButton(tag, label.into(), ButtonKind::Destructive, true, anyway);
+                }
+            },
+        );
+    });
+}
+
+const ENDED_TEXT: &str = "Changes that it did not save are lost.";
+
+/// A program that ended without a wish of the person. The panel stays until a click.
+#[composable(no_skip)]
+fn EndedPanel(shared: &Shared, panel: u64, title: String, opens: bool) {
+    let shared = Rc::clone(shared);
+    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
+        let title = title.clone();
+        Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
+            Message(Symbol::Info, title.clone(), ENDED_TEXT.into());
+        });
+        let shared = Rc::clone(&shared);
+        Row(
+            Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
+            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+            move || {
+                Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                let close = act(&shared, UiAction::CloseEnded(panel));
+                PushButton(format!("ended:close:{panel}"), "Close".into(), ButtonKind::Normal, true, close);
+                if opens {
+                    let open = act(&shared, UiAction::OpenAgain(panel));
+                    PushButton(format!("ended:open:{panel}"), "Open Again".into(), ButtonKind::Primary, true, open);
                 }
             },
         );
@@ -1719,28 +1756,62 @@ pub fn app_icon(id: AppId) -> AppIcon {
     }
 }
 
-/// Draws the wallpaper with all cores, because the first frame waits for it.
-fn wallpaper_pixels(look: cranos_shell::theme::Appearance, (width, height): (u32, u32)) -> Vec<u8> {
-    let picture = cranos_shell::wallpaper::Picture::new(look, width, height);
-    let (row, rows) = (picture.row_bytes(), height as usize);
-    let mut pixels = vec![0u8; row * rows];
-    let workers = crate::smp::physical_cores().clamp(1, 16);
-    // The pooled cores must not allocate.
-    let mut columns: Vec<_> = (0..workers).map(|_| picture.columns()).collect();
-    let (out, columns) = (pixels.as_mut_ptr() as usize, columns.as_mut_ptr() as usize);
-    crate::smp::parallel_run(workers, &|worker, total| {
-        let (first, end) = (rows * worker / total, rows * (worker + 1) / total);
-        // SAFETY: each worker has its own rows and its own columns, and `parallel_run` returns
-        // after the last worker, while both vectors are alive.
-        let (band, columns) = unsafe {
-            (
-                core::slice::from_raw_parts_mut((out as *mut u8).add(first * row), (end - first) * row),
-                &mut *(columns as *mut Vec<cranos_shell::wallpaper::Column>).add(worker),
-            )
-        };
-        picture.draw(first, band, columns);
-    });
-    pixels
+/// A wallpaper in work. The desktop draws the first one at once. It draws the wallpaper of a new
+/// look in steps, so it keeps its frames and shows the picture after the last step.
+struct Drawing {
+    picture: cranos_shell::wallpaper::Picture,
+    size: (u32, u32),
+    pixels: Vec<u8>,
+    /// Rows that are ready.
+    done: usize,
+}
+
+impl Drawing {
+    /// Pixels of one step. Two processors of an emulator need about 4 ms for them.
+    const STEP: usize = 1 << 18;
+
+    fn new(look: cranos_shell::theme::Appearance, size: (u32, u32)) -> Self {
+        let picture = cranos_shell::wallpaper::Picture::new(look, size.0, size.1);
+        let pixels = vec![0u8; picture.row_bytes() * size.1 as usize];
+        Self { picture, size, pixels, done: 0 }
+    }
+
+    /// Draws the next `rows` rows with all cores.
+    fn draw(&mut self, rows: usize) {
+        let (picture, row) = (&self.picture, self.picture.row_bytes());
+        let first = self.done;
+        self.done = (first + rows).min(self.size.1 as usize);
+        let rows = self.done - first;
+        let workers = crate::smp::physical_cores().clamp(1, 16);
+        // The pooled cores must not allocate.
+        let mut columns: Vec<_> = (0..workers).map(|_| picture.columns()).collect();
+        let (out, columns) = (self.pixels.as_mut_ptr() as usize, columns.as_mut_ptr() as usize);
+        crate::smp::parallel_run(workers, &|worker, total| {
+            let (from, end) = (first + rows * worker / total, first + rows * (worker + 1) / total);
+            // SAFETY: each worker has its own rows and its own columns, and `parallel_run` returns
+            // after the last worker, while both vectors are alive.
+            let (band, columns) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut((out as *mut u8).add(from * row), (end - from) * row),
+                    &mut *(columns as *mut Vec<cranos_shell::wallpaper::Column>).add(worker),
+                )
+            };
+            picture.draw(from, band, columns);
+        });
+    }
+
+    fn finish(mut self) -> Option<ImageBitmap> {
+        self.draw(self.size.1 as usize);
+        ImageBitmap::from_rgba8(self.size.0, self.size.1, self.pixels).ok()
+    }
+
+    async fn finish_in_steps(mut self) -> Option<ImageBitmap> {
+        while self.done < self.size.1 as usize {
+            self.draw((Self::STEP / self.size.0.max(1) as usize).max(1));
+            delay(Duration::from_millis(1)).await;
+        }
+        self.finish()
+    }
 }
 
 /// Wallpaper of the desktop. It is one picture in the size of the screen.
@@ -1748,12 +1819,14 @@ fn wallpaper_pixels(look: cranos_shell::theme::Appearance, (width, height): (u32
 pub fn Wallpaper(width: f32, height: f32) {
     let look = cranos_shell::theme::appearance();
     let size = crate::cranpose_services_host::screen_pixels();
-    let draw = move || ImageBitmap::from_rgba8(size.0, size.1, wallpaper_pixels(look, size)).ok();
-    let shown = cranpose::rememberMutableStateOf(|| (look, draw()));
-    if shown.get_non_reactive().0 != look {
-        shown.set((look, draw()));
-    }
-    let picture = shown.get_non_reactive().1;
+    let shown = cranpose::rememberMutableStateOf(|| (look, Drawing::new(look, size).finish()));
+    LaunchedEffect(look, async move |_| {
+        if shown.get_non_reactive().0 != look {
+            delay(Duration::from_millis(1)).await;
+            shown.set((look, Drawing::new(look, size).finish_in_steps().await));
+        }
+    });
+    let picture = shown.get().1;
     Box(
         Modifier::empty().fill_max_size().draw_behind(move |scope| {
             if let Some(picture) = picture.clone() {

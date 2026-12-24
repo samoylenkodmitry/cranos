@@ -23,7 +23,7 @@ use crate::xhci;
 
 /// The guest of a stick says in this time which volumes it opened.
 const START_NS: u64 = 25_000_000_000;
-const SLOW: &str = "The stick did not open in time. Pull it out and plug it in again.";
+const SLOW: &str = "The stick did not open in time. The computer can be busy. Open it again, or pull it out and plug it in again.";
 /// A stick from the first time after the start can be the one that CranOS started from. A slow stick
 /// needs some seconds before it answers.
 const FIRST_NS: u64 = 60_000_000_000;

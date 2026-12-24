@@ -10,9 +10,10 @@ pull    Pull a stick during a copy and during the look at a file. Put the sticks
 many    Four sticks are open. The fifth one gets a text.
 crash   The file service of a stick ends by itself. The files of the computer stay open.
 slow    A stick answers after 0.4 s. The desktop does not wait for it.
+program Two Linux programs run on four processors. One of them has a file of the stick open at the pull.
 
-The host needs KVM with nested AMD SVM, e2fsprogs, dosfstools, the tools for exFAT and a C compiler with a static
-libc. Pass the CranOS guest kernel. A stick is a file on the host, so the test does not replace a run on
+The host needs KVM with nested AMD SVM, e2fsprogs, dosfstools, the tools for exFAT, Arch Linux packages for the
+image of the programs and a C compiler with a static libc. Pass the CranOS guest kernel. A stick is a file on the host, so the test does not replace a run on
 hardware.
 """
 import argparse
@@ -30,8 +31,10 @@ import time
 
 from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
+from linux_guest import live_bytes
 from make_usb_image import build_image
 from test_file_ops_boot import LINUX, MIB, WINDOWS, Files, file_system, forget, write_disk
+from test_pooled_vfs_boot import SCRIPTS, build_initrd, linux_build
 from test_rust_app import Desktop
 from test_shell_boot import turns_off
 from test_storage_faults_boot import BUILD, start, vfs
@@ -43,6 +46,17 @@ PERSON_MIB = 192
 BIG = 20 * MIB
 TEXT = "Bread, milk and a new lamp for the hall."
 GONE = "The USB stick is not there any more."
+# The kernel log shows the error output of a program after its end.
+READER = r"""#!/bin/bash
+f=$CRANOS_OPEN_FILE; exec 3< "$f"; n=0
+while dd if="$f" of=/tmp/part bs=64k skip=$n count=1 2>/tmp/e && [[ -s /tmp/part ]]; do n=$((n + 1)); sleep .2; done
+cat <&3 >/dev/null 2>/tmp/held; held=$?
+echo "REPORT parts=$n held=$held $(tail -n 1 /tmp/held)" >&2; exit 3
+"""
+WORKER = r"""#!/bin/bash
+n=0; while :; do n=$((n + 1)); echo "$n" > /host/work/alive; sleep .5; done
+"""
+CATALOG = "programs reader Reader\nprograms worker+mount=work=/vol0/photos:rw Worker\n"
 
 
 class Person(Files):
@@ -113,12 +127,13 @@ def digest(path):
     return whole.hexdigest()
 
 
-def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=()):
-    """Runs CranOS with one disk inside. `sticks` are images at the ports 1, 2 and so on."""
+def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
+    """Runs CranOS with one disk inside. `sticks` are images at the ports 1, 2 and so on. `files` go to
+    the boot disk."""
     subprocess.run(["bash", BUILD, tmp / "storage.cpio", *flags], check=True, stdout=subprocess.DEVNULL)
     token = secrets.token_hex(32)
     build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
-                extra_esp_files=[("STORAGE.CPO", str(tmp / "storage.cpio"))],
+                extra_esp_files=[("STORAGE.CPO", str(tmp / "storage.cpio")), *files],
                 net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
     endpoint = tmp / "usb.qmp"
     endpoint.unlink(missing_ok=True)
@@ -212,15 +227,18 @@ def make_sticks(tmp, args):
     return images
 
 
-def person_disk(tmp):
-    """The disk in the computer. Each case gets a new one."""
+def person_disk(tmp, files=None, size=PERSON_MIB):
+    """The disk in the computer. Each case gets a new one. `files` are more files on it."""
     person = tmp / "person"
     shutil.rmtree(person, ignore_errors=True)
     for folder in ("boot", "docs", "photos"):
         (person / folder).mkdir(parents=True)
     shutil.copyfile(tmp / "kernel", person / "boot/vmlinuz-linux-lts")
     (person / "docs/report.txt").write_text("the report")
-    write_disk(tmp / "data.img", [file_system(tmp, person, PERSON_MIB)])
+    for name, source in (files or {}).items():
+        (person / name).parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, person / name)
+    write_disk(tmp / "data.img", [file_system(tmp, person, size)])
     return tmp / "data.img"
 
 
@@ -268,7 +286,11 @@ def files_case(tmp, args, images):
                                ("copy", "/vol0/docs/report.txt", {"to": f"/{vol}"})):
             why = p.refused(op, path, **more)
             assert why == "CranOS cannot change files on PHOTOS yet. You can copy files from it.", (op, why)
-        p.open(f"{vol}:/pictures", "lamp.bin")
+        for folder in (f"/{vol}/pictures", f"{vol}:/pictures"):
+            p.open("vol0:/docs", "report.txt")
+            assert p.says("Linux Disk/docs"), "the title bar does not name the disk"
+            p.open(folder, "lamp.bin")
+            assert p.says("PHOTOS/pictures"), f"the title bar does not name the stick of {folder}"
         p.d.screen("files-folder")
         p.eject(vol, "PHOTOS")
         p.wait(lambda: p.rows() and "lamp.bin" not in p.rows(), "the window stays in the stick")
@@ -412,7 +434,8 @@ def many_case(tmp, args, images):
             assert p.text(f"/{vol}/shopping list.txt") == TEXT, vol
         # The service of the disks inside the computer has its place beside four sticks.
         start(p.client)
-        assert p.text("/vol0/docs/report.txt") == "the report"
+        reply = vfs(p.client, "read", "/vol0/docs/report.txt")
+        assert reply["ok"] and reply["text"] == "the report", reply
         title = next(title for title, stick in sticks.items() if stick["vol"] == vols[1])
         p.eject(vols[1], title)
         p.look_into(vols[4], "shopping list.txt")
@@ -472,6 +495,88 @@ def slow_case(tmp, args, images):
     boot(tmp, args, person_disk(tmp), exercise, name="slow")
 
 
+def build_programs(tmp):
+    """An image with two programs that have no window."""
+    tree = tmp / "programs"
+    image = linux_build.Image(tree)
+    image.base(tmp)
+    subprocess.run(["cc", "-O2", SCRIPTS / "linux_app/vfs_ro.c", "-o", tmp / "vfs_ro"], check=True)
+    image.binary(tmp / "vfs_ro", "vfs_ro")
+    for marker in ("cran-vfs-ro-v1", "cran-vfs-daemon-v1"):
+        image.write(f"etc/{marker}", "1\n")
+    for command in ("dd", "sleep", "tail"):
+        image.binary(f"/usr/bin/{command}")
+    for name, text in (("reader", READER), ("worker", WORKER)):
+        image.write(f"apps/{name}.sh", text)
+        (tree / f"apps/{name}.sh").chmod(0o755)
+    size = sum(path.stat().st_size for path in tree.rglob("*") if path.is_file() and not path.is_symlink())
+    out = tmp / "programs.img"
+    with out.open("wb") as file:
+        file.truncate((size // MIB + 128) * MIB)
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, out], check=True)
+    return out
+
+
+def processor_seconds():
+    """The time that the emulator used on the processors of this computer."""
+    pid = subprocess.check_output(["pgrep", "-P", str(os.getpid()), "qemu"], text=True).split()[0]
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def load(seconds=10):
+    before = processor_seconds()
+    time.sleep(seconds)
+    return (processor_seconds() - before) / seconds
+
+
+def program_case(tmp, args, images):
+    program = build_programs(tmp)
+    build_initrd(tmp / "CRANOSBL.CPO")
+    (tmp / "LINUX.CFG").write_text(CATALOG)
+    disk = person_disk(tmp, {"cranos/programs.img": program, "cranos/vmlinuz-cranos-app": tmp / "kernel",
+                             "cranos/vmlinuz-cranos-storage": tmp / "kernel"}, 192 + (program.stat().st_size >> 20))
+    counted = FaultDisk(images["PHOTOS"], tmp / "program.sock")
+
+    def exercise(p):
+        def opens(path, program):
+            reply = p.d.post("/files/open", {"path": path, "target": f"container:programs/{program}"})
+            assert reply["ok"], reply
+
+        def works():
+            old = p.text("/vol0/photos/alive")
+            p.wait(lambda: p.text("/vol0/photos/alive") not in (old, None, ""), "the other program stands", 30)
+
+        open_files(p)
+        start(p.client)
+        opens("/vol0/docs/report.txt", "worker")
+        p.wait(lambda: p.text("/vol0/photos/alive"), "the first program does not start", 60)
+        vol = p.plug("PHOTOS", counted, 1)
+        without, memory = load(), live_bytes(p.d)
+        p.look_into(vol, "shopping list.txt")
+        opened = live_bytes(p.d)
+        print(f"  the service of a stick: {(opened - memory) >> 20} MiB, and it takes {load() - without:+.3f} processors", flush=True)
+        opens(f"/{vol}/pictures/lamp.bin", "reader")
+        for _ in range(2):
+            reads = counted.count["read"]
+            p.wait(lambda: counted.count["read"] > reads, "the program does not read the stick", 60)
+        works()
+        p.d.screen("files-program")
+        p.machine.call("device_del", id="PHOTOS")
+        p.answers()
+        report = p.wait(lambda: re.search(r"REPORT (parts=\d+ held=\d+.*)", p.log.read_text(errors="replace")), "the program waits for the stick", 40)[1]
+        print(f"  the program: {report}", flush=True)
+        assert re.match(r"parts=[1-9]\d* held=1 .*error", report), report
+        p.wait(lambda: f"files:place:{vol}" not in p.shown(), "the row stays without its stick")
+        works()
+        again = p.plug("Camera", images["Camera"], 2)
+        p.look_into(again, "shopping list.txt")
+        works()
+
+    boot(tmp, args, disk, exercise, name="program",
+         files=[(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO")])
+
+
 CASES = {
     "files": (files_case, "sticks open, copy to the computer and eject"),
     "start": (start_case, "sticks from the start of CranOS open"),
@@ -479,6 +584,7 @@ CASES = {
     "many": (many_case, "at most four sticks are open"),
     "crash": (crash_case, "a file service that ends takes only its own stick away"),
     "slow": (slow_case, "the desktop does not wait for a slow stick"),
+    "program": (program_case, "a program gets an error for a pulled stick, and the other program goes on"),
 }
 
 

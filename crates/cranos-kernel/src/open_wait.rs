@@ -83,14 +83,16 @@ pub fn hold(entry: &Entry, open: Open, what: &str) -> Result<String, String> {
 pub fn poll(shared: &Shared) -> bool {
     let ready = storage_bridge::is_service_ready();
     if !WAS_READY.swap(ready, Ordering::Relaxed) && ready {
-        // The pictures of some programs can be on a volume that only the service reads.
+        // Some images can be on a volume that only the service reads.
+        crate::disk_look::start();
         crate::program_icons::retry();
     }
     if WAITING.lock().is_empty() {
         return false;
     }
     let now = now_nanos();
-    let ended = ready || !crate::tools::is_storage_service_running();
+    // The look tells if a program takes links.
+    let ended = if ready { !crate::disk_look::is_running() } else { !crate::tools::is_storage_service_running() };
     let ready: Vec<Waiting> = WAITING.lock().extract_if(.., |w| ended || now >= w.until_ns).collect();
     let changed = !ready.is_empty();
     for waiting in ready {

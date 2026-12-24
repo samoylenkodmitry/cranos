@@ -5061,6 +5061,7 @@ impl NetStack {
     }
 
     fn receive_address(&mut self, iface: IfaceId, frame: &[u8]) -> bool {
+        crate::pal::event_time();
         let Some(idx) = self.iface_idx(iface) else {
             return false;
         };

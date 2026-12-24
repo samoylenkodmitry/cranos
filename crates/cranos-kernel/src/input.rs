@@ -383,6 +383,7 @@ fn unlock() {
 }
 
 pub fn push(ev: InputEvent) {
+    crate::pal::event_time();
     let mut cancel = false;
     match ev {
         InputEvent::MouseMove { dx, dy } => {

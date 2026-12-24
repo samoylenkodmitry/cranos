@@ -70,12 +70,6 @@ pub fn disk_info(disk_idx: usize) -> Option<BlockDiskInfo> {
     })
 }
 
-/// Returns the number of the disk for [`xhci`], or nothing for a disk inside the computer. The
-/// numbers of the NVMe and SATA disks do not change after the start.
-pub fn usb_number(disk_idx: usize) -> Option<usize> {
-    disk_idx.checked_sub(nvme::disk_count() + ahci::disk_count())
-}
-
 pub fn read_bytes(disk_idx: usize, byte_offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
     let n_nvme = nvme::disk_count();
     if disk_idx < n_nvme {

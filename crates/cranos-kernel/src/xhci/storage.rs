@@ -128,10 +128,10 @@ struct Limits {
 type Outcome = Result<Vec<u8>, Fault>;
 
 /// The caller gets the outcome here. It can go away at any time.
-pub struct Reply(Arc<SpinMutex<Option<Outcome>>>);
+struct Reply(Arc<SpinMutex<Option<Outcome>>>);
 
 impl Reply {
-    pub fn take(&self) -> Option<Outcome> {
+    fn take(&self) -> Option<Outcome> {
         self.0.lock().take()
     }
 }
@@ -367,7 +367,8 @@ impl XhciController {
 
     /// Advances the work on each stick. No call waits for a stick.
     pub(super) fn step_sticks(&mut self) {
-        if self.sticks.is_empty() {
+        // The work of a stick stays on the desktop core.
+        if self.sticks.is_empty() || !crate::core_tls::is_bsp() {
             return;
         }
         let now = cpu::now_nanos();
@@ -596,22 +597,14 @@ pub fn keeps_awake() -> bool {
     sticks().any(|stick| !matches!(stick.waits, Waits::Nothing) && now.saturating_sub(stick.asked) < AWAKE)
 }
 
-fn submit(number: usize, offset: u64, len: usize, first: bool) -> Reply {
+/// Reads bytes in later turns of the desktop core.
+fn read(number: usize, offset: u64, len: usize) -> Reply {
     let (answer, reply) = Answer::new();
-    if let Some(stick) = sticks().find(|stick| stick.number == number && stick.shape().is_some()) {
-        let request = Request { offset, len, answer };
-        if first {
-            stick.queue.push_front(request);
-        } else {
-            stick.queue.push_back(request);
-        }
+    let stick = sticks().find(|stick| stick.number == number && stick.shape().is_some());
+    if let Some(stick) = stick.filter(|_| crate::core_tls::is_bsp()) {
+        stick.queue.push_back(Request { offset, len, answer });
     }
     reply
-}
-
-/// Reads bytes in later turns of the desktop core.
-pub fn read(number: usize, offset: u64, len: usize) -> Reply {
-    submit(number, offset, len, false)
 }
 
 /// Reads bytes for a caller that cannot do other work. A stick that does not answer stops the
@@ -623,7 +616,7 @@ pub fn read_bytes(number: usize, offset: u64, target: &mut [u8]) -> Result<(), &
         if sticks().any(|stick| stick.number == number && stick.stuck) {
             return Err(SLOW);
         }
-        let reply = submit(number, at, part.len(), true);
+        let reply = read(number, at, part.len());
         let end = cpu::now_nanos().saturating_add(PATIENCE);
         let data = loop {
             if let Some(outcome) = reply.take() {
@@ -638,6 +631,9 @@ pub fn read_bytes(number: usize, offset: u64, target: &mut [u8]) -> Result<(), &
             poll_transfers_only();
             core::hint::spin_loop();
         };
+        if data.len() != part.len() {
+            return Err(Fault::Broken.text());
+        }
         part.copy_from_slice(&data);
         at += part.len() as u64;
     }

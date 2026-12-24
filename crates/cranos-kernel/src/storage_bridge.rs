@@ -69,8 +69,6 @@ static SERVICE_POOLED_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 struct Part {
     channel: ApBlkChannel,
     disk: SpinMutex<Option<OpenDisk>>,
-    /// The answer of a USB disk comes here.
-    usb: SpinMutex<Option<crate::xhci::Reply>>,
 }
 
 /// The requests of the storage guest to its partitions. [`StorageLeaseTable`] checks the bounds.
@@ -87,7 +85,6 @@ impl StoragePartBlkChannel {
                 Part {
                     channel: ApBlkChannel::new(),
                     disk: SpinMutex::new(None),
-                    usb: SpinMutex::new(None),
                 }
             }; MAX_STORAGE_PARTITIONS],
         }
@@ -118,7 +115,6 @@ impl StoragePartBlkChannel {
         self.generation.store(generation, Ordering::Release);
         for (index, part) in self.parts.iter().enumerate() {
             part.channel.reset();
-            *part.usb.lock() = None;
             *part.disk.lock() = slots
                 .iter()
                 .find(|slot| slot.slot == index)
@@ -144,19 +140,11 @@ impl StoragePartBlkChannel {
         for (slot, part) in self.parts.iter().enumerate() {
             ended |= part.channel.step(|request, job| {
                 let mut disk = part.disk.lock();
-                let mut usb = part.usb.lock();
                 if let Some(request) = request {
-                    *usb = None;
                     match start(generation, slot, request, *disk) {
-                        Ok(Started::Nvme(started)) => *job = Some(started),
-                        Ok(Started::Usb(reply)) => *usb = Some(reply),
+                        Ok(started) => *job = Some(started),
                         Err(reply) => return Some(reply),
                     }
-                }
-                if let Some(reply) = &*usb {
-                    let data = reply.take()?;
-                    *usb = None;
-                    return Some(data.map(Bytes::from).map_err(|_| ()));
                 }
                 let Some(job) = job else {
                     return Some(Err(()));
@@ -170,14 +158,8 @@ impl StoragePartBlkChannel {
     }
 }
 
-/// A request that a disk works on.
-enum Started {
-    Nvme(Job),
-    Usb(crate::xhci::Reply),
-}
-
-/// Returns the reply to a request that is complete at once.
-fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Started, Reply> {
+/// Returns the reply to a request that needs no job.
+fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Job, Reply> {
     let (offset, len) = match &request {
         Request::Read(offset, len) => (*offset, *len),
         Request::Write(offset, data) => (*offset, data.len()),
@@ -194,9 +176,6 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Err(())
         })?;
     let Some(disk) = disk else {
-        if let (Request::Read(..), Some(number)) = (&request, crate::block::usb_number(index)) {
-            return Ok(Started::Usb(crate::xhci::read(number, offset, len)));
-        }
         // Only NVMe disks accept writes.
         return Err(match request {
             Request::Read(..) => {
@@ -208,11 +187,11 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Request::Flush => Ok(Bytes::default()),
         });
     };
-    Ok(Started::Nvme(match request {
+    Ok(match request {
         Request::Read(..) => Job::read(disk, vec![(offset, len)]),
         Request::Write(_, data) => Job::write(disk, vec![(offset, len)], data),
         Request::Flush => Job::flush(disk),
-    }))
+    })
 }
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();

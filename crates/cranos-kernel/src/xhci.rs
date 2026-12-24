@@ -29,7 +29,7 @@ use crate::pci::{self, pci_read32, pci_write32};
 mod storage;
 mod trb;
 pub use storage::{
-    Reply, attached_count, disk_count, disk_info, is_opening, keeps_awake, read, read_bytes, read_bytes_phys,
+    attached_count, disk_count, disk_info, is_opening, keeps_awake, read_bytes, read_bytes_phys,
 };
 use storage::{FoundMsc, Memory, Place, Stick};
 use trb::Trb;

@@ -1,6 +1,7 @@
 //! `CRANWIN1` Windows/UEFI base-snapshot manifest, provenance, compatibility checks, and clock
 //! rebasing.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -208,7 +209,8 @@ impl WinCloneAllocator {
         }
     }
 
-    /// Allocates a fresh unique identity (including a unique locally-administered guest MAC).
+    /// Allocates a fresh unique identity (including a unique locally-administered guest MAC
+    /// derived from `session_id` so distinct allocator seeds never collide on the first clone).
     pub fn allocate(&mut self) -> WinCloneIdentity {
         let session_id = self.next_session_id;
         let clone_seq = self.next_clone_seq;
@@ -216,8 +218,9 @@ impl WinCloneAllocator {
         self.next_session_id = self.next_session_id.saturating_add(1).max(1);
         self.next_clone_seq = self.next_clone_seq.saturating_add(1).max(1);
         self.next_overlay_id = self.next_overlay_id.saturating_add(1).max(1);
-        let mac_tail = (clone_seq as u32).to_be_bytes();
-        // Locally administered unicast MAC (`52:54:...`) unique per clone.
+        let mac_seed = (session_id as u32) ^ ((session_id >> 32) as u32);
+        let mac_tail = mac_seed.to_be_bytes();
+        // Locally administered unicast MAC (`52:54:...`) unique per session seed and clone.
         let guest_mac = [0x52, 0x54, mac_tail[0], mac_tail[1], mac_tail[2], mac_tail[3]];
         WinCloneIdentity { session_id, clone_seq, overlay_id, guest_mac }
     }
@@ -372,12 +375,46 @@ fn put_chunk(w: &mut BinWriter, c: WinChunkDesc) {
     w.put_raw(&c.sha256);
 }
 
-fn validate_chunk_desc(c: &WinChunkDesc) -> Result<(), &'static str> {
+fn validate_chunk_desc(c: &WinChunkDesc) -> Result<u64, &'static str> {
     if c.byte_len == 0
         || c.byte_len > WIN_CHUNK_MAX_BYTES
         || !c.byte_len.is_multiple_of(4096)
     {
         return Err("invalid Windows chunk byte_len (must be 4 KiB-aligned and <= 2 MiB)");
+    }
+    c.gpa
+        .checked_add(u64::from(c.byte_len))
+        .ok_or("Windows chunk GPA range overflow")
+}
+
+fn validate_chunk_table(chunks: &[WinChunkDesc]) -> Result<(), &'static str> {
+    let mut seen_idx = BTreeSet::new();
+    let mut spans = Vec::with_capacity(chunks.len());
+    for c in chunks {
+        let end = validate_chunk_desc(c)?;
+        if !seen_idx.insert(c.chunk_idx) {
+            return Err("duplicate chunk_idx in Windows snapshot manifest");
+        }
+        spans.push((c.gpa, end));
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping GPA range in Windows snapshot manifest");
+        }
+    }
+    Ok(())
+}
+
+fn validate_cow_table(pages: &[WinCowPageDesc]) -> Result<(), &'static str> {
+    let mut seen = BTreeSet::new();
+    for p in pages {
+        if p.nsid == 0 {
+            return Err("invalid NVMe NSID 0 in CoW page");
+        }
+        if !seen.insert((p.nsid, p.page_idx)) {
+            return Err("duplicate (nsid, page_idx) in Windows CoW layer");
+        }
     }
     Ok(())
 }
@@ -389,7 +426,7 @@ fn take_chunk(r: &mut BinReader<'_>) -> Result<WinChunkDesc, &'static str> {
         byte_len: r.take_u32()?,
         sha256: r.take_array::<32>()?,
     };
-    validate_chunk_desc(&chunk)?;
+    let _ = validate_chunk_desc(&chunk)?;
     Ok(chunk)
 }
 
@@ -407,14 +444,9 @@ pub fn encode_manifest(m: &WinSnapshotManifest) -> Result<Vec<u8>, WinSnapshotEr
     if m.cow_pages.len() > MAX_WIN_COW_PAGES {
         return Err(WinSnapshotError::Codec("too many frozen Windows CoW pages"));
     }
-    for c in m.ram_chunks.iter().chain(m.fb_chunks.iter()) {
-        validate_chunk_desc(c).map_err(WinSnapshotError::Codec)?;
-    }
-    for p in &m.cow_pages {
-        if p.nsid == 0 {
-            return Err(WinSnapshotError::Codec("invalid NVMe NSID 0 in CoW page"));
-        }
-    }
+    validate_chunk_table(&m.ram_chunks).map_err(WinSnapshotError::Codec)?;
+    validate_chunk_table(&m.fb_chunks).map_err(WinSnapshotError::Codec)?;
+    validate_cow_table(&m.cow_pages).map_err(WinSnapshotError::Codec)?;
     if m.fw_varstore.len() > MAX_WIN_FW_VARSTORE_BYTES {
         return Err(WinSnapshotError::Codec("OVMF varstore exceeds limit"));
     }
@@ -682,18 +714,17 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<WinSnapshotManifest, WinSnapshotE
     }
     let mut cow_pages = Vec::with_capacity(cow_count);
     for _ in 0..cow_count {
-        let nsid = r.take_u32().map_err(WinSnapshotError::Codec)?;
-        if nsid == 0 {
-            return Err(WinSnapshotError::Codec("invalid NVMe NSID 0 in CoW page"));
-        }
         cow_pages.push(WinCowPageDesc {
-            nsid,
+            nsid: r.take_u32().map_err(WinSnapshotError::Codec)?,
             page_idx: r.take_u64().map_err(WinSnapshotError::Codec)?,
             sha256: r.take_array::<32>().map_err(WinSnapshotError::Codec)?,
         });
     }
 
     r.finish().map_err(WinSnapshotError::Codec)?;
+    validate_chunk_table(&ram_chunks).map_err(WinSnapshotError::Codec)?;
+    validate_chunk_table(&fb_chunks).map_err(WinSnapshotError::Codec)?;
+    validate_cow_table(&cow_pages).map_err(WinSnapshotError::Codec)?;
 
     Ok(WinSnapshotManifest {
         source,

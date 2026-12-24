@@ -408,8 +408,13 @@ impl WinSnapshotPayload {
     }
 }
 
-/// Verified Windows base snapshot restored from NVMe along with a fresh unique clone identity.
-#[derive(Clone, Debug)]
+/// Verified Windows base snapshot restored from a [`WinSnapshotBlockDevice`] along with a fresh
+/// unique clone identity.
+///
+/// Intentionally not `Clone` so callers cannot accidentally deep-copy multi-GiB RAM/FB vectors;
+/// bare-metal kernel W1b decodes once into shared immutable 2 MiB NPT CoW frames (via
+/// `ChunkReader` + `decode_manifest`) and calls [`WinCloneAllocator::allocate`] per launch.
+#[derive(Debug)]
 pub struct RestoredWinBase {
     pub manifest: WinSnapshotManifest,
     pub ram_chunks: Vec<(u32, u64, Vec<u8>)>,

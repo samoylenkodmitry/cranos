@@ -684,3 +684,120 @@ fn incompatible_source_corrupted_chunks_and_io_failures_fail_closed() {
     let zero_cmos = VirtualCmos::new(GuestRamLayout::new(0), 0).encode_snapshot();
     assert!(VirtualCmos::decode_snapshot(&zero_cmos).is_err());
 }
+
+#[test]
+fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_tables_fail_closed() {
+    // Distinct session seeds MUST produce distinct guest MACs even on each allocator's first clone.
+    let mut alloc_a = WinCloneAllocator::new(100, 500);
+    let mut alloc_b = WinCloneAllocator::new(200, 600);
+    let first_a = alloc_a.allocate();
+    let first_b = alloc_b.allocate();
+    assert_ne!(first_a.guest_mac, first_b.guest_mac);
+    assert_ne!(first_a.session_id, first_b.session_id);
+    let second_a = alloc_a.allocate();
+    assert_ne!(first_a.guest_mac, second_a.guest_mac);
+
+    let src = clean_source();
+
+    // 1. Duplicate chunk_idx in RAM and FB fail closed on encode.
+    let mut dup_ram = sample_manifest(src.clone());
+    dup_ram.ram_chunks[1].chunk_idx = dup_ram.ram_chunks[0].chunk_idx;
+    assert_eq!(
+        encode_manifest(&dup_ram).unwrap_err(),
+        WinSnapshotError::Codec("duplicate chunk_idx in Windows snapshot manifest")
+    );
+
+    let mut dup_fb = sample_manifest(src.clone());
+    dup_fb.fb_chunks.push(WinChunkDesc {
+        chunk_idx: 0,
+        gpa: BOCHS_FB_GPA + 4096,
+        byte_len: 4096,
+        sha256: [0; 32],
+    });
+    assert_eq!(
+        encode_manifest(&dup_fb).unwrap_err(),
+        WinSnapshotError::Codec("duplicate chunk_idx in Windows snapshot manifest")
+    );
+
+    // 2. Overlapping GPA ranges in RAM and FB fail closed on encode.
+    let mut overlap_ram = sample_manifest(src.clone());
+    overlap_ram.ram_chunks[1].gpa = 4096; // overlaps [0, 8192)
+    assert_eq!(
+        encode_manifest(&overlap_ram).unwrap_err(),
+        WinSnapshotError::Codec("overlapping GPA range in Windows snapshot manifest")
+    );
+
+    let mut overlap_fb = sample_manifest(src.clone());
+    overlap_fb.fb_chunks.push(WinChunkDesc {
+        chunk_idx: 1,
+        gpa: BOCHS_FB_GPA + 2048, // overlaps [BOCHS_FB_GPA, BOCHS_FB_GPA + 4096)
+        byte_len: 4096,
+        sha256: [0; 32],
+    });
+    assert_eq!(
+        encode_manifest(&overlap_fb).unwrap_err(),
+        WinSnapshotError::Codec("overlapping GPA range in Windows snapshot manifest")
+    );
+
+    // 3. Duplicate (nsid, page_idx) in CoW layer fails closed on encode.
+    let mut dup_cow = sample_manifest(src.clone());
+    dup_cow.cow_pages = vec![
+        WinCowPageDesc { nsid: 1, page_idx: 7, sha256: [0x11; 32] },
+        WinCowPageDesc { nsid: 1, page_idx: 7, sha256: [0x22; 32] },
+    ];
+    assert_eq!(
+        encode_manifest(&dup_cow).unwrap_err(),
+        WinSnapshotError::Codec("duplicate (nsid, page_idx) in Windows CoW layer")
+    );
+
+    // 4. Decode-side verification: mutate a valid encoded CRANWIN1 wire buffer directly so
+    //    decode_manifest is proven to reject duplicate chunk_idx, overlapping GPA, and duplicate
+    //    (nsid, page_idx) even when constructed externally.
+    let mut valid = sample_manifest(src);
+    valid.fb_chunks.push(WinChunkDesc {
+        chunk_idx: 1,
+        gpa: BOCHS_FB_GPA + 4096,
+        byte_len: 4096,
+        sha256: [0; 32],
+    });
+    valid.cow_pages = vec![
+        WinCowPageDesc { nsid: 1, page_idx: 2, sha256: [0x11; 32] },
+        WinCowPageDesc { nsid: 1, page_idx: 5, sha256: [0x22; 32] },
+    ];
+    let wire = encode_manifest(&valid).unwrap();
+    // Tail layout: ram(4 + 2*48) + fb(4 + 2*48) + cow(4 + 2*44) = 292 bytes.
+    let cow_tail = 4 + 2 * 44;
+    let fb_tail = 4 + 2 * 48;
+    let ram1_off = wire.len() - cow_tail - fb_tail - 48;
+    let fb1_off = wire.len() - cow_tail - 48;
+    let cow1_off = wire.len() - 44;
+
+    let mut bad_wire_dup_ram = wire.clone();
+    bad_wire_dup_ram[ram1_off..ram1_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        decode_manifest(&bad_wire_dup_ram).unwrap_err(),
+        WinSnapshotError::Codec("duplicate chunk_idx in Windows snapshot manifest")
+    );
+
+    let mut bad_wire_overlap_ram = wire.clone();
+    bad_wire_overlap_ram[ram1_off + 4..ram1_off + 12].copy_from_slice(&4096u64.to_le_bytes());
+    assert_eq!(
+        decode_manifest(&bad_wire_overlap_ram).unwrap_err(),
+        WinSnapshotError::Codec("overlapping GPA range in Windows snapshot manifest")
+    );
+
+    let mut bad_wire_overlap_fb = wire.clone();
+    bad_wire_overlap_fb[fb1_off + 4..fb1_off + 12]
+        .copy_from_slice(&(BOCHS_FB_GPA + 2048).to_le_bytes());
+    assert_eq!(
+        decode_manifest(&bad_wire_overlap_fb).unwrap_err(),
+        WinSnapshotError::Codec("overlapping GPA range in Windows snapshot manifest")
+    );
+
+    let mut bad_wire_dup_cow = wire;
+    bad_wire_dup_cow[cow1_off + 4..cow1_off + 12].copy_from_slice(&2u64.to_le_bytes());
+    assert_eq!(
+        decode_manifest(&bad_wire_dup_cow).unwrap_err(),
+        WinSnapshotError::Codec("duplicate (nsid, page_idx) in Windows CoW layer")
+    );
+}

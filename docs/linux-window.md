@@ -1,6 +1,6 @@
 # Linux applications on the CranOS desktop
 
-The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork a stored template or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
+The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork the shared Linux snapshot or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
 
 CranOS manages the windows. Minimizing a window keeps the app running. Closing one app leaves the other apps in its group running. A temporary container discards its temporary files when it ends. An app can use a saved home without keeping its memory. A language model is optional.
 
@@ -131,7 +131,8 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 - The package builder keeps its tools too. It copies them into the images that it makes.
 - The X11 bridge, the Wayland server and the network program ask the desktop for input and packets, because the desktop cannot wake them. They ask each millisecond while something happens. After two seconds without an input or a packet they ask each 16 ms, or each 4 ms while the program draws. So the first key or the first packet from outside can wait for one frame. A packet of the guest itself never waits.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
-- The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
+- The [common system](architecture.md#how-cranos-shares-linux) contains the guest tools. An update to those tools replaces one checkpoint before the first new app starts. The first click can wait for that work. The checkpoint has no dependency on the set of installed apps.
+- The common system fixes the virtual RAM map and processor count at preparation time. The checkpoint includes up to eight virtual CPUs. The first process sets its CPU affinity from the launch profile. A six-CPU game and a two-CPU calculator can inherit different CPU masks from the same checkpoint. The guest still sees the full online CPU count. The `+ram` setting cannot shrink the address map of a managed clone. Each VM allocates private pages on demand. A saved session can still resume with its previous settings.
 
 The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start. Its image has none of the commands from the archive.
 

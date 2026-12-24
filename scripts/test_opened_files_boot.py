@@ -90,13 +90,14 @@ class Person(Test):
         self.d.press(tag="settings:apps")
 
 
-def first_boot(t):
+def first_boot(t, addresses):
     client = t.d.client
     t.start_service()
     for name in FILES:
         t.give(name)
     t.give("in-place-fixed.txt", "/vol1/cranos")
-    assert len(set(t.known())) == len(FILES) + 1, t.known()
+    addresses += t.known()
+    assert len(set(addresses)) == len(FILES) + 1, addresses
     surface = t.start()
     seen = t.sees()
     wanted = {**{name: f"read {OLD}" for name in FILES}, **KEPT, "in-place-fixed.txt": f"read {OLD}"}
@@ -134,8 +135,10 @@ def first_boot(t):
     print("PASS another program and a temporary session get no file", flush=True)
 
 
-def next_boot(t, missing):
+def next_boot(t, addresses, missing):
     t.start_service()
+    # The end of the emulator is a power cut, so the list of the program can be shorter now.
+    assert vfs(t.d.client, "write", "/vol0/notes/reader/known", "\n".join(addresses) + "\n")["ok"]
     surface = t.start()
     seen = t.sees()
     text = "none" if missing else OLD
@@ -187,9 +190,10 @@ def main():
             finally:
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
 
-        boot("first", first_boot, [second])
-        boot("missing", lambda t: next_boot(t, True), [])
-        boot("again", lambda t: next_boot(t, False), [second])
+        addresses = []
+        boot("first", lambda t: first_boot(t, addresses), [second])
+        boot("missing", lambda t: next_boot(t, addresses, True), [])
+        boot("again", lambda t: next_boot(t, addresses, False), [second])
 
 
 if __name__ == "__main__":

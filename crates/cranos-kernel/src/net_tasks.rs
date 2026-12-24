@@ -8,6 +8,7 @@ use core::cell::RefCell;
 
 use cranos_runtime::net_tasks::{BoundedTaskQueue, NetTaskSlot};
 use cranos_runtime::sntp::{self, NtpTarget, SntpSample, SntpSchedule};
+use cranos_runtime::user_message::NetFailure;
 
 use crate::{
     app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, tools, ui::UiShared,
@@ -49,6 +50,7 @@ enum HttpJobOutcome {
         hits: Vec<app_installer::PackageSearchHit>,
         errors: Vec<String>,
     },
+    Json(Result<String, String>),
 }
 
 enum SntpOutcome {
@@ -84,6 +86,7 @@ impl NetTasks {
         {
             let mut s = shared.borrow_mut();
             s.web.status = format!("Loading {url}...");
+            s.web.failure = None;
             s.notify();
         }
         self.web_reader.start(async move {
@@ -97,6 +100,7 @@ impl NetTasks {
         {
             let mut s = shared.borrow_mut();
             s.web.status = format!("Searching '{query}'...");
+            s.web.failure = None;
             s.notify();
         }
         self.web_reader.start(async move {
@@ -123,7 +127,7 @@ impl NetTasks {
                 self.installer_search.cancel();
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(
-                    String::from("Showing featured Arch & AUR packages"),
+                    String::from("App Installer shows its suggestions again"),
                     cpu::now_nanos(),
                 );
                 s.notify();
@@ -131,7 +135,7 @@ impl NetTasks {
             Err(e) => {
                 let mut s = shared.borrow_mut();
                 s.desktop
-                    .show_toast(format!("Search error: {e}"), cpu::now_nanos());
+                    .show_toast(format!("App Installer cannot search for this: {e}"), cpu::now_nanos());
                 s.notify();
             }
         }
@@ -163,6 +167,15 @@ impl NetTasks {
                 "application/json",
                 b"{\"ok\":false,\"error\":\"too many concurrent network requests\"}\n",
             );
+        }
+    }
+
+    /// Runs a long request while the desktop goes on. The answer is a JSON text.
+    pub fn spawn_http(&mut self, conn_idx: usize, job: impl Future<Output = Result<String, String>> + 'static) {
+        let Some(token) = net::http_conn_token(conn_idx) else { return };
+        if self.http_jobs.spawn((conn_idx, token), async move { HttpJobOutcome::Json(job.await) }).is_err() {
+            let body = b"{\"ok\":false,\"error\":\"too many requests run now\"}\n";
+            net::finish_http_response_for(conn_idx, token, "503 Service Unavailable", "application/json", body);
         }
     }
 
@@ -240,7 +253,10 @@ impl NetTasks {
                     Ok((code, final_url, md)) => {
                         let ms = cpu::now_nanos().saturating_sub(started_ns) / 1_000_000;
                         let mut s = shared.borrow_mut();
-                        s.web.status = format!("HTTP {} in {} ms", code, ms);
+                        s.web.status = match code {
+                            200..300 => format!("Loaded in {ms} ms"),
+                            _ => format!("The site answered with the error {code}"),
+                        };
                         s.web.page_url = final_url;
                         s.web.page_text = md;
                         s.scroll_app_to_top(desktop::AppId::Web);
@@ -248,18 +264,15 @@ impl NetTasks {
                     }
                     Err(e) => {
                         let mut s = shared.borrow_mut();
-                        s.web.status = format!("Fetch error: {}", e);
+                        s.web.failed(&e);
                         s.notify();
                     }
                 },
                 WebReaderOutcome::Search { started_ns, result } => match result {
-                    Ok((res, note)) => {
+                    Ok((res, _)) => {
                         let ms = cpu::now_nanos().saturating_sub(started_ns) / 1_000_000;
                         let mut s = shared.borrow_mut();
-                        s.web.status = format!(
-                            "{} in {ms} ms ({note})",
-                            ui_kit::counted(res.len(), "result", "results")
-                        );
+                        s.web.status = format!("{} in {ms} ms", ui_kit::counted(res.len(), "result", "results"));
                         s.web.results = res;
                         s.web.page_text.clear();
                         s.scroll_app_to_top(desktop::AppId::Web);
@@ -267,7 +280,7 @@ impl NetTasks {
                     }
                     Err(e) => {
                         let mut s = shared.borrow_mut();
-                        s.web.status = format!("Error: {}", e);
+                        s.web.failed(&e);
                         s.notify();
                     }
                 },
@@ -280,7 +293,7 @@ impl NetTasks {
         {
             let note = match res {
                 Ok(hits) => format!("Found {}", ui_kit::counted(hits.len(), "package", "packages")),
-                Err(e) => format!("Search error: {e}"),
+                Err(e) => String::from(NetFailure::new(&e).text),
             };
             let mut s = shared.borrow_mut();
             s.desktop.show_toast(note, cpu::now_nanos());
@@ -293,6 +306,10 @@ impl NetTasks {
 
         for ((conn_idx, token), outcome) in self.http_jobs.poll_all() {
             match outcome {
+                HttpJobOutcome::Json(result) => {
+                    let body = result.unwrap_or_else(|why| format!("{{\"ok\":false,\"error\":{why:?}}}\n"));
+                    net::finish_http_response_for(conn_idx, token, "200 OK", "application/json", body.as_bytes());
+                }
                 HttpJobOutcome::WebSearch { query, result } => {
                     let (status, body) = match result {
                         Ok((results, note)) => {

@@ -7,7 +7,7 @@ use core::cell::RefCell;
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::{Action, IconButton};
 use cranos_shell::icons::Symbol;
-use cranos_shell::theme::palette;
+use cranos_shell::theme::{canvas, palette};
 use cranpose::{WindowModifierExt, key, prelude::*, rememberWindowStateAt};
 use cranpose_ui::{Point, Size};
 
@@ -215,7 +215,12 @@ pub fn WindowFrame(
         drag: title_drag(id, movable, floating, dragging, current, &shared),
         inset: if id == AppId::Guest { 96.0 } else { 80.0 },
     });
-    let fill = if id == AppId::Guest { palette().content } else { palette().window };
+    let fill = match id {
+        AppId::Guest => palette().content,
+        // Its cards and texts have fixed colors for a dark background.
+        AppId::CranVr => canvas(),
+        _ => palette().window,
+    };
     let content = Rc::new(content);
     let body = Action::new(move || {
         let focus = Rc::clone(&shared);

@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/random.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -31,8 +32,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -204,6 +207,27 @@ static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
     }
 }
 
+static void log_serial_line(const char *line);
+
+/* Each copy of a saved memory starts with the same random generator. A write to /dev/urandom reaches the
+ * generator up to a minute later. So add the seed of this copy, and make Linux use it at once. */
+static void renew_random(const uint64_t seed[4]) {
+    struct {
+        struct rand_pool_info head;
+        uint8_t data[32];
+    } add;
+    int fd = open("/dev/urandom", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    add.head.entropy_count = 256;
+    add.head.buf_size = sizeof(add.data);
+    memcpy(add.data, seed, sizeof(add.data));
+    int bad = ioctl(fd, RNDADDENTROPY, &add) != 0;
+    bad |= ioctl(fd, RNDRESEEDCRNG) != 0;
+    explicit_bzero(&add, sizeof(add));
+    close(fd);
+    if (bad) log_serial_line("[snap-wake] the random generator did not take the new seed\n");
+}
+
 static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
                                int before_launch) {
     if (c->epoch_secs > 1700000000ULL) {
@@ -212,20 +236,16 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
         ts.tv_nsec = 0;
         (void)clock_settime(CLOCK_REALTIME, &ts);
     }
-    int rfd = open("/dev/urandom", O_WRONLY);
-    if (rfd >= 0) {
-        ssize_t wr = write(rfd, c->rng64, sizeof(c->rng64));
-        (void)wr;
-        close(rfd);
-    }
+    renew_random(c->rng64);
     if (!preserve_machine_id) {
         (void)mkdir("/etc", 0755);
         int mfd = open("/etc/machine-id", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (mfd >= 0) {
             char id[34];
-            snprintf(id, sizeof(id), "%016llx%016llx\n",
-                     (unsigned long long)c->rng64[0],
-                     (unsigned long long)c->rng64[1]);
+            uint64_t own[2] = {0, 0};
+            /* Each program can read this file, so it gets no part of the seed. */
+            (void)!getrandom(own, sizeof(own), 0);
+            snprintf(id, sizeof(id), "%016llx%016llx\n", (unsigned long long)own[0], (unsigned long long)own[1]);
             ssize_t wr = write(mfd, id, 33);
             (void)wr;
             close(mfd);
@@ -1150,13 +1170,16 @@ static struct kept_program keep_program(const char *tz) {
     if (pipe(ask) != 0 || pipe(answer) != 0)
         return kept;
     if (fork() == 0) {
-        char zone[32], go;
+        char zone[64], go;
+        uint64_t random = 0;
         if (tz)
             setenv("TZ", tz, 1);
         zone_now(zone, sizeof(zone));
         if (read(ask[0], &go, 1) != 1)
             _exit(1);
-        zone_now(zone, sizeof(zone));
+        zone_now(zone, 24);
+        (void)!getrandom(&random, sizeof(random), 0);
+        snprintf(zone + strlen(zone), 32, " random=%016llx", (unsigned long long)random);
         _exit(write(answer[1], zone, sizeof(zone)) != sizeof(zone));
     }
     kept.ask = ask[1];
@@ -1262,17 +1285,21 @@ int main(int argc, char **argv) {
             }
             struct timespec now_rt = {0, 0};
             (void)clock_gettime(CLOCK_REALTIME, &now_rt);
-            char zone[32], kept[32], kept_tz[32];
+            char zone[32], kept[64], kept_tz[64];
+            uint64_t random[2] = {0, 0};
+            (void)!getrandom(random, sizeof(random), 0);
             zone_now(zone, sizeof(zone));
             ask_program(without_tz, kept, sizeof(kept));
             ask_program(with_tz, kept_tz, sizeof(kept_tz));
             char msg[1152];
             snprintf(msg, sizeof(msg),
-                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx zone=%s kept=%s kept_tz=%s url=%s file=%s before=%016llx after=%016llx",
+                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx random=%016llx%016llx zone=%s kept=%s kept_tz=%s url=%s file=%s before=%016llx after=%016llx",
                      (unsigned long long)cookie->restore_gen,
                      (unsigned long long)cookie->epoch_secs,
                      (long long)now_rt.tv_sec,
                      (unsigned long long)cookie->rng64[0],
+                     (unsigned long long)random[0],
+                     (unsigned long long)random[1],
                      zone,
                      kept,
                      kept_tz,

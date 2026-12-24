@@ -123,7 +123,7 @@ def exercise(port, capture):
 
     # Escape closes a pop-up menu without a change. A row of the menu changes the container.
     page("storage")
-    technical = [text for text in labels() if any(word in text for word in ("owner", "vol0:", "host_ro"))]
+    technical = [text for text in labels() if any(word in text for word in ("owner", "vol0:", "host_ro", "/esp", ".img"))]
     assert not technical, technical
     press("container:edit:0")
     memory = config()["catalog"][0]["memory_mib"]
@@ -146,7 +146,7 @@ def exercise(port, capture):
     d.press(tag=choices[-1]["tag"])
     # The folders come from the volumes of this computer.
     press("mount:add")
-    folder = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:") and c["label"] == "/esp"], "no folder")
+    folder = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:") and c["label"] == "Boot Volume"], "no folder")
     d.click(d.center(folder[0]))
     wait(lambda: d.controls(tag="mount:mode:0"), "no row for the folder")
     press("container:label")

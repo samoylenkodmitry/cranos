@@ -134,6 +134,8 @@ pub enum BuiltinBootApp {
     Terminal,
     ComposeApp,
     CranVr,
+    /// Page of System Settings with an icon of its own.
+    Installer,
 }
 
 impl BuiltinBootApp {
@@ -149,6 +151,24 @@ impl BuiltinBootApp {
             Self::Terminal => "terminal",
             Self::ComposeApp => "compose",
             Self::CranVr => "cranvr",
+            Self::Installer => "installer",
+        }
+    }
+
+    /// The one name that a person reads, in each menu, window and page.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Chat => "AI Chat",
+            Self::Kiwix => "Kiwix",
+            Self::Files => "Files",
+            Self::Editor => "Code Studio",
+            Self::Web => "Web Search",
+            Self::Models => "Models",
+            Self::Triage => "System Settings",
+            Self::Terminal => "Terminal",
+            Self::ComposeApp => "Scripts",
+            Self::CranVr => "CranVR",
+            Self::Installer => "App Installer",
         }
     }
 
@@ -164,6 +184,7 @@ impl BuiltinBootApp {
             "terminal" => Some(Self::Terminal),
             "compose" => Some(Self::ComposeApp),
             "cranvr" => Some(Self::CranVr),
+            "installer" => Some(Self::Installer),
             _ => None,
         }
     }
@@ -922,7 +943,7 @@ impl SystemConfig {
             return Err("system config CRC32 mismatch");
         }
         let text = core::str::from_utf8(payload).map_err(|_| "system config invalid UTF-8")?;
-        let mut cfg = Self::default();
+        let mut cfg = Self { dock: DockItems::earlier(), ..Self::default() };
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() {

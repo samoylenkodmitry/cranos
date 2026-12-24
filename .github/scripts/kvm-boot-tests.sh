@@ -46,6 +46,7 @@ devices() {
   timed network "${efi[@]}"
   timed nonblocking_fetch "${efi[@]}"
   timed sntp "${efi[@]}"
+  timed usb_stick "${efi[@]}" --capture "$tmp/usb-stick"
   timed io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
   timed worker "${efi[@]}" --worker dist/worker.elf
   timed driver "${driver[@]}"

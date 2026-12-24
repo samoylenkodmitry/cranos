@@ -3617,7 +3617,7 @@ pub fn is_closing(id: Binding) -> bool {
 /// and continues. Returns false when the program is not in this state, and for a temporary session beside
 /// the saved home of the program.
 pub fn open_after_close(app: usize, temporary: bool) -> bool {
-    if temporary && catalog().get(app).is_some_and(Entry::has_persistent_home) {
+    if temporary && catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home) {
         return false;
     }
     let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.leaves));

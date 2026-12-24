@@ -1504,6 +1504,86 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
     out
 }
 
+fn terminal_ls_target(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("ls")?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some(if rest.trim().is_empty() {
+        "vol0:/"
+    } else {
+        rest.trim()
+    })
+}
+
+fn format_terminal_ls(target: &str) -> (u8, String) {
+    match list_any_dir(target) {
+        Ok(ents) => {
+            let mut out = String::new();
+            for e in ents.iter().take(60) {
+                if e.is_dir {
+                    out.push_str(&alloc::format!("[DIR]  {}/\n", e.name));
+                } else {
+                    out.push_str(&alloc::format!("[FILE] {} ({} B)\n", e.name, e.size));
+                }
+            }
+            if out.is_empty() {
+                out.push_str("(empty)");
+            }
+            (0, out)
+        }
+        Err(e) => (3, alloc::format!("ls error: {}", e)),
+    }
+}
+
+fn format_terminal_cat(path: &str) -> (u8, String) {
+    match read_any_text(path) {
+        Ok(txt) => (0, txt.chars().take(2400).collect()),
+        Err(e) => (3, alloc::format!("cat error: {}", e)),
+    }
+}
+
+/// Returns true when the terminal command reads disks and should run cooperatively via
+/// [`exec_terminal_later`].
+pub fn is_async_terminal_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    trimmed.eq_ignore_ascii_case("smart")
+        || trimmed.eq_ignore_ascii_case("zims")
+        || terminal_ls_target(trimmed).is_some()
+        || trimmed.starts_with("cat ")
+}
+
+/// Cooperative executor for disk-reading built-in terminal commands (`smart`, `zims`, `ls`, `cat`).
+pub async fn exec_terminal_later(cmd: String) -> (u8, String) {
+    let trimmed = cmd.trim();
+    if trimmed.eq_ignore_ascii_case("smart") {
+        let health = crate::nvme::health_later().await;
+        let gpt = if health.is_empty() {
+            String::new()
+        } else {
+            crate::read_later::read_later(crate::nvme::gpt_report).await
+        };
+        let mut s = crate::nvme::format_smart_and_gpt(&health, &gpt);
+        s.push('\n');
+        s.push_str(&crate::ahci::smart_report());
+        return (0, s);
+    }
+    if trimmed.eq_ignore_ascii_case("zims") {
+        let list = crate::zim::discover_later(false).await;
+        return (0, crate::zim::format_catalog_text(&list));
+    }
+    if let Some(target) = terminal_ls_target(trimmed) {
+        let target = String::from(target);
+        return crate::read_later::read_later(|| format_terminal_ls(&target)).await;
+    }
+    if let Some(rest) = trimmed.strip_prefix("cat ") {
+        let path = String::from(rest.trim());
+        return crate::read_later::read_later(|| format_terminal_cat(&path)).await;
+    }
+    let (kind, out, _, _) = exec_terminal(trimmed);
+    (kind, out)
+}
+
 /// Runs a built-in shell shortcut, `asm <x86>` Ring-3 sandbox call, or CranScript snippet.
 /// Returns `(kind: 0|2|3, output_text, drew_canvas, interactive_canvas)`.
 pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
@@ -1571,37 +1651,13 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         let list = crate::zim::discover(false);
         return (0, crate::zim::format_catalog_text(&list), false, false);
     }
-    if let Some(rest) = trimmed.strip_prefix("ls")
-        && (rest.is_empty() || rest.starts_with(' '))
-    {
-        let target = if rest.trim().is_empty() {
-            "vol0:/"
-        } else {
-            rest.trim()
-        };
-        return match list_any_dir(target) {
-            Ok(ents) => {
-                let mut out = String::new();
-                for e in ents.iter().take(60) {
-                    if e.is_dir {
-                        out.push_str(&alloc::format!("[DIR]  {}/\n", e.name));
-                    } else {
-                        out.push_str(&alloc::format!("[FILE] {} ({} B)\n", e.name, e.size));
-                    }
-                }
-                if out.is_empty() {
-                    out.push_str("(empty)");
-                }
-                (0, out, false, false)
-            }
-            Err(e) => (3, alloc::format!("ls error: {}", e), false, false),
-        };
+    if let Some(target) = terminal_ls_target(trimmed) {
+        let (kind, out) = format_terminal_ls(target);
+        return (kind, out, false, false);
     }
     if let Some(rest) = trimmed.strip_prefix("cat ") {
-        return match read_any_text(rest.trim()) {
-            Ok(txt) => (0, txt.chars().take(2400).collect(), false, false),
-            Err(e) => (3, alloc::format!("cat error: {}", e), false, false),
-        };
+        let (kind, out) = format_terminal_cat(rest.trim());
+        return (kind, out, false, false);
     }
     if let Some(rest) = trimmed.strip_prefix("ping ") {
         return match crate::net::ping(rest.trim(), 2) {

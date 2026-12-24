@@ -10,6 +10,7 @@
 use alloc::vec::Vec;
 
 use crate::npt::NptTable;
+use crate::storage_bridge::Service;
 use crate::svm::GuestRegs;
 use crate::sync::SpinMutex;
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
@@ -132,6 +133,11 @@ impl GuestDiskFile {
     /// Opens a guest container image path, falling back to `storage-service` `/<vol>/cranos/images/`.
     pub fn open(path: &str) -> Result<Self, alloc::string::String> {
         Self::open_checked(path, None)
+    }
+
+    /// Opens an image while the desktop goes on. See [`Self::open`].
+    pub async fn open_later(path: &str) -> Result<Self, alloc::string::String> {
+        crate::read_later::read_later(|| Self::open(path)).await
     }
 
     /// Opens a guest container image path while preserving ext4 I/O errors, `storage-service`
@@ -616,17 +622,17 @@ impl<'a> MmioBus<'a> {
         self.volume = Some(BlkDevice::new(backing, "cranos-volume"));
     }
 
-    pub fn attach_storage_partitions(&mut self, slots: &[LeasedPartitionSlot]) {
+    pub fn attach_storage_partitions(&mut self, service: &'static Service, slots: &[LeasedPartitionSlot]) {
         self.storage_parts = slots
             .iter()
             .take(MAX_STORAGE_PARTITIONS)
-            .map(|part| {
+            .filter_map(|part| {
                 let backing = BlkBacking::StoragePartProxy {
-                    slot: part.slot,
+                    channel: service.disks.part(part.slot)?,
                     len: part.desc.byte_len,
                     rw: part.rw,
                 };
-                BlkDevice::new(backing, &part.serial)
+                Some(BlkDevice::new(backing, &part.serial))
             })
             .collect();
     }

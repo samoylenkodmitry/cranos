@@ -29,6 +29,7 @@ use cranos_runtime::vfs_bridge::{
 };
 
 use crate::file_claim::{self, FileClaim};
+use crate::read_later::read_later;
 use crate::sync::SpinMutex;
 
 type Creator = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -215,7 +216,8 @@ pub(super) async fn open_via_service() -> Result<Option<(u64, FileClaim)>, &'sta
     match map {
         FileMap::Later => Err(file_claim::LATER),
         FileMap::Host => {
-            if !crate::ext4::is_settled(partition.disk_idx, partition.byte_start)? {
+            let settled = || crate::ext4::is_settled(partition.disk_idx, partition.byte_start);
+            if !read_later(settled).await? {
                 return Err(file_claim::NEEDS_SERVICE);
             }
             Ok(None)

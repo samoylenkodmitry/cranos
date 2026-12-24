@@ -254,12 +254,11 @@ pub fn renew_old_template() {
     let Some(image) = crate::vm_snapshot_host::take_old_template() else {
         return;
     };
-    match warm_base_container_job(&image) {
-        Ok(Some(id)) => {
+    match make_template(&image, None) {
+        Ok(id) => {
             crate::kprintln!("[base-pool] new template for {image}: the guest tools are other ones");
             *TEMPLATE_WORK.lock() = Some((id, image));
         }
-        Ok(None) => {}
         Err(reason) => crate::kprintln!("[base-pool] no new template for {image}: {reason}"),
     }
 }
@@ -380,9 +379,7 @@ pub fn poll_guest() -> bool {
     {
         let mut storage = storage_service_slot();
         if storage.busy()
-            && (crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.has_pending()
-                || !crate::storage_bridge::is_service_ready()
-                || crate::storage_bridge::is_service_stopping())
+            && crate::storage_bridge::main_service().needs_poll()
         {
             storage.tick(cpu::now_nanos);
             serviced_ap_bsp = true;
@@ -3058,10 +3055,9 @@ pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
 pub fn start_guest_with_grant(
     entry: Option<usize>,
     temporary: bool,
-    host_path: String,
-    is_dir: bool,
+    grant: crate::vfs_ro::PendingGrant,
 ) -> String {
-    start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant { host_path, is_dir }), Vec::new(), None)
+    start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant(grant)), Vec::new(), None)
 }
 
 /// Starts a program that opens this address first.
@@ -3174,9 +3170,7 @@ fn start_with_shared_home(
         true,
     )?;
     let open_file = match &handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => {
-            Some(crate::vfs_ro::PendingGrant { host_path: host_path.clone(), is_dir: *is_dir }.guest_path())
-        }
+        Some(OpenHandoff::LiveGrant(grant)) => Some(grant.guest_path()),
         Some(OpenHandoff::Link(address)) => Some(address.clone()),
         _ => None,
     };
@@ -3191,7 +3185,8 @@ fn start_with_shared_home(
             let mut programs = alloc::vec![(target.label.clone(), Some(target.clone()))];
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
-                if crate::ext4::container_image_has_root_file(&target.disk(), GROUP_HOME_MARKER) {
+                let disk = target.disk();
+                if crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await {
                     // The command for the application holds the link. The supervisor must not
                     // give it to the next applications.
                     let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
@@ -3230,9 +3225,7 @@ fn add_to_running(
     handoff: Option<&OpenHandoff>,
 ) -> Result<Option<String>, String> {
     match handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => {
-            crate::vfs_ro::add_live_grant(host, host_path, *is_dir).map(Some)
-        }
+        Some(OpenHandoff::LiveGrant(grant)) => crate::vfs_ro::add_live_grant(host, grant).map(Some),
         Some(OpenHandoff::Link(address)) => Ok(Some(address.clone())),
         _ => Ok(None),
     }
@@ -3323,32 +3316,59 @@ fn start_entry(
 
 /// Pre-warms an immutable, app-agnostic empty Linux base container snapshot (`base:{image}`)
 /// in the background so closing & relaunching ANY app in `image` starts in <150 ms with a fresh GPU.
+/// It waits for the disk, because the answer tells if the image has its template.
 pub fn warm_base_container(image: &str) -> Result<String, String> {
-    Ok(match warm_base_container_job(image)? {
-        Some(_) => format!("warming base:{image} in background"),
-        None => format!("base:{image} already warm"),
-    })
+    let snapshot_image = image_identity(image)?;
+    let (mem_mib, vcpus) = template_size();
+    if crate::vm_snapshot_host::base_in_ram(image, snapshot_image, mem_mib, vcpus) {
+        return Ok(format!("base:{image} already warm"));
+    }
+    make_template(image, Some(snapshot_image))?;
+    Ok(format!("warming base:{image} in background"))
 }
 
-/// Returns the number of the job, or `None` when the image has its template.
-fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
+fn image_identity(image: &str) -> Result<cranos_runtime::vm_snapshot::SnapshotImage, String> {
     let disk = cranos_runtime::linux_app::image_disk(image);
-    let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
+    crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
-        .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;
+        .ok_or_else(|| format!("no snapshot identity for '{disk}'"))
+}
+
+/// The memory and the processors of a template.
+fn template_size() -> (usize, u8) {
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
-    let (mem_mib, vcpus) = (sized.virtual_ram_mib, sized.vcpus);
-    if crate::vm_snapshot_host::base_in_ram(image, snapshot_image, mem_mib, vcpus) {
-        return Ok(None);
-    }
+    (sized.virtual_ram_mib, sized.vcpus)
+}
+
+/// Makes the template of an image unless it is there. Returns the number of the job. The job reads the
+/// identity of the image when the caller does not know it.
+pub fn make_template(
+    image: &str,
+    identity: Option<cranos_runtime::vm_snapshot::SnapshotImage>,
+) -> Result<u64, String> {
+    let (mem_mib, vcpus) = template_size();
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
     let image_s = String::from(image);
     slot.start(|| {
         (id, async move {
+            let identity = match identity {
+                Some(identity) => Ok(identity),
+                None => crate::read_later::read_later(|| image_identity(&image_s)).await,
+            };
+            let snapshot_image = match identity {
+                Ok(identity) => identity,
+                Err(err) => {
+                    crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
+                    return;
+                }
+            };
+            if crate::vm_snapshot_host::base_in_ram(&image_s, snapshot_image, mem_mib, vcpus) {
+                return;
+            }
             let saved = crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
                 &image_s, snapshot_image, mem_mib, vcpus,
             );
@@ -3361,7 +3381,7 @@ fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
         })
     })
     .map_err(String::from)?;
-    Ok(Some(id))
+    Ok(id)
 }
 
 /// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.

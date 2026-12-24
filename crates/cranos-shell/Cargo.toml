@@ -12,7 +12,7 @@ libm = "0.2"
 
 [dev-dependencies]
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false, features = ["renderer-pixels"] }
-cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
+cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false, features = ["test-support"] }
 cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
 cranpose-render-pixels = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
 

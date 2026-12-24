@@ -16,7 +16,7 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
-use cranos_boot_info::{BootInfo, UefiBootEntry};
+use cranos_boot_info::{BootInfo, MemoryKind, UefiBootEntry};
 
 use crate::acpi;
 use crate::cpu;
@@ -46,6 +46,15 @@ pub fn smbios_phys() -> u64 {
 /// Returns `(start, len, kind)` entries captured from the UEFI memory map at boot.
 pub fn memory_map_snapshot() -> Vec<(u64, u64, u32)> {
     unsafe { (*(&raw const MEMORY_MAP_SNAPSHOT)).clone() }
+}
+
+/// Tells if the loader took this page for CranOS. An older loader does not tell its own pages from the
+/// reserved ones of the firmware.
+pub fn is_from_loader(page: u64) -> bool {
+    let map = unsafe { &*(&raw const MEMORY_MAP_SNAPSHOT) };
+    let of = |wanted: MemoryKind| map.iter().filter(move |region| region.2 == wanted as u32);
+    let kind = if of(MemoryKind::Kernel).next().is_some() { MemoryKind::Kernel } else { MemoryKind::Reserved };
+    of(kind).any(|&(start, len, _)| (start..start + len).contains(&page))
 }
 
 /// Returns `(phys_addr, size, width, height, stride_pixels, format)` of the boot GOP framebuffer.

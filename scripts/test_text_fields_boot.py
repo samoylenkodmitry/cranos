@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Edit the text of a search field, of the editor and of the launcher with the keys of a text field."""
+"""Edit the text of a search field, of the editor and of the launcher with the keys and with the mouse."""
 import argparse
 from pathlib import Path
 import tempfile
@@ -24,6 +24,27 @@ class Fields(Desktop):
         """Wait for a label with exactly this text."""
         labels = lambda: [c["label"] for c in self.controls()]
         wait(lambda: text in labels(), lambda: (text, labels()))
+
+    def mouse(self, action, x, y):
+        self.post("/input", dict(type="mouse", action=action, x=round(x), y=round(y)))
+        time.sleep(0.1)
+
+    def drag(self, *points):
+        self.mouse("down", *points[0])
+        for point in points[1:]:
+            self.mouse("move", *point)
+        self.mouse("up", *points[-1])
+
+    def clicks(self, x, y, times):
+        """Click at a new place. The pause ends a row of earlier clicks."""
+        time.sleep(0.7)
+        for _ in range(times):
+            self.post("/input", dict(type="mouse", action="click", x=round(x), y=round(y)))
+        time.sleep(0.15)
+
+    def copies(self, text):
+        self.key("c", ctrl=True)
+        self.clipboard(text)
 
     def clipboard(self, text):
         wait(lambda: self.get("/clipboard")["text"] == text, lambda: (text, self.get("/clipboard")))
@@ -73,6 +94,42 @@ def exercise(port, capture):
     d.shows("new")
     print("PASS Ctrl+A selects the text of the field", flush=True)
 
+    d.key("z", ctrl=True)
+    d.shows("again")
+    d.key("z", ctrl=True)
+    d.key("z", ctrl=True)
+    d.shows("alpha betabetc")
+    d.key("Z", ctrl=True, shift=True)
+    d.key("y", ctrl=True)
+    d.shows("again")
+    d.key("a", ctrl=True)
+    d.text("alpha beta gamma")
+    d.shows("alpha beta gamma")
+    print("PASS Ctrl+Z takes a change back, and Ctrl+Y makes it again", flush=True)
+
+    # The text begins after the symbol of the field.
+    field = d.control(tag="installer:query")
+    left, right = field["x"] + 30, field["x"] + field["w"] - 12
+    y = field["y"] + field["h"] / 2
+    d.clicks(left + 8, y, 2)
+    d.copies("alpha")
+    d.clicks(left + 8, y, 3)
+    d.screen("field-mouse")
+    d.copies("alpha beta gamma")
+    d.drag((right, y), (left + 60, y + 90), (left - 6, y))
+    d.text("1")
+    d.shows("1")
+    d.key("z", ctrl=True)
+    d.shows("alpha beta gamma")
+    d.clicks(left - 2, y, 1)
+    d.key("Right", 6)
+    # The key without a letter holds Shift for the click.
+    d.key("F13", action="down", shift=True)
+    d.clicks(right, y, 1)
+    d.key("F13", action="up")
+    d.copies("beta gamma")
+    print("PASS The mouse selects a word, the whole text and a part of it", flush=True)
+
     # Without a field the page gets the keys.
     d.key("Escape")
     wait(lambda: d.get("/desktop")["active_input"] == "none", "the field keeps the keyboard")
@@ -100,6 +157,37 @@ def exercise(port, capture):
     d.key("c", ctrl=True)
     d.clipboard("one\na two\nthree")
     print("PASS The cursor of the editor goes to each line", flush=True)
+
+    line = lambda number: d.control(tag=f"editor:line:{number}")
+    middle = lambda place: place["y"] + place["h"] / 2
+    left = line(1)["x"] + 46
+    d.drag((left + 1, middle(line(2))), (left + 200, middle(line(3))))
+    d.screen("editor-mouse")
+    d.copies("a two\nthree")
+    d.clicks(left + 20, middle(line(2)), 2)
+    d.copies("two")
+    print("PASS The mouse selects over two lines of the editor", flush=True)
+
+    d.key("a", ctrl=True)
+    lines = [f"line {number}" for number in range(1, 61)]
+    d.text("\n".join(lines))
+    # The page follows the cursor to a new line at the end and back.
+    d.shows(lines[-1])
+    d.screen("editor-end")
+    assert not d.controls(tag="editor:line:1"), d.controls(tag="editor:line:1")
+    d.key("Up", 59)
+    d.shows(lines[0])
+    assert not d.controls(tag="editor:line:60"), d.controls(tag="editor:line:60")
+    # The wheel moves the page, and the page stays there without a new place of the cursor.
+    d.mouse("move", left + 100, middle(line(3)))
+    for _ in range(12):
+        d.post("/input", dict(type="mouse", action="wheel", delta=-12))
+    wait(lambda: not d.controls(tag="editor:line:1"), "the wheel does not move the page")
+    time.sleep(1.5)
+    assert not d.controls(tag="editor:line:1"), "the page went back to the cursor"
+    d.text("x")
+    d.shows("line 1x")
+    print("PASS The page of the editor follows its cursor", flush=True)
 
     d.post("/desktop", dict(action="launcher"))
     query = lambda: d.get("/desktop")["launcher_query"]

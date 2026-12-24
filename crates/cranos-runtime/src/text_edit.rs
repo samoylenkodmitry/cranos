@@ -4,6 +4,7 @@
 //! and the editor use the same rules for the keys.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ops::Range;
 
 /// What a field accepts.
@@ -51,6 +52,8 @@ pub enum Reply {
     Paste,
 }
 
+const DOT: char = '\u{2022}';
+
 /// Place of the cursor and the other end of the selection. Both are bytes in the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextEdit {
@@ -74,7 +77,7 @@ impl TextEdit {
         Self { cursor, mark: cursor, len: text.len(), column: None }
     }
 
-    /// The range is selected, and the cursor stands at its end.
+    /// The range is selected, and the cursor stands at its end. The end can come before the start.
     pub fn selecting(text: &str, range: Range<usize>) -> Self {
         Self { mark: start_of_character(text, range.start), ..Self::at(text, range.end) }
     }
@@ -87,15 +90,25 @@ impl TextEdit {
 
     /// Dots in the place of the characters, and the same cursor between them.
     pub fn hidden(self, text: &str) -> (String, Self) {
-        const DOT: char = '\u{2022}';
         let dots = |end| text[..end].chars().count() * DOT.len_utf8();
         let own = self.within(text);
         let hidden = Self { cursor: dots(own.cursor), mark: dots(own.mark), len: dots(text.len()), column: None };
         (text.chars().map(|_| DOT).collect(), hidden)
     }
 
+    /// The places in `text` for the ones between its dots.
+    pub fn revealed(self, text: &str) -> Self {
+        let place = |dots: usize| text.char_indices().nth(dots / DOT.len_utf8()).map_or(text.len(), |(at, _)| at);
+        Self::selecting(text, place(self.mark)..place(self.cursor))
+    }
+
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// The end of the selection that stays while the cursor moves.
+    pub fn mark(&self) -> usize {
+        self.mark
     }
 
     /// The selected bytes. The range is empty without a selection.
@@ -228,6 +241,137 @@ impl TextEdit {
         self.mark = self.cursor;
         text.replace_range(range, new);
         self.len = text.len();
+    }
+}
+
+/// One step for Ctrl+Z: `new` took the place of `old`.
+#[derive(Clone, Debug)]
+struct Change {
+    at: usize,
+    old: String,
+    new: String,
+    before: TextEdit,
+    after: TextEdit,
+    /// Single keys made it, so the next key can join it.
+    typed: bool,
+}
+
+impl Change {
+    /// Takes the next key into this step. A step has one word with the spaces after it, or a row of
+    /// deleted characters.
+    fn join(&mut self, next: &Self) -> bool {
+        if !(self.typed && next.typed && next.before == self.after) {
+            return false;
+        }
+        let word = next.old.is_empty()
+            && !self.new.is_empty()
+            && !next.new.contains('\n')
+            && (!self.new.ends_with(char::is_whitespace) || next.new.starts_with(char::is_whitespace));
+        let deletes = self.new.is_empty() && next.new.is_empty();
+        if word {
+            self.new.push_str(&next.new);
+        } else if deletes && next.at == self.at {
+            self.old.push_str(&next.old);
+        } else if deletes {
+            self.old.insert_str(0, &next.old);
+            self.at = next.at;
+        } else {
+            return false;
+        }
+        self.after = next.after;
+        true
+    }
+}
+
+/// The changes of one text for Ctrl+Z, and the ones that Ctrl+Z took back.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    /// The text after the last change. Another text here means that somebody else wrote it.
+    text: String,
+    past: Vec<Change>,
+    next: Vec<Change>,
+}
+
+impl History {
+    const STEPS: usize = 200;
+
+    /// Handles a key like [`TextEdit::key`]. It also knows Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y.
+    pub fn key(&mut self, edit: &mut TextEdit, text: &mut String, key: EditKey, shift: bool, ctrl: bool, rules: Rules) -> Reply {
+        match key {
+            // The memory keeps no second copy of a password.
+            EditKey::Char('z' | 'Z' | 'y' | 'Y') if ctrl && rules.secret => Reply::Used,
+            EditKey::Char('z' | 'Z') if ctrl => self.step(edit, text, shift),
+            EditKey::Char('y' | 'Y') if ctrl => self.step(edit, text, true),
+            _ => self.record(edit, text, true, rules, |edit, text| edit.key(text, key, shift, ctrl, rules)),
+        }
+    }
+
+    /// Puts text from the clipboard in the place of the selection.
+    pub fn paste(&mut self, edit: &mut TextEdit, text: &mut String, new: &str, rules: Rules) -> Reply {
+        self.record(edit, text, false, rules, |edit, text| edit.paste(text, new, rules))
+    }
+
+    fn follow(&mut self, text: &str) {
+        if self.text != text {
+            *self = Self { text: text.into(), ..Self::default() };
+        }
+    }
+
+    fn record(
+        &mut self,
+        edit: &mut TextEdit,
+        text: &mut String,
+        typed: bool,
+        rules: Rules,
+        run: impl FnOnce(&mut TextEdit, &mut String) -> Reply,
+    ) -> Reply {
+        if rules.secret {
+            return run(edit, text);
+        }
+        self.follow(text);
+        *edit = TextEdit { column: None, ..edit.within(text) };
+        let before = *edit;
+        let reply = run(edit, text);
+        if self.text == *text {
+            return reply;
+        }
+        let at = before.selection().start.min(edit.cursor);
+        let old_end = self.text.len() + edit.cursor - text.len();
+        let change = Change {
+            at,
+            old: self.text[at..old_end].into(),
+            new: text[at..edit.cursor].into(),
+            before,
+            after: *edit,
+            typed,
+        };
+        self.next.clear();
+        self.text.clone_from(text);
+        if !self.past.last_mut().is_some_and(|last| last.join(&change)) {
+            if self.past.len() == Self::STEPS {
+                self.past.remove(0);
+            }
+            self.past.push(change);
+        }
+        reply
+    }
+
+    /// Takes the last change back, or makes it again.
+    fn step(&mut self, edit: &mut TextEdit, text: &mut String, again: bool) -> Reply {
+        self.follow(text);
+        *edit = edit.within(text);
+        let (from, to) = if again { (&mut self.next, &mut self.past) } else { (&mut self.past, &mut self.next) };
+        let Some(mut change) = from.pop() else {
+            return Reply::Used;
+        };
+        // No key joins a step that came back.
+        change.typed = false;
+        let (gone, new, place) = if again { (&change.old, &change.new, change.after) } else { (&change.new, &change.old, change.before) };
+        text.replace_range(change.at..change.at + gone.len(), new);
+        *edit = place;
+        self.text.clone_from(text);
+        to.push(change);
+        Reply::Changed
     }
 }
 

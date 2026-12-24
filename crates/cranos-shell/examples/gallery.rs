@@ -19,6 +19,8 @@ use cranos_shell::picture::Picture;
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
 use cranos_shell::shell::*;
+use cranos_shell::text_mouse::OnEdit;
+use cranos_shell::text_page::TextPage;
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
 use cranos_shell::{FONTS, wallpaper};
@@ -34,6 +36,10 @@ const H: u32 = 800;
 const FIELD: Rules = Rules { lines: 1, max: 512, secret: false };
 
 fn none() {}
+
+fn no_edit() -> OnEdit {
+    OnEdit::new(|_| {})
+}
 
 fn place(x: f32, y: f32, content: impl Fn() + 'static) {
     Box(Modifier::empty().absolute_offset(x, y), BoxSpec::default(), move || content());
@@ -174,7 +180,7 @@ fn FilesWindow(width: f32, scene: Files) {
         Files::Menu | Files::Closed => items[4].selected = true,
         Files::Rename => {
             let name = items[3].name.clone();
-            items[3].edit = Some((name.clone(), Some(names::selected(&name, false))));
+            items[3].edit = Some((name.clone(), Some(names::selected(&name, false)), no_edit()));
         }
         Files::Trash => drop(items.drain(..8)),
         Files::Look => {}
@@ -190,7 +196,7 @@ fn FilesWindow(width: f32, scene: Files) {
         ],
         title: if in_trash { "Trash" } else { "home" }.into(),
         back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
-        query: String::new(), cursor: None, focus_query: Action::new(none),
+        query: String::new(), cursor: None, edit_query: no_edit(),
         more: Action::new(none),
         items: items.into(), on_row: OnRow::new(|_, _| {}), on_space: Action::new(none),
         notice: in_trash.then(|| Notice {
@@ -237,7 +243,7 @@ fn Reader() {
                 Toolbar(|| {
                     IconButton("a".into(), "Back".into(), Symbol::Left, false, true, none);
                     let field = Modifier::empty().weight(1.0);
-                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), None, field, none);
+                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), None, field, no_edit());
                     Segments("c".into(), vec!["Best".into(), "Text".into(), "Title".into()], 0, |_| {});
                     PushButton("d".into(), "Search".into(), ButtonKind::Primary, true, none);
                 });
@@ -274,10 +280,10 @@ fn Reader() {
                         selected.key(&mut String::from(long), EditKey::Left, true, false, FIELD);
                     }
                     let message = "First line of a message\nand the second line";
-                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), Some(selected), field(), none);
-                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), None, field(), none);
-                    TextArea("j".into(), message.into(), "Message".into(), Some(TextEdit::at(message, 5)), field(), none);
-                    TextArea("k".into(), String::new(), "Message".into(), None, field(), none);
+                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), Some(selected), field(), no_edit());
+                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), None, field(), no_edit());
+                    TextArea("j".into(), message.into(), "Message".into(), Some(TextEdit::at(message, 5)), field(), no_edit());
+                    TextArea("k".into(), String::new(), "Message".into(), None, field(), no_edit());
                     ResultRow("l".into(), "Turing machine".into(), "wikipedia_en, A/Turing".into(), String::new(), false, none);
                     ResultRow("m".into(), "Alan Turing".into(), "wikipedia_en, A/Alan".into(), "A mathematician.".into(), true, none);
                     LookPicker(DesktopLook { appearance: theme::appearance(), accent: Accent::Purple }, |_| {});
@@ -286,6 +292,21 @@ fn Reader() {
                     });
                 },
             );
+        });
+    });
+}
+
+/// The editor with a selection over two lines.
+#[composable]
+fn Editor() {
+    const SOURCE: &str = "// Adds the numbers from 1 to n.\nlet sum = 0;\nfor i in 1..=n {\n    sum += i;\n}\n\nreturn sum;";
+    Backdrop();
+    place(160.0, 80.0, || {
+        Window("Code Studio".into(), true, 860.0, 560.0, || {
+            let edit = TextEdit::selecting(SOURCE, 37..62);
+            let ink = Rc::new(|line: &str| if line.starts_with("//") { palette().label_secondary } else { palette().label });
+            let size = Modifier::empty().fill_max_size();
+            TextPage(String::new(), SOURCE.into(), Some(edit), true, ink, remember(|| ScrollState::new(0.0)).with(|state| *state), size, no_edit());
         });
     });
 }
@@ -322,6 +343,7 @@ fn Launch(query: &'static str) {
     let state = Launcher {
         query: query.into(), edit: TextEdit::at_end(query), items, board, selected: Some(if query.is_empty() { 4 } else { 0 }), keys: "Alt+Space".into(), height,
         on_menu: MenuSink::new(|_, _| {}),
+        on_edit: no_edit(),
     };
     place((W as f32 - WIDTH) * 0.5, 110.0, move || {
         let state = state.clone();
@@ -675,6 +697,9 @@ fn main() {
         }
         save(folder.join(format!("reader-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Reader);
+        });
+        save(folder.join(format!("editor-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Editor);
         });
         save(folder.join(format!("launcher-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch(""));

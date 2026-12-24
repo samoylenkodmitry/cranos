@@ -312,7 +312,7 @@ A Linux program uses the existing x86-64 `vmmcall` interface. The program puts t
 | `0xc4a00001` | The same operation uses a guest physical address in RBX. |
 | `0xc4a00002` | RAX returns one input event. An empty queue returns zero and yields the guest to the desktop. |
 
-The maximum frame size is 1920 by 1080. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
+The maximum frame size is 3840 by 2160. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
 
 Each input event uses the high 16 bits for the kind. The next 24 bits hold A. The low 24 bits hold B. The queue holds 128 events. Consecutive motion samples coalesce. A loss of focus clears old input.
 

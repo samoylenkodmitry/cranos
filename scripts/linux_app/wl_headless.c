@@ -56,6 +56,9 @@
 
 #define MAX_CANVAS_W 1920
 #define MAX_CANVAS_H 1080
+/* The desktop accepts a picture of this size for one window (`MAX_SURFACE_W` in cranos-runtime). */
+#define MAX_PICTURE_W 3840
+#define MAX_PICTURE_H 2160
 #define MAX_FRAME_CBS 16
 
 #define HC_POLL_EVENT 0xc4a00002ULL
@@ -777,7 +780,7 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
         fprintf(stderr, "wl_headless: unsupported dmabuf format 0x%x\n", db->format);
         return -1;
     }
-    if (db->width <= 0 || db->height <= 0 || db->width > MAX_CANVAS_W || db->height > MAX_CANVAS_H) {
+    if (db->width <= 0 || db->height <= 0 || db->width > MAX_PICTURE_W || db->height > MAX_PICTURE_H) {
         fprintf(stderr, "wl_headless: invalid dmabuf dims %dx%d\n", db->width, db->height);
         return -1;
     }
@@ -1759,8 +1762,8 @@ static void wm_v2_present_window(struct surface_state *root) {
     wm_v2_tree_bounds(root, 0, 0, &rw, &rh, &any_alpha);
     if (rw <= 0 || rh <= 0)
         return;
-    if (rw > 3840) rw = 3840;
-    if (rh > 2160) rh = 2160;
+    if (rw > MAX_PICTURE_W) rw = MAX_PICTURE_W;
+    if (rh > MAX_PICTURE_H) rh = MAX_PICTURE_H;
 
     const uint32_t *src_pixels = NULL;
     int keep_alpha = any_alpha || root->xdg_popup != NULL;
@@ -2603,7 +2606,7 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         break;
     }
     case 5: /* RESIZE (per-window logical dimensions) */
-        if (a >= 64 && b >= 64 && a <= 3840 && b <= 2160) {
+        if (a >= 64 && b >= 64 && a <= MAX_PICTURE_W && b <= MAX_PICTURE_H) {
             target->target_w = (int32_t)a;
             target->target_h = (int32_t)b;
             target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
@@ -2896,7 +2899,7 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     int32_t h = wl_shm_buffer_get_height(shm);
     int32_t stride = wl_shm_buffer_get_stride(shm);
     uint32_t fmt = wl_shm_buffer_get_format(shm);
-    if (w <= 0 || h <= 0 || w > MAX_CANVAS_W || h > MAX_CANVAS_H)
+    if (w <= 0 || h <= 0 || w > MAX_PICTURE_W || h > MAX_PICTURE_H)
         return -1;
     if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
         return -1;

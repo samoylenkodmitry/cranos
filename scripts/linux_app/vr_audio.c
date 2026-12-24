@@ -19,7 +19,15 @@
 #define AUDIO_CHANNELS 2u
 #define AUDIO_BYTES_PER_FRAME (AUDIO_CHANNELS * sizeof(int16_t))
 #define AUDIO_PERIOD_FRAMES 240u
-#define AUDIO_BUFFER_FRAMES 960u
+// A busy guest can give this process no processor for 50 ms and longer. ALSA keeps the sound of this
+// time. The capture still returns after each period, so a large buffer adds no delay.
+#define AUDIO_BUFFER_FRAMES 7680u
+// The capture stops after this many silent periods in a row, when no program plays.
+#define AUDIO_SILENT_PERIODS 400u
+#define AUDIO_CARD "hw:Loopback"
+// A signal can come just before a wait. The process then ends after this time.
+#define AUDIO_WAIT_MS 1000
+#define AUDIO_PRIORITY 10
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -112,6 +120,47 @@ static void pause_after(unsigned failures) {
     if (failures > 1 && !g_stop) usleep(failures > 5 ? 100000 : 10000u << (failures - 2));
 }
 
+/*
+ * The loopback device says if a program has an open sound output. Returns 1 or 0, or an error for a
+ * device without this value.
+ */
+static int is_played(snd_ctl_t *card) {
+    snd_ctl_elem_value_t *value;
+    snd_ctl_elem_value_alloca(&value);
+    snd_ctl_elem_value_set_interface(value, SND_CTL_ELEM_IFACE_PCM);
+    snd_ctl_elem_value_set_device(value, 1);
+    snd_ctl_elem_value_set_name(value, "PCM Slave Active");
+    int err = snd_ctl_elem_read(card, value);
+    return err < 0 ? err : snd_ctl_elem_value_get_boolean(value, 0);
+}
+
+/*
+ * Sleep until a program plays. A capture of silence wakes the guest and the computer 200 times in a
+ * second. An event that comes after the look at the value ends the wait at once.
+ */
+static void wait_for_sound(snd_ctl_t *card) {
+    snd_ctl_event_t *event;
+    snd_ctl_event_alloca(&event);
+    while (!g_stop && is_played(card) == 0) {
+        if (snd_ctl_wait(card, AUDIO_WAIT_MS) > 0) while (snd_ctl_read(card, event) > 0) {}
+    }
+}
+
+static snd_ctl_t *open_card(void) {
+    snd_ctl_t *card = NULL;
+    if (snd_ctl_open(&card, AUDIO_CARD, SND_CTL_NONBLOCK) < 0) return NULL;
+    if (snd_ctl_subscribe_events(card, 1) >= 0 && is_played(card) >= 0) return card;
+    snd_ctl_close(card);
+    return NULL;
+}
+
+static int is_silent(const void *pcm, size_t bytes) {
+    const uint64_t *word = pcm;
+    uint64_t all = 0;
+    for (size_t i = 0; i < bytes / sizeof(*word); ++i) all |= word[i];
+    return !all;
+}
+
 static int send_period(int sock, const struct sockaddr_un *dst, const void *pcm, size_t bytes) {
     if (sendto(sock, pcm, bytes, MSG_DONTWAIT, (const struct sockaddr *)dst, sizeof(*dst)) >= 0) return 0;
     int e = errno;
@@ -120,6 +169,7 @@ static int send_period(int sock, const struct sockaddr_un *dst, const void *pcm,
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
     if (argc < 2 || argc > 3) {
         fprintf(stderr, "usage: %s <unix-dgram-socket|--speakers> [alsa-device]\n", argv[0]);
         return 2;
@@ -149,12 +199,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // The start script allows this priority. Without it the process works as before.
+    sched_setscheduler(0, SCHED_FIFO, &(struct sched_param){.sched_priority = AUDIO_PRIORITY});
+    // The program in the headset socket expects every period.
+    snd_ctl_t *card = speakers ? open_card() : NULL;
+    unsigned silent = AUDIO_SILENT_PERIODS;
+
     static _Alignas(4096) int16_t buf[4096 / sizeof(int16_t)];
     snd_pcm_t *pcm = NULL;
     unsigned failures = 0;
     while (!g_stop) {
         int err = 0;
         if (!pcm) pcm = open_capture(alsa_dev, &err);
+        if (pcm && card && silent >= AUDIO_SILENT_PERIODS) {
+            silent = 0;
+            // The open device has its settings already, so the first read starts at once.
+            if (is_played(card) == 0 && restart_capture(pcm) >= 0) {
+                wait_for_sound(card);
+                continue;
+            }
+        }
         snd_pcm_sframes_t frames = pcm ? snd_pcm_readi(pcm, buf, AUDIO_PERIOD_FRAMES) : err;
         if (frames == 0 || frames == -EINTR) continue;
         if (frames < 0) {
@@ -170,6 +234,7 @@ int main(int argc, char **argv) {
         // One resident writable guest page. A full queue drops this period
         // to bound latency. Capture must keep pace with Linux playback.
         size_t bytes = (size_t)frames * AUDIO_BYTES_PER_FRAME;
+        silent = is_silent(buf, bytes) ? silent + 1 : 0;
         if ((speakers ? submit_period((unsigned char *)buf, bytes) : send_period(sock, &dst, buf, bytes)) == 0) {
             failures = 0;
             continue;
@@ -178,6 +243,7 @@ int main(int argc, char **argv) {
         pause_after(failures);
     }
 
+    if (card) snd_ctl_close(card);
     if (pcm) snd_pcm_close(pcm);
     if (sock >= 0) close(sock);
     return 0;

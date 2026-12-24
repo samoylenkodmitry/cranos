@@ -138,6 +138,7 @@ mod smp {
     pub fn parallel_run(_: usize, work: &(dyn Fn(usize, usize) + Sync)) {
         work(0, 1);
     }
+    pub fn between_pieces(_: usize) {}
 }
 
 mod mem {

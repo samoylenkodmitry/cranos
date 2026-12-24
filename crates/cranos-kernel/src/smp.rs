@@ -262,6 +262,8 @@ struct WorkDispatch {
     active_workers: AtomicUsize,
     fn_ptr: AtomicUsize,
     ctx_ptr: AtomicPtr<()>,
+    /// A write here wakes the cores that watch `epoch`, because both share a cache line.
+    background: AtomicUsize,
 }
 
 #[repr(align(64))]
@@ -274,6 +276,7 @@ static DISPATCH: WorkDispatch = WorkDispatch {
     active_workers: AtomicUsize::new(1),
     fn_ptr: AtomicUsize::new(0),
     ctx_ptr: AtomicPtr::new(core::ptr::null_mut()),
+    background: AtomicUsize::new(0),
 };
 
 static DONE: DoneCounter = DoneCounter {
@@ -347,17 +350,22 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
+            // A core without work checks memory. It leaves the check with the next epoch or for the sound.
+            crate::memory_check::run(primary_slot, || {
+                DISPATCH.epoch.load(Ordering::Acquire) == last_epoch && !cares_for_sound(primary_slot)
+            });
             if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
-            } else if primary_slot == SOUND_SLOT && needs_sound_core() {
+            } else if cares_for_sound(primary_slot) {
                 sound_turn(last_epoch);
             } else if cc6_port != 0 && primary_slot < MAX_WORKERS {
                 // Dekker SeqCst pair with `parallel_run` / `start_dedicated_aps`:
                 // guarantees an IPI wakeup whenever this AP enters hardware CC6.
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
                 if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
-                    && (primary_slot != SOUND_SLOT || !needs_sound_core())
+                    && !crate::memory_check::waits_for(primary_slot)
+                    && !cares_for_sound(primary_slot)
                 {
                     enter_deep_idle_sti();
                 }
@@ -374,7 +382,8 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                     );
                 }
                 if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
-                    && (primary_slot != SOUND_SLOT || !needs_sound_core())
+                    && !crate::memory_check::waits_for(primary_slot)
+                    && !cares_for_sound(primary_slot)
                 {
                     unsafe {
                         asm!(
@@ -443,15 +452,18 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     }
 }
 
-/// Without a timer the core cannot wake up in time.
-fn needs_sound_core() -> bool {
-    LAPIC_TICKS_PER_MS.load(Ordering::Acquire) != 0 && crate::hda::stream::needs_spare_core()
+/// Returns true while sound plays and this core refills the device. Without a timer it cannot wake up in
+/// time.
+fn cares_for_sound(slot: usize) -> bool {
+    slot == SOUND_SLOT
+        && LAPIC_TICKS_PER_MS.load(Ordering::Acquire) != 0
+        && crate::hda::stream::needs_spare_core()
 }
 
 /// Each worker of a long job calls this between two pieces of its share. The desktop core waits for the
 /// job and no core is idle, so this worker looks after the sound.
 pub fn between_pieces(worker: usize) {
-    if worker == SOUND_SLOT && needs_sound_core() {
+    if cares_for_sound(worker) {
         crate::hda::stream::spare_core_looks(false);
     }
 }
@@ -1026,6 +1038,21 @@ pub fn release_dedicated_ap_handle(handle: ApHandle) {
         while gate.is_reserved() {
             core::hint::spin_loop();
         }
+    }
+}
+
+/// The last core that has no work now. It stays free for guests and for [`parallel_run`].
+pub fn sleeping_core() -> Option<usize> {
+    let cores = physical_cores().min(MAX_WORKERS);
+    (1..cores).rev().find(|&slot| !DEDICATED_SLOTS[slot].gate.is_reserved())
+}
+
+/// Wakes a core for its part of [`crate::memory_check`]. The part must be ready before the call.
+pub fn wake_sleeping_core(slot: usize) {
+    DISPATCH.background.fetch_add(1, Ordering::SeqCst);
+    let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+    if AP_IN_CC6[slot].load(Ordering::SeqCst) && apic_id != u32::MAX {
+        wake_ap(apic_id);
     }
 }
 

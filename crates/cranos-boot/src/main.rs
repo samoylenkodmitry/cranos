@@ -12,13 +12,14 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 
+use cranos_boot_info::bad_memory::{self, BadPages};
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
     PixelFormat, UefiBootEntry, slots::HibernateLocation,
 };
 
 use uefi::{
-    ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ANY_PAGES, BY_PROTOCOL, BootServices,
+    ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ADDRESS, ALLOCATE_ANY_PAGES, BY_PROTOCOL, BootServices,
     EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA, EFI_BUFFER_TOO_SMALL,
     EFI_CONVENTIONAL_MEMORY, EFI_GLOBAL_VARIABLE_GUID, EFI_LOADER_CODE, EFI_LOADER_DATA,
     EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol,
@@ -372,6 +373,56 @@ fn parse_positive_u32_bytes(buf: &[u8]) -> Option<u32> {
     (any_digit && val > 0).then_some(val)
 }
 
+/// Takes the pages of the list from the firmware, so nothing else gets them. `held` gets the ranges
+/// that worked. The firmware refuses a page that is already in use. Then it stays with its user.
+fn hold_bad_pages(bs: &BootServices, st: &SystemTable, root: *mut FileProtocol, modules: u64, held: &mut HeldPages) {
+    let mut raw = [0u8; bad_memory::MAX_BYTES + 1];
+    let len = read_dir_small_file(root, bad_memory::FILE, &mut raw);
+    if len == 0 {
+        return;
+    }
+    let Some(list) = BadPages::decode(&raw[..len]).filter(|list| list.modules() == modules) else {
+        print_ascii(st, "[cranos-boot] The list of bad memory is damaged or belongs to other modules\n");
+        return;
+    };
+    let mut refused = 0;
+    for range in list.ranges() {
+        let whole = held.take(bs, *range);
+        for page in 0..if whole { 0 } else { range.pages } {
+            let one = bad_memory::Range { first: range.first + u64::from(page), pages: 1 };
+            refused += u64::from(!held.take(bs, one));
+        }
+    }
+    print_ascii(st, "[cranos-boot] Bad pages: ");
+    print_u64(st, u64::from(list.pages()));
+    print_ascii(st, ", refused by the firmware: ");
+    print_u64(st, refused);
+    print_ascii(st, "\n");
+}
+
+/// The bad pages that the loader took. A page without a place here stays reserved without a mark.
+struct HeldPages {
+    ranges: [bad_memory::Range; 2 * bad_memory::MAX_RANGES],
+    count: usize,
+}
+
+impl HeldPages {
+    fn take(&mut self, bs: &BootServices, range: bad_memory::Range) -> bool {
+        // Two volumes can hold the same list.
+        if self.ranges[..self.count].iter().any(|held| held.start() <= range.start() && range.end() <= held.end()) {
+            return true;
+        }
+        let mut address = range.start();
+        let taken = (bs.allocate_pages)(ALLOCATE_ADDRESS, EFI_LOADER_DATA, range.pages as usize, &mut address)
+            == EFI_SUCCESS;
+        if taken && let Some(place) = self.ranges.get_mut(self.count) {
+            *place = range;
+            self.count += 1;
+        }
+        taken
+    }
+}
+
 /// Scans every UEFI SimpleFileSystem volume once (opening each volume and `\EFI\cranos`
 /// directory at most once) to load optional headless ESP configuration and any FAT-resident
 /// `/model.gguf` payload:
@@ -381,7 +432,12 @@ fn parse_positive_u32_bytes(buf: &[u8]) -> Option<u32> {
 /// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
 /// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
 /// - `\EFI\cranos\airgap` / `\airgap` (hardened offline bastion mode: disables all NIC initialization)
-fn load_esp_config_and_model(bs: &BootServices, st: &SystemTable) -> (EspConfig, Option<LoadedModel>) {
+fn load_esp_config_and_model(
+    bs: &BootServices,
+    st: &SystemTable,
+    modules: u64,
+    held: &mut HeldPages,
+) -> (EspConfig, Option<LoadedModel>) {
     let mut cfg = EspConfig {
         watchdog_secs: 0,
         trial_watchdog_secs: 0,
@@ -427,6 +483,7 @@ fn load_esp_config_and_model(bs: &BootServices, st: &SystemTable) -> (EspConfig,
             continue;
         }
 
+        hold_bad_pages(bs, st, root, modules, held);
         let cranos_dir = open_file_ro(root, "\\EFI\\cranos");
 
         if !cfg.vnc_disabled
@@ -810,7 +867,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
-    let (esp_cfg, model) = load_esp_config_and_model(bs, st);
+    let mut held = HeldPages { ranges: [bad_memory::Range { first: 0, pages: 0 }; 2 * bad_memory::MAX_RANGES], count: 0 };
+    let modules = unsafe { bad_memory::modules(smbios_addr) };
+    let (esp_cfg, model) = load_esp_config_and_model(bs, st, modules, &mut held);
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
     let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
         collect_ventoy_os_param(bs, st);
@@ -1009,7 +1068,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
                 start: d.physical_start,
                 len,
                 kind,
-                _pad: 0,
+                note: 0,
             };
             region_count += 1;
         }
@@ -1019,6 +1078,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             break;
         }
     }
+
+    let map = unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, max_regions) };
+    region_count = bad_memory::mark(map, region_count, &held.ranges[..held.count]);
 
     let exit = cranos_boot_info::timing::stamp();
     // Boot services are gone; we own the machine bare-metal from this instruction on.

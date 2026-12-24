@@ -7,6 +7,8 @@
 //!   and immediately return reclaimed frames via `virtio-balloon` free-page reporting or teardown.
 //! - Failed DMA teardown permanently quarantines the affected frames so neither models nor
 //!   future guests can ever touch them.
+//! - A frame with a faulty page is [`FrameState::Bad`]. Nobody gets it. Models then use the larger
+//!   side of it, and guests use both sides.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -51,6 +53,8 @@ enum FrameState {
     /// Memory of this many snapshots. Nobody writes into it.
     Kept(u32),
     Quarantined,
+    /// The memory module loses bits here.
+    Bad,
 }
 
 /// Unified physical 2 MiB frame allocator sharing one contiguous arena with upward-growing models.
@@ -62,6 +66,9 @@ pub struct FramePool {
     contiguous_count: usize,
     sparse_count: usize,
     quarantined_count: usize,
+    bad_count: usize,
+    /// The first frame of a model. See [`Self::model_offset`].
+    model_first: usize,
 }
 
 impl FramePool {
@@ -76,7 +83,64 @@ impl FramePool {
             contiguous_count: 0,
             sparse_count: 0,
             quarantined_count: 0,
+            bad_count: 0,
+            model_first: 0,
         }
+    }
+
+    /// The frames of a model with `used` bytes.
+    fn model_frames(&self, used: usize) -> core::ops::Range<usize> {
+        self.model_first..(self.model_first + used.div_ceil(FRAME_2M)).min(self.frames.len())
+    }
+
+    /// The free frames in the order in which guests take them. The side without models comes first,
+    /// each side from its upper end.
+    fn free_for_guests(&self, model_used_bytes: usize) -> impl Iterator<Item = usize> {
+        let model = self.model_frames(model_used_bytes);
+        (0..self.model_first)
+            .rev()
+            .chain((self.model_first..self.frames.len()).rev())
+            .filter(move |index| self.frames[*index] == FrameState::Free && !model.contains(index))
+    }
+
+    /// Bytes from the base of the pool to the memory of a model.
+    pub fn model_offset(&self) -> usize {
+        self.model_first * FRAME_2M
+    }
+
+    /// Puts the next model on the larger side of the bad frames. No model may be in memory.
+    pub fn place_models(&mut self) {
+        let mut first = 0;
+        let mut best = 0..0;
+        for run in self.frames.split(|&frame| frame == FrameState::Bad) {
+            if run.len() > best.len() {
+                best = first..first + run.len();
+            }
+            first += run.len() + 1;
+        }
+        self.model_first = best.start;
+    }
+
+    fn is_free(&self, hpa: u64, model_used_bytes: usize) -> Option<usize> {
+        let offset = usize::try_from(hpa.checked_sub(self.base_hpa)?).ok()?;
+        let index = offset / FRAME_2M;
+        let free = self.frames.get(index) == Some(&FrameState::Free);
+        (free && !self.model_frames(model_used_bytes).contains(&index)).then_some(index)
+    }
+
+    /// Nobody uses the frame of this address.
+    pub fn has_free_frame(&self, hpa: u64, model_used_bytes: usize) -> bool {
+        self.is_free(hpa, model_used_bytes).is_some()
+    }
+
+    /// Takes the frame of a faulty page out of use. Returns `false` when somebody uses the frame.
+    pub fn retire_frame(&mut self, hpa: u64, model_used_bytes: usize) -> bool {
+        let index = self.is_free(hpa, model_used_bytes);
+        if let Some(index) = index {
+            self.frames[index] = FrameState::Bad;
+            self.bad_count += 1;
+        }
+        index.is_some()
     }
 
     pub fn base_hpa(&self) -> u64 {
@@ -107,30 +171,25 @@ impl FramePool {
         self.quarantined_count * FRAME_2M
     }
 
-    /// Highest byte offset a model growing upward from `0` may safely occupy without colliding
-    /// with any active contiguous lease, sparse VM frame, or quarantined DMA frame.
+    /// Highest number of bytes a model growing upward from [`Self::model_offset`] may safely occupy
+    /// without colliding with any active contiguous lease, sparse VM frame, quarantined DMA frame,
+    /// or bad frame.
     pub fn model_limit_bytes(&self) -> usize {
-        for (idx, &state) in self.frames.iter().enumerate() {
-            if state != FrameState::Free {
-                return idx * FRAME_2M;
-            }
-        }
-        self.capacity_bytes()
+        let above = &self.frames[self.model_first..];
+        above.iter().position(|&state| state != FrameState::Free).unwrap_or(above.len()) * FRAME_2M
     }
 
-    /// Number of 2 MiB frames currently available above `model_used_bytes`.
+    /// Number of 2 MiB frames currently available beside a model of `model_used_bytes`.
     pub fn free_frames_above(&self, model_used_bytes: usize) -> usize {
-        let model_frames = model_used_bytes.div_ceil(FRAME_2M).min(self.frames.len());
-        self.frames[model_frames..]
-            .iter()
-            .filter(|&&s| s == FrameState::Free)
-            .count()
+        let model = self.model_frames(model_used_bytes);
+        let free = |frames: &[FrameState]| frames.iter().filter(|&&s| s == FrameState::Free).count();
+        free(&self.frames[..model.start]) + free(&self.frames[model.end..])
     }
 
-    /// The same number as [`Self::free_frames_above`] without a look at each frame. The models lie
-    /// below all used frames, so no frame counts twice.
+    /// The same number as [`Self::free_frames_above`] without a look at each frame. No used and no bad
+    /// frame lies between the frames of a model, so no frame counts twice.
     pub fn free_frames(&self, model_used_bytes: usize) -> usize {
-        let used = self.contiguous_count + self.sparse_count + self.quarantined_count;
+        let used = self.contiguous_count + self.sparse_count + self.quarantined_count + self.bad_count;
         self.frames.len().saturating_sub(model_used_bytes.div_ceil(FRAME_2M) + used)
     }
 
@@ -147,25 +206,15 @@ impl FramePool {
             .ok_or("no free guest slot")?;
         let short = "insufficient contiguous arena RAM for micro-VM";
         let need = bytes.max(1).div_ceil(FRAME_2M);
-        let model_frames = model_used_bytes.div_ceil(FRAME_2M);
-        if need == 0 || model_frames.saturating_add(need) > self.frames.len() {
-            return Err(short);
-        }
 
         // Scan top-down for the highest contiguous Free run of length `need`.
         let mut run = 0usize;
-        let mut found_start = None;
-        for idx in (model_frames..self.frames.len()).rev() {
-            if self.frames[idx] == FrameState::Free {
-                run += 1;
-                if run == need {
-                    found_start = Some(idx);
-                    break;
-                }
-            } else {
-                run = 0;
-            }
-        }
+        let mut last = usize::MAX;
+        let found_start = self.free_for_guests(model_used_bytes).find(|&idx| {
+            run = if idx + 1 == last { run + 1 } else { 1 };
+            last = idx;
+            run == need
+        });
         let first_frame = found_start.ok_or(short)?;
         self.generation = self
             .generation
@@ -227,18 +276,10 @@ impl FramePool {
 
     /// Allocates one 2 MiB physical frame top-down above `model_used_bytes` for `vm_id`.
     pub fn alloc_sparse_frame(&mut self, vm_id: SparseVmId, model_used_bytes: usize) -> Option<u64> {
-        let model_frames = model_used_bytes.div_ceil(FRAME_2M);
-        if model_frames >= self.frames.len() {
-            return None;
-        }
-        for idx in (model_frames..self.frames.len()).rev() {
-            if self.frames[idx] == FrameState::Free {
-                self.frames[idx] = FrameState::Sparse(vm_id);
-                self.sparse_count += 1;
-                return Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64));
-            }
-        }
-        None
+        let idx = self.free_for_guests(model_used_bytes).next()?;
+        self.frames[idx] = FrameState::Sparse(vm_id);
+        self.sparse_count += 1;
+        Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64))
     }
 
     fn frame_at(&mut self, hpa: u64) -> Option<&mut FrameState> {

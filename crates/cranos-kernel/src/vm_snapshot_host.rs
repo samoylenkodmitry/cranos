@@ -467,14 +467,39 @@ pub fn has_base_snapshot(image: &str) -> bool {
     get_snapshot(&key).is_some() || crate::vm_snapshot_store::has_slot(&key)
 }
 
-/// A base template predates the app and its home volume.
+/// A base template predates the app and its home volume. It belongs to one image and to the guest
+/// tools of this kernel.
 pub fn load_or_get_base_snapshot_checked(
     image: &str,
     expected_image: SnapshotImage,
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(&format!("base:{image}"), None, expected_image, None, mem_mib, vcpus)
+    let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
+    let slot = format!("base:{image}");
+    let found = load_checked(&slot, None, expected, None, mem_mib, vcpus);
+    if found.is_none() && REJECTED_IMAGE.swap(false, Ordering::Relaxed) {
+        let _ = crate::vm_snapshot_store::delete_slot(&slot);
+        add_old_template(image);
+    }
+    found
+}
+
+/// Set when the last check met a template of another image or of other guest tools.
+static REJECTED_IMAGE: AtomicBool = AtomicBool::new(false);
+static OLD_TEMPLATES: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+pub fn add_old_template(image: &str) {
+    let mut old = OLD_TEMPLATES.lock();
+    if !old.iter().any(|name| name == image) {
+        old.push(String::from(image));
+    }
+}
+
+/// Returns the next image with an old template. An update of CranOS changes the guest tools, so the
+/// desktop makes these templates again while no program runs.
+pub fn take_old_template() -> Option<String> {
+    OLD_TEMPLATES.lock().pop()
 }
 
 /// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
@@ -506,7 +531,11 @@ fn load_checked(
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
     let key = cache_name(slot);
+    REJECTED_IMAGE.store(false, Ordering::Relaxed);
     let accept = |manifest: &SnapshotManifest| {
+        if manifest.platform.as_ref().is_some_and(|p| p.image != image) {
+            REJECTED_IMAGE.store(true, Ordering::Relaxed);
+        }
         manifest.matches_guest(slot, image, home, mem_mib, vcpus)
     };
     if let Some(snap) = get_snapshot(&key) {

@@ -3219,6 +3219,9 @@ fn start_entry(
         target.home = None;
         target.home_dir = None;
     }
+    if builder.is_none() {
+        crate::prepare::note_opened(&target);
+    }
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, None, handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));
@@ -3432,6 +3435,7 @@ fn start_guest_inner(
     {
         return format!("surface_id={surface}");
     }
+    crate::prepare::note_opened(&target);
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, Some(index), handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));

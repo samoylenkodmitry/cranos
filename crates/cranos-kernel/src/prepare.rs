@@ -167,9 +167,13 @@ fn drop_changed(key: &str) {
     }
 }
 
-/// A person starts this program. CranOS uses its home for nothing else.
+/// A person opens this program. A job of CranOS itself is no use.
+pub fn note_opened(entry: &Entry) {
+    note_used(&crate::session_end::memory_name(entry));
+}
+
+/// This program starts now. CranOS uses its home for nothing else.
 pub async fn make_way(target: &Entry, key: &str) {
-    note_used(key);
     let same_home = |job: &Job| {
         job.key == key
             || (target.home.is_some() && job.entry.home == target.home)
@@ -487,6 +491,9 @@ fn end(job: &mut Job) {
 }
 
 fn finish(job: &Job, now: u64) {
+    if matches!(job.phase, Phase::Starts) {
+        crate::kprintln!("[prepare] '{}' ended before its picture was complete", job.entry.label);
+    }
     if !matches!(job.phase, Phase::Saves(_)) {
         return;
     }

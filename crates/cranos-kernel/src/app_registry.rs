@@ -630,6 +630,11 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     (c.profiles.clone(), c.apps.clone(), c.win11_vm_available)
 }
 
+/// Tells whether the last look found a program that does not belong to CranOS.
+pub fn has_installed_programs() -> bool {
+    CACHE.lock().apps.iter().any(|app| app.backend != AppBackend::Native)
+}
+
 /// Returns what the packages say about the files of the installed programs. The last look at the
 /// images found it.
 pub fn program_types() -> Vec<ProgramTypes> {

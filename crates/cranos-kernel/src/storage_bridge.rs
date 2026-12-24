@@ -389,6 +389,15 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
+/// The volume with this number, when the storage service holds it.
+pub fn service_vol_with(volume_id: &[u8]) -> Option<String> {
+    let parts = LEASES.lock().snapshot();
+    let mut found = parts.into_iter().map(|(part, _)| part).filter(|part| part.volume_id == volume_id);
+    let vol = found.next()?.vol_name;
+    // Two copies of one disk have the same number, so nobody knows which one is meant.
+    (found.next().is_none() && active_service_vol(&vol).is_some()).then_some(vol)
+}
+
 /// The number that the format of this volume gave to it, or nothing. It stays when the disks change
 /// their order.
 pub fn volume_id(vol_name: &str) -> Vec<u8> {

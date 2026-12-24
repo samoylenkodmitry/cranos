@@ -23,6 +23,9 @@ fn each_program_has_its_own_files() {
     assert!(files.opened(WRITER, file(3, NOW + 2)));
     assert_eq!(numbers(&files, WRITER, NOW + 2), [3, 1]);
     assert_eq!(files.find(&[BROWSER.into()], 2, NOW + 2), Some(&file(2, NOW + 1)));
+    assert_eq!(files.programs(), [WRITER, BROWSER]);
+    assert!(files.opened(BROWSER, OpenedFile { mark: vec![8], ..file(2, NOW + 1) }), "a new file with the old name");
+    files.opened(BROWSER, file(2, NOW + 1));
     // A program finds no file of another one. One guest can run more programs.
     assert_eq!(files.find(&[BROWSER.into()], 1, NOW + 2), None);
     assert_eq!(files.find(&[], 1, NOW + 2), None);
@@ -40,7 +43,7 @@ fn the_last_fifty_files_stay_for_thirty_days() {
     assert_eq!((kept.len(), kept[0], kept[MAX_FILES - 1]), (MAX_FILES, 51, 2));
     assert_eq!(numbers(&files, BROWSER, NOW), [1], "the files of another program do not count");
     // An open of a file that is there makes it the newest one.
-    files.opened(WRITER, file(2, NOW + 5));
+    assert!(!files.opened(WRITER, file(2, NOW + 5)), "the disk already has this file");
     let kept = numbers(&files, WRITER, NOW + 5);
     assert_eq!((kept.len(), kept[0]), (MAX_FILES, 2));
 

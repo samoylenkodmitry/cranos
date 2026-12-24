@@ -328,13 +328,17 @@ fn dispatch(
                 number: documents::number_of(p),
                 change: matches!(access, Access::Change),
             };
+            let number = grant.number;
             let status = documents::status(p, &entry.label, &access);
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable
-                && let Ok((_binding, grant_path)) =
+                && let Ok((binding, grant_path)) =
                     live_window::deliver_open_grant_to_running(idx, &grant)
             {
+                if !is_dir && crate::vfs_ro::keeps_home(binding) {
+                    crate::opened_files::opened(key, p, number);
+                }
                 live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
                 s.files.status = status.clone();
@@ -351,6 +355,9 @@ fn dispatch(
                 let launch = tools::start_guest_with_grant(Some(idx), temporary, grant);
                 if let Some(err) = launch.strip_prefix("error: ") {
                     return Err(String::from(err));
+                }
+                if !is_dir && !temporary && entry.home_dir.is_some() {
+                    crate::opened_files::opened(key, p, number);
                 }
                 let mut s = shared.borrow_mut();
                 s.files.status = status.clone();

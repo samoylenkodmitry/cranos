@@ -59,6 +59,8 @@ struct SessionLease {
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
     documents: Vec<OpenDocument>,
+    /// Grants of files that the person opened in an earlier session. See `opened_files`.
+    remembered: Vec<u64>,
     /// The file bridge of this guest came from an earlier CranOS. It cannot save a document.
     old_bridge: bool,
 }
@@ -101,6 +103,16 @@ impl SessionLease {
         crate::documents::search(&vol, &folder, &name, (self.id, grant));
         let rules = Document::new(&g.display_name, &name, crate::cpu::now_nanos());
         self.documents.push(OpenDocument { grant, vol, folder, rules });
+    }
+
+    /// The oldest file that the program cannot change leaves a full list.
+    fn add(&mut self, grant: DynamicGrant) {
+        if self.grants.len() >= MAX_DYNAMIC_GRANTS {
+            let at = self.grants.iter().position(|g| !g.writable).unwrap_or(0);
+            self.stop_changes(self.grants[at].id);
+            self.grants.remove(at);
+        }
+        self.grants.push(grant);
     }
 
     fn stop_changes(&mut self, grant: u64) {
@@ -177,6 +189,7 @@ impl Lease {
             mounts,
             grants,
             documents: Vec::new(),
+            remembered: Vec::new(),
             old_bridge: false,
         };
         if change && !other_writer(&guard, id, &session.grants[0].target) {
@@ -278,6 +291,23 @@ pub fn has_old_bridge(guest: Binding) -> bool {
     GRANTS.lock().iter().any(|s| s.id == guest && s.old_bridge)
 }
 
+/// Returns `true` when this guest keeps its home. A temporary session gets no file of an earlier one.
+pub fn keeps_home(guest: Binding) -> bool {
+    GRANTS.lock().iter().any(|s| s.id == guest && s.dir_home.is_some())
+}
+
+/// The person takes a file of an earlier session back from the guests that `is_in` names.
+pub fn take_back(number: u64, is_in: impl Fn(Binding) -> bool) {
+    let guests: Vec<Binding> =
+        GRANTS.lock().iter().filter(|s| s.remembered.contains(&number)).map(|s| s.id).collect();
+    for guest in guests.into_iter().filter(|guest| is_in(*guest)) {
+        if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest) {
+            session.remembered.retain(|n| *n != number);
+            session.grants.retain(|g| g.id != number);
+        }
+    }
+}
+
 /// The person takes back the right to change this file. An open from Files gives it again.
 pub fn stop_changes(guest: Binding, grant: u64) {
     if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest) {
@@ -311,6 +341,8 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         .find(|g| g.target == target && g.is_dir == is_dir)
     {
         let (grant, path) = (existing.id, format!("/grants/{}/{}", existing.id, existing.display_name));
+        // The person opened it in this session too, so it stays until the end of the session.
+        sess.remembered.retain(|number| *number != grant);
         if change {
             sess.allow_changes(grant);
         }
@@ -321,13 +353,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
     while sess.grants.iter().any(|g| g.id == gid) {
         gid += 1;
     }
-    if sess.grants.len() >= MAX_DYNAMIC_GRANTS {
-        // The oldest file that the program cannot change goes first.
-        let at = sess.grants.iter().position(|g| !g.writable).unwrap_or(0);
-        sess.stop_changes(sess.grants[at].id);
-        sess.grants.remove(at);
-    }
-    sess.grants.push(DynamicGrant {
+    sess.add(DynamicGrant {
         id: gid,
         display_name: display_name.clone(),
         target,
@@ -431,11 +457,12 @@ impl VfsReply {
     }
 }
 
-#[derive(Clone, Copy)]
 enum StorageReplyKind {
     Raw,
     Stat { writable: bool },
     Read,
+    /// A file of an earlier session. The guest gets it only when it has this mark.
+    Remembered { guest: Binding, grant: DynamicGrant, mark: Vec<u8> },
 }
 
 /// Post-processing context converting a completed `storage-service` reply into a [`VfsReply`].
@@ -454,12 +481,17 @@ struct AfterStep {
 
 impl AfterStep {
     fn run(self, op: u16, res: &Result<VfsMessage, i16>) {
+        let mut saved = None;
         let mut guard = GRANTS.lock();
         let session = guard.iter_mut().find(|s| s.id == self.guest);
         if let Some(open) = session.and_then(|s| s.documents.iter_mut().find(|d| d.grant == self.grant)) {
             match res {
                 Ok(answer) if answer.status == STATUS_OK => {
                     open.rules.done(self.change, op == OP_REPLACE && answer.arg0 == 1);
+                    if op == OP_REPLACE {
+                        let folder = open.folder.strip_prefix(&format!("/{}", open.vol)).unwrap_or(&open.folder);
+                        saved = Some((open.vol.clone(), format!("{folder}/{}", open.rules.real())));
+                    }
                 }
                 Ok(answer) if answer.status != STATUS_EEXIST => open.rules.refused(&self.change),
                 // Nobody knows if the volume made the file. The rules keep its name for the cleaning.
@@ -467,7 +499,27 @@ impl AfterStep {
             }
             open.clean();
         }
+        drop(guard);
+        if let Some((vol, path)) = saved {
+            crate::opened_files::saved(self.guest, &vol, &path, self.grant);
+        }
     }
+}
+
+/// Gives a file of an earlier session to the guest, when it is still the same normal file.
+fn give_back(guest: Binding, grant: DynamicGrant, mark: &[u8], res: Result<VfsMessage, i16>) -> VfsReply {
+    let answer = match res {
+        Ok(answer) if answer.status == STATUS_OK && answer.payload == mark => answer,
+        Ok(_) => return VfsReply::error(OP_STAT, STATUS_ENOENT),
+        Err(status) => return VfsReply::error(OP_STAT, status),
+    };
+    if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest)
+        && session.grants.iter().all(|g| g.id != grant.id)
+    {
+        session.remembered.push(grant.id);
+        session.add(grant);
+    }
+    VfsReply { arg1: answer.arg1 & !FLAG_WRITABLE, payload: Vec::new(), ..VfsReply::from_raw(OP_STAT, Ok(answer)) }
 }
 
 impl PendingStorageReply {
@@ -476,7 +528,8 @@ impl PendingStorageReply {
         if let Some(after) = self.after.take() {
             after.run(self.op, &res);
         }
-        match self.kind {
+        match core::mem::replace(&mut self.kind, StorageReplyKind::Raw) {
+            StorageReplyKind::Remembered { guest, grant, mark } => give_back(guest, grant, &mark, res),
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
             StorageReplyKind::Stat { writable } => match res {
                 Ok(r) if r.status == STATUS_OK => {
@@ -588,6 +641,11 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
     let op = req.opcode();
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
     if let Some(out) = prepare_document(id, &req, max_pay) {
+        return out;
+    }
+    if let Vfs2Request::Stat { path, .. } = &req
+        && let Some(out) = prepare_remembered(id, path)
+    {
         return out;
     }
     let Some(snap) = snapshot_session(id) else {
@@ -755,6 +813,45 @@ fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageV
         kind: StorageReplyKind::Raw,
         after: None,
     }
+}
+
+/// Answers the first look at a file that the person opened in an earlier session of this program. Linux
+/// looks at each part of a path before it opens the file. Returns `None` for any other path.
+fn prepare_remembered(guest: Binding, path: &str) -> Option<VfsRpcDispatch> {
+    let (number, name) = grant_place(path)?;
+    {
+        let guard = GRANTS.lock();
+        let session = guard.iter().find(|s| s.id == guest)?;
+        if session.dir_home.is_none() || !session.allow_grants || session.grants.iter().any(|g| g.id == number) {
+            return None;
+        }
+    }
+    let file = crate::opened_files::find(guest, number)?;
+    if name.is_empty() {
+        let folder = VfsReply { arg1: FLAG_IS_DIR, aux0: 0o040555, ..VfsReply::error(OP_STAT, STATUS_OK) };
+        return Some(VfsRpcDispatch::Immediate(folder));
+    }
+    let vol = crate::storage_bridge::service_vol_with(&file.volume)?;
+    let host_path = format!("/{vol}{}", file.path);
+    let display_name = sanitize_grant_display_name(&host_path, false);
+    let target = parse_host_path(&host_path).ok()?;
+    if name != display_name {
+        return None;
+    }
+    let grant = DynamicGrant { id: number, display_name, target, is_dir: false, writable: false };
+    // The last part must be no link. A folder on the way was the choice of the person.
+    Some(VfsRpcDispatch::StorageService(StorageVfsForward {
+        vol,
+        require_rw: false,
+        op: OP_STAT,
+        arg0: 0,
+        arg1: 0,
+        aux0: 0,
+        aux1: host_path.len() as u32,
+        payload: host_path.into_bytes(),
+        kind: StorageReplyKind::Remembered { guest, grant, mark: file.mark },
+        after: None,
+    }))
 }
 
 /// Answers a request for a document that the guest can change. Returns `None` for any other path.

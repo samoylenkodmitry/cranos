@@ -1,0 +1,185 @@
+//! The files that a person opened in each program. A program with a saved home finds them again after
+//! its next start, for reading only. The rules are in the runtime.
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_runtime::opened_files::{MAX_BYTES, OpenedFile, OpenedFiles, STORE_FILE_NAME};
+use cranos_runtime::storage_rpc::RpcTicket;
+use cranos_runtime::surface::Binding;
+use cranos_runtime::vfs_bridge::{OP_STAT, STATUS_OK, parse_host_path};
+
+use crate::cpu::now_nanos;
+use crate::sync::SpinMutex;
+use crate::{fat32, kprintln, live_window, local_time, storage_bridge};
+
+/// The storage service starts together with the program that opens the file.
+const LIMIT_NS: u64 = 60_000_000_000;
+const MAX_WAITING: usize = 32;
+
+/// A file whose mark the storage service has to tell.
+struct Look {
+    program: String,
+    vol: String,
+    /// The path on the volume. It starts with "/".
+    path: String,
+    number: u64,
+    /// The program saved the file. The person did not open it.
+    saved: bool,
+    until_ns: u64,
+}
+
+struct State {
+    files: Option<OpenedFiles>,
+    waiting: VecDeque<Look>,
+    ticket: Option<RpcTicket>,
+}
+
+static STATE: SpinMutex<State> = SpinMutex::new(State { files: None, waiting: VecDeque::new(), ticket: None });
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+fn store_path() -> String {
+    format!("/esp/EFI/cranos/{STORE_FILE_NAME}")
+}
+
+/// Runs `work` with the list. The first call reads the list from the boot volume.
+fn with<T>(work: impl FnOnce(&mut OpenedFiles) -> T) -> T {
+    let mut state = STATE.lock();
+    let files = state.files.get_or_insert_with(|| {
+        fat32::read_file(&store_path(), MAX_BYTES + 1).map(|bytes| OpenedFiles::decode(&bytes)).unwrap_or_default()
+    });
+    work(files)
+}
+
+/// Changes the list, and writes it when `work` returns `true`.
+fn change(work: impl FnOnce(&mut OpenedFiles) -> bool) {
+    let bytes = with(|files| work(files).then(|| files.encode()));
+    if let Some(bytes) = bytes
+        && let Err(reason) = fat32::write_file_safe(&store_path(), &bytes)
+    {
+        kprintln!("[opened-files] the list is not on the disk: {reason}");
+    }
+}
+
+fn now() -> u64 {
+    local_time::unix_now().and_then(|now| u64::try_from(now).ok()).unwrap_or(0)
+}
+
+/// The person opened this file in this program.
+pub fn opened(program: &str, host_path: &str, number: u64) {
+    look(program, host_path, number, false);
+}
+
+/// A program in this guest saved a file through a new one.
+pub fn saved(guest: Binding, vol: &str, path: &str, number: u64) {
+    for program in live_window::containers_of(guest, 0) {
+        look(&program, &format!("/{vol}{path}"), number, true);
+    }
+}
+
+fn look(program: &str, host_path: &str, number: u64, saved: bool) {
+    let Some((vol, path)) = parse_host_path(host_path).ok().and_then(|target| target.service_path()) else {
+        return;
+    };
+    let mut state = STATE.lock();
+    if state.waiting.len() < MAX_WAITING {
+        let until_ns = now_nanos().saturating_add(LIMIT_NS);
+        state.waiting.push_back(Look { program: program.into(), vol, path, number, saved, until_ns });
+        BUSY.store(true, Ordering::Release);
+    }
+}
+
+/// Asks the storage service for one mark at a time. The desktop loop calls this.
+pub fn poll() {
+    if !BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    let (look, ticket) = {
+        let mut state = STATE.lock();
+        let ticket = state.ticket.take();
+        let Some(look) = state.waiting.pop_front() else {
+            return BUSY.store(false, Ordering::Release);
+        };
+        (look, ticket)
+    };
+    let answer = match ticket.map(storage_bridge::poll_vfs2_rpc) {
+        Some(Some(answer)) => answer,
+        Some(None) => return keep(look, ticket),
+        None => {
+            if storage_bridge::active_service_vol(&look.vol).is_some() {
+                let path = format!("/{}{}", look.vol, look.path).into_bytes();
+                let base = path.len() as u32;
+                if let Ok(ticket) = storage_bridge::submit_vfs2_rpc(&look.vol, false, OP_STAT, 0, 0, 0, base, path) {
+                    return keep(look, Some(ticket));
+                }
+            }
+            if now_nanos() < look.until_ns {
+                keep(look, None);
+            }
+            return;
+        }
+    };
+    let Ok(answer) = answer else { return };
+    if answer.status != STATUS_OK || answer.payload.is_empty() {
+        return;
+    }
+    if look.saved {
+        return change(|files| files.saved(&look.program, look.number, answer.payload));
+    }
+    let volume = storage_bridge::volume_id(&look.vol);
+    let file = OpenedFile { volume, path: look.path, mark: answer.payload, number: look.number, opened_at: now() };
+    change(|files| {
+        let catalog = live_window::catalog();
+        let is_there = |program: &str| {
+            catalog.iter().any(|entry| cranos_runtime::system_config::container_key(entry) == program)
+        };
+        // A program that the person removed leaves the list with the next open.
+        files.keep_programs(is_there) | files.opened(&look.program, file)
+    });
+}
+
+fn keep(look: Look, ticket: Option<RpcTicket>) {
+    let mut state = STATE.lock();
+    state.waiting.push_front(look);
+    state.ticket = ticket;
+}
+
+/// The file with this number that the person opened before in a program of this guest.
+pub fn find(guest: Binding, number: u64) -> Option<OpenedFile> {
+    let programs = live_window::containers_of(guest, 0);
+    let now = now();
+    with(|files| files.find(&programs, number, now).cloned())
+}
+
+/// A program with its files, for the person.
+pub struct ProgramFiles {
+    pub key: String,
+    pub label: String,
+    pub files: Vec<OpenedFile>,
+}
+
+pub fn list() -> Vec<ProgramFiles> {
+    let (catalog, now) = (live_window::catalog(), now());
+    let label = |key: &str| {
+        let entry = catalog.iter().find(|entry| cranos_runtime::system_config::container_key(entry) == key)?;
+        Some(entry.label.clone())
+    };
+    with(|files| {
+        let programs = files.programs().into_iter();
+        programs
+            .filter_map(|key| {
+                let files: Vec<_> = files.of(key, now).cloned().collect();
+                (!files.is_empty()).then(|| Some(ProgramFiles { key: key.into(), label: label(key)?, files }))?
+            })
+            .collect()
+    })
+}
+
+/// The person takes this file away from the program. A program that runs loses it too.
+pub fn forget(program: &str, number: u64) {
+    change(|files| files.forget(program, number));
+    crate::vfs_ro::take_back(number, |guest| live_window::containers_of(guest, 0).iter().any(|key| key == program));
+}

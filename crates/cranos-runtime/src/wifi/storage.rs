@@ -120,10 +120,11 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
 }
 
 /// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
-/// its wrong attempts and the secret for the addresses of opened files. Each one can have a backup.
-const BOOT_VOLUME_SECRETS: [&str; 8] = [
+/// its wrong attempts, the secret for the addresses of opened files and the list of these files. Each one
+/// can have a backup.
+const BOOT_VOLUME_SECRETS: [&str; 10] = [
     "token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", crate::document::SECRET_FILE_NAME,
-    "OPENED.BAK",
+    "OPENED.BAK", crate::opened_files::STORE_FILE_NAME, "OPENLIST.BAK",
 ];
 
 /// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots

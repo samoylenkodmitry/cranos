@@ -984,6 +984,8 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/esp/docs/WIFI.BAK",
         "WIFI.BAK",
         "/esp/EFI/cranos/OPENED.KEY",
+        "/esp/EFI/cranos/OPENLIST.DAT",
+        "/EFI/cranos/openlist.bak",
         "esp0:/efi/cranos/opened.bak",
         "/esp/EFI/cranos/token",
         "/esp0/EFI/CRANOS/TOKEN",

@@ -73,6 +73,8 @@ pub struct SystemSummary {
 pub enum UiAction {
     /// The person takes back the right of a program to change an open file.
     StopFileChanges { guest: cranos_runtime::surface::Binding, grant: u64 },
+    /// Takes a file of an earlier session away from a program.
+    ForgetFile { program: String, number: u64 },
     SendPrompt(String),
     StopGeneration,
     ToggleThinking,
@@ -471,6 +473,8 @@ pub struct UiShared {
     pub storage_snapshot: crate::system_config::StorageSnapshot,
     pub container_editor: Option<ContainerEditorDraft>,
     pub installer_query: String,
+    /// The program whose files of earlier sessions the settings list.
+    pub files_of: Option<String>,
     pub hotkey_recording_id: Option<String>,
     pub display_outputs: Option<Rc<cranos_runtime::gpu_protocol::displays::DisplayInventory>>,
     pub virtual_displays: Rc<Vec<crate::vr_host::VirtualDisplaySummary>>,
@@ -544,6 +548,7 @@ impl UiShared {
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
             container_editor: None,
             installer_query: String::new(),
+            files_of: None,
             hotkey_recording_id: None,
             display_outputs: None,
             virtual_displays: Rc::new(Vec::new()),
@@ -1147,6 +1152,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     storage: stor_snap,
                                     container_editor: cont_ed,
                                     installer_query: inst_q,
+                                    files_of: shared.borrow().files_of.clone(),
                                     installer: Rc::new(crate::app_installer::snapshot()),
                                     report: tr,
                                     memory: crate::memory_check::report(),

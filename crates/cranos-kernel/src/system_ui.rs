@@ -137,6 +137,7 @@ pub struct SystemViewProps {
     pub storage: StorageSnapshot,
     pub container_editor: Option<ContainerEditorDraft>,
     pub installer_query: String,
+    pub files_of: Option<String>,
     pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: String,
     pub memory: cranos_runtime::memory_check::Report,
@@ -555,6 +556,8 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
         });
     }
 
+    earlier_files(shared, props.files_of.clone());
+
     SectionTitle(format!("Linux Apps ({})", linux.len()));
     let (sh, profs, cfg) = (Rc::clone(shared), Rc::clone(&profiles), props.cfg.clone());
     Group(move || {
@@ -603,6 +606,38 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
                 }
                 button(&sh, &format!("app:open:{}", app.id), "Open", ButtonKind::Normal, UiAction::LaunchAppRecord(app.id.clone()));
             });
+        }
+    });
+}
+
+/// The files that each program can read again after its next start.
+fn earlier_files(shared: &Shared, shown: Option<String>) {
+    let programs = crate::opened_files::list();
+    if programs.is_empty() {
+        return;
+    }
+    SectionTitle("Files of Earlier Sessions".into());
+    let sh = Rc::clone(shared);
+    Group(move || {
+        let rows = Rows::default();
+        for program in &programs {
+            let open = shown.as_ref() == Some(&program.key);
+            let count = program.files.len();
+            let files = if count == 1 { "1 file" } else { &format!("{count} files") };
+            let detail = format!("The program can read {files} again after its next start.");
+            let (view, key) = (Rc::clone(&sh), program.key.clone());
+            rows.row(program.label.clone(), detail, move || {
+                let next = (!open).then(|| key.clone());
+                let label = if open { "Hide" } else { "Show" };
+                let show = edit(&view, move |s| s.files_of = next.clone());
+                PushButton(format!("files:show:{key}"), label.into(), ButtonKind::Normal, true, show);
+            });
+            for file in program.files.iter().filter(|_| open) {
+                let name = String::from(file.path.rsplit('/').next().unwrap_or(&file.path));
+                let forget = UiAction::ForgetFile { program: program.key.clone(), number: file.number };
+                let (view, tag) = (Rc::clone(&sh), format!("file:forget:{}", file.number));
+                rows.row(name, file.path.clone(), move || button(&view, &tag, "Forget", ButtonKind::Normal, forget.clone()));
+            }
         }
     });
 }

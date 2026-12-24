@@ -7,11 +7,12 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 
 /// The name of the list on the boot volume.
-pub const STORE_FILE_NAME: &str = "OPENED.DAT";
+pub const STORE_FILE_NAME: &str = "OPENLIST.DAT";
 /// A program keeps this many files.
 pub const MAX_FILES: usize = 50;
 /// A program keeps a file for 30 days after its last open.
-pub const KEEP_SECONDS: u64 = 30 * 24 * 60 * 60;
+pub const KEEP_SECONDS: u64 = 30 * DAY_SECONDS;
+const DAY_SECONDS: u64 = 24 * 60 * 60;
 /// The list on the disk has at most this size. The oldest files leave first.
 pub const MAX_BYTES: usize = 256 << 10;
 
@@ -83,7 +84,8 @@ impl OpenedFiles {
         out.into_bytes()
     }
 
-    /// The person opened this file in this program. Returns `true` when the list changed.
+    /// The person opened this file in this program. Returns `true` when the list must go to the disk.
+    /// A second open on the same day only changes the order, and that can wait for the next change.
     pub fn opened(&mut self, program: &str, file: OpenedFile) -> bool {
         if !file.is_complete() || program.is_empty() || program.contains(char::is_control) {
             return false;
@@ -92,6 +94,10 @@ impl OpenedFiles {
         let is_same = |old: &OpenedFile| {
             old.number == file.number || (old.volume == file.volume && old.path == file.path)
         };
+        let known = self.0.iter().any(|(owner, old)| {
+            let same_day = old.opened_at <= now && now - old.opened_at < DAY_SECONDS;
+            owner == program && same_day && *old == OpenedFile { opened_at: old.opened_at, ..file.clone() }
+        });
         self.0.retain(|(owner, old)| old.is_fresh(now) && !(owner == program && is_same(old)));
         self.0.insert(0, (program.into(), file));
         let mut count = 0;
@@ -99,7 +105,7 @@ impl OpenedFiles {
             count += usize::from(owner == program);
             owner != program || count <= MAX_FILES
         });
-        true
+        !known
     }
 
     /// The program saved the file through a new one, so the file has a new mark.
@@ -112,6 +118,17 @@ impl OpenedFiles {
     /// The files of a program that it can still read, the newest first.
     pub fn of<'a>(&'a self, program: &str, now: u64) -> impl Iterator<Item = &'a OpenedFile> {
         self.0.iter().filter(move |(owner, file)| owner == program && file.is_fresh(now)).map(|(_, file)| file)
+    }
+
+    /// The programs that have files.
+    pub fn programs(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for (owner, _) in &self.0 {
+            if !out.contains(&owner.as_str()) {
+                out.push(owner);
+            }
+        }
+        out
     }
 
     /// The file with this number in its address. `programs` run in the guest that asks.

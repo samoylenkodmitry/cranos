@@ -93,6 +93,7 @@ mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
 mod open_wait;
+mod opened_files;
 mod openai;
 mod pal;
 mod pass_time;
@@ -6128,6 +6129,10 @@ fn kernel_main(
                     vfs_ro::stop_changes(guest, grant);
                     shared.borrow_mut().notify();
                 }
+                UiAction::ForgetFile { program, number } => {
+                    opened_files::forget(&program, number);
+                    shared.borrow_mut().notify();
+                }
                 UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
@@ -6925,6 +6930,7 @@ fn kernel_main(
             &mut force_render,
         );
 
+        opened_files::poll();
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared);
 

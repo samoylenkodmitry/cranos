@@ -21,6 +21,7 @@ use cranos_runtime::vfs_bridge::parse_host_path;
 use crate::desktop::{self, AppId};
 use crate::system_config::{self, ConfigChange};
 use crate::ui::{UiAction, UiShared};
+use crate::open_wait::{self, Image, Open};
 use crate::{live_window, tools};
 
 #[derive(Clone, Debug)]
@@ -166,6 +167,26 @@ pub fn dispatch_open(
     explicit_target: Option<IntentTarget>,
     shared: &Rc<RefCell<UiShared>>,
 ) -> Result<DispatchOutcome, String> {
+    dispatch(path, explicit_verb, explicit_target, shared, false)
+}
+
+/// Opens a file that waited for the storage service.
+pub fn open_after_wait(
+    path: &str,
+    verb: Option<IntentVerb>,
+    target: IntentTarget,
+    shared: &Rc<RefCell<UiShared>>,
+) -> Result<(), String> {
+    dispatch(path, verb, Some(target), shared, true).map(|_| ())
+}
+
+fn dispatch(
+    path: &str,
+    explicit_verb: Option<IntentVerb>,
+    explicit_target: Option<IntentTarget>,
+    shared: &Rc<RefCell<UiShared>>,
+    waited: bool,
+) -> Result<DispatchOutcome, String> {
     let p = path.trim();
     if p.is_empty() || p.split('/').any(|seg| seg == "..") {
         return Err(String::from("invalid file path"));
@@ -283,6 +304,15 @@ pub fn dispatch_open(
             let is_dir = res.media == MediaType::Directory;
             let host_grantable = parse_host_path(p).is_ok();
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
+            let image = open_wait::image(idx, entry, waited);
+            if image == Image::Later {
+                let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
+                let detail = open_wait::hold(entry, open, base)?;
+                let mut s = shared.borrow_mut();
+                s.files.status = detail.clone();
+                s.notify();
+                return Ok(DispatchOutcome { media: res.media, verb: res.verb, target, detail });
+            }
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable
@@ -298,7 +328,7 @@ pub fn dispatch_open(
                 format!("opened {grant_path} (zero-copy grant) in running {}", entry.label)
             } else if host_grantable
                 && !live_window::is_app_running(idx)
-                && crate::ext4::container_image_has_vfs_ro(&entry.disk())
+                && (image == Image::Unreadable || crate::ext4::container_image_has_vfs_ro(&entry.disk()))
             {
                 // 2. Cold-launch a VFS-capable container with an initial zero-copy live grant.
                 let temporary = system_config::default_temporary(entry);

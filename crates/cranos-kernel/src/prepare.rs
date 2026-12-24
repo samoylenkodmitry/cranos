@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::prepare::{Computer, Look, Pictures, order};
+use cranos_runtime::prepare::{Computer, Look, Pictures, Signs, order};
 use cranos_runtime::program_note::use_now;
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
@@ -367,8 +367,19 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
             if still != job.still && crate::svm_smp::set_still(job.surface, still) {
                 job.still = still;
             }
-            match job.pictures.look(count, crate::svm_smp::works_now(job.surface), now, still) {
+            let signs = Signs {
+                pictures: count,
+                works: crate::svm_smp::works_now(job.surface),
+                online: crate::net::guest::has_asked(job.surface),
+                still,
+            };
+            match job.pictures.look(signs, now) {
                 Look::Works => {}
+                Look::Again => {
+                    crate::kprintln!("[prepare] '{label}' stood still for too long");
+                    forget_try(&job.key);
+                    end(job);
+                }
                 Look::NoPicture => {
                     crate::kprintln!("[prepare] '{label}' shows no window");
                     refuse(job);

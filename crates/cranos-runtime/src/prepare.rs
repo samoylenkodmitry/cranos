@@ -16,6 +16,11 @@ pub const WORK_NS: u64 = 3 * REST_NS;
 /// Some programs draw without an end, for example a cursor that blinks. This time after the first
 /// picture is enough.
 pub const LATEST_NS: u64 = 15 * SECOND;
+/// A program that asks the network gets no answer before the click. A lookup of a name gives up after 10 s
+/// and leaves an error in the window. The copy is made before, and the lookup goes on after the click.
+pub const ONLINE_NS: u64 = 5 * SECOND;
+/// The clock of a program goes on while it stands still. A lookup then fails too.
+pub const STILL_NS: u64 = 3 * SECOND;
 /// A program without a picture after this time never shows one.
 pub const FIRST_NS: u64 = 120 * SECOND;
 /// The most time that one look adds. A desktop that stands still says nothing about the program.
@@ -30,6 +35,21 @@ pub enum Look {
     Complete,
     /// The program shows nothing.
     NoPicture,
+    /// The program stood still while it waited for the network. The next try starts it again.
+    Again,
+}
+
+/// What the guest of the program did since the last look.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Signs {
+    /// The number of pictures since the start.
+    pub pictures: u64,
+    /// A processor of the guest works now.
+    pub works: bool,
+    /// The program asked the network at least one time.
+    pub online: bool,
+    /// The guest stood still.
+    pub still: bool,
 }
 
 /// Watches the pictures of one program until the first one is complete.
@@ -42,30 +62,32 @@ pub struct Pictures {
     /// The time since the last picture, and the part of it with work on a processor.
     rest_ns: u64,
     work_ns: u64,
+    still_ns: u64,
 }
 
 impl Pictures {
-    /// `count`: the number of pictures until now. `works`: a processor of the guest works now. `still`: the
-    /// guest stood still since the last look.
-    pub fn look(&mut self, count: u64, works: bool, now_ns: u64, still: bool) -> Look {
-        let passed = now_ns.saturating_sub(self.looked_ns).min(PASS_NS);
-        let passed = if self.looked_ns == 0 || still { 0 } else { passed };
+    pub fn look(&mut self, signs: Signs, now_ns: u64) -> Look {
+        let passed = if self.looked_ns == 0 { 0 } else { now_ns.saturating_sub(self.looked_ns) };
         self.looked_ns = now_ns;
+        self.still_ns += if signs.still { passed } else { 0 };
+        let passed = if signs.still { 0 } else { passed.min(PASS_NS) };
         self.age_ns += passed;
         self.rest_ns += passed;
-        self.work_ns += if works { passed } else { 0 };
-        if count != self.seen {
+        self.work_ns += if signs.works { passed } else { 0 };
+        if signs.pictures != self.seen {
             if self.seen == 0 {
                 self.age_ns = 0;
             }
-            self.seen = count;
+            self.seen = signs.pictures;
             (self.rest_ns, self.work_ns) = (0, 0);
         }
         let rests = self.rest_ns >= WORK_NS || (self.rest_ns >= REST_NS && self.work_ns <= self.rest_ns / 2);
+        let latest = if signs.online { ONLINE_NS } else { LATEST_NS };
         match self.seen {
+            _ if signs.online && self.still_ns >= STILL_NS => Look::Again,
             0 if self.age_ns >= FIRST_NS => Look::NoPicture,
             0 => Look::Works,
-            _ if rests || self.age_ns >= LATEST_NS => Look::Complete,
+            _ if rests || self.age_ns >= latest => Look::Complete,
             _ => Look::Works,
         }
     }
@@ -123,7 +145,7 @@ mod tests {
     fn run(pictures: &mut Pictures, now: &mut u64, seconds: u64, mut count: impl FnMut(u64) -> u64) -> Option<Look> {
         for step in 0..seconds * 10 {
             *now += STEP;
-            match pictures.look(count(step), false, *now, false) {
+            match pictures.look(Signs { pictures: count(step), ..Signs::default() }, *now) {
                 Look::Works => {}
                 look => return Some(look),
             }
@@ -148,17 +170,36 @@ mod tests {
         // A picture with its name, then 3 s of work without a picture.
         for _ in 0..30 {
             now += STEP;
-            assert_eq!(pictures.look(1, true, now, false), Look::Works);
+            assert_eq!(pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now), Look::Works);
         }
-        assert_eq!(pictures.look(2, true, now + STEP, false), Look::Works);
+        assert_eq!(pictures.look(Signs { pictures: 2, works: true, ..Signs::default() }, now + STEP), Look::Works);
         assert_eq!(run(&mut pictures, &mut now, 1, |_| 2), None);
         assert_eq!(run(&mut pictures, &mut now, 1, |_| 2), Some(Look::Complete));
         // A program can use a processor for ever.
         let (mut pictures, began) = (Pictures::default(), now);
-        while pictures.look(1, true, now, false) == Look::Works {
+        while pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now) == Look::Works {
             now += STEP;
         }
         assert!((WORK_NS..WORK_NS + 2 * STEP).contains(&(now - began)));
+    }
+
+    #[test]
+    fn a_program_that_asks_the_network_is_kept_before_its_error() {
+        let signs = |pictures| Signs { pictures, online: true, ..Signs::default() };
+        let (mut pictures, mut now, began) = (Pictures::default(), SECOND, SECOND);
+        // A wheel turns in the window until the lookup ends.
+        let mut count = 1;
+        while pictures.look(signs(count), now) == Look::Works {
+            now += STEP;
+            count += 1;
+        }
+        assert!((ONLINE_NS..ONLINE_NS + 2 * STEP).contains(&(now - began)));
+        // Its lookup fails while the guest stands still.
+        let mut pictures = Pictures::default();
+        assert_eq!(pictures.look(signs(1), now), Look::Works);
+        let still = Signs { still: true, ..signs(1) };
+        assert_eq!(pictures.look(still, now + STILL_NS / 2), Look::Works);
+        assert_eq!(pictures.look(still, now + STILL_NS), Look::Again);
     }
 
     #[test]
@@ -178,14 +219,14 @@ mod tests {
     #[test]
     fn time_counts_only_while_the_program_works() {
         let (mut pictures, mut now) = (Pictures::default(), SECOND);
-        assert_eq!(pictures.look(1, true, now, false), Look::Works);
+        assert_eq!(pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now), Look::Works);
         for _ in 0..1000 {
             now += STEP;
-            assert_eq!(pictures.look(1, true, now, true), Look::Works);
+            assert_eq!(pictures.look(Signs { pictures: 1, works: true, still: true, ..Signs::default() }, now), Look::Works);
         }
         // One long pass of the desktop is not a rest of the program.
         now += 60 * SECOND;
-        assert_eq!(pictures.look(1, true, now, false), Look::Works);
+        assert_eq!(pictures.look(Signs { pictures: 1, works: true, ..Signs::default() }, now), Look::Works);
         assert_eq!(run(&mut pictures, &mut now, 2, |_| 1), Some(Look::Complete));
     }
 

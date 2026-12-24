@@ -42,6 +42,11 @@ impl Idle {
         self.dark
     }
 
+    /// Nobody has used the computer since its start.
+    pub const fn is_new(&self) -> bool {
+        self.used_ns == 0
+    }
+
     /// The time since the last use.
     pub const fn rests_ns(&self, now_ns: u64) -> u64 {
         now_ns.saturating_sub(self.used_ns)

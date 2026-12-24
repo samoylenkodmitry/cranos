@@ -1062,10 +1062,18 @@ fn ensure_gpu_compute_for_llm(
     show_cursor: bool,
 ) -> bool {
     if nvgpu::is_ready() {
+        prepare::note_model();
         return true;
     }
     if power::snapshot().is_hypervisor || !nvgpu::has_supported_gpu() {
         return false;
+    }
+    prepare::note_model();
+    // A program that a person has not opened yet holds the card against nobody.
+    let deadline = cpu::now_nanos().saturating_add(2_500_000_000);
+    while prepare::gives_card() && cpu::now_nanos() < deadline {
+        let _ = tools::poll_guest();
+        cpu::busy_wait_us(500);
     }
     // If an idle non-display GPU-service micro-VM is holding the RTX slot, stop it cleanly
     // before initializing bare-metal GSP compute for LLM inference.
@@ -2770,7 +2778,7 @@ fn kernel_main(
             net::poll();
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
             if boot_autostart.is_done() {
-                prepare::poll(idle.rests_ns(polled_ns));
+                prepare::poll(idle.rests_ns(polled_ns), idle.is_new());
             }
         }
         if deferred.is_none() {

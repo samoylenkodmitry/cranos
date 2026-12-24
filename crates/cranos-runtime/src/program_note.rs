@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 const MAGIC: &[u8; 4] = b"NOTE";
 const PREPARED: u8 = 1 << 0;
 const NO_WINDOW: u8 = 1 << 1;
+const INSTALLED: u8 = 1 << 2;
 const MAX_KEY: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub struct ProgramNote {
     pub no_window: bool,
     /// The settings of the container in its prepared copy. 0: unknown.
     pub settings: u32,
+    /// A person installed the program with CranOS.
+    pub installed: bool,
     /// Rises with each start by a person. 0: never.
     pub used: u32,
 }
@@ -31,6 +34,13 @@ pub struct ProgramNote {
 impl ProgramNote {
     pub fn refuses(&self, version: u64, build: u32) -> bool {
         self.refused == build && build != 0 && self.version == version
+    }
+
+    /// A person wants this program. CranOS can also find programs on a disk or read them from a list that
+    /// somebody wrote. An installer or a launcher does harm by itself, so such a program never starts
+    /// before a person opened it.
+    pub fn is_wanted(&self) -> bool {
+        self.installed || self.used > 0
     }
 
     fn bytes(&self) -> usize {
@@ -61,7 +71,7 @@ pub fn use_now(notes: &mut Vec<ProgramNote>, key: &str) {
 pub fn encode(notes: &[ProgramNote], room: usize) -> Vec<u8> {
     let mut left = room.saturating_sub(MAGIC.len() + 1);
     let mut kept: Vec<&ProgramNote> = notes.iter().collect();
-    kept.sort_by_key(|note| core::cmp::Reverse((note.prepared, note.used)));
+    kept.sort_by_key(|note| core::cmp::Reverse((note.prepared, note.used, note.installed)));
     kept.truncate(u8::MAX as usize);
     kept.retain(|note| {
         let fits = note.bytes() <= left;
@@ -78,7 +88,8 @@ pub fn encode(notes: &[ProgramNote], room: usize) -> Vec<u8> {
         out.extend_from_slice(note.key.as_bytes());
         out.extend_from_slice(&note.version.to_le_bytes());
         out.extend_from_slice(&note.mib.to_le_bytes());
-        out.push(if note.prepared { PREPARED } else { 0 } | if note.no_window { NO_WINDOW } else { 0 });
+        let mark = |set: bool, mark: u8| if set { mark } else { 0 };
+        out.push(mark(note.prepared, PREPARED) | mark(note.no_window, NO_WINDOW) | mark(note.installed, INSTALLED));
         out.extend_from_slice(&note.refused.to_le_bytes());
         out.extend_from_slice(&note.settings.to_le_bytes());
         out.extend_from_slice(&note.used.to_le_bytes());
@@ -114,6 +125,7 @@ fn read(bytes: &[u8]) -> Option<Vec<ProgramNote>> {
                 version,
                 mib,
                 prepared: marks & PREPARED != 0,
+                installed: marks & INSTALLED != 0,
                 refused,
                 no_window: marks & NO_WINDOW != 0,
                 settings,

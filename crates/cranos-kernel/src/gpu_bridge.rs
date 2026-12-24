@@ -1546,12 +1546,16 @@ pub fn is_service_ready() -> bool {
     SERVICE_READY_HINT.load(Ordering::Acquire)
 }
 
-/// The graphics service does not run, and nothing else uses the card.
-pub fn can_start_service() -> bool {
-    matches!(&*lock_state_ro(), ServiceState::Idle)
-        && !is_direct_gpu_active()
-        && crate::vram_arbiter::mode() == crate::vram_arbiter::VramPoolMode::DesktopOnly
-        && !crate::iommu::is_quarantined()
+/// The graphics service runs and gives the card to a model or to another owner after its last client.
+pub fn gives_card_back() -> bool {
+    matches!(&*lock_state_ro(), ServiceState::Active(svc) if svc.service_vm_alive)
+        && !crate::fb::service_owns_physical_display()
+}
+
+/// The graphics service has no client and ends now. The next owner of the card waits for it.
+pub fn ends_without_clients() -> bool {
+    matches!(&*lock_state_ro(), ServiceState::Active(svc) if svc.service_vm_alive && svc.refcount == 0)
+        && !crate::fb::service_owns_physical_display()
 }
 
 /// The number of programs that can still get the graphics card. A service that does not run has no place.

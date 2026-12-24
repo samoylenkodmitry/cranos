@@ -32,7 +32,7 @@ fn full() -> SnapshotStoreIndex {
 fn the_index_keeps_its_notes() {
     let mut index = full();
     change(&mut index.notes, "refused", |note| {
-        (note.version, note.refused, note.no_window, note.settings) = (9, 5, true, 77);
+        (note.version, note.refused, note.no_window, note.settings, note.installed) = (9, 5, true, 77, true);
     });
     let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
     assert_eq!(read.slots, index.slots);

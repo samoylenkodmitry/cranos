@@ -19,12 +19,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, last_used, order};
-use cranos_runtime::program_note::{ProgramNote, use_now};
+use cranos_runtime::program_note::{ProgramNote, change, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
 
@@ -98,6 +98,12 @@ static TRIED: SpinMutex<Vec<(String, u64, bool)>> = SpinMutex::new(Vec::new());
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// The programs that a person started. The index of the store gets them in a quiet moment.
 static USED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+/// A model of the assistant in the list of uses. No program can have this name.
+const MODEL: &str = "@model";
+/// CranOS decides once after a power on whether the graphics service starts for a prepared program.
+static CARD_DECIDED: AtomicBool = AtomicBool::new(false);
+/// The programs that a person installed. The index gets them like [`USED`].
+static INSTALLED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 
 /// The last request over the network that changes something.
 static REQUEST_NS: AtomicU64 = AtomicU64::new(0);
@@ -160,6 +166,60 @@ pub fn click(entry: &Entry) -> Option<u64> {
     Some(job.surface)
 }
 
+/// A model of the assistant uses the graphics card.
+pub fn note_model() {
+    let mut used = USED.lock();
+    used.retain(|other| other != MODEL);
+    used.push(MODEL.into());
+}
+
+/// The person needs the graphics card. Returns true while a prepared program still ends for it. The
+/// graphics service keeps the card when it shows the desktop, so nothing ends then.
+pub fn gives_card() -> bool {
+    crate::gpu_bridge::gives_card_back() && {
+        NEXT_PASS_NS.store(0, Ordering::Relaxed);
+        poll(0, false);
+        want(|job| job.entry.render == Some(Backend::Venus))
+    }
+}
+
+/// The start of the graphics service can blank the screen, and the service can keep the card until the next
+/// power on. So CranOS starts it before the first input or not at all. The last user of the card has it
+/// again. This can be a program that CranOS cannot keep, a program with a card of its own or a model.
+fn start_card(untouched: bool) {
+    if CARD_DECIDED.load(Ordering::Relaxed) || (untouched && !store::is_open()) {
+        return;
+    }
+    CARD_DECIDED.store(true, Ordering::Relaxed);
+    if !untouched || crate::vram_arbiter::mode() != crate::vram_arbiter::VramPoolMode::DesktopOnly {
+        return;
+    }
+    let notes = store::notes();
+    let catalog = catalog();
+    let mut users: Vec<_> = catalog
+        .iter()
+        .filter(|entry| matches!(entry.render, Some(Backend::Venus | Backend::DirectGpu)))
+        .map(|entry| (crate::session_end::memory_name(entry), Some(entry)))
+        .collect();
+    users.push((MODEL.into(), None));
+    let names: Vec<_> = users.iter().map(|(key, _)| (key.clone(), 0)).collect();
+    let Some((key, Some(entry))) = last_used(&names, &notes).map(|last| users.swap_remove(last)) else { return };
+    let waits = notes.iter().any(|note| note.key == key && note.refused != 0);
+    if waits && entry.render == Some(Backend::Venus) && can_prepare(entry) {
+        crate::kprintln!("[prepare] '{}' used the graphics card last", entry.label);
+        crate::gpu_bridge::prewarm_service_if_idle();
+    }
+}
+
+/// Returns true while a job has something that a person needs. The main loop ends it.
+fn want(has: impl Fn(&Job) -> bool) -> bool {
+    let ends = |slot: &SpinMutex<Option<Job>>| {
+        slot.lock().as_mut().filter(|job| has(job)).map(|job| job.wanted = true).is_some()
+    };
+    // Both must hear it.
+    ends(&JOB) | ends(&WAITING)
+}
+
 /// The settings of a container as a number that is never 0. The name in the launcher is no setting.
 fn settings(entry: &Entry) -> u32 {
     let mut unnamed = entry.clone();
@@ -182,24 +242,15 @@ fn drop_changed(key: &str) {
 /// A person starts this program. CranOS uses its home for nothing else.
 pub async fn make_way(target: &Entry, key: &str) {
     note_used(key);
-    let same_home = |job: &Job| {
+    let owns_card = target.render == Some(Backend::DirectGpu);
+    let has = |job: &Job| {
         job.key == key
+            || (owns_card && job.entry.render == Some(Backend::Venus))
             || (target.home.is_some() && job.entry.home == target.home)
             || (target.home_dir.is_some() && job.entry.home_dir == target.home_dir)
     };
-    loop {
-        {
-            // The main loop ends it. This start can hold the list of the guests.
-            let ends = |slot: &SpinMutex<Option<Job>>| {
-                let mut slot = slot.lock();
-                let job = slot.as_mut().filter(|job| same_home(job));
-                job.map(|job| job.wanted = true).is_some()
-            };
-            // Both must hear it.
-            if !(ends(&JOB) | ends(&WAITING)) {
-                break;
-            }
-        }
+    // This start can hold the list of the guests, so it only asks.
+    while want(has) || (owns_card && crate::gpu_bridge::ends_without_clients()) {
         cranos_runtime::checkpoint().await;
     }
     drop_changed(key);
@@ -223,6 +274,12 @@ pub fn start_fresh(key: &str) {
     }
 }
 
+/// A person installed this program with CranOS.
+pub fn note_installed(entry: &Entry) {
+    INSTALLED.lock().push(crate::session_end::memory_name(entry));
+    look_again();
+}
+
 fn note_used(key: &str) {
     forget_try(key);
     if copies::program_label(key).is_some() {
@@ -232,14 +289,16 @@ fn note_used(key: &str) {
     }
 }
 
-/// Runs in the main loop. `rests_ns`: the time since the last input of the person.
-pub fn poll(rests_ns: u64) {
+/// Runs in the main loop. `rests_ns`: the time since the last input of the person. `untouched`: no input
+/// since the power on.
+pub fn poll(rests_ns: u64, untouched: bool) {
     let now = now_nanos();
     if now < NEXT_PASS_NS.load(Ordering::Relaxed) {
         return;
     }
     NEXT_PASS_NS.store(now + PASS_NS, Ordering::Relaxed);
     let computer = look_at_computer(rests_ns.min(now.saturating_sub(REQUEST_NS.load(Ordering::Relaxed))));
+    start_card(untouched && REQUEST_NS.load(Ordering::Relaxed) == 0);
     if !computer.works {
         write_uses();
     }
@@ -328,7 +387,7 @@ async fn next_program() -> Option<Candidate> {
             continue;
         }
         if has_tried(&key, version, false)
-            || !gets_card(entry, false)
+            || !gets_card(entry)
             || !store::can_prepare(&key, version)
             || has_copy(entry, &key, image).await
         {
@@ -354,13 +413,10 @@ fn can_prepare(entry: &Entry) -> bool {
         && !crate::app_registry::shares_home(entry)
 }
 
-/// A program with the graphics card leaves one place free for the person. The graphics service takes the
-/// screen and ends a loaded model. So it starts only for a program that a person used before, and only
-/// without such a model.
-fn gets_card(entry: &Entry, waits: bool) -> bool {
-    entry.render != Some(Backend::Venus)
-        || crate::gpu_bridge::free_client_places() >= START_PLACES
-        || (waits && crate::gpu_bridge::can_start_service())
+/// A program with the graphics card needs the running graphics service and leaves one place free for the
+/// person. [`start_card`] decides about the start of the service.
+fn gets_card(entry: &Entry) -> bool {
+    entry.render != Some(Backend::Venus) || crate::gpu_bridge::free_client_places() >= START_PLACES
 }
 
 /// Returns true when the next start continues a copy. A changed home makes a copy worthless.
@@ -402,7 +458,7 @@ fn next_waiting(mut programs: Vec<Candidate>, notes: &[ProgramNote]) -> Option<C
         waiting.wanted |= waiting.key != last.key;
         return None;
     }
-    (!has_tried(&last.key, last.version, true) && gets_card(&last.entry, true)).then_some(last)
+    (!has_tried(&last.key, last.version, true) && gets_card(&last.entry)).then_some(last)
 }
 
 fn has_tried(key: &str, version: u64, waits: bool) -> bool {
@@ -572,9 +628,12 @@ fn forget_try(key: &str) {
 }
 
 fn write_uses() {
-    if USED.lock().is_empty() || !store::is_open() {
+    if (USED.lock().is_empty() && INSTALLED.lock().is_empty()) || !store::is_open() {
         return;
     }
-    let used = core::mem::take(&mut *USED.lock());
-    store::change_notes(|notes| used.iter().for_each(|key| use_now(notes, key)));
+    let (used, installed) = (core::mem::take(&mut *USED.lock()), core::mem::take(&mut *INSTALLED.lock()));
+    store::change_notes(|notes| {
+        installed.iter().for_each(|key| change(notes, key, |note| note.installed = true));
+        used.iter().for_each(|key| use_now(notes, key));
+    });
 }

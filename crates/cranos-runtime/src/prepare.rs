@@ -127,11 +127,14 @@ impl Computer {
 }
 
 /// Puts the programs into the order of their preparation: the last used one first, then the order of
-/// the list. Programs that this `build` of CranOS cannot keep in this version are missing.
+/// the list. Programs that nobody installed or opened are missing. Programs that this `build` of CranOS
+/// cannot keep in this version are missing too.
 pub fn order(programs: &[(String, u64)], notes: &[ProgramNote], build: u32) -> Vec<usize> {
     let note = |at: usize| notes.iter().find(|note| note.key == programs[at].0);
     let mut order: Vec<_> =
-        (0..programs.len()).filter(|&at| !note(at).is_some_and(|note| note.refuses(programs[at].1, build))).collect();
+        (0..programs.len())
+            .filter(|&at| note(at).is_some_and(|note| note.is_wanted() && !note.refuses(programs[at].1, build)))
+            .collect();
     order.sort_by_key(|&at| core::cmp::Reverse(note(at).map_or(0, |note| note.used)));
     order
 }
@@ -275,6 +278,17 @@ mod tests {
     }
 
     #[test]
+    fn the_last_user_of_the_card_gets_it_again() {
+        let users: Vec<_> = ["browser", "game", "@model"].map(|key| (String::from(key), 0)).into();
+        let mut notes = Vec::new();
+        assert_eq!(last_used(&users, &notes), None);
+        for (key, last) in [("browser", 0), ("@model", 2), ("game", 1), ("browser", 0)] {
+            crate::program_note::use_now(&mut notes, key);
+            assert_eq!(last_used(&users, &notes), Some(last));
+        }
+    }
+
+    #[test]
     fn the_last_used_program_comes_first() {
         let programs: Vec<_> = ["a", "b", "c", "d"].map(|key| (String::from(key), 7)).into();
         let note = |key: &str, used, refused| ProgramNote {
@@ -282,16 +296,30 @@ mod tests {
             version: 7,
             used,
             refused,
+            installed: true,
             ..ProgramNote::default()
         };
-        assert_eq!(order(&programs, &[], 1), [0, 1, 2, 3]);
-        assert_eq!(order(&programs, &[note("c", 5, 0), note("b", 9, 0)], 1), [1, 2, 0, 3]);
+        let mut notes = [note("a", 0, 0), note("b", 9, 0), note("c", 5, 0), note("d", 0, 0)];
+        assert_eq!(order(&programs, &notes, 1), [1, 2, 0, 3]);
         // One try for each version. An update of the image is another version.
-        let mut notes = [note("a", 3, 1), note("b", 9, 1)];
+        notes = [note("a", 3, 1), note("b", 9, 1), note("c", 0, 0), note("d", 0, 0)];
         assert_eq!(order(&programs, &notes, 1), [2, 3]);
         // Another build of CranOS tries again.
         assert_eq!(order(&programs, &notes, 2), [1, 0, 2, 3]);
         notes[1].version = 6;
         assert_eq!(order(&programs, &notes, 1), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_program_that_nobody_chose_never_starts() {
+        let programs: Vec<_> = ["found", "opened", "installed"].map(|key| (String::from(key), 7)).into();
+        assert!(order(&programs, &[], 1).is_empty());
+        let note = |key: &str, used, installed| ProgramNote { key: key.into(), used, installed, ..Default::default() };
+        // CranOS can know the size of a copy or a refusal without a choice of a person.
+        let mut notes = [note("found", 0, false), note("opened", 1, false), note("installed", 0, true)];
+        notes[0].mib = 400;
+        assert_eq!(order(&programs, &notes, 1), [1, 2]);
+        notes[0].used = 2;
+        assert_eq!(order(&programs, &notes, 1), [0, 1, 2]);
     }
 }

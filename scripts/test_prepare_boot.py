@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """CranOS starts programs before a person needs them, under nested AMD SVM.
 
-The first boot starts no program. CranOS prepares all of them, and nothing of it is on the screen, in the
-sound or in the network. After a power off the first click continues each program. An older CranOS starts
-it from the common Linux.
+Nobody installed the programs of this test with CranOS, so none starts before somebody opened it once. Then
+CranOS prepares all of them, and nothing of it is on the screen, in the sound or in the network. After a
+power off the first click continues each program. An older CranOS starts it from the common Linux.
 
 One program holds a file of the graphics card, so CranOS cannot keep it. After its first use it waits in the
 memory and stands still, also after a power off.
@@ -176,26 +176,36 @@ class Session:
 
 
 def first_boot(s, record, names):
+    wait_for("common Linux", lambda: "base:@linux" in s.copies(), 120)
+    end = time.monotonic() + 45
+    while time.monotonic() < end:
+        s.nobody_sees()
+        time.sleep(1)
+    assert "[prepare]" not in s.text(), s.text()[-2000:]
+    print("PASS a program that nobody opened never starts", flush=True)
+    for name in names:
+        s.end(s.click(name)[0], "quit")
+    asked = record.count()
     s.prepared(names, 240)
-    wait_for("one try", lambda: "'With the card' cannot be kept" in s.text(), 120)
     ready = [line for line in s.text().splitlines() if "[prepare]" in line]
     print("\n".join(ready), flush=True)
     assert sum("is ready after" in line for line in ready) == len(names), ready
-    time.sleep(5)
-    assert not s.waiting() and s.text().count("'With the card' starts") == 1, s.d.get("/vm/snapshots")
-    assert not record.count(), record.count()
+    # Nobody opened the program with the card.
+    assert "'With the card'" not in s.text() and not s.waiting(), s.d.get("/vm/snapshots")
+    assert record.count() == asked, (record.count(), asked)
     print("PASS CranOS prepared the programs. No window, no message, no packet", flush=True)
 
 
 def second_boot(s, record, names, limit):
+    asked = record.count()
     wait_for("open store", lambda: len(s.copies()) >= len(names), 60)
     # The programs of the last boot come back into the memory first.
     wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(names), 90)
-    assert not record.count(), record.count()
+    assert record.count() == asked, (record.count(), asked)
     if WINE in names:
         s.end(s.instant(WINE, limit), "quit")
     talks = s.instant(TALKS, limit)
-    wait_for("packet after the click", record.count, 10)
+    wait_for("packet after the click", lambda: record.count() > asked, 10)
     print("PASS the network works after the click", flush=True)
     home = s.instant(HOME, limit)
 

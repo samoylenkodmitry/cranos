@@ -1775,3 +1775,27 @@ fn windows_resize_request_end_to_end_backpressure_refused_resize_and_reconnect()
     ));
     assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), Some((430, 320)));
 }
+
+#[test]
+fn a_connection_from_the_disk_ends_with_the_right_numbers() {
+    let mut bridge = GuestEthBridge::new(GUEST_MAC);
+    let mut srv = LocalTcpServer::new(WIN_AGENT_TCP_PORT);
+    handshake_guest(&mut bridge, &mut srv, 50_001, 1000, 10_000);
+    assert!(srv.send_normal(&[7; 100], 20_000));
+    while srv.pop_out_ipv4().is_some() {}
+    let mut copy = LocalTcpServer::decode_end(&srv.encode_end()).unwrap();
+    let mut end = |tcp: &mut LocalTcpServer| {
+        tcp.force_reset();
+        bridge.drain_local_tcp(tcp);
+        let (from, to, seq, ack, flags, ..) = parse_eth_tcp(&bridge.pop_local_rx().expect("no reset"));
+        (from, to, seq, ack, flags)
+    };
+    let wanted = end(&mut srv);
+    assert_ne!(wanted.4 & TCP_RST, 0);
+    assert_eq!(end(&mut copy), wanted);
+
+    // Without a connection nothing goes to the guest.
+    let mut closed = LocalTcpServer::decode_end(&LocalTcpServer::new(WIN_AGENT_TCP_PORT).encode_end()).unwrap();
+    closed.force_reset();
+    assert!(!closed.has_out_ipv4());
+}

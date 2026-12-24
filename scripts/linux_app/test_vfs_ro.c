@@ -289,6 +289,15 @@ static void test_close_flushes_a_document(void) {
 
     const char *grant[] = {"grants", "1", NULL}, *home[] = {"home", NULL};
     uint64_t document = create_in(&st, grant, "letter.txt");
+    /* A shell closes a copy of the descriptor before the command writes. The old text must stay. */
+    send_msg(&st, FUSE_FLUSH, 2, document, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 0);
+    uint8_t text[sizeof(struct fuse_write_in) + 4] = {0};
+    struct fuse_write_in wr = {.size = 4};
+    memcpy(text, &wr, sizeof(wr));
+    memcpy(text + sizeof(wr), "text", 4);
+    send_msg(&st, FUSE_WRITE, 2, document, text, sizeof(text), resp, sizeof(resp));
+    assert(error_of(resp) == 0);
     g_flush_status = -ENOSPC;
     send_msg(&st, FUSE_FLUSH, 2, document, release, sizeof(release), resp, sizeof(resp));
     assert(error_of(resp) == -ENOSPC && g_flushes == 1);
@@ -302,10 +311,14 @@ static void test_close_flushes_a_document(void) {
     send_msg(&st, FUSE_SETATTR, 5, document, &cut, sizeof(cut), resp, sizeof(resp));
     send_msg(&st, FUSE_FLUSH, 6, document, release, sizeof(release), resp, sizeof(resp));
     assert(error_of(resp) == 0 && g_flushes == 3);
+    /* An empty new document reaches the disk with its last close. */
+    uint64_t empty = create_in(&st, grant, "empty.txt");
+    send_msg(&st, FUSE_RELEASE, 7, empty, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 4);
     /* A home stays fast. Its programs ask for a flush when they need one. */
     uint64_t other = create_in(&st, home, "cache.bin");
     send_msg(&st, FUSE_FLUSH, 7, other, release, sizeof(release), resp, sizeof(resp));
-    assert(error_of(resp) == 0 && g_flushes == 3);
+    assert(error_of(resp) == 0 && g_flushes == 4);
 
     vfs_state_free(&st);
     g_rw_created = 0;
@@ -504,8 +517,10 @@ int main(void) {
     assert(out_hdr.error == 0 && n == sizeof(out_hdr) + sizeof(ent));
     assert(ent.nodeid == 0 && ent.entry_valid == 1);
     send_msg(&rw, FUSE_LOOKUP, 202, FUSE_ROOT_ID, "grants", 7, resp, sizeof(resp));
-    memcpy(&out_hdr, resp, sizeof(out_hdr));
-    assert(out_hdr.error == -ENOENT);
+    assert(error_of(resp) == 0);
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    send_msg(&rw, FUSE_LOOKUP, 203, ent.nodeid, "none", 5, resp, sizeof(resp));
+    assert(error_of(resp) == -ENOENT);
 
     uint8_t cbody[sizeof(struct fuse_create_in) + 16];
     struct fuse_create_in cr;

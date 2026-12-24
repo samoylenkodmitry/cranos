@@ -553,6 +553,7 @@ typedef struct {
     int is_symlink;
     int writable;
     int dirty;
+    int created;
     int used;
     /* Open files of this node. The kernel sends a release after the last close and unmap. */
     uint32_t opens;
@@ -1070,15 +1071,16 @@ static int flush_node(VfsInode *node) {
     int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, 0, node->path, NULL, 0,
                          NULL, NULL, NULL, NULL, NULL, 0, NULL);
     if (err == 0) {
-        node->dirty = 0;
+        node->dirty = node->created = 0;
     }
     return err;
 }
 
 /* A document that the person opened reaches the disk when the program closes it.
- * The program gets the error of this flush. */
-static int flush_document(VfsInode *node) {
-    if (!node || !node->dirty || strncmp(node->path, "/grants/", 8) != 0) {
+ * The program gets the error of this flush. A new empty file waits for the last close: a shell
+ * closes its first descriptor of `> file` before the command writes. The old document would go. */
+static int flush_document(VfsInode *node, int last) {
+    if (!node || !(node->dirty || (last && node->created)) || strncmp(node->path, "/grants/", 8) != 0) {
         return 0;
     }
     return flush_node(node);
@@ -1492,7 +1494,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
 
     case FUSE_RELEASE:
     case FUSE_FLUSH: {
-        int err = flush_document(inode_find_by_id(st, in.nodeid));
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        int err = flush_document(node, in.opcode == FUSE_RELEASE && node && node->opens <= 1);
         if (in.opcode == FUSE_RELEASE) {
             inode_release(st, in.nodeid);
         }
@@ -1633,7 +1636,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             return;
         }
         child->writable = 1;
-        child->dirty = 1;
+        child->created = 1;
         child->mode = mode;
         child->mtime = mtime;
         child->opens += 1;

@@ -58,7 +58,7 @@ full*)
     head -c 8G /dev/zero > "$d/t" 2>/tmp/e; code=$?
     rm "$d/t"; still=$(< "$f"); printf '%s' "$new" > "$d/t" && mv "$d/t" "$f"
     report "full=$code still=$still code=$? $(< /tmp/e)" ;;
-half*) mv "$f" "$f~"; exec 3> "$f"; printf 'the new' >&3; exec sleep 1000 ;;
+half*) mv "$f" "$f~"; { printf 'the new'; exec sleep 1000; } > "$f" ;;
 other*)
     touch "$d/neighbour" "$d/../2" 2>/tmp/e; printf 'x' > "$d/neighbour"; cat "$d/neighbour" >/dev/null
     report "names=$(ls -A "$d" | tr '\n' ' ')" ;;
@@ -214,6 +214,7 @@ def first_boot(t, disk):
     assert can in t.open("half.txt")
     t.wait("half of the new text", lambda: any(
         vfs(t.d.client, "read", f"{FOLDER}/{name}")["text"] == "the new" for name in t.hidden()))
+    assert vfs(t.d.client, "read", f"{FOLDER}/half.txt")["text"] == OLD, "the unfinished text is the document"
     time.sleep(8)
     print(f"  the disk lost {disk.cut_power()} sectors", flush=True)
 

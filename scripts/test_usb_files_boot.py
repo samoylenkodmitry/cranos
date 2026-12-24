@@ -261,7 +261,7 @@ def files_case(tmp, args, images):
         p.look_into(vol, "pictures")
         print(f"  the stick opened after {time.monotonic() - begin:.1f} s", flush=True)
         p.d.screen("files-stick")
-        assert p.places() == ["files:place:vol0", "files:place:esp0", f"files:place:{vol}", "files:place:ram", "files:trash"], p.places()
+        assert p.places() == ["files:place:vol0", f"files:place:{vol}", "files:trash"], p.places()
         use_stick(p, vol, "docs")
         row = f"/{vol}/shopping list.txt"
         for op, path, more in (("trash", row, {}), ("rename", row, {"name": "other.txt"}), ("new_folder", f"/{vol}", {"name": "mine"}),

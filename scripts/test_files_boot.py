@@ -46,6 +46,10 @@ def exercise(port, capture):
 
     # The boot volume, two folders down, then back and forward through the history.
     d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=940, h=560))
+    wait(lambda: "files:notice" in shown(), "no text about a missing disk")
+    assert not {"files:place:esp0", "files:place:ram"} & set(shown()), "a disk of CranOS itself is in the sidebar"
+    d.press(tag="files:more")
+    d.press(tag="files:system")
     d.press(tag="files:place:esp0")
     wait(lambda: "EFI" in names(), "no boot volume")
     d.screen("files-root")

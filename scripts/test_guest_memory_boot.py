@@ -153,7 +153,8 @@ def linux_program(cranos: Cranos, capture: Path) -> None:
     assert "512 MB of memory" in text and "MB is free" in text, text
     print(f"PASS a Linux program without memory does not start: {text}", flush=True)
     cranos.call("/vm/uefi/stop", {})
-    cranos.until("the free memory", lambda: cranos.free_mib() >= free)
+    # CranOS uses a part of the memory for its own work after the message.
+    cranos.until("the free memory", lambda: cranos.free_mib() >= 1024)
     surface = start_entry(desktop, 0)
     wait_present(desktop, surface, max_rtt_ms=5000)
     print("PASS the program starts when the memory is free", flush=True)

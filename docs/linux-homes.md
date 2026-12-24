@@ -59,6 +59,24 @@ python3 scripts/test_linux_homes.py --wine --efi dist/cranos.efi \
 ```
 
 
+## A prepared folder from the image
+
+An image can bring a folder of the home that is ready to use. It lies in `/prefix` of the image, and the program sees it as `prefix` in its home. The images with Wine use it for drive C. The builder has run the setup of Wine, so the program does not wait for it.
+
+The [start script](../scripts/linux_app/launch.sh) looks only for the folder. It does not look at the name of a program. Linux puts the changes of the home on top of the folder of the image with overlayfs.
+
+- **New home**: The folder is there at once. The home needs disk space only for the changes.
+- **Home that has files already**: Each file of the home stays and wins over the image. The home also shows the files that only the image has.
+- **Update of the image**: The home shows the new files. A file that the home changed or deleted stays so.
+- **Registry of Wine**: Wine renews the registry of a home when the image has another version of Wine. The script keeps the version of the first start in the home for this comparison. This first start after an update takes as long as a setup of Wine.
+- **Home with `.wine`**: A home that uses the default folder of Wine keeps it.
+
+A folder home shows the changes as normal files in Files. Overlayfs needs two marks, and the [folder service](../scripts/linux_app/vfs_ro.c) stores them in a way that each copy of the home keeps. A deleted file of the image is a link to `/dev/null/removed-by-cranos`. A new folder with the name of a deleted one has the small file `.cran-own-folder`. A volume without links cannot hold them. The program then starts as before and fills its own folder.
+
+A copy of a home folder on another computer has only the changes. It needs the same image there. An older CranOS starts such a home too. Wine then fills the missing files itself.
+
+The [host test](../scripts/linux_app/test_vfs_layers.c) mounts the overlay of Linux on the folder service. The [boot test](../scripts/test_prepared_home_boot.py) runs the same steps in a guest. With `--wine` it starts Wine Notepad in a new home, in a home that Wine filled itself and after an update of the image.
+
 ## Single-vCPU X11 startup
 
 The X11 bridge drains input before it waits for one millisecond inside

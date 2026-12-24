@@ -2,7 +2,7 @@
 
 The [container model](architecture.md#the-container-model) holds for Windows programs too. Today Windows 11 and a Windows program that Wine starts from its own file still start cold. The model lists these gaps.
 
-The [Linux launcher](linux-window.md) starts an AMD SVM guest, the container of the program. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md) keeps the upper layer on the application's private volume. Each boot creates a clean overlay work directory. The base Wine example uses Mesa software rendering. A [Venus guest](venus-guest.md) can use the host GPU through the CranOS GPU service.
+The [Linux launcher](linux-window.md) starts an AMD SVM guest, the container of the program. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md#a-prepared-folder-from-the-image) keeps the upper layer on the application's private volume or in its home folder. Each boot creates a clean overlay work directory. The base Wine example uses Mesa software rendering. A [Venus guest](venus-guest.md) can use the host GPU through the CranOS GPU service.
 
 ## Wine
 

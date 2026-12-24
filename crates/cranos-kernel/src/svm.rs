@@ -3230,16 +3230,12 @@ impl VmExecState<'_> {
                         }
                     }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL => {
-                        if let Some(Window::Application(id, ..)) = self.window {
-                            crate::live_window::note_snapshot_poll(id);
-                        }
-                        let val = if let Some(Window::Application(id, ..)) = self.window
-                            && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
-                        {
-                            SINGLE_VCPU_SAVE_ORDER.take()
-                        } else {
-                            0
+                        let id = match self.window {
+                            Some(Window::Application(id, ..)) => Some(id),
+                            _ => None,
                         };
+                        let order = id.and_then(|id| save_order(id.surface));
+                        let val = crate::home_mark::guest_asks(id, order, self.regs.rbx, self.regs.rcx);
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);

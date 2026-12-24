@@ -93,10 +93,15 @@ struct Files {
     attempts: u32,
     key: Option<Option<Key>>,
     full: bool,
+    /// The disk takes no number of an attempt.
+    counts_nothing: bool,
 }
 
 impl Disk for Files {
     fn write_attempts(&mut self, count: u32) -> Result<(), String> {
+        if self.counts_nothing {
+            return Err("write error".into());
+        }
         self.attempts = count;
         Ok(())
     }
@@ -173,6 +178,86 @@ fn a_restart_gives_no_new_attempt() {
     // The typed letters stay during the wait.
     enter(&mut screen, "", 30 * SECOND, &mut disk);
     assert!(!screen.is_shown() && disk.attempts == 0);
+}
+
+/// Goes on with the check at the time `now`. Returns true when the check has ended.
+fn ends(screen: &mut Screen, now: u64, disk: &mut Files) -> bool {
+    while screen.has_work(now) {
+        screen.work(3, now, disk);
+    }
+    !screen.is_busy()
+}
+
+const UNSAVED: &str = "CranOS cannot save the number of attempts. Each attempt takes 30 seconds.";
+
+#[test]
+fn an_attempt_without_a_saved_number_waits_before_its_check() {
+    let (mut screen, mut disk) = (locked(0), Files { counts_nothing: true, ..Files::default() });
+    // The right password waits like a wrong one, so the time says nothing about it.
+    for (at, password) in [(0, "guess"), (40 * SECOND, "open sesame")] {
+        type_in(&mut screen, password, at, &mut disk);
+        assert_eq!((screen.view(at).message.as_str(), screen.view(at).busy), (UNSAVED, true));
+        assert!(!ends(&mut screen, at + 30 * SECOND - 1, &mut disk) && screen.is_locked());
+        // More keys start no second check.
+        type_in(&mut screen, "open sesame", at + SECOND, &mut disk);
+        screen.press(Press::Escape, at + SECOND, &mut disk);
+        assert!(!ends(&mut screen, at + 30 * SECOND - 1, &mut disk) && screen.is_locked());
+        assert!(ends(&mut screen, at + 30 * SECOND, &mut disk));
+        assert_eq!(screen.is_locked(), password == "guess");
+    }
+    // A new start gives no fast attempt.
+    let mut screen = locked(disk.attempts);
+    type_in(&mut screen, "open sesame", SECOND, &mut disk);
+    assert!(!ends(&mut screen, 31 * SECOND - 1, &mut disk) && screen.is_locked());
+    assert!(ends(&mut screen, 31 * SECOND, &mut disk) && !screen.is_locked());
+}
+
+#[test]
+fn a_write_that_fails_after_30_seconds_adds_no_second_wait() {
+    let (mut screen, mut disk) = (locked(0), Files { counts_nothing: true, ..Files::default() });
+    type_in(&mut screen, "open sesame", 0, &mut disk);
+    // The write returned its error at this time.
+    assert!(ends(&mut screen, 30 * SECOND, &mut disk) && !screen.is_locked());
+}
+
+#[test]
+fn unsaved_attempts_count_in_memory_and_reach_a_disk_that_works_again() {
+    let (mut screen, mut disk) = (locked(0), Files { counts_nothing: true, ..Files::default() });
+    for turn in 0..u64::from(FREE_ATTEMPTS) {
+        type_in(&mut screen, "guess", turn * 30 * SECOND, &mut disk);
+        assert!(ends(&mut screen, (turn + 1) * 30 * SECOND, &mut disk) && screen.is_locked());
+    }
+    let now = u64::from(FREE_ATTEMPTS) * 30 * SECOND;
+    // The usual wait after five wrong attempts comes on top.
+    assert_eq!(screen.view(now).message, "Wrong password. Try again in 30 seconds.");
+    disk.counts_nothing = false;
+    enter(&mut screen, "guess", now + 30 * SECOND, &mut disk);
+    assert_eq!(disk.attempts, FREE_ATTEMPTS + 1);
+    let mut screen = locked(disk.attempts);
+    assert_eq!(screen.view(0).message, "Try again in 60 seconds.");
+    type_in(&mut screen, "open sesame", 60 * SECOND, &mut disk);
+    assert!(ends(&mut screen, 60 * SECOND, &mut disk) && !screen.is_locked());
+    assert_eq!(disk.attempts, 0);
+}
+
+#[test]
+fn a_cancelled_change_forgets_the_wait() {
+    let (mut screen, mut disk) = (locked(0), Files::default());
+    enter(&mut screen, "open sesame", 0, &mut disk);
+    disk.counts_nothing = true;
+    screen.open(Task::Change, [9; 16], 10);
+    type_in(&mut screen, "open sesame", 0, &mut disk);
+    screen.press(Press::Escape, SECOND, &mut disk);
+    assert!(!screen.is_shown() && !screen.is_busy());
+    // The new password needs no saved number.
+    screen.open(Task::Change, [9; 16], 10);
+    type_in(&mut screen, "open sesame", SECOND, &mut disk);
+    assert!(ends(&mut screen, 31 * SECOND, &mut disk));
+    for _ in 0..3 {
+        type_in(&mut screen, "new", 31 * SECOND, &mut disk);
+        assert!(ends(&mut screen, 31 * SECOND, &mut disk));
+    }
+    assert!(!screen.is_shown() && matches!(disk.key, Some(Some(_))));
 }
 
 #[test]

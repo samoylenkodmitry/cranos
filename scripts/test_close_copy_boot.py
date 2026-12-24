@@ -46,9 +46,13 @@ SLOW_MS = 20
 
 
 class SlowDisk(FaultDisk):
-    """A disk without a cache of its own, for much data."""
+    """A disk without a cache of its own, for much data. It lists its slow requests."""
+
+    slow_requests = ()
 
     def _serve(self, kind, offset, length, data):
+        if self.delay:
+            self.slow_requests += (kind, offset, length),
         if kind == READ:
             return 0, os.pread(self.image.fileno(), length, offset)
         if kind == WRITE:
@@ -106,15 +110,16 @@ class Session:
     def slowly(self, what, disk, limit, work, seconds):
         """Do this work with a slow disk. The desktop core must not wait for the disk."""
         self.longest_ms()
-        before, disk.delay = disk.delayed, SLOW
+        disk.slow_requests, disk.delay = (), SLOW
         value = work()
         time.sleep(seconds)
         pause = self.desktop.get("/desktop/pause")
         disk.delay = 0
         waited, longest = pause["disk_us"] / 1000, pause["longest_us"] / 1000
-        print(f"  {what} with {disk.delayed - before} slow requests: the desktop waited {waited:.1f} ms for the disk "
+        requests = disk.slow_requests
+        print(f"  {what} with {len(requests)} slow requests: the desktop waited {waited:.1f} ms for the disk "
               f"in one pass, longest pause {longest:.1f} ms", flush=True)
-        assert disk.delayed - before >= 2 and waited < SLOW_MS and longest < limit, pause
+        assert len(requests) >= 2 and waited < SLOW_MS and longest < limit, (pause, requests)
         return value
 
     def start(self, program, limit=None, during=lambda: None):

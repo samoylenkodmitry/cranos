@@ -6,6 +6,7 @@ addresses that it knows again and again, and tries to change each file. So the t
 gets from an address of an earlier session:
 
 - a file, for reading only, also after the program saved it and after a restart of the computer;
+- a file that another program with the same home saved;
 - nothing in another program and in a temporary session;
 - nothing for a new file with the old name, for a file in the Trash and after the button Forget;
 - nothing while the disk is missing. The disk comes back, and the program gets the file again.
@@ -34,11 +35,13 @@ HERE = Path(__file__).resolve().parent
 PROGRAM = r"""#!/bin/bash
 known=/host/notes/known seen=/host/notes/seen f=${CRANOS_OPEN_FILE:-}
 if [[ -n $f ]]; then
-    if [[ $f == */saved.txt ]]; then
+    if [[ $f == */saved.txt || $f == */pair.txt && $0 == */left.sh ]]; then
         t=$(mktemp "${f%/*}/.newXXXXXX") && printf 'saved' > "$t" && mv "$t" "$f" || exit 4
     fi
     # The guest ends with a program that fails. It stays for a program that only started another one.
-    echo "$f" >> "$known"; exit 3
+    echo "$f" >> "$known"
+    [[ $f == */pair.txt ]] && exec sleep 1000
+    exit 3
 fi
 while :; do
     while read -r f; do
@@ -50,9 +53,14 @@ while :; do
     mv "$seen.new" "$seen"; sleep .3
 done
 """
-PROGRAMS = ("reader", "other")
+PROGRAMS = ("reader", "other", "left", "right")
 CATALOG = "".join(
-    f"docs {name}+home=dir:/vol0/homes/{name}+mount=notes=/vol0/notes/{name}:rw {name.title()}\n" for name in PROGRAMS)
+    f"docs {name}+home=dir:/vol0/homes/{name}+mount=notes=/vol0/notes/{name}:rw {name.title()}\n"
+    for name in ("reader", "other"))
+CATALOG += """docs left+share=left+home=dir:/vol0/homes/pair+mount=notes=/vol0/notes/pair:rw Left
+#group-home
+docs right+share=left+mount=notes=/vol0/notes/pair:rw Right
+"""
 FILES = ("kept.txt", "saved.txt", "replaced.txt", "trashed.txt", "forgotten.txt")
 KEPT = {"kept.txt": f"read {OLD}", "saved.txt": "read saved"}
 
@@ -135,6 +143,17 @@ def first_boot(t, addresses):
         t.close(surface)
     print("PASS another program and a temporary session get no file", flush=True)
 
+    # Both programs run in one guest. The second one saves the document through a new file.
+    for count, program in enumerate(("right", "left"), 1):
+        t.open("pair.txt", f"docs/{program}")
+        t.wait(f"the address in {program}", lambda: len(t.known("pair")) == count)
+    [session] = t.d.get("/vm/window")["sessions"]
+    t.close(session["surface_id"])
+    surface = t.start("right")
+    assert t.sees("pair") == {"pair.txt": "read saved"}, t.known("pair")
+    t.close(surface)
+    print("PASS a program finds the document that another program with the same home saved", flush=True)
+
 
 def old_service(t):
     """An older storage service tells no mark of a file."""
@@ -186,9 +205,9 @@ def main():
         disk = tmp / "data.img"
         build_data_disk(tmp / "docs.img", disk, tmp / "root", args.app_kernel, args.storage_kernel)
         (tmp / "text").write_text(OLD)
-        folders = ["letters", "homes", "notes", *(f"notes/{name}" for name in PROGRAMS)]
+        folders = ["letters", "homes", "notes", *(f"notes/{name}" for name in ("reader", "other", "pair"))]
         commands = [f"mkdir /{folder}" for folder in folders]
-        commands += [f"write {tmp / 'text'} /letters/{name}" for name in FILES]
+        commands += [f"write {tmp / 'text'} /letters/{name}" for name in (*FILES, "pair.txt")]
         (tmp / "debugfs").write_text("\n".join(commands) + "\n")
         subprocess.run(["debugfs", "-w", "-f", tmp / "debugfs", f"{disk}?offset=1048576"], check=True,
                        capture_output=True)

@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod card_test;
 mod chunk_reader;
 mod clipboard;
 mod launcher;
@@ -7200,6 +7201,7 @@ fn kernel_main(
             if session.take().is_some() {
                 mem::release_model_arena();
             }
+            card_test::run_before(goal);
             cpu::finish(goal);
         }
         if let Some(action) = session_end::take_show() {

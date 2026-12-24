@@ -523,6 +523,20 @@ pub async fn make_room(own: &str, need: usize) {
     }
 }
 
+/// A guest with less memory would stop in the middle of its work, so it does not start. The caller asks
+/// this when the copy of the guest is in the RAM. The free memory then belongs to the guest alone.
+pub fn has_room(need: usize) -> Result<(), String> {
+    match mem::free_guest_ram_bytes() {
+        free if free < need => Err(cranos_runtime::user_message::not_enough_memory(need as u64, free as u64)),
+        _ => Ok(()),
+    }
+}
+
+/// A Linux guest takes its memory in small parts, and most programs never use the whole of it.
+pub fn has_room_for_linux(mem_mib: usize) -> Result<(), String> {
+    has_room(mem_mib.min(512) << 20)
+}
+
 /// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.
 fn take_memory(patience_ns: u64) -> bool {
     // A persisted system can leave RAM before a saved or unsaved program.

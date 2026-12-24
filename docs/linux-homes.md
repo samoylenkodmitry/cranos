@@ -73,7 +73,7 @@ The [start script](../scripts/linux_app/launch.sh) looks only for the folder. It
 
 A folder home shows the changes as normal files in Files. Overlayfs needs two marks, and the [folder service](../scripts/linux_app/vfs_ro.c) stores them in a way that each copy of the home keeps. A deleted file of the image is a link to `/dev/null/removed-by-cranos`. A new folder with the name of a deleted one has the small file `.cran-own-folder`. A volume without links cannot hold them. The program then starts as before and fills its own folder.
 
-A copy of a home folder on another computer has only the changes. It needs the same image there. An older CranOS starts such a home too. Wine then fills the missing files itself.
+A copy of a home folder on another computer has only the changes. It needs the same image there.
 
 The [host test](../scripts/linux_app/test_vfs_layers.c) mounts the overlay of Linux on the folder service. The [boot test](../scripts/test_prepared_home_boot.py) runs the same steps in a guest. With `--wine` it starts Wine Notepad in a new home, in a home that Wine filled itself and after an update of the image.
 

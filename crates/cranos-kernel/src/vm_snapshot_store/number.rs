@@ -53,9 +53,9 @@ pub fn look(key: &str) -> Store {
     if NEXT_PROBE.load(Ordering::Acquire) == NEVER { Store::Missing } else { Store::Opens }
 }
 
-/// A copy can go to the disk now, or after the start of a new store.
+/// A copy can go to the disk now, or after the store opened or a new one began.
 pub fn takes_copies() -> bool {
-    super::is_open() || create::is_running() || lacks_file()
+    super::is_open() || super::OPENING.lock().is_some() || create::is_running() || lacks_file()
 }
 
 fn lacks_file() -> bool {

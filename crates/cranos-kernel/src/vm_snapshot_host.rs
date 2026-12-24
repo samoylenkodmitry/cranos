@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
-use crate::read_later::read_later;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{Expected, save};
 use cranos_runtime::npt_plan::PAGE_2M;
@@ -327,86 +326,6 @@ impl LiveVmSnapshot {
         )))
     }
 
-    /// Streams a persistent `CRANDSK2` snapshot file from ext4/NVMe straight into dedicated
-    /// 2 MiB `FramePool` frames (zero intermediate heap copy of chunk payloads), verifying
-    /// the container header and every chunk's SHA-256 in place.
-    fn from_disk_file(
-        path: &str,
-        accept: impl FnOnce(&SnapshotManifest) -> bool,
-    ) -> Result<Arc<Self>, String> {
-        let mut file =
-            crate::ext4::OpenFile::open(path).map_err(|e| format!("open snapshot '{path}': {e}"))?;
-        let mut probe = [0u8; 24];
-        let mut got = 0usize;
-        while got < probe.len() {
-            match file.read_at(got as u64, &mut probe[got..]) {
-                Ok(0) | Err(_) => return Err(format!("short read on CRANDSK2 prefix '{path}'")),
-                Ok(n) => got += n,
-            }
-        }
-        let hdr_len = u32::from_le_bytes([probe[8], probe[9], probe[10], probe[11]]) as usize;
-        if !(4096..=4 * 1024 * 1024).contains(&hdr_len) {
-            return Err(format!("invalid CRANDSK2 header length {hdr_len}"));
-        }
-        let mut hdr_buf = vec![0u8; hdr_len];
-        hdr_buf[..24].copy_from_slice(&probe);
-        let mut pos = 24usize;
-        while pos < hdr_len {
-            match file.read_at(pos as u64, &mut hdr_buf[pos..]) {
-                Ok(0) | Err(_) => return Err(format!("short read on CRANDSK2 header '{path}'")),
-                Ok(n) => pos += n,
-            }
-        }
-        let hdr = decode_disk_header(&hdr_buf).map_err(|e| format!("decode CRANDSK2 header: {e}"))?;
-        if !accept(&hdr.manifest) {
-            return Err(String::from("snapshot does not match the current guest"));
-        }
-        let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
-        let sparse_vm_id = mem::next_sparse_vm_id();
-        let mut chunk_frames = Vec::with_capacity(hdr.manifest.chunks.len());
-        for (i, (desc, &off)) in hdr
-            .manifest
-            .chunks
-            .iter()
-            .zip(hdr.chunk_offsets.iter())
-            .enumerate()
-        {
-            if desc.byte_len as usize != PAGE_2M as usize {
-                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("unsupported CRANDSK2 chunk {i} size {}", desc.byte_len));
-            }
-            let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
-                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("out of 2 MiB frames streaming CRANDSK2 chunk {i}"));
-            };
-            let dst = unsafe { core::slice::from_raw_parts_mut(dst_hpa as *mut u8, PAGE_2M as usize) };
-            let mut done = 0usize;
-            while done < dst.len() {
-                match file.read_at(off + done as u64, &mut dst[done..]) {
-                    Ok(0) | Err(_) => {
-                        let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                        return Err(format!("short read streaming CRANDSK2 chunk {i} from '{path}'"));
-                    }
-                    Ok(n) => done += n,
-                }
-            }
-            if let Err(e) = verify_disk_chunk(desc, dst) {
-                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("CRANDSK2 chunk {i} SHA-256 mismatch: {e}"));
-            }
-            chunk_frames.push((desc.chunk_idx as usize, dst_hpa));
-        }
-        let manifest_bytes = encode_manifest(&hdr.manifest).map_or(0, |v| v.len());
-        Ok(Arc::new(Self::from_loaded_parts(
-            hdr.manifest.name.clone(),
-            guest_ram_bytes,
-            hdr.manifest,
-            manifest_bytes,
-            sparse_vm_id,
-            chunk_frames,
-        )))
-    }
-
     /// Constructs a live RAM snapshot from 2 MiB frames that came from the disk and are verified.
     pub fn from_loaded_parts(
         name: String,
@@ -477,7 +396,7 @@ pub async fn load_or_get_base_snapshot_checked(
     let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
     let slot = format!("base:{image}");
     let old = AtomicBool::new(false);
-    let found = load_checked(&slot, None, expected, None, mem_mib, vcpus, &old).await;
+    let found = load_checked(&slot, expected, None, mem_mib, vcpus, &old).await;
     if found.is_none() && old.load(Ordering::Relaxed) {
         let _ = crate::vm_snapshot_store::delete_slot(&slot);
         add_old_template(image);
@@ -517,7 +436,6 @@ pub fn saved_home_seq(app_key: &str) -> Option<u64> {
 
 pub async fn load_or_get_app_snapshot_checked(
     app_key: &str,
-    program: &str,
     image: SnapshotImage,
     home: Option<u64>,
     mem_mib: usize,
@@ -525,7 +443,7 @@ pub async fn load_or_get_app_snapshot_checked(
 ) -> Option<Arc<LiveVmSnapshot>> {
     let had = has_app_snapshot(app_key);
     let old = AtomicBool::new(false);
-    let found = load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &old).await;
+    let found = load_checked(app_key, image, home, mem_mib, vcpus, &old).await;
     if found.is_none() && had {
         let other = |now| crate::vm_snapshot_store::is_of_other(app_key, now);
         let guest = Expected { image_size: image.size, home_write_seq: 0, mem_mib, vcpus };
@@ -562,7 +480,6 @@ fn in_ram(slot: &str, accept: impl Fn(&SnapshotManifest) -> bool) -> Option<Arc<
 /// Sets `old` when it meets a memory of another image or of other guest tools.
 async fn load_checked(
     slot: &str,
-    program: Option<&str>,
     image: SnapshotImage,
     home: Option<u64>,
     mem_mib: usize,
@@ -580,18 +497,7 @@ async fn load_checked(
     }
     let expected =
         Expected { image_size: image.size, home_write_seq: home.unwrap_or(0), mem_mib, vcpus };
-    let mut snap = match crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await {
-        Some(snap) => snap,
-        None => {
-            // Nobody deletes this file. A program with a home could continue from it again and again.
-            let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
-            // Almost no computer has this file. It comes from a developer.
-            if read_later(|| crate::ext4::OpenFile::open(&path).is_err()).await {
-                return None;
-            }
-            LiveVmSnapshot::from_disk_file(&path, accept).ok()?
-        }
-    };
+    let mut snap = crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await?;
     if let Some(inner) = Arc::get_mut(&mut snap) {
         inner.name = cache_name(slot);
     }
@@ -633,7 +539,7 @@ pub fn tell_unsaved(slot: &str, full: bool) {
 /// The program ended, but nobody could copy its memory. An older copy must not come back.
 pub fn tell_no_copy(slot: &str) {
     let _ = delete_snapshot(&cache_name(slot));
-    let _ = crate::vm_snapshot_store::forget(slot);
+    crate::vm_snapshot_store::delete_slot(slot);
     tell_gone(slot, Loss::NotWritten);
 }
 
@@ -732,7 +638,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     drop(list);
     if was_there && !save::is_saved(snap.store_key()) {
         // The disk can have an older copy. The program must not go back to it.
-        let _ = crate::vm_snapshot_store::forget(snap.store_key());
+        crate::vm_snapshot_store::delete_slot(snap.store_key());
         tell_loss(snap.store_key(), Loss::RamFull);
     }
 }

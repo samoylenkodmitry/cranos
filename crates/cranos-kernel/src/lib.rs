@@ -69,6 +69,7 @@ mod iommu;
 mod iso9660;
 mod kvm;
 mod llm_session;
+mod llm_worker;
 mod lock_screen;
 mod mem;
 mod memory_check;
@@ -1775,6 +1776,104 @@ fn load_discovered_model(
     }
 }
 
+struct ActiveApiStream {
+    conn_idx: usize,
+    req_id: String,
+    req_seq: u64,
+    created: u64,
+    model: String,
+    stream: bool,
+    include_usage: bool,
+    external_tools: bool,
+    stop: Vec<String>,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    raw_text: String,
+    emitted_bytes: usize,
+    tool_calls: Vec<openai::EmittedToolCall>,
+    sent_tc_count: usize,
+}
+
+fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
+    for tc in sess.drain_emitted_tool_calls() {
+        api.tool_calls.push(tc);
+    }
+    let usage = openai::UsageStats {
+        prompt_tokens: api.prompt_tokens,
+        cached_tokens: api.cached_tokens,
+        completion_tokens: sess.metrics.tokens_generated,
+    };
+    if api.stream {
+        let tail = &api.raw_text[api.emitted_bytes..];
+        let (vis_tail, extra_calls) = if api.external_tools {
+            openai::extract_inline_tool_calls(tail, api.req_seq, api.tool_calls.len())
+        } else {
+            (String::from(tail), Vec::new())
+        };
+        if !vis_tail.is_empty() {
+            let ev = openai::format_sse_content_chunk(
+                &api.req_id,
+                api.created,
+                &api.model,
+                &vis_tail,
+            );
+            net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
+        }
+        api.tool_calls.extend(extra_calls);
+        while api.sent_tc_count < api.tool_calls.len() {
+            let ev = openai::format_sse_tool_call_chunk(
+                &api.req_id,
+                api.created,
+                &api.model,
+                api.sent_tc_count,
+                &api.tool_calls[api.sent_tc_count],
+            );
+            net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
+            api.sent_tc_count += 1;
+        }
+        let fr = if !api.tool_calls.is_empty() {
+            "tool_calls"
+        } else if sess.ended_by_length() {
+            "length"
+        } else {
+            "stop"
+        };
+        let done_ev = openai::format_sse_done(
+            &api.req_id,
+            api.created,
+            &api.model,
+            fr,
+            api.include_usage.then_some(usage),
+        );
+        net::push_api_sse_chunk(api.conn_idx, done_ev.as_bytes());
+        net::finish_api_sse(api.conn_idx);
+    } else {
+        let (vis, extra_calls) = if api.external_tools {
+            openai::extract_inline_tool_calls(&api.raw_text, api.req_seq, api.tool_calls.len())
+        } else {
+            (api.raw_text.clone(), Vec::new())
+        };
+        api.tool_calls.extend(extra_calls);
+        let fr = if !api.tool_calls.is_empty() {
+            "tool_calls"
+        } else if sess.ended_by_length() {
+            "length"
+        } else {
+            "stop"
+        };
+        let body = openai::format_completion_json(
+            &api.req_id,
+            api.created,
+            &api.model,
+            vis.trim_end(),
+            &api.tool_calls,
+            fr,
+            usage,
+        );
+        net::finish_api_json(api.conn_idx, &body);
+    }
+}
+
 fn finish_tool_http(conn_idx: usize, outcome: &tools::ToolOutcome) {
     let body = format!(
         "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
@@ -2654,23 +2753,6 @@ fn kernel_main(
     } else {
         String::new()
     };
-    struct ActiveApiStream {
-        conn_idx: usize,
-        req_id: String,
-        req_seq: u64,
-        created: u64,
-        model: String,
-        stream: bool,
-        include_usage: bool,
-        external_tools: bool,
-        stop: Vec<String>,
-        prompt_tokens: usize,
-        cached_tokens: usize,
-        raw_text: String,
-        emitted_bytes: usize,
-        tool_calls: Vec<openai::EmittedToolCall>,
-        sent_tc_count: usize,
-    }
     let mut api_req_seq = 0u64;
     let mut active_api: Option<ActiveApiStream> = None;
     let mut terminal_build: Option<tools::BuildReceipt> = None;
@@ -2993,6 +3075,9 @@ fn kernel_main(
                         && sess.is_busy()
                     {
                         sess.stop();
+                        if let Some(api) = active_api.take() {
+                            finish_active_api(api, sess);
+                        }
                     }
                     if !shared.borrow().models_scanned {
                         let refreshed = ext4::discover_models();
@@ -3150,8 +3235,12 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::UnloadModel { conn_idx } => {
-                    if session.is_some() {
-                        session = None;
+                    if let Some(mut sess) = session.take() {
+                        sess.stop();
+                        if let Some(api) = active_api.take() {
+                            finish_active_api(api, &mut sess);
+                        }
+                        drop(sess);
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
                         net::set_active_model(None);
@@ -4944,7 +5033,9 @@ fn kernel_main(
                         }
                         _ if in_chooser => {}
                         KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
-                            shared.borrow_mut().actions.push(UiAction::StopGeneration);
+                            if !keyed.stop_consumed {
+                                shared.borrow_mut().actions.push(UiAction::StopGeneration);
+                            }
                         }
                         KeyCode::Char('f' | 'F') if ctrl && shared.borrow().desktop.is_focused(desktop::AppId::Files) => {
                             let mut s = shared.borrow_mut();
@@ -5035,7 +5126,7 @@ fn kernel_main(
                             ) {
                                 s.desktop.active_input = desktop::InputTarget::None;
                                 s.notify();
-                            } else {
+                            } else if !keyed.stop_consumed {
                                 s.actions.push(UiAction::StopGeneration);
                             }
                         }
@@ -5236,10 +5327,15 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::StopGeneration => {
+                    input::clear_live_cancel();
                     if let Some(sess) = session.as_mut() {
                         sess.stop();
+                        if let Some(api) = active_api.take() {
+                            finish_active_api(api, sess);
+                        }
                         let mut s = shared.borrow_mut();
                         s.phase = SessionPhase::Idle;
+                        s.llm_waiting_busy_cores = false;
                         s.notify();
                     }
                 }
@@ -5393,6 +5489,9 @@ fn kernel_main(
                         && sess.is_busy()
                     {
                         sess.stop();
+                        if let Some(api) = active_api.take() {
+                            finish_active_api(api, sess);
+                        }
                     }
                     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
                     load_discovered_model(
@@ -5407,8 +5506,12 @@ fn kernel_main(
                     );
                 }
                 UiAction::UnloadModel => {
-                    if session.is_some() {
-                        session = None;
+                    if let Some(mut sess) = session.take() {
+                        sess.stop();
+                        if let Some(api) = active_api.take() {
+                            finish_active_api(api, &mut sess);
+                        }
+                        drop(sess);
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
                         net::set_active_model(None);
@@ -6601,6 +6704,9 @@ fn kernel_main(
 
         // 3. Cooperative bare-metal LLM inference step across physical P-cores
         let mut force_render = input_triggered_render;
+        if let Some(sess) = session.as_mut() {
+            sess.poll_background();
+        }
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
@@ -6608,6 +6714,7 @@ fn kernel_main(
                 sess.stop();
                 let mut s = shared.borrow_mut();
                 s.phase = SessionPhase::Idle;
+                s.llm_waiting_busy_cores = false;
                 s.notify();
                 force_render = true;
             } else if let Some(ref api) = active_api
@@ -6622,6 +6729,7 @@ fn kernel_main(
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
+            sess.set_active_api_conn(active_api.as_ref().map(|a| a.conn_idx));
             vram_arbiter::set_llm_compute_busy(true);
             let mut step = sess.step();
             vram_arbiter::set_llm_compute_busy(false);
@@ -6692,6 +6800,7 @@ fn kernel_main(
             let now = cpu::now_nanos();
             let mut s = shared.borrow_mut();
             s.phase = sess.phase();
+            s.llm_waiting_busy_cores = sess.is_waiting_on_busy_cores();
             s.perf = sess.metrics;
             if let Some(text) = step.piece {
                 kprint!("{}", text);
@@ -6730,93 +6839,9 @@ fn kernel_main(
                         sess.metrics.last_gb_per_sec_x10 % 10,
                         sess.metrics.last_ttft_ms
                     );
-                    if let Some(mut api) = active_api.take() {
-                        for tc in sess.drain_emitted_tool_calls() {
-                            api.tool_calls.push(tc);
-                        }
-                        let usage = openai::UsageStats {
-                            prompt_tokens: api.prompt_tokens,
-                            cached_tokens: api.cached_tokens,
-                            completion_tokens: sess.metrics.tokens_generated,
-                        };
-                        if api.stream {
-                            let tail = &api.raw_text[api.emitted_bytes..];
-                            let (vis_tail, extra_calls) = if api.external_tools {
-                                openai::extract_inline_tool_calls(
-                                    tail,
-                                    api.req_seq,
-                                    api.tool_calls.len(),
-                                )
-                            } else {
-                                (String::from(tail), Vec::new())
-                            };
-                            if !vis_tail.is_empty() {
-                                let ev = openai::format_sse_content_chunk(
-                                    &api.req_id,
-                                    api.created,
-                                    &api.model,
-                                    &vis_tail,
-                                );
-                                net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
-                            }
-                            api.tool_calls.extend(extra_calls);
-                            while api.sent_tc_count < api.tool_calls.len() {
-                                let ev = openai::format_sse_tool_call_chunk(
-                                    &api.req_id,
-                                    api.created,
-                                    &api.model,
-                                    api.sent_tc_count,
-                                    &api.tool_calls[api.sent_tc_count],
-                                );
-                                net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
-                                api.sent_tc_count += 1;
-                            }
-                            let fr = if !api.tool_calls.is_empty() {
-                                "tool_calls"
-                            } else if sess.ended_by_length() {
-                                "length"
-                            } else {
-                                "stop"
-                            };
-                            let done_ev = openai::format_sse_done(
-                                &api.req_id,
-                                api.created,
-                                &api.model,
-                                fr,
-                                api.include_usage.then_some(usage),
-                            );
-                            net::push_api_sse_chunk(api.conn_idx, done_ev.as_bytes());
-                            net::finish_api_sse(api.conn_idx);
-                        } else {
-                            let (vis, extra_calls) = if api.external_tools {
-                                openai::extract_inline_tool_calls(
-                                    &api.raw_text,
-                                    api.req_seq,
-                                    api.tool_calls.len(),
-                                )
-                            } else {
-                                (api.raw_text.clone(), Vec::new())
-                            };
-                            api.tool_calls.extend(extra_calls);
-                            let fr = if !api.tool_calls.is_empty() {
-                                "tool_calls"
-                            } else if sess.ended_by_length() {
-                                "length"
-                            } else {
-                                "stop"
-                            };
-                            let body = openai::format_completion_json(
-                                &api.req_id,
-                                api.created,
-                                &api.model,
-                                vis.trim_end(),
-                                &api.tool_calls,
-                                fr,
-                                usage,
-                            );
-                            net::finish_api_json(api.conn_idx, &body);
-                        }
-                    }
+                }
+                if let Some(api) = active_api.take() {
+                    finish_active_api(api, sess);
                 }
                 s.request_scroll_to_bottom(false);
                 s.thermal_pill = power::format_header_pill();
@@ -7253,7 +7278,10 @@ fn kernel_main(
         trace.report(tsc_hz, tsc_source, pci_buses);
 
         // Hard thermal safety yield only above emergency limits (CPU >= 97 C or GPU >= 91 C).
-        if busy_streaming {
+        let offbsp_llm_inflight = session
+            .as_ref()
+            .is_some_and(LlmSession::has_inflight_cpu_job);
+        if busy_streaming && !offbsp_llm_inflight {
             let cool_ms = power::thermal_cooldown_ms();
             if cool_ms > 0 {
                 let until = cpu::now_nanos() + cool_ms * 1_000_000;
@@ -7271,8 +7299,10 @@ fn kernel_main(
             && !xhci::keeps_awake()
             && !nvme::background::ready_before_idle()
         {
-            memory_check::turn();
-            memory_check::tell(&shared);
+            if !offbsp_llm_inflight {
+                memory_check::turn();
+                memory_check::tell(&shared);
+            }
             smp::idle_wait_tick();
         }
     }

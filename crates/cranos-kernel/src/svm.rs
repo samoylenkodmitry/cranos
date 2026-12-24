@@ -1707,7 +1707,7 @@ pub(crate) unsafe fn run_vmrun_with_state(
     host_xsave: Option<HostXsaveCaps>,
     guest_xcr0: u64,
 ) {
-    unsafe {
+    let run = || unsafe {
         if let Some(caps) = host_xsave {
             if (caps.host_sub1_eax & 1) != 0 {
                 execute_vmrun_regs_xsaveopt(
@@ -1733,7 +1733,8 @@ pub(crate) unsafe fn run_vmrun_with_state(
         } else {
             execute_vmrun_regs(vmcb_pa, host_vmcb_pa, regs, host_xs, guest_xs);
         }
-    }
+    };
+    unsafe { crate::guest_clock::with_rate(vmcb_pa, run) }
 }
 
 /// Reusable physical control structures (`HSAVE`, `VMCB`, host save `VMCB`, `IOPM`, `MSRPM`, `NPT`).
@@ -3283,8 +3284,8 @@ impl VmExecState<'_> {
                                 uart_lcr,
                             };
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
-                            let capture_tsc = unsafe { core::arch::x86_64::_rdtsc() }
-                                .wrapping_add(unsafe { rd_u64(v, VMCB_TSC_OFFSET) });
+                            let capture_tsc =
+                                unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
                             let exit_after = flags
                                 & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
                                 != 0;
@@ -3323,13 +3324,19 @@ impl VmExecState<'_> {
                                 home_write_seq,
                                 ..Default::default()
                             };
+                            // See the capture in svm_smp.rs. This processor does not run the guest again.
+                            let ended = self.sparse_vm_id.filter(|_| {
+                                flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE != 0
+                                    && self.pci_rt.is_none()
+                            });
                             let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
                                 snap_name,
                                 npt,
-                                tsc_hz,
+                                unsafe { crate::guest_clock::guest_hz(v) },
                                 alloc::vec![vcpu_snap],
                                 dev_snap,
                                 Some(platform_snap),
+                                ended,
                             )?;
                             let dt_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0)
                                 as u128)
@@ -3348,23 +3355,15 @@ impl VmExecState<'_> {
                             if home == Some(0) {
                                 return Ok(dt_us);
                             }
-                            crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                            if let Some(ref cfg) = self.snapshot_app_cfg
-                                && (cfg.persist_to_store
-                                    || (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_LIVE_SESSION)
-                                        != 0)
-                            {
-                                if let Err(err) = crate::vm_snapshot_store::save_snapshot(
-                                    &snap,
-                                    &cfg.app_key,
-                                    cfg.image.size,
+                            if let Some(ref cfg) = self.snapshot_app_cfg {
+                                crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
+                                    snap,
+                                    key: cfg.app_key.clone(),
+                                    image_size: cfg.image.size,
                                     home_write_seq,
-                                ) {
-                                    crate::kprintln!(
-                                        "[vm-snapshot-store] persist '{}' skipped: {err}",
-                                        cfg.app_key
-                                    );
-                                }
+                                });
+                            } else {
+                                crate::vm_snapshot_host::insert_snapshot(snap);
                             }
                             Ok(dt_us)
                         })();
@@ -4359,7 +4358,7 @@ async unsafe fn run_guest_sliced_ex(
                 mmio_bus.restore_virtio(&non_venus_devs);
                 restored_pit.restore_state(p.pit_access, p.pit_periodic, p.pit_period, now_tsc);
                 // Keep guest TSC monotonic and continuous across capture -> restore (even after reboot).
-                wr_u64(v, VMCB_TSC_OFFSET, p.capture_tsc.wrapping_sub(now_tsc));
+                crate::guest_clock::resume(v, p.capture_tsc, snap.manifest.tsc_hz, now_tsc);
                 if let Some(npt) = dynamic_npt.as_mut() {
                     crate::vm_snapshot_host::inject_cookie(
                         npt,
@@ -5501,6 +5500,7 @@ pub async fn run_installed_with_handoff(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
+    crate::cpu::final_rate().await;
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
     } else {
@@ -5744,6 +5744,7 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
+    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {
@@ -5890,7 +5891,6 @@ pub async fn run_installed_with_handoff(
                             Some(crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
-                                persist_to_store: true,
                             })
                         } else {
                             None
@@ -6015,7 +6015,6 @@ pub async fn run_installed_with_handoff(
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,
-            persist_to_store: true,
         });
     let res = workspace_job_ex(
         guest_kernel,
@@ -6098,6 +6097,8 @@ fn is_cacheable_boot_asset(path: &str) -> bool {
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
+    // The guest gets the rate of the TSC on its command line and keeps it.
+    crate::cpu::final_rate().await;
     let cacheable = is_cacheable_boot_asset(path);
     if cacheable {
         let guard = BOOT_ASSET_CACHE.lock();
@@ -7954,7 +7955,6 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
     let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
         app_key: format!("base:{image}"),
         image: snapshot_image,
-        persist_to_store: true,
     });
     let _ = workspace_job_ex(
         guest_kernel,
@@ -8202,6 +8202,8 @@ pub async fn restore_linux_snapshot_http(
         Arc::clone(&orig_snap)
     };
 
+    // The clone must change no chunk of the snapshot.
+    let chunks_before = orig_snap.manifest_with_hashes().chunks;
     let restore_gen = orig_snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
     let blk_ro = match blk_ro_path {
@@ -8259,20 +8261,7 @@ pub async fn restore_linux_snapshot_http(
         orig_snap.clones_spawned.fetch_add(1, Ordering::Relaxed);
         orig_snap.record_cow_faults(res.cow_faults);
     }
-    // Verify original immutable snapshot's cookie chunk SHA-256 was untouched by the clone.
-    let cookie_gpa = orig_snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
-    let cookie_chunk = (cookie_gpa >> 21) as usize;
-    let snapshot_intact = orig_snap
-        .manifest
-        .chunks
-        .iter()
-        .zip(orig_snap.chunk_frames.iter())
-        .find(|(desc, _)| desc.chunk_idx as usize == cookie_chunk)
-        .is_none_or(|(desc, &(_, hpa))| {
-            let slice =
-                unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
-            cranos_runtime::vm_snapshot::sha256_chunk(slice) == desc.sha256
-        });
+    let snapshot_intact = orig_snap.manifest_with_hashes().chunks == chunks_before;
 
     let serial_s = res.serial_out.len().saturating_sub(2048);
     let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);

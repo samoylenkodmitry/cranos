@@ -2081,7 +2081,7 @@ impl NetStack {
             let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}}}}\n",
                 nic_name,
                 up,
                 mbps,
@@ -2104,6 +2104,7 @@ impl NetStack {
                 loading,
                 inference_json(self.inference),
                 milestones_json,
+                cpu::clock_json(),
                 crate::nvgpu::is_ready(),
                 crate::nvgpu_llm::is_active(),
                 crate::ahci::disk_count(),
@@ -4426,6 +4427,9 @@ impl NetStack {
                 Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "GET" && path_base == "/desktop/pause" {
+            let body = format!("{{\"longest_us\":{}}}\n", crate::pass_time::take_longest_us());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/snapshots" {
             let body = format!("{}\n", crate::vm_snapshot_host::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5722,6 +5726,7 @@ pub fn poll() {
         }
         crate::interactive::checkpoint();
         kprintln!("[net] Executing remote KVM reboot request...");
+        crate::vm_snapshot_store::save::finish();
         cpu::reboot();
     }
 }

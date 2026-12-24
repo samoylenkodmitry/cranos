@@ -37,6 +37,7 @@ desktop() {
   boot keyboard "${efi[@]}" --capture "$tmp/keyboard"
   boot text_fields "${efi[@]}" --capture "$tmp/text-fields"
   boot installer_readiness "${efi[@]}"
+  boot shared_container_home "${efi[@]}" --ui-only
   boot launch_failure_notice "${efi[@]}"
 }
 

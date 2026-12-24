@@ -2,7 +2,7 @@ use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use cranos_runtime::clock_rate::{self, Clock, Rate, Reading};
+use cranos_runtime::clock_rate::{self, Check, Clock, First, Rate, Reading};
 use cranos_runtime::session_end::Goal;
 
 use crate::kprintln;
@@ -281,11 +281,9 @@ pub const PAT_UC_BITS: u64 = (1 << 3) | (1 << 4); // PWT=1, PCD=1, PAT=0 -> PAT3
 static CLOCK: [ClockLine; 2] = [ClockLine::new(), ClockLine::new()];
 static CORRECTED: AtomicBool = AtomicBool::new(false);
 static RATE: SpinMutex<Measurement> =
-    SpinMutex::new(Measurement { source: "", port: None, start: None, next_ns: 0, result: "waits" });
-/// The first readings can already be good enough after this time.
+    SpinMutex::new(Measurement { source: "", agree: true, port: 0, check: None, next_ns: 0, timer_hz: 0, result: "waits" });
+/// Time between two readings. The first two can already be good enough.
 const RATE_STEP_NS: u64 = 50_000_000;
-/// The measurement ends at this time. A guest waits for its end, so all guests of a boot know one rate.
-const RATE_END_NS: u64 = 2_000_000_000;
 
 struct ClockLine {
     tsc: AtomicU64,
@@ -318,9 +316,14 @@ impl ClockLine {
 struct Measurement {
     /// The origin of the first rate.
     source: &'static str,
-    port: Option<u16>,
-    start: Option<Reading>,
+    /// The first rate comes from the processor, or two measurements agreed on it.
+    agree: bool,
+    port: u16,
+    /// A guest waits for the end of the check, so all guests of a boot know one rate.
+    check: Option<Check>,
     next_ns: u64,
+    /// The last result of the ACPI timer, or zero.
+    timer_hz: u64,
     result: &'static str,
 }
 static HYPERVISOR_LAPIC_DIV16_HZ: AtomicU64 = AtomicU64::new(0);
@@ -334,7 +337,9 @@ pub fn hypervisor_lapic_div16_hz() -> Option<u64> {
     (hz > 0).then_some(hz)
 }
 
-fn calibrate_tsc_pit() -> u64 {
+/// Measures the TSC for 2 ms. Returns `None` when the timer does not end, and zero after a pause at the
+/// start.
+fn calibrate_tsc_pit() -> Option<u64> {
     // Use PIT channel 2 one-shot for ~2 ms (2386 ticks at 1_193_182 Hz = 0.04% resolution).
     const PIT_HZ: u64 = 1_193_182;
     const TICKS: u16 = 2_386; // ~2.000 ms
@@ -346,21 +351,25 @@ fn calibrate_tsc_pit() -> u64 {
         outb(0x42, (TICKS & 0xFF) as u8);
         outb(0x42, (TICKS >> 8) as u8);
         // Raise channel 2 gate to start countdown.
+        let before = _rdtsc();
         outb(0x61, (gate & !0x02) | 0x01);
-
         let start = _rdtsc();
         let mut spins = 0u32;
         while (inb(0x61) & 0x20) == 0 {
             spins = spins.wrapping_add(1);
             if spins > 20_000_000 {
-                return 0;
+                return None;
             }
             core::hint::spin_loop();
         }
         let end = _rdtsc();
         outb(0x61, gate & !0x03);
         let delta = end.saturating_sub(start);
-        ((delta as u128) * (PIT_HZ as u128) / (TICKS as u128)) as u64
+        // The timer ran during a pause here, so the result would be too low.
+        if start.saturating_sub(before) > delta / 20 {
+            return Some(0);
+        }
+        Some(((delta as u128) * (PIT_HZ as u128) / (TICKS as u128)) as u64)
     }
 }
 
@@ -434,19 +443,21 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
         }
     }
     // Fallback: calibrate directly against PIT channel 2 (2 ms one-shot).
+    let mut agree = true;
     if hz < 400_000_000 || hz > 10_000_000_000 {
-        let pit_hz = calibrate_tsc_pit();
-        if pit_hz >= 400_000_000 && pit_hz <= 10_000_000_000 {
-            source = "pit";
-            hz = pit_hz;
-        } else {
-            source = "fallback";
-            hz = 3_500_000_000;
-        }
+        let mut tries = 0;
+        let first = First::find(|| {
+            tries += 1;
+            calibrate_tsc_pit()
+        });
+        source = if first.is_some() { "pit" } else { "fallback" };
+        First { hz, agree } = first.unwrap_or(First { hz: 3_500_000_000, agree: false });
+        kprintln!("[clock] TSC {:.3} MHz from {source}, tries={tries} agree={agree}", hz as f64 / 1e6);
     }
 
     CLOCK[0].set(Clock { tsc: unsafe { _rdtsc() }, ns: 0, hz });
-    RATE.lock().source = source;
+    let mut rate = RATE.lock();
+    (rate.source, rate.agree) = (source, agree);
     (hz, source)
 }
 
@@ -576,8 +587,8 @@ fn read_timer(port: u16) -> Reading {
 /// Starts the measurement of the rate. `port` belongs to the timer of ACPI.
 pub fn begin_rate(port: Option<u16>) {
     let mut rate = RATE.lock();
-    rate.start = port.map(read_timer);
-    rate.port = port;
+    rate.check = port.map(|port| Check::new(tsc_hz(), read_timer(port)));
+    rate.port = port.unwrap_or(0);
     rate.next_ns = now_nanos() + RATE_STEP_NS;
     rate.result = if port.is_some() { "runs" } else { "no ACPI timer" };
 }
@@ -586,17 +597,28 @@ pub fn begin_rate(port: Option<u16>) {
 pub fn poll_rate() {
     let now = now_nanos();
     let mut rate = RATE.lock();
-    let (Some(port), Some(start)) = (rate.port, rate.start) else { return };
-    if now < rate.next_ns {
-        return;
-    }
+    let (port, next_ns) = (rate.port, rate.next_ns);
+    let Some(check) = rate.check.as_mut().filter(|_| now >= next_ns) else { return };
+    let result = check.add(read_timer(port));
     rate.next_ns = now + RATE_STEP_NS;
     let first = tsc_hz();
-    match clock_rate::measure(first, start, read_timer(port), now > RATE_END_NS) {
+    match result {
         Rate::Early => return,
+        Rate::Far(hz) => {
+            rate.timer_hz = hz;
+            kprintln!(
+                "[clock] the ACPI timer gives {:.3} MHz for the TSC, {} gave {:.3} MHz. CranOS measures again",
+                hz as f64 / 1e6,
+                rate.source,
+                first as f64 / 1e6
+            );
+            return;
+        }
         Rate::Found(hz) => {
+            rate.timer_hz = hz;
             CLOCK[1].set(clock().with_rate(unsafe { _rdtsc() }, hz));
             CORRECTED.store(true, Ordering::Release);
+            crate::smp::correct_timers(first, hz);
             rate.result = "corrected";
             kprintln!(
                 "[clock] TSC {:.3} MHz by the ACPI timer after {} ms, {} gave {:.3} MHz, {:+} ppm",
@@ -608,6 +630,7 @@ pub fn poll_rate() {
             );
         }
         Rate::Unusable(hz) => {
+            rate.timer_hz = hz;
             rate.result = "unusable";
             kprintln!(
                 "[clock] the ACPI timer gives {hz} Hz for the TSC. CranOS keeps {first} Hz from {}",
@@ -615,25 +638,36 @@ pub fn poll_rate() {
             );
         }
     }
-    rate.start = None;
+    rate.check = None;
 }
 
 /// Waits until the rate is final. A guest keeps the rate of its start.
 pub async fn final_rate() {
-    while RATE.lock().start.is_some() {
+    while RATE.lock().check.is_some() {
         poll_rate();
         cranos_runtime::checkpoint().await;
     }
 }
 
-/// Both rates for `GET /health`.
+/// The rates for Diagnostics. Returns false when the ACPI timer gave no result that counts.
+pub fn clock_text() -> (bool, alloc::string::String) {
+    let rate = RATE.lock();
+    let first = First { hz: CLOCK[0].get().hz, agree: rate.agree };
+    let runs = rate.check.is_some();
+    let good = runs || CORRECTED.load(Ordering::Acquire) || rate.timer_hz == 0 && rate.agree;
+    (good, clock_rate::text(rate.source, first, rate.timer_hz, tsc_hz(), runs))
+}
+
+/// The rates for `GET /health`.
 pub fn clock_json() -> alloc::string::String {
     let rate = RATE.lock();
     let first = CLOCK[0].get().hz;
     alloc::format!(
-        "{{\"now_ns\":{},\"source\":\"{}\",\"first_hz\":{first},\"hz\":{},\"first_error_ppm\":{},\"state\":\"{}\"}}",
+        "{{\"now_ns\":{},\"source\":\"{}\",\"first_hz\":{first},\"first_agrees\":{},\"timer_hz\":{},\"hz\":{},\"first_error_ppm\":{},\"state\":\"{}\"}}",
         now_nanos(),
         rate.source,
+        rate.agree,
+        rate.timer_hz,
         tsc_hz(),
         clock_rate::difference_ppm(first, tsc_hz()),
         rate.result

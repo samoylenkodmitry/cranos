@@ -1929,10 +1929,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out.push('\n');
                 }
             }
-            let usb_disks = crate::xhci::disk_count();
-            if usb_disks > 0 {
+            if crate::xhci::attached_count() > 0 {
                 out.push_str("USB disks:\n");
-                for ui in 0..usb_disks {
+                for ui in 0..crate::xhci::disk_count() {
                     if let Some(d) = crate::xhci::disk_info(ui) {
                         let gib = d.total_sectors.saturating_mul(d.sector_size as u64)
                             / (1024 * 1024 * 1024);
@@ -3324,7 +3323,7 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
 
 /// Returns the number of the job, or `None` when the image has its template.
 fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(image);
     let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
         .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;

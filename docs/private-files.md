@@ -71,7 +71,7 @@ A CPU of a guest does not wait for a slow disk either. It leaves the request in 
 
 Settings and other small files go to the FAT boot partition in the [background](kernel-updates.md#verification). The look at the disks for the settings and for the launcher runs in the [background](../crates/cranos-kernel/src/read_later.rs) too. The Files window opens a folder and shows a file in the same way. The reader of a file system stays a plain function there. A read without an answer gives an error to the reader. A job gets the data without a wait and runs the reader again. The last run finds all data in the memory. A changed setting shows at once. New programs show when the look ends. Pictures and recordings go to a FAT volume through the same queue. The message "Saved" comes after the last flush. A picture that no disk takes stays in the memory until a restart.
 
-The start of a program reads its image, its kernel, its guest tools and its home in this way too. The load of a saved memory has its own [steps](architecture.md), but the search in its store still waits. Captures, a system update and the programs that open a file of the Files window also use a synchronous path. This path blocks the desktop for up to 5 s when a command gets no answer. Such a request fails at once while a recovery runs. A read of a guest image is different. The desktop core repeats it until the recovery ends, for up to 5 s. No one changes the image, so the read can run again. An image from the storage service has no such repeat.
+The start of a program reads its image, its kernel, its guest tools and its home in this way too. The load of a saved memory has its own [steps](#the-memory-of-stored-programs), but the search in its store still waits. Captures, a system update and the programs that open a file of the Files window also use a synchronous path. This path blocks the desktop for up to 5 s when a command gets no answer. Such a request fails at once while a recovery runs. A read of a guest image is different. The desktop core repeats it until the recovery ends, for up to 5 s. No one changes the image, so the read can run again. An image from the storage service has no such repeat.
 
 The [home test](../scripts/test_home_faults_boot.py) resets the controller below a Linux guest with a saved home. In the first case the home has its own disk. The guest wrote data to it without a flush. The guest gets an error from its `fsync`. In the second case one disk holds the EFI system partition, the guest image and the folder of the home. The fault comes between a write and its flush. The guest gets an error here too. It still starts a program and reads its image during the recovery. A new guest then reads each confirmed file and saves a new one. This test needs nested AMD SVM and Arch Linux packages. CI does not run it.
 
@@ -87,6 +87,16 @@ python3 scripts/test_nvme_namespace_boot.py --efi dist/cranos.efi --app dist/pri
 ```
 
 The last test needs QEMU 11. An older version cannot remove a namespace. The test then ends with exit code 77 and CI reports SKIP.
+
+## The memory of stored programs
+
+The saved memory of programs can have some GiB. A [second queue](../crates/cranos-kernel/src/nvme/bulk.rs) of the controller reads it. The driver sends up to 16 requests of 512 KiB at one time. A start that a person waits for can use all of them. The other loads use four. While a guest or a file uses the drive, the other loads use one, so they never stop. The first queue stays free for these users. A controller with one queue gets one request after the other in the first queue. The log says so.
+
+The driver owns a buffer for each request. It can be used again when the drive has answered or the reset has ended, and when no core reads the data. A load that ends early leaves its requests to the driver. Each command has a number of its own, also after a cancel. A command without an answer after 5 s ends all requests of this queue with an error, and the recovery begins. The recovery makes both queues again.
+
+The [reader](../crates/cranos-kernel/src/chunk_reader.rs) sends the requests on the desktop core. A processor without other work copies the data and compares the SHA-256 of each block of 2 MiB. It does this in [pieces](../crates/cranos-kernel/src/spare_work.rs) of less than 1 ms. A computer without a free processor does the pieces on the desktop core. The memory goes to a program only after all sums are right.
+
+The [driver test](../crates/cranos-runtime/tests/nvme_driver.rs) has a drive that answers in any order, loses commands, leaves the bus and stops during a load. The [store test](../crates/cranos-runtime/tests/vm_snapshot_store.rs) ends a load while a processor still works on its data. The [boot test](../scripts/test_stored_memory_boot.py) loads 518 MiB from a disk with 10 ms for each read. The log line `prefetched` names the time and the number of requests.
 
 ## Select a file for another process
 

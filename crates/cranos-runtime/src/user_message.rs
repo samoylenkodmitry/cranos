@@ -30,7 +30,9 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let lower = stripped.to_ascii_lowercase();
     let exit_code = parse_exit_status(&lower);
 
-    let msg = if lower.contains("restarts or shuts down") {
+    let msg = if stripped.starts_with(MEMORY_NEED) {
+        format!("{name} cannot start: {stripped}. Close another program.")
+    } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
@@ -121,6 +123,19 @@ pub fn stick_not_opened(raw_reason: &str) -> &'static str {
         "The file service of the stick did not start. Open the stick again."
     }
 }
+
+/// The reason when CranOS starts nothing, because the program would have too little memory later. It has
+/// both sizes. [`app_launch_failure`] keeps this text for the person.
+pub fn not_enough_memory(need: u64, free: u64) -> String {
+    let size = |mib: u64, round: u64| match mib {
+        0..1024 => format!("{mib} MB"),
+        _ => format!("{}.{} GB", (mib + round) * 10 / 1024 / 10, (mib + round) * 10 / 1024 % 10),
+    };
+    // The larger number never looks like the smaller one.
+    format!("{MEMORY_NEED}{} of memory and {} is free", size(need.div_ceil(1 << 20), 102), size(free >> 20, 0))
+}
+
+const MEMORY_NEED: &str = "it needs ";
 
 /// The message for a click that starts nothing. `reason` is a plain sentence of the desktop.
 pub fn did_not_start(app_label: &str, reason: &str) -> String {

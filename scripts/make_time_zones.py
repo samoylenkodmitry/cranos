@@ -6,15 +6,24 @@
 One line holds a rule in the form of the POSIX variable TZ and the zones that follow it. The
 last line of each zone file has this rule. It holds for the present and the future.
 
-A line that starts with "until" names a zone that keeps another time before its rule starts.
+A line that starts with "until" names a zone that had another rule before a moment.
 A line that starts with "link" holds a zone and its old names.
 """
 from pathlib import Path
 import struct
 
 ZONES = Path("/usr/share/zoneinfo")
-# Cuba keeps its summer time in the winter of 2026. Remove the line after its last moment.
-UNTIL = [(1805000400, "CDT4", "America/Havana")]
+# Cuba keeps its summer time in the winter of 2026. Parts of Canada ended the change of the clock
+# in March 2026, and Morocco took another time in September 2026.
+UNTIL = [
+    (1772956800, "CST6CDT,M3.2.0,M11.1.0", "America/Winnipeg"),
+    (1772960400, "MST7MDT,M3.2.0,M11.1.0", "America/Edmonton"),
+    (1772960400, "MST7MDT,M3.2.0,M11.1.0", "America/Inuvik"),
+    (1772964000, "PST8PDT,M3.2.0,M11.1.0", "America/Vancouver"),
+    (1789866000, "<+01>-1", "Africa/Casablanca"),
+    (1789866000, "<+01>-1", "Africa/El_Aaiun"),
+    (1805000400, "CDT4", "America/Havana"),
+]
 
 
 def rule(name):

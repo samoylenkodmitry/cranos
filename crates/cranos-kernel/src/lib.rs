@@ -2757,6 +2757,7 @@ fn kernel_main(
             | disk_look::poll(&shared)
             | model_look::poll(&shared)
             | triage_busy
+            | memory_check::poll()
             | tools_look::poll(&shared)
             | app_installer::poll(&shared);
         if let Some(report) = triage_for_llm {

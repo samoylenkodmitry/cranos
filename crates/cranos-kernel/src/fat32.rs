@@ -593,7 +593,6 @@ impl Fat32Volume {
         let Some(last) = last.filter(|last| last * 32 >= self.cluster_bytes) else {
             return Ok(None);
         };
-        data[(last + 1) * 32..].fill(0);
         let data = &mut data[end..(last + 1) * 32];
         for entry in data.chunks_mut(32).filter(|entry| entry[0] == 0) {
             entry[0] = DELETED;
@@ -605,7 +604,8 @@ impl Fat32Volume {
         }
         let visible = self.list_dir_cluster(folder)?;
         let mut shorts = self.existing_short_names(folder)?;
-        let mut clusters: Vec<_> = visible.iter().map(|file| file.first_cluster).collect();
+        // An empty file has no cluster.
+        let mut clusters: Vec<_> = visible.iter().map(|file| file.first_cluster).filter(|at| *at != 0).collect();
         let mut copies = Vec::new();
         for (i, file) in files.iter().enumerate() {
             if !self.has_whole_chain(file) || clusters.contains(&file.first_cluster) {

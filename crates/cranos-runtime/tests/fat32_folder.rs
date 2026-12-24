@@ -459,7 +459,7 @@ fn a_save_shows_the_hidden_files_of_an_older_version() {
         // The change of a visible file and a new folder also find them.
         drop(guard);
         let (guard, _) = old_folder(cluster_sectors, &[90, 91]);
-        save(&path(0), b"new").unwrap();
+        save(&path(0), b"").unwrap();
         check_files([90, 91]);
         check_all();
         drop(guard);
@@ -516,6 +516,37 @@ fn unknown_bytes_after_the_end_of_a_folder_stay() {
             check_files(0..visible);
         }
     }
+}
+
+#[test]
+fn hidden_folders_and_empty_files_come_back() {
+    let (_guard, visible) = old_folder(8, &[90, 91]);
+    let empty = |i| format!("/esp/EFI/an empty file with a long name, {i}.txt");
+    // Save an empty file and a folder twice after the end mark.
+    let mut data = folder_bytes("EFI");
+    let mut at = (128 + 10) * 32;
+    for i in 0..3 {
+        for path in [empty(i), empty(3), String::from("/esp/EFI/one folder with a long name")] {
+            fat32::ensure_dir("/esp/OLD").unwrap();
+            let path = path.replace("EFI", "OLD");
+            if path.ends_with("txt") { save(&path, b"").unwrap() } else { fat32::ensure_dir(&path).unwrap() }
+            let mut other = folder_bytes("OLD");
+            let len = other[64..].chunks(32).position(|entry| entry[0] == 0).unwrap() * 32;
+            data[at..at + len].copy_from_slice(&other[64..64 + len]);
+            at += len;
+            other[64..].fill(0);
+            write_folder("OLD", &other);
+        }
+    }
+    write_folder("EFI", &data);
+    save("/esp/EFI/one folder with a long name.txt", b"new").unwrap();
+    check_files((0..visible).chain([90, 91]));
+    for i in 0..4 {
+        assert_eq!(read(&empty(i)), Some(Vec::new()));
+    }
+    save("/esp/EFI/one folder with a long name/file.txt", b"new").unwrap();
+    assert_eq!(fat32::list_dir("/esp/EFI").unwrap().len(), visible + 2 + 4 + 2);
+    check_filesystem();
 }
 
 #[test]

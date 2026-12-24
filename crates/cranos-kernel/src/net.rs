@@ -3191,11 +3191,10 @@ impl NetStack {
             });
         } else if method == "GET" && path_base == "/vr/games" {
             let rescan = query_param(path, "rescan").as_deref() == Some("1");
-            let games = if rescan {
-                crate::vr_games::scan()
-            } else {
-                crate::vr_games::list()
-            };
+            if rescan {
+                crate::vr_games::show(crate::vr_games::find());
+            }
+            let games = crate::vr_games::list();
             let arr: Vec<serde_json::Value> = games
                 .iter()
                 .map(|g| {

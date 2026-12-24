@@ -23,6 +23,10 @@ if str(HERE) not in sys.path:
 
 import build as linux_build
 
+# The builder runs and copies these files. test_arch_pkg.py finds a missing one.
+SCRIPTS = ("arch_pkg.py", "aur.py", "image_packages.py", "program_icon.py", "build.py", "fonts.conf", "bus.conf",
+           "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh")
+
 
 def pacman_keyring(img, keyrings=Path("/usr/share/pacman/keyrings"), name="archlinux"):
     """Add a public GnuPG home for pacman, built from an installed keyring package.
@@ -214,11 +218,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         lib64_link = tree / "usr/lib64"
         if not lib64_link.exists() and not lib64_link.is_symlink():
             lib64_link.symlink_to("lib")
-        for script in ("arch_pkg.py", "aur.py", "image_packages.py", "program_icon.py", "build.py", "fonts.conf",
-                       "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
-            src = HERE / script
-            if src.is_file():
-                img.put(src, script)
+        for script in SCRIPTS:
+            img.put(HERE / script, script)
         img.put(HERE / "pkgbuilder.sh", "apps/pkgbuilder.sh")
         # The kernel looks for this file before it sends an image name and a program name.
         img.write("cran-install-names-v1", "1\n")

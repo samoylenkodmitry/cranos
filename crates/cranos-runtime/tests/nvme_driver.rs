@@ -143,6 +143,9 @@ mod read_later {
     pub fn read<'a>(_: usize, _: u64, _: impl FnOnce() -> &'a mut [u8]) -> Option<Result<(), &'static str>> {
         None
     }
+    pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
+        reader()
+    }
 }
 mod storage_bridge {
     pub async fn ensure_service_ready() -> Result<(), String> {
@@ -223,6 +226,14 @@ fn buffer(cmd: &NvmeCmd) -> &'static [u8] {
     unsafe { std::slice::from_raw_parts(cmd.prp1 as *const u8, (cmd.cdw12 as usize + 1) * 512) }
 }
 
+fn admin_buffer(cmd: &NvmeCmd) -> &'static [u8] {
+    if cmd.cdw0 & 0xFF != 2 {
+        return &[];
+    }
+    let len = (((cmd.cdw10 >> 16) as usize) + 1) * 4;
+    unsafe { std::slice::from_raw_parts(cmd.prp1 as *const u8, len) }
+}
+
 struct Device {
     now: u64,
     look: u64,
@@ -247,6 +258,12 @@ struct Device {
     held: Option<Held>,
     /// A slow device finishes the held command at this time.
     held_until: u64,
+    /// The next admin command with this opcode never finishes until `held_admin_until`.
+    hold_admin: Option<u32>,
+    held_admin: Option<Held>,
+    held_admin_until: u64,
+    smart_log: [u8; 512],
+    error_log: [u8; 1024],
     abort_works: bool,
     stops: bool,
     commands: Vec<u32>,
@@ -276,6 +293,7 @@ impl Device {
         self.present = false;
         self.enabled = false;
         self.held = None;
+        self.held_admin = None;
         self.cache.clear();
         self.tick();
     }
@@ -302,13 +320,23 @@ impl Device {
         if let Some(held) = &self.held {
             assert!(buffer(&held.cmd) == held.memory, "the driver reuses memory of a lost command");
         }
+        if let Some(held) = &self.held_admin {
+            assert!(
+                admin_buffer(&held.cmd) == held.memory,
+                "the driver reuses memory of a lost admin command"
+            );
+        }
         if self.now >= self.held_until {
             self.finish_held(0);
+        }
+        if self.now >= self.held_admin_until {
+            self.finish_held_admin(0);
         }
         let enable = self.bar[5] & 1 != 0;
         if self.enabled && !enable && self.stops {
             // The controller finishes its transfers before it reports the stop.
             self.finish_held(0);
+            self.finish_held_admin(0);
             self.enabled = false;
             self.bar[7] = 0;
             self.cache.clear();
@@ -331,6 +359,10 @@ impl Device {
                     return;
                 }
                 assert!(queue == 0 || self.held.is_none(), "a second command during a lost one");
+                assert!(
+                    queue != 0 || self.held_admin.is_none(),
+                    "a second admin command during a lost one"
+                );
                 let at = self.rings[queue].0 as *const NvmeCmd;
                 let cmd = unsafe { at.add(self.head[queue]).read_volatile() };
                 self.head[queue] = (self.head[queue] + 1) % Q_DEPTH;
@@ -342,29 +374,12 @@ impl Device {
     fn run(&mut self, queue: usize, cmd: NvmeCmd) {
         let opcode = cmd.cdw0 & 0xFF;
         if queue == 0 {
-            let status = match opcode {
-                1 => {
-                    self.rings[1].0 = cmd.prp1;
-                    0
-                }
-                5 => {
-                    self.rings[1].1 = cmd.prp1;
-                    0
-                }
-                6 => {
-                    let page = self.identify(cmd.cdw10 == 1);
-                    unsafe { (cmd.prp1 as *mut [u8; 4096]).write(page) };
-                    0
-                }
-                8 => {
-                    let lost = self.held.as_ref().map(|held| held.cmd.cdw0 >> 16);
-                    if self.abort_works && lost == Some(cmd.cdw10 >> 16) {
-                        self.finish_held(7);
-                    }
-                    0
-                }
-                _ => 0,
-            };
+            if self.hold_admin == Some(opcode) {
+                self.hold_admin = None;
+                self.held_admin = Some(Held { queue: 0, cmd, memory: admin_buffer(&cmd).to_vec() });
+                return;
+            }
+            let status = self.admin_transfer(&cmd);
             self.complete(0, cmd, status);
             return;
         }
@@ -403,6 +418,46 @@ impl Device {
         }
     }
 
+    fn admin_transfer(&mut self, cmd: &NvmeCmd) -> u32 {
+        match cmd.cdw0 & 0xFF {
+            1 => {
+                self.rings[1].0 = cmd.prp1;
+                0
+            }
+            2 => {
+                let lid = (cmd.cdw10 & 0xFF) as u8;
+                let len = (((cmd.cdw10 >> 16) as usize) + 1) * 4;
+                let src: &[u8] = match lid {
+                    0x02 => &self.smart_log,
+                    0x01 => &self.error_log,
+                    _ => return 2,
+                };
+                if len > src.len() {
+                    return 2;
+                }
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), cmd.prp1 as *mut u8, len) };
+                0
+            }
+            5 => {
+                self.rings[1].1 = cmd.prp1;
+                0
+            }
+            6 => {
+                let page = self.identify(cmd.cdw10 == 1);
+                unsafe { (cmd.prp1 as *mut [u8; 4096]).write(page) };
+                0
+            }
+            8 => {
+                let lost = self.held.as_ref().map(|held| held.cmd.cdw0 >> 16);
+                if self.abort_works && lost == Some(cmd.cdw10 >> 16) {
+                    self.finish_held(7);
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
     /// The device still transfers the data of the lost command, then it completes it.
     fn finish_held(&mut self, status: u32) {
         if let Some(held) = self.held.take() {
@@ -410,6 +465,13 @@ impl Device {
                 self.transfer(&held.cmd);
             }
             self.complete(held.queue, held.cmd, status);
+        }
+    }
+
+    fn finish_held_admin(&mut self, status: u32) {
+        if let Some(held) = self.held_admin.take() {
+            let final_status = if status == 0 { self.admin_transfer(&held.cmd) } else { status };
+            self.complete(held.queue, held.cmd, final_status);
         }
     }
 
@@ -472,6 +534,11 @@ fn boot() -> Machine {
             hold: None,
             held: None,
             held_until: u64::MAX,
+            hold_admin: None,
+            held_admin: None,
+            held_admin_until: u64::MAX,
+            smart_log: [0; 512],
+            error_log: [0; 1024],
             abort_works: false,
             stops: true,
             commands: Vec::new(),
@@ -1339,4 +1406,306 @@ fn the_page_list_covers_the_last_page_within_the_transfer_limit() {
     assert_eq!(list, [bounce + 4096, bounce + 8192, 0]);
     assert!(ctrl.transfer_command(1, 4096, 0, 33, false).is_err());
     assert!(ctrl.transfer_command(1, 4096, 0, 0, false).is_err());
+}
+
+/// Polls one cooperative admin Get Log Page command to completion. Every desktop poll must be short.
+fn run_admin_log(lid: u8, len: usize) -> (Result<Vec<u8>, &'static str>, u64) {
+    let start = device().now;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut req = pin!(background::admin_log(0, lid, len));
+    loop {
+        let before = device().now;
+        let done = req.as_mut().poll(&mut cx);
+        assert!(device().now - before <= 2 * MS, "an admin log poll blocks the desktop");
+        if let Poll::Ready(result) = done {
+            return (result, (device().now - start) / MS);
+        }
+        background::poll();
+        device().now += MS;
+        device().tick();
+    }
+}
+
+fn fill_sample_logs() {
+    let d = device();
+    d.smart_log = [0; 512];
+    let temp_k = (273u16 + 42).to_le_bytes();
+    d.smart_log[1..3].copy_from_slice(&temp_k);
+    d.smart_log[3] = 100; // spare
+    d.smart_log[4] = 10; // threshold
+    d.smart_log[5] = 3; // wear
+    d.error_log = [0; 1024];
+    d.error_log[0..8].copy_from_slice(&1u64.to_le_bytes()); // error count
+    d.error_log[16..24].copy_from_slice(&0x1234u64.to_le_bytes()); // failing LBA
+}
+
+#[test]
+fn admin_log_reads_smart_and_error_log_without_blocking() {
+    let _machine = boot();
+    fill_sample_logs();
+    let expected_smart = device().smart_log.to_vec();
+    let expected_err = device().error_log.to_vec();
+    let start = device().now;
+    (device().hold_admin, device().held_admin_until) = (Some(2), start + 600 * MS);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut smart_fut = pin!(background::admin_log(0, 0x02, 512));
+    assert!(smart_fut.as_mut().poll(&mut cx).is_pending());
+    assert!(device().now - start <= 2 * MS);
+    // Normal disk I/O completes immediately while the slow admin log is in flight.
+    assert_eq!(read_page(2), Ok(3));
+    assert_eq!(save_page(4, 0x6A), Ok(()));
+    assert_eq!(read_page(4), Ok(0x6A));
+    assert!(device().now - start < 100 * MS);
+    let smart = loop {
+        let before = device().now;
+        if let Poll::Ready(res) = smart_fut.as_mut().poll(&mut cx) {
+            break res;
+        }
+        assert!(device().now - before <= 2 * MS);
+        background::poll();
+        device().now += MS;
+        device().tick();
+    };
+    assert_eq!(smart, Ok(expected_smart));
+    assert!(((device().now - start) / MS) >= 595);
+    assert_eq!(run_admin_log(0x01, 1024).0, Ok(expected_err));
+    assert_eq!(device().resets, 0);
+}
+
+#[test]
+fn a_lost_admin_command_times_out_keeps_dma_safe_and_heals_late() {
+    let _machine = boot();
+    fill_sample_logs();
+    let expected_smart = device().smart_log.to_vec();
+    let start = device().now;
+    (device().hold_admin, device().held_admin_until) = (Some(2), start + 5_000 * MS);
+    let (res, waited) = run_admin_log(0x02, 512);
+    assert_eq!(res, Err("NVMe command timeout"));
+    assert!((2_000..2_100).contains(&waited), "{waited} ms");
+    assert_eq!(device().resets, 0);
+    // I/O keeps working while the admin queue has an abandoned command.
+    works_again();
+    // Another admin log fails immediately without reusing admin DMA memory.
+    let (res2, waited2) = run_admin_log(0x01, 1024);
+    assert_eq!(res2, Err("the NVMe controller accepts no admin command"));
+    assert!(waited2 < 5, "{waited2} ms");
+    // Once the late admin completion arrives, the admin queue heals without a reset.
+    device().now = start + 5_050 * MS;
+    device().tick();
+    assert_eq!(run_admin_log(0x02, 512).0, Ok(expected_smart));
+    assert_eq!(device().resets, 0);
+}
+
+#[test]
+fn a_cancelled_admin_log_keeps_its_buffer_until_completion() {
+    let _machine = boot();
+    fill_sample_logs();
+    let expected_err = device().error_log.to_vec();
+    device().hold_admin = Some(2);
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut req = pin!(background::admin_log(0, 0x02, 512));
+        assert!(req.as_mut().poll(&mut cx).is_pending());
+    }
+    // A second admin log waits for the dropped command instead of reusing its buffer.
+    let mut next = pin!(background::admin_log(0, 0x01, 1024));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    background::poll();
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    device().finish_held_admin(0);
+    assert!(background::poll());
+    let done = loop {
+        if let Poll::Ready(res) = next.as_mut().poll(&mut cx) {
+            break res;
+        }
+        background::poll();
+        device().now += MS;
+        device().tick();
+    };
+    assert_eq!(done, Ok(expected_err));
+    assert!(device().events.is_empty());
+}
+
+#[test]
+fn an_admin_log_defers_while_an_io_command_is_slow() {
+    // Subcase A: I/O takes 1.5 s (slow but healthy) — admin_log defers until I/O finishes, then succeeds.
+    {
+        let _machine = boot();
+        fill_sample_logs();
+        let expected_smart = device().smart_log.to_vec();
+        let start = device().now;
+        (device().hold, device().held_until) = (Some(2), start + 1_500 * MS);
+        let disk = OpenDisk::new(0).unwrap();
+        let mut buf = [0u8; 4096];
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut io_req = pin!(background::transfer(&disk, 0, &mut buf, false));
+        assert!(io_req.as_mut().poll(&mut cx).is_pending());
+        // Advance past SLOW_IO_LIMIT (500 ms) and try to start an admin log.
+        device().now = start + 600 * MS;
+        device().tick();
+        device().hold_admin = Some(2);
+        let mut admin_req = pin!(background::admin_log(0, 0x02, 512));
+        assert!(admin_req.as_mut().poll(&mut cx).is_pending());
+        device().tick();
+        assert!(device().held_admin.is_none(), "admin command started while I/O was slow");
+        device().hold_admin = None;
+        // Once the slow I/O finishes at +1500 ms, admin_log submits and completes cleanly.
+        let mut io_done = None;
+        let mut admin_done = None;
+        while io_done.is_none() || admin_done.is_none() {
+            background::poll();
+            if io_done.is_none()
+                && let Poll::Ready(res) = io_req.as_mut().poll(&mut cx)
+            {
+                io_done = Some(res);
+            }
+            if admin_done.is_none()
+                && let Poll::Ready(res) = admin_req.as_mut().poll(&mut cx)
+            {
+                admin_done = Some(res);
+            }
+            device().now += MS;
+            device().tick();
+        }
+        assert_eq!(io_done, Some(Ok(())));
+        assert_eq!(admin_done, Some(Ok(expected_smart)));
+    }
+    // Subcase B: I/O is lost (times out at +5000 ms) — deferred admin_log never starts or delays recovery.
+    {
+        let _machine = boot();
+        fill_sample_logs();
+        let start = device().now;
+        device().hold = Some(2);
+        let disk = OpenDisk::new(0).unwrap();
+        let mut buf = [0u8; 4096];
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut io_req = pin!(background::transfer(&disk, 0, &mut buf, false));
+        assert!(io_req.as_mut().poll(&mut cx).is_pending());
+        device().now = start + 600 * MS;
+        device().tick();
+        device().hold_admin = Some(2);
+        let mut admin_req = pin!(background::admin_log(0, 0x02, 512));
+        assert!(admin_req.as_mut().poll(&mut cx).is_pending());
+        device().tick();
+        assert!(device().held_admin.is_none(), "admin command started while I/O was slow");
+        let mut io_done = None;
+        let mut admin_done = None;
+        while io_done.is_none() || admin_done.is_none() {
+            background::poll();
+            if io_done.is_none()
+                && let Poll::Ready(res) = io_req.as_mut().poll(&mut cx)
+            {
+                io_done = Some(res);
+            }
+            if admin_done.is_none()
+                && let Poll::Ready(res) = admin_req.as_mut().poll(&mut cx)
+            {
+                admin_done = Some(res);
+            }
+            device().now += MS;
+            device().tick();
+        }
+        assert_eq!(io_done, Some(Err("NVMe command timeout")));
+        assert_eq!(admin_done, Some(Err("the NVMe controller accepts no admin command")));
+        assert!(device().held_admin.is_none());
+        assert_eq!(device().hold_admin, Some(2));
+        device().hold_admin = None;
+        wait_until(Health::Ready, 26_000);
+        assert!(matches!(device().events[0], Event::AbortSent(_)));
+        assert_eq!(device().events[1..], [Event::ResetStarted, Event::ResetDone]);
+        works_again();
+    }
+}
+
+#[test]
+fn a_lost_admin_command_during_io_fault_lets_recovery_reset() {
+    let _machine = boot();
+    fill_sample_logs();
+    let expected_smart = device().smart_log.to_vec();
+    let start = device().now;
+    // Start both a lost I/O read and a lost admin log while I/O has just started (< SLOW_IO_LIMIT).
+    device().hold = Some(2);
+    device().hold_admin = Some(2);
+    let disk = OpenDisk::new(0).unwrap();
+    let mut buf = [0u8; 4096];
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut io_req = pin!(background::transfer(&disk, 0, &mut buf, false));
+    assert!(io_req.as_mut().poll(&mut cx).is_pending());
+    let mut admin_req = pin!(background::admin_log(0, 0x02, 512));
+    assert!(admin_req.as_mut().poll(&mut cx).is_pending());
+    device().tick();
+    assert!(device().held.is_some() && device().held_admin.is_some());
+    let mut io_done = None;
+    let mut admin_done = None;
+    while io_done.is_none() || admin_done.is_none() {
+        background::poll();
+        if io_done.is_none()
+            && let Poll::Ready(res) = io_req.as_mut().poll(&mut cx)
+        {
+            io_done = Some(res);
+        }
+        if admin_done.is_none()
+            && let Poll::Ready(res) = admin_req.as_mut().poll(&mut cx)
+        {
+            admin_done = Some(res);
+        }
+        device().now += MS;
+        device().tick();
+    }
+    assert_eq!(admin_done, Some(Err("NVMe command timeout")));
+    assert_eq!(io_done, Some(Err("NVMe command timeout")));
+    assert!((device().now - start) / MS < 5_100);
+    // Because admin_q is already abandoned, abort() returns false and recovery resets the controller.
+    wait_until(Health::Ready, 26_000);
+    assert_eq!(device().events, [Event::ResetStarted, Event::ResetDone]);
+    assert_eq!(run_admin_log(0x02, 512).0, Ok(expected_smart));
+    works_again();
+}
+
+#[test]
+fn a_stopped_controller_ends_admin_log_early() {
+    // Case 1: controller reports fatal status while an admin log is submitted.
+    {
+        let _machine = boot();
+        fill_sample_logs();
+        let expected_smart = device().smart_log.to_vec();
+        device().config[1] &= !4;
+        let (res, waited) = run_admin_log(0x02, 512);
+        assert_eq!(res, Err("the NVMe controller stopped"));
+        assert!(waited < 30, "{waited} ms");
+        wait_until(Health::Ready, 200);
+        assert_eq!(device().events, [Event::ResetStarted, Event::ResetDone]);
+        assert_eq!(run_admin_log(0x02, 512).0, Ok(expected_smart));
+        works_again();
+    }
+    // Case 2: disk is unplugged while an admin log is in flight.
+    {
+        let _machine = boot();
+        fill_sample_logs();
+        let expected_smart = device().smart_log.to_vec();
+        device().hold_admin = Some(2);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut req = pin!(background::admin_log(0, 0x02, 512));
+        assert!(req.as_mut().poll(&mut cx).is_pending());
+        device().tick();
+        assert!(device().held_admin.is_some());
+        device().unplug();
+        let start = device().now;
+        let res = loop {
+            if let Poll::Ready(res) = req.as_mut().poll(&mut cx) {
+                break res;
+            }
+            background::poll();
+            device().now += MS;
+            device().tick();
+        };
+        assert_eq!(res, Err("the NVMe controller stopped"));
+        assert!(device().now - start < 30 * MS, "{} ms", (device().now - start) / MS);
+        wait_until(Health::Removed, 200);
+        device().plug();
+        wait_until(Health::Ready, 2_000);
+        assert_eq!(device().events, [Event::Removed, Event::Returned, Event::ResetDone]);
+        assert_eq!(run_admin_log(0x02, 512).0, Ok(expected_smart));
+        works_again();
+    }
 }

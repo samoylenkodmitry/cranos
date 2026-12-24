@@ -503,6 +503,53 @@ fn a_slow_drive_does_not_stop_the_desktop() {
     assert!(drive(|d| d.now) - start > 4 * 2_000 * MS);
 }
 
+/// A picture is large. The desktop writes it to new folders and goes on.
+#[test]
+fn a_picture_does_not_stop_the_desktop() {
+    const PATH: &str = "/esp/Pictures/Screenshots/picture 1.png";
+    let _guard = format(8);
+    drive(|d| d.flush_ns = 2_000 * MS);
+    let picture = contents(3, 5 << 20);
+    let number = fat32::save_new(PATH, picture.clone().into(), 0).unwrap();
+    // The next change of a setting waits behind it.
+    fat32::save("/esp/SOUND.CFG", b"after").unwrap();
+    let longest = work_until(|| fat32::result(number).is_some());
+    assert_eq!((longest, fat32::result(number)), (0, Some(Ok(()))));
+    assert_eq!(work_until(|| !fat32::is_saving()), 0);
+    assert!(fat32::read_complete(PATH, 8 << 20).unwrap() == picture);
+    assert_eq!(read("/esp/SOUND.CFG").unwrap(), b"after");
+    check_filesystem();
+    // An older file with this name stays.
+    let number = fat32::save_new(PATH, contents(4, 100).into(), 0).unwrap();
+    work_until(|| !fat32::is_saving());
+    assert_eq!(fat32::result(number), Some(Err(fat32::EXISTS)));
+    assert!(fat32::read_complete(PATH, 8 << 20).unwrap() == picture);
+    // The volume keeps its free space for the settings and the kernel. The caller tells the person.
+    let number = fat32::save_new("/esp/Pictures/2.png", picture.into(), 256 << 20).unwrap();
+    work_until(|| !fat32::is_saving());
+    assert!(fat32::result(number).unwrap().is_err() && read("/esp/Pictures/2.png").is_none());
+    assert_eq!(fat32::take_failure(), None);
+    check_filesystem();
+}
+
+#[test]
+fn a_power_loss_leaves_a_whole_picture_or_none() {
+    let _guard = format(8);
+    let (path, picture) = ("/esp/Pictures/1.png", contents(4, 9000));
+    cut_everywhere(
+        "a picture in a new folder",
+        || {
+            let number = fat32::save_new(path, picture.clone().into(), 0)?;
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(number).unwrap()
+        },
+        |done| match read(path) {
+            Some(data) => assert!(data == picture),
+            None => assert!(!done),
+        },
+    );
+}
+
 /// A record names an image. After a power loss the image of each record is there.
 #[test]
 fn a_power_loss_keeps_the_order_of_the_files() {

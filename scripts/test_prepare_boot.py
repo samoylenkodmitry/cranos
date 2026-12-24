@@ -117,6 +117,9 @@ class Session:
         return surface
 
     def end(self, surface, how):
+        # The desktop closes only the window in front.
+        self.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
+        wait_for("window in front", lambda: self.d.get("/vm/window")["surface_id"] == surface, 10)
         self.d.post("/desktop", dict(action=how, app="guest", surface_id=surface))
         if how == "quit":
             wait_for("question", lambda: self.press_force_quit() or surface not in self.open(), 20)

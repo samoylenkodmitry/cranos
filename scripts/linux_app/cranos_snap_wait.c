@@ -519,7 +519,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, 
             ssize_t n = readlink(link_path, target, sizeof(target) - 1);
             if (n <= 0) continue;
             target[n] = '\0';
-            if (strncmp(target, "/dev/dri/", 9) == 0 || strstr(target, "dmabuf") != NULL) {
+            if (strncmp(target, "/dev/dri/", 9) == 0 || strncmp(target, "/dmabuf:", 8) == 0) {
                 if (out && out_sz > 0) {
                     char comm[64] = "?";
                     char cpath[64];

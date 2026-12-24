@@ -303,6 +303,18 @@ pub fn start_storage_service_vm() -> Result<(), String> {
     .map_err(String::from)
 }
 
+/// Advances the GPU-service micro-VM by one scheduler step when a host RPC waits on BSP.
+pub fn tick_gpu_service_once() {
+    if !crate::gpu_bridge::is_service_dedicated_ap()
+        || crate::svm::gpu_service_ap_needs_bsp_tick()
+    {
+        let mut gpu = gpu_service_slot();
+        if gpu.busy() {
+            gpu.tick(cpu::now_nanos);
+        }
+    }
+}
+
 /// Spawns the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
 pub fn start_gpu_service_vm() -> Result<(), String> {
     let mut slot = gpu_service_slot();

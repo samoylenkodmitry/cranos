@@ -107,6 +107,7 @@ pub struct CardLink {
     seq: u64,
     tx: Option<Frame>,
     pending: Option<Want>,
+    interrupted: Option<(u64, Opcode)>,
     answer: Option<Result<CardAnswer, CardError>>,
     memory: Vec<(u32, Option<Arc<SharedMemory>>)>,
 }
@@ -126,6 +127,7 @@ impl CardLink {
             seq: 0,
             tx: None,
             pending: None,
+            interrupted: None,
             answer: None,
             memory: Vec::new(),
         }
@@ -209,6 +211,16 @@ impl CardLink {
         self.tx.is_some()
     }
 
+    /// Read-only check for a queued outgoing frame (for lockless TX hints).
+    pub fn pending_message(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Read-only check for any queued frame or unanswered RPC.
+    pub fn has_pending_ops(&self) -> bool {
+        self.tx.is_some() || self.pending.is_some()
+    }
+
     /// The service has gone. The caller must wait until each memory is free. Then the pages can go to others.
     pub fn service_dead(&mut self) -> Vec<Arc<SharedMemory>> {
         self.end_memory();
@@ -246,8 +258,9 @@ impl CardLink {
             }
             return Ok(());
         }
-        // A late answer to a request before the loss.
-        if header.seq < self.seq {
+        // A late answer to the exact request interrupted by CardLost, consumed once.
+        if self.interrupted == Some((header.seq, header.opcode)) {
+            self.interrupted = None;
             return Ok(());
         }
         let want = self.pending.take().filter(|want| header.seq == self.seq && header.opcode == opcode(*want));
@@ -302,6 +315,7 @@ impl CardLink {
                 for (id, _) in take(&mut self.memory) {
                     pages(PageOp::Release(id))?;
                 }
+                self.interrupted = None;
                 self.state = State::Closed;
                 self.leaves = false;
             }
@@ -353,8 +367,11 @@ impl CardLink {
 
     fn fail(&mut self, state: State) {
         self.state = state;
-        if self.pending.take().is_some() {
+        if let Some(want) = self.pending.take() {
+            self.interrupted = (state == State::Lost).then_some((self.seq, opcode(want)));
             self.answer = Some(Err(CardError::Lost));
+        } else {
+            self.interrupted = None;
         }
     }
 

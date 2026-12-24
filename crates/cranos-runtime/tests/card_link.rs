@@ -177,6 +177,53 @@ fn a_lost_worker_ends_the_queue_before_the_pages_go_back() {
 }
 
 #[test]
+fn a_late_reply_before_leave_keeps_one_loss_and_holds_pages() {
+    for give in [false, true] {
+        let mut service = Service::new();
+        let card = service.opened();
+        let shared = service.taken(MemoryKind::Shared, 4096, share_answer(7, 0x22_0000_0000, 100, 1));
+        let (op, wrong_op, request) = if give {
+            service.link.give(shared.id).unwrap();
+            (Opcode::CardGive, Opcode::CardTake, service.next(Opcode::CardGive).header.seq)
+        } else {
+            service.link.take(MemoryKind::Card, 4096).unwrap();
+            (Opcode::CardTake, Opcode::CardGive, service.next(Opcode::CardTake).header.seq)
+        };
+        // Supervisor sends CardLost followed immediately by the failed reply before leave().
+        service.lost();
+        service.say(op, request, WireStatus::WorkerDead, Vec::new()).unwrap();
+        assert!(service.link.is_lost() && !service.link.has_message());
+        assert_eq!(service.link.answer().and_then(Result::err), Some(CardError::Lost));
+        assert!(service.link.answer().is_none(), "caller sees one loss");
+        // The exception is consumed once: a duplicate reply is rejected.
+        assert!(service.say(op, request, WireStatus::WorkerDead, Vec::new()).is_err());
+        assert!(card.memory.is_free());
+        assert_eq!(service.reserved, [0, 7], "all pages stay held until CardClose");
+        service.link.leave();
+        service.reply(Opcode::CardClose, Vec::new()).unwrap();
+        assert!(service.link.is_closed() && service.reserved.is_empty());
+
+        // An unrelated opcode with the interrupted sequence is also rejected.
+        service.opened();
+        let shared = service.taken(MemoryKind::Shared, 4096, share_answer(8, 0x23_0000_0000, 101, 1));
+        let request = if give {
+            service.link.give(shared.id).unwrap();
+            service.next(Opcode::CardGive).header.seq
+        } else {
+            service.link.take(MemoryKind::Card, 4096).unwrap();
+            service.next(Opcode::CardTake).header.seq
+        };
+        service.lost();
+        assert!(service.say(wrong_op, request, WireStatus::WorkerDead, Vec::new()).is_err());
+        assert_eq!(service.reserved, [0, 8]);
+        service.link.leave();
+        service.reply(Opcode::CardClose, Vec::new()).unwrap();
+        assert!(service.link.is_closed() && service.reserved.is_empty());
+        service.opened();
+    }
+}
+
+#[test]
 fn a_dead_service_returns_all_shared_memory() {
     let mut service = Service::new();
     let card = service.opened();

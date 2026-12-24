@@ -8,7 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, fence};
 
 const PAGE: usize = 4096;
 
@@ -91,6 +91,85 @@ impl SharedUse<'_> {
             }
         }
         fits
+    }
+
+    fn byte(&self, at: usize) -> Option<&AtomicU8> {
+        let page = *self.0.pages.get(at / PAGE)? as usize;
+        // SAFETY: the page is there during this use. The place is a byte inside of it.
+        Some(unsafe { &*((page + at % PAGE) as *const AtomicU8) })
+    }
+
+    /// `false` when a part of the bytes lies outside of the memory.
+    #[must_use]
+    pub fn write_bytes(&self, at: usize, data: &[u8]) -> bool {
+        let fits = at.checked_add(data.len()).is_some_and(|end| end <= self.0.bytes());
+        if !fits {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < data.len() {
+            let pos = at + i;
+            if pos.is_multiple_of(4) && data.len() - i >= 4 {
+                let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+                if let Some(place) = self.word(pos) {
+                    place.store(word, Ordering::Relaxed);
+                }
+                i += 4;
+            } else {
+                if let Some(place) = self.byte(pos) {
+                    place.store(data[i], Ordering::Relaxed);
+                }
+                i += 1;
+            }
+        }
+        true
+    }
+
+    /// `false` when a part of the bytes lies outside of the memory.
+    #[must_use]
+    pub fn read_bytes(&self, at: usize, out: &mut [u8]) -> bool {
+        let fits = at.checked_add(out.len()).is_some_and(|end| end <= self.0.bytes());
+        if !fits {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < out.len() {
+            let pos = at + i;
+            if pos.is_multiple_of(4) && out.len() - i >= 4 {
+                let word = self.word(pos).map_or(0, |place| place.load(Ordering::Acquire));
+                out[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                i += 4;
+            } else {
+                out[i] = self.byte(pos).map_or(0, |place| place.load(Ordering::Acquire));
+                i += 1;
+            }
+        }
+        true
+    }
+
+    /// Zeros `len` bytes starting at `at`, returning `false` if out of bounds.
+    #[must_use]
+    pub fn zero_bytes(&self, at: usize, len: usize) -> bool {
+        let fits = at.checked_add(len).is_some_and(|end| end <= self.0.bytes());
+        if !fits {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < len {
+            let pos = at + i;
+            if pos.is_multiple_of(4) && len - i >= 4 {
+                if let Some(place) = self.word(pos) {
+                    place.store(0, Ordering::Relaxed);
+                }
+                i += 4;
+            } else {
+                if let Some(place) = self.byte(pos) {
+                    place.store(0, Ordering::Relaxed);
+                }
+                i += 1;
+            }
+        }
+        true
     }
 }
 

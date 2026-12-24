@@ -275,3 +275,24 @@ fn pausing_same_queue_differs_from_recovery_after_lost_queue() {
     fresh_card.ends(1);
     assert_eq!(fresh_queue.has_ended(1), Ok(true));
 }
+
+#[test]
+fn shared_memory_byte_ops_cross_discontiguous_pages_and_check_bounds() {
+    let shared = memory(2 * 4096);
+    let used = shared.enter().unwrap();
+    // Unaligned write crossing page 0 -> page 1 boundary (note: pages are reversed in memory()).
+    let payload: Vec<u8> = (0..37u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+    assert!(used.write_bytes(4096 - 13, &payload));
+    let mut readback = vec![0u8; payload.len()];
+    assert!(used.read_bytes(4096 - 13, &mut readback));
+    assert_eq!(readback, payload);
+    assert!(used.zero_bytes(4096 - 5, 11));
+    assert!(used.read_bytes(4096 - 13, &mut readback));
+    assert_eq!(&readback[..8], &payload[..8]);
+    assert!(readback[8..19].iter().all(|&b| b == 0));
+    assert_eq!(&readback[19..], &payload[19..]);
+    // Out-of-bounds checks.
+    assert!(!used.write_bytes(2 * 4096 - 2, &[1, 2, 3]));
+    assert!(!used.read_bytes(2 * 4096 - 2, &mut [0; 3]));
+    assert!(!used.zero_bytes(usize::MAX - 1, 4));
+}

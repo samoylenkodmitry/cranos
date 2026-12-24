@@ -4474,6 +4474,8 @@ pub fn status_json() -> String {
                     "y": w.rect.y,
                     "w": w.rect.w,
                     "h": w.rect.h,
+                    "picture_w": w.bitmap.as_ref().map_or(0, |picture| picture.width()),
+                    "picture_h": w.bitmap.as_ref().map_or(0, |picture| picture.height()),
                     "commit_seq": w.bitmap_seq,
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,

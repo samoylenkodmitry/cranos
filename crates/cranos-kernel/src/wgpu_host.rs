@@ -193,8 +193,8 @@ impl CranposeWgpuHost {
             .pointer_wheel(&mut self.shell, dx, dy, uptime_ms)
     }
 
-    pub fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        self.router.key_event(&mut self.shell, key, event_type)
+    pub fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        self.router.key_event(&mut self.shell, key, shortcut, event_type)
     }
 
     pub fn sync_window_surfaces(&mut self) -> bool {

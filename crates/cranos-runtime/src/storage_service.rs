@@ -270,6 +270,20 @@ struct PartitionEntry {
     desc: PartitionDesc,
     owner: PartitionOwner,
     service_slot: Option<usize>,
+    /// A service that could write ended without an unmount. The next mount repairs the disk.
+    needs_mount: bool,
+    /// The starts of the service that ended like this. The last writes of each can be gone.
+    lost: Vec<u64>,
+}
+
+/// If CranOS can read the files of a volume without the storage service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectRead {
+    Allowed,
+    /// The service writes its last changes to the disk now.
+    AfterUnmount,
+    /// The journal of the disk has changes that only the next mount brings to their place.
+    AfterMount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +450,8 @@ impl StorageLeaseTable {
                 PartitionOwner::HostReadOnly
             },
             service_slot: None,
+            needs_mount: false,
+            lost: Vec::new(),
         });
         true
     }
@@ -682,6 +698,7 @@ impl StorageLeaseTable {
             rw: leased_rw && actual_rw,
             mounted: true,
         };
+        entry.needs_mount = false;
         true
     }
 
@@ -710,13 +727,40 @@ impl StorageLeaseTable {
         }
     }
 
-    /// Releases all partitions belonging to `generation` back to `HostReadOnly` after clean
-    /// `storage-service` shutdown/unmount.
+    /// The service unmounted each volume, so the disks have all changes.
+    pub fn unmounted(&mut self, generation: u64) {
+        for entry in &mut self.entries {
+            if let PartitionOwner::Unmounting { generation: g, mounted, .. } = &mut entry.owner
+                && *g == generation
+            {
+                *mounted = false;
+            }
+            // The guest can end before CranOS reads its answer.
+            if entry.lost.last() == Some(&generation) {
+                entry.lost.pop();
+                entry.needs_mount = false;
+            }
+        }
+    }
+
+    /// Returns true when the service can write a volume and nobody asked it to end.
+    pub fn is_at_work(&self, generation: u64) -> bool {
+        let writes = PartitionOwner::StorageService { generation, rw: true, mounted: true };
+        self.entries.iter().any(|entry| entry.owner == writes)
+    }
+
+    /// Ends the lease of `generation`. A disk without [`Self::unmounted`] needs the next mount.
     pub fn release_service_generation(&mut self, generation: u64) -> usize {
         self.protectors.retain(|&protector| protector != generation);
         let mut released = 0;
         for entry in &mut self.entries {
             if entry.owner.generation() == Some(generation) {
+                if let PartitionOwner::StorageService { rw: true, mounted: true, .. }
+                | PartitionOwner::Unmounting { rw: true, mounted: true, .. } = entry.owner
+                {
+                    entry.needs_mount = true;
+                    entry.lost.push(generation);
+                }
                 entry.owner = PartitionOwner::HostReadOnly;
                 entry.service_slot = None;
                 released += 1;
@@ -739,12 +783,22 @@ impl StorageLeaseTable {
         }
     }
 
-    /// The service writes the last changes of this volume. The disk does not have them yet, so a direct
-    /// read could find an old file.
-    pub fn is_unmounting(&self, vol_name: &str) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.desc.vol_name == vol_name && matches!(entry.owner, PartitionOwner::Unmounting { mounted: true, .. })
-        })
+    /// A direct read of a disk with open changes could find an old file.
+    pub fn direct_read(&self, vol_name: &str) -> DirectRead {
+        let Some(entry) = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name) else {
+            return DirectRead::Allowed;
+        };
+        match entry.owner {
+            PartitionOwner::Unmounting { mounted: true, .. } => DirectRead::AfterUnmount,
+            _ if entry.needs_mount => DirectRead::AfterMount,
+            _ => DirectRead::Allowed,
+        }
+    }
+
+    /// Returns true when the service of this start ended without an unmount of the volume. A write that
+    /// it took before can be gone.
+    pub fn lost_writes(&self, vol_name: &str, generation: u64) -> bool {
+        self.entries.iter().any(|entry| entry.desc.vol_name == vol_name && entry.lost.contains(&generation))
     }
 
     /// Returns `true` when `vol_name` is leased to `storage-service` (mounted or unmounting)

@@ -10,7 +10,9 @@ memory  A program has a deleted file open. A click closes its window and CranOS 
         the next start the program must still read the file. Its end must delete the file.
 crash   A program replaces the text of a file and saves it to the drive. Then the storage service ends in
         the middle of its work, so the change is only in the journal of the disk. The program reads the
-        file all the time. It must never see the old text, and CranOS must start the service again.
+        file all the time. It must never see the old text, and CranOS must start the service again. The
+        program also writes a text and saves it to the drive only after the crash. The service lost it,
+        so the program must get an error.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.
 """
@@ -53,7 +55,9 @@ exec /usr/bin/xcalc -geometry 540x580+10+60
 CRASH = """#!/bin/bash
 cd "$HOME"
 { while [[ ! -e go ]]; do sleep .2; done
+  exec 7<>draft
   echo "new text" >note.new && sync note.new && mv note.new note && sync . && echo yes >saved && sync saved .
+  echo "NEW TEXT" >&7
   declare -A seen
   longest=0
   while [[ ! -e done ]]; do
@@ -64,7 +68,9 @@ cd "$HOME"
       ((spent > longest)) && longest=$spent
       sleep .02
   done
-  printf '%s\\n' "$longest" "${!seen[@]}" >answer; } &
+  # The service lost this text. The program must hear of it when it saves.
+  sync draft && saved=yes || saved=no
+  printf '%s\\n' "$longest" "draft saved: $saved" "draft: $(cat draft)" "${!seen[@]}" >answer; } &
 exec /usr/bin/xcalc -geometry 540x580+10+60
 """
 # The test build of the service ends without an unmount when it gets a request for this name.
@@ -179,9 +185,11 @@ def memory(d):
 
 def crash(d):
     home = "/vol0/homes/crash"
+    vfs(d, "mkdir", "/vol0/homes")
     must(vfs(d, "mkdir", home))
-    must(vfs(d, "write", f"{home}/note", "old text\n"))
-    # A clean stop writes the old text to its place on the disk.
+    for name in ("note", "draft"):
+        must(vfs(d, "write", f"{home}/{name}", "old text\n"))
+    # A clean stop writes the old texts to their places on the disk.
     must(json.loads(d.client.post_json("/storage/service/stop", {}, timeout=60)[1]))
     wait("end of the storage service", 60, lambda: d.get("/storage/service")["state"] == "stopped")
     wait_storage_ready(d)
@@ -190,6 +198,7 @@ def crash(d):
     must(vfs(d, "write", f"{home}/go", "now"))
     wait("new text on the drive", 20, lambda: text(d, f"{home}/saved"))
     first = d.get("/storage/service")["generation"]
+    time.sleep(0.3)  # The program writes the draft. Linux keeps it in the memory for some seconds.
     vfs(d, "stat", f"{home}/{CRASH_NAME}")
     ended, faults = time.monotonic(), []
 
@@ -205,10 +214,13 @@ def crash(d):
     print(f"  the storage service works again after {time.monotonic() - ended:.1f} s", flush=True)
     time.sleep(3)
     must(vfs(d, "write", f"{home}/done", "now"))
-    longest, *seen = wait("answer of the program", 30, lambda: text(d, f"{home}/answer")).splitlines()
+    longest, saved, draft, *seen = wait("answer of the program", 30, lambda: text(d, f"{home}/answer")).splitlines()
     print(f"  the program reads {sorted(seen)}, the longest read took {int(longest) / 1e6:.2f} s", flush=True)
+    print(f"  {saved}, {draft}", flush=True)
     if seen != ["new text"]:
         faults.append(f"the program reads {sorted(seen)} after it saved a new text")
+    if saved != "draft saved: no" and draft != "draft: NEW TEXT":
+        faults.append(f"the program saves a text to the drive without an error, but {draft}")
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
     return faults
 

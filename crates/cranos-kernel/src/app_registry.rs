@@ -33,6 +33,8 @@ struct RegistryCache {
     apps: Vec<AppRecord>,
     win11_vm_available: bool,
     program_types: Vec<ProgramTypes>,
+    /// Images of the catalog that the last scan could not read.
+    unread: Vec<String>,
 }
 
 static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
@@ -41,6 +43,7 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
     apps: Vec::new(),
     win11_vm_available: false,
     program_types: Vec::new(),
+    unread: Vec::new(),
 });
 
 fn native_apps() -> Vec<AppRecord> {
@@ -429,8 +432,13 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
     // images while skipping unconfigured historical/test images and already-configured duplicates.
     let mut program_types = Vec::new();
+    // The folder has only the images that a person copied there. The App Installer has its own.
+    let mut unread: Vec<String> = catalog.iter().map(|e| String::from(e.image())).collect();
+    unread.sort();
+    unread.dedup();
     for mut img in ext4::discover_container_images() {
         program_types.append(&mut img.program_types);
+        unread.retain(|image| *image != img.image);
         let already_configured = profiles.iter().any(|p| p.image == img.image);
         if !already_configured && is_legacy_unconfigured_image(&img.image) {
             continue;
@@ -537,8 +545,11 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
     let win11_ok = has_ovmf_firmware() && has_any_managed_windows_image(&profiles);
+    unread.retain(|image| !add_installed_types(image, &mut program_types));
+
     let mut cache = CACHE.lock();
     cache.scanned = true;
+    cache.unread = unread;
     cache.profiles = profiles.clone();
     cache.apps = merged_apps.clone();
     cache.win11_vm_available = win11_ok;
@@ -556,11 +567,28 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     refresh()
 }
 
+/// Reads the types of the programs in an image. Returns `false` when the image cannot be read now.
+fn add_installed_types(image: &str, types: &mut Vec<ProgramTypes>) -> bool {
+    let Ok(found) = ext4::inspect_installed_image(image) else { return false };
+    types.extend(found.into_iter().flat_map(|img| img.program_types));
+    true
+}
+
 /// Returns what the packages say about the files of the installed programs. The last scan of the
-/// images found it, so this reads no disk after the first call.
+/// images found it. This reads the disk only for an image that the scan could not read, for example
+/// before the storage service held its volume.
 pub fn program_types() -> Vec<ProgramTypes> {
     if !CACHE.lock().scanned {
         refresh();
+    }
+    let mut unread = CACHE.lock().unread.clone();
+    if !unread.is_empty() {
+        let mut found = Vec::new();
+        unread.retain(|image| !add_installed_types(image, &mut found));
+        let mut cache = CACHE.lock();
+        found.retain(|new| !cache.program_types.iter().any(|t| t.image == new.image && t.program == new.program));
+        cache.program_types.append(&mut found);
+        cache.unread = unread;
     }
     CACHE.lock().program_types.clone()
 }
@@ -602,10 +630,7 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
             progs.push(app.command.clone());
         }
     }
-    if let Some(img) = ext4::discover_container_images()
-        .into_iter()
-        .find(|i| i.image == image)
-    {
+    if let Ok(Some(img)) = ext4::inspect_installed_image(image) {
         for prog in img.programs {
             if !is_internal_container_program(&prog) && !progs.iter().any(|p| p == &prog) {
                 progs.push(prog);

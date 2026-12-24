@@ -14,7 +14,7 @@ use crate::guest_acpi::{
     ACPI_PM1A_EVT_PORT, GuestAcpiConfig, build_fw_cfg_e820, build_guest_acpi,
 };
 use crate::guest_memory::GuestRamLayout;
-use crate::time_zone::DateTime;
+use crate::time_zone::{DateTime, Zone};
 
 // ============================================================================
 // HPET (0xFED0_0000, 10 MHz counter => 100 ns per tick = 100_000_000 fs)
@@ -324,8 +324,23 @@ pub struct RtcUtc {
 
 impl RtcUtc {
     pub fn from_unix(seconds: i64) -> Self {
-        let DateTime { year, month, day, hour, minute, second, .. } = DateTime::from_unix(seconds);
-        Self { year: year as u16, month, day, hour, minute, second }
+        Self::from_date_time(DateTime::from_unix(seconds))
+    }
+
+    /// Wall-clock fields in `zone` at Unix `seconds`, for guests whose RTC uses local time.
+    pub fn from_local(seconds: i64, zone: Zone) -> Self {
+        Self::from_date_time(DateTime::local(seconds, zone))
+    }
+
+    const fn from_date_time(dt: DateTime) -> Self {
+        Self {
+            year: dt.year as u16,
+            month: dt.month,
+            day: dt.day,
+            hour: dt.hour,
+            minute: dt.minute,
+            second: dt.second,
+        }
     }
 }
 
@@ -394,9 +409,19 @@ impl VirtualCmos {
         self.rtc.write_index(val);
     }
 
+    pub fn write_data(&mut self, val: u8) {
+        self.rtc.write_data(val);
+    }
+
     pub fn read_data(&self, utc: RtcUtc) -> u8 {
-        if let Some(value) = self.rtc.read_data(utc) {
-            return value;
+        self.answer(Some(utc))
+    }
+
+    /// Reads the selected CMOS register. Clock registers answer with `clock` (or 0 while CranOS
+    /// does not know the time yet); memory and SMP registers always answer.
+    pub fn answer(&self, clock: Option<RtcUtc>) -> u8 {
+        if let Some(value) = self.rtc.read_data(clock.unwrap_or_default()) {
+            return if clock.is_some() { value } else { 0 };
         }
         let low_mib = (self.ram.low_bytes() >> 20) as u32;
         let above_16m_64k = low_mib.saturating_sub(16) * 16; // 64 KiB blocks above 16 MiB

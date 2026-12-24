@@ -3323,7 +3323,7 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
 
 /// Returns the number of the job, or `None` when the image has its template.
 fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(image);
     let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
         .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;

@@ -80,6 +80,12 @@ pub struct Entry {
     pub wine_launch: Option<WineLaunchSpec>,
 }
 
+/// The name of an image for the desktop. An image of the App Installer has this name too, but its
+/// file is in `cranos/images` on a volume. `GuestDiskFile` in the kernel finds both.
+pub fn image_disk(image: &str) -> String {
+    format!("vol0:/cranos/{image}.img")
+}
+
 impl Entry {
     /// Constructs a validated `LINUX.CFG` entry without allowing unvalidated image/program names
     /// or contradictory capability combinations.
@@ -192,7 +198,7 @@ impl Entry {
     }
 
     pub fn disk(&self) -> String {
-        format!("vol0:/cranos/{}.img", self.image)
+        image_disk(&self.image)
     }
 
     pub fn script(&self) -> String {

@@ -91,6 +91,12 @@ impl SaveOrder {
         self.copies() && self.order.load(Ordering::Acquire) & !TAKEN != WRITE_AND_END
     }
 
+    /// Returns true when the guest ends and CranOS copies its memory. The guest then never uses its
+    /// graphics card again, so the copy can have it.
+    pub fn ends_with_copy(&self) -> bool {
+        self.copies() && self.order.load(Ordering::Acquire) & !TAKEN == SAVE_AND_END
+    }
+
     pub fn progress(&self) -> Progress {
         match self.order.load(Ordering::Acquire) {
             NONE => Progress::Done,

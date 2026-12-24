@@ -11,7 +11,7 @@ use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{OP_HOME_MARK, STATUS_ENOSYS};
-use cranos_runtime::vm_snapshot::SNAPSHOT_GOES_ON;
+use cranos_runtime::vm_snapshot::{SNAP_ASKS_FOR_CARD, SNAPSHOT_GOES_ON, SNAPSHOT_KEEPS_CARD};
 
 use crate::storage_bridge;
 use crate::sync::SpinMutex;
@@ -142,6 +142,13 @@ pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, p
         crate::live_window::note_snapshot_poll(id);
     }
     let Some(order) = order else { return 0 };
+    if reason == SNAP_ASKS_FOR_CARD {
+        // The card does not survive the end of the session.
+        let stays = order.ends_with_copy()
+            && !crate::session_end::is_active()
+            && id.is_some_and(crate::gpu_bridge::parking::may_keep);
+        return if stays { SNAPSHOT_KEEPS_CARD } else { 0 };
+    }
     if reason == 0 || !order.refuse() {
         return order.take();
     }

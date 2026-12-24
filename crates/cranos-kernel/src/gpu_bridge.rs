@@ -29,7 +29,7 @@ use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::venus_bridge::{
-    CancelHit, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
+    CancelHit, CardToken, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
     VenusBridge,
 };
 use cranos_runtime::vr_bus::{
@@ -41,6 +41,8 @@ use crate::npt::NptTable;
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::vr_captures::{ParameterSets, inspect_annex_b};
 use crate::vr_runtime::{self, SubmittedEyeFrame};
+
+pub mod parking;
 
 /// Guest physical base of each Venus app guest's VirtIO 1.2 `SHM` host-visible blob aperture.
 /// Placed at 16 GiB (well above 8 GiB max split app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
@@ -58,6 +60,8 @@ pub struct VenusGuestInfo {
     pub grant: ClientGrant,
     pub nvenc: bool,
     pub vrbus: bool,
+    /// The guest starts from a copy that still has this card.
+    pub kept: bool,
 }
 
 struct VrBusPeerState {
@@ -108,6 +112,8 @@ struct ActiveService {
     client_bindings: Vec<(Binding, ClientGrant)>,
     client_slots: [Option<ClientGrant>; MAX_VENUS_CLIENTS],
     client_slots_overflow: bool,
+    /// The guests that end now and leave their card for the next start.
+    keeping: Vec<(ClientGrant, CardToken)>,
     last_unmap_cancel: Option<(Binding, RevocationId)>,
     last_display_cancel: Option<DisplayCancel>,
     service_rx_decoder: FrameDecoder,
@@ -139,6 +145,7 @@ impl ActiveService {
             client_bindings: Vec::new(),
             client_slots: [None; MAX_VENUS_CLIENTS],
             client_slots_overflow: false,
+            keeping: Vec::new(),
             last_unmap_cancel: None,
             last_display_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
@@ -375,9 +382,11 @@ fn sync_atomic_hints(state: &ServiceState) {
             );
             store_bool_if_changed(&SERVICE_TX_HINT, has_tx, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_STOPPING_HINT, svc.stopping, Ordering::SeqCst);
+            // A parked client asks for nothing.
+            let parked = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
             store_bool_if_changed(
                 &SERVICE_ACTIVE_CLIENTS_HINT,
-                svc.service_vm_alive && !svc.stopping && svc.refcount > 0,
+                svc.service_vm_alive && !svc.stopping && svc.refcount > parked,
                 Ordering::Release,
             );
         }
@@ -761,6 +770,7 @@ pub struct VenusClientLease {
     shm: ShmWindow,
     nvenc: bool,
     vrbus: bool,
+    kept: bool,
     detached: bool,
 }
 
@@ -786,6 +796,7 @@ impl VenusClientLease {
             grant: self.grant,
             nvenc: self.nvenc,
             vrbus: self.vrbus,
+            kept: self.kept,
         }
     }
 
@@ -797,7 +808,7 @@ impl VenusClientLease {
             return;
         }
         self.detached = true;
-        let unmaps = close_client_actions(self.grant);
+        let (unmaps, stays) = parking::leave(self.grant);
         for action in unmaps {
             if let GuestNptAction::Unmap {
                 revocation_id,
@@ -815,7 +826,9 @@ impl VenusClientLease {
                 }
             }
         }
-        release_client_ref();
+        if !stays {
+            release_client_ref();
+        }
     }
 }
 
@@ -826,13 +839,15 @@ impl Drop for VenusClientLease {
         }
         self.detached = true;
         // Cancellation path: guest NptTable has already dropped while guest is halted.
-        let unmaps = close_client_actions(self.grant);
+        let (unmaps, stays) = parking::leave(self.grant);
         for action in unmaps {
             if let GuestNptAction::Unmap { revocation_id, .. } = action {
                 confirm_guest_npt_unmapped(revocation_id);
             }
         }
-        release_client_ref();
+        if !stays {
+            release_client_ref();
+        }
     }
 }
 
@@ -1025,6 +1040,7 @@ pub async fn acquire_venus_client(
         shm,
         nvenc,
         vrbus,
+        kept: false,
         detached: false,
     })
 }
@@ -1481,6 +1497,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                     bridge.release_all_host_slot_spans();
                     bridge.mark_service_dead();
                 }
+                parking::service_ended(svc);
                 let outcome = match svc.bridge.as_ref().map(VenusBridge::renderer_drain) {
                     Some(RendererDrain::Confirmed) => "confirmed",
                     Some(RendererDrain::Rejected) => "rejected",

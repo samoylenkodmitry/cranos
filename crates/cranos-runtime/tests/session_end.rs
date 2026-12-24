@@ -508,7 +508,10 @@ fn force_quit_needs_a_click() {
     hangs.wait(10, 1);
     assert!(hangs.view().lines[0].contains("does not answer"));
     hangs.end.anyway(hangs.now);
-    assert_eq!(hangs.wait(1, 1), [Step::Stop(1)]);
+    assert_eq!(hangs.wait(1, 1), [Step::Write(1)]);
+    assert!(hangs.view().lines[0].contains("time to write its files"));
+    // It stays silent. The first click was enough.
+    assert_eq!(hangs.wait(30, 1), [Step::Stop(1)]);
 }
 
 #[test]

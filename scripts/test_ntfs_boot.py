@@ -216,6 +216,9 @@ def asleep(pc):
     pc.add(0, "hiberfil.sys", b"hibr".ljust(8192, b"\0"))
     pc.windows_closes(0, is_open=True, version=(2, 0))
     pc.windows_closes(1)
+    # Nobody changes a file here. The start of the file service alone must leave the disks as they are.
+    stays_the_same(pc, lambda w: (w.start(), w.eject()))
+    print("  a start of the file service changes no byte", flush=True)
     found = []
     stays_the_same(pc, lambda w: found.extend(look(w)))
     assert not found, found

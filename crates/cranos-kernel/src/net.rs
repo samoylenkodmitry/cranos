@@ -1122,6 +1122,9 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppInstallStatus {
+        conn_idx: usize,
+    },
     AppInstallCancel {
         conn_idx: usize,
         payload: String,
@@ -3128,12 +3131,12 @@ impl NetStack {
                 query,
             });
         } else if method == "GET" && path_base == "/apps/install/status" {
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/rescan" {
             crate::app_installer::rescan_builder();
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/cancel" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
@@ -5964,8 +5967,8 @@ pub fn http_conn_waiting(conn_idx: usize, token: u64) -> bool {
 /// A client that waits for an answer. A later client on the same connection never gets it.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpClient {
-    conn_idx: usize,
-    token: u64,
+    pub conn_idx: usize,
+    pub token: u64,
 }
 
 impl HttpClient {
@@ -5977,6 +5980,7 @@ impl HttpClient {
         self.answer_status("200 OK", body);
     }
 
+    /// `status` is a line like `200 OK`. The body is JSON.
     pub fn answer_status(self, status: &str, body: &str) {
         finish_http_response_for(self.conn_idx, self.token, status, "application/json", body.as_bytes());
     }

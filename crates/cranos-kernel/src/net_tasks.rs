@@ -194,14 +194,7 @@ impl NetTasks {
         };
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
-            let body = format!("{}\n", app_installer::http_search_json("", &[], &[]));
-            net::finish_http_response_for(
-                conn_idx,
-                token,
-                "200 OK",
-                "application/json",
-                body.as_bytes(),
-            );
+            app_installer::answer_search(net::HttpClient { conn_idx, token }, String::new(), Vec::new(), Vec::new());
             return;
         }
         if trimmed.len() > 64 {
@@ -363,17 +356,7 @@ impl NetTasks {
                             body.as_bytes(),
                         );
                     } else {
-                        let body = format!(
-                            "{}\n",
-                            app_installer::http_search_json(&query, &hits, &errors)
-                        );
-                        net::finish_http_response_for(
-                            conn_idx,
-                            token,
-                            "200 OK",
-                            "application/json",
-                            body.as_bytes(),
-                        );
+                        app_installer::answer_search(net::HttpClient { conn_idx, token }, query, hits, errors);
                     }
                 }
             }

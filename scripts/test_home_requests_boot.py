@@ -58,7 +58,7 @@ def build_guest(out):
 
 
 def counts(d):
-    found = d.get("/storage/service").get("requests")
+    found = d.get("/storage/service").get("file_requests")
     assert found, "the desktop core does all requests"
     return found
 

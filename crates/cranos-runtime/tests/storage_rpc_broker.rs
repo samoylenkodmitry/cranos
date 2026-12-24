@@ -316,14 +316,14 @@ fn freeze_while_waiting_drains_and_applies_reply_or_declines_on_abort() {
     assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
 
     // Freeze arrives while vCPU 0 is still submitted -> NeedDrain.
-    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::NeedDrain);
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
     let _ = ch.take_submitted().unwrap();
-    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::NeedDrain);
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
 
     // BSP drains storage-service reply during freeze -> ApplyReply applies once and exposes waiter mask.
     assert!(ch.complete(0, 0));
     assert_eq!(
-        ch.finish_for_freeze(),
+        ch.finish_for_freeze(false),
         FreezeVfsAction::ApplyReply {
             vcpu_id: 0,
             next_rip: 0x4004,
@@ -331,15 +331,35 @@ fn freeze_while_waiting_drains_and_applies_reply_or_declines_on_abort() {
             wake_waiters_mask: 1 << 1,
         }
     );
-    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::ReadyToSnapshot);
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::ReadyToSnapshot);
 
     // If channel was aborted during wait, snapshot is cleanly declined.
     let mut aborted = PooledVfsChannel::new();
     assert_eq!(aborted.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
     assert_eq!(aborted.submit(req(2, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
     assert_eq!(aborted.abort(), (1 << 0) | (1 << 2));
-    assert_eq!(aborted.finish_for_freeze(), FreezeVfsAction::DeclineSnapshot);
+    assert_eq!(aborted.finish_for_freeze(false), FreezeVfsAction::DeclineSnapshot);
     assert_eq!(aborted.poll_vcpu_resume(0), PooledVfsResume::Aborted);
+}
+
+#[test]
+fn a_close_during_the_freeze_declines_the_snapshot_and_keeps_the_reply() {
+    let mut ch = PooledVfsChannel::new();
+    // The VM can also stop while no request waits.
+    assert_eq!(ch.finish_for_freeze(true), FreezeVfsAction::DeclineSnapshot);
+
+    assert_eq!(ch.submit(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(ch.submit(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    let _ = ch.take_submitted().unwrap();
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
+    // The reply comes in the same turn of the desktop core as the close.
+    assert!(ch.complete(0, 7));
+    assert_eq!(ch.finish_for_freeze(true), FreezeVfsAction::DeclineSnapshot);
+    // The vCPU gets its reply once after the freeze and wakes the waiting one.
+    let ready = PooledVfsResume::Ready { ret: 7, next_rip: 0x4004, wake_waiters_mask: 1 << 1 };
+    assert_eq!(ch.poll_vcpu_resume(0), ready);
+    assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::NotOwner);
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::ReadyToSnapshot);
 }
 
 #[test]
@@ -352,7 +372,7 @@ fn cancel_and_slot_reuse_starts_clean() {
 
     // Reused slot creates a fresh channel with zero stale waiter or state residue.
     let mut reused = PooledVfsChannel::new();
-    assert_eq!(reused.finish_for_freeze(), FreezeVfsAction::ReadyToSnapshot);
+    assert_eq!(reused.finish_for_freeze(false), FreezeVfsAction::ReadyToSnapshot);
     assert_eq!(reused.submit(req(0, 0x3000, 0x7004)), PooledVfsSubmit::SubmittedYield);
     let _ = reused.take_submitted().unwrap();
     assert!(reused.complete(0, 0));
@@ -577,12 +597,12 @@ fn request_reaches_the_desktop_core_one_time() {
 fn close_and_freeze_wait_for_the_guest_processor() {
     let mut ch = PooledVfsChannel::new();
     assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
-    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::NeedDrain);
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
     assert!(ch.hand_over());
-    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::NeedDrain);
+    assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
     assert!(ch.complete(0, 5));
     assert_eq!(
-        ch.finish_for_freeze(),
+        ch.finish_for_freeze(false),
         FreezeVfsAction::ApplyReply { vcpu_id: 0, next_rip: 0x4004, ret: 5, wake_waiters_mask: 0 }
     );
 

@@ -1277,6 +1277,13 @@ impl OpenFile {
         Err("ext4 extent tree too deep")
     }
 
+    /// The disk of the file repairs itself. The same read can work soon.
+    pub fn is_recovering(&self) -> bool {
+        let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+        // An index past the NVMe disks belongs to another driver.
+        vols.get(self.vol_idx).is_some_and(|vol| crate::nvme::is_recovering(vol.disk_idx))
+    }
+
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         if offset >= self.inode.size || dst.is_empty() {
             return Ok(0);

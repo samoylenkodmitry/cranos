@@ -421,7 +421,7 @@ static void shutdown_vm(long code) {
     for (;;) __asm__ volatile("hlt");
 }
 
-static int run_bash(const char *script_path, const char *home_env, const char *log_path) {
+static int run(char *argv[], const char *home_env, const char *log_path) {
     long pid = sc0(SYS_fork);
     if (pid < 0) return 125;
     if (pid == 0) {
@@ -433,7 +433,6 @@ static int run_bash(const char *script_path, const char *home_env, const char *l
                 if (lfd > 2) sc1(SYS_close, lfd);
             }
         }
-        char *argv[] = {"/usr/bin/bash", (char *)script_path, NULL};
         char *envp[] = {
             "PATH=/mnt/rust/bin:/usr/bin:/bin",
             "LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib",
@@ -454,6 +453,21 @@ static int run_bash(const char *script_path, const char *home_env, const char *l
     } while (waited == -4); /* EINTR */
     if (waited != pid) return 125;
     return (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F));
+}
+
+static int run_bash(const char *script_path, const char *home_env, const char *log_path) {
+    char *argv[] = {"/usr/bin/bash", (char *)script_path, NULL};
+    return run(argv, home_env, log_path);
+}
+
+/* The kernel can add newer guest tools to this start disk. They take the place of the copies in the
+ * image. See scripts/linux_app/guest_tools.c. */
+static int take_guest_tools(void) {
+    char *argv[] = {"/tools/guest_tools", NULL};
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)argv[0], O_RDONLY, 0);
+    if (fd < 0) return 0;
+    sc1(SYS_close, fd);
+    return run(argv, "HOME=/tmp", NULL);
 }
 
 void _start(void) {
@@ -537,6 +551,11 @@ void _start(void) {
     sc2(SYS_symlink, (long)"/mnt/usr/lib", (long)"/lib");
     sc2(SYS_symlink, (long)"/mnt/usr/lib", (long)"/lib64");
     sc2(SYS_symlink, (long)"/mnt/usr/bin", (long)"/bin");
+    if (take_guest_tools() != 0) {
+        puts_raw("GUEST_TOOLS_FAILED\n");
+        sleep_ms(50);
+        shutdown_vm(1);
+    }
 
     long ws_fd = -1;
     for (int i = 0; i < 30; i++) {

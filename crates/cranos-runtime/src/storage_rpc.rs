@@ -538,7 +538,13 @@ impl PooledVfsChannel {
     }
 
     /// Resolves outstanding channel state once every vCPU of the VM is frozen for snapshot capture.
-    pub fn finish_for_freeze(&mut self) -> FreezeVfsAction {
+    ///
+    /// `ended`: the VM stops, or the time for the freeze is over. Then a reply stays here and its
+    /// vCPU gets it after the freeze.
+    pub fn finish_for_freeze(&mut self, ended: bool) -> FreezeVfsAction {
+        if ended {
+            return FreezeVfsAction::DeclineSnapshot;
+        }
         match self.state {
             PooledVfsState::Idle => FreezeVfsAction::ReadyToSnapshot,
             PooledVfsState::Direct(_) | PooledVfsState::Submitted(_) | PooledVfsState::InFlight { .. } => {

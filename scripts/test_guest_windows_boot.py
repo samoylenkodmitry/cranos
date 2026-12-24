@@ -501,6 +501,17 @@ def own_title_bar(d):
     shows(host, 1, 0)
     key("q")
     wait("the window after its dialog", lambda ws: dialog not in ws and ws[host]["focused"])
+
+    # The window fills the desktop while the program names a smallest size. The older size is smaller, so
+    # the window comes back in the smallest size.
+    d.press(window_id=host, tag="window:zoom")
+    shows(host, 1, 1, 1, *body(large))
+    key("m")
+    key("a")
+    shows(host, 2, 1, 1)
+    d.press(window_id=host, tag="window:zoom")
+    shows(host, 2, 1, 0, 640, 420)
+    assert body(windows(d)[host]) == (640, 420), windows(d)
     key("q")
     wait("no window", lambda ws: not ws)
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})

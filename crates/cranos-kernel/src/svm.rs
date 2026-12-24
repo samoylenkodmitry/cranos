@@ -27,6 +27,7 @@ use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::home_mark::Folder;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
+use cranos_runtime::win_platform::VirtualRtc;
 
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -1988,11 +1989,16 @@ pub(crate) struct Uart16550 {
     mcr: u8,
     scr: u8,
     port61_toggle: u8,
+    rtc: VirtualRtc,
     builder_job_id: u64,
 }
 
 impl Uart16550 {
     pub(crate) fn for_window(window: Option<Window>) -> Self {
+        // The clock registers of the guest use the time that this call finds. Other cores read them too.
+        if crate::power::unix_secs_fast().is_none() {
+            let _ = crate::power::rtc_utc();
+        }
         let builder_job_id = match window {
             Some(Window::Application(binding, _, _)) => {
                 crate::app_installer::builder_job_for_session(binding.instance)
@@ -2022,6 +2028,8 @@ impl Uart16550 {
                 self.port61_toggle ^= 0x30;
                 self.port61_toggle as u64
             }
+            // Linux takes its first time from here.
+            0x071 => u64::from(self.rtc.answer(crate::power::unix_secs_fast())),
             0xCFC..=0xCFF => 0xFFFF_FFFF,
             _ => 0,
         }
@@ -2051,6 +2059,8 @@ impl Uart16550 {
             0x3FB => self.lcr = val,
             0x3FC => self.mcr = val,
             0x3FF => self.scr = val,
+            0x070 => self.rtc.write_index(val),
+            0x071 => self.rtc.write_data(val),
             _ => {}
         }
     }

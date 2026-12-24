@@ -1818,8 +1818,9 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
         snapshot_store_row(&rows);
     });
     let report = props.report.clone();
+    let checking = crate::triage_look::is_running();
     Group(move || {
-        if report.is_empty() {
+        if report.is_empty() || checking {
             Rows::default().note("The check of the hardware runs.");
         }
         for line in report.lines().filter(|line| !line.trim().is_empty()) {

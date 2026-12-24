@@ -37,7 +37,8 @@ if [[ -n $f ]]; then
     if [[ $f == */saved.txt ]]; then
         t=$(mktemp "${f%/*}/.newXXXXXX") && printf 'saved' > "$t" && mv "$t" "$f" || exit 4
     fi
-    echo "$f" >> "$known"; exit 0
+    # The guest ends with a program that fails. It stays for a program that only started another one.
+    echo "$f" >> "$known"; exit 3
 fi
 while :; do
     while read -r f; do

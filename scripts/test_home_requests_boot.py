@@ -110,7 +110,7 @@ def answers(d, few_cores):
     ends = {name: count - before[name] for name, count in counts(d).items()}
     made = sum(rounds(d, KEPT)) - sum(first)
     print(f"  {made / seconds:.1f} rounds each second, ends of the requests: {ends}", flush=True)
-    whole = sum(count for name, count in ends.items() if name != "late_for_disk")
+    whole = sum(ends.values())
     if few_cores:
         assert ends["core_needed"], "the storage service never waited for the core of the program"
     else:

@@ -849,6 +849,56 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
+def build_desktop(tmp, bundle, programs, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
+                  x11=False, x11_programs={}, own_tools=True):
+    """Put the test programs into a copy of the image `desktop.img`. See `run` for the arguments."""
+    server, client = build_compositor(tmp), build_client(tmp)
+    # An older bundle ends the session when the last client exits. The current
+    # session script keeps it alive through the control FIFO created by x11.
+    bridge, source = tmp / "x11", tmp / "x11.c"
+    source.write_text(bridge_source((HERE / "linux_app/x11.c").read_text()))
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", f"-I{HERE / 'linux_app'}",
+                    source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+    starts = {}
+    texts = {}
+    for name in (name.split("+")[0] for name, _ in programs if name not in x11_programs):
+        mode, _, old = name.partition("-")
+        text = START.replace("{arguments}", mode)
+        texts[name] = text.replace("/wl_headless", "/wl_old") if old else text
+    for name, text in {**texts, **scripts}.items():
+        starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+        script.write_text(text)
+    for name, (code, *words) in x11_programs.items():
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / code, "-o", tmp / name,
+                        "-lX11"], check=True)
+        starts[f"/x11-{name}"] = tmp / name
+        starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+        script.write_text(f"#!/bin/bash\nexec /mnt/x11-{name} {' '.join(words)}\n")
+        starts[f"/apps/{name}.x11"] = mark = tmp / f"{name}.x11"
+        mark.touch()
+    wrappers = () if x11 else (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER))
+    for name, text in wrappers:
+        starts[f"/{name}"] = script = tmp / f"{name}.sh"
+        script.write_text(text)
+    servers = {"/wl_headless.bin": server}
+    if text := old_server((HERE / "linux_app/wl_headless.c").read_text()):
+        (tmp / "old").mkdir()
+        (tmp / "old/wl_headless.c").write_text(text)
+        servers["/wl_old"] = build_compositor(tmp / "old", source=tmp / "old/wl_headless.c")
+    image = tmp / "desktop.img"
+    shutil.copyfile(bundle / "desktop.img", image)
+    group = tmp / "cranos_zygote.bin"
+    subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
+    add_files(image, {
+        "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
+        **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,
+        **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+        # With this file the guest keeps the programs of its image and takes none from the EFI.
+        **({"/etc/cran-own-tools": source} if own_tools else {}),
+    })
+    return image
+
+
 def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
         x11=False, x11_programs={}, own_tools=True, settings=None, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
@@ -866,50 +916,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-twins-") as directory:
         tmp = Path(directory)
-        server, client = build_compositor(tmp), build_client(tmp)
-        # An older bundle ends the session when the last client exits. The current
-        # session script keeps it alive through the control FIFO created by x11.
-        bridge, source = tmp / "x11", tmp / "x11.c"
-        source.write_text(bridge_source((HERE / "linux_app/x11.c").read_text()))
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", f"-I{HERE / 'linux_app'}",
-                        source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
-        starts = {}
-        texts = {}
-        for name in (name.split("+")[0] for name, _ in programs if name not in x11_programs):
-            mode, _, old = name.partition("-")
-            text = START.replace("{arguments}", mode)
-            texts[name] = text.replace("/wl_headless", "/wl_old") if old else text
-        for name, text in {**texts, **scripts}.items():
-            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(text)
-        for name, (code, *words) in x11_programs.items():
-            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / code, "-o", tmp / name,
-                            "-lX11"], check=True)
-            starts[f"/x11-{name}"] = tmp / name
-            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(f"#!/bin/bash\nexec /mnt/x11-{name} {' '.join(words)}\n")
-            starts[f"/apps/{name}.x11"] = mark = tmp / f"{name}.x11"
-            mark.touch()
-        wrappers = () if x11 else (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER))
-        for name, text in wrappers:
-            starts[f"/{name}"] = script = tmp / f"{name}.sh"
-            script.write_text(text)
-        servers = {"/wl_headless.bin": server}
-        if text := old_server((HERE / "linux_app/wl_headless.c").read_text()):
-            (tmp / "old").mkdir()
-            (tmp / "old/wl_headless.c").write_text(text)
-            servers["/wl_old"] = build_compositor(tmp / "old", source=tmp / "old/wl_headless.c")
-        image = tmp / "desktop.img"
-        shutil.copyfile(args.bundle / "desktop.img", image)
-        group = tmp / "cranos_zygote.bin"
-        subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
-        add_files(image, {
-            "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
-            **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,
-            **libraries(server, ("libwayland-server.so", "libvulkan.so")),
-            # With this file the guest keeps the programs of its image and takes none from the EFI.
-            **({"/etc/cran-own-tools": source} if own_tools else {}),
-        })
+        image = build_desktop(tmp, args.bundle, programs, scripts, old_server, bridge_source, x11, x11_programs, own_tools)
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))
         files = [("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))]

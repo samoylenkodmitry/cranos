@@ -736,6 +736,10 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
             Command::new("Minimize", act(shared, UiAction::MinimizeV2Window(host)))
                 .tag("menu:minimize")
                 .into(),
+            Command::new("Zoom", act(shared, UiAction::ZoomV2Window(host)))
+                .tag("menu:zoom")
+                .enabled(crate::live_window::can_zoom(host))
+                .into(),
             MenuItem::Separator,
         ]);
     }

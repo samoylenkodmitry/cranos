@@ -122,7 +122,8 @@ impl Layout {
 
     /// Layouts in the keyboard settings of a Linux system: `/etc/vconsole.conf`,
     /// `/etc/default/keyboard` and the keyboard file of xorg. The layouts of the desktop come before
-    /// the one of the console. The US layout goes in front when no layout has Latin letters.
+    /// the one of the console. The first layout has Latin letters, because nobody chose this list. A
+    /// person who does not know about it can type a file name, an address and a password then.
     pub fn guess(files: &[&str]) -> Vec<Self> {
         let lines = || files.iter().flat_map(|file| file.lines()).map(str::trim);
         let desktop = lines().find_map(|line| {
@@ -138,18 +139,12 @@ impl Layout {
                 Self::all().find(|layout| layout.is_console_map(name)).map(|layout| alloc::vec![layout])
             })
             .unwrap_or_default();
-        if !found.is_empty() && !found.iter().any(|layout| layout.is_latin()) {
-            found.insert(0, Self::us());
+        if !found.is_empty() {
+            let latin = found.iter().position(|layout| layout.is_latin()).map_or_else(Self::us, |at| found.remove(at));
+            found.insert(0, latin);
             found.truncate(MAX_LAYOUTS);
         }
         found
-    }
-
-    /// Place of the layout that is active after a start. A list of the person starts with its first
-    /// layout. Nobody chose a `found` list, so it starts with its first layout that has Latin letters. A
-    /// person who does not know about the list can type a file name, an address and a password then.
-    pub fn first(list: &[Self], found: bool) -> usize {
-        list.iter().position(|layout| !found || layout.is_latin()).unwrap_or(0)
     }
 
     /// `de-latin1`, `pl2` and `ruwin_alt-UTF-8` are names of console maps. `de_CH` and `fr-bepo` are
@@ -302,9 +297,9 @@ impl Keyboard {
         Self { layouts: Vec::new(), active: 0, caps: false, caps_held: false, dead: None, held: [None; 256] }
     }
 
-    /// Starts with a list, see [`Layout::first`].
-    pub fn start(&mut self, layouts: Vec<Layout>, found: bool) {
-        self.active = Layout::first(&layouts, found);
+    /// Starts with the first layout of a list.
+    pub fn start(&mut self, layouts: Vec<Layout>) {
+        self.active = 0;
         self.layouts = layouts;
         self.dead = None;
     }

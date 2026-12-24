@@ -1,0 +1,288 @@
+//! Large reads of the store for saved memory. A second queue of the controller does several of them at a
+//! time. The first queue stays for everything else, so a guest never waits behind a long line.
+//!
+//! The drive gets only the buffers of this file. A buffer takes the next command after both events:
+//! 1. The drive has answered its last command, or a reset has stopped the drive. Only
+//!    [`NvmeController::reap`] and [`Bulk::drive_stopped`] drop a command.
+//! 2. No core reads the buffer. An [`Answer`] on any core holds it.
+//!
+//! A user that ends early only drops its ticket. The late answer reaches nobody.
+use super::background::{self, COMMAND_LIMIT, WAIT};
+use super::controller::NvmeController;
+use super::disk::{OpenDisk, locate};
+use super::job::Job;
+use super::queue::{NvmeCmd, NvmeQueue};
+use super::{cpu, kprintln, mem};
+use std::sync::{Arc, OnceLock};
+
+type Result<T> = core::result::Result<T, &'static str>;
+type Reply = Arc<OnceLock<Result<Answer>>>;
+
+/// The number of the second queue.
+pub(super) const QUEUE: u16 = 2;
+/// So many commands can be on their way.
+pub const PLACES: usize = 16;
+const PIECE: usize = 512 * 1024;
+const PAGE: usize = 4096;
+/// A user without a waiting person gets so many places.
+const PLACES_LATER: usize = 4;
+/// It gets one place while other users of the drive work. Their last request is younger than this time.
+const OTHERS_NS: u64 = 5_000_000;
+/// The driver gives up the second queue after so many answers without a command.
+const MAX_BREAKS: u8 = 2;
+
+/// Memory for one command. The driver never frees it.
+struct Buffer {
+    data: u64,
+    /// The addresses of its pages after the first one.
+    list: u64,
+}
+
+/// The data of a read.
+pub struct Answer(Data);
+
+enum Data {
+    /// The length of the data in the buffer.
+    Place(Arc<Buffer>, usize),
+    Own(Vec<u8>),
+}
+
+impl Answer {
+    pub fn bytes(&self) -> &[u8] {
+        match &self.0 {
+            // SAFETY: the drive has ended its command, and the buffer gets no new one before the drop.
+            Data::Place(buffer, len) => unsafe { core::slice::from_raw_parts(buffer.data as *const u8, *len) },
+            Data::Own(data) => data,
+        }
+    }
+}
+
+struct Command {
+    cid: u16,
+    buffer: Arc<Buffer>,
+    len: usize,
+    /// `None`: the user already has an error.
+    reply: Option<Reply>,
+}
+
+pub(super) struct Bulk {
+    pub(super) queue: NvmeQueue,
+    /// The controller has this queue.
+    pub(super) works: bool,
+    buffers: Vec<Arc<Buffer>>,
+    /// In the order of their start.
+    commands: Vec<Command>,
+    /// The first command is the oldest one since this time.
+    oldest_since: u64,
+    breaks: u8,
+}
+
+impl Bulk {
+    pub(super) fn new(queue: NvmeQueue) -> Self {
+        Self { queue, works: true, buffers: Vec::new(), commands: Vec::new(), oldest_since: 0, breaks: 0 }
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
+    /// The users get an error. The drive keeps the buffers.
+    pub(super) fn end_all(&mut self, error: &'static str) {
+        for reply in self.commands.iter_mut().filter_map(|command| command.reply.take()) {
+            let _ = reply.set(Err(error));
+        }
+    }
+
+    /// The drive can read and write no memory at this point.
+    pub(super) fn drive_stopped(&mut self) {
+        self.end_all("the NVMe controller started again");
+        self.commands.clear();
+        self.queue.reset();
+        if self.works && self.breaks >= MAX_BREAKS {
+            kprintln!("[nvme] the second queue gave wrong answers, so the store uses the first one");
+            self.works = false;
+        }
+    }
+
+    fn free_buffer(&mut self, piece: usize) -> Option<Arc<Buffer>> {
+        if self.buffers.is_empty() {
+            let buffer = || mem::alloc_dma_zeroed(piece + PAGE, PAGE).map(|data| Buffer::new(data, piece));
+            self.buffers.extend((0..PLACES).map_while(|_| buffer()).map(Arc::new));
+            if self.buffers.is_empty() {
+                kprintln!("[nvme] no memory for the second queue, so the store uses the first one");
+                self.works = false;
+            }
+        }
+        // A command and an answer hold a second reference.
+        self.buffers.iter_mut().find_map(|buffer| Arc::get_mut(buffer).is_some().then(|| buffer.clone()))
+    }
+}
+
+impl Buffer {
+    fn new(data: u64, len: usize) -> Self {
+        let list = data + len as u64;
+        for page in 1..len / PAGE {
+            // SAFETY: the list has its own page after the data.
+            unsafe { (list as *mut u64).add(page - 1).write_volatile(data + (page * PAGE) as u64) };
+        }
+        Self { data, list }
+    }
+}
+
+impl NvmeController {
+    /// The largest request of [`Stream::read`].
+    fn piece(&self) -> usize {
+        self.max_xfer_bytes.min(PIECE) / PAGE * PAGE
+    }
+
+    fn send_read(&mut self, nsid: u32, sector: usize, at: u64, len: usize, buffer: Arc<Buffer>) -> Reply {
+        let lba = at / sector as u64;
+        let mut cmd = NvmeCmd::ZERO;
+        (cmd.cdw0, cmd.nsid) = (2, nsid);
+        (cmd.cdw10, cmd.cdw11, cmd.cdw12) = (lba as u32, (lba >> 32) as u32, (len / sector - 1) as u32);
+        cmd.prp1 = buffer.data;
+        cmd.prp2 = match len.div_ceil(PAGE) {
+            1 => 0,
+            2 => buffer.data + PAGE as u64,
+            _ => buffer.list,
+        };
+        let now = cpu::now_nanos();
+        let Bulk { queue, commands, oldest_since, .. } = &mut self.bulk;
+        if commands.is_empty() {
+            *oldest_since = now;
+        }
+        let reply = Reply::default();
+        let cid = queue.submit_beside(cmd, |cid| commands.iter().any(|command| command.cid == cid));
+        commands.push(Command { cid, buffer, len, reply: Some(reply.clone()) });
+        self.command_started_beside(now);
+        background::set_busy();
+        reply
+    }
+
+    /// Takes the answers of the drive in any order. Returns true after an answer.
+    pub(super) fn reap(&mut self) -> bool {
+        let now = cpu::now_nanos();
+        let mut answered = false;
+        while self.bulk.is_busy() {
+            let Some(done) = self.bulk.queue.next_completion() else { break };
+            let at = self.bulk.commands.iter().position(|command| command.cid == done.cid);
+            let Some(at) = at.filter(|_| done.queue == QUEUE) else {
+                self.bulk.breaks += 1;
+                self.bulk.queue.retire();
+                self.bulk.end_all("unexpected NVMe completion");
+                break;
+            };
+            if at == 0 {
+                self.bulk.oldest_since = now;
+            }
+            answered = true;
+            let Command { buffer, len, reply, .. } = self.bulk.commands.remove(at);
+            if let Some(reply) = reply {
+                let _ = reply.set(done.result.map(|_| Answer(Data::Place(buffer, len))));
+            }
+        }
+        if !self.bulk.is_busy() {
+            self.bulk.queue.settle();
+        } else if self.bulk.queue.fault().is_none() {
+            if self.stopped_during_command(now) {
+                self.bulk.queue.retire();
+                self.bulk.end_all("the NVMe controller stopped");
+            } else if now >= self.bulk.oldest_since + COMMAND_LIMIT {
+                self.bulk.queue.abandon(self.bulk.commands[0].cid);
+                self.bulk.end_all("NVMe command timeout");
+            }
+        }
+        if answered && !self.has_fault() {
+            self.recovery.answered();
+        }
+        answered
+    }
+
+    /// So many commands may be on their way.
+    fn share(&self, urgent: bool) -> usize {
+        match urgent {
+            true => PLACES,
+            false if self.others_work(OTHERS_NS) => 1,
+            false => PLACES_LATER,
+        }
+    }
+}
+
+/// One user of the second queue. A controller with one queue does its requests one after the other.
+///
+/// Only the desktop core uses it. An [`Answer`] can go to another core.
+pub struct Stream {
+    disk: OpenDisk,
+    /// The recovery of the controller has time until then.
+    limit: Option<u64>,
+    /// A request in the first queue holds a second reference.
+    turn: Arc<()>,
+    most: usize,
+}
+
+/// The answer comes in later. The drop of the ticket ends the interest in it.
+pub struct Ticket(Way);
+
+enum Way {
+    Second(Reply),
+    First(Job, #[allow(dead_code)] Arc<()>),
+}
+
+impl Ticket {
+    pub fn poll(&mut self) -> Option<Result<Answer>> {
+        match &mut self.0 {
+            Way::Second(reply) => Arc::get_mut(reply)?.take(),
+            Way::First(job, _) => job.poll().map(|(_, data)| data.map(|data| Answer(Data::Own(data)))),
+        }
+    }
+}
+
+impl Stream {
+    pub fn new(disk: OpenDisk) -> Self {
+        Self { disk, limit: None, turn: Arc::new(()), most: 0 }
+    }
+
+    /// The largest number of requests at one time.
+    pub fn most(&self) -> usize {
+        self.most
+    }
+
+    /// The largest request.
+    pub fn piece(&self) -> Result<usize> {
+        match locate(self.disk.index, 0, 0)?.0.piece() {
+            0 => Err("invalid NVMe transfer limit"),
+            piece => Ok(piece),
+        }
+    }
+
+    /// Asks for whole sectors, at most for one [`Self::piece`]. `None`: no place is free now. A person waits
+    /// for an `urgent` request. The other ones leave the drive to its other users.
+    pub fn read(&mut self, at: u64, len: usize, urgent: bool) -> Result<Option<Ticket>> {
+        let (controller, nsid, sector) = locate(self.disk.index, at, len as u64)?;
+        if len == 0 || len > controller.piece() || at % sector as u64 != 0 || len % sector != 0 {
+            return Err("invalid NVMe transfer");
+        }
+        if !controller.bulk.works {
+            if Arc::strong_count(&self.turn) > 1 {
+                return Ok(None);
+            }
+            self.most = self.most.max(1);
+            let job = Job::read(self.disk, vec![(at, len)]).without_wait();
+            return Ok(Some(Ticket(Way::First(job, self.turn.clone()))));
+        }
+        if let Err(error) = controller.accepts() {
+            let now = cpu::now_nanos();
+            let waits = controller.is_recovering() && now < *self.limit.get_or_insert(now + WAIT);
+            return if waits { Ok(None) } else { Err(error) };
+        }
+        self.limit = None;
+        self.disk.check_at(controller.epoch())?;
+        if controller.bulk.commands.len() >= controller.share(urgent) {
+            return Ok(None);
+        }
+        let Some(buffer) = controller.bulk.free_buffer(controller.piece()) else { return Ok(None) };
+        let reply = controller.send_read(nsid, sector, at, len, buffer);
+        self.most = self.most.max(controller.bulk.commands.len());
+        Ok(Some(Ticket(Way::Second(reply))))
+    }
+}

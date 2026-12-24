@@ -12,6 +12,7 @@ use crate::gdt;
 use crate::idt;
 use crate::kprintln;
 use crate::mem;
+use crate::spare_work;
 use cranos_runtime::audio::spare_core;
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
@@ -350,10 +351,14 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
-            // A core without work checks memory. It leaves the check with the next epoch or for the sound.
-            crate::memory_check::run(primary_slot, || {
-                DISPATCH.epoch.load(Ordering::Acquire) == last_epoch && !cares_for_sound(primary_slot)
-            });
+            // A core without work does a piece of the spare work or checks memory. It leaves both with the next
+            // epoch or for the sound.
+            let is_free = || DISPATCH.epoch.load(Ordering::Acquire) == last_epoch && !cares_for_sound(primary_slot);
+            if spare_work::run(is_free) {
+                idle_spins = 0;
+                continue;
+            }
+            crate::memory_check::run(primary_slot, || is_free() && !spare_work::waits());
             if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
@@ -365,6 +370,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
                 if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
+                    && !spare_work::waits()
                     && !cares_for_sound(primary_slot)
                 {
                     enter_deep_idle_sti();
@@ -383,6 +389,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 }
                 if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
+                    && !spare_work::waits()
                     && !cares_for_sound(primary_slot)
                 {
                     unsafe {
@@ -1069,6 +1076,17 @@ pub fn wake_sleeping_core(slot: usize) {
     let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
     if AP_IN_CC6[slot].load(Ordering::SeqCst) && apic_id != u32::MAX {
         wake_ap(apic_id);
+    }
+}
+
+/// Wakes so many cores without work for [`crate::spare_work`]. The work must be ready before the call.
+pub fn wake_for_spare_work(count: usize) {
+    // A write to this line ends a sleep in MWAIT.
+    DISPATCH.background.fetch_add(1, Ordering::SeqCst);
+    let cores = (1..physical_cores().min(MAX_WORKERS)).rev();
+    let asleep = |slot: &usize| !DEDICATED_SLOTS[*slot].gate.is_reserved() && AP_IN_CC6[*slot].load(Ordering::SeqCst);
+    for slot in cores.filter(asleep).take(count) {
+        wake_sleeping_ap(slot);
     }
 }
 

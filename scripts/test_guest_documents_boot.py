@@ -3,7 +3,7 @@
 
 The name of the document tells the program how to save it: in place, through a new file and a rename,
 or with a backup file. Other documents meet a full volume, a second program, a volume that is
-read-only, a guest with an older file bridge and a power cut in the middle of a save. The disk loses its
+read-only, a guest with an older file bridge, two programs with one home and a power cut in the middle of a save. The disk loses its
 write cache at the power cut, so a document counts only when it reached the disk. A second boot opens
 the interrupted document again. A document keeps its address in the guests after this start.
 
@@ -46,7 +46,7 @@ PROGRAM = r"""#!/bin/bash
 f=$CRANOS_OPEN_FILE d=${f%/*} name=${f##*/} new='the new text'
 report() { echo "REPORT $name $*" | tr "\n\047" "  " >&2; exit 3; }
 # The first program already adds text to the held document when the second one opens it.
-[[ $name == hold* || $(< "$f") == "the old text" ]] || report "wrong text"
+[[ $name == hold* || $name == pair* || $(< "$f") == "the old text" ]] || report "wrong text"
 case $name in
 address*) report "path=$f" ;;
 in-place*) { printf '%s' "$new" > "$f"; } 2>/tmp/e; report "code=$? $(< /tmp/e)" ;;
@@ -60,6 +60,7 @@ full*)
     head -c 8G /dev/zero > "$d/t" 2>/tmp/e; code=$?
     rm "$d/t"; still=$(< "$f"); printf '%s' "$new" > "$d/t" && mv "$d/t" "$f"
     report "full=$code still=$still code=$? $(< /tmp/e)" ;;
+pair*) printf '%s' "${0##*/}" >> "$f"; exec sleep 1000 ;;
 half*) mv "$f" "$f~"; { printf 'the new'; exec sleep 1000; } > "$f" ;;
 other*)
     touch "$d/neighbour" "$d/../2" 2>/tmp/e; printf 'x' > "$d/neighbour"; cat "$d/neighbour" >/dev/null
@@ -74,10 +75,16 @@ hold*)
     report "refused" ;;
 esac
 """
-CATALOG = "docs editor Editor\ndocs second Second\nolder editor Older editor\n"
+CATALOG = """docs editor Editor
+docs second Second
+older editor Older editor
+docs left+share=left+home=dir:/vol0/homes/pair Left
+#group-home
+docs right+share=left Right
+"""
 
 
-def build_app_image(out, *, own_tools, programs=("editor", "second"), text=PROGRAM):
+def build_app_image(out, *, own_tools, programs=("editor", "second", "left", "right"), text=PROGRAM):
     """An image from an earlier builder. Its file bridge cannot save a document."""
     with tempfile.TemporaryDirectory(prefix="cranos-documents-", dir=out.parent) as directory:
         temp = Path(directory)
@@ -110,7 +117,7 @@ def build_disk(tmp, args, documents):
     build_data_disk(tmp / "docs.img", disk, root, args.app_kernel, args.storage_kernel)
     text = tmp / "text"
     text.write_text(OLD)
-    commands = ["mkdir /letters", f"write {tmp / 'older.img'} /cranos/older.img"]
+    commands = ["mkdir /letters", "mkdir /homes", f"write {tmp / 'older.img'} /cranos/older.img"]
     for index, name in enumerate(documents):
         path = f"/letters/{name}"
         commands += [f"write {text} {path}", f"set_inode_field {path} uid 1234", f"set_inode_field {path} gid 567",
@@ -255,6 +262,16 @@ def first_boot(t, disk, addresses):
     t.wait("no hidden file", lambda: not t.hidden())
     print(f"PASS the second program could only read, and the person stopped the first one at {size}", flush=True)
 
+    # Two programs with one home run in one guest, so both can change the document.
+    for program, wanted in (("left", f"{OLD}left.sh"), ("right", f"{OLD}left.shright.sh")):
+        text = t.open("pair.txt", f"docs/{program}")
+        assert can in text, text
+        t.wait(f"the text of {program}", lambda: vfs(t.d.client, "read", f"{FOLDER}/pair.txt")["text"] == wanted)
+    [session] = t.d.get("/vm/window")["sessions"]
+    t.d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session["surface_id"]})
+    t.wait("the end of both programs", lambda: not t.d.get("/vm/window")["active"])
+    print("PASS two programs with one home changed the same document", flush=True)
+
     # The power goes away while the program writes the new document.
     assert can in t.open("half.txt")
     t.wait("half of the new text", lambda: any(
@@ -313,7 +330,7 @@ def main():
         build_initrd(tmp / "CRANOSBL.CPO")
         (tmp / "LINUX.CFG").write_text(CATALOG)
         files = [(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")]
-        data, fixed = build_disk(tmp, args, [*saved, *kept, "hold.txt"])
+        data, fixed = build_disk(tmp, args, [*saved, *kept, "hold.txt", "pair.txt"])
 
         # Both starts use one boot volume, because it holds the secret for the addresses.
         esp, addresses = tmp / "esp.img", {}
@@ -343,7 +360,7 @@ def main():
         print("PASS each document is on the disk after the power cut, with its owner and its mode", flush=True)
         boot("second", lambda t: second_boot(t, addresses), data)
         replay_journal(data)
-        left = names(data) - {*saved, *kept, "hold.txt"}
+        left = names(data) - {*saved, *kept, "hold.txt", "pair.txt"}
         assert not left, left
         assert not {name for name in names(data) if "neighbour" in name}
 

@@ -340,7 +340,14 @@ fn dispatch(
             let image = open_wait::image(idx, entry, waited);
             let access = match host_target {
                 Some(host) if res.media.is_editable() && image == Image::Readable => {
-                    documents::access(entry, &host, live_window::grant_binding(idx), waited)
+                    // Programs with one home run in one guest, so they change the file together.
+                    let joins = || {
+                        if system_config::default_temporary(entry) {
+                            return None;
+                        }
+                        crate::zygote_bridge::find_home_host(entry).map(|(guest, _)| guest)
+                    };
+                    documents::access(entry, &host, live_window::grant_binding(idx).or_else(joins), waited)
                 }
                 _ => Access::Read(String::new()),
             };

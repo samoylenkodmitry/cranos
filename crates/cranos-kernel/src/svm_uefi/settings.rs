@@ -33,12 +33,15 @@ impl UefiDiskSet {
         for start in partitions(|sector, to| (&layer).read(sector * NVME_SECTOR_BYTES, to).is_ok())? {
             let Some(software) = places(&layer, start, SOFTWARE)? else { continue };
             // Windows writes the last settings when it closes its disk.
+            let not_closed = |why| format!("Windows was not shut down completely. {why}");
             if let Some(why) = windows_disk(&layer, 0, start).closes(FsKind::Ntfs, true) {
-                return Err(why.into());
+                return Err(not_closed(why));
             }
             let system = places(&layer, start, SYSTEM)?.ok_or("this Windows has no settings for its disks")?;
-            let letter = give_letter(&mut Registry::open(LayerFile { layer: &layer, places: system })?)?;
-            set_programs(&mut Registry::open(LayerFile { layer: &layer, places: software })?, letter)?;
+            let mut system = Registry::open(LayerFile { layer: &layer, places: system }).map_err(not_closed)?;
+            let mut software = Registry::open(LayerFile { layer: &layer, places: software }).map_err(not_closed)?;
+            let letter = give_letter(&mut system)?;
+            set_programs(&mut software, letter)?;
             kprintln!("[uefi] Windows opens the agent on {letter}: after the sign-in");
             return Ok(());
         }

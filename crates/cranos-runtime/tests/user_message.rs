@@ -257,6 +257,10 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
     assert_clean_toast(&no_disk);
     assert!(no_disk.contains("no Windows drive or image"), "{no_disk:?}");
 
+    let asleep = windows_vm_failure("Windows was not shut down completely. Windows sleeps on this disk.");
+    assert_clean_toast(&asleep);
+    assert!(asleep.contains("Start it without CranOS and shut it down."), "{asleep:?}");
+
     let bad_fw = windows_vm_failure(
         "invalid OVMF firmware size 1234 B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
     );

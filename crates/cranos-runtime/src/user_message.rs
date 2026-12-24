@@ -34,6 +34,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} cannot start: {stripped}. Close another program.")
     } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
+    } else if lower.contains("windows was not shut down") {
+        format!("{name} cannot start: Windows was not shut down. Start it without CranOS and shut it down.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
@@ -393,6 +395,7 @@ fn is_windows_already_running(lower: &str) -> bool {
 fn is_missing_windows_disk(lower: &str) -> bool {
     lower.contains("no nvme disks")
         || lower.contains("windows image found")
+        || lower.contains("has no windows")
         || lower.contains("disk:auto")
 }
 

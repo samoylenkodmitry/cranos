@@ -14,6 +14,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const SECOND: u64 = 1_000_000_000;
+const UNLISTED: &str = "CranOS cannot save the list of open programs. They keep their memory, but you must open \
+                        them yourself.";
 /// From here on the panel says that a guest writes slowly, and a click allows the next step.
 pub const SLOW_SAVE_NS: u64 = 10 * SECOND;
 /// From here on the panel says that a guest does not answer.
@@ -99,6 +101,10 @@ pub struct Program {
     pub alive_ns: u64,
     /// A window is open. The guest can run on after the last one.
     pub open: bool,
+    /// The person wants the program back at the next start, and CranOS can keep its memory.
+    pub returns: bool,
+    /// It drew nothing after the last key or click of the person.
+    pub hangs: bool,
     /// The display program of the guest goes on after [`Step::End`]. The one of an older Linux image does
     /// not know this order, so the guest would run on without a window.
     pub ignores_end: bool,
@@ -115,6 +121,11 @@ pub enum Disks {
     InUse,
     /// The memory of these closed programs still goes to a disk. The volumes save after it.
     Copying(Vec<String>),
+    /// The memory of these closed programs is only in the RAM. The volumes wait for the person. `full`:
+    /// the disk has no place for it. Otherwise the disk gave an error.
+    Lost { names: Vec<String>, full: bool },
+    /// The list of the programs for the next start is not on the disk. The volumes wait for the person.
+    Unlisted,
     Saving,
     /// A text for the person.
     Failed(String),
@@ -140,6 +151,8 @@ pub enum Step {
     Eject,
     /// Forget the copies of [`Disks::Copying`]. These programs start new.
     DropCopies,
+    /// The person accepts [`Disks::Lost`] or [`Disks::Unlisted`].
+    GoWithout,
     Finish(Goal),
 }
 
@@ -155,6 +168,8 @@ enum Stage {
     Ending { since: u64 },
     Stopped,
 }
+
+const KEPT: Way = Way::Snapshot { kept: true };
 
 #[derive(Clone, Debug)]
 struct Member {
@@ -204,6 +219,11 @@ impl Member {
             && self.program.picture == self.seen
     }
 
+    /// The memory of a program that hangs would hang again. A silent guest cannot make a copy.
+    fn keeps_memory(&self, now: u64) -> bool {
+        self.program.returns && !self.program.hangs && now.saturating_sub(self.program.alive_ns) < SILENT_NS
+    }
+
     fn advance(&mut self, now: u64) -> Option<Step> {
         let id = self.program.id;
         let consent = self.consent;
@@ -226,7 +246,7 @@ impl Member {
                 (Stage::Stopped, Step::Stop(id))
             }
             // CranOS cannot keep the memory after all. The program runs on.
-            (Stage::Keeping { .. }, Way::Snapshot { kept: false }) => {
+            (Stage::Keeping { .. }, way) if !self.program.returns && way != KEPT => {
                 self.stage = Stage::New;
                 return None;
             }
@@ -248,6 +268,7 @@ impl Member {
             }
             (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
             (_, Way::Signal) if consent => (Stage::Ending { since: now }, Step::End(id)),
+            (Stage::New, _) if self.keeps_memory(now) => (Stage::Keeping { since: now }, Step::Save(id)),
             (Stage::New, Way::Request) => {
                 self.waits_ns = 0;
                 self.seen = self.program.picture;
@@ -328,14 +349,16 @@ impl Member {
 #[derive(Clone, Debug)]
 enum Phase {
     Programs,
-    /// `drop_copies`: the click was about [`Disks::Copying`]. The volumes still save.
-    Disks { since: u64, anyway: bool, drop_copies: bool },
+    /// `without`: the click was about the memory or the list of the programs. The volumes still save.
+    Disks { since: u64, anyway: bool, without: bool },
     Finished,
 }
 
 #[derive(Clone, Debug)]
 struct Run {
     goal: Goal,
+    /// The programs come back at the next start.
+    returns: bool,
     origin: Origin,
     began: u64,
     /// The time of the last pass.
@@ -369,6 +392,8 @@ pub struct View {
     pub show: Option<String>,
     /// The label of the button that goes on by force.
     pub anyway: Option<&'static str>,
+    /// The person must decide about a loss. The first choice is "Cancel".
+    pub asks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -450,6 +475,7 @@ impl SessionEnd {
         self.outcome = Outcome::None;
         self.run = Some(Run {
             goal,
+            returns: false,
             origin,
             began: now,
             seen: now,
@@ -459,6 +485,13 @@ impl SessionEnd {
             disks: Disks::InUse,
         });
         Ok(())
+    }
+
+    /// The programs of this end come back at the next start. Only the caller of a new request asks for it.
+    pub fn bring_back(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.returns = true;
+        }
     }
 
     /// Keeps everything that still runs. A program that already saves and ends does not come back.
@@ -481,9 +514,9 @@ impl SessionEnd {
     /// request first.
     pub fn anyway(&mut self, now: u64) {
         let Some(run) = &mut self.run else { return };
-        if let Phase::Disks { anyway, drop_copies, .. } = &mut run.phase {
-            let copies = matches!(run.disks, Disks::Copying(_));
-            *(if copies { drop_copies } else { anyway }) = true;
+        if let Phase::Disks { anyway, without, .. } = &mut run.phase {
+            let volumes_wait = matches!(run.disks, Disks::Copying(_) | Disks::Lost { .. } | Disks::Unlisted);
+            *(if volumes_wait { without } else { anyway }) = true;
         }
         run.accept(now);
     }
@@ -579,7 +612,10 @@ impl Run {
     fn can_cancel(&self) -> bool {
         match self.phase {
             Phase::Programs => true,
-            Phase::Disks { .. } => matches!(self.disks, Disks::Failed(_) | Disks::Copying(_)),
+            Phase::Disks { .. } => matches!(
+                self.disks,
+                Disks::Failed(_) | Disks::Copying(_) | Disks::Lost { .. } | Disks::Unlisted
+            ),
             Phase::Finished => false,
         }
     }
@@ -587,7 +623,8 @@ impl Run {
     fn open(&self) -> Vec<String> {
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => return alloc::vec![why.clone()],
-            (Phase::Disks { .. }, Disks::Copying(names)) => return names.clone(),
+            (Phase::Disks { .. }, Disks::Copying(names) | Disks::Lost { names, .. }) => return names.clone(),
+            (Phase::Disks { .. }, Disks::Unlisted) => return alloc::vec![UNLISTED.into()],
             _ => {}
         }
         self.members.iter().map(|member| member.program.name.clone()).collect()
@@ -605,18 +642,23 @@ impl Run {
             return steps;
         }
         if matches!(self.phase, Phase::Programs) {
-            self.phase = Phase::Disks { since: now, anyway: false, drop_copies: false };
+            self.phase = Phase::Disks { since: now, anyway: false, without: false };
             if self.disks == Disks::InUse {
                 self.disks = Disks::Saving;
                 steps.push(Step::Eject);
             }
         }
-        if let Phase::Disks { since, drop_copies, .. } = &mut self.phase {
-            let clicked = core::mem::take(drop_copies);
-            if matches!(self.disks, Disks::Copying(_)) {
-                // The time of a slow disk starts after the copies.
+        if let Phase::Disks { since, without, .. } = &mut self.phase {
+            let clicked = core::mem::take(without);
+            let step = match self.disks {
+                Disks::Copying(_) => Some(Step::DropCopies),
+                Disks::Lost { .. } | Disks::Unlisted => Some(Step::GoWithout),
+                _ => None,
+            };
+            if step.is_some() {
+                // The time of a slow disk starts after this.
                 *since = now;
-                steps.extend(clicked.then_some(Step::DropCopies));
+                steps.extend(step.filter(|_| clicked));
             }
         }
         let anyway = matches!(self.phase, Phase::Disks { anyway: true, .. });
@@ -641,6 +683,7 @@ impl Run {
             cancel: member.is_undecided(),
             show: member.can_show().then(|| member.program.name.clone()),
             anyway: member.takes_consent(now).then_some("Force Quit"),
+            asks: false,
         })
     }
 
@@ -649,11 +692,17 @@ impl Run {
         let force = if restart { "Restart Anyway" } else { "Shut Down Anyway" };
         let mut view = View {
             goal: self.goal,
-            title: if restart { "The computer restarts" } else { "The computer shuts down" }.into(),
+            title: match self.goal {
+                Goal::Restart { .. } => "The computer restarts",
+                _ if self.returns => "The computer saves and shuts down",
+                _ => "The computer shuts down",
+            }
+            .into(),
             lines: Vec::new(),
             cancel: self.can_cancel(),
             show: self.next_to_show().map(|member| member.program.name.clone()),
             anyway: None,
+            asks: false,
         };
         if !self.members.is_empty() {
             view.lines = self
@@ -673,6 +722,20 @@ impl Run {
                 let line = |name| format!("{name} is being saved and comes back at the next start.");
                 view.lines.extend(names.iter().map(line));
                 view.anyway = Some(force);
+            }
+            (Phase::Disks { .. }, Disks::Lost { names, full }) => {
+                let why = if *full { "The disk has no place for" } else { "CranOS cannot write" };
+                let what = if *full { "" } else { " to the disk" };
+                view.lines.extend(names.iter().map(|name| {
+                    format!("{why} the memory of {name}{what}. {name} starts new and loses its unsaved work.")
+                }));
+                view.anyway = Some(force);
+                view.asks = true;
+            }
+            (Phase::Disks { .. }, Disks::Unlisted) => {
+                view.lines.push(UNLISTED.into());
+                view.anyway = Some(force);
+                view.asks = true;
             }
             (Phase::Disks { since, .. }, Disks::Saving | Disks::InUse) => {
                 if now.saturating_sub(*since) >= SLOW_DISK_NS {

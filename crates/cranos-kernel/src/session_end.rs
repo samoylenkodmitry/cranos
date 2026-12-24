@@ -246,7 +246,7 @@ fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
     let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
     let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
     let picture = Some(live_window::program_picture(guest, launch));
-    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, ignores_end: false, picture })
+    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, returns: false, hangs: false, ignores_end: false, picture })
 }
 
 fn end_one_of(guest: Binding, launch: u32, step: Step) {
@@ -435,7 +435,7 @@ fn stop(id: u64) {
 fn programs() -> Vec<Program> {
     let now = now_nanos();
     let without_window =
-        |id, name, way| Program { id, name, way, alive_ns: now, open: true, ignores_end: false, picture: None };
+        |id, name, way| Program { id, name, way, alive_ns: now, open: true, returns: false, hangs: false, ignores_end: false, picture: None };
     let mut out: Vec<Program> = live_window::running()
         .into_iter()
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)

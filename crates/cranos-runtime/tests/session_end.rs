@@ -23,7 +23,7 @@ impl Desk {
 
     fn start(&mut self, id: u64, name: &str, way: Way) {
         let (name, alive_ns) = (name.into(), self.now);
-        self.programs.push(Program { id, name, way, alive_ns, open: true, ignores_end: false, picture: None });
+        self.programs.push(Program { id, name, way, alive_ns, open: true, returns: false, hangs: false, ignores_end: false, picture: None });
     }
 
     fn program(&mut self, id: u64) -> &mut Program {
@@ -639,4 +639,96 @@ fn the_panel_leaves_the_window_with_the_question_free() {
     assert_eq!(corner(0.0, 0.0, 1920.0, 700.0), (1564.0, 885.0));
     assert_eq!(corner(600.0, 0.0, 1320.0, 1080.0), (12.0, 40.0));
     assert_eq!(corner(0.0, 0.0, 1920.0, 1080.0), usual, "a window over the whole screen");
+}
+
+/// "Save and Shut Down" with an editor and a program that must close.
+fn saves(returns: bool) -> Desk {
+    let mut desk = Desk::new(&[(1, "Editor", ASKS), (2, "Player", ASKS)]);
+    desk.program(1).returns = returns;
+    desk.end.request(Goal::PowerOff, Origin::Person, desk.now).unwrap();
+    desk.end.bring_back();
+    desk
+}
+
+#[test]
+fn a_program_that_comes_back_gets_no_question() {
+    let mut desk = saves(true);
+    assert_eq!(desk.pass(), [Step::Save(1), Step::Ask(2)]);
+    let view = desk.view();
+    assert_eq!(view.title, "The computer saves and shuts down");
+    assert_eq!(view.lines[0], "Editor is being saved and comes back at the next start.");
+    desk.ends(1);
+    desk.ends(2);
+    assert_eq!(desk.pass(), [Step::Eject]);
+}
+
+#[test]
+fn a_program_that_hangs_or_stays_silent_keeps_no_memory() {
+    let mut desk = saves(true);
+    desk.program(1).hangs = true;
+    assert_eq!(desk.pass(), [Step::Ask(1), Step::Ask(2)]);
+
+    let mut desk = saves(true);
+    desk.program(1).alive_ns = desk.now - SILENT_NS;
+    assert_eq!(desk.pass(), [Step::Ask(1), Step::Ask(2)]);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::End(1), Step::End(2)]);
+}
+
+#[test]
+fn a_program_that_cannot_be_saved_after_all_gets_the_question() {
+    let mut desk = saves(true);
+    assert_eq!(desk.pass(), [Step::Save(1), Step::Ask(2)]);
+    desk.program(1).returns = false;
+    assert_eq!(desk.wait(1, 0), [Step::Ask(1)]);
+}
+
+/// Both programs have ended, and the disks have this state.
+fn at_the_disks(disks: Disks) -> Desk {
+    let mut desk = saves(true);
+    desk.pass();
+    desk.ends(1);
+    desk.ends(2);
+    assert_eq!(desk.pass(), [Step::Eject]);
+    desk.disks = disks;
+    assert_eq!(desk.wait(3600, 0), [], "only the person decides");
+    desk
+}
+
+#[test]
+fn memory_without_a_place_on_the_disk_waits_for_the_person() {
+    for (full, line) in [
+        (true, "The disk has no place for the memory of Editor. Editor starts new and loses its unsaved work."),
+        (false, "CranOS cannot write the memory of Editor to the disk. Editor starts new and loses its unsaved work."),
+    ] {
+        let lost = Disks::Lost { names: vec!["Editor".into()], full };
+        let mut desk = at_the_disks(lost.clone());
+        let view = desk.view();
+        assert_eq!((view.lines[0].as_str(), view.asks, view.cancel), (line, true, true));
+        assert_eq!(view.anyway, Some("Shut Down Anyway"));
+        desk.end.anyway(desk.now);
+        assert_eq!(desk.pass(), [Step::GoWithout], "the volumes are still open");
+        assert_eq!(desk.pass(), [], "one click gives one answer");
+        desk.disks = Disks::Saving;
+        assert_eq!(desk.pass(), []);
+        desk.disks = Disks::Clean;
+        assert_eq!(desk.pass(), [Step::Finish(Goal::PowerOff)]);
+
+        let mut desk = at_the_disks(lost);
+        assert_eq!(desk.end.cancel(), []);
+        assert!(!desk.end.is_active());
+    }
+}
+
+#[test]
+fn a_list_that_is_not_saved_waits_for_the_person() {
+    let mut desk = at_the_disks(Disks::Unlisted);
+    let view = desk.view();
+    assert_eq!(
+        view.lines,
+        ["CranOS cannot save the list of open programs. They keep their memory, but you must open them yourself."]
+    );
+    assert!(view.asks && view.cancel);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.pass(), [Step::GoWithout]);
 }

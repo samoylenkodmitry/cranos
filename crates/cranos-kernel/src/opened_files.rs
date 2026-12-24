@@ -43,6 +43,9 @@ struct State {
 static STATE: SpinMutex<State> = SpinMutex::new(State { files: OpenedFiles::new(), waiting: VecDeque::new(), ticket: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// A write keeps the earlier list in this file.
+const COPY_PATH: &str = "/esp/EFI/cranos/OPENLIST.BAK";
+
 fn store_path() -> String {
     format!("/esp/EFI/cranos/{STORE_FILE_NAME}")
 }
@@ -60,10 +63,21 @@ fn with<T>(work: impl FnOnce(&mut OpenedFiles) -> T) -> T {
 
 /// Changes the list, and writes it when `work` returns `true`.
 fn change(work: impl FnOnce(&mut OpenedFiles) -> bool) {
-    let bytes = with(|files| work(files).then(|| files.encode()));
-    if let Some(bytes) = bytes
-        && let Err(reason) = fat32::write_file_safe(&store_path(), &bytes)
-    {
+    if let Some(bytes) = with(|files| work(files).then(|| files.encode())) {
+        save(&store_path(), &bytes);
+    }
+}
+
+/// Changes the list. The copy of the earlier list goes too, because it still has the names.
+fn take_out(work: impl FnOnce(&mut OpenedFiles) -> bool) {
+    if let Some(bytes) = with(|files| work(files).then(|| files.encode())) {
+        save(&store_path(), &bytes);
+        save(COPY_PATH, &bytes);
+    }
+}
+
+fn save(path: &str, bytes: &[u8]) {
+    if let Err(reason) = fat32::save(path, bytes) {
         kprintln!("[opened-files] the list is not on the disk: {reason}");
     }
 }
@@ -144,7 +158,7 @@ pub fn poll() {
 
 /// The person removed this program. A new program with its name starts with an empty list.
 pub fn removed(program: &str) {
-    change(|files| files.remove_program(program));
+    take_out(|files| files.remove_program(program));
 }
 
 /// The settings of a program gave it a new key.
@@ -191,6 +205,6 @@ pub fn list() -> Vec<ProgramFiles> {
 
 /// The person takes this file away from the program, also from one that runs and only reads it.
 pub fn forget(program: &str, number: u64) {
-    change(|files| files.forget(program, number));
+    take_out(|files| files.forget(program, number));
     crate::vfs_ro::take_back(number, |guest| live_window::containers_of(guest, 0).iter().any(|key| key == program));
 }

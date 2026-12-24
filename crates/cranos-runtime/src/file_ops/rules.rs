@@ -94,6 +94,18 @@ pub fn access(part: Partition) -> Access {
     }
 }
 
+/// Reason why nobody can copy from a partition. The service opens some disks for reading only, and
+/// such a disk can still be a source.
+pub fn closed_source(part: Partition, mounted: bool) -> Option<&'static str> {
+    if part.boot {
+        Some("Files cannot copy from the volume that starts CranOS.")
+    } else if part.service_runs {
+        (!mounted).then_some("The file service did not open this disk, so Files cannot copy from it.")
+    } else {
+        (!part.service_can_run).then_some("A copy needs the virtualization of an AMD processor. This computer does not offer it.")
+    }
+}
+
 /// Reason for a place that no partition holds, like the memory or the storage of CranOS.
 pub fn closed_place(vol: &str) -> &'static str {
     match vol.trim_end_matches(|c: char| c.is_ascii_digit()) {

@@ -624,6 +624,11 @@ def day(p, record):
         began = time.monotonic()
         time.sleep(3)
         steps.picture("after Ctrl and Q")
+        if surface in p.sessions():
+            # Firefox asks when it has more than one tab. The button to quit has the focus.
+            steps.note("the browser asks before it quits")
+            p.key("Enter")
+            began = time.monotonic()
         wait_for("end of the window", lambda: surface not in p.sessions(), 30)
         steps.number("the window went away after", round(time.monotonic() - began, 1), "s")
         told = [text for text in p.labels() if "ended without a warning" in text]

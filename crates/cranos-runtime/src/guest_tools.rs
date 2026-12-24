@@ -27,6 +27,10 @@ impl GuestTools {
         self.archive.len()
     }
 
+    pub fn bytes(&self) -> &'static [u8] {
+        self.archive
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         sha256_chunk(self.archive)
     }

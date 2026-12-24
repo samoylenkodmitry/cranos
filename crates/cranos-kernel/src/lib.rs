@@ -1325,8 +1325,7 @@ struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
-    warmed_base_pool: bool,
-    base_pool_after_ns: u64,
+    prepare_linux: bool,
 }
 
 impl BootAutostart {
@@ -1339,8 +1338,7 @@ impl BootAutostart {
             },
             net_deadline_ns: None,
             prewarmed_gpu: false,
-            warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
-            base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
+            prepare_linux: enabled,
         }
     }
 
@@ -1349,30 +1347,12 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
+        // The first launch of any app can use the same guest, even after a power-off.
+        // Check again after installation when the catalog was empty at startup.
+        if self.prepare_linux {
+            svm::linux_base::poll();
+        }
         if self.pending.is_empty() {
-            if !live_window::has_apps() {
-                tools::renew_old_template();
-            }
-            if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
-                self.warmed_base_pool = true;
-                if !live_window::has_apps() {
-                    let catalog = live_window::catalog();
-                    if let Some(primary) = catalog.iter().find(|e| {
-                        e.vr_grant.is_none()
-                            && !e.vrbus
-                            && e.render != Some(cranos_runtime::render::Backend::DirectGpu)
-                            && !cranos_runtime::app_model::is_demo_or_combo_entry(e)
-                    }) {
-                        let image = primary.image();
-                        if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::make_template(image, false) {
-                                Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
-                                Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
-                            }
-                        }
-                    }
-                }
-            }
             return false;
         }
         let now = cpu::now_nanos();

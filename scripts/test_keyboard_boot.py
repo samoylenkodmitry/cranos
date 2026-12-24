@@ -260,11 +260,11 @@ def types_with_each_layout(d):
 def the_page_of_the_settings(d):
     def page(tab):
         d.post("/desktop", {"action": "system_tab", "tab": tab})
-    # Nobody chose a layout yet, so the list comes from the Linux system on the disk.
-    assert d.config() == {"chosen": "", "layouts": "us,es", "found": True}, d.config()
+    # Nobody chose a layout yet, so the list of the Linux system on the disk became the setting.
+    assert d.config() == {"chosen": "us,es", "layouts": "us,es"}, d.config()
     page("keyboard")
     d.press(tag="keyboard:down:us")
-    wait(lambda: d.config() == {"chosen": "es,us", "layouts": "es,us", "found": False}, d.config)
+    wait(lambda: d.config() == {"chosen": "es,us", "layouts": "es,us"}, d.config)
     d.press(tag="keyboard:add")
     german = [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:") and c["label"] == "German"]
     d.press(tag=german[0]["tag"])
@@ -342,7 +342,7 @@ def main():
 
         def kept(d):
             d.state(keyboard_layout="de")
-            assert d.config() == {"chosen": "de,us", "layouts": "de,us", "found": False}, d.config()
+            assert d.config() == {"chosen": "de,us", "layouts": "de,us"}, d.config()
             print("PASS The list stays after a restart and starts with its first layout", flush=True)
 
         usb = (*machine_without_ps2(), "-device", "qemu-xhci,id=usb", "-device", "usb-kbd,id=keys,bus=usb.0")

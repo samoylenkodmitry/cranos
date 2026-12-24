@@ -65,6 +65,29 @@ pub fn sha256_chunk(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+/// The check of one chunk in several parts. The parts come in their order.
+pub struct ChunkCheck(Sha256);
+
+impl Default for ChunkCheck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkCheck {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn ends_with(self, hash: &[u8; 32]) -> bool {
+        self.0.finalize().as_slice() == hash
+    }
+}
+
 /// Architectural x86-64 segment descriptor captured from AMD SVM VMCB save area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentSnapshot {
@@ -1562,9 +1585,32 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        // The old per-image bases hold no user work. Retire them on upgrade only
+        // when the new system actually fits. A failed attempt leaves the index intact.
+        if key == crate::linux_base::KEY {
+            let mut kept = self.clone();
+            let mut removed = Vec::new();
+            kept.slots.retain(|s| {
+                if s.app_key == key {
+                    return false;
+                }
+                if s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@") {
+                    removed.push(s.app_key.clone());
+                    return false;
+                }
+                true
+            });
+            if kept.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
+                return None;
+            }
+            let at = kept.find_free_region(capacity_bytes, need_bytes, None)?;
+            *self = kept;
+            return Some((at, removed));
+        }
         self.slots.retain(|s| s.app_key != key);
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
-        self.slots.sort_by_key(|s| s.generation);
+        // A reproducible system copy always yields to the memory of a program.
+        self.slots.sort_by_key(|s| (!s.app_key.starts_with("base:"), s.generation));
         let mut removed = Vec::new();
         loop {
             let place = self

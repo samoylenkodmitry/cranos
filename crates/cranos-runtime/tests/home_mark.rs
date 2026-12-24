@@ -1,7 +1,7 @@
 use cranos_runtime::home_mark::*;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vfs_bridge::{STATUS_EIO, STATUS_ENOENT, STATUS_ENOSYS};
+use cranos_runtime::vfs_bridge::{STATUS_EIO, STATUS_ENOENT, STATUS_ENOSYS, STATUS_ESTALE, STATUS_OK};
 use cranos_runtime::vm_snapshot::{SnapshotImage, SnapshotManifest, app_slot};
 
 const EDITOR: Binding = Binding { instance: 7, surface: 70 };
@@ -15,8 +15,8 @@ fn folder(path: &str) -> Folder {
 
 fn homes() -> Homes {
     let mut homes = Homes::new();
-    homes.open(EDITOR, folder("/vol0/homes/editor"));
-    homes.open(MAIL, folder("/vol0/homes/mail"));
+    homes.open(EDITOR, folder("/vol0/homes/editor"), true);
+    homes.open(MAIL, folder("/vol0/homes/mail"), false);
     homes
 }
 
@@ -32,7 +32,7 @@ fn closed(answer: Option<i16>, now_ns: u64) -> (Homes, Vec<Watched>) {
 }
 
 fn watched(save: Save) -> Watched {
-    Watched { save, ok: true, left: None }
+    Watched { save, status: Some(STATUS_OK), left: None }
 }
 
 #[test]
@@ -81,7 +81,8 @@ fn a_program_without_a_watch_cannot_keep_its_memory() {
     for (answer, now) in answers {
         let (mut homes, ends) = closed(answer, now);
         let left = answer.is_none().then_some(TICKET);
-        assert_eq!(ends, [Watched { save: CLOSE, ok: false, left }]);
+        assert_eq!(ends, [Watched { save: CLOSE, status: answer, left }]);
+        assert!(!ends[0].ok());
         assert!(!homes.can_watch(70) && homes.can_watch(80) && homes.can_watch(90));
         assert_eq!(homes.keep(70), Some(Kept::Worthless));
         // The person clicks again, and now the service answers.
@@ -118,6 +119,12 @@ fn a_program_without_a_folder_needs_no_watch() {
 }
 
 #[test]
+fn a_restart_ends_the_marks_of_some_volumes() {
+    let homes = homes();
+    assert!(homes.lasts(70) && !homes.lasts(80) && homes.lasts(90), "90 has no home folder");
+}
+
+#[test]
 fn a_guest_is_never_the_desktop() {
     assert_eq!(origin(Binding { instance: 0, surface: 1 }), 0);
     for instance in [1, 65_534, 65_535, 65_536, u64::MAX] {
@@ -130,6 +137,7 @@ fn a_guest_is_never_the_desktop() {
 fn only_a_known_number_continues() {
     assert_eq!(Start::decide(Some(42), Some(0)), Start::Continue(42));
     assert_eq!(Start::decide(Some(42), Some(STATUS_ENOENT)), Start::Changed);
+    assert_eq!(Start::decide(Some(42), Some(STATUS_ESTALE)), Start::Stale);
     for answer in [None, Some(STATUS_EIO), Some(STATUS_ENOSYS)] {
         assert_eq!(Start::decide(Some(42), answer), Start::Unknown);
     }
@@ -144,6 +152,8 @@ fn only_a_known_number_continues() {
 fn a_lost_session_gets_a_notice() {
     let changed = Start::Changed.notice("Text Editor").unwrap();
     assert_eq!(changed, "Text Editor started fresh, because its files changed.");
+    let stale = Start::Stale.notice("Text Editor").unwrap();
+    assert_eq!(stale, "Text Editor started fresh, because its files changed or the computer restarted.");
     assert!(Start::Unknown.notice("Text Editor").unwrap().starts_with("Text Editor started fresh."));
     assert!(Start::New.notice("Text Editor").is_none() && Start::Continue(1).notice("Text Editor").is_none());
 }

@@ -74,7 +74,7 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
     };
     let forward = match prepare_rpc_v2(req.binding, request, max_payload) {
         VfsRpcDispatch::Immediate(reply) => return answer(out_magic, &reply),
-        VfsRpcDispatch::Local(_) => return give_back(slot, shared, DirectEnd::Local),
+        VfsRpcDispatch::Local(_) | VfsRpcDispatch::Later { .. } => return give_back(slot, shared, DirectEnd::Local),
         VfsRpcDispatch::StorageService(forward) => forward,
     };
     let op = forward.opcode();

@@ -15,6 +15,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
@@ -456,6 +457,8 @@ enum StorageReplyKind {
 pub struct PendingStorageReply {
     op: u16,
     kind: StorageReplyKind,
+    guest: Binding,
+    vol: String,
     after: Option<AfterStep>,
 }
 
@@ -509,6 +512,10 @@ impl PendingStorageReply {
     pub fn finish(&mut self, res: Result<VfsMessage, i16>) -> VfsReply {
         if let Some(after) = self.after.take() {
             after.run(self.op, &res);
+        }
+        let status = res.as_ref().map_or_else(|&status| status, |reply| reply.status);
+        if is_full(status) {
+            crate::disk_space::failed(self.guest, &self.vol);
         }
         match self.kind {
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
@@ -588,9 +595,9 @@ impl StorageVfsForward {
             aux1: self.aux1,
             payload: self.payload,
         };
-        let reply = PendingStorageReply { op: self.op, kind: self.kind, after: self.after };
         let sent =
             crate::storage_bridge::submit_while(&self.vol, self.require_rw, self.op, request, go_on)?;
+        let reply = PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol: self.vol, after: self.after };
         Some(sent.map(|ticket| (ticket, reply)))
     }
 
@@ -617,12 +624,16 @@ pub enum VfsRpcDispatch {
     StorageService(StorageVfsForward),
     /// Reads a disk with the drivers of the kernel. Only the desktop core may run it.
     Local(LocalRequest),
+    /// The drivers of the kernel can read this disk after its unmount. The caller asks again.
+    Later { op: u16 },
 }
 
 /// A request on the desktop core, after its local work.
 pub enum DesktopDispatch {
     Reply(VfsReply),
     StorageService(StorageVfsForward),
+    /// See [`VfsRpcDispatch::Later`].
+    Later { op: u16 },
 }
 
 impl VfsRpcDispatch {
@@ -632,6 +643,7 @@ impl VfsRpcDispatch {
             Self::Immediate(reply) => DesktopDispatch::Reply(reply),
             Self::Local(request) => DesktopDispatch::Reply(request.run()),
             Self::StorageService(forward) => DesktopDispatch::StorageService(forward),
+            Self::Later { op } => DesktopDispatch::Later { op },
         }
     }
 }
@@ -701,6 +713,9 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
                 Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => matches!(acc.target, ScopedVfsTarget::Host(_)),
                 _ => false,
             };
+            if reads_disk && acc.service_path().is_some_and(|place| crate::storage_bridge::is_unmounting(&place.vol)) {
+                return VfsRpcDispatch::Later { op };
+            }
             let request = LocalRequest { snap, acc, req, max_pay };
             if reads_disk { VfsRpcDispatch::Local(request) } else { VfsRpcDispatch::Immediate(request.run()) }
         }
@@ -945,6 +960,8 @@ pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRe
     match prepare_rpc_v2(id, req, max_payload).run_local() {
         DesktopDispatch::Reply(reply) => reply,
         DesktopDispatch::StorageService(fwd) => fwd.execute_sync(id),
+        // The desktop core itself runs this guest, so it cannot wait here.
+        DesktopDispatch::Later { op } => VfsReply::error(op, STATUS_EIO),
     }
 }
 

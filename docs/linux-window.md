@@ -1,6 +1,6 @@
 # Linux applications on the CranOS desktop
 
-The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork a stored template or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
+The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork the shared Linux snapshot or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
 
 CranOS manages the windows. Minimizing a window keeps the app running. Closing one app leaves the other apps in its group running. A temporary container discards its temporary files when it ends. An app can use a saved home without keeping its memory. A language model is optional.
 
@@ -130,7 +130,8 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
-- The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
+- The [common system](architecture.md#how-cranos-shares-linux) contains the guest tools. An update to those tools replaces one checkpoint before the first new app starts. The first click can wait for that work. The checkpoint has no dependency on the set of installed apps.
+- The common system fixes the virtual RAM map and processor count at preparation time. The checkpoint includes up to eight virtual CPUs. The first process sets its CPU affinity from the launch profile. A six-CPU game and a two-CPU calculator can inherit different CPU masks from the same checkpoint. The guest still sees the full online CPU count. The `+ram` setting cannot shrink the address map of a managed clone. Each VM allocates private pages on demand. A saved session can still resume with its previous settings.
 
 The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start. Its image has none of the commands from the archive.
 
@@ -341,6 +342,37 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 ```
 
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
+
+### Guest tests on GitHub
+
+The workflow [Guest test](../.github/workflows/guest-test.yml) runs one test with real Linux programs in CranOS on a GitHub runner. It starts only by hand. The branch can have no pull request.
+
+```sh
+gh workflow run guest-test.yml -f branch=my-branch -f test=test_guest_windows_boot.py
+gh run list --workflow guest-test.yml --limit 1
+gh run download RUN_ID --dir result
+```
+
+The workflow builds the EFI from the branch. A second run of the same commit takes the EFI of the first one. The results are the output of the test, the log of CranOS and the pictures. GitHub keeps them for three days.
+
+| Path for the arguments | Content |
+| :--- | :--- |
+| `dist/cranos.efi` | EFI of the branch |
+| `guest/desktop.img` | Image with the GTK 3 and GTK 4 demos, KeePassXC, Firefox and Chromium. The folder `guest` serves as `--bundle`. |
+| `guest/vmlinuz`, `guest/CRANOSBL.CPO` | Guest kernel `linux-lts` of Arch Linux and the initial file system from the branch |
+| `result/` | Everything in this folder comes back as a result. |
+
+The default arguments are `--efi dist/cranos.efi --kernel guest/vmlinuz --initrd guest/CRANOSBL.CPO --bundle guest --capture result/pictures`. Another test gets its own arguments with `-f args='...'`. Spaces separate the arguments, and quotes have no meaning.
+
+The image comes from a cache. The source of `main` builds a new one each week. A test of the image builder needs another way.
+
+CranOS starts guests only on an AMD processor with SVM. A runner has AMD or Intel by chance. A job on Intel ends after some seconds, and the workflow starts it again at most four times. At most four runs work at a time. The next ones wait.
+
+These runs are emulator results. They cannot do the following:
+
+- They measure no times, because CranOS and its guests run inside of a virtual machine of GitHub.
+- They have no graphics card. A program draws with the processor. A test must start the display server with `--no-vulkan --drm /dev/null`, as `test_guest_windows_boot.py` does.
+- They have 4 processors and 15 GB of memory for everything.
 
 
 ## Steam VR through the CranOS host

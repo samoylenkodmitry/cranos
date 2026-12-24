@@ -250,6 +250,8 @@ def own_title_bar(d):
         wait(f"{host} shows {numbers}", lambda ws: state(host)[:len(numbers)] == numbers)
 
     def button(host, from_right):
+        # A message covers the buttons of a large window for some seconds.
+        wait("no message", lambda ws: not d.controls(window="__toast"))
         view = d.control(window_id=host, tag="guest:view", reachable=True)
         d.click((round(view["x"] + view["w"]) - 32 * from_right + 16, round(view["y"]) + 16))
 

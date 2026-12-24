@@ -590,7 +590,7 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
 }
 
 #[test]
-fn the_common_linux_leaves_the_store_only_when_nothing_else_helps() {
+fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
     use cranos_runtime::{linux_base, vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot}};
     const MIB: u64 = 1 << 20;
     let mut index = SnapshotStoreIndex::default();
@@ -604,7 +604,8 @@ fn the_common_linux_leaves_the_store_only_when_nothing_else_helps() {
     }
     let removed = |mib: u64| index.clone().make_room(32 * MIB, mib * MIB, "c").map(|(_, removed)| removed);
     assert_eq!(removed(4), Some(vec!["base:desktop".to_string()]));
-    assert_eq!(removed(10), Some(vec!["base:desktop".to_string(), "a".into()]));
+    assert_eq!(removed(10), Some(vec!["base:@linux".to_string(), "base:desktop".into()]));
+    assert_eq!(removed(14), Some(vec!["base:desktop".to_string(), "a".into()]));
     assert_eq!(removed(20), Some(vec!["base:desktop".to_string(), "a".into(), "b".into()]));
     assert_eq!(removed(28).unwrap()[..2], ["base:@linux", "base:desktop"]);
 }

@@ -1647,12 +1647,13 @@ impl SnapshotStoreIndex {
             removed.extend(prepared);
             return Some((at, removed));
         }
-        // The common Linux is small, and each other program starts from it. It leaves only when the other
-        // entries give no place.
-        for keeps_linux in [true, false] {
+        // CranOS can make its own copies again, so they leave before the memory of a person. The common Linux
+        // is small, and each program starts from it. It leaves only when this saves the memory of a person or
+        // when nothing else is left.
+        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut index = next.clone();
-            let place = index.take_place(capacity_bytes, need_bytes, 1, |_, slot| {
-                !keeps_linux || slot.app_key != crate::linux_base::KEY
+            let place = index.take_place(capacity_bytes, need_bytes, 1, |index, slot| {
+                (linux || slot.app_key != crate::linux_base::KEY) && (persons || index.rank(slot).0 < 2)
             });
             if place.is_some() {
                 *self = index;

@@ -222,3 +222,16 @@ fn the_question_names_the_programs_that_must_save_first() {
         ["A, B and C cannot keep their memory. They ask you to save first and start new."]
     );
 }
+
+#[test]
+fn the_settings_file_keeps_the_choice() {
+    use cranos_runtime::system_config::SystemConfig;
+    let usual = SystemConfig::default().encode().unwrap();
+    let mut cfg = SystemConfig::default();
+    cfg.set_reopen(false);
+    let file = cfg.encode().unwrap();
+    assert!(String::from_utf8_lossy(&file[12..]).contains("restart.reopen=off\n"));
+    assert_eq!(SystemConfig::decode(&file).unwrap(), cfg);
+    cfg.set_reopen(true);
+    assert_eq!(cfg.encode().unwrap(), usual);
+}

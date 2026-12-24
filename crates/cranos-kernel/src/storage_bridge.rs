@@ -825,6 +825,11 @@ pub fn poll_last_eject() -> Disks {
     if (eject.ticket.is_none() || generation == 0) && save::holds_eject(generation != 0) {
         return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
     }
+    if eject.ticket.is_none()
+        && let Some(wait) = crate::reopen::before_eject()
+    {
+        return wait;
+    }
     if generation == 0 {
         if saves_home {
             return Disks::Saving;

@@ -15,10 +15,10 @@ use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
 use cranos_runtime::hotkeys::HotkeyAction;
-use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
+use cranos_runtime::session_end::{Area, Goal, View, Wish, panel_corner};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
-    ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
+    ButtonKind, CheckBox, IconButton, Label, PushButton, Segments, Slider, panel,
 };
 use cranos_shell::edge;
 use cranos_shell::icons::{AppIcon, Symbol, SymbolView};
@@ -553,8 +553,8 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);
     }
-    if let Some(goal) = d.end_dialog {
-        EndDialog(&shared, screen, goal);
+    if let Some(wish) = d.end_dialog {
+        EndDialog(&shared, screen, wish);
     }
     if let Some(question) = &d.link_question {
         crate::links::QuestionPanel(&shared, question, screen);
@@ -593,6 +593,7 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff)))
             .tag("menu:shutdown")
             .into(),
+        Command::new("Save and Shut Down…", act(shared, UiAction::AskSave)).tag("menu:save-shutdown").into(),
         MenuItem::Separator,
         Command::new("Lock Screen", act(shared, UiAction::LockScreen))
             .tag("menu:lock")
@@ -826,6 +827,7 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         MenuItem::Separator,
         Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).into(),
         Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff))).into(),
+        Command::new("Save and Shut Down…", act(shared, UiAction::AskSave)).into(),
     ]
 }
 
@@ -1229,16 +1231,25 @@ fn end_symbol(goal: Goal) -> Symbol {
 
 /// Question before a restart or a power off. No key confirms it.
 #[composable(no_skip)]
-fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
-    let mut about = String::from("Open programs can save their work first.");
-    let (width, mut height) = (300.0, 172.0);
+fn EndDialog(shared: &Shared, screen: Size, wish: Wish) {
+    let goal = wish.goal;
+    let mut lines = if wish.returns {
+        crate::reopen::promise()
+    } else {
+        vec![String::from("Open programs can save their work first.")]
+    };
+    let chooses = matches!(goal, Goal::Restart { .. });
+    let width = if wish.returns { 360.0 } else { 300.0 };
     let lost = crate::vm_snapshot_host::only_in_ram();
     if !lost.is_empty() {
         let names = lost.join(", ");
-        let line = format!("{names} will start new, because no disk has a place for the memory.");
-        height += 16.0 * (1.0 + libm::floorf(parts::text_width(&line, size::CAPTION) / (width - 3.0 * space::L)));
-        about = format!("{about}\n{line}");
+        lines.push(format!("{names} will start new, because no disk has a place for the memory."));
     }
+    let rows = |line: &String| 1.0 + libm::floorf(parts::text_width(line, size::CAPTION) / (width - 3.0 * space::L));
+    let more: f32 = lines.iter().map(rows).sum::<f32>() - 1.0;
+    let height = 172.0 + 16.0 * more + if chooses { 32.0 } else { 0.0 };
+    let about = lines.join("\n");
+    let verb = if wish.returns && !chooses { "Save and shut down" } else { goal.verb() };
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
         y: libm::roundf((screen.height - height) * 0.38),
@@ -1256,8 +1267,12 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
             move || {
                 let p = palette();
                 SymbolView(end_symbol(goal), 36.0, p.label);
-                Label(format!("{} the computer?", goal.verb()), strong(p.label, size::BODY), Modifier::empty());
-                Text(about.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                Label(format!("{verb} the computer?"), strong(p.label, size::BODY), Modifier::empty());
+                Text(about.clone(), Modifier::empty().test_tag("restart:about"), text(p.label_secondary, size::CAPTION));
+                if chooses {
+                    let choose = act(&shared, UiAction::ReopenPrograms(!wish.returns));
+                    CheckBox("restart:reopen".into(), "Reopen programs after the restart".into(), wish.returns, choose);
+                }
                 let shared = Rc::clone(&shared);
                 Row(
                     Modifier::empty().padding_each(0.0, space::S, 0.0, 0.0),
@@ -1270,7 +1285,7 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
                             goal.verb().into(),
                             ButtonKind::Destructive,
                             true,
-                            act(&shared, UiAction::EndSession(goal)),
+                            act(&shared, UiAction::EndSession(wish)),
                         );
                     },
                 );
@@ -1481,6 +1496,48 @@ fn Notifications(shared: &Shared, s: &UiShared) {
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
         return;
     }
+    if let Some(question) = crate::reopen::question() {
+        let name = question.item.label;
+        let (title, about, tags, labels) = if question.confirms {
+            (
+                format!("Start {name} new?"),
+                String::from("Its saved memory and its unsaved work are gone after that."),
+                ["reopen:cancel", "reopen:confirm"],
+                ["Cancel", "Start New"],
+            )
+        } else {
+            (
+                format!("{name} did not open"),
+                format!("The disk with its memory is missing. Connect the disk, then open {name}."),
+                ["reopen:close", "reopen:new"],
+                ["Close", "Start New"],
+            )
+        };
+        let height = 98.0 + 17.0 * banner_rows(&about) as f32;
+        let shared = Rc::clone(shared);
+        Banner("__reopen".into(), place(height), move || {
+            let (shared, title, about) = (Rc::clone(&shared), title.clone(), about.clone());
+            Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
+                let (title, about) = (title.clone(), about.clone());
+                Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
+                    Message(Symbol::Drive, title.clone(), about.clone());
+                });
+                let shared = Rc::clone(&shared);
+                Row(
+                    Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
+                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+                    move || {
+                        Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                        let kinds = [ButtonKind::Primary, ButtonKind::Destructive];
+                        for (at, kind) in kinds.into_iter().enumerate() {
+                            let answer = act(&shared, UiAction::AnswerReopen(at == 1));
+                            PushButton(tags[at].into(), labels[at].into(), kind, true, answer);
+                        }
+                    },
+                );
+            });
+        });
+    }
     let toast = s.desktop.toast_text.clone();
     if !toast.is_empty() {
         let height = 42.0 + 17.0 * banner_rows(&toast).min(5) as f32;
@@ -1569,6 +1626,8 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
         });
         let shared = Rc::clone(&shared);
         let (show, cancel, anyway) = (view.show.clone(), view.cancel, view.anyway);
+        // The Enter key gives the first choice.
+        let first = if view.asks { ButtonKind::Primary } else { ButtonKind::Normal };
         Row(
             Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
             RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
@@ -1584,7 +1643,7 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
                 if cancel {
                     let cancel = act(&shared, UiAction::CancelEnd(panel));
                     let tag = end_tag(panel, "session-end:cancel");
-                    PushButton(tag, "Cancel".into(), ButtonKind::Normal, true, cancel);
+                    PushButton(tag, "Cancel".into(), first, true, cancel);
                 }
                 if let Some(label) = anyway {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));

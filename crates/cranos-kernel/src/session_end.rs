@@ -18,13 +18,16 @@ use crate::live_window::{self, Running};
 use crate::net::RemoteEnd;
 use crate::sync::SpinMutex;
 use crate::ui::UiAction;
-use crate::{app_installer, file_ops, storage_bridge, svm_uefi, tools, zygote_bridge};
+use crate::desktop::DesktopState;
+use crate::{app_installer, file_ops, reopen, storage_bridge, svm_uefi, tools, zygote_bridge};
 
 static STATE: SpinMutex<SessionEnd> = SpinMutex::new(SessionEnd::new());
 /// Copies of the state for a caller that holds other locks.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
+/// The panel began to ask about a loss.
+static ASKED_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
 static QUITS: SpinMutex<Vec<Quit>> = SpinMutex::new(Vec::new());
 /// The program that comes to the front in the next pass of the desktop.
@@ -69,7 +72,13 @@ pub fn is_active() -> bool {
 /// Returns true when the person had time to read the names on the panel. A fast third press of a key
 /// must not end a program by force.
 pub fn panel_was_read() -> bool {
-    now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + READ_NS
+    let shown = BEGAN_NS.load(Ordering::Acquire).max(ASKED_NS.load(Ordering::Acquire));
+    now_nanos() >= shown + READ_NS
+}
+
+/// The volumes wait, because programs would lose their memory or their place on the list.
+pub fn asks_about_loss() -> bool {
+    session_view().is_some_and(|view| view.asks)
 }
 
 /// The number of the programs that still hold a restart or a shutdown.
@@ -193,7 +202,7 @@ pub fn memory_name(entry: &Entry) -> String {
     app_slot(&container_key(entry), home.as_deref())
 }
 
-fn forget_memory(name: &str) {
+pub fn forget_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }
@@ -246,7 +255,9 @@ fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
     let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
     let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
     let picture = Some(live_window::program_picture(guest, launch));
-    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, returns: false, hangs: false, ignores_end: false, picture })
+    let way = Way::Request;
+    let alive_ns = now_nanos();
+    Some(Program { id, name, way, alive_ns, open, returns: false, hangs: false, ignores_end: false, picture })
 }
 
 fn end_one_of(guest: Binding, launch: u32, step: Step) {
@@ -303,6 +314,18 @@ impl Drop for KeptMemory {
     }
 }
 
+/// Ends the session like [`request`]. The open programs come back at the next start.
+pub fn request_return(goal: Goal, desktop: &DesktopState) -> Result<(), &'static str> {
+    if is_active() {
+        return request(goal, Origin::Person);
+    }
+    let plan = reopen::plan(desktop);
+    request(goal, Origin::Person)?;
+    STATE.lock().bring_back();
+    reopen::begin(plan);
+    Ok(())
+}
+
 pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
     let now = now_nanos();
     let mut state = STATE.lock();
@@ -328,6 +351,9 @@ pub fn cancel(panel: u64) {
     let steps = STATE.lock().cancel();
     run(steps);
     leave();
+    if !is_active() {
+        reopen::cancel();
+    }
 }
 
 pub fn anyway(panel: u64) {
@@ -350,6 +376,9 @@ pub fn poll() -> Option<Goal> {
         Disks::InUse
     };
     let steps = STATE.lock().update(now_nanos(), programs, disks);
+    if !asks_about_loss() {
+        ASKED_NS.store(now_nanos(), Ordering::Release);
+    }
     run(steps);
     leave();
     let answered = now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + ANSWER_NS;
@@ -371,6 +400,9 @@ fn leave() {
 fn run(steps: Vec<Step>) {
     for step in steps {
         crate::kprintln!("[session] {step:?}");
+        if let Step::Ask(id) | Step::Write(id) | Step::End(id) | Step::Stop(id) = step {
+            reopen::ends(id, false);
+        }
         match step {
             Step::Ask(WINDOWS) => {
                 svm_uefi::request_graceful_shutdown();
@@ -380,7 +412,8 @@ fn run(steps: Vec<Step>) {
             Step::GoOn(_) => {}
             Step::Show(id) => *SHOW.lock() = Some(id),
             Step::Save(id) => {
-                crate::home_mark::save(id, true);
+                let saves = crate::home_mark::save(id, true);
+                reopen::ends(id, saves);
             }
             Step::Write(WINDOWS) => stop(WINDOWS),
             Step::Write(id) => with_guest(id, |guest| {
@@ -401,6 +434,7 @@ fn run(steps: Vec<Step>) {
                 storage_bridge::begin_last_eject();
             }
             Step::DropCopies => crate::vm_snapshot_store::save::abandon(),
+            Step::GoWithout => reopen::go_without(),
             Step::Finish(goal) => *FINISH.lock() = Some(goal),
         }
     }
@@ -426,6 +460,8 @@ fn stop(id: u64) {
         }
         id => {
             if let Some(guest) = live_window::running().iter().find(|guest| guest.id.surface == id) {
+                // An older copy of a program that ended by force does not come back.
+                FRESH.lock().push(id);
                 tools::close_guest(guest.id.instance, guest.app);
             }
         }
@@ -434,8 +470,17 @@ fn stop(id: u64) {
 
 fn programs() -> Vec<Program> {
     let now = now_nanos();
-    let without_window =
-        |id, name, way| Program { id, name, way, alive_ns: now, open: true, returns: false, hangs: false, ignores_end: false, picture: None };
+    let without_window = |id, name, way| Program {
+        id,
+        name,
+        way,
+        alive_ns: now,
+        open: true,
+        returns: false,
+        hangs: false,
+        ignores_end: false,
+        picture: None,
+    };
     let mut out: Vec<Program> = live_window::running()
         .into_iter()
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
@@ -458,6 +503,7 @@ fn programs() -> Vec<Program> {
 }
 
 fn program(guest: Running) -> Program {
+    let returns = guest.app && reopen::returns(&guest);
     let way = if !guest.app {
         Way::Nothing
     } else if guest.asks_windows || !guest.open {
@@ -475,7 +521,8 @@ fn program(guest: Running) -> Program {
     let name = shared_name(guest.id).unwrap_or(guest.name);
     let picture = guest.app.then_some(guest.picture);
     let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
-    Program { id, name, way, alive_ns, open: guest.open, ignores_end: guest.ignores_end, picture }
+    let Running { open, hangs, ignores_end, .. } = guest;
+    Program { id, name, way, alive_ns, open, returns, hangs, ignores_end, picture }
 }
 
 /// Names all programs of a shared guest, because they end together.

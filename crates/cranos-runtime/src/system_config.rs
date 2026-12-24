@@ -335,6 +335,8 @@ pub struct SystemConfig {
     pub keyboard_layouts: Vec<Layout>,
     pub keyboard_switch: KeyboardSwitch,
     pub idle: IdleConfig,
+    /// A restart does not open the programs again.
+    pub forgets_programs: bool,
     pub containers: Vec<ContainerPref>,
     /// Containers whose messages get no banner.
     pub muted: Vec<String>,
@@ -649,6 +651,11 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
     }
 
+    pub fn set_reopen(&mut self, reopens: bool) {
+        self.forgets_programs = !reopens;
+        self.unknown.retain(|line| !line.trim_start().starts_with("restart.reopen"));
+    }
+
     pub fn set_idle(&mut self, idle: IdleConfig) {
         self.idle = idle;
         self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
@@ -805,6 +812,9 @@ impl SystemConfig {
         }
         if !self.idle.lock {
             body.push_str("idle.lock=off\n");
+        }
+        if self.forgets_programs {
+            body.push_str("restart.reopen=off\n");
         }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -996,6 +1006,10 @@ impl SystemConfig {
                 },
                 "idle.lock" => match value {
                     "on" | "off" => cfg.idle.lock = value == "on",
+                    _ => cfg.unknown.push(String::from(raw_line)),
+                },
+                "restart.reopen" => match value {
+                    "on" | "off" => cfg.forgets_programs = value == "off",
                     _ => cfg.unknown.push(String::from(raw_line)),
                 },
                 "audio.volume_pct" => {

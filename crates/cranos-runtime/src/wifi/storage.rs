@@ -121,7 +121,8 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
 
 /// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen
 /// and its wrong attempts.
-const BOOT_VOLUME_SECRETS: [&str; 6] = ["token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK"];
+const BOOT_VOLUME_SECRETS: [&str; 7] =
+    ["token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", "REOPEN.DAT"];
 
 /// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots
 /// and spaces at the end of a FAT name.

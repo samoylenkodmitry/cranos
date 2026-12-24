@@ -346,9 +346,13 @@ impl Queue {
     }
 
     pub fn add(&mut self, item: Item) {
-        if self.items.iter().all(|other| other.app != item.app) {
+        if !self.has(&item.app) {
             self.items.push_back(item);
         }
+    }
+
+    pub fn has(&self, app: &BootApp) -> bool {
+        self.items.iter().any(|item| item.app == *app)
     }
 
     pub fn next(&self) -> Option<&Item> {
@@ -396,7 +400,10 @@ impl Places {
         Self(Vec::new())
     }
 
-    /// `program`: the name that its windows have on the desktop.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn expect(&mut self, program: &str, places: Vec<Place>, now: u64) {
         self.0.retain(|(name, until, _)| name != program && *until > now);
         if !places.is_empty() {

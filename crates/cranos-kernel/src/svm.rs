@@ -5761,7 +5761,10 @@ pub async fn run_installed_with_handoff(
         })
         // The program changes its home without a trace in the proof. After a loss of power the same
         // copy must not continue again. The mark does this work for a home folder.
-        .filter(|_| target.home.is_none() || crate::vm_snapshot_store::forget(&app_key))
+        .filter(|_| {
+            let once = target.home.is_some() || crate::reopen::works_once(&app_key);
+            !once || crate::vm_snapshot_store::forget(&app_key)
+        })
     } else {
         None
     };

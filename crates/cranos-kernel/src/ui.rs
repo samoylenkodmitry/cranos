@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranos_runtime::session_end::Goal;
+use cranos_runtime::session_end::{Goal, Wish};
 use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
 
@@ -239,7 +239,13 @@ pub enum UiAction {
     HotkeyAddApp(String),
     /// Asks the person before the end of the session.
     AskEnd(Goal),
-    EndSession(Goal),
+    /// The question of "Save and Shut Down".
+    AskSave,
+    EndSession(Wish),
+    /// The check box of the question before a restart.
+    ReopenPrograms(bool),
+    /// The answer for a program whose memory is on a missing disk. `true` starts it new.
+    AnswerReopen(bool),
     /// Keeps the programs of this panel. See [`crate::session_end::panels`].
     CancelEnd(u64),
     /// Brings the next program of this panel to the front that waits for the person.

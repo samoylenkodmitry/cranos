@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::session_end::Goal;
+use cranos_runtime::session_end::Wish;
 use cranos_runtime::system_config::BootApp;
 use cranos_runtime::volume_path::volume_kind;
 
@@ -360,7 +360,7 @@ pub struct DesktopState {
     /// Container that was in front when the clipboard opened. The panel sends to this one.
     pub clipboard_target: Option<cranos_runtime::surface::Binding>,
     /// The question before a restart or a power off.
-    pub end_dialog: Option<Goal>,
+    pub end_dialog: Option<Wish>,
     pub link_question: Option<crate::links::Question>,
     pub dock_overflow_open: bool,
     /// Tag of the dock icon with an open menu.

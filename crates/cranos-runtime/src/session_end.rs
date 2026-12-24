@@ -169,6 +169,14 @@ enum Stage {
     Stopped,
 }
 
+/// The question before a restart or a shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wish {
+    pub goal: Goal,
+    /// The open programs come back at the next start.
+    pub returns: bool,
+}
+
 /// The keys and clicks of the person since the last picture of a program. A program that hangs still
 /// has a guest that answers, so this is the only sign.
 #[derive(Clone, Copy, Debug, Default)]

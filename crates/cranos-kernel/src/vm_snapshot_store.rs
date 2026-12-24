@@ -36,6 +36,8 @@ use crate::vm_snapshot_host::LiveVmSnapshot;
 #[path = "vm_snapshot_store/create.rs"]
 pub mod create;
 #[path = "vm_snapshot_store/save.rs"]
+mod number;
+pub use number::{look, number, prepare_for_copies, saved_number, takes_copies};
 pub mod save;
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";

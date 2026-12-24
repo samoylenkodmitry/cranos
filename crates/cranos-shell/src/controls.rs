@@ -153,6 +153,44 @@ pub fn Switch(tag: String, name: String, on: bool, on_toggle: impl Fn() + 'stati
     );
 }
 
+/// A small box with its text. A question uses it for an additional choice.
+#[composable]
+pub fn CheckBox(tag: String, label: String, on: bool, on_toggle: impl Fn() + 'static) {
+    let p = palette();
+    Button(
+        tagged(Modifier::empty(), &tag)
+            .content_description(label.clone())
+            .semantics(move |c| c.toggled = Some(ToggleableState::from(on)))
+            .height(metric::CONTROL_H),
+        ButtonSpec::default(),
+        move || on_toggle(),
+        move || {
+            let label = label.clone();
+            Row(
+                Modifier::empty().fill_max_height(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Box(
+                        Modifier::empty()
+                            .size_points(15.0, 15.0)
+                            .background(if on { p.accent } else { p.control_pressed })
+                            .rounded_corners(4.0),
+                        BoxSpec::default().content_alignment(Alignment::CENTER),
+                        move || {
+                            if on {
+                                SymbolView(Symbol::Check, 11.0, p.on_accent);
+                            }
+                        },
+                    );
+                    Text(label.clone(), Modifier::empty(), text(p.label, size::BODY));
+                },
+            );
+        },
+    );
+}
+
 /// A row of two or more choices. One of them is selected.
 #[composable]
 pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: impl Fn(usize) + 'static) {

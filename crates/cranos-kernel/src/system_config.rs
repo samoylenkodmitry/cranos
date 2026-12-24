@@ -152,6 +152,8 @@ pub enum ConfigChange {
     /// An empty list goes back to the layouts that the system finds on the disks.
     SetKeyboardLayouts(Vec<Layout>),
     SetIdle(IdleConfig),
+    /// The open programs come back after a restart.
+    SetReopen(bool),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -204,6 +206,10 @@ pub fn keyboard_layouts() -> Vec<Layout> {
 
 pub fn idle() -> IdleConfig {
     CONFIG.lock().idle
+}
+
+pub fn reopens_programs() -> bool {
+    !CONFIG.lock().forgets_programs
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -313,6 +319,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
             ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
+            ConfigChange::SetReopen(reopens) => cfg.set_reopen(reopens),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()

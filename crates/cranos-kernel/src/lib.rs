@@ -99,6 +99,7 @@ mod pci_passthrough;
 mod persist;
 mod power;
 mod ps2;
+mod reopen;
 mod ring0;
 mod svm;
 mod svm_mmio;
@@ -169,7 +170,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
 use cranos_runtime::acpi_events::Event;
 use cranos_runtime::idle::Idle;
-use cranos_runtime::session_end::{Goal, Origin};
+use cranos_runtime::reopen::Item;
+use cranos_runtime::session_end::{Goal, Origin, Wish};
+use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
 
@@ -1295,11 +1298,13 @@ fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: de
 }
 
 struct BootAutostart {
-    pending: Vec<cranos_runtime::system_config::BootApp>,
+    pending: Vec<BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
     warmed_base_pool: bool,
     base_pool_after_ns: u64,
+    /// The programs of the last session did not take their turn yet.
+    takes_list: bool,
 }
 
 impl BootAutostart {
@@ -1314,6 +1319,7 @@ impl BootAutostart {
             prewarmed_gpu: false,
             warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
             base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
+            takes_list: enabled,
         }
     }
 
@@ -1322,6 +1328,11 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
+        if core::mem::take(&mut self.takes_list) {
+            reopen::take_list();
+            self.pending.retain(|app| !reopen::opens(app));
+        }
+        let returned = self.open_returning(shared, ui);
         if self.pending.is_empty() {
             if !live_window::has_apps() {
                 tools::renew_old_template();
@@ -1346,123 +1357,147 @@ impl BootAutostart {
                     }
                 }
             }
-            return false;
+            return returned;
         }
-        let now = cpu::now_nanos();
-        let deadline = *self
-            .net_deadline_ns
-            .get_or_insert(now.saturating_add(20_000_000_000));
-        let catalog = live_window::catalog();
-        if !self.prewarmed_gpu && !net::is_airgap() {
-            let needs_venus = self.pending.iter().any(|app| {
-                matches!(app, cranos_runtime::system_config::BootApp::Container(key)
-                    if catalog.iter().any(|e| {
-                        cranos_runtime::system_config::container_key(e) == *key
-                            && e.render == Some(cranos_runtime::render::Backend::Venus)
-                    }))
-            });
-            if needs_venus {
-                self.prewarmed_gpu = true;
-                gpu_bridge::prewarm_service_if_idle();
-            }
-        }
-        let mut still_pending = Vec::new();
-        let mut triggered_render = false;
+        let mut triggered_render = returned;
         for app in core::mem::take(&mut self.pending) {
-            match app {
-                cranos_runtime::system_config::BootApp::Builtin(b) => {
-                    let id = desktop::AppId::from_builtin_boot_app(b);
-                    refresh_app_open_state(shared, id);
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.open_or_focus(id);
-                        s.notify();
-                    }
-                    let _ = raise_builtin_window(ui, id);
-                    kprintln!(
-                        "[autostart] Opened built-in app {} at {}ms",
-                        b.id(),
-                        now / 1_000_000
-                    );
-                    triggered_render = true;
-                }
-                cranos_runtime::system_config::BootApp::Container(key) => {
-                    let Some(index) = catalog
-                        .iter()
-                        .position(|e| cranos_runtime::system_config::container_key(e) == key)
-                    else {
-                        kprintln!(
-                            "[autostart] Container '{}' not found in LINUX.CFG; skipping",
-                            key
-                        );
-                        continue;
-                    };
-                    if live_window::is_app_running(index) {
-                        continue;
-                    }
-                    let entry = &catalog[index];
-                    if entry.web || entry.vr_grant.is_some() {
-                        if net::is_airgap() {
-                            let msg = format!("Autostart '{}' skipped: air-gap mode", entry.label);
-                            kprintln!("[autostart] {msg}");
-                            let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(msg, now);
-                            s.notify();
-                            continue;
-                        }
-                        if !net::guest::can_open(entry.web, entry.vr_grant) {
-                            if now < deadline {
-                                still_pending
-                                    .push(cranos_runtime::system_config::BootApp::Container(key));
-                                continue;
-                            }
-                            let msg =
-                                format!("Autostart '{}' skipped: network unavailable", entry.label);
-                            kprintln!("[autostart] {msg}");
-                            let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(msg, now);
-                            s.notify();
-                            continue;
-                        }
-                    }
-                    let temporary = system_config::default_temporary(entry);
-                    let res = tools::start_guest(Some(index), temporary);
-                    if res.starts_with("error:") {
-                        kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
-                        let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(
-                            cranos_runtime::user_message::app_launch_failure(&entry.label, &res),
-                            now,
-                        );
-                        s.notify();
-                    } else {
-                        kprintln!(
-                            "[autostart] Started container '{}' ({}, {}) at {}ms",
-                            entry.label,
-                            if temporary { "temporary" } else { "saved" },
-                            res,
-                            now / 1_000_000
-                        );
-                        open_builtin_window(ui, shared, desktop::AppId::Guest);
-                        triggered_render = true;
-                    }
-                }
-                cranos_runtime::system_config::BootApp::App(app_id) => {
-                    match crate::app_registry::launch_app(&app_id, None, shared) {
-                        Ok(msg) => {
-                            kprintln!("[autostart] {msg} at {}ms", now / 1_000_000);
-                            triggered_render = true;
-                        }
-                        Err(err) => {
-                            kprintln!("[autostart] App '{app_id}' failed: {err}");
-                        }
-                    }
-                }
+            match self.open(&Item::usual(app.clone()), shared, ui) {
+                Opening::Opened => triggered_render = true,
+                Opening::Later => self.pending.push(app),
+                Opening::Not => {}
             }
         }
-        self.pending = still_pending;
         triggered_render
     }
+
+    /// Opens the programs of the last session one after the other.
+    fn open_returning(&mut self, shared: &Rc<core::cell::RefCell<ui::UiShared>>, ui: &mut CranposeHost) -> bool {
+        reopen::place_windows({
+            let s = shared.borrow();
+            (s.desktop.workspace_w(), s.desktop.workspace_h())
+        });
+        let Some(item) = reopen::next() else { return false };
+        match self.open(&item, shared, ui) {
+            Opening::Opened => reopen::opened(item),
+            Opening::Later => reopen::later(item),
+            Opening::Not => {}
+        }
+        true
+    }
+
+    fn open(
+        &mut self,
+        item: &Item,
+        shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+        ui: &mut CranposeHost,
+    ) -> Opening {
+        let now = cpu::now_nanos();
+        match &item.app {
+            BootApp::Builtin(b) => {
+                let id = desktop::AppId::from_builtin_boot_app(*b);
+                refresh_app_open_state(shared, id);
+                let shows = {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.open_or_focus(id);
+                    if let Some(place) = item.places.first() {
+                        reopen::place_builtin(&mut s.desktop, id, place);
+                    }
+                    s.notify();
+                    s.desktop.is_visible(id)
+                };
+                if shows {
+                    let _ = raise_builtin_window(ui, id);
+                }
+                kprintln!("[autostart] Opened built-in app {} at {}ms", b.id(), now / 1_000_000);
+                Opening::Opened
+            }
+            BootApp::Container(key) => {
+                let catalog = live_window::catalog();
+                let Some(index) = catalog.iter().position(|e| container_key(e) == *key) else {
+                    kprintln!("[autostart] Container '{key}' not found in LINUX.CFG; skipping");
+                    return Opening::Not;
+                };
+                if live_window::is_app_running(index) {
+                    return Opening::Not;
+                }
+                let entry = &catalog[index];
+                if (entry.web || entry.vr_grant.is_some())
+                    && let Err(opening) = self.waits_for_network(entry, shared, now)
+                {
+                    return opening;
+                }
+                let temporary = item.temporary || system_config::default_temporary(entry);
+                reopen::prepare(item, entry);
+                let res = tools::start_guest(Some(index), temporary);
+                if res.starts_with("error:") {
+                    kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
+                    let mut s = shared.borrow_mut();
+                    s.desktop
+                        .show_toast(cranos_runtime::user_message::app_launch_failure(&entry.label, &res), now);
+                    s.notify();
+                    return Opening::Not;
+                }
+                kprintln!(
+                    "[autostart] Started container '{}' ({}, {}) at {}ms",
+                    entry.label,
+                    if temporary { "temporary" } else { "saved" },
+                    res,
+                    now / 1_000_000
+                );
+                if let Some(place) = item.places.iter().find(|place| place.common) {
+                    let desktop = &mut shared.borrow_mut().desktop;
+                    reopen::place_builtin(desktop, desktop::AppId::Guest, place);
+                }
+                open_builtin_window(ui, shared, desktop::AppId::Guest);
+                Opening::Opened
+            }
+            BootApp::App(app_id) => match crate::app_registry::launch_app(app_id, None, shared) {
+                Ok(msg) => {
+                    kprintln!("[autostart] {msg} at {}ms", now / 1_000_000);
+                    Opening::Opened
+                }
+                Err(err) => {
+                    kprintln!("[autostart] App '{app_id}' failed: {err}");
+                    Opening::Not
+                }
+            },
+        }
+    }
+
+    /// A program with a network connection waits for the network, up to a limit after the start.
+    fn waits_for_network(
+        &mut self,
+        entry: &cranos_runtime::linux_app::Entry,
+        shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+        now: u64,
+    ) -> Result<(), Opening> {
+        let airgap = net::is_airgap();
+        if !self.prewarmed_gpu && !airgap && entry.render == Some(cranos_runtime::render::Backend::Venus) {
+            self.prewarmed_gpu = true;
+            gpu_bridge::prewarm_service_if_idle();
+        }
+        if !airgap && net::guest::can_open(entry.web, entry.vr_grant) {
+            return Ok(());
+        }
+        let deadline = *self.net_deadline_ns.get_or_insert(now.saturating_add(20_000_000_000));
+        if !airgap && now < deadline {
+            return Err(Opening::Later);
+        }
+        let why = if airgap { "air-gap mode" } else { "network unavailable" };
+        let msg = format!("Autostart '{}' skipped: {why}", entry.label);
+        kprintln!("[autostart] {msg}");
+        let mut s = shared.borrow_mut();
+        s.desktop.show_toast(msg, now);
+        s.notify();
+        Err(Opening::Not)
+    }
+}
+
+/// The answer to an attempt to open a program at the start.
+enum Opening {
+    Opened,
+    Later,
+    Not,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4428,7 +4463,7 @@ fn kernel_main(
                     // Each new press goes one step on, so a computer without a pointer can do it. A
                     // held key repeats its down event. Such a repeat confirms nothing.
                     let next = match asked {
-                        Some(goal) => Some(UiAction::EndSession(goal)).filter(|_| !delete_was_held),
+                        Some(wish) => Some(UiAction::EndSession(wish)).filter(|_| !delete_was_held),
                         None if session_end::is_active() => {
                             let next = UiAction::EndAnyway(session_end::SESSION);
                             Some(next).filter(|_| !delete_was_held && session_end::panel_was_read())
@@ -4436,6 +4471,11 @@ fn kernel_main(
                         None => Some(UiAction::AskEnd(Goal::Restart { entry: None })),
                     };
                     shared.borrow_mut().actions.extend(next);
+                    input_triggered_render = true;
+                    continue;
+                }
+                if key == KeyCode::Enter && asked.is_none() && session_end::asks_about_loss() {
+                    shared.borrow_mut().actions.push(UiAction::CancelEnd(session_end::SESSION));
                     input_triggered_render = true;
                     continue;
                 }
@@ -6643,13 +6683,40 @@ fn kernel_main(
                 UiAction::AskEnd(goal) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close_popovers();
-                    s.desktop.end_dialog = Some(goal);
+                    let returns = matches!(goal, Goal::Restart { .. }) && system_config::reopens_programs();
+                    s.desktop.end_dialog = Some(Wish { goal, returns });
                     s.notify();
                 }
-                UiAction::EndSession(goal) => {
+                UiAction::AskSave => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close_popovers();
-                    if let Err(why) = session_end::request(goal, Origin::Person) {
+                    s.desktop.end_dialog = Some(Wish { goal: Goal::PowerOff, returns: true });
+                    s.notify();
+                }
+                UiAction::ReopenPrograms(returns) => {
+                    let change = system_config::ConfigChange::SetReopen(returns);
+                    if let Err(why) = system_config::apply_change(change) {
+                        kprintln!("[session] {why}");
+                    }
+                    let mut s = shared.borrow_mut();
+                    if let Some(wish) = &mut s.desktop.end_dialog {
+                        wish.returns = returns;
+                    }
+                    s.notify();
+                }
+                UiAction::AnswerReopen(starts_new) => {
+                    reopen::answer(starts_new);
+                    shared.borrow_mut().notify();
+                }
+                UiAction::EndSession(wish) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close_popovers();
+                    let asked = if wish.returns {
+                        session_end::request_return(wish.goal, &s.desktop)
+                    } else {
+                        session_end::request(wish.goal, Origin::Person)
+                    };
+                    if let Err(why) = asked {
                         s.desktop.show_toast(why.into(), cpu::now_nanos());
                     }
                     s.notify();

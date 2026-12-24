@@ -185,6 +185,9 @@ pub fn decode_attempts(file: File) -> u32 {
 pub const FREE_ATTEMPTS: u32 = 5;
 const SECOND: u64 = 1_000_000_000;
 const LONGEST_WAIT: u64 = 15 * 60 * SECOND;
+/// A check waits for this time when the disk did not take the number of the attempt. A power cut then
+/// gives no fast attempts.
+const UNSAVED_WAIT: u64 = 30 * SECOND;
 
 /// The wait after `count` wrong attempts in a row.
 pub fn wait_ns(count: u32) -> u64 {
@@ -307,6 +310,8 @@ pub struct Screen {
     seed: ([u8; 16], u32),
     fresh: Option<Key>,
     work: Option<Derive>,
+    /// The check begins at this time. 0 means that the disk has the number of the attempt.
+    check_ns: u64,
     message: &'static str,
 }
 
@@ -322,6 +327,7 @@ impl Screen {
             seed: ([0; 16], MAX_ROUNDS),
             fresh: None,
             work: None,
+            check_ns: 0,
             message: "",
         }
     }
@@ -420,8 +426,13 @@ impl Screen {
                 let work = self.typed.derive(&key.salt, key.rounds);
                 self.attempts = self.attempts.saturating_add(1);
                 // The check begins after this write, so a power cut gives no new attempt. A disk that
-                // takes no write must not lock the person out. Then the count stays in the memory.
-                let _ = disk.write_attempts(self.attempts);
+                // takes no write must not lock the person out. The count then stays in memory, and the
+                // check waits. The wait begins with the key, so a slow write is a part of it.
+                self.check_ns = 0;
+                if disk.write_attempts(self.attempts).is_err() {
+                    self.check_ns = now_ns.saturating_add(UNSAVED_WAIT);
+                    self.message = "CranOS cannot save the number of attempts. Each attempt takes 30 seconds.";
+                }
                 self.work = Some(work);
                 self.typed.wipe();
             }
@@ -433,19 +444,28 @@ impl Screen {
                 self.turn(Some(Page::New), "The two passwords are different. Start again.");
             }
             Page::Again | Page::Check => {
+                self.check_ns = 0;
                 self.work = Some(self.typed.derive(&self.seed.0, self.seed.1));
                 self.typed.wipe();
             }
         }
     }
 
-    /// A check runs. The caller calls [`Self::work`] again soon.
+    /// A check runs or waits for its begin.
     pub fn is_busy(&self) -> bool {
         self.work.is_some()
     }
 
+    /// The caller calls [`Self::work`] again soon.
+    pub fn has_work(&self, now_ns: u64) -> bool {
+        self.is_busy() && now_ns >= self.check_ns
+    }
+
     /// Does a part of the check.
     pub fn work(&mut self, rounds: u32, now_ns: u64, disk: &mut impl Disk) {
+        if !self.has_work(now_ns) {
+            return;
+        }
         let (Some(page), Some(hash)) = (self.page, self.work.as_mut().and_then(|work| work.step(rounds))) else {
             return;
         };
@@ -460,7 +480,11 @@ impl Screen {
                 }
                 self.attempts = 0;
                 self.free_ns = 0;
-                let _ = disk.write_attempts(0);
+                // A disk that did not take the last number still has an older one. The next unlock with a
+                // good disk removes it.
+                if self.check_ns == 0 {
+                    let _ = disk.write_attempts(0);
+                }
                 match page {
                     Page::Current(Task::Remove) => self.save(None, page, disk),
                     Page::Current(_) => self.turn(Some(Page::New), ""),

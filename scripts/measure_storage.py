@@ -319,7 +319,9 @@ def used_profile(args, out):
         def first(person):
             with person.steps("first-start"):
                 measure(person, "page", "folder", "/vol0/cranos")
-            time.sleep(15)  # The end of the emulator is a power cut for the disk.
+            # The end of the emulator is a power cut for the disk. debugfs does not read the journal.
+            person.d.client.post_json("/storage/service/stop", {}, timeout=60)
+            wait_for("end of the storage service", lambda: person.d.get("/storage/service")["state"] == "stopped", 60)
 
         boot(tmp, args, disk, rows, first)
         subprocess.run(["debugfs", "-R", f"rdump /cranos/homes/{NAME}-page-folder {tmp}", f"{disk}?offset={START}"],

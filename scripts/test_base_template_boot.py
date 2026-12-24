@@ -331,6 +331,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '[[ $fib_txt == *10.77.0.2* ]] && cran0_ip=1\n'
                 'body=$(\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
+                '  printf "zone=%(%Z%z)T\\n" -1\n'
                 '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo MISSING)"\n'
                 '  printf "alpha=%s\\n" "$(test -e /host/alpha && echo PRESENT || echo ABSENT)"\n'
                 '  printf "link=%s\\n" "$(test -L "$HOME/Host/beta" && cat "$HOME/Host/beta/b.txt" || echo NONE)"\n'
@@ -672,6 +673,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     # 2. Warm base:btst (v2 cookie).
     warm_base_ms = warm_base(d, log, "btst")
     print(f"PASS [2/6] base:btst (v2) warm template captured in {warm_base_ms:.1f}ms", flush=True)
+    # The programs that start from the template get the zone of today, not the zone of the template.
+    d.post("/config", {"time_zone": "Asia/Tokyo"})
 
     # 3a. Group A from base:btst (+ warm sibling GroupA2 inside live group_a).
     off = len(log.read_text(errors="replace"))
@@ -682,7 +685,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_a = wait_vfs_report(d, "/vol0/homes/ga/report_ga1.txt")
-    assert rep_a["group"] == "group_a", rep_a
+    assert rep_a["group"] == "group_a" and rep_a["zone"] == "JST+0900", rep_a
     assert rep_a["alpha"] == "alpha-secret-a", rep_a
     assert rep_a["beta"] == "ABSENT", rep_a
     assert rep_a["link"] == "alpha-secret-a", rep_a
@@ -727,7 +730,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_b = wait_vfs_report(d, "/vol0/homes/gb/report_gb1.txt")
-    assert rep_b["group"] == "group_b", rep_b
+    assert rep_b["group"] == "group_b" and rep_b["zone"] == "JST+0900", rep_b
     assert rep_b["beta"] == "beta-secret-b", rep_b
     assert rep_b["alpha"] == "ABSENT", rep_b
     assert rep_b["link"] == "beta-secret-b", rep_b
@@ -929,7 +932,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1m = wait_vfs_report(d, "/vol0/homes/v1m/report_v1m.txt")
-    assert rep_v1m["alpha"] == "alpha-secret-a" and rep_v1m["init_mode"] == "shell" and rep_v1m["zone"] == "IST+0530", rep_v1m
+    assert rep_v1m["alpha"] == "alpha-secret-a" and rep_v1m["init_mode"] == "shell" and rep_v1m["zone"] == "JST+0900", rep_v1m
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1m})
     wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1m = log.read_text(errors="replace")[off:]
@@ -944,7 +947,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1g = wait_vfs_report(d, "/vol0/homes/v1g/report_v1g.txt")
-    assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell" and rep_v1g["zone"] == "IST+0530", rep_v1g
+    assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell" and rep_v1g["zone"] == "JST+0900", rep_v1g
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1g})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta_v1g = log.read_text(errors="replace")[off:]

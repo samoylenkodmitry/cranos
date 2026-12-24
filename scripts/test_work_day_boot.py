@@ -5,8 +5,9 @@ first  starts CranOS with an empty disk. It shows what a new user reads before t
 day    installs a browser, a second program in the same container and a package from the AUR. Then it
        types, copies, downloads, opens files, plays a sound, restarts and ends programs.
 full   starts from the disks of the case install and saves files until the disk is full.
-old    starts one program of each --old image with a new home. Take images that an older CranOS made.
-       A new CranOS must start them without a new install.
+old    starts one program of each --old image two times. Take images that an older CranOS made. A new
+       CranOS must start them without a new install. Their homes are on an NTFS disk, as on a computer
+       with Windows. A browser also starts with a very small window that its profile saved.
 
 The test clicks and types. It reads the web page from the screen. A failed step does not stop the
 others. The table at the end lists each step and each fault that a person would notice.
@@ -32,6 +33,7 @@ from day_steps import NO_ANSWER, NotRun, Page, Steps, connect, folder_support, p
 from linux_guest import surfaces
 from make_usb_image import build_image
 from test_disk_faults_boot import Monitor
+from test_file_ops_boot import WINDOWS, write_disk
 from test_ext4_boot import build_gpt_ext4_disk
 from test_task_boot import probe
 
@@ -721,12 +723,50 @@ def hurt(p, browser, home):
 
 def old_programs(p):
     """Start the programs of older images. A new CranOS brings its own start scripts for them."""
+    steps, d = p.steps, p.d
+
+    def start(entry):
+        p.start(entry)
+        sizes = [(w["w"], w["h"]) for w in d.get("/vm/window")["v2_windows"]]
+        steps.note(f"windows: {sizes}")
+        assert not sizes or max(w for w, _ in sizes) >= 200, "a person cannot use a window of this size"
+
+    def memory(entry):
+        """Return how often a program came back from its kept memory. The value is None without this memory."""
+        name = f"app:{entry['image']}/{entry['program']}"
+        return next((s["clones_spawned"] for s in d.get("/vm/snapshots")["snapshots"]
+                     if s["name"].partition("~")[0] == name), None)
+
     for path, program in p.args.old:
-        with p.steps(f"start {program} of the image {path.stem}"):
-            p.steps.ready()
+        first = f"start {program} of the image {path.stem}"
+        with steps(first):
             entry = next(e for e in p.catalog() if (e["image"], e["program"]) == (path.stem, program))
-            p.start(entry)
+            steps.note(f"home: {entry['home_dir']}")
+            start(entry)
             p.end_all()
+        with steps(f"start {program} from its kept memory", needs=[first]):
+            steps.ready()
+            wait_for("kept memory", lambda: memory(entry) is not None, 60)
+            start(entry)
+            assert memory(entry), "the program started from the beginning"
+            p.end_all()
+        if program == "firefox":
+            with steps(f"start {program} with a small saved window", needs=[first]):
+                steps.ready()
+                save_size(p, "/" + entry["home_dir"].strip("/"), 500, 120)
+                start(entry)
+                p.end_all()
+
+
+def save_size(p, home, width, height):
+    """Change the size of the main window in the profile of Firefox. Firefox opens with it."""
+    base = next(base for base in ("/.mozilla/firefox", "/.config/mozilla/firefox") if p.folder(home + base))
+    path = next(f"{home}{base}/{name}/xulstore.json" for name in p.folder(home + base)
+                if "xulstore.json" in p.folder(f"{home}{base}/{name}"))
+    text = json.dumps({"chrome://browser/content/browser.xhtml": {"main-window": {
+        "screenX": "0", "screenY": "0", "width": str(width), "height": str(height), "sizemode": "normal"}}})
+    p.vfs("write", path, text=text)
+    p.steps.note(f"{path}: {width} x {height}")
 
 
 def full_disk(p):
@@ -829,6 +869,17 @@ def clean(disk):
     part.unlink()
 
 
+def windows_disk(tmp):
+    """Make a second drive with one NTFS volume, or return None without mkntfs."""
+    if not shutil.which("mkntfs"):
+        return None
+    part, disk = tmp / "windows.part", tmp / "windows.img"
+    subprocess.run(["truncate", "-s", "3G", part], check=True)
+    subprocess.run(["mkntfs", "-F", "-Q", "-q", part], check=True, stdout=subprocess.DEVNULL)
+    write_disk(disk, [(part, WINDOWS)])
+    return disk
+
+
 def fill(disk, room):
     """Reserve blocks of the first partition until `room` MiB stay free."""
     def ask(command, *options):
@@ -873,6 +924,7 @@ def boot(case, args):
     with tempfile.TemporaryDirectory(prefix="cranos-day-", dir=args.work) as directory:
         tmp = Path(directory)
         catalog, files, folders = "", {}, ["/docs"]
+        windows = windows_disk(tmp) if case == "old" else None
         seed = tmp / "pkgbuilder.img"
         if case == "first":
             seed = tmp / "empty.txt"
@@ -887,7 +939,9 @@ def boot(case, args):
             files["/docs/note.txt"] = tmp / "note.txt"
             if case == "old":
                 files.update({f"/cranos/{path.name}": path for path, _ in args.old})
-                catalog += "".join(f"{path.stem} {program}+home=dir:/vol0/homes/{path.stem}-{program} Old {program}\n"
+                # The first volume with NTFS is the small one at the end of the test disk.
+                homes = "/ntfs1/homes" if windows else "/vol0/homes"
+                catalog += "".join(f"{path.stem} {program}+web+home=dir:{homes}/{path.stem}-{program} Old {program}\n"
                                    for path, program in args.old)
             elif args.image:
                 files["/cranos/desktop.img"] = test_image(tmp, args.image)
@@ -933,10 +987,12 @@ def boot(case, args):
                         day(person, record)
                     else:
                         {"first": first_start, "full": full_disk, "old": old_programs}[case](person)
+                    if case == "old" and not windows:
+                        person.steps.not_tested("a home on NTFS, because this computer has no mkntfs")
                     return person.steps
 
         try:
-            return probe(tmp, esp, model_disk=disk, memory_mib=8192 if case == "first" else 20480, cpus=8,
+            return probe(tmp, esp, model_disk=disk, volumes=[windows] if windows else [], memory_mib=8192 if case == "first" else 20480, cpus=8,
                          allow_web=True, allow_reboot=True, console_token=token, no_vnc=True, audio_capture=record,
                          extra_devices=["-qmp", f"unix:{endpoint},server=on,wait=off"], exercise=exercise)
         finally:
@@ -977,6 +1033,14 @@ def main():
     if "old" in cases and not args.old:
         parser.error("the case old needs --old")
     results = [boot(case, args) for case in cases]
+    last = results[-1]
+    if {"day", "install"} & set(cases):
+        if not args.gpu:
+            last.not_tested("a program with the graphics card, because the emulator has none and the installer got no for it")
+        if "chrome" in args.aur:
+            last.not_tested(f"pages in {args.aur}, because it asks a person to accept its terms first")
+    if cases != ["first"] and "old" not in cases:
+        last.not_tested("programs and homes from an older CranOS, see --case old")
     print("\n".join(steps.table() for steps in results), flush=True)
     failed = [name for steps in results for name in steps.failed()]
     print(json.dumps({"failed": failed, "faults": sum(len(steps.faults) for steps in results)}))

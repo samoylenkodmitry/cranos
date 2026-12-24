@@ -37,7 +37,7 @@ class Steps:
 
     def __init__(self, desktop, folder, log=None):
         self.desktop, self.folder, self.log = desktop, folder, log
-        self.rows, self.faults, self.numbers = [], [], {}
+        self.rows, self.faults, self.numbers, self.gaps = [], [], {}, []
         folder.mkdir(parents=True, exist_ok=True)
 
     def __call__(self, name, needs=()):
@@ -70,6 +70,12 @@ class Steps:
         """Record what a person would complain about. The step goes on."""
         self.faults.append({"step": self.name, "text": text, "picture": self.picture("fault")})
         self.note(f"FAULT {text}")
+
+    def not_tested(self, text):
+        """Name something that this run leaves out. The table shows it, so that nobody reads a pass for it."""
+        if text not in self.gaps:
+            self.gaps.append(text)
+            self.write()
 
     def picture(self, label):
         name = f"{len(self.rows) + 1:02}-{slug(self.name)}-{slug(label)}.png"
@@ -118,7 +124,7 @@ class Steps:
             return ""
 
     def write(self):
-        result = {"steps": self.rows, "faults": self.faults, "numbers": self.numbers}
+        result = {"steps": self.rows, "faults": self.faults, "numbers": self.numbers, "not tested": self.gaps}
         (self.folder / "result.json").write_text(json.dumps(result, indent=1) + "\n")
 
     def table(self):
@@ -126,6 +132,7 @@ class Steps:
         lines = [f"{row['name']:<{width}}  {row['state']:<7}  {row['seconds']:>6} s  {row.get('reason', '')}"
                  for row in self.rows]
         lines += [f"fault: {fault['step']}: {fault['text']} ({fault['picture']})" for fault in self.faults]
+        lines += [f"not tested: {gap}" for gap in self.gaps]
         return "\n".join(lines)
 
     def failed(self):

@@ -23,7 +23,7 @@ use cranpose::prelude::*;
 pub use cranos_runtime::lock::Task;
 
 use crate::cranpose_host::CranposeHost;
-use crate::input::{self, InputEvent, KeyCode};
+use crate::input::{self, InputEvent, KeyCode, KeyedEvent};
 use crate::sync::SpinMutex;
 use crate::ui_kit::counted;
 use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
@@ -239,17 +239,19 @@ impl Cover {
     }
 
     /// Takes a key. The other events go to the user interface.
-    pub fn takes(&mut self, event: InputEvent) -> bool {
-        let press = match event {
+    pub fn takes(&mut self, keyed: &KeyedEvent) -> bool {
+        let press = match keyed.event {
             InputEvent::KeyDown { key, ctrl, shift, alt } if switches_layout(key, ctrl, shift, alt) => {
-                input::next_layout();
+                if !keyed.repeat {
+                    input::next_layout();
+                }
                 return true;
             }
             InputEvent::KeyDown { ctrl: true, .. } | InputEvent::KeyDown { alt: true, .. } => return true,
             InputEvent::KeyDown { key, .. } => match key {
                 KeyCode::Char(letter) => Press::Char(letter),
                 KeyCode::Backspace => Press::Backspace,
-                KeyCode::Enter => Press::Enter,
+                KeyCode::Enter if !keyed.repeat => Press::Enter,
                 KeyCode::Escape => Press::Escape,
                 _ => return true,
             },

@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_MAGIC, DiskSnapshotHeader, SnapshotManifest, SnapshotStoreSlot, decode_disk_header,
+    DiskSnapshotHeader, SnapshotManifest, SnapshotStoreSlot, decode_disk_header, has_disk_magic,
 };
 
 use super::{STEP_NS, STORE, StoreBacking, cache_name, ensure_store_open};
@@ -106,7 +106,7 @@ impl Load {
 
     /// Takes the start of the header or the whole header. Then the load gets its RAM.
     fn take_header(&mut self, bytes: &[u8], accept: &dyn Fn(&SnapshotManifest) -> bool) -> Result<(), Fault> {
-        let len = bytes.strip_prefix(DISK_SNAPSHOT_MAGIC.as_slice());
+        let len = bytes.get(8..).filter(|_| has_disk_magic(bytes));
         let len = len.and_then(|rest| rest.first_chunk()).map(|len| u32::from_le_bytes(*len) as usize);
         self.header_len = len.filter(|len| (PREFIX..=MAX_HEADER).contains(len)).ok_or(Fault::Refused)?;
         if bytes.len() < self.header_len {
@@ -118,12 +118,13 @@ impl Load {
         }
         let chunks = self.with_store(|store| {
             let mut chunks = Vec::with_capacity(header.manifest.chunks.len());
-            for (desc, offset) in header.manifest.chunks.iter().zip(&header.chunk_offsets) {
+            let stored = header.chunk_offsets.iter().zip(&header.stored);
+            for (desc, (offset, &len)) in header.manifest.chunks.iter().zip(stored) {
                 if desc.byte_len as usize != CHUNK {
                     return Err(Fault::Refused);
                 }
                 let place = self.slot.offset.saturating_add(*offset);
-                let places = store.translate_slices(place, CHUNK).ok_or(Fault::Read)?;
+                let places = store.translate_slices(place, len as usize).ok_or(Fault::Read)?;
                 chunks.push(ChunkPlaces { places, sha256: desc.sha256 });
             }
             Ok(ChunkReader::new(store.disk, &chunks)?)

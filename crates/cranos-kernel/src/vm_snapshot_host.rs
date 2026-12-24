@@ -868,14 +868,6 @@ pub(crate) unsafe fn restore_vcpu_to_vmcb_full(
     *guest_xcr0 = vc.xcr0.max(1);
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
 /// Constructs a per-clone [`SnapshotCookie`] seeded with live UTC epoch seconds and fresh
 /// 256-bit entropy so every CoW clone gets unique TLS/UUID/machine-id state and target URL/file.
 pub(crate) fn make_fresh_cookie(
@@ -884,16 +876,8 @@ pub(crate) fn make_fresh_cookie(
     open_file: &str,
 ) -> SnapshotCookie {
     let epoch_secs = crate::local_time::unix_or_built();
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let mut seed = tsc
-        ^ restore_gen.wrapping_mul(0xD1B5_4A32_D192_ED03)
-        ^ epoch_secs.wrapping_shl(17);
-    let rng64 = [
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-    ];
+    let seed: [u8; 32] = crate::pal::random();
+    let rng64 = core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|byte| seed[i * 8 + byte])));
     SnapshotCookie {
         flags: 0,
         restore_gen,

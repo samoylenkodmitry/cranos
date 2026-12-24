@@ -4480,6 +4480,15 @@ impl NetStack {
         } else if method == "POST" && path_base == "/storage/service/stop" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::StopStorageService { conn_idx });
+        } else if method == "GET" && path_base == "/storage/sticks" {
+            let body = format!("{}\n", crate::sticks::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/sticks" {
+            let body = match crate::sticks::api(body_part) {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(why) => serde_json::json!({ "ok": false, "error": why }),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &format!("{body}\n"));
         } else if method == "POST" && path_base == "/storage/vfs" {
             let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
                 Ok(v) => {
@@ -5254,6 +5263,7 @@ impl NetStack {
     }
 
     fn receive_address(&mut self, iface: IfaceId, frame: &[u8]) -> bool {
+        crate::pal::event_time();
         let Some(idx) = self.iface_idx(iface) else {
             return false;
         };

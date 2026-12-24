@@ -7,7 +7,8 @@ extern crate alloc;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, PlatformSnapshot, SnapshotChunkDesc, SnapshotImage, SnapshotManifest,
-    SnapshotStoreSlot, VcpuSnapshot, encode_store_index, newest_store_index,
+    SnapshotStoreIndex, SnapshotStoreSlot, VcpuSnapshot, encode_disk_snapshot, encode_store_index, newest_store_index,
+    sha256_chunk,
 };
 use cranos_runtime::kept_memory::Rules;
 use std::sync::Mutex;
@@ -735,14 +736,41 @@ fn manifest_of(key: &str, chunks: usize) -> SnapshotManifest {
     }
 }
 
-/// The memory of a closed program. All chunks have the same pattern.
+/// The memory of a program begins with `fill`. LZ4 finds no pattern in it, so it keeps its size on the disk.
+/// From [`SPARSE`] on the memory is empty behind its first block.
+fn memory(fill: u8) -> &'static [u8] {
+    static ALL: Mutex<Vec<(u8, &[u8])>> = Mutex::new(Vec::new());
+    let mut all = ALL.lock().unwrap();
+    if let Some((_, memory)) = all.iter().find(|(of, _)| *of == fill) {
+        return memory;
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut memory: Vec<u8> = (0..2 * MIB / 8)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state ^ u64::from(fill)).to_le_bytes()
+        })
+        .collect();
+    if fill >= SPARSE {
+        memory[256 * 1024..].fill(0);
+    }
+    memory[0] = fill;
+    let memory = memory.leak();
+    all.push((fill, memory));
+    memory
+}
+
+const SPARSE: u8 = 200;
+
+/// The memory of a closed program. All chunks are the same.
 fn start_large(key: &str, fill: u8, chunks: usize) {
     start_copy(key, fill, chunks, false);
 }
 
 fn start_copy(key: &str, fill: u8, chunks: usize, prepared: bool) {
-    let memory: &[u8] = (0..2 * MIB).map(|i| (i >> 12) as u8 ^ fill).collect::<Vec<_>>().leak();
-    let chunk_frames = (0..chunks).map(|i| (i, memory.as_ptr() as u64)).collect();
+    let chunk_frames = (0..chunks).map(|i| (i, memory(fill).as_ptr() as u64)).collect();
     let snap = LiveVmSnapshot { manifest: manifest_of(key, chunks), chunk_frames, id: SparseVmId(0) };
     save::start(save::Copy {
         snap: snap.into(),
@@ -1635,11 +1663,69 @@ fn a_free_core_copies_and_checks_the_memory() {
     assert_eq!((start.pass(), disk().unreadable), (Some(None), 1));
 }
 
+/// All memory of a program after its load.
+fn load_all(key: &str) -> Option<Vec<u8>> {
+    let snapshot = wait(load_snapshot(key, Expected::default(), |_| true))?;
+    let frame = |&(_, frame): &(usize, u64)| unsafe { core::slice::from_raw_parts(frame as *const u8, 2 * MIB) };
+    Some(snapshot.chunk_frames.iter().flat_map(frame).copied().collect())
+}
+
+/// The memory of most programs is empty or has a pattern.
+#[test]
+fn the_store_packs_the_memory() {
+    let _lock = boot();
+    let pages = |fill: u8| (0..2 * MIB).map(move |i| if i >> 19 == 1 { 0 } else { (i >> 12) as u8 ^ fill });
+    let chunks: Vec<&[u8]> =
+        vec![pages(3).collect::<Vec<_>>().leak(), vec![0; 2 * MIB].leak(), memory(9), pages(5).collect::<Vec<_>>().leak()];
+    save::start(save::Copy {
+        snap: LiveVmSnapshot {
+            manifest: manifest_of("one", 4),
+            chunk_frames: chunks.iter().enumerate().map(|(i, chunk)| (i, chunk.as_ptr() as u64)).collect(),
+            id: SparseVmId(0),
+        }
+        .into(),
+        key: "one".into(),
+        image_size: 0,
+        home_write_seq: 0,
+        prepared: false,
+    });
+    while pass() {}
+    let entry = &entries()[0];
+    assert!((2 * MIB as u64..2 * MIB as u64 + 200_000).contains(&entry.byte_len), "{}", entry.byte_len);
+    assert!(load_all("one").unwrap() == chunks.concat());
+    // The check finds a wrong byte in the packed data.
+    disk().data[(START + entry.offset) as usize + 4096 * 2] ^= 1;
+    assert!(load_all("one").is_none());
+    assert_eq!(disk().unreadable, 1);
+}
+
+/// The store has copies from an older CranOS.
+#[test]
+fn a_copy_without_packing_still_continues() {
+    let _lock = boot();
+    save("new", 1).unwrap();
+    let mut manifest = manifest_of("old", 2);
+    let chunks = [memory(4), memory(5)];
+    for (desc, chunk) in manifest.chunks.iter_mut().zip(chunks) {
+        desc.sha256 = sha256_chunk(chunk);
+    }
+    let entry = encode_disk_snapshot(&manifest, &chunks).unwrap();
+    let mut index = SnapshotStoreIndex { slots: entries(), seq: 100, ..Default::default() };
+    let offset = 20 * MIB as u64;
+    index.add(SnapshotStoreSlot { app_key: "old".into(), offset, byte_len: entry.len() as u64, ..Default::default() });
+    disk().data[(START + offset) as usize..][..entry.len()].copy_from_slice(&entry);
+    disk().data[BANK_A as usize..][..4096].copy_from_slice(&encode_store_index(&index).unwrap());
+    reset_probe();
+    assert!(load_all("old").unwrap() == chunks.concat());
+    assert_eq!(load("new"), Some(1));
+}
+
 /// A core is slow. The person cancels the start and opens the program again.
 #[test]
 fn a_late_core_never_reaches_the_memory_of_the_next_start() {
     let _lock = boot();
     save_large("one", 1, 3).unwrap();
+    save_large("two", 7, 3).unwrap();
     smp::FREE_CORE.store(true, Ordering::Relaxed);
     let frames = || mem::RAM.lock().unwrap().owned.values().flatten().copied().collect::<Vec<u64>>();
     assert!(frames().is_empty());
@@ -1650,9 +1736,8 @@ fn a_late_core_never_reaches_the_memory_of_the_next_start() {
     let old = frames();
     drop(start);
     assert_eq!((old.len(), frames()), (3, old.clone()), "the memory went back before the core left it");
-    // The next copy of the program has other data.
-    save_large("one", 7, 3).unwrap();
-    let mut start = begin_start("one");
+    // The person opens another program.
+    let mut start = begin_start("two");
     for _ in 0..20 {
         assert!(start.pass().is_none());
     }
@@ -1940,6 +2025,37 @@ fn the_memory_of_a_program_with_the_switch_off_leaves_the_disk() {
     while pass() {}
     check_free_blocks_are_zero("after the second change");
     assert_eq!((load("safe/safe"), load("notes/notes")), (None, Some(2)));
+}
+
+/// The index has its first 16 entries at another place than the later ones. A packed copy ends in the middle
+/// of its 2 MiB, and old memory can lie behind it.
+#[test]
+fn a_wipe_reaches_each_entry_and_the_rest_behind_a_packed_copy() {
+    let _lock = boot();
+    let key = |i: usize| format!("many/program{i}");
+    let off = [3, 20];
+    let set = |all: bool| {
+        let rows = (0..24).map(|i| (key(i), all || !off.contains(&i))).collect();
+        vm_snapshot_store::wipe::set_rules(Rules::new(rows));
+    };
+    // Old memory of the programs fills the store. Smaller copies take its place later.
+    disk().flushed[START as usize + 2 * MIB..].fill(0xEE);
+    disk().data[START as usize + 2 * MIB..].fill(0xEE);
+    set(true);
+    for i in 0..24 {
+        save(&key(i), SPARSE + i as u8).unwrap();
+    }
+    assert_eq!(entries().len(), 24);
+    assert!(entries().iter().any(|slot| slot.byte_len % (2 * MIB as u64) != 0));
+    set(false);
+    while pass() {}
+    check_free_blocks_are_zero("after the wipe");
+    restart();
+    set(false);
+    assert_eq!(entries().len(), 22);
+    for i in 0..24 {
+        assert_eq!(load(&key(i)), (!off.contains(&i)).then_some(SPARSE + i as u8), "program {i}");
+    }
 }
 
 #[test]

@@ -118,7 +118,7 @@ fn a_sleeping_system_makes_each_partition_read_only() {
     }
     for asleep in [true, false] {
         table.linux_is_asleep = asleep;
-        let (generation, slots) = table.claim_partitions_for_service();
+        let (generation, slots) = table.claim_partitions_for_service(|_| true);
         assert_eq!(slots.len(), 3);
         for slot in slots {
             assert_eq!(slot.rw, !asleep);

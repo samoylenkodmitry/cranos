@@ -116,6 +116,15 @@ class Person:
                                                    if c["tag"].startswith("files:path:")), 20)
         return 2 + 2 * len(names)
 
+    def open_downloads(self, program):
+        """Open the downloads of a program from the sidebar of Files. Return the number of clicks."""
+        self.d.press(tag="dock:files")
+        rows = wait_for("the downloads in the sidebar", lambda: [
+            c for c in self.d.controls(clickable=True)
+            if c["tag"].startswith("files:downloads:") and program in c["label"]], 20)
+        self.d.click(self.d.center(rows[0]))
+        return 2
+
     def open_with(self, name, program):
         """Open a file of the current folder in a program from the menu Open With."""
         self.d.press(tag=f"files:item:{name}")
@@ -418,6 +427,14 @@ def day(p, record):
             except AssertionError:
                 # The steps after this one need a page. A person would also start the browser again.
                 steps.fault(f"the browser shows no page within 120 s after start {attempt + 1}")
+                steps.picture(f"no page, start {attempt + 1}")
+                p.key("F5")
+                time.sleep(15)
+                steps.picture(f"after F5, start {attempt + 1}")
+                p.open_folder("docs")
+                p.open_with("note.txt", browser["label"])
+                time.sleep(15)
+                steps.picture(f"after a text file, start {attempt + 1}")
                 p.end_all()
                 p.open_folder("docs")
         else:
@@ -491,13 +508,11 @@ def day(p, record):
             steps.fault(f"the date of the new file is {age / 86400:.0f} days ago")
     with steps("find the download in Files", needs=["download a file"]):
         steps.ready()
-        clicks = p.open_folder(*home.split("/")[2:], "Downloads")
+        clicks = p.open_downloads(browser["label"])
         d.press(tag="files:item:work-day.txt")
         wait_for("preview", lambda: any("Work day file" in text for text in p.labels()), 10)
         steps.picture("found")
         steps.number("clicks from the desktop to the download", clicks + 1)
-        if clicks > 6:
-            steps.fault(f"a person needs {clicks + 1} clicks and the names of three system folders to find a download")
     with steps("open the download in the running browser", needs=["download a file"]):
         steps.ready()
         p.said = []
@@ -509,6 +524,7 @@ def day(p, record):
         refused = [text for text in p.said if "did not open" in text]
         assert not refused, refused
         wait_for("second file", lambda: not p.page.look(), 30)
+        p.front()
         p.key("w", ctrl=True)  # The next steps need the first page in front.
         p.page.wait("first page after the end of the second one")
 
@@ -531,7 +547,7 @@ def day(p, record):
     with steps("open the download in another program", needs=["download a file", "install a package from the AUR"]):
         steps.ready()
         known = p.sessions()
-        p.open_folder(*home.split("/")[2:], "Downloads")
+        p.open_downloads(browser["label"])
         p.open_with("work-day.txt", aur["label"])
         surface = wait_for("other program", lambda: next(iter(p.sessions() - known), None), 120)
         time.sleep(10)
@@ -660,11 +676,14 @@ def hurt(p, browser, home):
             p.message()
             time.sleep(0.3)
         steps.picture("after the end")
-        assert p.said, "the window is gone and no message says why"
-        steps.note(f"texts on the screen: {p.said}")
         time.sleep(6)
-        if not p.message():
-            steps.fault("the only message about the dead program left the screen after a few seconds")
+        steps.note(f"messages: {p.said}")
+        told = [text for text in p.labels() if "ended without a warning" in text]
+        assert told, "the window is gone and no text on the screen says why"
+        steps.note(f"text on the screen: {told}")
+        d.click(d.center(next(c for c in d.controls(clickable=True) if c["tag"].startswith("ended:open:"))))
+        wait_for("the program again", p.sessions, 60)
+        p.end_all()
 
 
 def full_disk(p):
@@ -678,6 +697,8 @@ def full_disk(p):
 
     with steps("save files until the disk is full", needs=["install a browser"]):
         steps.ready()
+        p.start(browser)
+        p.end_all()
         p.open_folder("docs")
         p.open_with("work-day.html", browser["label"])
         p.page.wait("test page", seconds=300)

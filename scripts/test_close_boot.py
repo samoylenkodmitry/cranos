@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Boot Linux programs, close them and quit them.
+
+A close keeps the memory of a program, so all its windows come back. "Quit" forgets this memory. A
+program that hangs ends after "Force Quit", also one of two programs in a guest. A program whose
+memory CranOS cannot keep gets the close request and stays open while it asks. It needs the same tools
+as test_guest_windows_boot.py."""
+import time
+
+from linux_guest import start_entry
+from test_dock_boot import Dock
+from test_guest_windows_boot import SHARED, run, wait_windows, windows
+from test_rust_app import Desktop
+
+THREE, KEEPS, OLD = range(3)
+FLAG = "#define SURFACE_META_RESTORES 16ULL"
+
+
+def without_flag(source):
+    """The display server of an older image does not say that each window comes back once."""
+    assert source.count(FLAG) == 1
+    return source.replace(FLAG, "#define SURFACE_META_RESTORES 0ULL")
+
+
+class Person(Desktop):
+    def __init__(self, client, log_path, capture):
+        super().__init__(client, capture)
+        self.log_path, self.dock = log_path, Dock(self)
+
+    def wait(self, label, ready, timeout=30):
+        end = time.monotonic() + timeout
+        while not (found := ready()):
+            log = self.log_path.read_text(errors="replace")[-1500:]
+            assert time.monotonic() < end, (label, windows(self), log)
+            time.sleep(0.1)
+        return found
+
+    def titles(self):
+        return sorted(w["title"] for w in windows(self).values())
+
+    def key(self, code):
+        self.post("/input", dict(type="key", code=code))
+
+    def panel(self, button):
+        return [c for c in self.controls() if c["tag"].startswith(f"session-end:{button}")]
+
+    def quit_menu(self):
+        self.press(tag="bar:app")
+        self.press(tag="menu:quit")
+
+    def keep(self, *programs):
+        """Only a program that a person keeps in the dock has one icon with "Quit" there."""
+        self.post("/config", {"dock": [f"container:desktop/{program}" for program in programs]})
+
+    def quit_dock(self, program):
+        self.dock.menu(f"dock:container:desktop/{program}")
+        self.dock.choose("item:quit")
+
+    def force(self):
+        self.wait("the question", lambda: self.panel("anyway"))
+        assert [c["label"] for c in self.panel("anyway")] == ["Force Quit"]
+        self.screen("force-quit")
+        self.click(self.center(self.panel("anyway")[0]))
+
+
+def exercise(client, log_path, capture):
+    d = Person(client, log_path, capture)
+    wait, titles, key, panel, quit_menu = d.wait, d.titles, d.key, d.panel, d.quit_menu
+
+    def saved():
+        return d.get("/vm/snapshots")["snapshots"]
+
+    def close(session):
+        d.post("/desktop", dict(action="close", app="guest", surface_id=session))
+
+    def ends(session):
+        wait("the program ends", lambda: session not in {
+            s["surface_id"] for s in d.get("/vm/window").get("sessions", [])})
+
+    # 1. All windows come back.
+    session = start_entry(d, THREE)
+    wait_windows(d, "three windows", lambda ws: len(ws) == 3)
+    fresh = titles()
+    key("a")
+    wait("a key", lambda: titles() != fresh)
+    before = titles()
+    close(session)
+    wait_windows(d, "the end", lambda ws: not ws)
+    wait("the saved memory", saved)
+    session = start_entry(d, THREE)
+    wait_windows(d, "the windows again", lambda ws: len(ws) == 3)
+    time.sleep(3)
+    assert titles() == before, (before, titles())
+    print("PASS a closed program comes back with all its windows", flush=True)
+
+    # 2. "Quit" ends the program in order and forgets its memory.
+    quit_menu()
+    ends(session)
+    assert not saved() and not panel("anyway"), (saved(), panel("anyway"))
+    session = start_entry(d, THREE)
+    wait_windows(d, "three new windows", lambda ws: len(ws) == 3)
+    assert titles() == fresh, titles()
+    quit_menu()
+    ends(session)
+    print("PASS a program that quits starts fresh", flush=True)
+
+    # 3. A program that hangs hangs again after a close. "Force Quit" helps.
+    session = start_entry(d, KEEPS)
+    wait_windows(d, "one window", lambda ws: len(ws) == 1)
+    fresh = titles()
+    key("h")
+    time.sleep(1)
+    close(session)
+    wait_windows(d, "the end", lambda ws: not ws)
+    wait("the saved memory", saved)
+    session = start_entry(d, KEEPS)
+    wait_windows(d, "the window again", lambda ws: len(ws) == 1)
+    key("a")
+    time.sleep(2)
+    assert titles() == fresh, ("it takes keys again", titles())
+    quit_menu()
+    d.force()
+    ends(session)
+    assert not saved(), saved()
+    session = start_entry(d, KEEPS)
+    wait_windows(d, "a new window", lambda ws: len(ws) == 1)
+    key("a")
+    wait("a key", lambda: titles() != fresh)
+    print("PASS Force Quit ends a program that hangs and it starts fresh", flush=True)
+
+    # 4. "Cancel" keeps the program. The dock has the same "Quit".
+    d.keep("keep")
+    d.quit_dock("keep")
+    wait("the question", lambda: panel("cancel"))
+    d.click(d.center(panel("cancel")[0]))
+    wait("no panel", lambda: not panel("cancel"))
+    before = titles()
+    key("a")
+    wait("a key after Cancel", lambda: titles() != before)
+    d.quit_dock("keep")
+    key("q")
+    ends(session)
+    print("PASS Cancel keeps the program, and it can quit later", flush=True)
+
+    # 5. CranOS cannot keep the memory of this program. A close must not lose its work.
+    session = start_entry(d, OLD)
+    wait_windows(d, "the window of the older image", lambda ws: len(ws) == 1)
+    close(session)
+    time.sleep(4)
+    before = titles()
+    assert len(before) == 1, "the program ended without a question"
+    key("a")
+    wait("a key after the close", lambda: titles() != before)
+    key("q")
+    ends(session)
+    assert not saved(), saved()
+    print("PASS a program without saved memory can ask before it ends", flush=True)
+
+
+def shared_guest(client, log_path, capture):
+    """One of two programs in a guest hangs. The other one goes on."""
+    d = Person(client, log_path, capture)
+
+    def spawn(program):
+        reply = d.post("/zygote/spawn", {"group": "pair", "program": program, "label": program.title()})
+        assert reply["ok"], reply
+
+    def ready():
+        return any(g["ready"] for g in d.get("/zygote/status")["groups"])
+
+    d.post("/zygote/warm", {"group": "pair", "image": "desktop", "venus": False, "web": False})
+    d.wait("the shared guest", ready, timeout=60)
+    spawn("fine")
+    [fine] = wait_windows(d, "the first program", lambda ws: len(ws) == 1 and ws)
+    d.keep("fine", "stuck")
+    for quits in (d.quit_menu, lambda: d.quit_dock("stuck")):
+        spawn("stuck")
+        both = wait_windows(d, "both programs", lambda ws: len(ws) == 2 and ws)
+        [stuck] = both.keys() - {fine}
+        wait_windows(d, "the new window in front", lambda ws: ws[stuck]["focused"])
+        d.key("h")
+        time.sleep(1)
+        quits()
+        d.force()
+        wait_windows(d, "the end of the program that hangs", lambda ws: list(ws) == [fine])
+        d.wait("no panel", lambda: not d.panel("anyway"))
+        d.press(tag="dock:container:desktop/fine")
+        before = d.titles()
+        d.key("a")
+        d.wait("a key for the other program", lambda: d.titles() != before)
+    print("PASS Force Quit ends one of two programs in a guest", flush=True)
+
+
+if __name__ == "__main__":
+    run(__doc__, [("twins", "Three"), ("keep", "Keeps"), ("keep-old", "Keeps old")], exercise,
+        old_server=without_flag)
+    # A shared guest needs two processors of its own.
+    run(__doc__, [("fine+share=pair", "Fine"), ("stuck+share=pair", "Stuck")], shared_guest,
+        {"fine": SHARED.replace("{arguments}", "own"), "stuck": SHARED.replace("{arguments}", "keep")}, cpus=4)

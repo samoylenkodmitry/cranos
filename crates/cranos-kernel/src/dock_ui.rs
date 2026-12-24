@@ -570,8 +570,9 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
         let label = if window.is_some() { "Close Window" } else { "Quit" };
         let (menu, shared) = (shared, Rc::clone(shared));
         let close = move || {
-            for &host in &hosts {
-                live_window::request_v2_window_close(host);
+            match window {
+                Some(window) => live_window::request_v2_window_close(window),
+                None => live_window::quit_programs(&hosts),
             }
             let mut s = shared.borrow_mut();
             for guest in &guests {

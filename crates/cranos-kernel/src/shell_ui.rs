@@ -11,6 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
 use cranos_runtime::session_end::{Goal, View};
@@ -89,9 +90,9 @@ pub fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
 
 /// Panel that shows a message and never takes the keyboard.
 #[composable]
-fn Banner(name: &'static str, place: Rect, content: impl Fn() + 'static) {
+fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
     let level = WindowLevel::Overlay;
-    let config = WindowConfig::borderless(name, place.width, place.height)
+    let config = WindowConfig::borderless(name.clone(), place.width, place.height)
         .with_position(place.x, place.y)
         .with_shadow(true)
         .with_level(level)
@@ -327,6 +328,15 @@ fn link_symbol(link: Option<&crate::net::DesktopLink>) -> Symbol {
     }
 }
 
+/// Symbol and color of a battery.
+fn battery_look(supply: Supply, battery: &Battery) -> (Symbol, Option<Color>) {
+    let symbol = match battery.flow {
+        Flow::Charging => Symbol::BatteryCharging,
+        _ => Symbol::Battery((battery.percent + 12) / 25),
+    };
+    (symbol, (!supply.plugged && battery.percent <= battery::LOW[0]).then(|| palette().red))
+}
+
 #[composable(no_skip)]
 fn BarStatus(shared: &Shared) {
     use crate::gpu_status::GpuStatus;
@@ -407,6 +417,11 @@ fn BarStatus(shared: &Shared) {
 
     let open = s.desktop.power_menu_open;
     let run = Rc::new(change(shared, move |d| d.power_menu_open = !open));
+    if let Some((supply, Some(battery))) = crate::battery::supply().map(|supply| (supply, supply.battery)) {
+        let (symbol, tint) = battery_look(supply, &battery);
+        let run = Rc::clone(&run) as Rc<dyn Fn()>;
+        status("bar:battery", "Battery", symbol, tint, format!("{} %", battery.percent), open, run);
+    }
     status("bar:control", "Control Center", Symbol::Controls, None, String::new(), open, run);
     let open = s.desktop.calendar.is_some();
     let show = change(shared, move |d| {
@@ -612,7 +627,7 @@ pub fn quit(id: AppId) -> UiAction {
 
 /// Action of each "Quit" for a guest that uses the common window.
 pub fn quit_guest(surface: u64) -> UiAction {
-    UiAction::CloseGuest(surface)
+    UiAction::QuitGuest(surface)
 }
 
 /// Menu below the name of the front program.
@@ -629,6 +644,11 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
                 Command::new(format!("Quit {name}"), act(shared, quit(*id))).tag("menu:quit").into(),
             ]
         }
+        Front::Guest(window, name) => vec![
+            Command::new(format!("Quit {name}"), act(shared, UiAction::QuitProgram(*window)))
+                .tag("menu:quit")
+                .into(),
+        ],
         _ => vec![
             Command::new("Open Files", act(shared, UiAction::WinOpen(AppId::Files))).into(),
             Command::new("Open Terminal", act(shared, UiAction::WinOpen(AppId::Terminal))).into(),
@@ -745,7 +765,12 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
     if let Some(app) = info.app_index {
         let edit = act(shared, UiAction::OpenContainerEditor(Some(app)));
         items.push(Command::new("Folders and Settings…", edit).tag("menu:container-settings").into());
-        let relaunch = act(shared, UiAction::StartGuest(Some(app), !info.saved));
+        let relaunch = if info.saved {
+            UiAction::RelaunchGuest(surface, app)
+        } else {
+            UiAction::StartGuest(Some(app), true)
+        };
+        let relaunch = act(shared, relaunch);
         items.push(Command::new("Relaunch App", relaunch).tag("menu:relaunch").into());
     }
     if crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled() {
@@ -878,17 +903,24 @@ fn shortcut_hint(shortcut: cranpose::menu_host::KeyShortcut) -> String {
 
 const CONTROL_CENTER_W: f32 = 328.0;
 const CONTROL_CENTER_H: f32 = 382.0;
+const BATTERY_GROUP_H: f32 = 66.0;
+const BRIGHTNESS_GROUP_H: f32 = 66.0;
 
 /// Panel with the switches that the menu bar had in separate buttons before.
 #[composable(no_skip)]
 fn ControlCenter(shared: &Shared, s: &UiShared) {
     use crate::gpu_status::GpuStatus;
     let d = &s.desktop;
+    let supply = crate::battery::supply();
+    let brightness = crate::brightness::percent();
+    let height = CONTROL_CENTER_H
+        + if supply.is_some() { BATTERY_GROUP_H } else { 0.0 }
+        + if brightness.is_some() { BRIGHTNESS_GROUP_H } else { 0.0 };
     let place = Rect {
         x: d.screen_w - CONTROL_CENTER_W - GAP,
         y: TOP_BAR_H + GAP,
         width: CONTROL_CENTER_W,
-        height: CONTROL_CENTER_H.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
+        height: height.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
     };
     let link = s.sys.link.clone().filter(|_| !s.airgap_mode);
     let network = match &link {
@@ -999,6 +1031,24 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         );
                     },
                 );
+                if let Some(supply) = supply {
+                    let percent = supply.battery.map(|battery| format!("{} %", battery.percent));
+                    ControlGroup("Battery".into(), percent.unwrap_or_default(), move || {
+                        let style = text(palette().label_secondary, size::SMALL);
+                        Label(battery::describe(supply), style, Modifier::empty().test_tag("control:battery"));
+                    });
+                }
+                if let Some(percent) = brightness {
+                    let bright = Rc::clone(&shared);
+                    ControlGroup("Brightness".into(), format!("{percent} %"), move || {
+                        let bright = Rc::clone(&bright);
+                        let value = f32::from(percent) / 100.0;
+                        Slider("control:brightness".into(), "Brightness".into(), value, true, move |value| {
+                            crate::brightness::set(libm::roundf(value * 100.0) as u8);
+                            bright.borrow_mut().notify();
+                        });
+                    });
+                }
                 let sound = Rc::clone(&shared);
                 ControlGroup("Sound".into(), format!("{} %", audio.volume_pct), move || {
                     SoundRow(&sound, audio);
@@ -1148,7 +1198,11 @@ const CLIPBOARD_ROW_H: f32 = 46.0;
 const RESTART: Goal = Goal::Restart { entry: None };
 
 fn end_symbol(goal: Goal) -> Symbol {
-    if goal == Goal::PowerOff { Symbol::Power } else { Symbol::Restart }
+    match goal {
+        Goal::Restart { .. } => Symbol::Restart,
+        Goal::PowerOff => Symbol::Power,
+        Goal::Quit => Symbol::Info,
+    }
 }
 
 /// Question before a restart or a power off. No key confirms it.
@@ -1373,12 +1427,17 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         rect
     };
     // This panel stays beside each window, so a program can still show its own question.
-    if let Some(view) = crate::session_end::view() {
+    for (panel, view) in crate::session_end::panels() {
         let lines = end_lines(&view.lines);
         let rows: usize = lines.iter().map(|line| banner_rows(line)).sum();
         let shared = Rc::clone(shared);
-        Banner("__session_end", place(64.0 + 17.0 * rows as f32 + 34.0), move || {
-            EndPanel(&shared, view.clone(), lines.clone());
+        let rect = place(64.0 + 17.0 * rows as f32 + 34.0);
+        cranpose::key(panel, move || {
+            let shared = Rc::clone(&shared);
+            let (view, lines) = (view.clone(), lines.clone());
+            Banner(end_tag(panel, "__session_end"), rect, move || {
+                EndPanel(&shared, panel, view.clone(), lines.clone());
+            });
         });
     }
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
@@ -1387,7 +1446,7 @@ fn Notifications(shared: &Shared, s: &UiShared) {
     let toast = s.desktop.toast_text.clone();
     if !toast.is_empty() {
         let height = 42.0 + 17.0 * banner_rows(&toast).min(5) as f32;
-        Banner("__toast", place(height), move || {
+        Banner("__toast".into(), place(height), move || {
             Message(Symbol::Info, "CranOS".into(), toast.clone());
         });
     }
@@ -1395,7 +1454,7 @@ fn Notifications(shared: &Shared, s: &UiShared) {
     if !waiting.is_empty() {
         let height = 40.0 + 32.0 * waiting.len().min(4) as f32;
         let shared = Rc::clone(shared);
-        Banner("__windows_launches", place(height), move || {
+        Banner("__windows_launches".into(), place(height), move || {
             WaitingApps(&shared, waiting.clone());
         });
     }
@@ -1404,7 +1463,7 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         let id = warning.overlay_id;
         let title = String::from(warning.title());
         let about = format!("{} {}", warning.summary_line(), warning.scope_line());
-        Banner("__windows_temp_disk", place(136.0), move || {
+        Banner("__windows_temp_disk".into(), place(136.0), move || {
             let shared = Rc::clone(&shared);
             let (title, about) = (title.clone(), about.clone());
             Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
@@ -1440,12 +1499,17 @@ fn end_lines(lines: &[String]) -> Vec<String> {
     out
 }
 
-/// The programs and the disks that hold a restart.
+/// The panel of a program has the number of its surface in each tag.
+fn end_tag(panel: u64, name: &str) -> String {
+    if panel == crate::session_end::SESSION { name.into() } else { format!("{name}:{panel}") }
+}
+
+/// The programs and the disks that hold a restart, or one program that does not close.
 #[composable(no_skip)]
-fn EndPanel(shared: &Shared, view: View, lines: Vec<String>) {
+fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
     let shared = Rc::clone(shared);
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        let (title, text) = (String::from(view.title), lines.join("\n"));
+        let (title, text) = (view.title.clone(), lines.join("\n"));
         let symbol = end_symbol(view.goal);
         Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
             Message(symbol, title.clone(), text.clone());
@@ -1458,12 +1522,14 @@ fn EndPanel(shared: &Shared, view: View, lines: Vec<String>) {
             move || {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
                 if cancel {
-                    let cancel = act(&shared, UiAction::CancelEnd);
-                    PushButton("session-end:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, cancel);
+                    let cancel = act(&shared, UiAction::CancelEnd(panel));
+                    let tag = end_tag(panel, "session-end:cancel");
+                    PushButton(tag, "Cancel".into(), ButtonKind::Normal, true, cancel);
                 }
                 if let Some(label) = anyway {
-                    let anyway = act(&shared, UiAction::EndAnyway);
-                    PushButton("session-end:anyway".into(), label.into(), ButtonKind::Destructive, true, anyway);
+                    let anyway = act(&shared, UiAction::EndAnyway(panel));
+                    let tag = end_tag(panel, "session-end:anyway");
+                    PushButton(tag, label.into(), ButtonKind::Destructive, true, anyway);
                 }
             },
         );

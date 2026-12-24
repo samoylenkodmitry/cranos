@@ -59,11 +59,11 @@ use cranos_runtime::windows_container::{Next, Preparation};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
-    HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
+    CLOCK_PAGE, HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
     CRASH_NOTIFY, HV_X64_MSR_CRASH_CTL, HV_X64_MSR_REFERENCE_TSC,
     HV_X64_MSR_TPR, HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, Ps2Controller, RtcUtc,
     VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet, WarmResetBudget,
-    WarmResetOutcome, WarmResetSource, WinPointerRouter, ovmf_varstore_header_len,
+    WarmResetOutcome, WarmResetSource, WinPointerRouter, clock_page, ovmf_varstore_header_len,
     ovmf_varstore_len,
 };
 
@@ -519,6 +519,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
         launches_sent: 0,
         launches_succeeded: 0,
         launches_failed: 0,
+        clock_off_ms: None,
         forced_resets: 0,
         concurrent_syn_resets: 0,
         last_launch_error: String::new(),
@@ -769,6 +770,7 @@ pub fn status_json() -> String {
                 "launches_sent": st.agent.launches_sent,
                 "launches_succeeded": st.agent.launches_succeeded,
                 "launches_failed": st.agent.launches_failed,
+                "clock_off_ms": st.agent.clock_off_ms,
                 "forced_resets": st.agent.forced_resets,
                 "concurrent_syn_resets": st.agent.concurrent_syn_resets,
                 "last_launch_error": st.agent.last_launch_error,
@@ -3541,6 +3543,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 let sub = exec.regs.rcx as u32;
                 let (eax, ebx, ecx, edx) = if let Some(hv) = exec.hyperv.cpuid(leaf) {
                     hv
+                } else if leaf == CLOCK_PAGE {
+                    clock_page(crate::local_time::guest_ns())
                 } else {
                     let res = __cpuid_count(leaf, sub);
                     let (mut a, mut b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);

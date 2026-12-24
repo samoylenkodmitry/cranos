@@ -108,6 +108,8 @@ pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
     put(&mut entries, 16, &PARTITION);
     put(&mut entries, 32, &(START as u64).to_le_bytes());
     put(&mut entries, 40, &(last as u64).to_le_bytes());
+    // Read only: the service of the system starts from here, so no program of the person may change it.
+    put(&mut entries, 48, &(1u64 << 60).to_le_bytes());
     let back = sectors - 1;
     for (here, other, table) in [(1, back, 2), (back, 1, back - ENTRIES * 128 / SECTOR)] {
         let mut head = [0; 92];
@@ -179,6 +181,23 @@ pub fn give_letter<F: File>(system: &mut Registry<F>) -> Result<char, &'static s
     Ok(letter)
 }
 
+/// Adds the service that keeps the clock right, see `tools/cranos-win-agent/src/clock.rs`.
+pub fn add_service<F: File>(system: &mut Registry<F>, letter: char) -> Result<(), &'static str> {
+    const NO_SETS: &str = "this Windows has no settings for its services";
+    let select = system.find("Select")?.ok_or(NO_SETS)?;
+    let (4, current) = system.get(select, "Current")?.ok_or(NO_SETS)? else { return Err(NO_SETS) };
+    let current = u32::from_le_bytes(current.try_into().map_err(|_| NO_SETS)?);
+    let services = format!(r"ControlSet{current:03}\Services");
+    system.find(&services)?.ok_or(NO_SETS)?;
+    let key = system.find_or_create(&format!(r"{services}\CranOS"))?;
+    // A process of its own that starts with Windows. Windows goes on when it does not start.
+    for (name, number) in [("Type", 0x10), ("Start", 2), ("ErrorControl", 0)] {
+        system.set(key, name, &Value::Number(number))?;
+    }
+    system.set(key, "ImagePath", &Value::Command(&format!(r"{letter}:\CRANOS.EXE --service")))?;
+    system.set(key, "ObjectName", &Value::Text("LocalSystem"))
+}
+
 /// Opens the agent after the sign-in instead of the desktop, and changes no installed program.
 pub fn set_programs<F: File>(software: &mut Registry<F>, letter: char) -> Result<(), &'static str> {
     let key = software.find(r"Microsoft\Windows NT\CurrentVersion\Winlogon")?.ok_or("this Windows has no sign-in")?;
@@ -219,6 +238,22 @@ pub fn partitions(mut read: impl FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_starts_the_service_of_the_current_settings() {
+        let mut file = crate::registry::tests::empty();
+        let mut system = Registry::open(&mut file).unwrap();
+        assert!(add_service(&mut system, 'Z').is_err());
+        let select = system.find_or_create("Select").unwrap();
+        system.set(select, "Current", &Value::Number(12)).unwrap();
+        assert!(add_service(&mut system, 'Z').is_err());
+        system.find_or_create(r"ControlSet012\Services").unwrap();
+        add_service(&mut system, 'Z').unwrap();
+        let key = system.find(r"ControlSet012\Services\CranOS").unwrap().unwrap();
+        let command: Vec<u8> = "Z:\\CRANOS.EXE --service\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(system.get(key, "ImagePath"), Ok(Some((2, command))));
+        assert_eq!(system.get(key, "Start"), Ok(Some((4, vec![2, 0, 0, 0]))));
+    }
 
     #[test]
     fn the_disk_holds_the_agent() {

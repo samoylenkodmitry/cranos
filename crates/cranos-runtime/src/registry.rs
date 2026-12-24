@@ -18,6 +18,8 @@ pub trait File {
 
 pub enum Value<'a> {
     Text(&'a str),
+    /// The program of a service.
+    Command(&'a str),
     Number(u32),
     Bytes(&'a [u8]),
 }
@@ -26,6 +28,7 @@ impl Value<'_> {
     fn kind(&self) -> u32 {
         match self {
             Self::Text(_) => 1,
+            Self::Command(_) => 2,
             Self::Bytes(_) => 3,
             Self::Number(_) => 4,
         }
@@ -33,7 +36,7 @@ impl Value<'_> {
 
     fn bytes(&self) -> Vec<u8> {
         match self {
-            Self::Text(text) => text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+            Self::Text(text) | Self::Command(text) => text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
             Self::Number(number) => number.to_le_bytes().to_vec(),
             Self::Bytes(bytes) => bytes.to_vec(),
         }
@@ -383,7 +386,7 @@ impl<F: File> Registry<F> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     impl File for &mut Vec<u8> {
@@ -401,7 +404,7 @@ mod tests {
     }
 
     /// A file with an empty root key, its rights and two bins.
-    fn empty() -> Vec<u8> {
+    pub(crate) fn empty() -> Vec<u8> {
         let mut file = vec![0; 4096 * 3];
         file[..4].copy_from_slice(b"regf");
         for (at, value) in [(4, 7u32), (8, 7), (20, 1), (24, 5), (32, 1), (36, 32), (40, 8192), (44, 1)] {

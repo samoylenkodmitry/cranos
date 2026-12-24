@@ -622,6 +622,15 @@ impl FwCfg {
 // Hyper-V CPUID & Synthetic MSR Enlightenments (Windows 11 SMP performance)
 // ============================================================================
 
+/// The CPUID page with the time of CranOS. Each process of a guest can read it. The agent for Windows
+/// corrects the clock of a container with it (`tools/cranos-win-agent/src/clock.rs`).
+pub const CLOCK_PAGE: u32 = 0x4000_0100;
+
+/// The registers of [`CLOCK_PAGE`]: nanoseconds since 1970 and a name. Zero says that the time is unknown.
+pub const fn clock_page(unix_ns: u64) -> (u32, u32, u32, u32) {
+    (unix_ns as u32, (unix_ns >> 32) as u32, u32::from_le_bytes(*b"Cran"), u32::from_le_bytes(*b"OS t"))
+}
+
 pub const HV_X64_MSR_GUEST_OS_ID: u32 = 0x4000_0000;
 pub const HV_X64_MSR_HYPERCALL: u32 = 0x4000_0001;
 pub const HV_X64_MSR_VP_INDEX: u32 = 0x4000_0002;
@@ -678,7 +687,7 @@ impl HyperVState {
         self.elapsed_bias_ns.saturating_add(now_ns.saturating_sub(self.start_ns))
     }
 
-    /// Evaluates Hyper-V CPUID leaves `0x4000_0000..=0x4000_0006`.
+    /// Evaluates Hyper-V CPUID leaves `0x4000_0000..=0x4000_0006`. The kernel answers [`CLOCK_PAGE`].
     pub fn cpuid(&self, leaf: u32) -> Option<(u32, u32, u32, u32)> {
         match leaf {
             0x4000_0000 => Some((

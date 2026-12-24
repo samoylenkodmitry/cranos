@@ -6,7 +6,9 @@ use core::cell::RefCell;
 
 use cranos_runtime::registry::{File, Registry};
 use cranos_runtime::storage_service::FsKind;
-use cranos_runtime::windows_container::{SOFTWARE, SYSTEM, agent_disk, give_letter, partitions, set_programs};
+use cranos_runtime::windows_container::{
+    SOFTWARE, SYSTEM, add_service, agent_disk, give_letter, partitions, set_programs,
+};
 
 use super::*;
 use crate::ntfs::{Disk, Places, places, windows_disk};
@@ -41,6 +43,7 @@ impl UefiDiskSet {
             let mut system = Registry::open(LayerFile { layer: &layer, places: system }).map_err(not_closed)?;
             let mut software = Registry::open(LayerFile { layer: &layer, places: software }).map_err(not_closed)?;
             let letter = give_letter(&mut system)?;
+            add_service(&mut system, letter)?;
             set_programs(&mut software, letter)?;
             kprintln!("[uefi] Windows opens the agent on {letter}: after the sign-in");
             return Ok(());

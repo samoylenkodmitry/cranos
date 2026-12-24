@@ -5,7 +5,7 @@ The test makes a small disk with a volume of Windows and two settings files of i
 from an installed Windows. The guest `scripts/uefi_settings_probe.rs` starts from this disk and counts
 the texts of the settings on all its disks.
 
-closed   The guest sees the agent as its program, the letter of the agent disk and no updates.
+closed   The guest sees the agent as its program and as a service, the letter of the agent disk and no updates.
 asleep   Windows sleeps on the disk. CranOS says why and starts nothing.
 open     Windows did not close the disk. CranOS says why and starts nothing.
 unsaved  A settings file waits for its last changes. CranOS says why and starts nothing.
@@ -38,7 +38,7 @@ SCRIPTS = Path(__file__).resolve().parent
 VOLUME_MIB = 64
 NONE = 0xFFFFFFFF
 LINE = re.compile(r"SETTINGS_PROBE disk=(\d+) mib=(\d+) shell=(\d+) explorer=(\d+) letter=(\d+) place=(\d+) "
-                  r"update=(\d+) agent=(\d+)")
+                  r"update=(\d+) service=(\d+) agent=(\d+)")
 CASES = {
     "asleep": "not fully shut down",
     "open": "did not close this disk",
@@ -48,7 +48,7 @@ CASES = {
 
 
 def settings_file(keys: dict, saved: bool = True) -> bytes:
-    """A settings file of Windows. A key is a dict, and a text is a value."""
+    """A settings file of Windows. A key is a dict. A text and a number are values."""
     cells = bytearray(32)
 
     def add(content: bytes) -> int:
@@ -60,11 +60,16 @@ def settings_file(keys: dict, saved: bool = True) -> bytes:
         at = add(struct.pack("<2sHQIIIIIIIIIIIIIIIHH", b"nk", 0x20 if parent else 0x2C, 0, 0, parent, 0, 0, NONE,
                              NONE, 0, NONE, rights, NONE, 0, 0, 0, 0, 0, len(name), 0) + name.encode())
         values = []
-        for key, text in content.items():
-            if isinstance(text, str):
-                data = (text + "\0").encode("utf-16-le")
-                place = add(data)
-                values.append(add(struct.pack("<2sHIIIHH", b"vk", len(key), len(data), place, 1, 1, 0) + key.encode()))
+        for key, value in content.items():
+            if isinstance(value, dict):
+                continue
+            if isinstance(value, int):
+                # A short value lies in its own record.
+                kind, length, place = 4, 4 | 1 << 31, value
+            else:
+                data = (value + "\0").encode("utf-16-le")
+                kind, length, place = 1, len(data), add(data)
+            values.append(add(struct.pack("<2sHIIIHH", b"vk", len(key), length, place, kind, 1, 0) + key.encode()))
         names = sorted((key for key, child in content.items() if isinstance(child, dict)), key=str.upper)
         children = [(add_key(key, content[key], at, rights), key.encode()[:4].ljust(4, b"\0")) for key in names]
         if values:
@@ -100,7 +105,8 @@ def windows_disk(tmp: Path, guest: Path, case: str) -> Path:
         winlogon = {"Winlogon": {"Shell": "explorer.exe", "Userinit": "userinit.exe"}, "Other": {}}
         (config / "SOFTWARE").write_bytes(settings_file(
             {"Microsoft": {"Windows NT": {"CurrentVersion": winlogon}}, "Policies": {}}, case != "unsaved"))
-        (config / "SYSTEM").write_bytes(settings_file({"MountedDevices": {}, "Select": {}}))
+        (config / "SYSTEM").write_bytes(settings_file({
+            "ControlSet002": {"Services": {}}, "MountedDevices": {}, "Select": {"Current": 2}}))
     else:
         files.mkdir()
         (files / "letter.txt").write_text("a disk for letters")
@@ -161,9 +167,9 @@ def exercise(cranos: Cranos) -> None:
     found = [tuple(map(int, line)) for line in LINE.findall(state["serial_tail"])]
     print(f"closed: {found}", flush=True)
     windows, agent = found
-    # shell, explorer, letter, place, update. The old place of `explorer.exe` is a free cell now.
-    assert windows[2] == 1 and windows[4:7] == (1, 1, 1), windows
-    assert agent[7] == 1, agent
+    # shell, explorer, letter, place, update, service. The old place of `explorer.exe` is a free cell now.
+    assert windows[2] == 1 and windows[4:8] == (1, 1, 1, 1), windows
+    assert agent[8] == 1, agent
     cranos.stop()
     print("PASS closed: the guest finds the settings and the disk with the agent", flush=True)
 

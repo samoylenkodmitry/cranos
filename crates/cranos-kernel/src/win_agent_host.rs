@@ -75,6 +75,8 @@ pub struct WinAgentTelemetry {
     pub launches_sent: u64,
     pub launches_succeeded: u64,
     pub launches_failed: u64,
+    /// The difference between the clock of Windows and the clock of CranOS at the start of a program.
+    pub clock_off_ms: Option<i64>,
     pub forced_resets: u64,
     pub concurrent_syn_resets: u64,
     pub last_launch_error: String,
@@ -295,6 +297,7 @@ pub struct WinAgentHost {
     launches_sent: u64,
     launches_succeeded: u64,
     launches_failed: u64,
+    clock_off_ms: Option<i64>,
     last_launch_error: String,
 }
 
@@ -336,6 +339,7 @@ impl WinAgentHost {
             launches_sent: 0,
             launches_succeeded: 0,
             launches_failed: 0,
+            clock_off_ms: None,
             last_launch_error: String::new(),
         }
     }
@@ -738,6 +742,7 @@ impl WinAgentHost {
             launches_sent: self.launches_sent,
             launches_succeeded: self.launches_succeeded,
             launches_failed: self.launches_failed,
+            clock_off_ms: self.clock_off_ms,
             forced_resets: tcp_stats.forced_resets,
             concurrent_syn_resets: tcp_stats.concurrent_syn_resets,
             last_launch_error: self.last_launch_error.clone(),
@@ -1061,7 +1066,12 @@ impl WinAgentHost {
             AgentFrame::RunExited { run_id, exit_code } => {
                 kprintln!("[win-agent] run={run_id} exited code={exit_code}");
             }
+            // The agent tells the clock of Windows when it opens a program.
             AgentFrame::Heartbeat { millis } => {
+                self.clock_off_ms = match crate::local_time::guest_ns() / 1_000_000 {
+                    0 => None,
+                    right => Some(millis as i64 - right as i64),
+                };
                 let ack = AgentFrame::HeartbeatAck { millis };
                 let _ = self.tcp.send_urgent(&ack.encode(), now_ns);
             }

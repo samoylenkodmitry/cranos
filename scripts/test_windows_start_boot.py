@@ -231,10 +231,12 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
             say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halts={state['hlt_count']} "
                 f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB")
         time.sleep(0.02)
+    off = agent["clock_off_ms"]
+    assert off is not None and abs(off) < 1000, f"the clock of Windows is {off} ms off"
     windows = [one["app"] for one in guest.call("/desktop")["windows"] if one.get("open", True)]
     assert "guest" not in windows, "the desktop shows the screen of Windows"
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
-        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied")
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
     return state
 
 

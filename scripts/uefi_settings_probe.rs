@@ -36,6 +36,7 @@ static EXPLORER: [u8; 26] = hidden(b"e\0x\0p\0l\0o\0r\0e\0r\0.\0e\0x\0e\0\0\0");
 static LETTER: [u8; 14] = hidden(b"\\DosDevices\\Z:");
 static PLACE: [u8; 24] = hidden(b"DMIO:ID:CranOS WinAgent1");
 static UPDATE: [u8; 12] = hidden(b"NoAutoUpdate");
+static SERVICE: [u8; 18] = hidden(b"-\0s\0e\0r\0v\0i\0c\0e\0\0\0");
 static AGENT: [u8; 11] = hidden(b"CRANOS  EXE");
 
 #[repr(C)]
@@ -126,19 +127,20 @@ fn count(bytes: &[u8], end: usize, text: &[u8]) -> u64 {
 }
 
 unsafe fn look(disk: &BlockIo, index: u64) {
-    let texts: [(&str, &[u8]); 6] = [
+    let texts: [(&str, &[u8]); 7] = [
         (" shell=", &SHELL),
         (" explorer=", &EXPLORER),
         (" letter=", &LETTER),
         (" place=", &PLACE),
         (" update=", &UPDATE),
+        (" service=", &SERVICE),
         (" agent=", &AGENT),
     ];
     let media = unsafe { &*disk.media };
     let sectors = media.last_block + 1;
     let bytes = unsafe { &mut (*(&raw mut BUFFER)).0 };
     bytes.fill(0);
-    let mut found = [0; 6];
+    let mut found = [0; 7];
     let mut at = 0;
     while at < sectors {
         let now = (sectors - at).min((PIECE / 512) as u64) as usize * 512;

@@ -30,7 +30,9 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let lower = stripped.to_ascii_lowercase();
     let exit_code = parse_exit_status(&lower);
 
-    let msg = if is_windows_already_running(&lower) {
+    let msg = if lower.contains("restarts or shuts down") {
+        format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
+    } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
         format!("{name} cannot start: Windows 11 is not set up yet. Import Windows in Settings.")
@@ -100,6 +102,12 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     };
 
     cap_single_line(&msg, MAX_TOAST_CHARS)
+}
+
+/// The message for a click that starts nothing. `reason` is a plain sentence of the desktop.
+pub fn did_not_start(app_label: &str, reason: &str) -> String {
+    let name = sanitize_short(app_label, MAX_LABEL_CHARS, "The program");
+    cap_single_line(&format!("{name} did not start: {}", strip_error_prefix(reason)), MAX_TOAST_CHARS)
 }
 
 /// The title of the panel for a program that had a window and then ended without a wish of the person.
@@ -336,7 +344,7 @@ fn is_storage_unavailable(lower: &str) -> bool {
 }
 
 fn is_slots_busy(lower: &str) -> bool {
-    lower.contains("application slots")
+    lower.contains("too many programs")
         || lower.contains("smp pool slots")
         || lower.contains("control page slots")
         || (lower.contains("already running") && lower.contains("slot"))

@@ -1185,8 +1185,9 @@ fn read_host_target(target: &HostVfsTarget, offset: u64, cap: usize) -> Result<V
         HostVfsTarget::Btrfs { .. }
         | HostVfsTarget::Xfs { .. }
         | HostVfsTarget::Vfat { .. }
-        | HostVfsTarget::F2fs { .. }
-        | HostVfsTarget::Usb { .. } => Err(STATUS_ENOENT),
+        | HostVfsTarget::F2fs { .. } => Err(STATUS_ENOENT),
+        // A program has the file open and the stick is gone.
+        HostVfsTarget::Usb { .. } => Err(STATUS_EIO),
         HostVfsTarget::Esp { rel, .. } | HostVfsTarget::Data { rel, .. } => {
             if crate::wifi::is_restricted_secret_path(rel) {
                 return Err(STATUS_EACCES);

@@ -1404,7 +1404,8 @@ pub fn window_of_program_mode(index: usize, saved: bool) -> Option<HostWindowId>
 }
 
 /// Highest top-level guest window belonging to `binding` (on the desktop first, then minimized).
-/// When `index` is `Some`, a shared-guest launch must also belong to that catalog entry.
+/// When `index` is `Some`, a shared-guest launch requires a positive catalog match (never raising
+/// a sibling or unknown launch); a single-program binding falls back to its own `w.app` index.
 pub fn window_of_binding(binding: Binding, index: Option<usize>) -> Option<HostWindowId> {
     let minimized = v2_minimized();
     let mapped: Vec<(HostWindowId, u32)> = {
@@ -1418,6 +1419,11 @@ pub fn window_of_binding(binding: Binding, index: Option<usize>) -> Option<HostW
             .map(|(w, _)| (w.host_id, w.launch_id))
             .collect()
     };
+    let binding_app = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id == binding)
+        .and_then(|w| w.app);
     let cat = index.map(|_| catalog());
     let mut own: Vec<HostWindowId> = mapped
         .into_iter()
@@ -1425,7 +1431,8 @@ pub fn window_of_binding(binding: Binding, index: Option<usize>) -> Option<HostW
             index.is_none_or(|want| {
                 let entries = cat.as_deref().unwrap_or(&[]);
                 crate::zygote_bridge::entry_of_launch(entries, binding, launch_id)
-                    .is_none_or(|found| found == want)
+                    .or(binding_app)
+                    == Some(want)
             })
         })
         .map(|(host_id, _)| host_id)

@@ -118,6 +118,11 @@ def set_container_session_mode(d: Desktop, index: int, temporary: bool) -> None:
     )
 
 
+def close_surface(d: Desktop, surface_id: int) -> None:
+    d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface_id})
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface_id})
+
+
 def click_apps_open(d: Desktop, app_id: str) -> None:
     open_settings_tab(d, "apps")
     press_in_settings(d, f"app:open:{app_id}")
@@ -163,12 +168,13 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     modes = session_modes(d.get("/vm/window"))
     assert modes == {saved_sid: True, temp_sid: False}, modes
 
-    # Closing the Temporary session must leave the Saved session alive and usable.
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": temp_sid})
+    # Closing the Temporary session must leave the Saved session alive and visibly usable.
+    close_surface(d, temp_sid)
     after_temp_close = wait_sessions(
         d, lambda info: session_modes(info) == {saved_sid: True}, "saved survivor after closing temp"
     )
     assert after_temp_close["surface_id"] == saved_sid and after_temp_close["saved"] is True, after_temp_close
+    wait_visible_app(d, saved_sid, COLOR_NOTE, "t97-saved1-survivor", t0=time.monotonic(), max_rtt_ms=max_stall_ms)
     print("PASS [1/4] Saved -> Temporary via Settings -> Apps Open; closing Temporary keeps Saved usable", flush=True)
 
     # 2. Saved -> Temporary via Launcher (OpenOrResumeContainer) while Saved is running.
@@ -183,12 +189,14 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     assert session_modes(d.get("/vm/window")) == {saved_sid: True, temp_sid2: False}
 
-    # Closing the Saved session must leave the Temporary session alive and usable.
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": saved_sid})
+    # Closing the Saved session (focusing it first so /desktop close targets the active surface)
+    # must leave the Temporary session alive and visibly usable.
+    close_surface(d, saved_sid)
     after_saved_close = wait_sessions(
         d, lambda info: session_modes(info) == {temp_sid2: False}, "temp survivor after closing saved"
     )
     assert after_saved_close["surface_id"] == temp_sid2 and after_saved_close["saved"] is False, after_saved_close
+    wait_visible_app(d, temp_sid2, COLOR_NOTE, "t97-temp2-survivor", t0=time.monotonic(), max_rtt_ms=max_stall_ms)
     # Invalidate the saved app snapshot so Stage 3 forks base:@linux fresh and re-runs note.sh.
     assert vfs(d, "unlink", "/vol0/homes/note/report.txt").get("ok") is True
     print("PASS [2/4] Saved -> Temporary via Launcher; closing Saved keeps Temporary usable", flush=True)
@@ -207,8 +215,9 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     # Verify the Saved session persisted and saw its earlier marker.
     rep2 = wait_vfs_report(d, "/vol0/homes/note/report.txt")
     assert rep2["had"] == "1", rep2
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": saved_sid2})
+    close_surface(d, saved_sid2)
     wait_sessions(d, lambda info: session_modes(info) == {temp_sid2: False}, "temp survivor after reverse saved close")
+    wait_visible_app(d, temp_sid2, COLOR_NOTE, "t97-temp2-survivor2", t0=time.monotonic(), max_rtt_ms=max_stall_ms)
     assert vfs(d, "unlink", "/vol0/homes/note/report.txt").get("ok") is True
     print("PASS [3/4] Temporary -> Saved via Settings -> Apps Open; closing Saved keeps Temporary usable", flush=True)
 
@@ -225,7 +234,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid3: True}
 
     for sid in (saved_sid3, temp_sid2):
-        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid})
+        close_surface(d, sid)
     wait_app_released(d, baseline, drop_snapshots=False)
     assert log.read_text(errors="replace").count("[linux-base] preparing") == 1
     print("PASS [4/4] Temporary -> Saved via All Containers; clean release with 1 base:@linux build", flush=True)

@@ -1343,6 +1343,27 @@ fn the_rest_of_a_lost_copy_goes_away_later() {
 }
 
 #[test]
+fn an_unfinished_copy_loses_no_file_that_a_person_still_uses() {
+    // A file goes out of the unfinished folder into the folder above it.
+    let fake = Fake::new(&["/vol0/to/.cran-copy-1/half"]);
+    let done = fake.run(transfer(&fake, Way::Copy, &["/vol0/to/.cran-copy-1/half"], "/vol0/to", None)).unwrap();
+    assert_eq!(done.places, [place("/vol0/to/half")]);
+    assert_eq!(copies(&fake.tree(), "/vol0/to/.cran-copy-1/half"), ["/vol0/to/.cran-copy-1/half", "/vol0/to/half"]);
+
+    // No other item gets such a name, because the next copy deletes it.
+    let fake = Fake::new(&["/vol0/to/.cran-copy-1/half", "/vol0/x", "/vol1/"]);
+    let before = fake.tree();
+    let why = ".cran-copy-1 is the name of a copy that is not complete. Use another name.";
+    for (way, to) in [(Way::Copy, "/vol0/to"), (Way::Copy, "/vol1"), (Way::Move, "/vol0"), (Way::Move, "/vol1")] {
+        assert_eq!(fake.run(transfer(&fake, way, &["/vol0/to/.cran-copy-1"], to, None)).unwrap_err(), why, "{way:?} to {to}");
+    }
+    assert_eq!(fake.run(new_folder("/vol1", Some(".cran-copy-1"))).unwrap_err(), why);
+    assert_eq!(fake.run(rename(&fake, "/vol0/x", ".cran-copy-1")).unwrap_err(), why);
+    assert_eq!(fake.tree(), before);
+    fake.run(rename(&fake, "/vol0/to/.cran-copy-1", "saved")).unwrap();
+}
+
+#[test]
 fn a_transfer_says_why_it_cannot_start() {
     let files = ["/vol0/a/b/c", "/vol0/a/x", "/vol0/new/", "/ntfs0/new/", "/vol0/odd/a:b", "/vol0/odd/link -> /vol0/a", "/vol0/links/l -> /vol0/a"];
     let fake = Fake::new(&files);

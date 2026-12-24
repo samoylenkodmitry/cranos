@@ -738,6 +738,14 @@ class Offline:
         return [name for name in names if name not in (".", "..")]
 
 
+def difference(found, whole):
+    """Shows whether one bit changed in the memory of this computer or blocks changed on the disk."""
+    wrong = [at for at, (a, b) in enumerate(zip(found, whole)) if a != b]
+    blocks = sorted({at // 4096 for at in wrong})
+    samples = [(at, f"{found[at]:02x}", f"{whole[at]:02x}") for at in wrong[:8]]
+    return f"{len(found)} of {len(whole)} bytes, {len(wrong)} differ in {len(blocks)} blocks {blocks[:8]}, {samples}"
+
+
 def two_volumes(tmp):
     return Offline(tmp, "person", 1, OTHER_MIB), Offline(tmp, "other", 1 + OTHER_MIB, OTHER_MIB)
 
@@ -843,7 +851,8 @@ def after_shut_down(tmp):
     source = tmp / "person/docs"
     for path in (path for path in source.rglob("*") if path.is_file() and not path.is_symlink()):
         name = path.relative_to(source)
-        assert person.read(f"/docs/{name}") == path.read_bytes(), f"{name} is not complete"
+        found, whole = person.read(f"/docs/{name}"), path.read_bytes()
+        assert found == whole, f"{name} is not complete: {difference(found, whole)}"
 
 
 CASES = {

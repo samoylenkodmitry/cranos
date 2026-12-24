@@ -421,6 +421,10 @@ impl<S: Storage> Disk<'_, S> {
 
     /// Refuses a new entry at `place`. A program that uses the folder keeps all its files.
     fn check_new(&self, survey: &Survey, place: &Place) -> Result<(), Fault> {
+        // The next copy into the folder deletes an item with such a name.
+        if is_unfinished(place.name()) {
+            return Err(Fault::Refused(format!("{} is the name of a copy that is not complete. Use another name.", place.name())));
+        }
         rules::refusal(survey, &[], place).map_or(Ok(()), |why| Err(Fault::Refused(why)))
     }
 

@@ -263,7 +263,7 @@ impl<S: Storage> Disk<'_, S> {
             }
         }
         work.copied.clear();
-        let part = self.free_part(job.to).await?;
+        let part = self.free_part(job).await?;
         let copied = async {
             self.copy_tree(from, &part, work).await?;
             self.sync(job.to).await?;
@@ -295,10 +295,14 @@ impl<S: Storage> Disk<'_, S> {
     }
 
     /// Finds a free name for a copy that is not complete, and removes the rest of an older one.
-    async fn free_part(&self, folder: &Place) -> Result<Place, Fault> {
+    async fn free_part(&self, job: &Transfer<'_>) -> Result<Place, Fault> {
         for number in 1..=MAX_PARTS {
-            let part = folder.child(&format!("{PART}{number}"));
+            let part = job.to.child(&format!("{PART}{number}"));
             part.check()?;
+            // A person can save a file out of an old copy.
+            if job.items.iter().any(|item| part.holds(&item.place)) {
+                continue;
+            }
             self.forget_part(&part).await;
             if !self.exists(&part).await? {
                 return Ok(part);

@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
     if (sched_setaffinity(0, sizeof(first), &first)) return 1;
     int disk = open("/dev/vda", O_RDONLY | O_DIRECT);
     while (page(argv[1], "/first") < 0) sleep(1);
-    for (int round = 0;; round++) {
+    for (;;) {
         for (int kind = 0; kind < 4; kind++) {
             int bad = 0;
             usleep(200000 + rand() % 100000);

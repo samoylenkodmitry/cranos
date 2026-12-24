@@ -8,16 +8,19 @@ The image has the driver of `build.py` and two programs that fill memory of the 
 the steps and prints the results. The image does not replace the installed graphics service.
 
 Never run the script on an installed Linux. It suspends the card, so the screen of this computer goes dark.
-Run the image only as a guest of CranOS on a computer with nobody at work:
+Run the image only as a guest of CranOS on a computer with nobody at work. Copy it to
+`vol0:/cranos/suspend-test.img`. Start the computer and open no program with the graphics card before this
+request:
 
-    POST /vm/boot_linux?initrd=/EFI/cranos/CRANOSBL.CPO&blk=vol0:/cranos/suspend-test.img
-         &gpu_passthrough=1&gpu_reset=1&mem_mib=2048&max_exits=40000000&max_seconds=400
+    POST /vm/card_test?seconds=400
 
-The desktop stands still until the answer. The text of the guest is in `serial_tail` of the answer. Then
-CranOS resets the card and draws the desktop again.
+CranOS ends the session as for a restart. Then it gives the card to the guest. The screen goes dark at the first
+reset of the card, because the picture comes from this card. CranOS restarts the computer after the test in each
+case, at the latest after 520 seconds. The firmware then starts the card again. The result is in
+`/EFI/cranos/CARDTEST.TXT`, which `GET /esp/read?path=/EFI/cranos/CARDTEST.TXT` returns.
 
 With --software the image has a driver for the processor and files in place of the two switches of the driver.
-This tests the script itself.
+This tests the script itself. See `test_card_suspend_boot.py`.
 """
 import argparse
 from pathlib import Path

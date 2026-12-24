@@ -110,7 +110,9 @@ impl HostConfigBackend for BareMetalPciBackend {
             return false;
         }
         let result = crate::iommu::pcie_flr(addr.bus, addr.dev, addr.func);
-        crate::kprintln!("[pci-passthrough] the guest resets {addr:?}: {result:?}");
+        // A card that lives has its number, its command bits and its address again.
+        let now = [0x00, 0x04, 0x10].map(|at| pci_read32(addr.bus, addr.dev, addr.func, at));
+        crate::kprintln!("[pci-passthrough] the guest resets {addr:?}: {result:?}, id, command, BAR0: {now:x?}");
         result.is_ok()
     }
 }

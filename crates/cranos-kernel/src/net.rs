@@ -3783,13 +3783,8 @@ impl NetStack {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(50_000);
             let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
-            let wants = |name| query_param(path, name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let card = match (wants("gpu_passthrough"), wants("gpu_reset")) {
-                (false, _) => crate::svm::TestCard::None,
-                (true, false) => crate::svm::TestCard::Given,
-                (true, true) => crate::svm::TestCard::WithReset,
-            };
-            let max_seconds = query_param(path, "max_seconds").and_then(|s| s.parse().ok());
+            let gpu_pt = query_param(path, "gpu_passthrough")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             match crate::svm::boot_linux_bzimage_from_ext4(
                 &img_path,
                 initrd_path.as_deref(),
@@ -3797,8 +3792,8 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                card,
-                max_seconds,
+                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                None,
             ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
@@ -3809,6 +3804,21 @@ impl NetStack {
                     };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/vm/card_test" {
+            let number = |name| query_param(path, name).and_then(|s| s.parse::<u64>().ok());
+            let seconds = number("seconds").unwrap_or(400).min(900);
+            let request = crate::card_test::Request {
+                image: query_param(path, "image").unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
+                seconds,
+                limit: number("limit").unwrap_or(seconds + 120).min(1_200),
+            };
+            match crate::card_test::ask(request) {
+                Ok(()) => self.end_session(conn_idx, RemoteEnd::Begin(Goal::Restart { entry: None })),
+                Err(why) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{why}\"}}\n");
+                    self.send_api_http_response(conn_idx, "409 Conflict", "application/json", &body);
                 }
             }
         } else if method == "GET" && path_base == "/vm/iommu" {

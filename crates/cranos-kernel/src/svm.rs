@@ -2048,6 +2048,9 @@ impl Uart16550 {
                     out.drain(..4096);
                 }
                 out.push(val);
+                if val == b'\n' {
+                    crate::card_test::note_line(out);
+                }
                 if self.builder_job_id != 0 && val == b'\n' {
                     let end = out.len().saturating_sub(1);
                     let start = out[..end]
@@ -5249,7 +5252,9 @@ pub fn boot_linux_bzimage_from_ext4(
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
     let iommu_info = if gpu_passthrough {
-        if crate::iommu::is_quarantined() || mem::vm_arena_used_bytes() != 0 {
+        // The test of the card comes after the end of all programs. Their copies are still in memory.
+        let is_idle = card == TestCard::WithReset || mem::vm_arena_used_bytes() == 0;
+        if crate::iommu::is_quarantined() || !is_idle {
             return Err("GPU handoff requires an available domain and idle guests".into());
         }
         let info = crate::iommu::probe_ivrs()?;

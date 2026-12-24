@@ -38,7 +38,10 @@ if [[ $driver == nvidia ]]; then
     for name in cec drm_display_helper ttm drm_ttm_helper; do
         [[ ! -f /mnt/modules/$name.ko ]] || insmod /mnt/modules/$name.ko
     done
-    insmod /mnt/modules/nvidia.ko NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1 NVreg_GpuInitOnProbe=1
+    # The driver has the file `suspend` only without the notifiers of the kernel. The second option saves the
+    # memory of the programs too, and not only the one of the driver.
+    insmod /mnt/modules/nvidia.ko NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1 NVreg_GpuInitOnProbe=1 \
+        NVreg_UseKernelSuspendNotifiers=0 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/tmp
     insmod /mnt/modules/nvidia-modeset.ko
     insmod /mnt/modules/nvidia-uvm.ko
     insmod /mnt/modules/nvidia-drm.ko modeset=1 fbdev=0
@@ -100,37 +103,63 @@ goes_on() {
     echo "NO, no more rounds"
 }
 
-card_memory >/run/a 2>&1 &
-first=$!
-card_memory >/run/b 2>&1 &
-second=$!
-say "driver $driver. before: programs work: $(goes_on). $(last a). $(last b). free=$(free_mib) MiB"
-
-# save word, with a reset or without it
-turn() {
-    local text="$1, reset=$2:" before
-    say "$text starts"
-    before=$(used_mib)
-    if ! text+=" save $(order $power "$1")"; then
-        say "$text"
-        return 1
-    fi
-    text+=", saved=$(($(used_mib) - before)) MiB, free=$(free_mib) MiB"
-    if [[ $2 == yes ]]; then
-        text+=", reset $(order "$reset" 1)"
-        sleep 3
-    fi
-    text+=", back $(order $power resume)"
-    text+=", programs go on: $(goes_on), round $(round a) and $(round b)"
-    say "$text"
-    [[ $text != *HANGS* && $text != *NO,* ]]
+# Ends the old programs and starts two new ones. Then `works` says if they work.
+start_programs() {
+    [[ -z ${first:-} ]] || kill -9 "$first" "$second" 2>/dev/null
+    card_memory >/run/a 2>&1 &
+    first=$!
+    card_memory >/run/b 2>&1 &
+    second=$!
+    works=$(goes_on)
 }
 
-if turn suspend no && turn hibernate no && turn suspend yes && turn hibernate yes; then
+# Saves the card, resets it or not, and brings it back. The arguments: word for the driver, yes or no.
+turn() {
+    local name="$1, reset=$2" text before result=ok
+    text="$name:"
+    say "$text starts"
+    before=$(used_mib)
+    if ! text+=" save $(order "$power" "$1")"; then
+        result="no save"
+    else
+        text+=", saved=$(($(used_mib) - before)) MiB, free=$(free_mib) MiB"
+        if [[ $2 == yes ]]; then
+            text+=", reset $(order "$reset" 1)" || result="no reset"
+            sleep 3
+        fi
+        text+=", back $(order "$power" resume)" || result="not back"
+        works=$(goes_on)
+        text+=", programs go on: $works, round $(round a) and $(round b)"
+        [[ $works == yes || $result != ok ]] || result="programs fail"
+    fi
+    say "$text"
+    [[ $text != *HANGS* ]] || result=hangs
+    answer+=" [$name: $result]"
+    [[ $result != hangs ]] || return 1
+    # The next turn needs working programs. A failure of this one says nothing about the next one.
+    [[ $result != ok ]] || return 0
+    start_programs
+    say "new programs work: $works"
+    [[ $works == yes ]]
+}
+
+answer=
+start_programs
+say "driver $driver. $(grep -E "PreserveVideoMemory|KernelSuspendNotifiers|TemporaryFilePath" \
+    /proc/driver/nvidia/params 2>/dev/null)"
+[[ -f $power && -f $reset ]] || say "missing: $(cat "$power" "$reset" 2>&1 >/dev/null)"
+say "before: programs work: $works. $(last a). $(last b). free=$(free_mib) MiB"
+if [[ $works == yes ]] && turn suspend no && turn hibernate no && turn suspend yes && turn hibernate yes; then
     # The same reset without a save. The programs must fail here, or the reset proves nothing.
     say "no save, reset=yes: starts"
-    say "no save, reset=yes: reset $(order "$reset" 1), programs go on: $(goes_on)"
+    lost="reset $(order "$reset" 1), programs go on: $(goes_on)"
+    say "no save, reset=yes: $lost"
+    if [[ $lost == *yes ]]; then
+        answer+=" [reset without a save: programs go on, so the reset proves nothing]"
+    else
+        answer+=" [reset without a save: programs fail, as they must]"
+    fi
 fi
 say "programs: $(last a) / $(last b)"
-dmesg 2>/dev/null | grep -E "NVRM|Xid|nvidia" | tail -n 8 | while read -r line; do say "${line:0:160}"; done
-say "end"
+dmesg 2>/dev/null | grep -E "NVRM|Xid" | tail -n 5 | while read -r line; do say "${line:0:150}"; done
+say "answer:${answer:- the programs do not work before the first save}"

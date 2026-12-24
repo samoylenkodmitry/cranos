@@ -397,7 +397,11 @@ fn leave() {
     }
     SAVES_DISKS.store(false, Ordering::Release);
     storage_bridge::forget_last_eject();
-    if let Outcome::OutOfTime(names) = STATE.lock().outcome() {
+    let state = STATE.lock();
+    if !matches!(state.outcome(), Outcome::None) {
+        crate::card_test::forget();
+    }
+    if let Outcome::OutOfTime(names) = state.outcome() {
         crate::kprintln!("[session] no restart. Still open: {}", names.join(", "));
     }
 }

@@ -140,6 +140,11 @@ def run(args, tmp, ram):
     def log():
         return (tmp / "serial.log").read_text(errors="replace")
 
+    def arena_mib():
+        match = re.search(r"Arena: (\d+) MiB", log())
+        assert match, "missing guest arena size in the boot log"
+        return int(match.group(1))
+
     def boot(exercise, image=image):
         def body(port):
             exercise(Computer(CranosClient("127.0.0.1", port), args.capture))
@@ -179,7 +184,8 @@ def run(args, tmp, ram):
         wait(lambda: d.check()["checked_mib"] < result["checked_mib"], "no new round")
         again = d.checked()
         assert again["bad"] == names and again["checked_mib"] > result["total_mib"] * 0.8, again
-        state.update(total=result["total_mib"], file=d.client.get("/esp/read?path=/esp/CRANMEM.DAT")[0])
+        state.update(total=result["total_mib"], arena=arena_mib(),
+                     file=d.client.get("/esp/read?path=/esp/CRANMEM.DAT")[0])
 
     spoiler = subprocess.Popen([sys.executable, "-c", SPOIL, ram.name, str(1 << BIT % 8),
                                 *(str(place(word) + BIT // 8) for word in WORDS)])
@@ -201,9 +207,14 @@ def run(args, tmp, ram):
         result = d.checked()
         print("second start", result, flush=True)
         assert "2 bad pages on the list, 2 held by the loader, 0 taken out now" in log(), log()[-3000:]
-        assert result["bad"] == names and result["bad_pages"] == 2, result
-        # One bad page does not cut the memory of the guests in two.
-        assert state["total"] - 8 <= result["total_mib"] <= state["total"], (result, state["total"])
+        assert result["bad"] == names and result["bad_pages"] == 2 and result["in_use"] == 0, result
+        # Each boot aligns the end of the guest arena down to 2 MiB. The
+        # checked regions can grow slightly even with the same amount of RAM.
+        ram = d.get("/health")["ram_mib"]
+        assert state["total"] - 8 <= result["total_mib"] <= ram <= MEMORY_MIB, (result, state["total"], ram)
+        # A bad page must not split the guest arena into two smaller regions.
+        arena = arena_mib()
+        assert state["arena"] > 0 and state["arena"] - 8 <= arena <= ram, (state["arena"], arena, ram)
         assert result["checked_mib"] > result["total_mib"] * 0.8, result
 
     boot(avoids)

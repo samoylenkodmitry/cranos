@@ -130,6 +130,16 @@ fi
 if [[ -x /mnt/cranos/bin/xdg-open && ! -f /mnt/usr/share/applications/cranos-open.desktop ]]; then
     export PATH=/mnt/cranos/bin:$PATH XDG_DATA_DIRS=/mnt/cranos/share:/usr/share:/usr/local/share
 fi
+# The desktop draws the title bar with its buttons. These defaults tell a program that draws its own
+# title bar to put no buttons there. GTK reads the last folder last, then the home of the person.
+if [[ -d /mnt/cranos/window ]]; then
+    export XDG_CONFIG_DIRS=${XDG_CONFIG_DIRS:-/etc/xdg}:/mnt/cranos/window
+    [[ -e /etc/dconf/profile/user ]] || export DCONF_PROFILE=/mnt/cranos/window/dconf-profile
+    if [[ ! -e /etc/glib-2.0/settings/defaults ]]; then
+        { mkdir -p /etc/glib-2.0/settings && ln -s /mnt/cranos/window/gsettings /etc/glib-2.0/settings/defaults; } \
+            2>/dev/null || true
+    fi
+fi
 fi
 if [[ $1 == base ]]; then
     exec /mnt/cranos_snap_wait --base-template

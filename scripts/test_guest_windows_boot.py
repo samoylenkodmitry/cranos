@@ -354,7 +354,9 @@ def own_title_bar(d):
     for action, dx, dy in (("down", 0, 0), ("move", 60, 40), ("up", 60, 40)):
         d.post("/input", {"type": "mouse", "action": action, "x": x + dx, "y": y + dy})
         time.sleep(0.1)
-    wait("moved window", lambda ws: (ws[host]["x"], ws[host]["y"]) == (before["x"] + 60, before["y"] + 40))
+    # The mouse has 32768 steps over the screen, so its way is not exactly 60 and 40 points long.
+    wait("moved window", lambda ws: abs(ws[host]["x"] - before["x"] - 60) <= 1
+         and abs(ws[host]["y"] - before["y"] - 40) <= 1)
 
     # A double click on the bar and the green button both fill the desktop and give the size back.
     before = windows(d)[host]

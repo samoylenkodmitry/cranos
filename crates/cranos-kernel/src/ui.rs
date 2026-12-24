@@ -161,6 +161,8 @@ pub enum UiAction {
     WinMinimizeAll,
     /// Moves a guest window into the dock.
     MinimizeV2Window(cranos_runtime::focus_contract::HostWindowId),
+    /// Fills the work area with a guest window, or gives it its size back.
+    ZoomV2Window(cranos_runtime::focus_contract::HostWindowId),
     SwitchWorkspace(u8),
     ToggleLayout,
     OpenApplication(u64),

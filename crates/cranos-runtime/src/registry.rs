@@ -49,6 +49,9 @@ const DAMAGED: &str = "a settings file of Windows is damaged";
 /// The name has one byte for each character.
 const PLAIN_KEY: u16 = 0x20;
 const PLAIN_VALUE: u16 = 1;
+/// The most entries of a list with 8 bytes for each one, and a size that finds a free place more easily.
+const LONGEST_LIST: usize = 500;
+const SHORT_LIST: usize = 120;
 /// A value of up to 4 bytes lies inside its own record.
 const INSIDE: u32 = 1 << 31;
 
@@ -84,6 +87,12 @@ fn same(one: &str, two: &str) -> bool {
 
 fn name_hash(name: &str) -> u32 {
     name.to_uppercase().encode_utf16().fold(0, |hash: u32, c| hash.wrapping_mul(37).wrapping_add(u32::from(c)))
+}
+
+fn list_head(kind: &[u8; 2], count: usize) -> Vec<u8> {
+    let mut list = kind.to_vec();
+    list.extend_from_slice(&(count as u16).to_le_bytes());
+    list
 }
 
 fn key_record(name: &str, parent: u32, security: u32, time: &[u8]) -> Vec<u8> {
@@ -273,9 +282,6 @@ impl<F: File> Registry<F> {
             let key = self.key(at)?;
             children.push((Self::key_name(&key).to_uppercase(), at));
         }
-        if children.len() >= 512 {
-            return Err("a key of Windows has too many parts");
-        }
         // The new key has the rights of the key above it.
         let security = u32_at(&above, 44);
         let rights = self.cell(security)?;
@@ -285,13 +291,24 @@ impl<F: File> Registry<F> {
         let new = self.add(&key_record(name, parent, security, &above[4..12]))?;
         children.push((name.to_uppercase(), new));
         children.sort_by(|one, two| one.0.encode_utf16().cmp(two.0.encode_utf16()));
-        let mut list = b"lh".to_vec();
-        list.extend_from_slice(&(children.len() as u16).to_le_bytes());
-        for (name, at) in &children {
-            list.extend_from_slice(&at.to_le_bytes());
-            list.extend_from_slice(&name_hash(name).to_le_bytes());
+        // Windows gives one list at most 4 KiB. A key with more parts has a list of short lists.
+        let long = children.len() > LONGEST_LIST;
+        let mut lists = Vec::new();
+        for part in children.chunks(if long { SHORT_LIST } else { LONGEST_LIST }) {
+            let mut list = list_head(b"lh", part.len());
+            for (name, at) in part {
+                list.extend_from_slice(&at.to_le_bytes());
+                list.extend_from_slice(&name_hash(name).to_le_bytes());
+            }
+            lists.push(self.add(&list)?);
         }
-        let list = self.add(&list)?;
+        let list = if long {
+            let mut index = list_head(b"ri", lists.len());
+            index.extend(lists.iter().flat_map(|at| at.to_le_bytes()));
+            self.add(&index)?
+        } else {
+            lists[0]
+        };
         self.write(security + 4 + 12, &(u32_at(&rights, 12) + 1).to_le_bytes())?;
         let longest = u32_at(&above, 52).max(name.len() as u32 * 2);
         for (field, value) in [(20, children.len() as u32), (28, list), (52, longest)] {
@@ -387,6 +404,8 @@ impl<F: File> Registry<F> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use alloc::format;
+
     use super::*;
 
     impl File for &mut Vec<u8> {
@@ -405,12 +424,17 @@ pub(crate) mod tests {
 
     /// A file with an empty root key, its rights and two bins.
     pub(crate) fn empty() -> Vec<u8> {
-        let mut file = vec![0; 4096 * 3];
+        empty_with(2)
+    }
+
+    fn empty_with(bins: u32) -> Vec<u8> {
+        let size = bins * 4096;
+        let mut file = vec![0; 4096 + size as usize];
         file[..4].copy_from_slice(b"regf");
-        for (at, value) in [(4, 7u32), (8, 7), (20, 1), (24, 5), (32, 1), (36, 32), (40, 8192), (44, 1)] {
+        for (at, value) in [(4, 7u32), (8, 7), (20, 1), (24, 5), (32, 1), (36, 32), (40, size), (44, 1)] {
             file[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        for bin in [0u32, 4096] {
+        for bin in (0..size).step_by(4096) {
             let at = 4096 + bin as usize;
             file[at..at + 4].copy_from_slice(b"hbin");
             file[at + 4..at + 8].copy_from_slice(&bin.to_le_bytes());
@@ -482,8 +506,7 @@ pub(crate) mod tests {
         let root = registry.key(32).unwrap();
         let all = registry.children(&root).unwrap();
         let part = |entries: &[u32]| {
-            let mut list = b"li".to_vec();
-            list.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            let mut list = list_head(b"li", entries.len());
             list.extend(entries.iter().flat_map(|at| at.to_le_bytes()));
             list
         };
@@ -500,6 +523,45 @@ pub(crate) mod tests {
             names.push(Registry::<&mut Vec<u8>>::key_name(&key));
         }
         assert_eq!(names, ["apple", "banana", "cherry", "Mango", "Zebra"]);
+        check(&file);
+    }
+
+    #[test]
+    fn a_key_can_have_a_thousand_parts() {
+        let mut file = empty_with(120);
+        let mut registry = Registry::open(&mut file).unwrap();
+        let services = registry.find_or_create("Services").unwrap();
+        let mut keys: Vec<(String, u32)> = Vec::new();
+        for i in 0..1000 {
+            let name = format!("Service{:03}", i * 7 % 1000);
+            // Only the last keys go the slow way through the whole list.
+            let at = registry.add(&key_record(&name, services, 0, &[0; 8])).unwrap();
+            keys.push((name, at));
+        }
+        keys.sort();
+        let mut lists = Vec::new();
+        for part in keys.chunks(500) {
+            let mut list = list_head(b"li", part.len());
+            list.extend(part.iter().flat_map(|(_, at)| at.to_le_bytes()));
+            lists.push(registry.add(&list).unwrap());
+        }
+        let mut index = list_head(b"ri", 2);
+        index.extend(lists.iter().flat_map(|at| at.to_le_bytes()));
+        let index = registry.add(&index).unwrap();
+        registry.write(services + 4 + 20, &1000u32.to_le_bytes()).unwrap();
+        registry.write(services + 4 + 28, &index.to_le_bytes()).unwrap();
+
+        let new = registry.find_or_create(r"Services\Service5005").unwrap();
+        assert_eq!(registry.find(r"Services\service5005"), Ok(Some(new)));
+        assert_eq!(registry.find(r"Services\Service999"), Ok(Some(keys[999].1)));
+        let key = registry.key(services).unwrap();
+        assert_eq!(u32_at(&key, 20), 1001);
+        let mut names = Vec::new();
+        for at in registry.children(&key).unwrap() {
+            let key = registry.key(at).unwrap();
+            names.push(Registry::<&mut Vec<u8>>::key_name(&key));
+        }
+        assert!(names.len() == 1001 && names.is_sorted());
         check(&file);
     }
 

@@ -2644,6 +2644,7 @@ fn kernel_main(
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
     let mut last_temp_disk_rev = svm_uefi::temp_disk_revision();
+    let mut last_display_inventory_epoch = gpu_bridge::display_inventory_epoch();
     let mut check_windows_notices = true;
     let mut last_net_rev = net::interfaces_revision();
     buttons::init();
@@ -2696,6 +2697,14 @@ fn kernel_main(
             vr_host::poll();
             svm_uefi::poll();
             gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
+            let disp_epoch = gpu_bridge::display_inventory_epoch();
+            if disp_epoch != last_display_inventory_epoch {
+                last_display_inventory_epoch = disp_epoch;
+                let outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
+                let mut s = shared.borrow_mut();
+                s.display_outputs = outputs;
+                s.notify();
+            }
             if let Some(res) = gpu_bridge::take_display_mode_result() {
                 let mut s = shared.borrow_mut();
                 match res {
@@ -5422,6 +5431,7 @@ fn kernel_main(
                 }
                 UiAction::RefreshStorage => disk_look::start(),
                 UiAction::RefreshDisplays => {
+                    let _ = gpu_bridge::request_display_refresh();
                     let outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
                     let vdisps = Rc::new(vr_host::virtual_displays_summary());
                     let mut s = shared.borrow_mut();

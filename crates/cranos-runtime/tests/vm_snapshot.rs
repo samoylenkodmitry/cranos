@@ -555,15 +555,15 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
 
     // The older copy of the same program goes first. Its place is enough.
     let mut same = index.clone();
-    assert_eq!(same.make_room(32 * MIB, 10 * MIB, "b"), Some(12 * MIB));
+    assert_eq!(same.make_room(32 * MIB, 10 * MIB, "b"), Some((12 * MIB, vec![])));
     assert_eq!(keys(&same), ["a", "c"]);
     // Another program needs the place of the oldest one.
     let mut other = index.clone();
-    assert_eq!(other.make_room(32 * MIB, 10 * MIB, "d"), Some(2 * MIB));
+    assert_eq!(other.make_room(32 * MIB, 10 * MIB, "d"), Some((2 * MIB, vec!["a".into()])));
     assert_eq!(keys(&other), ["b", "c"]);
     // A large copy needs two places side by side.
     let mut large = index.clone();
-    assert_eq!(large.make_room(32 * MIB, 20 * MIB, "d"), Some(2 * MIB));
+    assert_eq!(large.make_room(32 * MIB, 20 * MIB, "d"), Some((2 * MIB, vec!["a".into(), "b".into()])));
     assert_eq!(keys(&large), ["c"]);
     // A copy that never fits keeps the other programs.
     let mut never = index.clone();
@@ -577,6 +577,23 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
     assert!(full.make_room(1 << 40, MIB, "new").is_some());
     assert_eq!(full.slots.len(), MAX_SNAPSHOT_STORE_SLOTS - 1);
     assert!(!keys(&full).contains(&"0".to_string()));
+}
+
+#[test]
+fn a_copy_can_grow_without_the_place_of_another_program() {
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot};
+    const MIB: u64 = 1 << 20;
+    let mut index = SnapshotStoreIndex::default();
+    let mut save = |key: &str, mib: u64| {
+        let (offset, removed) = index.make_room(4096 * MIB, mib * MIB, key).unwrap();
+        index.add(SnapshotStoreSlot { app_key: key.into(), offset, byte_len: mib * MIB, ..Default::default() });
+        removed
+    };
+    for (key, mib) in [("a", 1688), ("b", 1688), ("a", 1694), ("b", 1750), ("a", 1700)] {
+        assert!(save(key, mib).is_empty(), "{key} with {mib} MiB");
+    }
+    assert_eq!(save("a", 2100), ["b"]);
+    assert!(save("c", 1000).is_empty());
 }
 
 #[test]

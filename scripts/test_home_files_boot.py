@@ -265,7 +265,6 @@ def crash(d):
     wait_storage_ready(d)
     surface = start_entry(d, 2, saved=True)
     wait_present(d, surface, max_rtt_ms=5000)
-    known = len(messages(d))
 
     first = service()["generation"]
     must(vfs(d, "write", f"{home}/go", "now"))
@@ -274,7 +273,8 @@ def crash(d):
     wait("first step of the program", 60, lambda: text(d, f"{home}/first") is not None)
     time.sleep(3)
     now = messages(d)
-    check(len(now) == known, f"nothing was lost, but the person reads {now}")
+    # A program of an earlier case can be in the list.
+    check(LOST not in now, f"the program lost nothing, but the person reads {now}")
 
     first = service()["generation"]
     must(vfs(d, "write", f"{home}/second", "now"))

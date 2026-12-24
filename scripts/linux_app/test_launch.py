@@ -2478,6 +2478,9 @@ class CranosInitParityTests(unittest.TestCase):
         writes = "for n in {1..4}; do sleep 1.8; echo %s; done; echo saved >>\"$HOME/order\""
         disk = writes % "\"254 0 vda 9 0 9 0 $n 0 9 0 0 0 0\" >\"$HOME/diskstats\""
         folder = writes % "$((n * 2)) >\"$HOME/vfs-changes\""
+        # The disk has one request on its way for 7 seconds: a write or a read.
+        long_request = ("mkdir $HOME/vda; echo %s >$HOME/vda/inflight; echo 254 0 vda 9 0 9 0 9 0 9 0 1 0 0 >$HOME/diskstats; "
+                        "sleep 7; rm $HOME/diskstats; echo saved >>\"$HOME/order\"")
         long_write = "echo 7 >$HOME/vfs-changes; sleep 7; echo 8 >$HOME/vfs-changes; echo saved >>\"$HOME/order\""
         # The display process starts a second program for a later file, in its own process group.
         later = (f"CRANOS_OPEN_APP=$HOME/apps/later.sh {shlex.quote(sys.executable)} -c "
@@ -2495,9 +2498,11 @@ class CranosInitParityTests(unittest.TestCase):
             for name, expected, program in (
                 ("program saves", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
                 ("program hangs", ["display"], f"bash -c {shlex.quote(hangs)}; true"),
+                ("one long read", ["display"], f"trap {shlex.quote(long_request % '1 0' + '; exit 0')} TERM; touch $HOME/ready; {loop}"),
                 *(
                     (name, ["saved", "display"], f"trap {shlex.quote(save + '; exit 0')} TERM; touch $HOME/ready; {loop}")
-                    for name, save in (("writes to a disk", disk), ("writes to a folder", folder), ("one long write", long_write))
+                    for name, save in (("writes to a disk", disk), ("writes to a folder", folder), ("one long write", long_write),
+                                       ("one long write to a disk", long_request % "0 1"))
                 ),
             )
             for runner in runners
@@ -2552,6 +2557,7 @@ sys.exit(4)
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
+                .replace("/sys/class/block", td)
             )
             cmd = ["bash", "-c", script, "session", f"{td}/apps/{first_name}.sh"]
         else:

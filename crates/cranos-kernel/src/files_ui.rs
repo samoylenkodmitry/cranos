@@ -14,6 +14,7 @@ use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
+use cranos_runtime::sticks::{Row as StickRow, is_stick};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{Action, ButtonKind};
 use cranos_shell::files::{Browser, BrowserView, Hit, Item, Notice, OnRow, Place, Press, Preview, Search, crumbs, footer};
@@ -29,6 +30,7 @@ use crate::intents::Preview as FilePreview;
 use crate::read_later::{Look, read_later};
 use crate::sync::SpinMutex;
 use crate::search_index::IndexHit;
+use crate::sticks;
 use crate::ui::{UiAction, UiHandle, UiShared};
 use crate::ui_kit;
 
@@ -379,12 +381,17 @@ fn open_action(path: String, is_dir: bool) -> UiAction {
     if is_dir { UiAction::FilesNavigate(path) } else { UiAction::FilesOpen(path) }
 }
 
-/// Number of disks of each kind: Linux, Windows, CranOS storage, boot volume.
-pub type Disks = [usize; 4];
+/// The disks of the sidebar.
+#[derive(Clone, PartialEq)]
+pub struct Disks {
+    /// Number of disks of each kind: Linux, Windows, CranOS storage, boot volume.
+    inside: [usize; 4],
+    sticks: Vec<StickRow>,
+}
 
 /// Disks that CranOS has found.
 pub fn disks(s: &UiShared) -> Disks {
-    [s.ext4_count, s.ntfs_count, crate::fat32::data_count(), s.esp_count.min(1)]
+    Disks { inside: [s.ext4_count, s.ntfs_count, crate::fat32::data_count(), s.esp_count.min(1)], sticks: sticks::rows() }
 }
 
 /// Disk in the sidebar.
@@ -392,6 +399,8 @@ struct Volume {
     root: String,
     name: String,
     symbol: Symbol,
+    /// The volume of a stick that a person can eject.
+    eject: Option<String>,
 }
 
 /// Name of the volume `root`, like `vol0` or `esp0`. A volume without a known kind has the name "Disk".
@@ -401,25 +410,31 @@ pub fn volume_name(root: &str) -> &'static str {
         "ntfs" => "Windows Disk",
         "data" => "CranOS Storage",
         "esp" => "Boot Volume",
+        "usb" => "USB Stick",
         _ => "Disk",
     }
 }
 
 /// Disks in the order of the sidebar.
-fn volumes([linux, windows, data, boot]: Disks) -> Vec<Volume> {
+fn volumes(disks: &Disks) -> Vec<Volume> {
+    let [linux, windows, data, boot] = disks.inside;
     let mut out = Vec::new();
     let mut add = |count: usize, kind: &str, symbol, root: &dyn Fn(usize) -> String| {
         let name = volume_name(kind);
         for index in 0..count {
             let name = if count > 1 { format!("{name} {}", index + 1) } else { String::from(name) };
-            out.push(Volume { root: root(index), name, symbol });
+            out.push(Volume { root: root(index), name, symbol, eject: None });
         }
     };
     add(linux, "vol", Symbol::Drive, &|i| format!("vol{i}:/"));
     add(windows, "ntfs", Symbol::Windows, &|i| format!("/ntfs{i}/"));
     add(data, "data", Symbol::Box, &|i| format!("/data{i}/"));
     add(boot, "esp", Symbol::Bolt, &|_| String::from("/esp0/"));
-    out.push(Volume { root: "/ram".into(), name: "Memory".into(), symbol: Symbol::Chip });
+    for row in &disks.sticks {
+        let eject = (!row.ends).then(|| row.vol.clone());
+        out.push(Volume { root: format!("/{}/", row.vol), name: row.title.clone(), symbol: Symbol::Stick, eject });
+    }
+    out.push(Volume { root: "/ram".into(), name: "Memory".into(), symbol: Symbol::Chip, eject: None });
     out
 }
 
@@ -429,7 +444,8 @@ pub fn load_first(s: &mut UiShared) {
     if !s.files.is_new() || REQUEST.lock().look.is_running() {
         return;
     }
-    let volumes = volumes(disks(s));
+    // A stick opens only for a person who asks for it.
+    let volumes = volumes(&Disks { sticks: Vec::new(), ..disks(s) });
     ask(s, async move {
         let first = || volumes.iter().find_map(|volume| Some((volume.root.clone(), crate::desktop::list_any_dir(&volume.root).ok()?)));
         Found::First(read_later(first).await)
@@ -891,14 +907,14 @@ fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHa
                     (false, edit(shared, move |s| s.files.bar = Some(Bar::Said(why.clone()))))
                 }
             };
-            Place { tag: format!("files:downloads:{index}"), name: row.label.clone(), symbol: Symbol::Download, selected, open }
+            Place { tag: format!("files:downloads:{index}"), name: row.label.clone(), symbol: Symbol::Download, selected, open, eject: None }
         })
         .collect()
 }
 
 fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
     let here = full_path(&state.current_path);
-    let volumes = volumes(disks);
+    let volumes = volumes(&disks);
     let volume = volumes.iter().find(|v| format!("{}/", here.trim_end_matches('/')).starts_with(&format!("{}/", v.root.trim_end_matches('/'))));
     let place = state.place();
     let downloads = download_places(state, place.as_ref(), shared);
@@ -911,6 +927,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             symbol: v.symbol,
             selected: state.level == Level::Folder && !in_downloads && volume.is_some_and(|here| here.root == v.root),
             open: act(shared, UiAction::FilesNavigate(v.root.clone())),
+            eject: v.eject.clone().map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
         })
         .collect();
     let trash = place.as_ref().map(|place| trash_files(place.vol()));
@@ -921,6 +938,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             symbol: Symbol::Trash,
             selected: state.level != Level::Folder,
             open: act(shared, UiAction::FilesNavigate(trash.shown())),
+            eject: None,
         });
     }
 
@@ -1173,6 +1191,36 @@ fn poll_request(s: &mut UiShared) -> bool {
     false
 }
 
+/// The storage service of a stick starts when somebody looks into the stick.
+async fn open_stick(path: &str) -> Result<(), Bar> {
+    match DiskPlace::parse(&full_path(path)) {
+        Ok(place) if is_stick(place.vol()) => sticks::open(place.vol()).await.map_err(Bar::Said),
+        _ => Ok(()),
+    }
+}
+
+/// Leaves a stick that is gone or ejected. Its files are not there any more.
+pub fn sticks_changed(shared: &UiHandle) {
+    let mut s = shared.0.borrow_mut();
+    s.notify();
+    let rows = sticks::rows();
+    let gone = |vol: &str| is_stick(vol) && !rows.iter().any(|row| row.vol == vol);
+    if s.files.clip.as_ref().is_some_and(|(_, items)| items.first().is_some_and(|item| gone(item.place.vol()))) {
+        s.files.clip = None;
+    }
+    if !DiskPlace::parse(&full_path(&s.files.current_path)).is_ok_and(|place| gone(place.vol())) {
+        return;
+    }
+    if let Some(first) = volumes(&disks(&s)).into_iter().next() {
+        s.files.bar = None;
+        s.files.search = None;
+        s.files.reading = false;
+        s.files.enter(first.root.clone(), Vec::new());
+        s.files.status = "The USB stick is not there any more.".into();
+        s.actions.push(UiAction::FilesNavigate(first.root));
+    }
+}
+
 /// Shows a folder. The Trash is empty before its first item, and a program without a download has no
 /// folder for them.
 pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
@@ -1187,7 +1235,10 @@ pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
         })
     };
     ask(&mut shared.borrow_mut(), async move {
-        let listing = read_later(|| read(&path)).await;
+        let listing = match open_stick(&path).await {
+            Ok(()) => read_later(|| read(&path)).await,
+            Err(why) => Err(why),
+        };
         Found::Folder { path, step: None, listing }
     });
 }
@@ -1197,8 +1248,13 @@ pub fn step(shared: &UiHandle, step: Step) {
     let mut s = shared.0.borrow_mut();
     let Some(path) = s.files.step_target(step).cloned() else { return };
     ask(&mut s, async move {
-        let listing = read_later(|| crate::desktop::list_any_dir(&path)).await;
-        let listing = listing.map_err(|error| Bar::Said(format!("The folder did not open: {error}")));
+        let listing = match open_stick(&path).await {
+            Ok(()) => {
+                let listing = read_later(|| crate::desktop::list_any_dir(&path)).await;
+                listing.map_err(|error| Bar::Said(format!("The folder did not open: {error}")))
+            }
+            Err(why) => Err(why),
+        };
         Found::Folder { path, step: Some(step), listing }
     });
 }

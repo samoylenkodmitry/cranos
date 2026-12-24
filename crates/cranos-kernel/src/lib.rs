@@ -110,6 +110,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod smp_selftest;
+mod sticks;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
@@ -2724,6 +2725,10 @@ fn kernel_main(
         guest_volume::poll_closing();
         toolchain::poll();
 
+        if deferred.is_none() && sticks::poll() {
+            files_ui::sticks_changed(&UiHandle(Rc::clone(&shared)));
+        }
+
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         // Wait for deferred device discovery (SATA, USB xHCI, volumes, audio,
@@ -2733,7 +2738,7 @@ fn kernel_main(
         } else {
             false
         };
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared) | sticks::is_busy()
             | disk_look::poll(&shared);
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the

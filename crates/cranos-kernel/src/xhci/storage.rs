@@ -565,6 +565,11 @@ pub fn disk_count() -> usize {
     NUMBERS.load(Ordering::Relaxed)
 }
 
+/// The numbers of the USB disks that are there now.
+pub fn numbers() -> Vec<usize> {
+    sticks().filter(|stick| stick.shape().is_some()).map(|stick| stick.number).collect()
+}
+
 /// The USB disks that are there now.
 pub fn attached_count() -> usize {
     sticks().filter(|stick| stick.shape().is_some()).count()

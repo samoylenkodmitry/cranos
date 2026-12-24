@@ -31,10 +31,17 @@ pub struct Named {
 enum State {
     /// Nobody opened the stick yet, or its guest could not start. The text says why.
     Closed(Option<String>),
-    /// The guest at this place has the stick or starts for it.
-    Open { place: usize, ends: bool },
+    /// The guest at this place has the stick or starts for it. `next` says what the stick is after
+    /// the end of the guest, when CranOS or the person ends it.
+    Open { place: usize, next: Option<Next> },
     Ejected,
     GivenUp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Next {
+    Ejected,
+    Closed(String),
 }
 
 /// A stick with at least one volume, or a stick that CranOS still reads.
@@ -68,20 +75,14 @@ pub enum End {
     Ran,
 }
 
-/// A stick that somebody pulled out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Gone {
-    pub number: usize,
-    /// The place of the guest that has the stick.
-    pub place: Option<usize>,
-}
-
 /// A row for a person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub vol: String,
     pub title: String,
     pub open: bool,
+    /// The guest of the stick ends now.
+    pub ends: bool,
 }
 
 #[derive(Default)]
@@ -92,25 +93,21 @@ pub struct Sticks {
     last_name: usize,
 }
 
+/// Returns true for the name of a volume on a stick.
+pub fn is_stick(vol: &str) -> bool {
+    vol.strip_prefix(PREFIX).is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Sticks {
     pub const fn new() -> Self {
         Self { sticks: Vec::new(), places: [None; OPEN], last_name: 0 }
     }
 
-    /// Compares the sticks with the disks that are there now. Returns the sticks that are gone.
-    pub fn keep(&mut self, there: impl Fn(usize) -> bool) -> Vec<Gone> {
-        let mut gone = Vec::new();
-        self.sticks.retain(|stick| {
-            let stays = there(stick.number);
-            if !stays {
-                let place = match stick.state {
-                    State::Open { place, .. } => Some(place),
-                    _ => None,
-                };
-                gone.push(Gone { number: stick.number, place });
-            }
-            stays
-        });
+    /// Compares the sticks with the disks that are there now. Returns the numbers of the disks that
+    /// are gone.
+    pub fn keep(&mut self, there: impl Fn(usize) -> bool) -> Vec<usize> {
+        let gone = self.sticks.iter().map(|stick| stick.number).filter(|number| !there(*number)).collect();
+        self.sticks.retain(|stick| there(stick.number));
         gone
     }
 
@@ -142,8 +139,9 @@ impl Sticks {
         let mut rows = Vec::new();
         for stick in self.sticks.iter().filter(|stick| stick.state != State::Ejected) {
             let open = matches!(stick.state, State::Open { .. });
+            let ends = matches!(stick.state, State::Open { next: Some(_), .. });
             for named in &stick.volumes {
-                rows.push(Row { vol: named.name.clone(), title: stick.title(named), open });
+                rows.push(Row { vol: named.name.clone(), title: stick.title(named), open, ends });
             }
         }
         let titles: Vec<String> = rows.iter().map(|row| row.title.clone()).collect();
@@ -161,14 +159,14 @@ impl Sticks {
         let free = self.places.iter().position(Option::is_none);
         let stick = self.find_mut(vol)?;
         match stick.state {
-            State::Open { ends: true, .. } => Err(ENDS.into()),
+            State::Open { next: Some(_), .. } => Err(ENDS.into()),
             State::Open { place, .. } => Ok(Step::Wait { place }),
             State::Ejected => Err(EJECTED.into()),
             State::GivenUp => Err(GIVEN_UP.into()),
             State::Closed(_) => {
                 let place = free.ok_or(FULL)?;
                 let number = stick.number;
-                stick.state = State::Open { place, ends: false };
+                stick.state = State::Open { place, next: None };
                 self.places[place] = Some(number);
                 Ok(Step::Start { place, number })
             }
@@ -178,6 +176,7 @@ impl Sticks {
     /// Returns the place of the guest that has this volume. An error says why there is none.
     pub fn place(&self, vol: &str) -> Result<usize, String> {
         match &self.find(vol).ok_or(GONE)?.state {
+            State::Open { next: Some(Next::Closed(why)), .. } => Err(why.clone()),
             State::Open { place, .. } => Ok(*place),
             State::Closed(why) => Err(why.clone().unwrap_or_else(|| "The stick is closed.".into())),
             State::Ejected => Err(EJECTED.into()),
@@ -190,9 +189,9 @@ impl Sticks {
     pub fn eject(&mut self, vol: &str) -> Result<Option<usize>, String> {
         let stick = self.find_mut(vol)?;
         match &mut stick.state {
-            State::Open { ends: true, .. } => Err(ENDS.into()),
-            State::Open { place, ends } => {
-                *ends = true;
+            State::Open { next: Some(_), .. } => Err(ENDS.into()),
+            State::Open { place, next } => {
+                *next = Some(Next::Ejected);
                 Ok(Some(*place))
             }
             State::Closed(_) | State::GivenUp => {
@@ -205,11 +204,21 @@ impl Sticks {
 
     /// The guest did not take the eject, so the stick stays open.
     pub fn keep_open(&mut self, place: usize) {
+        self.set_next(place, None);
+    }
+
+    /// CranOS ends the guest at this place, because it cannot use the stick. A person can open the
+    /// stick again.
+    pub fn close(&mut self, place: usize, why: &str) {
+        self.set_next(place, Some(Next::Closed(why.into())));
+    }
+
+    fn set_next(&mut self, place: usize, to: Option<Next>) {
         for stick in &mut self.sticks {
-            if let State::Open { place: here, ends } = &mut stick.state
+            if let State::Open { place: here, next } = &mut stick.state
                 && *here == place
             {
-                *ends = false;
+                *next = to.clone();
             }
         }
     }
@@ -219,15 +228,21 @@ impl Sticks {
         let number = self.places.get_mut(place)?.take()?;
         // The person pulled the stick out before.
         let stick = self.sticks.iter_mut().find(|stick| stick.number == number)?;
-        let ends = matches!(stick.state, State::Open { ends: true, .. });
+        let next = match &mut stick.state {
+            State::Open { next, .. } => next.take(),
+            _ => None,
+        };
         let title = stick.product_title();
         match end {
             End::NotStarted(why) => {
                 stick.state = State::Closed(Some(why));
                 None
             }
-            End::Ran if ends => {
-                stick.state = State::Ejected;
+            End::Ran if next.is_some() => {
+                stick.state = match next {
+                    Some(Next::Closed(why)) => State::Closed(Some(why)),
+                    _ => State::Ejected,
+                };
                 None
             }
             End::Ran if stick.crashed => {
@@ -243,9 +258,18 @@ impl Sticks {
         }
     }
 
-    /// The number of the disk behind the guest at this place.
-    pub fn number_at(&self, place: usize) -> Option<usize> {
-        *self.places.get(place)?
+    /// The places of the guests that must end now, because their stick is gone or cannot be used.
+    pub fn unwanted(&self) -> impl Iterator<Item = usize> {
+        self.places.iter().enumerate().filter_map(|(place, number)| {
+            let stick = self.sticks.iter().find(|stick| Some(stick.number) == *number);
+            let wanted = stick.is_some_and(|stick| !matches!(stick.state, State::Open { next: Some(Next::Closed(_)), .. }));
+            (number.is_some() && !wanted).then_some(place)
+        })
+    }
+
+    /// Returns true without a stick and without a guest.
+    pub fn is_empty(&self) -> bool {
+        self.sticks.is_empty() && self.places.iter().all(Option::is_none)
     }
 }
 

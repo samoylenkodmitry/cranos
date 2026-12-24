@@ -192,6 +192,30 @@ fn two_services_cannot_use_the_volumes_of_each_other() {
 }
 
 #[test]
+fn a_service_gets_only_the_disk_that_it_takes() {
+    let (mut table, _) = shared_partition();
+    assert!(table.register_partition(make_part("usb1", 9, GIB, GIB, FsKind::Exfat, false)));
+    let names = |slots: &[LeasedPartitionSlot]| slots.iter().map(|slot| slot.desc.vol_name.clone()).collect::<Vec<_>>();
+    let (main, slots) = table.claim_partitions_for_service(|disk| disk < 9);
+    assert_eq!(names(&slots), ["vol0", "vol1"]);
+    let (stick, slots) = table.claim_partitions_for_service(|disk| disk == 9);
+    assert_eq!((names(&slots), slots[0].serial.as_str()), (vec!["usb1".to_string()], "p0:usb1:exfat:ro"));
+    assert!(table.confirm_mounted(stick, "usb1", true));
+    assert_eq!(table.active_service_vol("usb1"), Some((stick, false)), "nobody writes to a disk without a driver for it");
+    assert!(table.bounds_check_io(stick, 0, 0, 512, true).is_err());
+
+    // Somebody pulls the stick out. Its guest still runs.
+    table.remove_disk(9);
+    assert!(table.bounds_check_io(stick, 0, 0, 512, false).is_err());
+    assert_eq!(table.active_service_vol("usb1"), None);
+    assert!(table.bounds_check_io(main, 0, 0, 512, false).is_ok());
+    // The next stick gets the same place in its own guest.
+    assert!(table.register_partition(make_part("usb2", 10, GIB, GIB, FsKind::Vfat, false)));
+    let (_, slots) = table.claim_partitions_for_service(|disk| disk == 10);
+    assert_eq!(names(&slots), ["usb2"]);
+}
+
+#[test]
 fn the_service_gets_a_partition_with_a_claimed_file() {
     let (mut table, id) = shared_partition();
     let (generation, slots) = table.claim_partitions_for_service(|_| true);

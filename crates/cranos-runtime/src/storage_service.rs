@@ -572,6 +572,13 @@ impl StorageLeaseTable {
         }
     }
 
+    /// Returns true when this start of the service has a volume open.
+    pub fn has_mounted(&self, generation: u64) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry.owner, PartitionOwner::StorageService { generation: g, mounted: true, .. } if g == generation)
+        })
+    }
+
     /// Forgets the partitions of a disk that is gone. Its service gets an error for each request.
     pub fn remove_disk(&mut self, disk_idx: usize) {
         self.entries.retain(|entry| entry.desc.disk_idx != disk_idx);

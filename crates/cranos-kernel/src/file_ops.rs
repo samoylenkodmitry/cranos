@@ -160,15 +160,15 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
         writable_disk: crate::block::is_writable(part.disk),
         service_runs: ready,
         service_can_run: ready || crate::svm::is_supported(),
-        service_keeps_inside: bridge::guests_stay_in_folder(),
+        service_keeps_inside: bridge::requests_stay_inside(&part.vol),
         linux_sleeps: bridge::LEASES.lock().linux_is_asleep,
     }
 }
 
 /// Reason why nobody can copy the files of a volume.
 pub fn closed_source(vol: &str) -> Option<String> {
-    let ready = bridge::is_service_ready();
-    let parts = bridge::snapshot_status().partitions;
+    let ready = bridge::is_ready_for(vol);
+    let parts = bridge::partitions();
     let Some(part) = parts.iter().find(|part| part.vol == vol) else {
         return Some("Files cannot copy from this place.".into());
     };
@@ -179,11 +179,10 @@ pub fn closed_source(vol: &str) -> Option<String> {
 /// The partitions that the storage service can open. `sleep` reads the hibernation files of the NTFS
 /// volumes that the service does not hold.
 fn volumes(sleep: bool) -> Vec<Volume> {
-    let ready = bridge::is_service_ready();
-    bridge::snapshot_status()
-        .partitions
+    bridge::partitions()
         .into_iter()
         .map(|part| {
+            let ready = bridge::is_ready_for(&part.vol);
             let fs = rules::kind_of(&part.fs);
             let mounted = ready && bridge::active_service_vol(&part.vol).is_some();
             Volume {
@@ -259,7 +258,9 @@ async fn work(change: Change) -> Outcome {
     if let Access::Closed(why) = access(change.vol()) {
         return Err(why.into());
     }
-    bridge::ensure_service_ready().await.map_err(|why| format!("The file service did not start: {why}"))?;
+    for vol in change.volumes() {
+        bridge::ensure_ready_for(vol).await.map_err(|why| format!("The file service did not start: {why}"))?;
+    }
     // The first look at the volume in this change checks the running service again.
     ops::run(&live, &change).await
 }

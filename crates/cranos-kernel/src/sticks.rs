@@ -1,0 +1,301 @@
+//! USB sticks for Files and programs. `cranos_runtime::sticks` has the rules, and
+//! `cranos_runtime::stick` finds the volumes.
+//!
+//! Each open stick has a storage guest of its own. The guest gets only the blocks of its stick: no
+//! network, no window and no other disk. So a broken file system on a foreign stick can stop only
+//! this guest.
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+
+use cranos_runtime::stick::{Blocks, Volume, volumes};
+use cranos_runtime::sticks::{End, Row, Step, Sticks};
+use cranos_runtime::storage_service::PartitionDesc;
+
+use crate::storage_bridge::{self as bridge, LEASES};
+use crate::sync::SpinMutex;
+use crate::xhci;
+
+/// The guest of a stick says in this time which volumes it opened.
+const START_NS: u64 = 25_000_000_000;
+const SLOW: &str = "The stick did not open in time. Pull it out and plug it in again.";
+const UNREADABLE: &str = "CranOS cannot read this volume. It can be damaged. Check it on the computer that wrote it.";
+
+type Job<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// CranOS looks for the volumes of a stick.
+struct Look {
+    number: usize,
+    product: String,
+    work: Job<Option<Vec<Volume>>>,
+}
+
+struct Work {
+    sticks: Sticks,
+    /// The disks that have a look or had one. A number never comes back.
+    known: Vec<usize>,
+    looks: Vec<Look>,
+    /// The disks from the start of CranOS. They are here after the first pass.
+    quiet: Vec<usize>,
+    started: bool,
+}
+
+static WORK: SpinMutex<Work> = SpinMutex::new(Work {
+    sticks: Sticks::new(),
+    known: Vec::new(),
+    looks: Vec::new(),
+    quiet: Vec::new(),
+    started: false,
+});
+/// What a person started: an eject, or the start of a guest over the desktop API.
+static JOBS: SpinMutex<Vec<Job<()>>> = SpinMutex::new(Vec::new());
+
+/// The blocks of the stick with this number.
+struct Disk(usize);
+
+impl Blocks for Disk {
+    fn read(&self, offset: u64, len: usize) -> impl Future<Output = Option<Vec<u8>>> {
+        let reply = xhci::read(self.0, offset, len);
+        async move {
+            loop {
+                if let Some(outcome) = reply.take() {
+                    return outcome.ok();
+                }
+                cranos_runtime::checkpoint().await;
+            }
+        }
+    }
+}
+
+fn say(text: String) {
+    crate::kprintln!("[sticks] {text}");
+    crate::zygote_bridge::set_notice(text);
+}
+
+/// Runs in each pass of the main loop. Returns true when the rows changed.
+pub fn poll() -> bool {
+    let mut jobs = core::mem::take(&mut *JOBS.lock());
+    let running = jobs.len();
+    jobs.retain_mut(|job| job.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let ended = jobs.len() != running;
+    JOBS.lock().append(&mut jobs);
+    look() | ended
+}
+
+/// Returns true while CranOS looks at a new stick or does a job of a person.
+pub fn is_busy() -> bool {
+    !JOBS.lock().is_empty() || !WORK.lock().looks.is_empty()
+}
+
+/// Looks for new sticks and for sticks that are gone.
+fn look() -> bool {
+    let mut work = WORK.lock();
+    let started = core::mem::replace(&mut work.started, true);
+    if xhci::attached_count() == 0 && work.known.is_empty() && work.sticks.is_empty() {
+        return false;
+    }
+    let mut changed = drop_gone(&mut work);
+    for place in work.sticks.unwanted() {
+        bridge::stick_service(place).disconnect();
+    }
+    for number in xhci::numbers() {
+        if !work.known.contains(&number)
+            && let Some(disk) = xhci::disk_info(number)
+        {
+            let size = disk.total_sectors.saturating_mul(disk.sector_size as u64);
+            let look = Box::pin(async move { volumes(&Disk(number), disk.sector_size, size).await });
+            work.known.push(number);
+            work.looks.push(Look { number, product: disk.vendor_product, work: look });
+            if !started {
+                // Nobody waits for a message about a stick that was there before CranOS.
+                work.quiet.push(number);
+            }
+        }
+    }
+    let mut done = Vec::new();
+    work.looks.retain_mut(|look| {
+        let Poll::Ready(found) = look.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
+        done.push((look.number, core::mem::take(&mut look.product), found));
+        false
+    });
+    for (number, product, found) in done {
+        let speaks = !work.quiet.contains(&number);
+        changed |= add(&mut work.sticks, number, product.trim(), found, speaks);
+    }
+    changed
+}
+
+fn drop_gone(work: &mut Work) -> bool {
+    let there = |number: usize| xhci::disk_info(number).is_some();
+    work.known.retain(|number| there(*number));
+    work.looks.retain(|look| there(look.number));
+    let gone = work.sticks.keep(there);
+    for number in &gone {
+        LEASES.lock().remove_disk(crate::block::usb_disk(*number));
+        crate::kprintln!("[sticks] usb disk {number} is gone");
+    }
+    !gone.is_empty()
+}
+
+fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volume>>, speaks: bool) -> bool {
+    let Some(volumes) = found else {
+        say(format!("CranOS cannot read the USB stick {product}."));
+        return false;
+    };
+    if volumes.is_empty() && speaks {
+        say(format!("The USB stick {product} has no volume that CranOS can open."));
+    }
+    let disk = crate::block::usb_disk(number);
+    let sector_size = xhci::disk_info(number).map_or(512, |info| info.sector_size);
+    let stick = sticks.add(number, product, volumes);
+    let mut leases = LEASES.lock();
+    for named in &stick.volumes {
+        let volume = &named.volume;
+        crate::kprintln!(
+            "[sticks] {} is '{}' ({}, {} MiB) on usb disk {number}, partition {}",
+            named.name, volume.label, volume.fs.label(), volume.len >> 20, volume.part
+        );
+        let _ = leases.register_partition(PartitionDesc {
+            vol_name: named.name.clone(),
+            disk_idx: disk,
+            part_num: volume.part,
+            byte_start: volume.start,
+            byte_len: volume.len,
+            sector_size,
+            fs_kind: volume.fs,
+            is_esp: false,
+            // The driver for USB disks only reads.
+            writable_backing: false,
+        });
+    }
+    !stick.volumes.is_empty()
+}
+
+/// The volumes of the sticks for a person.
+pub fn rows() -> Vec<Row> {
+    WORK.lock().sticks.rows()
+}
+
+/// The names of the volumes that a guest has open.
+pub fn open_volumes() -> Vec<String> {
+    rows().into_iter().filter(|row| row.open && bridge::active_service_vol(&row.vol).is_some()).map(|row| row.vol).collect()
+}
+
+/// Returns the place of the storage guest that has this volume.
+pub fn place(vol: &str) -> Option<usize> {
+    WORK.lock().sticks.place(vol).ok()
+}
+
+/// Opens the stick with this volume. The desktop goes on meanwhile.
+pub async fn open(vol: &str) -> Result<(), String> {
+    if bridge::active_service_vol(vol).is_some() {
+        return Ok(());
+    }
+    let step = WORK.lock().sticks.open(vol)?;
+    if let Step::Start { place, number } = step
+        && let Err(why) = crate::tools::start_stick_service(place, number)
+    {
+        ended(place, End::NotStarted(why.clone()));
+        return Err(why);
+    }
+    let deadline = crate::cpu::now_nanos().saturating_add(START_NS);
+    loop {
+        // The text says why the stick closed meanwhile.
+        let place = WORK.lock().sticks.place(vol)?;
+        let service = bridge::stick_service(place);
+        service.pump();
+        if service.is_ready() {
+            if bridge::active_service_vol(vol).is_some() {
+                return Ok(());
+            }
+            if !service.has_volumes() {
+                WORK.lock().sticks.close(place, UNREADABLE);
+            }
+            return Err(UNREADABLE.into());
+        }
+        if crate::cpu::now_nanos() >= deadline {
+            WORK.lock().sticks.close(place, SLOW);
+            return Err(SLOW.into());
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// The storage guest at this place is gone.
+pub fn ended(place: usize, end: End) {
+    let text = WORK.lock().sticks.ended(place, end);
+    if let Some(text) = text {
+        say(text);
+    }
+}
+
+/// Ejects the stick with this volume. A person can pull it out after the `Ok`.
+pub async fn eject(vol: &str) -> Result<(), String> {
+    let Some(place) = WORK.lock().sticks.eject(vol)? else { return Ok(()) };
+    let result = bridge::stick_service(place).eject_later().await;
+    if result.is_err() && !bridge::stick_service(place).is_stopping() {
+        WORK.lock().sticks.keep_open(place);
+        return result;
+    }
+    // The guest still closes its files. The driver has nothing to do after its end.
+    while WORK.lock().sticks.place(vol).is_ok() {
+        cranos_runtime::checkpoint().await;
+    }
+    result
+}
+
+/// Ejects the stick with this volume and tells the person when it is safe to pull it out.
+pub fn start_eject(vol: &str) {
+    let Some(title) = rows().into_iter().find(|row| row.vol == vol).map(|row| row.title) else { return };
+    let vol = String::from(vol);
+    JOBS.lock().push(Box::pin(async move {
+        say(match eject(&vol).await {
+            Ok(()) => format!("You can pull out {title} now."),
+            Err(why) => format!("{title}: {why}"),
+        });
+    }));
+}
+
+/// Opens a stick for the desktop API. [`status_json`] tells the result.
+fn start_open(vol: &str) {
+    let vol = String::from(vol);
+    JOBS.lock().push(Box::pin(async move {
+        if let Err(why) = open(&vol).await {
+            crate::kprintln!("[sticks] {vol} did not open: {why}");
+        }
+    }));
+}
+
+/// Runs a request of the desktop API: `op` is `open` or `eject`, `vol` is the name of a volume.
+pub fn api(payload: &str) -> Result<(), String> {
+    let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
+    let vol = json["vol"].as_str().filter(|vol| rows().iter().any(|row| row.vol == *vol)).ok_or("CranOS has no such stick")?;
+    match json["op"].as_str() {
+        Some("open") => start_open(vol),
+        Some("eject") => start_eject(vol),
+        _ => return Err("op is open or eject".into()),
+    }
+    Ok(())
+}
+
+/// The sticks for the desktop API.
+pub fn status_json() -> String {
+    let parts = bridge::partitions();
+    let sticks: Vec<serde_json::Value> = rows()
+        .into_iter()
+        .map(|row| {
+            let part = parts.iter().find(|part| part.vol == row.vol);
+            let ready = bridge::active_service_vol(&row.vol);
+            let why = if ready.is_some() { None } else { WORK.lock().sticks.place(&row.vol).err() };
+            serde_json::json!({
+                "vol": row.vol, "title": row.title, "fs": part.map(|part| part.fs.as_str()), "mib": part.map(|part| part.mib),
+                "open": row.open, "ends": row.ends, "ready": ready.is_some(), "rw": ready.is_some_and(|(_, rw)| rw), "why": why,
+            })
+        })
+        .collect();
+    serde_json::json!({ "sticks": sticks }).to_string()
+}

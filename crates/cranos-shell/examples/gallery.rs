@@ -55,7 +55,7 @@ fn Icons() {
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Ethernet, Symbol::EthernetOff, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
         Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,
         Symbol::Power, Symbol::Restart, Symbol::Gear, Symbol::Grid, Symbol::Folder, Symbol::Document,
-        Symbol::Image, Symbol::Drive, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
+        Symbol::Image, Symbol::Drive, Symbol::Stick, Symbol::Eject, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
         Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
@@ -176,6 +176,7 @@ fn FilesWindow(width: f32, scene: Files) {
     Backdrop();
     let place = |name: &str, symbol, selected| Place {
         tag: name.into(), name: name.into(), symbol, selected, open: Action::new(none),
+        eject: (symbol == Symbol::Stick).then(|| Action::new(none)),
     };
     let item = |name: &str, kind, kind_name, bytes, selected| Item { name: name.into(), kind, kind_name, bytes, selected, edit: None };
     let mut items = vec![
@@ -209,7 +210,7 @@ fn FilesWindow(width: f32, scene: Files) {
         places: vec![
             ("Locations", vec![
                 place("Linux Disk", Symbol::Drive, !in_trash && !closed), place("Windows Disk", Symbol::Windows, closed),
-                place("Boot Volume", Symbol::Bolt, false), place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
+                place("Boot Volume", Symbol::Bolt, false), place("PHOTOS", Symbol::Stick, false), place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
             ]),
             ("Program Downloads", vec![place("Editor +2", Symbol::Download, false), place("Browser", Symbol::Download, false)]),
         ],

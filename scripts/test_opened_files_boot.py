@@ -106,7 +106,7 @@ def first_boot(t, addresses):
 
     t.settings()
     t.d.press(tag="files:show:docs/reader")
-    t.wait("the files of the program", lambda: any("letters/kept.txt" in label for label in t.labels()))
+    t.wait("the files of the program", lambda: any("letters/forgotten.txt" in label for label in t.labels()))
     t.d.screen("files")
     number = next(path for path in t.known() if path.endswith("/forgotten.txt")).split("/")[2]
     t.d.press(tag=f"file:forget:{number}")
@@ -135,6 +135,16 @@ def first_boot(t, addresses):
     print("PASS another program and a temporary session get no file", flush=True)
 
 
+def old_service(t):
+    """An older storage service tells no mark of a file."""
+    t.start_service()
+    t.give("kept.txt")
+    surface = t.start()
+    assert t.sees() == {"kept.txt": "read none"}
+    t.close(surface)
+    print("PASS with an older storage service the program gets no file of an earlier session", flush=True)
+
+
 def next_boot(t, addresses, missing):
     t.start_service()
     # The end of the emulator is a power cut, so the list of the program can be shorter now.
@@ -157,11 +167,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--storage-source", type=Path, help="check an older storage_svc.c only")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-opened-") as directory:
         tmp = Path(directory)
-        subprocess.run(["bash", HERE / "storage_service/build_storage_initrd.sh", tmp / "STORAGE.CPO"], check=True,
+        service = tmp / "service"
+        shutil.copytree(HERE / "storage_service", service)
+        if args.storage_source:
+            shutil.copyfile(args.storage_source, service / "storage_svc.c")
+        subprocess.run(["bash", service / "build_storage_initrd.sh", tmp / "STORAGE.CPO"], check=True,
                        stdout=subprocess.DEVNULL)
         build_initrd(tmp / "CRANOSBL.CPO")
         (tmp / "LINUX.CFG").write_text(CATALOG)
@@ -190,6 +205,8 @@ def main():
             finally:
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
 
+        if args.storage_source:
+            return boot("old-service", old_service, [second])
         addresses = []
         boot("first", lambda t: first_boot(t, addresses), [second])
         boot("missing", lambda t: next_boot(t, addresses, True), [])

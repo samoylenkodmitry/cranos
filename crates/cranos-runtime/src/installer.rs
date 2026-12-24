@@ -74,19 +74,28 @@ impl BuilderCapabilities {
         matches!(self.presence, BuilderPresence::Ready)
     }
 
-    /// Returns an upfront page-level readiness notice when the builder is missing or unreadable.
+    /// Says why the page cannot install, in words of a person. [`Self::file_note`] names the file.
     pub fn readiness_notice(&self) -> Option<String> {
-        match self.presence {
-            BuilderPresence::Unknown => Some(String::from("Looking for the package builder...")),
-            BuilderPresence::Missing => Some(String::from(
-                "Package builder (pkgbuilder.img) is not installed on this device. Copy a matching pkgbuilder.img (built with scripts/linux_app/build_pkgbuilder.py) to /cranos/pkgbuilder.img and click Rescan.",
-            )),
-            BuilderPresence::CatalogMissingDisk => Some(format!(
-                "LINUX.CFG lists pkgbuilder, but {} was not found on disk. Restore pkgbuilder.img and click Rescan.",
-                display_disk_path(self.disk_path.as_deref())
-            )),
-            BuilderPresence::Ready => None,
-        }
+        let text = match self.presence {
+            BuilderPresence::Unknown => "App Installer looks for its file on the disks.",
+            BuilderPresence::Missing => "App Installer needs one more file before it can install programs.",
+            BuilderPresence::CatalogMissingDisk => "The file of App Installer is no longer on the disk.",
+            BuilderPresence::Ready => return None,
+        };
+        Some(text.into())
+    }
+
+    /// The file that the installer needs, for the place behind "Details".
+    pub fn file_note(&self) -> String {
+        let place = match self.presence {
+            BuilderPresence::CatalogMissingDisk => {
+                format!("LINUX.CFG names {}. This file is missing.", display_disk_path(self.disk_path.as_deref()))
+            }
+            _ => String::from("The file is pkgbuilder.img. Its place is the folder /cranos of an ext4 volume."),
+        };
+        format!(
+            "{place} scripts/linux_app/build_pkgbuilder.py in the source of CranOS builds it on a computer with Arch Linux. docs/linux-window.md has the steps."
+        )
     }
 
     /// Returns a plain-language blocking reason if the selected install cannot run with the
@@ -99,17 +108,8 @@ impl BuilderCapabilities {
         non_pkg_image_name: bool,
     ) -> Option<String> {
         match self.presence {
-            BuilderPresence::Unknown => return Some(String::from("CranOS looks for the package builder.")),
-            BuilderPresence::Missing => {
-                return Some(String::from(
-                    "Package builder (pkgbuilder.img) is not installed on this device.",
-                ));
-            }
-            BuilderPresence::CatalogMissingDisk => {
-                return Some(format!(
-                    "LINUX.CFG lists pkgbuilder, but {} was not found on disk.",
-                    display_disk_path(self.disk_path.as_deref())
-                ));
+            BuilderPresence::Unknown | BuilderPresence::Missing | BuilderPresence::CatalogMissingDisk => {
+                return self.readiness_notice();
             }
             BuilderPresence::Ready => {}
         }
@@ -117,27 +117,27 @@ impl BuilderCapabilities {
         let needs_aur = is_aur || target_has_aur;
         if needs_aur && self.storage_ready && !self.guests_stay_in_folder {
             return Some(String::from(
-                "STORAGE.CPO is too old for AUR packages. Install a newer STORAGE.CPO.",
+                "The storage service is too old for programs from the AUR. It needs a newer STORAGE.CPO.",
             ));
         }
         if target_in_use && !self.supports_list {
             return Some(String::from(
-                "pkgbuilder.img is too old to add packages to an existing container. Build a newer pkgbuilder.img.",
+                "App Installer cannot add a program to a container yet. It needs a newer pkgbuilder.img.",
             ));
         }
         if non_pkg_image_name && !self.supports_names {
             return Some(String::from(
-                "pkgbuilder.img is too old for this container image name. Build a newer pkgbuilder.img.",
+                "App Installer cannot use this container yet. It needs a newer pkgbuilder.img.",
             ));
         }
         if needs_aur && !self.supports_aur {
             if is_aur {
                 return Some(String::from(
-                    "pkgbuilder.img does not support AUR packages. Build a newer pkgbuilder.img.",
+                    "App Installer cannot install programs from the AUR yet. It needs a newer pkgbuilder.img.",
                 ));
             }
             return Some(String::from(
-                "This container already includes AUR packages, and pkgbuilder.img does not support AUR rebuilds. Build a newer pkgbuilder.img.",
+                "This container has programs from the AUR. App Installer needs a newer pkgbuilder.img before it can add to it.",
             ));
         }
         None

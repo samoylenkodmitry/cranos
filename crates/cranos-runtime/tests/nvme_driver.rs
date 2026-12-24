@@ -64,7 +64,7 @@ use kprintln;
 mod nvme {
     pub use super::background::WAIT as RECOVERY_WAIT;
     pub use super::disk::{OpenDisk, read_bytes};
-    pub use super::job::Job;
+    pub use super::job::{Job, Work};
     pub struct Info {
         pub sector_size: usize,
         pub total_sectors: u64,
@@ -116,8 +116,12 @@ mod svm_mmio {
         pub fn is_recovering(&self) -> bool {
             super::disk::is_recovering(0)
         }
-        pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
-            super::read_bytes(0, at, dst).map(|_| dst.len())
+        pub fn read_later(&self, at: u64, len: usize) -> super::job::Work<Result<Vec<u8>, &'static str>> {
+            super::job::Work::new(async move {
+                let mut data = Vec::new();
+                super::OpenDisk::new(0)?.append_later(at, len, &mut data).await?;
+                Ok(data)
+            })
         }
     }
 }
@@ -1110,8 +1114,8 @@ fn a_read_of_the_guest_image_has_a_bound() {
     let (reply, waited, longest) = read_image(&channel);
     assert_eq!(reply, Err(()));
     assert!((10_000..10_100).contains(&waited), "{waited} ms");
-    // Only the first command blocks the desktop.
-    assert!(longest <= 5_001, "{longest} ms");
+    // A turn of the desktop waits 1 ms.
+    assert!(longest <= 2, "{longest} ms");
     // The next read has its own limit.
     let (reply, waited, longest) = read_image(&channel);
     assert_eq!(reply, Err(()));

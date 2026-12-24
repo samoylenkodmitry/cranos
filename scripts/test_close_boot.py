@@ -18,7 +18,7 @@ from test_shell_boot import TEARDOWN, turns_off
 THREE, KEEPS, OLD = range(3)
 MUTE, ASKS = range(2)
 FLAG = "#define SURFACE_META_RESTORES 16ULL"
-OPENS_CARD = "9</dev/dri/renderD128"
+OPENS_CARD = "9</dev/dri/card1"
 NO_COPY = "CranOS cannot keep the memory, because the program '{}' in the container holds the graphics card"
 
 
@@ -286,10 +286,29 @@ def uses_the_card(client, log_path, capture):
     wait_windows(d, "the end of the program", lambda ws: not ws)
     assert not d.get("/vm/snapshots")["snapshots"]
     print("PASS a program that holds the graphics card asks before it ends", flush=True)
+    leaves_the_card_alone(d, 1)
+
+
+def leaves_the_card_alone(d, index):
+    """The display server stays in the container, so it must not count as a user of the card."""
+    session = start_entry(d, index)
+    wait_windows(d, "the window", lambda ws: len(ws) == 1)
+    fresh = d.titles()
+    d.key("a")
+    d.wait("a key", lambda: d.titles() != fresh)
+    before = d.titles()
+    d.post("/desktop", dict(action="close", app="guest", surface_id=session))
+    wait_windows(d, "the end of the program", lambda ws: not ws)
+    d.wait("the copy", lambda: d.get("/vm/snapshots")["snapshots"])
+    start_entry(d, index)
+    wait_windows(d, "the window again", lambda ws: len(ws) == 1)
+    assert d.titles() == before, ("the program starts fresh", before, d.titles())
+    print("PASS a program keeps its memory on a computer with a graphics card", flush=True)
 
 
 def uses_the_card_at_a_restart(client, log_path, capture):
-    """CranOS cannot ask this program, so a restart waits for the person."""
+    """CranOS cannot ask this program, so a restart waits for the person. This disk has no place for a copy
+    of the memory, so CranOS does not try one."""
     d = Person(client, log_path, capture)
 
     def pictures():
@@ -300,8 +319,6 @@ def uses_the_card_at_a_restart(client, log_path, capture):
     time.sleep(1)
     reply = d.post("/reboot", {"entry": "0007"})
     assert reply["waiting_for"] == ["Holds"], reply
-    line = f"[close] Holds: {NO_COPY.format('x11-held')}"
-    d.wait("the reason in the log", lambda: line in log_path.read_text(errors="replace"))
     time.sleep(10)
     state = d.get("/reboot")
     assert state["active"] and state["waiting_for"] == ["Holds"], state
@@ -325,8 +342,9 @@ if __name__ == "__main__":
     paint = "guest_windows/paint.c"
     run(__doc__, [("mute", "Mute"), ("asks", "Asks")], without_request, allow_reboot=True,
         x11_programs={"mute": (paint, "1", "mute"), "asks": (paint, "2", "asks")})
-    run(__doc__, [("held", "Holds")], uses_the_card, card=True,
-        scripts={"held": START.replace("{arguments}", f"keep {OPENS_CARD}")})
+    run(__doc__, [("held", "Holds"), ("free", "Free")], uses_the_card, card=True,
+        scripts={"held": START.replace("{arguments}", f"keep {OPENS_CARD}"),
+                 "free": START.replace("{arguments}", "keep")})
     # An older X11 bridge has no close request, so only a restart can keep the memory.
     run(__doc__, [("held", "Holds")], uses_the_card_at_a_restart, bridge_source=ignores_close, card=True,
         x11_programs={"held": (paint, "1", OPENS_CARD)}, allow_reboot=True)

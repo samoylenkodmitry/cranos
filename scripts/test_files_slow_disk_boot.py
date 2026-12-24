@@ -82,7 +82,7 @@ def settings(files, disk):
     files.wait(launcher, "the launcher did not look for the picture of a program")
     files.d.post("/desktop", dict(action="open", app="triage"))
     files.d.press(tag="settings:installer")
-    files.wait(lambda: any("Looking for the package builder" in t for t in files.labels()), "the page does not say that it looks")
+    files.wait(lambda: any("App Installer looks for its file" in t for t in files.labels()), "the page does not say that it looks")
     look(lambda: None)
     assert not any("package builder" in t.lower() for t in files.labels()), files.labels()
     for page in ("storage", "apps"):

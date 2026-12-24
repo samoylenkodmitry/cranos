@@ -187,7 +187,7 @@ def run(efi, tmp):
         assert code == 200 and not sound.saving(), (code, reply)
         disk.fail = {"write"}
         code, reply = sound.d.client.post_json("/audio", {"volume_pct": 43})
-        assert code == 500 and "did not take" in reply, (code, reply)
+        assert code == 400 and "did not take" in reply, (code, reply)
 
     def end(sound):
         assert sound.volume() == 42, sound.volume()

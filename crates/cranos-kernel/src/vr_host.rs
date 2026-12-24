@@ -4383,7 +4383,8 @@ pub fn stream_config_json() -> String {
 /// immediately to any connected Quest 3 session and refreshing the headset hand menu.
 ///
 /// Must be invoked from `PendingHttpAction` on BSP (outside `NET_STATE`).
-pub fn update_stream_config(payload: &str) -> Result<String, String> {
+/// Returns the answer and the one for a disk that does not take the change later.
+pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
     let val = serde_json::from_str::<serde_json::Value>(payload)
         .map_err(|_| String::from("Expected JSON object body."))?;
     let Some(obj) = val.as_object() else {
@@ -4452,7 +4453,7 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
         st.stream_prefs = next;
         vr_menu::sync_stream_prefs_to_settings(st.stream_prefs, &mut st.vr_settings);
         let _ = vr_menu::save_vr_settings(&st.vr_settings);
-        let outcome = match st.apply_stream_prefs() {
+        let (outcome, not_saved) = match st.apply_stream_prefs() {
             Ok(msg) => {
                 let save_res = crate::system_config::save_vr_stream(st.stream_prefs);
                 let out = cranos_runtime::system_config::stream_save_outcome(
@@ -4462,7 +4463,7 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
                 if let Some(ref warn) = out.warning {
                     kprintln!("[vr] Stream config applied for session only ({warn})");
                 }
-                out
+                (out, cranos_runtime::system_config::stream_save_outcome(&msg, Err("the boot disk did not take the change")))
             }
             Err(err) => {
                 st.stream_prefs = prev;
@@ -4494,15 +4495,17 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
             st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
         }
         st.flush_usb_tx();
-        Ok(serde_json::json!({
-            "ok": true,
-            "persisted": outcome.persisted,
-            "persistence_warning": outcome.warning,
-            "message": outcome.message,
-            "stream_prefs": stream_prefs_json(st.stream_prefs),
-            "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
-        })
-        .to_string())
+        Ok([outcome, not_saved].map(|outcome| {
+            let answer = serde_json::json!({
+                "ok": true,
+                "persisted": outcome.persisted,
+                "persistence_warning": outcome.warning,
+                "message": outcome.message,
+                "stream_prefs": stream_prefs_json(st.stream_prefs),
+                "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
+            });
+            format!("{answer}\n")
+        }))
     });
     flush_ipv4_outbox(outbox);
     res

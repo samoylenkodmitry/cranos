@@ -140,7 +140,7 @@ mod pass_time {
 }
 /// No reader runs beside the desktop here.
 mod read_later {
-    pub fn read(_: usize, _: u64, _: &mut [u8]) -> Option<Result<(), &'static str>> {
+    pub fn read<'a>(_: usize, _: u64, _: impl FnOnce() -> &'a mut [u8]) -> Option<Result<(), &'static str>> {
         None
     }
 }

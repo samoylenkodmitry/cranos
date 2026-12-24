@@ -922,7 +922,8 @@ pub struct FixedGuestFit {
     last_eligible: Option<(u32, u32, u32)>,
     observed_size: Option<(f32, f32)>,
     user_resized: bool,
-    seen_floating_clipped: bool,
+    /// The first frame does not move the window to the middle.
+    keeps_place: bool,
 }
 
 impl FixedGuestFit {
@@ -932,8 +933,14 @@ impl FixedGuestFit {
             last_eligible: None,
             observed_size: None,
             user_resized: false,
-            seen_floating_clipped: false,
+            keeps_place: false,
         }
+    }
+
+    /// Creates a tracker for a guest that starts in the window of another guest. This window stays at
+    /// its place.
+    pub const fn in_place() -> Self {
+        Self { keeps_place: true, ..Self::new() }
     }
 
     /// Notes that the floating window `cur` shows a frame of its own size. A later
@@ -1003,7 +1010,7 @@ impl FixedGuestFit {
             || ws.cur.y + ws.cur.h > ws.ws_h
         {
             if self.last_eligible.is_none() {
-                self.seen_floating_clipped = true;
+                self.keeps_place = true;
             }
             return None;
         }
@@ -1027,7 +1034,7 @@ impl FixedGuestFit {
         }
         let max_x = ws.ws_w - target_w;
         let max_y = ws.ws_h - target_h;
-        let (x, y) = if is_first_eligible && !self.seen_floating_clipped {
+        let (x, y) = if is_first_eligible && !self.keeps_place {
             (((max_x * 0.5) as u32) as f32, ((max_y * 0.5) as u32) as f32)
         } else {
             (

@@ -86,7 +86,7 @@ def wait_fork(log: Path, off: int, snap_name: str = "base:@linux", timeout_s: fl
 
 def open_settings_tab(d: Desktop, tab: str) -> None:
     d.post("/desktop", {"action": "open", "app": "system", "x": 120, "y": 50, "w": 1100, "h": 760})
-    press_in_settings(d, f"settings:tab:{tab}")
+    d.press(tag=f"settings:{tab}")
 
 
 def set_container_session_mode(d: Desktop, index: int, temporary: bool) -> None:

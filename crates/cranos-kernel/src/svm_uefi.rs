@@ -2342,9 +2342,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         crate::vm_snapshot_host::make_room("", need).await;
     }
     crate::vm_snapshot_host::has_room(need)?;
-    let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, &cfg) {
-        // A new copy comes from a start of its own, also when an early one is there.
-        Ok(_) if cfg.role == Role::Preparation => (None, String::new()),
+    // A new copy comes from a start of its own, also when an early one is there.
+    let found = if cfg.role == Role::Preparation { Ok(None) } else { stored::find(&fw_bytes, &disk, ram_bytes, &cfg) };
+    let (mut copy, copy_refused) = match found {
         Ok(copy) => (copy, String::new()),
         Err(why) => {
             kprintln!("[uefi] starts the firmware, the stored guest does not fit: {why}");

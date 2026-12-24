@@ -105,9 +105,9 @@ def exercise(port, disk):
         files.click("one", 2)
 
     check("two folders", two, lambda: "only.txt" in files.names())
-    results.append(("settings", settings(files, disk)))
     time.sleep(3)
     assert "only.txt" in files.names(), files.names()
+    results.append(("settings", settings(files, disk)))
     assert max(waited for _, waited in results) < LONGEST_MS, results
 
     files.d.press(tag="files:back")

@@ -139,8 +139,7 @@ impl CranosPreferences {
     fn persist_locked(map: &BTreeMap<String, String>) -> Result<(), PreferencesError> {
         let bytes = serde_json::to_vec(map)
             .map_err(|e| PreferencesError::Io(format!("json encode: {e}")))?;
-        fat32::write_file_safe(PREFS_ESP_PATH, &bytes)
-            .map(|_| ())
+        fat32::save(PREFS_ESP_PATH, &bytes)
             .map_err(|e| PreferencesError::Io(e.to_string()))
     }
 }

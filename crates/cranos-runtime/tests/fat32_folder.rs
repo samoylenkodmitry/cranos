@@ -59,9 +59,17 @@ impl Disk {
     }
 }
 
+mod cpu {
+    pub fn now_nanos() -> u64 {
+        0
+    }
+}
+
 /// The part of the driver that the writer uses. Each write is on the disk when it returns.
 mod nvme {
     use super::{SECTOR, disk};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
     type Result<T> = core::result::Result<T, &'static str>;
 
     pub fn read_bytes(_: usize, offset: u64, data: &mut [u8]) -> Result<()> {
@@ -129,9 +137,23 @@ mod nvme {
         pub fn flush(&mut self) -> Result<()> {
             Ok(())
         }
+        pub async fn read_later(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
+            read_bytes(0, offset, data)
+        }
+        pub async fn write_later(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            self.write(offset, data)
+        }
+        pub async fn flush_later(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send>>, _: u64) -> Poll<T> {
+        work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
     }
 
     pub mod background {
+        pub fn poll() {}
         pub async fn transfer(_: &super::OpenDisk, offset: usize, data: &mut [u8], _write: bool) -> super::Result<()> {
             super::read_bytes(0, offset as u64, data)
         }

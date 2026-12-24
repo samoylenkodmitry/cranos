@@ -90,12 +90,26 @@ mark has no flush of its own. A power loss before the next flush of the drive
 can leave these clusters without a file. A folder that needs another cluster
 gets it after the contents of this cluster are durable.
 
+Settings and other small files go to the disk in the background. The desktop
+core hands the contents over and goes on. It polls the writer once in each
+pass. The [queue](../crates/cranos-runtime/src/write_queue.rs) keeps the order
+of the changes, because a later file can name an earlier one. Several changes
+of the same file in a row become one write. All readers get the new contents
+from the queue. The writer tries a change a second time after an error. After
+the second error the desktop shows a message. A restart waits for the queue.
+The answer to a remote request waits for the change that the request made. A
+kernel update, a driver and a stored tool still write while the desktop core
+waits.
+
 A [host test](../crates/cranos-runtime/tests/esp_volume.rs) runs this code on
 a model of a drive with a write cache. It cuts the power before each command.
 It tries 12 results of the cache for each cut. The name must have its old
 contents or its new ones. The [boot test](../scripts/test_esp_power_boot.py)
-does the same with a running kernel and checks the disk with `fsck.fat`. CI
-runs the host test. No test cuts the power of a real drive. The
+does the same with a running kernel and checks the disk with `fsck.fat`. The
+[settings test](../scripts/test_settings_save_boot.py) uses a disk that needs
+two seconds for each flush. It changes the volume 50 times, restarts directly
+after a change and cuts the power inside of a change. CI runs the host test and
+the settings test. No test cuts the power of a real drive. The
 [self-hosting roadmap](https://github.com/samoylenkodmitry/cranos/issues/173)
 tracks power interruption and watchdog expiry separately.
 

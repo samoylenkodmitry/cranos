@@ -34,6 +34,11 @@ FRESH = 12 * 3600
 TONE = ("data:text/html,<title>Tone</title><body style=background:teal onpointerdown=\"a=new AudioContext;"
         "g=new GainNode(a,{gain:.05});o=new OscillatorNode(a,{frequency:%d});o.connect(g).connect(a.destination);"
         "o.start();document.body.style.background='green'\">")
+# The size of a piece and the number of pieces.
+PIECES = [("4K", 65536), ("32K", 8192), ("1M", 256)]
+SAVES = ("cd; export LC_ALL=C; rm -f speed.txt; " + " ".join(
+    f"dd if=/dev/zero of=large bs={size} count={count} 2>>speed.txt;" for size, count in PIECES)
+    + " rm large; echo end >>speed.txt")
 BY_HAND = [
     "Sound in the speakers, in the headset and in both. Change the output during a sound.",
     "A gap or a click in the sound of two programs while a file is saved.",
@@ -544,6 +549,10 @@ def use_programs(m, args):
             raise NotRun("needs both installs")
         sound(m, args, first, host)
     m.finish_all()
+    with steps("speed of a save in a Linux program"):
+        if not first:
+            raise NotRun("needs both installs")
+        saves(m)
     with steps("start a program that was installed before"):
         if not args.installed:
             raise NotRun("name a program of the owner with --installed")
@@ -590,6 +599,24 @@ def buttons(m, host):
             break
     steps.note(f"buttons found at (distance from the left edge): {done}")
     assert set(done) == {"maximize", "minimize"}, f"found only {done or 'nothing'}"
+
+
+def saves(m):
+    """Save 256 MiB with pieces of three sizes in a terminal. A browser saves a download in pieces of 32 KiB."""
+    names = [program for program in m.state["created"][-1]["programs"] if "xterm" in program.lower()]
+    entry = m.entry(m.state["created"][-1]["image"], names[0]) if names else m.add("xterm")
+    home = f"/{entry['home_dir'].strip('/')}"
+    surface, _ = m.open(entry)
+    m.text(SAVES)
+    m.key("Enter")
+    wait_for("end of the saves", lambda: "speed.txt" in m.folder(home) and
+             "end" in m.vfs("read", f"{home}/speed.txt")["text"], 300, 2)
+    lines = [line for line in m.vfs("read", f"{home}/speed.txt")["text"].splitlines() if "copied" in line]
+    m.finish(surface)
+    assert len(lines) == len(PIECES), lines
+    for (size, count), line in zip(PIECES, lines):
+        seconds = float(re.search(r", ([0-9.e-]+) s,", line)[1])
+        m.steps.number(f"one save of {size}", round(seconds / count * 1000, 3), "ms")
 
 
 def sound(m, args, entry, host):
@@ -666,9 +693,6 @@ def later(m, args):
         m.finish(surface)
         steps.note(f"the window has {window['w']:.0f}x{window['h']:.0f} points")
         assert window["w"] < 460 or window["h"] < 300, "the window has the old smallest size"
-    with steps("speed of the disk in a Linux program"):
-        raise NotRun("needs a test program in an image. The start times above show the effect for a person")
-
 
 def clear(m):
     """The later phases must not find a program of this test on the screen."""

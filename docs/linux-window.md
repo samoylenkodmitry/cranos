@@ -38,6 +38,8 @@ The packager reads the package's `.desktop` metadata for the default display nam
 
 GTK programs and Chrome draw their own title bar. The GNOME default shows only the close button there. Both builders add defaults to the image, so such a title bar has the three buttons of the desktop at its left end. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 gets the value from `/etc/gtk-4.0/settings.ini`. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
 
+Both builders write the picture of each program to `apps/<program>.icon` in the image. The picture comes from the `Icon=` line of the `.desktop` file. The builder prefers a PNG of 128 pixels, then a larger PNG, then an SVG, then a smaller PNG. The file holds the text `CRANICO1`, the width and the height as two 32-bit little-endian numbers, then 128 rows of 128 pixels with four bytes for red, green, blue and alpha. A picture with another shape keeps its shape and gets clear borders. A small picture keeps its size. `rsvg-convert` from the librsvg package draws the picture. It gets the file through its input, so the file cannot name other files. It has a limit of 10 seconds and 1 GiB. A missing tool or a bad picture gives an image without this file. The build goes on.
+
 The builder needs `update-mime-database` from the shared-mime-info package when an image contains MIME definitions. pacman creates `mime.cache` in a hook, so no package contains the file. GTK applications cannot load images without it. The build stops when the tool is missing or fails.
 
 The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with a tmpfs root before it starts the application. The new root mounts `/usr` from the image. `/bin` and `/lib64` are relative links into `/usr`. The bwrap sandbox needs this layout. GTK starts bwrap for each image.
@@ -62,12 +64,11 @@ The builder guest reaches the internet and one empty folder, `/<volume>/cranos/i
 
 The new image has the programs of each entry that used the old one. The entries therefore work before and after the move.
 
-The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. CranOS reads the list and sends it with the job. A `pkgbuilder.img` without `/cran-install-list-v1` can only build new containers. An image from an older installer has no list. Install its own package again first.
+The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. CranOS reads the list and sends it with the job. A `pkgbuilder.img` without `/cran-install-list-v1` can only build new containers. An image from an older installer has no list. Install its own package again first. The choice of the container counts for one install. The next install starts with a new container again. A package from the AUR always starts with a new container. The page asks once more, with the names of the programs, before it joins a container.
 
-- The new application gets the settings of the container. It starts in a separate guest with its own home folder.
-- In a container with a share group and a home folder, the applications use one home. See [one home for a group](#one-home-for-a-group).
-- In a container with a share group and no home, a running group host starts the application in its guest. Without a host the application starts in a separate guest.
-- A container with a share group takes no other application when it has a legacy home volume, or a mount without a home folder.
+- The new application gets the settings of the container. Adding an application to a container with a folder home promotes an unshared container to a shared group so both applications share one session and one home. See [one home for a group](#one-home-for-a-group).
+- Adding an application to a temporary container without mounts shares its container profile and session without a saved home; a running group host starts the application in its guest, and without a host it starts in a separate guest.
+- A container with a legacy home volume, or with a mounted folder and no folder home, cannot take another application until its home is switched to a folder in System Settings.
 - The installer refuses an image from a host build, an image in use and an unknown container before it starts the builder.
 - A package without an application, such as a dictionary, adds no entry to the launcher.
 

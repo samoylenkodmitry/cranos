@@ -17,12 +17,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::app_model::{
-    ContainerProfile, ContainerTarget, install_target, joins_container, matches_linux_install,
+    ContainerProfile, ContainerTarget, add_app_to_container, install_target, joins_container,
+    matches_linux_install,
 };
+use cranos_runtime::system_config::LaunchPersistence;
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
-    InstallStage, display_disk_path, pack_progress, package_list_has_aur,
-    parse_builder_progress_line, unpack_progress,
+    InstallStage, StorageWait, StorageWaitStep, TargetChoice, aur_question, display_disk_path,
+    pack_progress, package_list_has_aur, parse_builder_progress_line, unpack_progress,
 };
 use cranos_runtime::linux_app::{
     InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
@@ -138,6 +140,8 @@ pub struct InstallerSnapshot {
     pub results: Vec<PackageSearchHit>,
     pub selected_pkg: Option<String>,
     pub target_container: Option<String>,
+    /// The page shows [`target_question`].
+    pub asks_target: bool,
     pub web: bool,
     pub gpu: bool,
     pub audio: bool,
@@ -179,17 +183,27 @@ struct TargetProbeResult {
 
 struct InstallerState {
     search: DesktopSearchState<PackageSearchHit, PackageSource>,
-    target_container: Option<String>,
+    target: TargetChoice,
     web: bool,
     gpu: bool,
     audio: bool,
     persistent_home: bool,
     auto_clipboard: bool,
     lifecycle: InstallLifecycle<Arc<ActiveInstall>>,
+    /// An install that starts as soon as the storage service is ready.
+    storage_wait: Option<StorageWait<InstallOptions>>,
     probe_epoch: u64,
     builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
     target_cache: Option<(TargetProbeKey, TargetProbeResult)>,
     last_ui_tick: (u64, u8, u16, u64),
+}
+
+impl InstallerState {
+    /// The choice of the container belongs to one package.
+    fn package_selected(&mut self) {
+        let aur = matches!(self.search.selected, Some((_, PackageSource::Aur)));
+        self.target.package_selected(aur);
+    }
 }
 
 /// An install from the start of the builder guest to the entry in the catalog.
@@ -281,13 +295,14 @@ pub fn observe_builder_serial_line(job_id: u64, line: &[u8]) {
 
 static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     search: DesktopSearchState::new(),
-    target_container: None,
+    target: TargetChoice::new(),
     web: true,
     gpu: true,
     audio: true,
     persistent_home: true,
     auto_clipboard: false,
     lifecycle: InstallLifecycle::new(),
+    storage_wait: None,
     probe_epoch: 1,
     builder_cache: None,
     target_cache: None,
@@ -534,7 +549,12 @@ fn compute_install_block_reason(
     let profiles = crate::app_registry::snapshot().0;
     let target = match target_container {
         Some(wanted) => match install_target(&profiles, wanted) {
-            Ok(profile) => Some(profile.clone()),
+            Ok(profile) => {
+                if let Err(reason) = profile.check_can_add_app() {
+                    return Some(reason);
+                }
+                Some(profile.clone())
+            }
             Err(reason) => return Some(reason),
         },
         None => None,
@@ -567,7 +587,7 @@ pub fn snapshot() -> InstallerSnapshot {
     let now_ns = crate::cpu::now_nanos();
     let (selected, target_container) = {
         let st = STATE.lock();
-        (st.search.selected.clone(), st.target_container.clone())
+        (st.search.selected.clone(), st.target.container().map(String::from))
     };
     let install_block_reason = compute_install_block_reason(
         &builder_caps,
@@ -578,21 +598,24 @@ pub fn snapshot() -> InstallerSnapshot {
     );
     let st = STATE.lock();
     let results = st.search.visible_results(featured_packages);
-    let active_install = st.lifecycle.active().map(|job| {
-        let elapsed_secs = now_ns.saturating_sub(job.started_ns) / 1_000_000_000;
-        let description = job
-            .stage
-            .describe(&job.package, job.item_count, elapsed_secs);
+    let shown = |job_id, package: &String, stage: InstallStage, item_count, started_ns| {
+        let elapsed_secs = now_ns.saturating_sub(started_ns) / 1_000_000_000;
         ActiveInstallSnapshot {
-            job_id: job.job_id,
-            package: job.package.clone(),
-            stage: job.stage,
-            item_count: job.item_count,
+            job_id,
+            package: package.clone(),
+            stage,
+            item_count,
             elapsed_secs,
-            can_cancel: job.stage.can_cancel(),
-            description,
+            can_cancel: stage.can_cancel(),
+            description: stage.describe(package, item_count, elapsed_secs),
         }
-    });
+    };
+    let waits = st.storage_wait.as_ref();
+    let active_install = st
+        .lifecycle
+        .active()
+        .map(|job| shown(job.job_id, &job.package, job.stage, job.item_count, job.started_ns))
+        .or_else(|| waits.map(|w| shown(w.job_id, &w.package, InstallStage::StartingStorage, 0, w.started_ns)));
     InstallerSnapshot {
         query: st.search.query.clone(),
         searching: st.search.searching,
@@ -600,7 +623,8 @@ pub fn snapshot() -> InstallerSnapshot {
         error: st.search.error.clone(),
         results,
         selected_pkg: st.search.selected.as_ref().map(|(name, _)| name.clone()),
-        target_container: st.target_container.clone(),
+        target_container: st.target.container().map(String::from),
+        asks_target: st.target.asks(),
         web: st.web,
         gpu: st.gpu,
         audio: st.audio,
@@ -616,12 +640,10 @@ pub fn snapshot() -> InstallerSnapshot {
 }
 
 pub fn select_package(name: &str, source: PackageSource) {
-    STATE
-        .lock()
-        .search
-        .select(name, source, featured_packages, |h, n, s| {
-            h.name == n && h.source == s
-        });
+    let mut st = STATE.lock();
+    if st.search.select(name, source, featured_packages, |h, n, s| h.name == n && h.source == s) {
+        st.package_selected();
+    }
 }
 
 /// Tells the user what an install into `target` changes.
@@ -635,10 +657,10 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
     if !others.is_empty() {
         note.push_str(&format!(" The image is also used by {}.", others.join(", ")));
     }
-    if !target.shared {
-        note.push_str(" The application gets its own session and its own home.");
-    } else if target.home_dir.is_some() {
-        note.push_str(" The applications of this container use one home.");
+    if target.persistence == LaunchPersistence::Saved && target.home_dir.is_some() {
+        note.push_str(" The applications of this container share one session and one home.");
+    } else if target.persistence == LaunchPersistence::Temporary && target.mounts.is_empty() {
+        note.push_str(" The applications of this container share one session.");
     }
     if STATE
         .lock()
@@ -654,7 +676,7 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
 
 pub fn set_target_container(profile_id: Option<String>) {
     let mut st = STATE.lock();
-    st.target_container = profile_id;
+    st.target.choose(profile_id);
 }
 
 pub fn toggle_option(opt: &str) {
@@ -669,13 +691,33 @@ pub fn toggle_option(opt: &str) {
     }
 }
 
-pub fn selected_options() -> Option<InstallOptions> {
+/// The question about a package from the AUR that joins the container `target`.
+pub fn target_question(package: &str, target: &ContainerProfile) -> String {
+    let catalog = live_window::catalog();
+    let programs: Vec<&str> = catalog.iter().filter(|e| e.image() == target.image).map(|e| e.label.as_str()).collect();
+    aur_question(package, &programs, &target.label)
+}
+
+/// Installs the selected package. Returns the message for the person, or nothing when the page asks
+/// about the container first. See [`TargetChoice::install_pressed`].
+pub fn install_selected(confirmed: bool) -> Option<String> {
+    let Some(opts) = selected_options() else {
+        return Some(String::from("Select an Arch or AUR package first."));
+    };
+    if !STATE.lock().target.install_pressed(opts.source == PackageSource::Aur, confirmed) {
+        return None;
+    }
+    let (Ok(message) | Err(message)) = start_install(opts);
+    Some(message)
+}
+
+fn selected_options() -> Option<InstallOptions> {
     let st = STATE.lock();
     let (pkg, source) = st.search.selected.as_ref()?;
     Some(InstallOptions {
         package: pkg.clone(),
         source: *source,
-        target_container: st.target_container.clone(),
+        target_container: st.target.container().map(String::from),
         web: st.web,
         gpu: st.gpu,
         audio: st.audio,
@@ -809,12 +851,10 @@ pub fn finish_search(
     hits: Vec<PackageSearchHit>,
     errors: Vec<String>,
 ) -> Option<Result<Vec<PackageSearchHit>, String>> {
-    STATE
-        .lock()
-        .search
-        .finish(search_gen, query, hits, errors, |h| {
-            (h.name.clone(), h.source)
-        })
+    let mut st = STATE.lock();
+    let found = st.search.finish(search_gen, query, hits, errors, |h| (h.name.clone(), h.source))?;
+    st.package_selected();
+    Some(found)
 }
 
 fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
@@ -832,9 +872,13 @@ fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
 }
 
 /// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
+/// An install that needs the storage service waits for it, see [`StorageWait`].
 pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
+    }
+    if let Some(wait) = &STATE.lock().storage_wait {
+        return Err(format!("Already installing '{}'.", wait.package));
     }
     if let Some(cur) = STATE.lock().lifecycle.active() {
         if cur.stage == InstallStage::Cancelling {
@@ -849,14 +893,25 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
         Some(wanted) => Some(install_target(&crate::app_registry::snapshot().0, wanted)?.clone()),
         None => None,
     };
-    let added = target.as_ref().map(|t| t.added_entry("app", "App", &homes_dir())).transpose()?;
+    let added = target.as_ref().map(|t| t.added_entry("app", "App")).transpose()?;
     let image = target.as_ref().map_or_else(|| package_image(&opts.package), |t| t.image.clone());
     let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
     // A new build keeps the packages of an image that a container uses.
     let in_use = target.is_some() || !used.programs.is_empty();
     if (in_use || opts.source == PackageSource::Aur) && !crate::storage_bridge::is_service_ready() {
         crate::tools::start_storage_service_vm()?;
-        return Err(String::from("The storage service starts now. Install again in a few seconds."));
+        let job_id = getrandom::u64().map_err(|_| "no random number for the install")?.max(1);
+        let status = format!("Starting the storage service for the install of '{}'.", opts.package);
+        let mut st = STATE.lock();
+        st.search.status = status.clone();
+        st.search.error = None;
+        st.storage_wait = Some(StorageWait {
+            job_id,
+            package: opts.package.clone(),
+            started_ns: crate::cpu::now_nanos(),
+            payload: opts,
+        });
+        return Ok(status);
     }
     let out_vol = preferred_native_home_vol();
     let disk = format!("vol0:/cranos/{image}.img");
@@ -984,6 +1039,12 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
 pub fn cancel_install(job_id: u64) -> Result<String, String> {
     let decision = {
         let mut st = STATE.lock();
+        if let Some(package) = StorageWait::cancel(&mut st.storage_wait, job_id) {
+            let msg = format!("Cancelled install of '{package}'");
+            st.target.install_ended();
+            st.search.status = msg.clone();
+            return Ok(msg);
+        }
         let res = st.lifecycle.request_cancel(job_id)?;
         if let CancelDecision::StopBuilder { ref package, .. } = res {
             st.search.status = format!("Cancelling install of '{package}'...");
@@ -1085,8 +1146,11 @@ fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<serd
 pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
     let mut st = STATE.lock();
     let Some(job_id) = st.lifecycle.active().map(|j| j.job_id) else {
-        st.last_ui_tick = (0, 0, 0, 0);
-        return false;
+        let tick = st.storage_wait.as_ref().map_or((0, 0, 0, 0), |wait| {
+            let elapsed_secs = now_ns.saturating_sub(wait.started_ns) / 1_000_000_000;
+            (wait.job_id, InstallStage::StartingStorage as u8, 0, elapsed_secs)
+        });
+        return core::mem::replace(&mut st.last_ui_tick, tick) != tick && tick.0 != 0;
     };
     if BUILDER_JOB.load(Ordering::Acquire) == job_id {
         let (stage, count) = unpack_progress(BUILDER_PROGRESS.load(Ordering::Acquire));
@@ -1109,6 +1173,23 @@ pub fn poll_progress_ui_tick(now_ns: u64) -> bool {
 /// `finish_install` even if a receipt exists) or moves the new image into place and updates
 /// `LINUX.CFG` and the launcher.
 pub fn poll_install_completion() -> Option<String> {
+    let ready = crate::storage_bridge::is_service_ready();
+    let running = crate::tools::is_storage_service_running();
+    let step = StorageWait::step(&mut STATE.lock().storage_wait, ready, running, crate::cpu::now_nanos());
+    let started = match step {
+        StorageWaitStep::Wait => None,
+        StorageWaitStep::Install(opts) => Some(start_install(opts)),
+        StorageWaitStep::Failed(error) => Some(Err(error)),
+    };
+    if let Some(started) = started {
+        return Some(started.unwrap_or_else(|error| {
+            let mut st = STATE.lock();
+            st.target.install_ended();
+            st.search.status = String::new();
+            st.search.error = Some(error.clone());
+            error
+        }));
+    }
     let decision = {
         let mut st = STATE.lock();
         let job_id = st.lifecycle.active()?.job_id;
@@ -1131,6 +1212,7 @@ pub fn poll_install_completion() -> Option<String> {
             let msg = format!("Cancelled install of '{package}'");
             let mut st = STATE.lock();
             let _ = st.lifecycle.finish_cleanup(job_id);
+            st.target.install_ended();
             st.target_cache = None;
             st.search.error = None;
             st.search.status = msg.clone();
@@ -1141,6 +1223,7 @@ pub fn poll_install_completion() -> Option<String> {
             remove_install_folders(&payload.out_vol);
             let mut st = STATE.lock();
             let _ = st.lifecycle.finish_cleanup(job_id);
+            st.target.install_ended();
             st.target_cache = None;
             let msg = match result {
                 Ok(msg) => {
@@ -1171,31 +1254,61 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
         program => {
             let label = receipt["label"].as_str().unwrap_or(&opts.package);
             let (program, label) = package_app(&opts.package, program, label)?;
-            let entry = match target {
-                Some(target) => target.added_entry(&program, &label, &homes_dir())?,
-                None => new_entry(opts, image, &program, &label)?,
+            let new_container_entry = match target {
+                Some(target) => {
+                    target.check_can_add_app()?;
+                    None
+                }
+                None => Some(new_entry(opts, image, &program, &label)?),
             };
-            Some((program, entry))
+            Some((program, label, new_container_entry))
         }
     };
-    if let Some((_, entry)) = &app {
-        // A full catalog must stop the install before the image changes.
+    if let Some((program, label, entry)) = &app {
+        // A full catalog or conflict must stop the install before the image changes.
         let mut next = live_window::catalog().to_vec();
-        register_install(&mut next, entry.clone());
+        match target {
+            Some(target) => {
+                let saved = system_config::snapshot();
+                add_app_to_container(&mut next, &saved, target, program, label)?;
+            }
+            None => {
+                if let Some(entry) = entry {
+                    register_install(&mut next, entry.clone());
+                }
+            }
+        }
         format_catalog(&next).map_err(|e| format!("LINUX.CFG cannot take the new entry: {e}"))?;
     }
     // The new image has the programs of all entries that use the old one. The entries work before
     // and after the move, so a power loss needs no repair.
     folder.publish(&format!("{image}.img"), &image_path(out_vol, image))?;
-    let Some((program, entry)) = app else {
+    let Some((program, label, entry)) = app else {
         return Ok(format!("Added '{}' to {image}.img. It has no application of its own.", opts.package));
     };
-    let done = system_config::register_installed_entry(entry)
-        .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?;
-    if let Some(target) = target.as_ref().filter(|t| t.shared) {
-        join_container(target, &program, matches!(done, InstalledEntry::Added(_)))
-            .map_err(|e| format!("'{program}' is not in the container '{}' yet: {e}. Install again.", target.label))?;
-    }
+    let done = match target {
+        Some(target) => {
+            let added = system_config::register_installed_in_container(target, &program, &label)
+                .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?;
+            join_container_profile(
+                &added.profile_id,
+                &target.image,
+                &program,
+                matches!(added.installed, InstalledEntry::Added(_)),
+            )
+            .map_err(|e| {
+                format!(
+                    "'{program}' is not in the container '{}' yet: {e}. Install again.",
+                    target.label
+                )
+            })?;
+            added.installed
+        }
+        None => system_config::register_installed_entry(
+            entry.expect("new container install must construct a catalog entry"),
+        )
+        .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?,
+    };
     // The author of an AUR package chooses the label.
     let from = match opts.source {
         PackageSource::Aur => format!(" from the AUR package {}", opts.package),
@@ -1253,12 +1366,17 @@ fn remove_install_folders(out_vol: &str) {
     }
 }
 
-/// Assigns the application to a shared container. The catalog names a container after its image and
-/// group, so a container with a name from the user needs a saved choice.
-fn join_container(target: &ContainerProfile, program: &str, added: bool) -> Result<(), String> {
-    let assigned = ContainerTarget::Assigned(target.id.clone());
+/// Assigns the application to its container profile. The catalog names a container after its
+/// image and group, so a container with a custom profile ID needs a saved choice.
+fn join_container_profile(
+    profile_id: &str,
+    image: &str,
+    program: &str,
+    added: bool,
+) -> Result<(), String> {
+    let assigned = ContainerTarget::Assigned(String::from(profile_id));
     let Some(mut app) =
-        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, &target.image, program))
+        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, image, program))
     else {
         return Err(format!("the launcher has no entry for {program}"));
     };
@@ -1351,6 +1469,7 @@ fn format_snapshot_json(s: &InstallerSnapshot) -> String {
         "install_block_reason": s.install_block_reason,
         "options": {
             "target_container": s.target_container,
+            "asks_target": s.asks_target,
             "web": s.web,
             "gpu": s.gpu,
             "audio": s.audio,

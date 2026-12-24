@@ -21,7 +21,7 @@ mod sync;
 #[path = "../../cranos-kernel/src/vm_snapshot_store.rs"]
 mod vm_snapshot_store;
 use vm_snapshot_store::{
-    Expected, delete_slot, forget, load_percent, load_snapshot, reset_probe, save, step_prefetch,
+    Expected, delete_slot, forget, load_percent, load_snapshot, reset_probe, save, status_json, step_prefetch,
 };
 
 const MIB: usize = 1 << 20;
@@ -65,6 +65,24 @@ struct Disk {
     /// The time for a read of one chunk.
     read_ns: u64,
     now: u64,
+    /// Simulated storage-service state for `/cranos/snapshots.img` auto-creation tests.
+    svc_enabled: bool,
+    svc_running: bool,
+    svc_rw: bool,
+    svc_protects_files: bool,
+    svc_gen: u64,
+    svc_linux_asleep: bool,
+    svc_settled: bool,
+    svc_last_eject: bool,
+    svc_total_bytes: u64,
+    svc_free_bytes: u64,
+    svc_fail_write_after: usize,
+    svc_writes: usize,
+    svc_syncs: usize,
+    svc_fallocates: usize,
+    svc_renames: usize,
+    svc_files: std::collections::BTreeMap<String, Vec<u8>>,
+    notices: Vec<String>,
 }
 
 /// The parts of a write. A flush has none.
@@ -93,6 +111,23 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     removed: Vec::new(),
     read_ns: 0,
     now: 0,
+    svc_enabled: false,
+    svc_running: false,
+    svc_rw: false,
+    svc_protects_files: true,
+    svc_gen: 0,
+    svc_linux_asleep: false,
+    svc_settled: true,
+    svc_last_eject: false,
+    svc_total_bytes: 0,
+    svc_free_bytes: 0,
+    svc_fail_write_after: usize::MAX,
+    svc_writes: 0,
+    svc_syncs: 0,
+    svc_fallocates: 0,
+    svc_renames: 0,
+    svc_files: std::collections::BTreeMap::new(),
+    notices: Vec::new(),
 });
 
 fn disk() -> std::sync::MutexGuard<'static, Disk> {
@@ -119,6 +154,12 @@ mod smp {
 mod mem {
     use cranos_runtime::frame_pool::SparseVmId;
     use std::sync::Mutex;
+    pub struct MemoryStats {
+        pub total_bytes: usize,
+    }
+    pub fn stats() -> MemoryStats {
+        MemoryStats { total_bytes: 4 << 30 }
+    }
     pub fn next_sparse_vm_id() -> SparseVmId {
         SparseVmId(1)
     }
@@ -142,6 +183,10 @@ mod file_claim {
     pub const LATER: &str = "later";
     pub const NEEDS_SERVICE: &str = "needs the storage service";
     pub const UNSUITABLE: &str = "a file with holes";
+    pub const TOO_OLD: &str = "STORAGE.CPO is too old for this file. Update it or eject the disks first.";
+    pub fn service_protects_files() -> bool {
+        disk().svc_protects_files
+    }
     pub struct FileClaim {
         pub disk: usize,
         pub extents: Vec<PhysicalExtent>,
@@ -157,11 +202,208 @@ mod file_claim {
             disk.claims += 1;
             Ok(Self { disk: 0, extents: vec![PhysicalExtent { log_start: 0, phys_start: START, len }] })
         }
+        pub async fn take_from_service(_: &str, _: &str, len: u64) -> Result<Self, &'static str> {
+            Self::take("", len).await
+        }
     }
     impl Drop for FileClaim {
         fn drop(&mut self) {
             disk().claims -= 1;
         }
+    }
+}
+
+mod zygote_bridge {
+    pub fn set_notice(text: String) {
+        super::disk().notices.push(text);
+    }
+}
+
+mod storage_bridge {
+    use super::disk;
+    use cranos_runtime::sleeping_linux::ASLEEP;
+    use cranos_runtime::storage_rpc::VfsMessage;
+    use cranos_runtime::storage_service::{FileMap, FsKind, PartitionDesc};
+    use cranos_runtime::vfs_bridge::{
+        OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_RENAME, OP_STAT, OP_STATFS, OP_TRUNCATE, OP_UNLINK,
+        OP_WRITE, STATUS_EEXIST, STATUS_ENOENT, STATUS_ENOSPC, STATUS_EROFS, STATUS_OK, VfsStatFs,
+    };
+
+    pub fn linux_is_asleep() -> bool {
+        disk().svc_linux_asleep
+    }
+
+    pub fn is_last_eject_active() -> bool {
+        disk().svc_last_eject
+    }
+
+    pub fn why_read_only(vol: &str) -> String {
+        if disk().svc_linux_asleep {
+            String::from(ASLEEP)
+        } else {
+            format!("The storage service cannot write to '{vol}'.")
+        }
+    }
+
+    pub fn active_service_vol(vol: &str) -> Option<(u64, bool)> {
+        let d = disk();
+        (vol == "vol0" && d.svc_running).then_some((d.svc_gen, d.svc_rw && !d.svc_linux_asleep))
+    }
+
+    pub fn vol_file_map(vol: &str) -> Option<(PartitionDesc, FileMap)> {
+        let d = disk();
+        if vol != "vol0" || !d.svc_enabled {
+            return None;
+        }
+        let desc = PartitionDesc {
+            vol_name: String::from("vol0"),
+            disk_idx: 0,
+            part_num: 1,
+            byte_start: super::START,
+            byte_len: d.svc_total_bytes.max(1 << 30),
+            sector_size: 512,
+            fs_kind: FsKind::Ext4,
+            is_esp: false,
+            writable_backing: true,
+        };
+        let map = if d.svc_running {
+            if d.svc_rw && !d.svc_linux_asleep {
+                FileMap::Service(d.svc_gen)
+            } else {
+                FileMap::ReadOnly
+            }
+        } else {
+            FileMap::Host
+        };
+        Some((desc, map))
+    }
+
+    pub async fn ensure_service_ready() -> Result<(), String> {
+        cranos_runtime::checkpoint().await;
+        let mut d = disk();
+        if !d.svc_enabled {
+            return Err(String::from("no storage service"));
+        }
+        if !d.svc_running {
+            d.svc_gen += 1;
+            d.svc_running = true;
+            d.service_starts += 1;
+        }
+        Ok(())
+    }
+
+    pub async fn ensure_dir_all(_vol: &str, _dir: &str) -> Result<(), String> {
+        cranos_runtime::checkpoint().await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_vfs2_rpc_async(
+        _vol: &str,
+        require_rw: bool,
+        op: u16,
+        arg0: u64,
+        arg1: u32,
+        aux0: u32,
+        _aux1: u32,
+        payload: Vec<u8>,
+    ) -> Result<VfsMessage, i16> {
+        cranos_runtime::checkpoint().await;
+        let mut d = disk();
+        if !d.svc_running {
+            return Err(-5);
+        }
+        if require_rw && (!d.svc_rw || d.svc_linux_asleep) {
+            return Err(STATUS_EROFS);
+        }
+        let mut ok = VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+        match op {
+            OP_STAT => {
+                let path = String::from_utf8_lossy(&payload).into_owned();
+                if let Some(data) = d.svc_files.get(&path) {
+                    ok.arg0 = data.len() as u64;
+                } else {
+                    ok.status = STATUS_ENOENT;
+                }
+            }
+            OP_STATFS => {
+                let used: u64 = d.svc_files.values().map(|v| v.len() as u64).sum();
+                let free = d.svc_free_bytes.saturating_sub(used);
+                let bsize = 4096u64;
+                let st = VfsStatFs {
+                    blocks: d.svc_total_bytes / bsize,
+                    bfree: free / bsize,
+                    bavail: free / bsize,
+                    files: 1024,
+                    ffree: 1000,
+                    bsize,
+                };
+                ok.payload = st.to_le_bytes().to_vec();
+            }
+            OP_CREATE => {
+                let path = String::from_utf8_lossy(&payload).into_owned();
+                let entry = d.svc_files.entry(path).or_default();
+                if aux0 & 0o1000 != 0 {
+                    entry.clear();
+                }
+                ok.arg0 = entry.len() as u64;
+            }
+            OP_TRUNCATE => {
+                let path = String::from_utf8_lossy(&payload).into_owned();
+                if let Some(file) = d.svc_files.get_mut(&path) {
+                    file.resize(arg0 as usize, 0);
+                } else {
+                    ok.status = STATUS_ENOENT;
+                }
+            }
+            OP_WRITE => {
+                let path = String::from_utf8_lossy(&payload[..aux0 as usize]).into_owned();
+                let data = &payload[aux0 as usize..];
+                d.svc_writes += 1;
+                if d.svc_writes > d.svc_fail_write_after {
+                    ok.status = STATUS_ENOSPC;
+                    return Ok(ok);
+                }
+                let Some(file) = d.svc_files.get_mut(&path) else {
+                    ok.status = STATUS_ENOENT;
+                    return Ok(ok);
+                };
+                let end = arg0 as usize + data.len();
+                if file.len() < end {
+                    file.resize(end, 0);
+                }
+                file[arg0 as usize..end].copy_from_slice(data);
+                ok.arg0 = data.len() as u64;
+            }
+            OP_FSYNC => {
+                d.svc_syncs += 1;
+            }
+            OP_FALLOCATE => {
+                d.svc_fallocates += 1;
+            }
+            OP_UNLINK => {
+                let path = String::from_utf8_lossy(&payload).into_owned();
+                if d.svc_files.remove(&path).is_none() {
+                    ok.status = STATUS_ENOENT;
+                }
+            }
+            OP_RENAME => {
+                let from = String::from_utf8_lossy(&payload[..aux0 as usize]).into_owned();
+                let to = String::from_utf8_lossy(&payload[aux0 as usize..]).into_owned();
+                if arg1 == 1 && d.svc_files.contains_key(&to) {
+                    ok.status = STATUS_EEXIST;
+                    return Ok(ok);
+                }
+                if let Some(data) = d.svc_files.remove(&from) {
+                    d.svc_files.insert(to, data);
+                    d.svc_renames += 1;
+                } else {
+                    ok.status = STATUS_ENOENT;
+                }
+            }
+            _ => ok.status = -38,
+        }
+        Ok(ok)
     }
 }
 
@@ -174,6 +416,9 @@ mod tools {
 
 mod ext4 {
     use super::{CAPACITY, disk};
+    pub fn is_settled(_disk: usize, _start: u64) -> Result<bool, &'static str> {
+        Ok(disk().svc_settled)
+    }
     pub struct OpenFile;
     impl OpenFile {
         pub fn open(_: &str) -> Result<Self, &'static str> {
@@ -190,6 +435,9 @@ mod ext4 {
 mod nvme {
     use super::disk;
     type Result<T> = core::result::Result<T, &'static str>;
+    pub fn disk_count() -> usize {
+        1
+    }
     #[derive(Clone, Copy)]
     pub struct OpenDisk(usize);
     impl OpenDisk {
@@ -435,6 +683,23 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.unreadable, disk.read_ns) = (0, 0);
     disk.removed.clear();
     disk.cached.clear();
+    disk.svc_enabled = false;
+    disk.svc_running = false;
+    disk.svc_rw = false;
+    disk.svc_protects_files = true;
+    disk.svc_gen = 0;
+    disk.svc_linux_asleep = false;
+    disk.svc_settled = true;
+    disk.svc_last_eject = false;
+    disk.svc_total_bytes = 0;
+    disk.svc_free_bytes = 0;
+    disk.svc_fail_write_after = usize::MAX;
+    disk.svc_writes = 0;
+    disk.svc_syncs = 0;
+    disk.svc_fallocates = 0;
+    disk.svc_renames = 0;
+    disk.svc_files.clear();
+    disk.notices.clear();
     lock
 }
 
@@ -1038,4 +1303,155 @@ fn a_restart_waits_only_for_a_storage_service_that_runs() {
     disk().service_thinks = true;
     assert!(pass());
     assert!(save::holds_eject(true) && !save::holds_eject(false));
+}
+
+fn enable_service(total_mib: u64, free_mib: u64, rw: bool) {
+    let mut d = disk();
+    d.svc_enabled = true;
+    d.svc_rw = rw;
+    d.svc_total_bytes = total_mib * MIB as u64;
+    d.svc_free_bytes = free_mib * MIB as u64;
+    d.open_error = Some("path not found");
+}
+
+#[test]
+fn missing_store_is_created_with_real_zero_writes_on_first_save() {
+    let _lock = boot();
+    // 1 GiB disk with 320 MiB free -> reserve 256 MiB -> creates 64 MiB store matching CAPACITY.
+    enable_service(1024, 320, true);
+    assert!(save("one", 7).is_ok());
+    assert_eq!(load("one"), Some(7));
+    let d = disk();
+    assert_eq!(d.svc_fallocates, 0, "must never use OP_FALLOCATE");
+    assert_eq!(d.svc_writes, 64 * 2, "64 MiB / 512 KiB chunks = 128 real writes");
+    assert!(d.svc_syncs >= 3, "periodic + final + parent dir fsync");
+    assert_eq!(d.svc_renames, 1);
+    assert!(d.svc_files.contains_key("/vol0/cranos/snapshots.img"));
+    assert!(!d.svc_files.contains_key("/vol0/cranos/.snapshots.img.tmp"));
+    assert_eq!(d.svc_files["/vol0/cranos/snapshots.img"].len(), CAPACITY);
+    assert!(d.svc_files["/vol0/cranos/snapshots.img"].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn full_disk_leaves_no_file_and_reports_clear_reason() {
+    let _lock = boot();
+    enable_service(700, 180, true);
+    assert!(save("one", 1).is_err());
+    let status = status_json();
+    let d = disk();
+    assert_eq!(d.svc_writes, 0);
+    assert!(d.svc_files.is_empty());
+    assert!(status.contains("\"state\":\"unavailable\""), "{status}");
+    assert!(d.notices.iter().any(|n| n.contains("Not enough free space")), "{:?}", d.notices);
+    // Repeated saves do not spin-retry within the same service generation.
+    drop(d);
+    assert!(save("two", 2).is_err());
+    assert_eq!(disk().svc_writes, 0);
+}
+
+#[test]
+fn enospc_mid_write_removes_temp_file_and_leaves_no_store() {
+    let _lock = boot();
+    enable_service(1024, 320, true);
+    disk().svc_fail_write_after = 5;
+    assert!(save("one", 1).is_err());
+    let d = disk();
+    assert!(!d.svc_files.contains_key("/vol0/cranos/snapshots.img"));
+    assert!(!d.svc_files.contains_key("/vol0/cranos/.snapshots.img.tmp"));
+    assert!(d.notices.iter().any(|n| n.contains("ran out of space")), "{:?}", d.notices);
+}
+
+#[test]
+fn abandoned_temp_file_from_power_cut_is_reclaimed_before_sizing() {
+    let _lock = boot();
+    // 320 MiB total free if the 64 MiB leftover temp file is deleted first; only 256 MiB if not!
+    enable_service(1024, 320, true);
+    disk().svc_files.insert("/vol0/cranos/.snapshots.img.tmp".into(), vec![0xAA; CAPACITY]);
+    assert!(save("one", 5).is_ok());
+    assert_eq!(load("one"), Some(5));
+    let d = disk();
+    assert!(d.svc_files.contains_key("/vol0/cranos/snapshots.img"));
+    assert!(!d.svc_files.contains_key("/vol0/cranos/.snapshots.img.tmp"));
+}
+
+#[test]
+fn existing_store_in_service_is_untouched() {
+    let _lock = boot();
+    enable_service(1024, 320, true);
+    disk().svc_files.insert("/vol0/cranos/snapshots.img".into(), vec![0x5A; CAPACITY]);
+    assert!(save("one", 9).is_ok());
+    let d = disk();
+    assert_eq!(d.svc_writes, 0, "must not overwrite an existing snapshots.img");
+    assert_eq!(d.svc_renames, 0);
+    assert_eq!(d.svc_files["/vol0/cranos/snapshots.img"][0], 0x5A);
+}
+
+#[test]
+fn sleeping_linux_prevents_all_writes_and_reports_asleep() {
+    let _lock = boot();
+    enable_service(1024, 512, true);
+    disk().svc_linux_asleep = true;
+    assert!(save("one", 1).is_err());
+    let d = disk();
+    assert_eq!(d.svc_writes, 0);
+    assert!(d.svc_files.is_empty());
+    assert!(
+        d.notices.iter().any(|n| n == cranos_runtime::sleeping_linux::ASLEEP),
+        "{:?}",
+        d.notices
+    );
+}
+
+#[test]
+fn old_storage_service_does_not_write_store_file() {
+    let _lock = boot();
+    enable_service(1024, 512, true);
+    disk().svc_protects_files = false;
+    assert!(save("one", 1).is_err());
+    let d = disk();
+    assert_eq!(d.svc_writes, 0);
+    assert!(d.svc_files.is_empty());
+    assert!(d.notices.iter().any(|n| n.contains("STORAGE.CPO is too old")), "{:?}", d.notices);
+}
+
+#[test]
+fn unsettled_journal_triggers_service_and_opens_recovered_store() {
+    let _lock = boot();
+    enable_service(1024, 512, true);
+    disk().svc_settled = false;
+    // Before journal replay, raw ext4 cannot see snapshots.img; after mount, service sees it.
+    disk().svc_files.insert("/vol0/cranos/snapshots.img".into(), vec![0; CAPACITY]);
+    idle(5);
+    assert_eq!(disk().service_starts, 1);
+    {
+        let mut d = disk();
+        d.svc_gen = 1;
+        d.svc_running = true;
+    }
+    disk().now += 2_000_000_000;
+    assert!(save("one", 4).is_ok());
+    assert_eq!(disk().svc_writes, 0, "must open recovered file without recreating");
+    assert_eq!(load("one"), Some(4));
+}
+
+#[test]
+fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
+    let _lock = boot();
+    enable_service(1024, 320, true);
+    start("one", 3);
+    // Advance until creation is actively writing chunks.
+    for _ in 0..10 {
+        assert!(pass());
+    }
+    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    save::abandon();
+    assert!(!save::holds_eject(true) && !pass());
+
+    // During a final shutdown eject, starting a save must not begin creating a store.
+    reset_probe();
+    enable_service(1024, 320, true);
+    disk().svc_last_eject = true;
+    let writes_before = disk().svc_writes;
+    assert!(save("two", 4).is_err());
+    assert_eq!(disk().svc_writes, writes_before);
 }

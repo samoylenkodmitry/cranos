@@ -168,7 +168,6 @@ pub enum UiAction {
     FilesSelect(String),
     /// Goes back or forward in the history of folders.
     FilesStep(crate::files_ui::Step),
-    FilesUp,
     FilesOpen(String),
     FilesOpenWith {
         path: String,
@@ -468,6 +467,8 @@ pub struct UiShared {
     pub usb_hid_count: usize,
     pub perf: PerfMetrics,
     pub caret_visible: bool,
+    /// Lower left corner of the control that the last key pressed, in desktop units. A click clears it.
+    pub ring_place: Option<(f32, f32)>,
     /// Cursor of the field that got the last key.
     pub field: (InputTarget, TextEdit),
     pub desktop: DesktopState,
@@ -539,6 +540,7 @@ impl UiShared {
             usb_hid_count,
             perf: PerfMetrics::default(),
             caret_visible: true,
+            ring_place: None,
             field: (InputTarget::None, TextEdit::default()),
             desktop: DesktopState::new(screen_w, screen_h, has_model),
             kiwix: KiwixUiState::new(zim_catalog),
@@ -1004,7 +1006,10 @@ pub fn CranosApp(handle: UiHandle) {
                                         crate::files_ui::FilesView(
                                             fs.clone(),
                                             disks,
-                                            typing(InputTarget::FilesSearch),
+                                            crate::files_ui::Cursors {
+                                                search: typing(InputTarget::FilesSearch),
+                                                name: typing(InputTarget::FilesName),
+                                            },
                                             hm,
                                             rect.w,
                                             sc_fs_prev,

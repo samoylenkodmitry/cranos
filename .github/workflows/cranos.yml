@@ -321,6 +321,8 @@ jobs:
               export CARGO_PROFILE_TEST_OPT_LEVEL=0
             fi
           fi
+          # A test of FAT32 folders uses fsck.fat.
+          command -v fsck.fat || bash .github/scripts/install-ubuntu.sh dosfstools
           cargo +nightly test --locked "${args[@]}"
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
@@ -423,7 +425,7 @@ jobs:
           python3 -m py_compile scripts/test_audio_guests_boot.py scripts/test_audio_loss_boot.py scripts/test_audio_stall_boot.py
           python3 -m py_compile scripts/test_wifi_input_boot.py
           python3 -m py_compile scripts/test_persistent_captures_boot.py
-          python3 -m py_compile scripts/test_fastboot_lazy_scan.py
+          python3 -m py_compile scripts/test_fastboot_lazy_scan.py scripts/test_file_ops_boot.py scripts/test_key_press_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vfs_ro.c -o "$RUNNER_TEMP/vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/cranos_snap_wait.c -o "$RUNNER_TEMP/cranos-snap-wait"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
@@ -432,6 +434,7 @@ jobs:
           "$RUNNER_TEMP/test-vfs-kept"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
           python3 -m py_compile scripts/test_home_files_boot.py
+          python3 -m py_compile scripts/test_x11_window_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
           "$RUNNER_TEMP/test-home-marks"
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"

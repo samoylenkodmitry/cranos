@@ -77,6 +77,8 @@ pub struct ScreenControl {
     pub enabled: bool,
     pub selected: Option<bool>,
     pub toggled: Option<bool>,
+    /// The element has the focus of the keyboard.
+    pub focused: bool,
     /// A click at the center of the visible part reaches this element. Nothing covers it.
     pub reachable: bool,
 }
@@ -160,6 +162,7 @@ fn collect_controls(
                 enabled: node.enabled,
                 selected: node.selected,
                 toggled: node.toggled.map(|t| t == cranpose_ui::ToggleableState::On),
+                focused: node.focused,
                 reachable: false,
             },
         ));
@@ -1821,6 +1824,16 @@ impl CranposeHost {
 
     pub fn debug_summary(&self) -> String {
         self.router.debug_summary()
+    }
+
+    /// Hides the ring of the keyboard focus, as a press of the left button does.
+    pub fn hide_ring(&mut self) {
+        let context = self.shell.app_context().clone();
+        let _scope = context.enter_scope();
+        if cranpose_ui::set_keyboard_focus_visible(false) {
+            cranpose_ui::request_render_invalidation();
+            self.shell.mark_dirty();
+        }
     }
 
     /// Lists the labelled controls of the desktop and of each visible window, front to back.

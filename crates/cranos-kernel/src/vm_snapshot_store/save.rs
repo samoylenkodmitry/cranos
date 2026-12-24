@@ -83,8 +83,9 @@ pub fn start(copy: Copy) {
 
 /// Does one short step. Returns false when no copy waits.
 pub fn step() -> bool {
+    let creating = super::create::step();
     // A poll can reach the other functions of this file, so it runs without the lock.
-    let Some(mut job) = JOBS.lock().pop_front() else { return false };
+    let Some(mut job) = JOBS.lock().pop_front() else { return creating };
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Pending => JOBS.lock().push_front(job),
         Poll::Ready(Ok(())) => {}
@@ -100,13 +101,23 @@ pub fn step() -> bool {
 pub fn busy() -> Vec<Saving> {
     let mut done = DONE_MIB.load(Ordering::Relaxed);
     let jobs = JOBS.lock();
-    jobs.iter()
+    let mut list: Vec<Saving> = jobs
+        .iter()
         .map(|job| Saving {
             label: vm_snapshot_host::program_label(&job.key).unwrap_or_else(|| job.key.clone()),
             done_mib: core::mem::take(&mut done).min(job.total_mib),
             total_mib: job.total_mib,
         })
-        .collect()
+        .collect();
+    if list.is_empty() && super::create::is_running() {
+        let (done_mib, total_mib) = super::create::progress_mib().unwrap_or((0, 0));
+        list.push(Saving {
+            label: String::from("Saved program memory"),
+            done_mib,
+            total_mib,
+        });
+    }
+    list
 }
 
 /// Returns the expected time until the copy of `key` is on the disk. `None`: no job has this copy.
@@ -140,13 +151,15 @@ pub fn cancel(key: &str) {
 /// Returns true while a copy can still reach the disk. The last eject before a restart waits for it.
 /// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
 pub fn holds_eject(service_runs: bool) -> bool {
-    !JOBS.lock().is_empty() && (service_runs || !STORE_COMES.load(Ordering::Acquire))
+    (!JOBS.lock().is_empty() && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
+        || (service_runs && super::create::is_running())
 }
 
 /// Ends all jobs. These programs start fresh after a restart.
 pub fn abandon() {
     DONE_MIB.store(0, Ordering::Relaxed);
     JOBS.lock().clear();
+    super::create::abandon();
 }
 
 fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {
@@ -241,12 +254,26 @@ struct Output {
 
 impl Output {
     async fn open() -> Result<Self, String> {
-        let limit = now_nanos() + OPEN_LIMIT_NS;
+        let mut limit = now_nanos() + OPEN_LIMIT_NS;
         loop {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
                 return Ok(Self { number: store.number, disk: store.disk });
             }
-            if NEXT_PROBE.load(Ordering::Acquire) == NEVER || now_nanos() >= limit {
+            if super::create::is_running() {
+                limit = now_nanos() + OPEN_LIMIT_NS;
+                checkpoint().await;
+                continue;
+            }
+            if NEXT_PROBE.load(Ordering::Acquire) == NEVER {
+                if super::NO_FILE.load(Ordering::Acquire) && super::create::start() {
+                    limit = now_nanos() + OPEN_LIMIT_NS;
+                    checkpoint().await;
+                    continue;
+                }
+                return Err(super::create::unavailable_reason()
+                    .unwrap_or_else(|| format!("{STORE_FILE_PATH} unavailable")));
+            }
+            if now_nanos() >= limit {
                 return Err(format!("{STORE_FILE_PATH} unavailable"));
             }
             checkpoint().await;

@@ -277,6 +277,7 @@ pub enum InputTarget {
     ChatDraft,
     KiwixQuery,
     FilesSearch,
+    FilesName,
     EditorBody,
     EditorName,
     WebQuery,
@@ -294,6 +295,7 @@ impl InputTarget {
             Self::ChatDraft => "chat_draft",
             Self::KiwixQuery => "kiwix_query",
             Self::FilesSearch => "files_search",
+            Self::FilesName => "files_name",
             Self::EditorBody => "editor_body",
             Self::EditorName => "editor_name",
             Self::WebQuery => "web_query",
@@ -407,8 +409,9 @@ fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
         AppId::Triage => clamp(140.0, 32.0, ws_w * 0.66, ws_h - 68.0),
         AppId::Terminal => clamp(240.0, 74.0, ws_w * 0.56, ws_h - 138.0),
         AppId::Guest if !crate::live_window::catalog().is_empty() => {
-            let w = 1280.0;
-            let h = 720.0 + TITLE_BAR_H + 1.0;
+            // The size of the X11 display in `scripts/linux_app/session.sh`.
+            let w = 1120.0;
+            let h = 700.0 + TITLE_BAR_H + 1.0;
             clamp((ws_w - w) / 2.0, (ws_h - h) / 2.0, w, h)
         }
         AppId::Guest => clamp(100.0, 84.0, 768.0, 483.0),
@@ -1171,7 +1174,7 @@ impl TerminalUiState {
     }
 }
 
-fn sort_dir_entries(entries: &mut [FsDirEntry]) {
+pub fn sort_dir_entries(entries: &mut [FsDirEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)

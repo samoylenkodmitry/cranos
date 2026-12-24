@@ -25,7 +25,8 @@ pub const NEEDS_SERVICE: &str = "This disk was not unmounted. The storage servic
 /// The file must change before CranOS can use it.
 pub const UNSUITABLE: &str = "This file has empty or shared blocks. Create it again with all its blocks.";
 const READ_ONLY: &str = "This disk is read-only now, so CranOS cannot write to the file on it.";
-const TOO_OLD: &str = "STORAGE.CPO is too old for this file. Update it or eject the disks first.";
+/// Running `STORAGE.CPO` does not support protecting claimed files.
+pub const TOO_OLD: &str = "STORAGE.CPO is too old for this file. Update it or eject the disks first.";
 
 const RELEASE: u32 = 0;
 const CLAIM: u32 = 1;
@@ -42,7 +43,50 @@ pub struct FileClaim {
     pub extents: Vec<PhysicalExtent>,
 }
 
+/// Returns true when the active `storage-service` generation supports `file-claim-v1`.
+pub fn service_protects_files() -> bool {
+    PROTECTOR.load(Ordering::Acquire) != 0
+}
+
 impl FileClaim {
+    /// Claims the first `bytes` of a canonical path (`rel_path`, starting with `'/'`) directly
+    /// through an active writable `storage-service` mount of `vol_name`.
+    ///
+    /// Used when the file was created or recovered inside `storage-service` and its ext4 journal
+    /// entry has not yet been checkpointed to raw disk blocks for `ext4::locate`.
+    pub async fn take_from_service(
+        vol_name: &str,
+        rel_path: &str,
+        bytes: u64,
+    ) -> Result<Self, &'static str> {
+        let find = || LEASES.lock().file_map_by_vol(vol_name);
+        let found = find().or_else(|| {
+            storage_bridge::refresh_partitions();
+            find()
+        });
+        let (partition, map) = found.ok_or("the partition of the file is unknown")?;
+        let name = format!("/{}{rel_path}", partition.vol_name);
+        if LEASES.lock().has_file(&name) {
+            return Err("the file is already in use");
+        }
+        let generation = match map {
+            FileMap::Service(generation) => generation,
+            FileMap::Later => return Err(LATER),
+            FileMap::ReadOnly => {
+                return Err(if LEASES.lock().linux_is_asleep { ASLEEP } else { READ_ONLY });
+            }
+            FileMap::Host => return Err(NEEDS_SERVICE),
+        };
+        let mut question = Question::new(generation, &name)?;
+        let extents = question.ask(&partition, bytes).await?;
+        if find().is_none_or(|(_, now)| now != map) {
+            return Err(LATER);
+        }
+        let id = LEASES.lock().claim_file(partition.disk_idx, &name, extents.clone())?;
+        question.claimed = true;
+        Ok(Self { id, disk: partition.disk_idx, extents })
+    }
+
     /// Claims the first `bytes` of a file, like `vol0:/cranos/snapshots.img`.
     pub async fn take(path: &str, bytes: u64) -> Result<Self, &'static str> {
         let (disk, start, real) = ext4::locate(path)?;

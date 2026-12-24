@@ -552,10 +552,18 @@ impl Drop for AfterStep {
     }
 }
 
-/// Gives a file of an earlier session to the guest, when it is still the same normal file.
+/// Gives a file of an earlier session to the guest, when it is still the same normal file. The person can
+/// press Forget before the answer of the volume, so this looks into the list again. Only the desktop
+/// core calls this, because [`prepare_remembered`] sent the request there.
 fn give_back(guest: Binding, grant: DynamicGrant, mark: &[u8], res: Result<VfsMessage, i16>) -> VfsReply {
     let answer = match res {
-        Ok(answer) if answer.status == STATUS_OK && answer.payload == mark => answer,
+        Ok(answer)
+            if answer.status == STATUS_OK
+                && answer.payload == mark
+                && crate::opened_files::find(guest, grant.id).is_some() =>
+        {
+            answer
+        }
         Ok(_) => return VfsReply::error(OP_STAT, STATUS_ENOENT),
         Err(status) => return VfsReply::error(OP_STAT, status),
     };

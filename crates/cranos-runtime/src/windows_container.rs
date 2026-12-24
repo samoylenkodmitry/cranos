@@ -33,7 +33,8 @@ fn put(to: &mut [u8], at: usize, bytes: &[u8]) {
 
 /// Finds the moment to store a started Windows. After the sign-in Windows still reads its disk and starts
 /// services. A copy from this time would repeat the rest of this work in each container. When a person waits
-/// for a program, CranOS stores Windows directly after the sign-in.
+/// for a program, CranOS stores Windows as soon as its clock service works after the sign-in. A copy without
+/// the service would open programs with the time of the copy.
 pub struct Preparation {
     begin_ns: u64,
     ready_ns: Option<u64>,
@@ -60,14 +61,18 @@ impl Preparation {
     /// Some computers always work. Then CranOS stores Windows this long after the sign-in.
     pub const LONGEST_WORK_NS: u64 = 900_000_000_000;
     pub const LONGEST_START_NS: u64 = 1_200_000_000_000;
+    /// Windows can refuse the clock service. Programs still open then.
+    pub const LONGEST_CLOCK_NS: u64 = 120_000_000_000;
 
     pub fn new(now_ns: u64) -> Self {
         Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), quiet_looks: 0 }
     }
 
-    /// `ready`: a program could open now. `wanted`: a program waits for the copy.
-    pub fn look(&mut self, now_ns: u64, ready: bool, wanted: bool, requests: u64, halts: u64) -> Next {
-        if ready && wanted {
+    /// `ready`: a program could open now. `clock`: the clock service works. `wanted`: a program waits for
+    /// the copy.
+    pub fn look(&mut self, now_ns: u64, ready: bool, clock: bool, wanted: bool, requests: u64, halts: u64) -> Next {
+        let clock = clock || self.ready_ns.is_some_and(|since| now_ns - since > Self::LONGEST_CLOCK_NS);
+        if ready && clock && wanted {
             return Next::Store;
         }
         let (then_ns, old_requests, old_halts) = self.last;
@@ -87,7 +92,7 @@ impl Preparation {
             && in_a_second(halts.saturating_sub(old_halts)) > Self::MANY_HALTS;
         self.quiet_looks = if quiet { self.quiet_looks + 1 } else { 0 };
         let worked_ns = now_ns - *self.ready_ns.get_or_insert(now_ns);
-        if self.quiet_looks >= Self::QUIET_LOOKS || worked_ns > Self::LONGEST_WORK_NS {
+        if (clock && self.quiet_looks >= Self::QUIET_LOOKS) || worked_ns > Self::LONGEST_WORK_NS {
             return Next::Store;
         }
         Next::Wait
@@ -308,7 +313,7 @@ mod tests {
         for &(seconds, ready, new_requests, new_halts) in work {
             for _ in 0..2 * seconds {
                 (now, requests, halts) = (now + SECOND / 2, requests + new_requests / 2, halts + new_halts / 2);
-                let next = preparation.look(now, ready, false, requests, halts);
+                let next = preparation.look(now, ready, true, false, requests, halts);
                 if next != Next::Wait {
                     return (next, now / SECOND);
                 }
@@ -331,8 +336,26 @@ mod tests {
     #[test]
     fn a_waiting_program_gets_its_windows_after_the_sign_in() {
         let mut preparation = Preparation::new(0);
-        assert_eq!(preparation.look(60 * SECOND, false, true, 0, 0), Next::Wait);
-        assert_eq!(preparation.look(60 * SECOND + 1, true, true, 9000, 0), Next::Store);
+        assert_eq!(preparation.look(60 * SECOND, false, true, true, 0, 0), Next::Wait);
+        assert_eq!(preparation.look(60 * SECOND + 1, true, true, true, 9000, 0), Next::Store);
+    }
+
+    #[test]
+    fn a_copy_has_the_clock_service_when_windows_starts_it() {
+        for wanted in [true, false] {
+            let mut preparation = Preparation::new(0);
+            for second in 1..=40 {
+                assert_eq!(preparation.look(second * SECOND, true, false, wanted, 0, 64 * second), Next::Wait);
+            }
+            assert_eq!(preparation.look(41 * SECOND, true, true, wanted, 0, 64 * 41), Next::Store);
+            // Windows refuses the service.
+            let mut preparation = Preparation::new(0);
+            let limit = Preparation::LONGEST_CLOCK_NS / SECOND;
+            let stored = (1..).find(|&second| {
+                preparation.look(second * SECOND, true, false, wanted, 0, 64 * second) == Next::Store
+            });
+            assert_eq!(stored, Some(limit + 2));
+        }
     }
 
     #[test]

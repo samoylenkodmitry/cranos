@@ -82,6 +82,8 @@ pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
         }
         _ => base.wanted = Some(container),
     }
+    // The next try gives its own answer.
+    base.problem.clear();
     base.next_look_ns = 0;
     base.next_try_ns = 0;
     Ok(())

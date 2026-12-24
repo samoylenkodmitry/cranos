@@ -130,6 +130,8 @@ static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_STORE_REQ: AtomicBool = AtomicBool::new(false);
+/// How often the guest asked for the time of CranOS since its start, see `win_platform::CLOCK_PAGE`.
+static UEFI_CLOCK_READS: AtomicU64 = AtomicU64::new(0);
 static UEFI_ROLE: SpinMutex<Role> = SpinMutex::new(Role::Desktop);
 static UEFI_ACPI_POWER_BUTTON_READY: AtomicBool = AtomicBool::new(false);
 static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> = SpinMutex::new(None);
@@ -664,6 +666,7 @@ pub fn status_json() -> String {
         "fb_blits_skipped": st.fb_blits_skipped,
         "halted": st.halted,
         "hlt_count": st.hlt_count,
+        "clock_reads": UEFI_CLOCK_READS.load(Ordering::Relaxed),
         "hlt_immediate_wakes": st.hlt_immediate_wakes,
         "yield_count": st.yield_count,
         "yield_wait_us": st.yield_wait_us,
@@ -2402,6 +2405,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
     let mut preparation = Preparation::new(start_ns);
+    UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
         agent_host.start_from_copy(tcp);
     }
@@ -3085,9 +3089,16 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         if cfg.role == Role::Preparation {
             let (reads, writes) = disk.stats();
             let wanted = crate::win_agent_host::is_waited_for();
-            match preparation.look(now_ns, agent_host.is_ready(), wanted, reads + writes, hlt_ctrl.hlt_count()) {
+            // No program is open, so only the clock service reads this page.
+            let clock = UEFI_CLOCK_READS.load(Ordering::Relaxed) != 0;
+            match preparation.look(now_ns, agent_host.is_ready(), clock, wanted, reads + writes, hlt_ctrl.hlt_count()) {
                 Next::Wait => {}
-                Next::Store => UEFI_STORE_REQ.store(true, Ordering::Release),
+                Next::Store => {
+                    if !clock && !UEFI_STORE_REQ.load(Ordering::Acquire) {
+                        kprintln!("[windows-base] Windows did not start the clock service");
+                    }
+                    UEFI_STORE_REQ.store(true, Ordering::Release);
+                }
                 Next::GiveUp => {
                     shutdown_reason = String::from("the sign-in of Windows did not end");
                     break;
@@ -3551,6 +3562,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 let (eax, ebx, ecx, edx) = if let Some(hv) = exec.hyperv.cpuid(leaf) {
                     hv
                 } else if leaf == CLOCK_PAGE {
+                    UEFI_CLOCK_READS.fetch_add(1, Ordering::Relaxed);
                     clock_page(crate::local_time::guest_ns())
                 } else {
                     let res = __cpuid_count(leaf, sub);

@@ -191,7 +191,7 @@ def main() -> None:
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
             f"cranos_root/cranos/{case}.img": image for case, image in images.items()})
         build_image(str(args.efi), str(tmp / "esp.img"), None)
-        probe(tmp, tmp / "esp.img", model_disk=data, exercise=lambda port: exercise(Cranos(port)))
+        probe(tmp, tmp / "esp.img", model_disk=data, memory_mib=10240, exercise=lambda port: exercise(Cranos(port)))
         for case, image in images.items():
             after = tmp / "after.img"
             tool("debugfs", "-R", f"dump /cranos/{case}.img {after}", f"{data}?offset={1 << 20}")

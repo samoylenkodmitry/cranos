@@ -240,6 +240,28 @@ pub fn active_backing_mode() -> Option<ActiveWindowsBacking> {
     UEFI_ACTIVE_BACKING.lock().clone()
 }
 
+/// What a UEFI guest can reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestNetwork {
+    /// The network of the computer and the agent endpoint.
+    Full,
+    /// Only the agent endpoint of CranOS. No packet of the guest leaves the computer.
+    AgentOnly,
+    /// The guest has no network card.
+    NoCard,
+}
+
+impl GuestNetwork {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "full" => Some(Self::Full),
+            "agent" => Some(Self::AgentOnly),
+            "none" => Some(Self::NoCard),
+            _ => None,
+        }
+    }
+}
+
 /// Launch parameters for a bare-metal AMD SVM UEFI / Windows 11 guest VM.
 #[derive(Clone, Debug)]
 pub struct UefiVmLaunchConfig {
@@ -253,6 +275,7 @@ pub struct UefiVmLaunchConfig {
     /// e1000 local link UP offline. Desktop-only VMs leave this `false` to preserve `#327`
     /// host-link-loss semantics unchanged.
     pub agent_mode: bool,
+    pub network: GuestNetwork,
     /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
     /// checked by `check_running_windows_reuse`.
     pub backing_override: Option<ActiveWindowsBacking>,
@@ -2279,6 +2302,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let open_window = cfg.open_window;
     let title = cfg.title.as_deref();
     let agent_mode = cfg.agent_mode;
+    if agent_mode && cfg.network == GuestNetwork::NoCard {
+        return Err(String::from("the agent of CranOS needs the network card of the guest"));
+    }
 
     let _caps = require_svm_caps()?;
     if UEFI_RUNNING
@@ -2335,7 +2361,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let need = ram_bytes + firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
     crate::vm_snapshot_host::make_room("", need).await;
     crate::vm_snapshot_host::has_room(need)?;
-    let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, agent_mode) {
+    let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, &cfg) {
         Ok(copy) => (copy, String::new()),
         Err(why) => {
             kprintln!("[uefi] starts the firmware, the stored guest does not fit: {why}");
@@ -2397,8 +2423,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode);
-    let mut net_lease =
-        crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok();
+    let may_leave = cfg.network == GuestNetwork::Full;
+    let mut net_lease = may_leave
+        .then(|| crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok())
+        .flatten();
     let mut net_recovery = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
     net_recovery.note_initial(start_ns, net_lease.is_some());
     let mut rx_ip_scratch = [0u8; GUEST_NET_MTU];
@@ -2883,6 +2911,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             uart: Uart16550::default(),
             fw_cfg: fw_cfg_init,
         });
+        if cfg.network == GuestNetwork::NoCard {
+            exec.pci.remove_network_card();
+        }
         // One reading of the clocks for all devices and for the processor.
         let boot_start_tsc = unsafe { _rdtsc() };
         if let Some(copy) = &copy {
@@ -3185,7 +3216,8 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
 
         // Bounded recovery of the session network lease after a cable change, airgap exit,
         // or late host network startup: re-acquires the same binding and raises `ICR_LSC`.
-        if net_lease.is_none()
+        if may_leave
+            && net_lease.is_none()
             && net_recovery.should_retry(now_ns, false)
             && crate::net::guest::can_open(true, None)
             && let Ok(lease) =

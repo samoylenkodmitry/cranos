@@ -3859,6 +3859,19 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
                         .unwrap_or(false);
+                    let network = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("network")?.as_str())
+                        .map_or(Some(svm_uefi::GuestNetwork::Full), svm_uefi::GuestNetwork::parse);
+                    let Some(network) = network else {
+                        net::finish_http_response(
+                            conn_idx,
+                            "400 Bad Request",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"network is full, agent or none\"}\n",
+                        );
+                        continue;
+                    };
                     let cfg = svm_uefi::UefiVmLaunchConfig {
                         firmware_path: firmware,
                         disk_spec: disk,
@@ -3867,6 +3880,7 @@ fn kernel_main(
                         open_window,
                         title,
                         agent_mode,
+                        network,
                         backing_override: None,
                         container_label: None,
                     };

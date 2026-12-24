@@ -35,6 +35,7 @@ pub(super) struct StoredGuest {
     ram: Vec<(usize, u64)>,
     picture: Vec<(usize, u64)>,
     disk: Arc<FrozenCowLayer>,
+    network_card: bool,
     starts: AtomicU64,
 }
 
@@ -95,13 +96,17 @@ pub(super) fn find(
     firmware: &[u8],
     disk: &UefiDiskSet,
     ram_bytes: usize,
-    agent: bool,
+    wish: &UefiVmLaunchConfig,
 ) -> Result<Option<Arc<StoredGuest>>, String> {
     let Some(copy) = STORED.lock().clone() else {
         return Ok(None);
     };
-    if agent {
+    if wish.agent_mode {
         return Err(String::from("the copy has no connection to the agent of CranOS"));
+    }
+    // The system in the memory has drivers for its cards. A card cannot appear or go.
+    if copy.network_card != (wish.network != GuestNetwork::NoCard) {
+        return Err(String::from("only one of them has a network card"));
     }
     let wanted = source_of(firmware, disk, ram_bytes)?;
     match copy.manifest.source.validate_for_restore(&wanted, false) {
@@ -218,6 +223,7 @@ pub(super) fn keep(
         ram,
         picture,
         disk: Arc::new(disk.take_changes()),
+        network_card: exec.pci.has_network_card(),
         starts: AtomicU64::new(0),
     });
     kprintln!("[uefi] stored the halted guest: {}", copy.describe());

@@ -81,7 +81,7 @@ exec /mnt/cranos_snap_wait.bin "$@"
 """
 
 
-def build_client(build):
+def build_client(build, source=HERE / "guest_windows" / "twins.c", libraries=("-lxkbcommon",)):
     protocols = {
         "xdg-shell": "stable/xdg-shell/xdg-shell.xml",
         "xdg-decoration-unstable-v1":
@@ -95,10 +95,9 @@ def build_client(build):
         subprocess.run(["wayland-scanner", "client-header", xml, header], check=True)
         subprocess.run(["wayland-scanner", "private-code", xml, code], check=True)
         sources.append(code)
-    client = build / "twins"
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
-                    HERE / "guest_windows" / "twins.c", *sources, "-o", client,
-                    "-lwayland-client", "-lxkbcommon"], check=True)
+    client = build / source.stem
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}", source, *sources, "-o", client,
+                    "-lwayland-client", *libraries], check=True)
     return client
 
 

@@ -442,6 +442,11 @@ pub fn encode_run_exited(run_id: u64, exit_code: i32) -> Vec<u8> {
     wrap_frame(MSG_RUN_EXITED, &payload)
 }
 
+/// Tells the clock of this Windows in milliseconds since 1970.
+pub fn encode_clock(millis: u64) -> Vec<u8> {
+    wrap_frame(MSG_HEARTBEAT, &millis.to_le_bytes())
+}
+
 pub fn encode_heartbeat_ack(millis: u64) -> Vec<u8> {
     wrap_frame(MSG_HEARTBEAT_ACK, &millis.to_le_bytes())
 }
@@ -939,6 +944,8 @@ pub struct AgentCliOptions {
     pub addr: String,
     pub include_unmanaged: bool,
     pub attach_console: bool,
+    /// Windows starts this process as a service, see `clock`.
+    pub service: bool,
     pub log_path: Option<String>,
     pub mod_release_dwell_ms: u64,
 }
@@ -949,13 +956,14 @@ impl Default for AgentCliOptions {
             addr: String::from(DEFAULT_AGENT_ADDR),
             include_unmanaged: false,
             attach_console: false,
+            service: false,
             log_path: None,
             mod_release_dwell_ms: DEFAULT_MOD_RELEASE_DWELL_MS,
         }
     }
 }
 
-/// Parses `cranos-win-agent.exe` CLI flags (`--addr`, `--include-unmanaged`, `--console`, `--log`,
+/// Parses `cranos-win-agent.exe` CLI flags (`--addr`, `--include-unmanaged`, `--console`, `--service`, `--log`,
 /// `--mod-release-dwell-ms`).
 pub fn parse_cli_args<I, S>(args: I) -> AgentCliOptions
 where
@@ -982,6 +990,8 @@ where
             opts.include_unmanaged = true;
         } else if arg == "--console" {
             opts.attach_console = true;
+        } else if arg == "--service" {
+            opts.service = true;
         } else if arg == "--log" {
             if let Some(v) = iter.next() {
                 let s = v.as_ref().trim();

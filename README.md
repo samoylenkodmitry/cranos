@@ -12,7 +12,7 @@ The design borrows the idea of Android's Zygote. CranOS should keep one booted L
 
 The design allows an installed Windows system to supply storage and serve as a prewarmed Windows container. CranOS must never mount the user's installed Arch Linux system as the runtime or enter it with `chroot`. The partition can still store CranOS files in its `cranos` folder. A disk supplies files. A container runs the app.
 
-The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). CranOS prepares one Linux snapshot on NVMe for managed apps. The snapshot contains no app disk. A newly installed app can use it on its first launch. The host can release the cached pages under memory pressure. A fast fork still leaves work before the first window appears. CranOS does this work in quiet moments before the click. It starts each program without a window, waits for its first picture and keeps its memory on NVMe. Windows 11 still boots cold today.
+The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). CranOS prepares one Linux snapshot on NVMe for managed apps. The snapshot contains no app disk. A newly installed app can use it on its first launch. The host can release the cached pages under memory pressure. A fast fork still leaves work before the first window appears. CranOS does this work in quiet moments before the click. It starts each program without a window, waits for its first picture and keeps its memory on NVMe. CranOS prepares Windows 11 in the background after each power-on. Its copy is not on the disk yet.
 
 ```mermaid
 flowchart TB
@@ -134,6 +134,8 @@ The local EFI and user app builds default to `nightly`. CI pins both builds to t
 On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon and Vulkan. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.
 
 The EFI also holds the [Linux kernel of the guests](docs/guest-kernel.md). The build makes it on x86-64 Linux. On another system set `CRANOS_GUEST_KERNEL` to the `bzImage` from the CI artifact `guest-kernel`.
+
+The EFI also holds the agent that shows the windows of a Windows guest. The build compiles it when MinGW-w64 (`x86_64-w64-mingw32-gcc`) and the Rust target `x86_64-pc-windows-gnu` are present. Without them the EFI has no agent. `CRANOS_WINDOWS_AGENT` can name `cranos-win-agent.exe` from the same CI artifact.
 
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)

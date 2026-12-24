@@ -18,6 +18,8 @@
  *    (`SIGUSR2`) to immediately present its cached frame and re-init Venus, resumes
  *    all stopped session processes (`SIGCONT`), and forwards any fresh `open_file`/
  *    `open_url` cookie target into the running app.
+ *    A program can hold the graphics card in another process. Then the guest asks CranOS to keep the
+ *    card and only stops all processes. Nothing leaves the card. See `save_with_card`.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -50,9 +52,17 @@
 /* With this reason the call says that the guest cannot save. */
 #define SNAP_CANNOT_GRAPHICS         1ULL
 #define SNAP_GOES_ON                 3ULL
+/* With this reason the call asks whether CranOS keeps the card of this guest for its next start. */
+#define SNAP_ASKS_FOR_CARD           2ULL
+#define SNAP_KEEPS_CARD              4ULL
+/* The answer to HC_SNAPSHOT_READY while the card still works for this guest. */
+#define SNAP_CARD_BUSY               2ULL
+/* A program can wait for a picture that never comes. */
+#define CARD_WAIT_MS                 3000
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
 #define SNAP_FLAG_BASE_TEMPLATE      (1ULL << 2)
+#define SNAP_FLAG_CARD               (1ULL << 3)
 
 #define SNAPSHOT_COOKIE_VERSION 2U
 #define SNAPSHOT_COOKIE_SHORT_LEN 64U
@@ -531,7 +541,8 @@ static int is_card_file(const char *target) {
     return strncmp(target, "/dev/dri/", 9) == 0 || strncmp(target, "/dmabuf:", 8) == 0;
 }
 
-static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, uint64_t *name) {
+static int find_open_drm_or_dmabuf_fd(const pid_t *skip, size_t skip_cnt, char *out, size_t out_sz,
+                                      uint64_t *name) {
     if (out && out_sz > 0) out[0] = '\0';
     *name = 0;
     DIR *pdir = opendir("/proc");
@@ -540,7 +551,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, 
     while ((pde = readdir(pdir)) != NULL) {
         if (!isdigit((unsigned char)pde->d_name[0])) continue;
         long v = strtol(pde->d_name, NULL, 10);
-        if (v <= 1 || (pid_t)v == self_pid) continue;
+        if (v <= 1 || pid_list_contains(skip, skip_cnt, (pid_t)v)) continue;
         char fddir_path[64];
         snprintf(fddir_path, sizeof(fddir_path), "/proc/%ld/fd", v);
         DIR *fdir = opendir(fddir_path);
@@ -584,6 +595,71 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, 
     return 0;
 }
 
+static void signal_all(const pid_t *pids, size_t count, int number) {
+    for (size_t i = 0; i < count; i++) (void)kill(pids[i], number);
+}
+
+/* Reports that a process is in the way. A program can have unsaved work, so the desktop asks it to close.
+ * An older CranOS does not know this report and waits for the end. Returns 1 when the programs end. */
+static int cannot_save(int exit_after, uint64_t holder, const pid_t *stopped, size_t stopped_cnt) {
+    uint64_t answer = vmcall2(HC_SNAPSHOT_POLL, SNAP_CANNOT_GRAPHICS, holder);
+    if (!exit_after || answer == SNAP_GOES_ON) return 0;
+    for (size_t i = 0; i < stopped_cnt; i++) {
+        (void)kill(stopped[i], SIGTERM);
+        (void)kill(stopped[i], SIGCONT);
+    }
+    return 1;
+}
+
+static uint64_t ask_for_copy(struct cranos_snap_cookie *cookie, uint64_t flags) {
+    memset(cookie, 0, 4096);
+    memcpy(cookie->magic, "CRNSCKY1", 8);
+    cookie->version = SNAPSHOT_COOKIE_VERSION;
+    return vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
+}
+
+static void apply_wake_cookie(const struct cranos_snap_cookie *cookie) {
+    const char *home_env = getenv("CRANOS_HOME");
+    apply_clone_cookie(cookie, home_env && strcmp(home_env, "1") == 0, 0);
+}
+
+/* CranOS keeps the card with all its pictures and gives it back at the wake. The memory of the guest and the
+ * card fit together only when nothing is on its way between them, so all processes stop first. */
+static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint64_t holder,
+                           const pid_t *stopped, size_t stopped_cnt, const pid_t *gpu, size_t gpu_cnt) {
+    int has_display = pid_alive(wl_pid);
+    signal_all(gpu, gpu_cnt, SIGSTOP);
+    signal_all(&wl_pid, (size_t)has_display, SIGSTOP);
+    sync();
+    int64_t end = mono_ms() + CARD_WAIT_MS;
+    uint64_t ret;
+    while ((ret = ask_for_copy(cookie, SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE |
+                                           SNAP_FLAG_CARD)) == SNAP_CARD_BUSY &&
+           mono_ms() < end) {
+        usleep(2000);
+    }
+    int64_t t_wake = mono_ms();
+    signal_all(&wl_pid, (size_t)has_display, SIGCONT);
+    signal_all(gpu, gpu_cnt, SIGCONT);
+    if (ret == SNAP_CARD_BUSY) {
+        log_serial_line("[snap-abort] card_busy=1 the card has work that does not end\n");
+        if (cannot_save(1, holder, stopped, stopped_cnt)) return;
+    } else {
+        /* The display server shows its last picture at once. */
+        signal_all(&wl_pid, (size_t)has_display, SIGHUP);
+        if (ret == 1ULL) apply_wake_cookie(cookie);
+    }
+    signal_all(stopped, stopped_cnt, SIGCONT);
+    if (ret != 1ULL) return;
+    pid_t x11_pid = read_pid_file("/tmp/cranos-x11.pid");
+    signal_all(&x11_pid, (size_t)pid_alive(x11_pid), SIGHUP);
+    char trace[96];
+    snprintf(trace, sizeof(trace), "[snap-wake] ret=1 card=kept total_ms=%lld\n",
+             (long long)(mono_ms() - t_wake));
+    log_serial_line(trace);
+    dispatch_restored_open_target(cookie);
+}
+
 static void run_live_snapshot_cycle(
     pid_t child_root,
     struct cranos_snap_cookie *cookie,
@@ -608,6 +684,20 @@ static void run_live_snapshot_cycle(
         if (pass == 0) usleep(1000);
     }
 
+    /* A process that holds the card itself cannot give it back. CranOS can keep the card for it. */
+    char busy_detail[256];
+    uint64_t holder = 0;
+    pid_t gives_back[MAX_SESSION_PIDS + 2];
+    memcpy(gives_back, gpu, gpu_cnt * sizeof(*gpu));
+    gives_back[gpu_cnt] = self_pid;
+    gives_back[gpu_cnt + 1] = wl_pid;
+    if (exit_after &&
+        find_open_drm_or_dmabuf_fd(gives_back, gpu_cnt + 2, busy_detail, sizeof(busy_detail), &holder) &&
+        vmcall2(HC_SNAPSHOT_POLL, SNAP_ASKS_FOR_CARD, holder) == SNAP_KEEPS_CARD) {
+        save_with_card(cookie, wl_pid, holder, stopped, stopped_cnt, gpu, gpu_cnt);
+        return;
+    }
+
     /* 2. Terminate only Chrome's GPU child process so /dev/dri/renderD128 has zero client fds. */
     for (size_t i = 0; i < gpu_cnt; i++) {
         (void)kill(gpu[i], SIGKILL);
@@ -628,12 +718,11 @@ static void run_live_snapshot_cycle(
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
     int drm_unbound_clean = 1;
-    uint64_t holder = 0;
+    holder = 0;
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
-        char busy_detail[256];
         int fd_busy = 0;
         for (int tries = 0; tries < 20; tries++) {
-            fd_busy = find_open_drm_or_dmabuf_fd(self_pid, busy_detail, sizeof(busy_detail), &holder);
+            fd_busy = find_open_drm_or_dmabuf_fd(&self_pid, 1, busy_detail, sizeof(busy_detail), &holder);
             if (!fd_busy) break;
             usleep(5000);
         }
@@ -655,16 +744,7 @@ static void run_live_snapshot_cycle(
     }
 
     if (!drm_unbound_clean) {
-        /* A program can have unsaved work, so the desktop asks it to close. An older CranOS does not know
-         * this report and waits for the end. */
-        uint64_t answer = vmcall2(HC_SNAPSHOT_POLL, SNAP_CANNOT_GRAPHICS, holder);
-        if (exit_after && answer != SNAP_GOES_ON) {
-            for (size_t i = 0; i < stopped_cnt; i++) {
-                (void)kill(stopped[i], SIGTERM);
-                (void)kill(stopped[i], SIGCONT);
-            }
-            return;
-        }
+        if (cannot_save(exit_after, holder, stopped, stopped_cnt)) return;
         if (vgpu_dev[0] != '\0') {
             (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
             wait_dri_render_state(1, 600);
@@ -683,11 +763,8 @@ static void run_live_snapshot_cycle(
     sync();
 
     /* 6. Refresh cookie header and trigger atomic multi-vCPU capture in the AMD SVM host. */
-    memset(cookie, 0, 4096);
-    memcpy(cookie->magic, "CRNSCKY1", 8);
-    cookie->version = SNAPSHOT_COOKIE_VERSION;
     uint64_t flags = SNAP_FLAG_LIVE_SESSION | (exit_after ? SNAP_FLAG_EXIT_AFTER_CAPTURE : 0ULL);
-    uint64_t ret = vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
+    uint64_t ret = ask_for_copy(cookie, flags);
 
     /* 7. Wake path: ret == 0 (in-place checkpoint continue) or ret == 1 (restored clone!). */
     int64_t t_wake0 = mono_ms();
@@ -696,11 +773,7 @@ static void run_live_snapshot_cycle(
     if (pid_alive(wl_pid)) {
         (void)kill(wl_pid, SIGHUP);
     }
-    if (ret == 1ULL) {
-        const char *home_env = getenv("CRANOS_HOME");
-        int preserve_machine_id = (home_env && strcmp(home_env, "1") == 0);
-        apply_clone_cookie(cookie, preserve_machine_id, 0);
-    }
+    if (ret == 1ULL) apply_wake_cookie(cookie);
 
     /* 8. Rebind virtio_gpu against the fresh host Venus grant and restore node permissions. */
     int bind_rc = 0;

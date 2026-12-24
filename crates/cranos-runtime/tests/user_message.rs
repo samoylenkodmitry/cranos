@@ -257,6 +257,10 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
     assert_clean_toast(&no_disk);
     assert!(no_disk.contains("no Windows drive or image"), "{no_disk:?}");
 
+    let asleep = windows_vm_failure("Windows was not shut down completely. Windows sleeps on this disk.");
+    assert_clean_toast(&asleep);
+    assert!(asleep.contains("Start it without CranOS and shut it down."), "{asleep:?}");
+
     let bad_fw = windows_vm_failure(
         "invalid OVMF firmware size 1234 B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
     );
@@ -472,4 +476,18 @@ fn a_click_that_starts_nothing_names_the_program_and_the_reason() {
     let long = did_not_start(&"x".repeat(300), &"y ".repeat(300));
     assert_clean_toast(&long);
     assert!(did_not_start("", "It ended.").starts_with("The program did not start"));
+}
+
+#[test]
+fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
+    for (reason, words) in [
+        ("the sign-in of Windows did not end", "waits for its sign-in"),
+        ("Windows ended before it was ready: TRIPLE FAULT", "ended during its start"),
+        ("other programs use the memory", "other programs use the memory"),
+    ] {
+        let text = app_launch_failure(&"Long name of a program ".repeat(3), reason);
+        assert_clean_toast(&text);
+        assert!(text.contains(words), "{text:?}");
+        assert!(text.ends_with('.'), "the text is too long: {text:?}");
+    }
 }

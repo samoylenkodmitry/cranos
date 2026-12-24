@@ -273,6 +273,7 @@ fn cli_args_and_bounded_log_behave_deterministically() {
             addr: String::from(DEFAULT_AGENT_ADDR),
             include_unmanaged: false,
             attach_console: false,
+            service: false,
             log_path: None,
             mod_release_dwell_ms: 0,
         }
@@ -283,12 +284,14 @@ fn cli_args_and_bounded_log_behave_deterministically() {
         "10.77.0.1:48000",
         "--include-unmanaged",
         "--console",
+        "--service",
         "--log=C:\\Temp\\agent.log",
         "--mod-release-dwell-ms=50",
     ]);
     assert_eq!(parsed.addr, "10.77.0.1:48000");
     assert!(parsed.include_unmanaged);
     assert!(parsed.attach_console);
+    assert!(parsed.service);
     assert_eq!(parsed.log_path.as_deref(), Some("C:\\Temp\\agent.log"));
     assert_eq!(parsed.mod_release_dwell_ms, 50);
 

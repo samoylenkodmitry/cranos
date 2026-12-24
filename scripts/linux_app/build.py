@@ -81,6 +81,7 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
         ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
         ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
+        ("fractional-scale-v1", "/usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml"),
         ("xdg-decoration-unstable-v1", "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"),
     ):
         subprocess.run(["wayland-scanner", "server-header", xml,
@@ -94,6 +95,7 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         wl_dir / "xdg-shell-protocol.c",
         wl_dir / "linux-dmabuf-v1-protocol.c",
         wl_dir / "viewporter-protocol.c",
+        wl_dir / "fractional-scale-v1-protocol.c",
         wl_dir / "xdg-decoration-unstable-v1-protocol.c",
         "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
     ], check=True)

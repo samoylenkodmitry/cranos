@@ -34,6 +34,14 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} cannot start: {stripped}. Close another program.")
     } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
+    } else if lower.contains("windows was not shut down") {
+        format!("{name} cannot start: Windows was not shut down. Start it without CranOS and shut it down.")
+    } else if lower.contains("sign-in of windows did not end") {
+        format!("{name} cannot start: Windows waits for its sign-in. CranOS can use only a Windows that signs in by itself.")
+    } else if lower.contains("windows ended before it was ready") {
+        format!("{name} cannot start: Windows ended during its start. CranOS tries it again after the next click.")
+    } else if lower.contains("other programs use the memory") {
+        format!("{name} cannot start: other programs use the memory. Close another program.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
@@ -153,6 +161,9 @@ pub fn app_ended(app_label: &str) -> String {
 pub fn home_closed(app_label: &str) -> String {
     format!("{} cannot open its saved files", sanitize_short(app_label, MAX_LABEL_CHARS, "The program"))
 }
+
+/// A container of Windows ended in the middle of the work of its programs.
+pub const WINDOWS_ENDED: &str = "Windows ended because of an error. Its programs are closed without their last changes.";
 
 /// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
 pub fn windows_vm_failure(raw_reason: &str) -> String {
@@ -409,6 +420,7 @@ fn is_windows_already_running(lower: &str) -> bool {
 fn is_missing_windows_disk(lower: &str) -> bool {
     lower.contains("no nvme disks")
         || lower.contains("windows image found")
+        || lower.contains("has no windows")
         || lower.contains("disk:auto")
 }
 

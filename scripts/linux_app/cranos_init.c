@@ -899,6 +899,10 @@ static int status_to_code(int st) {
     return 1;
 }
 
+/* The graphics card can be busy with other programs, so a start takes its time. A server that ends does not
+ * use this time. */
+#define DISPLAY_WAIT_MS 20000
+
 static int wait_for_display_inproc(pid_t server_pid, const char *sock_path, int timeout_ms, int *server_status) {
     int64_t deadline = init_mono_ms() + timeout_ms;
     for (;;) {
@@ -1112,7 +1116,7 @@ static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct se
         _exit(127);
     }
     st->xwl_pid = xp;
-    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, 2500, NULL);
+    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, DISPLAY_WAIT_MS, NULL);
 }
 
 static void add_client(struct session_supervisor *st, pid_t pid, const char *name) {
@@ -1465,7 +1469,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     }
 
     int server_st = 0;
-    if (wait_for_display_inproc(server, cfg->x11_sock_path, 2500, &server_st) != 0) {
+    if (wait_for_display_inproc(server, cfg->x11_sock_path, DISPLAY_WAIT_MS, &server_st) != 0) {
         terminate_and_reap_child(server, 200);
         return 10;
     }
@@ -1583,7 +1587,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     char wl_sock[384];
     snprintf(wl_sock, sizeof(wl_sock), "%s/wayland-0", xdg_run);
     int wl_st = 0;
-    if (wait_for_display_inproc(wl_pid, wl_sock, 2500, &wl_st) != 0) {
+    if (wait_for_display_inproc(wl_pid, wl_sock, DISPLAY_WAIT_MS, &wl_st) != 0) {
         terminate_and_reap_child(wl_pid, 200);
         return 12;
     }

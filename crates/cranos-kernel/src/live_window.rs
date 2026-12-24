@@ -24,7 +24,7 @@ use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
+    CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
     POINTER_LEAVE,
     Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
     STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
@@ -98,7 +98,7 @@ pub fn v2_window_state(host_id: HostWindowId) -> Option<cranpose::WindowState> {
 pub const ACTIVE_STRIP_H: f32 = 28.0;
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
-use cranpose_ui::ImageBitmap;
+use cranpose_ui::{ImageBitmap, ImageSampling};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
@@ -653,6 +653,8 @@ struct Window {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    /// See [`Lease::fixed_mode_group`].
+    hides_screen: bool,
     fixed_fit: FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
@@ -669,6 +671,8 @@ struct Window {
     v2_keys: GuestKeyboard,
     /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
+    /// The display program has shown a window since its last poll. More windows can follow.
+    adds_windows: bool,
     asks: Asks,
     /// See [`SURFACE_META_RESTORES`].
     restores: bool,
@@ -834,6 +838,10 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
     synced_layout_rev: 1,
 });
 
+pub fn has_v2_windows(binding: Binding) -> bool {
+    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.binding == binding)
+}
+
 /// Returns the non-zero `launch_id`s of currently mapped v2 windows belonging strictly to `binding`.
 pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
     let st = V2_HOST_WINDOWS.lock();
@@ -944,6 +952,7 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
     let res = w.v2.handle_meta(meta, || {
         HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
     });
+    w.adds_windows |= matches!(res, MetaResultV2::Mapped { .. });
     if matches!(res, MetaResultV2::Mapped { .. })
         && w.shown_launches.len() < MAX_SHOWN_LAUNCHES
         && !w.shown_launches.contains(&meta.launch_id)
@@ -1029,6 +1038,7 @@ pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     let mut slot = windows();
     let w = slot.find(id)?;
     w.alive_ns = cpu::now_nanos();
+    w.adds_windows = false;
     w.asks = Asks::EachWindow;
     if w.ending && !w.v2.has_pending_events() {
         return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
@@ -2441,7 +2451,7 @@ fn sync_v2_windows(
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
     let mut focus_cleared = false;
-    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, u32, bool, bool)> = Vec::new();
+    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, CroppedFrame, u32, bool, bool)> = Vec::new();
     let focused_before;
 
     {
@@ -2667,15 +2677,15 @@ fn sync_v2_windows(
         changed = true;
     }
 
-    for (hid, seq, gw, gh, pixels, bar, can_fb, chosen) in frames_to_build {
+    for (hid, seq, gw, gh, picture, bar, can_fb, chosen) in frames_to_build {
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
                 ws,
                 bar,
-                gw,
-                gh,
-                &pixels,
+                picture.width,
+                picture.height,
+                &picture.pixels,
                 hw_fb,
                 show_cursor,
             )
@@ -2686,7 +2696,7 @@ fn sync_v2_windows(
             }
             continue;
         }
-        if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
+        if let Ok(img) = ImageBitmap::from_rgba8(picture.width, picture.height, picture.pixels) {
             let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
             let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };
@@ -2895,6 +2905,23 @@ fn V2GuestWindowFrame(
     WindowSurface(display_title, win_state, setup, body);
 }
 
+/// The place of a guest picture in a window of `size` points. A picture with the pixels of the screen
+/// lies on them. A program that knows no scale gives a smaller picture, which the desktop enlarges.
+fn picture_place(size: Size, pixels: (u32, u32)) -> (Rect, ImageSampling) {
+    let scale = crate::fb::scale_120() as f32 / 120.0;
+    let fits = |points: f32, pixels: u32| libm::fabsf(points * scale - pixels as f32) < 1.0;
+    if fits(size.width, pixels.0) && fits(size.height, pixels.1) {
+        let size = Size::new(pixels.0 as f32 / scale, pixels.1 as f32 / scale);
+        return (Rect::from_size(size), ImageSampling::Nearest);
+    }
+    (Rect::from_size(size), ImageSampling::Linear)
+}
+
+/// The pictures of a program get more memory on a screen with more pixels.
+fn picture_budget(scale_120: u64) -> usize {
+    DEFAULT_SESSION_BYTE_BUDGET * (scale_120 * scale_120) as usize / (120 * 120)
+}
+
 /// Last frame of a guest window. The pointer input over it goes to the guest.
 #[allow(non_snake_case)]
 #[composable(no_skip)]
@@ -2905,7 +2932,8 @@ fn GuestPicture(hid: HostWindowId, bitmap: Option<ImageBitmap>) {
             .fill_max_size()
             .draw_behind(move |scope| {
                 if let Some(ref img) = bitmap {
-                    scope.draw_image(img.clone());
+                    let (rect, sampling) = picture_place(scope.size(), (img.width(), img.height()));
+                    scope.draw_image_at_sampled(rect, img.clone(), 1.0, None, sampling);
                 }
             })
             .pointer_input(hid.0, move |scope| async move {
@@ -3046,6 +3074,8 @@ pub struct Running {
     /// See [`ask_to_close`].
     pub asks_windows: bool,
     pub open: bool,
+    /// More windows can follow at once. A program from its kept memory shows all its windows again.
+    pub adds_windows: bool,
     /// See [`cranos_runtime::session_end::Program::ignores_end`].
     pub ignores_end: bool,
     pub alive_ns: u64,
@@ -3076,6 +3106,7 @@ pub fn running() -> Vec<Running> {
             app: w.is_app_window(),
             asks_windows: w.asks != Asks::Nothing,
             open: w.is_open(),
+            adds_windows: w.adds_windows,
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.pictures_drawn(),
@@ -3160,7 +3191,8 @@ impl Window {
 
     /// The guest has no open windows of its own, or a person asked for its whole desktop.
     fn uses_common_window(&self, recovery: Option<Binding>) -> bool {
-        !self.v2.windows().iter().any(|window| window.is_open()) || recovery == Some(self.channel.id)
+        let without_window = !self.hides_screen && !self.v2.windows().iter().any(|window| window.is_open());
+        without_window || recovery == Some(self.channel.id)
     }
 
     /// Remembers a click or a key of the person. `window` is the host window that got it.
@@ -3478,6 +3510,7 @@ struct OpenSpec {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    hides_screen: bool,
     /// No person asked for it.
     hidden: bool,
 }
@@ -3494,6 +3527,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3513,6 +3547,7 @@ impl Lease {
             profile_id,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3527,13 +3562,15 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
 
     /// Opens a shared guest window for a fixed-mode scanout guest (such as UEFI Bochs VBE)
     /// that cannot resize to match the host viewport and auto-fits `AppId::Guest` 1:1 instead.
-    pub fn fixed_mode_group(instance: u64, title: String) -> Result<Self, &'static str> {
+    /// With `hides_screen` a person sees only the windows of its programs, and the screen for a repair.
+    pub fn fixed_mode_group(instance: u64, title: String, hides_screen: bool) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
@@ -3543,6 +3580,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: true,
+            hides_screen,
             hidden: false,
         })
     }
@@ -3563,6 +3601,7 @@ impl Lease {
             profile_id: Some(profile_id),
             profile_program: Some(program),
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3579,6 +3618,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: true,
         })
     }
@@ -3593,6 +3633,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hides_screen,
             hidden,
         } = spec;
         let mut slots = windows();
@@ -3680,6 +3721,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hides_screen,
             fixed_fit,
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
@@ -3687,12 +3729,13 @@ impl Lease {
             links_supported: false,
             notices_supported: false,
             person_input: None,
-            v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
+            v2: WindowSurfaceTableV2::new(picture_budget(crate::fb::scale_120())),
             shown_launches: Vec::new(),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
             alive_ns: cpu::now_nanos(),
+            adds_windows: false,
             asks: Asks::Nothing,
             restores: false,
             ending: false,
@@ -4654,6 +4697,8 @@ pub fn status_json() -> String {
                     "y": w.rect.y,
                     "w": w.rect.w,
                     "h": w.rect.h,
+                    "picture_w": w.bitmap.as_ref().map_or(0, |picture| picture.width()),
+                    "picture_h": w.bitmap.as_ref().map_or(0, |picture| picture.height()),
                     "commit_seq": w.bitmap_seq,
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,

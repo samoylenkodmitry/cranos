@@ -59,6 +59,7 @@ mod gpu_hal;
 mod gpu_status;
 mod hda;
 mod home_mark;
+mod kept_cards;
 mod hw_watchdog;
 mod hwids;
 mod idt;
@@ -1083,14 +1084,14 @@ fn ensure_gpu_compute_for_llm(
                 }
             }
             Err(reason) => {
+                let why = kept_cards::text().map_or_else(cranos_runtime::user_message::gpu_busy_notice, |kept| {
+                    format!("The model runs on the processor. {kept}")
+                });
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = false;
                 s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
                 kprintln!("[llm] keeping the graphics service: {}", reason);
-                s.desktop.show_toast(
-                    cranos_runtime::user_message::gpu_busy_notice(),
-                    cpu::now_nanos(),
-                );
+                s.desktop.show_toast(why, cpu::now_nanos());
                 s.notify();
                 return false;
             }
@@ -1386,6 +1387,7 @@ impl BootAutostart {
         // Check again after installation when the catalog was empty at startup.
         if self.prepare_linux {
             svm::linux_base::poll();
+            svm_uefi::windows_base::poll();
         }
         if self.pending.is_empty() {
             return false;
@@ -2550,6 +2552,7 @@ fn kernel_main(
     } else {
         1.0
     };
+    fb::set_scale(ui_scale);
     let logical_w = (boot_info.fb.width as f32) / ui_scale;
     let logical_h = (boot_info.fb.height as f32) / ui_scale;
     let shared = UiShared::new(
@@ -3820,10 +3823,6 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("window").and_then(|x| x.as_bool()))
                         .unwrap_or(true);
-                    let background = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("background").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
                     let title = parsed
                         .as_ref()
                         .and_then(|v| v.get("title").and_then(|x| x.as_str()))
@@ -3832,6 +3831,22 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
                         .unwrap_or(false);
+                    let container =
+                        parsed.as_ref().and_then(|v| v.get("container")?.as_bool()).unwrap_or(false);
+                    let role = if container { svm_uefi::Role::Container } else { svm_uefi::Role::Desktop };
+                    let network = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("network")?.as_str())
+                        .map_or(Some(svm_uefi::GuestNetwork::Full), svm_uefi::GuestNetwork::parse);
+                    let Some(network) = network else {
+                        net::finish_http_response(
+                            conn_idx,
+                            "400 Bad Request",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"network is full, agent or none\"}\n",
+                        );
+                        continue;
+                    };
                     let cfg = svm_uefi::UefiVmLaunchConfig {
                         firmware_path: firmware,
                         disk_spec: disk,
@@ -3839,26 +3854,16 @@ fn kernel_main(
                         max_ms,
                         open_window,
                         title,
-                        agent_mode,
+                        agent_mode: agent_mode || container,
+                        role,
+                        network,
                         backing_override: None,
                         container_label: None,
                     };
-                    let reply = if background {
-                        match svm_uefi::spawn_background(cfg) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
-                    } else {
-                        match cranos_runtime::drive(
-                            Box::pin(svm_uefi::boot_uefi_vm_http(cfg)),
-                            || {
-                                net::poll();
-                                Ok(())
-                            },
-                        ) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
+                    // The guest runs beside the desktop, and `/vm/uefi/status` tells how it goes.
+                    let reply = match svm_uefi::spawn_background(cfg) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
                     };
                     net::finish_http_response(
                         conn_idx,
@@ -6028,6 +6033,7 @@ fn kernel_main(
                     s.actions.push(next);
                     s.notify();
                 }
+                UiAction::EndKeptCard(program) => kept_cards::close(&program),
                 UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
                 UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
@@ -7200,6 +7206,7 @@ fn kernel_main(
                 shared.borrow_mut().notify();
             }
         }
+        kept_cards::poll();
         session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };

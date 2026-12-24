@@ -381,9 +381,11 @@ def two_servers(tmp: Path, efi: Path, offs: tuple[float, float], clock: float, *
                 net_cfg=f"ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3 {names}")
 
     for step in steps:
+        # CranOS can ask before it answers this script.
+        for server in servers:
+            server.asked = 0
+
         def run(port: int) -> None:
-            for server in servers:
-                server.asked = 0
             step(Desktop(CranosClient("127.0.0.1", port), None), servers)
 
         probe(tmp, esp, extra_devices=hardware_clock(clock), exercise=run, allow_web=True)

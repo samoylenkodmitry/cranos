@@ -172,7 +172,7 @@ def after_a_restart(port, capture):
     d.shows(r"Fri Jul 2   [678]:\d\d AM")
     time.sleep(2)
     assert not d.question(), "the desktop asks for a city that the person chose"
-    d.post("/config", {"time_zone": "America/New_York", "clock": "24h", "network": True})
+    d.post("/config", {"time_zone": "America/New_York", "clock": "24h"})
     d.shows(r"Thu Jul 1   1[789]:\d\d")
     d.post("/config", {"time_zone": None})
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")

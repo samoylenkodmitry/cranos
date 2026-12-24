@@ -199,7 +199,7 @@ def other_volume(run):
 
 def other_volume_no_service(run):
     run.open_page()
-    run.refuses("CranOS cannot read the image of Firefox")
+    run.refuses("Firefox could not open its program image. Check the drive or Storage in Settings.")
     print("PASS without the storage service a file on another volume does not open", flush=True)
 
 

@@ -1718,7 +1718,7 @@ impl SnapshotStoreIndex {
         slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
         if version != 0 || self.note(&slot.app_key).is_some() {
             program_note::change(&mut self.notes, &slot.app_key, |note| {
-                (note.version, note.prepared, note.refused) = (version, prepared, false);
+                (note.version, note.prepared, note.refused) = (version, prepared, 0);
                 note.mib = slot.byte_len.div_ceil(1 << 20) as u32;
             });
         }

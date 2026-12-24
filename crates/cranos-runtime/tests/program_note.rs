@@ -31,7 +31,7 @@ fn full() -> SnapshotStoreIndex {
 #[test]
 fn the_index_keeps_its_notes() {
     let mut index = full();
-    change(&mut index.notes, "refused", |note| (note.version, note.refused) = (9, true));
+    change(&mut index.notes, "refused", |note| (note.version, note.refused) = (9, 5));
     let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
     assert_eq!(read.slots, index.slots);
     let sorted = |index: &SnapshotStoreIndex| {
@@ -60,7 +60,7 @@ fn a_full_index_drops_the_notes_without_a_use() {
         index.add_copy(slot(&name(i), 1 + i as u64, 1), 7, i % 4 == 0);
     }
     for i in 100..200 {
-        change(&mut index.notes, &name(i), |note| note.refused = true);
+        change(&mut index.notes, &name(i), |note| note.refused = 5);
     }
     use_now(&mut index.notes, &name(150));
     let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
@@ -151,8 +151,8 @@ fn a_copy_of_the_person_replaces_a_prepared_one() {
     assert!(!index.is_prepared("new"));
     assert!(index.has_version("new", 12) && !index.has_version("new", 99) && !index.has_version("other", 12));
     // A refusal belongs to one version. A copy of the next version ends it.
-    change(&mut index.notes, "other", |note| (note.version, note.refused) = (3, true));
-    assert!(index.note("other").unwrap().refuses(3) && !index.note("other").unwrap().refuses(4));
+    change(&mut index.notes, "other", |note| (note.version, note.refused) = (3, 5));
+    assert!(index.note("other").unwrap().refuses(3, 5) && !index.note("other").unwrap().refuses(4, 5));
     index.add_copy(slot("other", 9, 1), 4, true);
-    assert!(!index.note("other").unwrap().refused);
+    assert_eq!(index.note("other").unwrap().refused, 0);
 }

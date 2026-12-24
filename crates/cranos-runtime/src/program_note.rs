@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 
 const MAGIC: &[u8; 4] = b"NOTE";
 const PREPARED: u8 = 1 << 0;
-const REFUSED: u8 = 1 << 1;
 const MAX_KEY: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,19 +17,19 @@ pub struct ProgramNote {
     pub mib: u32,
     /// The entry in the store has the program before its first use. It holds nothing of a person.
     pub prepared: bool,
-    /// CranOS could not keep this version.
-    pub refused: bool,
+    /// The build of CranOS that could not keep this version. Another build tries again. 0: none.
+    pub refused: u32,
     /// Rises with each start by a person. 0: never.
     pub used: u32,
 }
 
 impl ProgramNote {
-    pub fn refuses(&self, version: u64) -> bool {
-        self.refused && self.version == version
+    pub fn refuses(&self, version: u64, build: u32) -> bool {
+        self.refused == build && build != 0 && self.version == version
     }
 
     fn bytes(&self) -> usize {
-        1 + self.key.len() + 8 + 4 + 1 + 4
+        1 + self.key.len() + 8 + 4 + 1 + 4 + 4
     }
 }
 
@@ -74,7 +73,8 @@ pub fn encode(notes: &[ProgramNote], room: usize) -> Vec<u8> {
         out.extend_from_slice(note.key.as_bytes());
         out.extend_from_slice(&note.version.to_le_bytes());
         out.extend_from_slice(&note.mib.to_le_bytes());
-        out.push(if note.prepared { PREPARED } else { 0 } | if note.refused { REFUSED } else { 0 });
+        out.push(if note.prepared { PREPARED } else { 0 });
+        out.extend_from_slice(&note.refused.to_le_bytes());
         out.extend_from_slice(&note.used.to_le_bytes());
     }
     out
@@ -100,13 +100,14 @@ fn read(bytes: &[u8]) -> Option<Vec<ProgramNote>> {
             let version = u64::from_le_bytes(take(8)?.try_into().ok()?);
             let mib = u32::from_le_bytes(take(4)?.try_into().ok()?);
             let marks = take(1)?[0];
+            let refused = u32::from_le_bytes(take(4)?.try_into().ok()?);
             let used = u32::from_le_bytes(take(4)?.try_into().ok()?);
             Some(ProgramNote {
                 key: key.into(),
                 version,
                 mib,
                 prepared: marks & PREPARED != 0,
-                refused: marks & REFUSED != 0,
+                refused,
                 used,
             })
         })

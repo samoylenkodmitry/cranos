@@ -1238,12 +1238,12 @@ fn a_prepared_program_never_replaces_its_kept_memory() {
 fn notes_of_programs_stay_after_a_restart() {
     let _lock = boot();
     save("one", 1).unwrap();
-    vm_snapshot_store::change_note("two", |note| (note.version, note.refused) = (7, true));
+    vm_snapshot_store::change_note("two", |note| (note.version, note.refused) = (7, 5));
     while pass() {}
     restart();
     idle(20);
     let notes = vm_snapshot_store::notes();
-    assert!(notes.iter().any(|note| note.key == "two" && note.refused && note.version == 7), "{notes:?}");
+    assert!(notes.iter().any(|note| note.key == "two" && note.refuses(7, 5)), "{notes:?}");
 }
 
 /// Runs the idle loop of the desktop for some seconds.

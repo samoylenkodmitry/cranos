@@ -127,11 +127,11 @@ impl Computer {
 }
 
 /// Puts the programs into the order of their preparation: the last used one first, then the order of
-/// the list. Programs that CranOS cannot keep in this version are missing.
-pub fn order(programs: &[(String, u64)], notes: &[ProgramNote]) -> Vec<usize> {
+/// the list. Programs that this `build` of CranOS cannot keep in this version are missing.
+pub fn order(programs: &[(String, u64)], notes: &[ProgramNote], build: u32) -> Vec<usize> {
     let note = |at: usize| notes.iter().find(|note| note.key == programs[at].0);
     let mut order: Vec<_> =
-        (0..programs.len()).filter(|&at| !note(at).is_some_and(|note| note.refuses(programs[at].1))).collect();
+        (0..programs.len()).filter(|&at| !note(at).is_some_and(|note| note.refuses(programs[at].1, build))).collect();
     order.sort_by_key(|&at| core::cmp::Reverse(note(at).map_or(0, |note| note.used)));
     order
 }
@@ -265,12 +265,14 @@ mod tests {
             refused,
             ..ProgramNote::default()
         };
-        assert_eq!(order(&programs, &[]), [0, 1, 2, 3]);
-        assert_eq!(order(&programs, &[note("c", 5, false), note("b", 9, false)]), [1, 2, 0, 3]);
+        assert_eq!(order(&programs, &[], 1), [0, 1, 2, 3]);
+        assert_eq!(order(&programs, &[note("c", 5, 0), note("b", 9, 0)], 1), [1, 2, 0, 3]);
         // One try for each version. An update of the image is another version.
-        let mut notes = [note("a", 3, true), note("b", 9, true)];
-        assert_eq!(order(&programs, &notes), [2, 3]);
+        let mut notes = [note("a", 3, 1), note("b", 9, 1)];
+        assert_eq!(order(&programs, &notes, 1), [2, 3]);
+        // Another build of CranOS tries again.
+        assert_eq!(order(&programs, &notes, 2), [1, 0, 2, 3]);
         notes[1].version = 6;
-        assert_eq!(order(&programs, &notes), [1, 2, 3]);
+        assert_eq!(order(&programs, &notes, 1), [1, 2, 3]);
     }
 }

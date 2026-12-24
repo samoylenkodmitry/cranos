@@ -214,7 +214,7 @@ A fork of the common Linux takes less than 50 ms. The program then needs some se
 - **End**: CranOS waits until the program rests after its last picture. It then keeps the memory like at a close. A program that draws without an end is kept 15 seconds after its first picture. A question of the first start stays open and waits for the person.
 - **A click during the preparation** shows the window of this guest. A start with other settings ends the guest first.
 - **Store**: The [index](../crates/cranos-runtime/src/program_note.rs) marks a prepared copy. Such a copy takes only free space or the place of another prepared copy. The memory of a closed program takes the place of a prepared one first. Nobody loses unsaved work with a prepared copy, so the desktop says nothing when one goes.
-- **Program without a copy**: A program that cannot be kept gets one try for each version of its image. The index remembers it.
+- **Program without a copy**: A program that cannot be kept gets one try for each version of its image. The index remembers it. Another build of CranOS tries again.
 - **One home, one start**: A home goes on after the start of its program. The prepared copy is then worthless, so CranOS makes the next one after Quit. A program without a home can use one copy for many starts. Each start gives its Linux new random numbers.
 
 The [rules](../crates/cranos-runtime/src/prepare.rs) have host tests. The [boot test](../scripts/test_prepare_boot.py) turns the computer off between the preparation and the click. A container with granted folders, with a headset, with a graphics card of its own or with a shared home gets no preparation yet.

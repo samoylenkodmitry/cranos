@@ -25,7 +25,7 @@ mod hardware_clock;
 /// The one clock. Every core reads it without a lock.
 static CLOCK: UnixClock = UnixClock::new();
 /// Unix time of the build. A time server cannot give an earlier time.
-const BUILT: i64 = unix_time(env!("CRANOS_BUILD_TIME"));
+pub const BUILT: i64 = unix_time(env!("CRANOS_BUILD_TIME"));
 /// The rate of the processor and the one of the hardware clock differ by some seconds in a day.
 const HARDWARE_CLOCK_STEP_NS: u64 = 600 * 1_000_000_000;
 static NEXT_LOOK_NS: AtomicU64 = AtomicU64::new(0);

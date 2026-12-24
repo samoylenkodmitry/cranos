@@ -38,6 +38,8 @@ const END_NS: u64 = 5 * SECOND;
 const LEAST_BYTES: u64 = 1 << 30;
 /// A program that ends so soon after a start from its prepared copy does not work with this copy.
 const EARLY_NS: u64 = 60 * SECOND;
+/// This build of CranOS. Another one can perhaps keep a program that this one cannot.
+const BUILD: u32 = (crate::local_time::BUILT / 60) as u32;
 /// The processor is hot from here on.
 const HOT_C: u8 = 80;
 
@@ -170,7 +172,7 @@ pub fn start_fresh(key: &str) {
     drop(started);
     if now_nanos().saturating_sub(began_ns) < EARLY_NS {
         crate::kprintln!("[prepare] '{key}' does not go on from its prepared copy");
-        store::change_note(key, |note| note.refused = true);
+        store::change_note(key, |note| note.refused = BUILD);
     }
 }
 
@@ -272,7 +274,7 @@ async fn next_program() -> Option<Candidate> {
         cranos_runtime::checkpoint().await;
     }
     let programs: Vec<_> = found.iter().map(|one| (one.key.clone(), one.version)).collect();
-    let first = *order(&programs, &store::notes()).first()?;
+    let first = *order(&programs, &store::notes(), BUILD).first()?;
     Some(found.swap_remove(first))
 }
 
@@ -424,7 +426,7 @@ fn save(job: &mut Job, now: u64) {
 /// CranOS does not try this version again, also not after a restart.
 fn refuse(job: &mut Job) {
     let version = job.version;
-    store::change_note(&job.key, |note| (note.version, note.refused) = (version, true));
+    store::change_note(&job.key, |note| (note.version, note.refused) = (version, BUILD));
     end(job);
 }
 

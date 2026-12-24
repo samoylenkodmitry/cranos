@@ -37,16 +37,6 @@ mod cpu {
     }
 }
 
-mod storage_bridge {
-    pub struct Parts(pub [super::ApBlkChannel; 2]);
-    impl Parts {
-        pub fn part(&self, slot: usize) -> Option<&super::ApBlkChannel> {
-            self.0.get(slot)
-        }
-    }
-    pub static STORAGE_PART_BLK_CHANNEL: Parts = Parts([const { super::ApBlkChannel::new() }; 2]);
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum Event {
     Start(&'static str),
@@ -567,10 +557,10 @@ fn a_new_guest_never_gets_the_answer_of_the_old_one() {
 
 #[test]
 fn a_partition_does_not_hold_another_one() {
-    let parts = &storage_bridge::STORAGE_PART_BLK_CHANNEL;
+    static PARTS: [ApBlkChannel; 2] = [const { ApBlkChannel::new() }; 2];
     let (slow, fast) = (drive(MIB), drive(MIB));
     let mut volumes = [volume(&slow), volume(&fast)];
-    let part = |slot| BlkBacking::StoragePartProxy { slot, len: MIB as u64, rw: slot == 0 };
+    let part = |slot| BlkBacking::StoragePartProxy { channel: &PARTS[slot], len: MIB as u64, rw: slot == 0 };
     let mut guests = [Guest::new(part(0)), Guest::new(part(1))];
     slow.lock().unwrap().held = true;
     for guest in &mut guests {
@@ -578,12 +568,12 @@ fn a_partition_does_not_hold_another_one() {
         guest.notify();
     }
     for (slot, (volume, guest)) in volumes.iter_mut().zip(&mut guests).enumerate() {
-        work(parts.part(slot).unwrap(), volume, guest);
+        work(&PARTS[slot], volume, guest);
     }
     assert_eq!((guests[0].answers(), guests[1].answers()), (0, 1));
     guests[1].open_queue();
     slow.lock().unwrap().held = false;
-    work(parts.part(0).unwrap(), &mut volumes[0], &mut guests[0]);
+    work(&PARTS[0], &mut volumes[0], &mut guests[0]);
     assert_eq!((guests[0].answers(), guests[0].status(0)), (1, 0));
 
     // A read-only partition has nothing to flush.
@@ -591,7 +581,7 @@ fn a_partition_does_not_hold_another_one() {
     let flush = guests[1].put(FLUSH, 0, 0, 0);
     guests[1].notify();
     assert_eq!((guests[1].status(write), guests[1].status(flush)), (2, 0));
-    assert!(!parts.part(1).unwrap().has_pending());
+    assert!(!PARTS[1].has_pending());
 }
 
 #[test]

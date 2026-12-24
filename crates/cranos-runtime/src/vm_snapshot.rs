@@ -1727,12 +1727,18 @@ impl SnapshotStoreIndex {
     }
 
     /// The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
-    /// reproducible system copy yields to the memory of a program that a person used.
+    /// system copy of one image yields to the memory of a program that a person used. The common Linux
+    /// leaves last: it is small, and each other program starts from it.
     fn rank(&self, slot: &SnapshotStoreSlot) -> (u8, u32, u64) {
-        if self.is_prepared(&slot.app_key) {
-            return (0, self.note(&slot.app_key).map_or(0, |note| note.used), slot.generation);
-        }
-        (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
+        let class = match slot.app_key.as_str() {
+            key if self.is_prepared(key) => {
+                return (0, self.note(key).map_or(0, |note| note.used), slot.generation);
+            }
+            crate::linux_base::KEY => 3,
+            key if key.starts_with("base:") => 1,
+            _ => 2,
+        };
+        (class, 0, slot.generation)
     }
 
     pub fn note(&self, key: &str) -> Option<&ProgramNote> {

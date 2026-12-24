@@ -1,4 +1,4 @@
-//! Persistent extent-mapped NVMe store (`vol0:/cranos/snapshots.img`) for `CRANDSK2` live VM
+//! Persistent extent-mapped NVMe store (`vol0:/cranos/snapshots.img`) for `CRANDSK3` live VM
 //! snapshots across cold power-off reboots.
 //!
 //! Uses verified non-sparse ext4 extents directly over raw NVMe block I/O without ever mutating

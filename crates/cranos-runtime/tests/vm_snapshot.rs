@@ -582,6 +582,27 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
 }
 
 #[test]
+fn the_common_linux_leaves_the_store_last() {
+    use cranos_runtime::{linux_base, vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot}};
+    const MIB: u64 = 1 << 20;
+    let mut index = SnapshotStoreIndex::default();
+    for (key, offset, mib) in [(linux_base::KEY, 2, 4), ("base:desktop", 8, 4), ("a", 14, 8), ("b", 24, 6)] {
+        index.add(SnapshotStoreSlot {
+            app_key: key.into(),
+            offset: offset * MIB,
+            byte_len: mib * MIB,
+            ..Default::default()
+        });
+    }
+    let mut removed = |mib: u64| index.clone().make_room(32 * MIB, mib * MIB, "c").map(|(_, removed)| removed);
+    assert_eq!(removed(4), Some(vec!["base:desktop".to_string()]));
+    assert_eq!(removed(10), Some(vec!["base:desktop".to_string(), "a".into()]));
+    assert_eq!(removed(20), Some(vec!["base:desktop".to_string(), "a".into(), "b".into()]));
+    // The memory of a person needs the whole store.
+    assert_eq!(removed(28).map(|keys| keys.last().cloned()), Some(Some(linux_base::KEY.to_string())));
+}
+
+#[test]
 fn a_copy_can_grow_without_the_place_of_another_program() {
     use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot};
     const MIB: u64 = 1 << 20;

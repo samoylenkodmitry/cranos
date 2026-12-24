@@ -246,7 +246,7 @@ fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
     let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
     let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
     let picture = Some(live_window::program_picture(guest, launch));
-    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, picture })
+    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, ignores_end: false, picture })
 }
 
 fn end_one_of(guest: Binding, launch: u32, step: Step) {
@@ -435,7 +435,7 @@ fn stop(id: u64) {
 fn programs() -> Vec<Program> {
     let now = now_nanos();
     let without_window =
-        |id, name: String, way| Program { id, name, way, alive_ns: now, open: true, picture: None };
+        |id, name, way| Program { id, name, way, alive_ns: now, open: true, ignores_end: false, picture: None };
     let mut out: Vec<Program> = live_window::running()
         .into_iter()
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
@@ -475,7 +475,7 @@ fn program(guest: Running) -> Program {
     let name = shared_name(guest.id).unwrap_or(guest.name);
     let picture = guest.app.then_some(guest.picture);
     let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
-    Program { id, name, way, alive_ns, open: guest.open, picture }
+    Program { id, name, way, alive_ns, open: guest.open, ignores_end: guest.ignores_end, picture }
 }
 
 /// Names all programs of a shared guest, because they end together.

@@ -104,11 +104,13 @@ pub fn run_before(goal: Goal) {
     let text = fat32::read_file(ANSWER, 2 * TEXT_BYTES).unwrap_or_default();
     let result = result.unwrap_or_else(|why| format!("no result: {why}"));
     let took = now_nanos().saturating_sub(begin) / 1_000_000;
-    let window = match window {
-        Some(window) => format!("Window of {size} MiB, unchanged: {}.", window.is_unchanged()),
-        None => format!("No window ({} MiB requested).", request.window_mib),
-    };
-    save(&format!("{}\nThe test took {took} ms. {window}\n{result}", String::from_utf8_lossy(&text)));
+    let text = format!("{}\nThe test took {took} ms.\n{result}", String::from_utf8_lossy(&text));
+    save(&text);
+    if let Some(window) = window {
+        save(&format!("{text}\nWindow of {size} MiB: {}", window.changes()));
+    } else if request.window_mib > 0 {
+        save(&format!("{text}\nNo window of {} MiB: no card or no memory.", request.window_mib));
+    }
 }
 
 /// Memory for the window of the card. It stays reserved until the restart, because a card with an error could
@@ -133,10 +135,16 @@ impl Window {
         ((steps as f32 / 64.0 - 2.0).to_bits() >> 16) as u16
     }
 
-    fn is_unchanged(&self) -> bool {
+    fn changes(&self) -> String {
         let numbers =
             unsafe { core::slice::from_raw_parts(self.0.hpa() as *const u16, (self.0.bytes() / 2) as usize) };
-        numbers.iter().enumerate().all(|(i, &number)| number == Self::number(i))
+        let mut other = numbers.iter().enumerate().filter(|&(i, &number)| number != Self::number(i));
+        match other.next() {
+            None => String::from("no number changed."),
+            Some((first, &number)) => {
+                format!("{} numbers changed, the first at byte {:#x} to {number:#x}.", 1 + other.count(), 2 * first)
+            }
+        }
     }
 }
 

@@ -82,6 +82,14 @@ if [[ $model != *EARLY* ]]; then
         done
     done
     pair "heavy window, blocks and window memory" "60 10 150" "--more 1 --seconds 1"
+    # CranOS shows this much of its memory to the card.
+    window=$(grep -o 'cranos.window=[0-9]*' /proc/cmdline | cut -d= -f2)
+    if [[ ${window:-0} != 0 ]]; then
+        start_model "--window $window --seconds 1"
+        say "window of CranOS, model alone: $model"
+        [[ $model != *EARLY* ]] || failed+=" [the window of CranOS]"
+        pair "heavy window and the window of CranOS" "60 10 150" "--window $window --seconds 1"
+    fi
     if [[ ${1:-} != --here ]]; then
         say "broken chain: starts"
         start_draw "60 13 1"
@@ -95,6 +103,12 @@ if [[ $model != *EARLY* ]]; then
         end_draw
         [[ $after != *"NO FRAMES"* ]] || failed+=" [the window stops after a broken chain]"
         [[ $model != *EARLY* ]] || failed+=" [no new queue after a broken chain]"
+        # The last step, because nobody knows what the card does after a refused write.
+        if [[ ${window:-0} != 0 ]]; then
+            say "write into the window of CranOS: starts"
+            start_model "--write $window --seconds 1"
+            say "write into the window of CranOS: $model"
+        fi
     fi
 else
     failed=" [the model has no queue]"

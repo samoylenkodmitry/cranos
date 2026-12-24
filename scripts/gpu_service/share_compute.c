@@ -127,9 +127,25 @@ static void set_up(void) {
     wait_for(&copy, copy.last, "copy of the code");
 }
 
-static float value(unsigned i) { return ((i * 2654435761u >> 20) & 255) / 64.0f - 2.0f; }
+/* The number at each place of the weights. card_test.rs fills the window of CranOS with the same numbers. */
+static float value(uint64_t i) { return (i * 0x9E3779B97F4A7C15 >> 40 & 255) / 64.0f - 2.0f; }
+static uint16_t weight(uint64_t i) {
+    float f = value(i);
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u >> 16;
+}
 
-static float want[ROWS];
+static float want[ROWS], input[COLUMNS];
+
+/* The processor computes the chain with the weights from this place. */
+static void compute_want(uint64_t place) {
+    for (unsigned r = 0; r < ROWS; r++) {
+        double sum = 0;
+        for (unsigned c = 0; c < COLUMNS; c++) sum += (double)value(place + (uint64_t)r * COLUMNS + c) * input[c];
+        want[r] = sum + r;
+    }
+}
 
 /* The rows of the last chain that agree with the processor. */
 static unsigned good_rows(float *worst) {
@@ -149,29 +165,14 @@ static unsigned good_rows(float *worst) {
 
 static void check(void) {
     uint16_t *w = staging.cpu;
-    for (unsigned i = 0; i < ROWS * COLUMNS; i++) {
-        float f = value(i);
-        uint32_t u;
-        memcpy(&u, &f, 4);
-        w[i] = u >> 16;
-    }
+    for (unsigned i = 0; i < ROWS * COLUMNS; i++) w[i] = weight(i);
     copy_bytes(weights.va, staging.va, weights.size);
     wait_for(&copy, copy.last, "copy of the weights");
-    static float x[COLUMNS];
-    for (unsigned i = 0; i < COLUMNS; i++) x[i] = value(i + 77) / 8;
-    for (unsigned r = 0; r < ROWS; r++) {
-        double sum = 0;
-        for (unsigned c = 0; c < COLUMNS; c++) {
-            uint32_t u = (uint32_t)w[r * COLUMNS + c] << 16;
-            float f;
-            memcpy(&f, &u, 4);
-            sum += (double)f * x[c];
-        }
-        want[r] = sum + r;
-    }
+    for (unsigned i = 0; i < COLUMNS; i++) input[i] = value(i + 77) / 8;
+    compute_want(0);
     float *v = staging.cpu;
     memset(v, 0, 0x30000);
-    memcpy(v, x, sizeof x);
+    memcpy(v, input, sizeof input);
     for (unsigned r = 0; r < ROWS; r++) v[0x20000 / 4 + r] = r;
     copy_bytes(vectors.va, staging.va, 0x30000);
     wait_for(&copy, copy.last, "copy of the vectors");
@@ -249,6 +250,20 @@ static void blocks(void) {
            (now() - taken) * 1e3 / count);
 }
 
+/* The card gets a view of memory that the driver did not allocate. */
+static struct memory view(void *data, size_t size, NvU32 flags, bool read_only, const char *what) {
+    struct memory m = {.handle = next_handle++, .size = size};
+    if (read_only) flags |= DRF_DEF(OS02, _FLAGS, _ALLOC_DEVICE_READ_ONLY, _YES);
+    nv_ioctl_nvos02_parameters_with_fd p = {.fd = -1, .params = {
+        .hRoot = client, .hObjectParent = device, .hObjectNew = m.handle, .hClass = NV01_MEMORY_SYSTEM_OS_DESCRIPTOR,
+        .pMemory = (NvP64)data, .limit = size - 1, .flags = flags | DRF_DEF(OS02, _FLAGS, _MAPPING, _NO_MAP)}};
+    rm(card_file(), NV_ESC_RM_ALLOC_MEMORY, &p, sizeof p, what);
+    if (p.params.status) die("%s: status 0x%x", what, p.params.status);
+    NvU32 status = card_map(&m, read_only);
+    if (status) die("%s for the card: status 0x%x", what, status);
+    return m;
+}
+
 /* The card reads memory of the processor that it cannot write. A copy goes first, then the kernels read their
  * matrix there, as they would do with an expert that is not in the memory of the card. */
 static void window(void) {
@@ -259,17 +274,8 @@ static void window(void) {
     copy_bytes(staging.va, weights.va, weights.size);
     wait_for(&copy, copy.last, "copy of the weights back");
     for (int i = 0; i < COPIES; i++) memcpy(data + i * weights.size, staging.cpu, weights.size);
-    struct memory m = {.handle = next_handle++, .size = size};
-    nv_ioctl_nvos02_parameters_with_fd p = {.fd = -1, .params = {
-        .hRoot = client, .hObjectParent = device, .hObjectNew = m.handle, .hClass = NV01_MEMORY_SYSTEM_OS_DESCRIPTOR,
-        .pMemory = (NvP64)data, .limit = size - 1,
-        .flags = DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _NONCONTIGUOUS) | DRF_DEF(OS02, _FLAGS, _COHERENCY, _CACHED)
-            | DRF_DEF(OS02, _FLAGS, _MAPPING, _NO_MAP) | DRF_DEF(OS02, _FLAGS, _ALLOC_DEVICE_READ_ONLY, _YES)}};
-    int fd = card_file();
-    rm(fd, NV_ESC_RM_ALLOC_MEMORY, &p, sizeof p, "window");
-    if (p.params.status) die("window: status 0x%x", p.params.status);
-    NvU32 status = card_map(&m, true);
-    if (status) die("window for the card: status 0x%x", status);
+    struct memory m = view(data, size, DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _NONCONTIGUOUS)
+                                           | DRF_DEF(OS02, _FLAGS, _COHERENCY, _CACHED), true, "window");
     struct memory to = memory(size, true, "copy of the window");
     double begin = now();
     copy_bytes(to.va, m.va, size);
@@ -290,9 +296,78 @@ static void window(void) {
     if (!same || good != ROWS) exit(1);
 }
 
+/* A window of CranOS (`ReadWindow` in iommu_domain.rs). The guest has no memory at this address, so the processor
+ * must not touch it. The driver takes it like the memory of another device. */
+#define CRANOS_WINDOW (64ull << 30)
+
+static void *cranos_window(size_t size) {
+    int fd = open("/dev/mem", O_RDONLY | O_CLOEXEC);
+    void *at = fd < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ, MAP_SHARED, fd, CRANOS_WINDOW);
+    if (at == MAP_FAILED) die("window of CranOS: %s", strerror(errno));
+    return at;
+}
+
+static const NvU32 DEVICE_MEMORY = DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _CONTIGUOUS)
+                                 | DRF_DEF(OS02, _FLAGS, _COHERENCY, _UNCACHED)
+                                 | DRF_DEF(OS02, _FLAGS, _GPU_CACHEABLE, _YES);
+
+/* Four parts of the window, from its start to its end. The numbers there depend on their place. */
+static void read_cranos_window(size_t size) {
+    enum { PARTS = 4 };
+    struct memory m = view(cranos_window(size), size, DEVICE_MEMORY, true, "window of CranOS");
+    struct memory to = memory(weights.size, true, "copy of the window");
+    double copied = 0, computed = 0;
+    unsigned right = 0, good = 0;
+    for (int part = 0; part < PARTS; part++) {
+        uint64_t at = (size - weights.size) / (PARTS - 1) * part & ~((2ull << 20) - 1), place = at / 2;
+        double begin = now();
+        copy_bytes(to.va, m.va + at, weights.size);
+        wait_for(&copy, copy.last, "copy out of the window of CranOS");
+        copied += now() - begin;
+        memset(staging.cpu, 0, staging.size);
+        copy_bytes(staging.va, to.va, weights.size);
+        wait_for(&copy, copy.last, "copy back");
+        const uint16_t *w = staging.cpu;
+        for (unsigned i = 0; i < ROWS * COLUMNS; i++) right += w[i] == weight(place + i);
+        compute_want(place);
+        build_chain(0, m.va + at);
+        begin = now();
+        wait_for(&compute, send_chain(0, false), "a chain through the window of CranOS");
+        computed += now() - begin;
+        good += good_rows(&(float){0});
+    }
+    printf("window of CranOS: %zu MiB, copy %.1f GB/s, kernels %.1f GB/s, %.4f of the numbers and %u of %u rows agree\n",
+           size >> 20, PARTS * weights.size / copied / 1e9, PARTS * weights.size / computed / 1e9,
+           right / (double)(PARTS * ROWS * COLUMNS), good, PARTS * ROWS);
+    if (right != PARTS * ROWS * COLUMNS || good != PARTS * ROWS) exit(1);
+    /* The IOMMU knows other sizes of pages than the driver. This finds a place that costs more time. */
+    static float waits[4096];
+    unsigned count = 0;
+    for (; count < 4096; count++) {
+        double begin = now();
+        copy_bytes(to.va, m.va + (count * 0x9E3779B97F4A7C15 >> 20) % (size >> 16) * 65536, 65536);
+        wait_for(&copy, copy.last, "a small copy");
+        waits[count] = (now() - begin) * 1e6;
+    }
+    qsort(waits, count, sizeof *waits, up);
+    printf("64 KiB from any place %.0f / %.0f / %.0f us\n", waits[count / 2], waits[count * 99 / 100], waits[count - 1]);
+}
+
+/* The driver lets the card write here, so only the IOMMU can stop it. CranOS compares the memory after the test. */
+static void write_cranos_window(size_t size) {
+    const volatile NvNotification *error = copy.errors.cpu;
+    struct memory m = view(cranos_window(size), size, DEVICE_MEMORY, false, "window of CranOS");
+    memset(staging.cpu, 0xff, 4096);
+    double begin = now();
+    copy_bytes(m.va + size - 4096, staging.va, 4096);
+    while (!finished(&copy, copy.last) && !error->status && now() < begin + 5) sched_yield();
+    printf("write: the copy %s, error %u, status 0x%x\n", finished(&copy, copy.last) ? "ended" : "did not end",
+           error->info32, error->status);
+}
+
 int main(int count, char **argument) {
     double seconds = 4;
-    unsigned ahead = 1, level = 0, slice = 0;
+    unsigned ahead = 1, level = 0, slice = 0, window_mib = 0, write_mib = 0;
     bool more = false, breaks = false;
     if (count % 2 == 0) die("each option needs a value");
     for (int i = 1; i + 1 < count; i += 2) {
@@ -303,6 +378,8 @@ int main(int count, char **argument) {
         else if (!strcmp(argument[i], "--slice")) slice = v;
         else if (!strcmp(argument[i], "--more")) more = v;
         else if (!strcmp(argument[i], "--broken")) breaks = v;
+        else if (!strcmp(argument[i], "--window")) window_mib = v;
+        else if (!strcmp(argument[i], "--write")) write_mib = v;
         else die("unknown option %s", argument[i]);
     }
     if (ahead < 1 || ahead > AHEAD) die("--ahead 1 to %d", AHEAD);
@@ -323,6 +400,8 @@ int main(int count, char **argument) {
         window();
         blocks();
     }
+    if (window_mib) read_cranos_window((size_t)window_mib << 20);
+    if (write_mib) write_cranos_window((size_t)write_mib << 20);
     run(1, 1, false);
     puts("go");
     if (breaks) broken();

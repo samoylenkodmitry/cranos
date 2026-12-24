@@ -746,7 +746,7 @@ def old_programs(p):
         return next((s["clones_spawned"] for s in d.get("/vm/snapshots")["snapshots"]
                      if s["name"].partition("~")[0] == name), None)
 
-    for path, program in p.args.old:
+    for path, program, _ in p.args.old:
         first = f"start {program} of the image {path.stem}"
         with steps(first):
             entry = next(e for e in p.catalog() if (e["image"], e["program"]) == (path.stem, program))
@@ -1007,11 +1007,11 @@ def boot(case, args):
             # The programs start without a new pkgbuilder.img beside them.
             seed = tmp / "room.img"
             subprocess.run(["truncate", "-s", f"{args.room}G", seed], check=True)
-            files.update({f"/cranos/{path.name}": path for path, _ in args.old})
+            files.update({f"/cranos/{path.name}": path for path, _, _ in args.old})
             # The first volume with NTFS is the small one at the end of the test disk.
             homes = "/ntfs1/homes" if windows else "/vol0/homes"
-            catalog = "".join(f"{path.stem} {program}+web+home=dir:{homes}/{path.stem}-{program} Old {program}\n"
-                              for path, program in args.old)
+            catalog = "".join(f"{path.stem} {program}{options}+home=dir:{homes}/{path.stem}-{program} Old {program}\n"
+                              for path, program, options in args.old)
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -1095,6 +1095,12 @@ def boot(case, args):
                 (args.keep / "kept.json").write_text(json.dumps(kept))
 
 
+def old_image(text):
+    image, _, program = text.rpartition(":")
+    program, plus, options = program.partition("+")
+    return Path(image).resolve(strict=True), program, plus + options
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "kernel", "storage-kernel", "initrd", "storage-initrd", "capture"):
@@ -1106,8 +1112,8 @@ def main():
                         help="the default is first and day. The case install keeps the disks for later days")
     parser.add_argument("--keep", type=Path,
                         help="folder with the disks of the case install. A second install adds the missing programs")
-    parser.add_argument("--old", action="append", default=[], metavar="IMAGE:PROGRAM", help="for the case old",
-                        type=lambda text: (Path(text.rpartition(":")[0]).resolve(strict=True), text.rpartition(":")[2]))
+    parser.add_argument("--old", action="append", default=[], metavar="IMAGE:PROGRAM[+OPTIONS]", type=old_image,
+                        help="for the case old, with the options of its row in LINUX.CFG, such as disk.img:firefox+web")
     parser.add_argument("--browser", default="firefox")
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")

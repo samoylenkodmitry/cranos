@@ -1,3 +1,4 @@
+use cranos_runtime::time_zone::Zone;
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
     SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
@@ -205,6 +206,7 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
         open_file: String::from("/grants/doc.pdf"),
         launch_mounts: String::new(),
         launch_share_group: String::new(),
+        zone: None,
     };
     let raw = cookie.encode().unwrap();
     assert_eq!(raw.len(), SNAPSHOT_COOKIE_BYTES);
@@ -461,6 +463,7 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         open_file: String::from("/grants/1/report.pdf"),
         launch_mounts: String::new(),
         launch_share_group: String::new(),
+        zone: None,
     };
     let enc_v1 = base_v1.encode_for_version(SNAPSHOT_COOKIE_VERSION).unwrap();
     assert_eq!(enc_v1.len(), SNAPSHOT_COOKIE_BYTES);
@@ -492,6 +495,18 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     assert_eq!(enc_v2.len(), SNAPSHOT_COOKIE_BYTES_V2);
     assert_eq!(cookie_version_from_header(&enc_v2), Some(SNAPSHOT_COOKIE_VERSION_V2));
     assert_eq!(SnapshotCookie::decode(&enc_v2).unwrap(), mounted_group);
+    // The zone goes only into a v2 page. A v1 page and a page of an older desktop stay valid.
+    let zoned = |zone| SnapshotCookie { zone: Some(zone), ..base_v1.clone() };
+    assert_eq!(zoned(Zone::UTC).encode().unwrap(), enc_v1[..]);
+    for zone in Zone::all().chain([Zone::UTC]) {
+        let page = zoned(zone).encode_v2().unwrap();
+        assert_eq!(SnapshotCookie::decode(&page).unwrap(), zoned(zone));
+        assert_eq!(page[..1600], base_v1.encode_v2().unwrap()[..1600]);
+    }
+    assert_eq!(enc_v2[1600..], [0; 448]);
+    let mut other = zoned(Zone::find("Asia/Tokyo").unwrap()).encode_v2().unwrap();
+    other[1608..1612].copy_from_slice(b"Mars");
+    assert_eq!(SnapshotCookie::decode(&other).unwrap(), base_v1);
     // Truncated v2 buffer is rejected.
     assert!(SnapshotCookie::decode(&enc_v2[..SNAPSHOT_COOKIE_BYTES]).is_err());
 
@@ -516,4 +531,66 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         assert!(base_v1.encode_for_version(unsupported).is_err());
         assert!(mounted_group.encode_for_version(unsupported).is_err());
     }
+}
+
+#[test]
+fn a_new_copy_takes_the_place_of_the_oldest_ones() {
+    use cranos_runtime::vm_snapshot::{MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot};
+    const MIB: u64 = 1 << 20;
+    let slot = |key: &str, offset, byte_len| SnapshotStoreSlot {
+        app_key: key.into(),
+        offset,
+        byte_len,
+        ..Default::default()
+    };
+    let keys = |index: &SnapshotStoreIndex| {
+        index.slots.iter().map(|s| s.app_key.clone()).collect::<Vec<_>>()
+    };
+    let mut index = SnapshotStoreIndex::default();
+    for (key, offset) in [("a", 2), ("b", 12), ("c", 22)] {
+        index.add(slot(key, offset * MIB, 9 * MIB + 1));
+    }
+    // The generations count upwards from the oldest entry.
+    assert_eq!(index.slots.iter().map(|s| s.generation).collect::<Vec<_>>(), [1, 2, 3]);
+
+    // The older copy of the same program goes first. Its place is enough.
+    let mut same = index.clone();
+    assert_eq!(same.make_room(32 * MIB, 10 * MIB, "b"), Some(12 * MIB));
+    assert_eq!(keys(&same), ["a", "c"]);
+    // Another program needs the place of the oldest one.
+    let mut other = index.clone();
+    assert_eq!(other.make_room(32 * MIB, 10 * MIB, "d"), Some(2 * MIB));
+    assert_eq!(keys(&other), ["b", "c"]);
+    // A large copy needs two places side by side.
+    let mut large = index.clone();
+    assert_eq!(large.make_room(32 * MIB, 20 * MIB, "d"), Some(2 * MIB));
+    assert_eq!(keys(&large), ["c"]);
+    // A copy that never fits keeps the other programs.
+    let mut never = index.clone();
+    assert_eq!(never.make_room(32 * MIB, 40 * MIB, "b"), None);
+    assert_eq!(keys(&never), ["a", "c"]);
+    // The index has a limited number of entries.
+    let mut full = SnapshotStoreIndex::default();
+    for i in 0..MAX_SNAPSHOT_STORE_SLOTS as u64 {
+        full.add(slot(&i.to_string(), (2 + 2 * i) * MIB, MIB));
+    }
+    assert!(full.make_room(1 << 40, MIB, "new").is_some());
+    assert_eq!(full.slots.len(), MAX_SNAPSHOT_STORE_SLOTS - 1);
+    assert!(!keys(&full).contains(&"0".to_string()));
+}
+
+#[test]
+fn a_copy_on_the_disk_leaves_the_ram_first() {
+    use cranos_runtime::vm_snapshot::{MemoryNeed::*, memory_of_closed_programs as choose};
+    assert_eq!(choose(&[], 100), Nothing);
+    // The oldest copy on the disk loses nothing.
+    assert_eq!(choose(&[None, Some(7), Some(0), Some(0)], 100), Take(2));
+    // A short wait saves the only copy, also when another program has no place on the disk.
+    assert_eq!(choose(&[Some(100), Some(200)], 100), Wait);
+    assert_eq!(choose(&[None, Some(50)], 100), Wait);
+    // Nothing helps. The oldest program starts new.
+    assert_eq!(choose(&[Some(101), Some(200)], 100), Take(0));
+    assert_eq!(choose(&[None, None], 100), Take(0));
+    // A running guest cannot wait.
+    assert_eq!(choose(&[Some(1)], 0), Take(0));
 }

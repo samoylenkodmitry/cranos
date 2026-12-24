@@ -225,6 +225,15 @@ flowchart LR
   - The slider ends at 5 percent, because the display is black at 0.
 - **Buttons of the computer**: CranOS switches the computer to ACPI mode and takes the power button from the firmware. A press asks for a shutdown in the same panel as the menu. A long press still turns the computer off, because the hardware does that.
   - The [events](../crates/cranos-runtime/src/acpi_events.rs) of the controller get their meaning from the ACPI tables of the computer. CranOS does nothing for the sleep key and the lid.
+- **Lock screen**: A password closes the desktop at each start, with the menu item **Lock Screen** and with the shortcut Super+L. The [rules](../crates/cranos-runtime/src/lock.rs) are a state machine without hardware access.
+  - The lock screen is a second user interface over the whole picture. The desktop draws nothing behind it, so `/screen.bmp` and a headset show the lock screen too. Open programs continue.
+  - A person types a password only at this computer. Keys and clicks from the network do not reach the lock screen. The same screen sets, changes and removes the password.
+  - A locked computer answers a remote caller only with its token. Without a configured token only `/health` and `GET /reboot` answer.
+  - `EFI/cranos/LOCK.KEY` holds a salt and the result of PBKDF2 with HMAC-SHA256. One check takes about 0.3 seconds. `LOCKTRY.DAT` counts the wrong attempts before each check, so a restart gives no new attempt. After five wrong attempts the wait grows from 30 seconds to 15 minutes.
+  - A damaged password file uses its copy `LOCK.BAK`. Without a good copy the computer stays locked. The person starts another system and removes `LOCK.KEY`.
+  - The display can turn off after 2 to 30 minutes without a key or a movement of the mouse. This is a black picture with the lowest brightness. The desktop locks then. Sound, a full screen program and an active headset keep the display on. CranOS cannot recognize a film without sound in a window, so a new installation has this setting on **Never**. Programs, installs and copies of memory go on behind the black picture. The first key or click only turns the display on. The [boot test](../scripts/test_idle_boot.py) closes a program behind it.
+  - The password does not encrypt the disk. Another system on this computer can read the files.
+  - The [boot test](../scripts/test_lock_boot.py) presses real keys in QEMU.
 
 ## 9. Crate & Module Map
 

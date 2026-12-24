@@ -155,6 +155,7 @@ impl LiveVmSnapshot {
                         PAGE_2M as usize,
                     );
                 }
+                crate::smp::between_pieces(worker);
             }
         });
         mem::keep_guest_frames(sparse_vm_id, &chunk_frames);
@@ -287,6 +288,7 @@ impl LiveVmSnapshot {
                         );
                     }
                     i += total;
+                    crate::smp::between_pieces(worker);
                 }
             });
         } else {

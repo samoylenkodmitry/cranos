@@ -886,12 +886,16 @@ pub fn restarts() -> u64 {
     RESTARTS.load(Ordering::Acquire)
 }
 
+pub fn is_playing() -> bool {
+    is_usable() && (stream::RUNNING.load(Ordering::Acquire) || ASYNC_STOP_NS.load(Ordering::Acquire) != 0)
+}
+
 pub fn state() -> &'static str {
     if !is_ready() {
         "none"
     } else if !is_usable() {
         "lost"
-    } else if stream::RUNNING.load(Ordering::Acquire) || ASYNC_STOP_NS.load(Ordering::Acquire) != 0 {
+    } else if is_playing() {
         "playing"
     } else {
         "idle"

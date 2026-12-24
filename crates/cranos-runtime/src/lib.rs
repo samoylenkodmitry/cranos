@@ -64,6 +64,7 @@ pub mod guest_user;
 pub mod hid_mouse;
 pub mod home_mark;
 pub mod hotkeys;
+pub mod idle;
 pub mod image_lease;
 pub mod installer;
 pub mod intent;
@@ -74,6 +75,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod lock;
 #[cfg(all(
     any(
         target_os = "zkvm",

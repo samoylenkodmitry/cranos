@@ -2094,6 +2094,18 @@ impl NetStack {
             );
             return;
         }
+        // The check above passes every caller when the computer has no token.
+        if crate::lock_screen::is_locked()
+            && !cranos_runtime::lock::remote_allowed(method, path_base, !self.auth_token.is_empty())
+        {
+            self.send_api_http_response(
+                conn_idx,
+                "423 Locked",
+                "application/json",
+                "{\"error\":\"The desktop is locked. Only a caller with the token of this computer has access.\"}\n",
+            );
+            return;
+        }
 
         if method == "GET" && (path_base == "/health" || path_base == "/") {
             let pwr = power::snapshot();

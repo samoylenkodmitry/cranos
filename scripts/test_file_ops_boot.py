@@ -517,10 +517,10 @@ def first_boot(f, disk):
         if part["fs"] == "ext4":
             names = f.names("/" + part["vol"])
             ext4["person" if "docs" in names else "system" if "etc" in names else "small"] = part["vol"]
-        elif part["fs"] in ("ntfs", "exfat"):
+        elif part["fs"] in ("ntfs3", "exfat"):
             windows[part["fs"]] = part["vol"]
     assert len(ext4) == 3 and ext4["person"] == "vol0", ext4
-    ntfs = windows.pop("ntfs", None)
+    ntfs = windows.pop("ntfs3", None)
     for fs, vol in (("ext4", "vol0"), *windows.items()):
         use_file_system(f, fs, vol)
     try_guards(f, ext4["person"], ext4["system"])

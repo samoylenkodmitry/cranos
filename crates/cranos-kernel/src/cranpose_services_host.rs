@@ -26,7 +26,8 @@ use cranpose_services::{
 use cranpose_ui::ImageBitmap;
 
 use crate::sync::SpinMutex;
-use crate::{clipboard, fat32, fb, vr_captures};
+use crate::vr_captures::{self, Then};
+use crate::{clipboard, fat32, fb};
 
 const PREFS_ESP_PATH: &str = "/esp/CRANPREF.JSN";
 const MAX_PREFS_BYTES: usize = 64 * 1024;
@@ -55,7 +56,12 @@ pub fn screen_pixels() -> (u32, u32) {
     ((w * scale + 0.5) as u32, (h * scale + 0.5) as u32)
 }
 
-/// Returns and clears any pending save notification toast produced by `CranosFilePicker`.
+/// Shows a message on the desktop in one of the next passes.
+pub fn show_toast(text: String) {
+    *LAST_SAVED_TOAST.lock() = Some(text);
+}
+
+/// Returns and clears the message of [`show_toast`].
 pub fn take_toast() -> Option<String> {
     LAST_SAVED_TOAST.lock().take()
 }
@@ -216,16 +222,16 @@ impl ContentSink for CranosCaptureSink {
             _ => "application/octet-stream",
         };
         Box::pin(async move {
-            let saved = vr_captures::save_capture(
+            vr_captures::save_capture(
                 if prefix.is_empty() { "cranshot" } else { &prefix },
                 if ext.is_empty() { "png" } else { &ext },
                 mime_static,
                 "screenshot",
                 bytes,
+                Then::Toast("Saved cut"),
             )
-            .map_err(ContentError::Io)?;
-            *LAST_SAVED_TOAST.lock() = Some(saved.user_note("Saved cut"));
-            Ok(())
+            .map(|_| ())
+            .map_err(ContentError::Io)
         })
     }
 }
@@ -304,14 +310,14 @@ pub fn default_capture_filename(prefix: &str, ext: &str) -> String {
 }
 
 /// Captures the live desktop framebuffer directly to persistent storage (fallback when no
-/// interactive screenshot app is embedded in the kernel binary).
-pub fn capture_desktop_png_now() -> Result<String, String> {
+/// interactive screenshot app is embedded in the kernel binary). A message tells when it is saved.
+pub fn capture_desktop_png_now() -> Result<(), String> {
     let (w, h, stride, fmt, pixels) =
         fb::snapshot_shadow_bytes().ok_or_else(|| String::from("framebuffer unavailable"))?;
     let png = vr_captures::encode_desktop_screenshot_png(w, h, stride, fmt, &pixels)?;
     let _ = clipboard::set_host_png("CranOS", png.clone());
-    let saved = vr_captures::save_capture("cranos", "png", "image/png", "screenshot", png)?;
-    Ok(saved.user_note("Saved screenshot"))
+    let then = Then::Toast("Saved screenshot");
+    vr_captures::save_capture("cranos", "png", "image/png", "screenshot", png, then).map(|_| ())
 }
 
 /// Installs all CranOS platform backends for Cranpose apps (`Screens`, `ScreenCapture`,

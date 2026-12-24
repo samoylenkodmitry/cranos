@@ -263,7 +263,13 @@ fn model_activity(s: &UiShared) -> Option<String> {
         SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
             Some(format!("Tool {done}/{total}"))
         }
+        SessionPhase::Prefilling { done, total, .. } if s.llm_waiting_busy_cores => {
+            Some(format!("Reading {done}/{total} (busy cores, Esc to cancel)"))
+        }
         SessionPhase::Prefilling { done, total, .. } => Some(format!("Reading {done}/{total}")),
+        SessionPhase::Generating if s.llm_waiting_busy_cores => {
+            Some(String::from("Writing (busy cores, Esc to cancel)"))
+        }
         SessionPhase::Generating if s.perf.last_tok_per_sec_x10 > 0 => {
             Some(format!("Writing, {} tok/s", tenths(s.perf.last_tok_per_sec_x10)))
         }
@@ -1512,12 +1518,12 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
-    for (panel, title, opens) in crate::ended_programs::panels() {
-        let rect = place(64.0 + 17.0 * banner_rows(ENDED_TEXT) as f32 + 34.0);
+    for panel in crate::ended_programs::panels() {
+        let rect = place(64.0 + 17.0 * banner_rows(&panel.text) as f32 + 34.0);
         let shared = Rc::clone(shared);
-        cranpose::key(("ended", panel), move || {
-            let (shared, title) = (Rc::clone(&shared), title.clone());
-            Banner(format!("__ended:{panel}"), rect, move || EndedPanel(&shared, panel, title.clone(), opens));
+        cranpose::key(("ended", panel.id), move || {
+            let (shared, panel) = (Rc::clone(&shared), panel.clone());
+            Banner(format!("__ended:{}", panel.id), rect, move || EndedPanel(&shared, panel.clone()));
         });
     }
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
@@ -1638,16 +1644,16 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
     });
 }
 
-const ENDED_TEXT: &str = "Changes that it did not save are lost.";
-
-/// A program that ended without a wish of the person. The panel stays until a click.
+/// A program that ended without a wish of the person, or that has a closed home. The panel stays until
+/// a click.
 #[composable(no_skip)]
-fn EndedPanel(shared: &Shared, panel: u64, title: String, opens: bool) {
+fn EndedPanel(shared: &Shared, shown: crate::ended_programs::Shown) {
     let shared = Rc::clone(shared);
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        let title = title.clone();
+        let (panel, button) = (shown.id, shown.button);
+        let (title, body) = (shown.title.clone(), shown.text.clone());
         Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
-            Message(Symbol::Info, title.clone(), ENDED_TEXT.into());
+            Message(Symbol::Info, title.clone(), body.clone());
         });
         let shared = Rc::clone(&shared);
         Row(
@@ -1657,9 +1663,9 @@ fn EndedPanel(shared: &Shared, panel: u64, title: String, opens: bool) {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
                 let close = act(&shared, UiAction::CloseEnded(panel));
                 PushButton(format!("ended:close:{panel}"), "Close".into(), ButtonKind::Normal, true, close);
-                if opens {
+                if let Some(button) = button {
                     let open = act(&shared, UiAction::OpenAgain(panel));
-                    PushButton(format!("ended:open:{panel}"), "Open Again".into(), ButtonKind::Primary, true, open);
+                    PushButton(format!("ended:open:{panel}"), button.into(), ButtonKind::Primary, true, open);
                 }
             },
         );

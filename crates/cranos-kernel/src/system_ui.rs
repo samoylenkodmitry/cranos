@@ -51,7 +51,7 @@ use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui_kit::{NetworkHelp, PopUp, Shared, act, choice, edit, open_choices, type_into};
+use crate::ui_kit::{Choice, NetworkHelp, PopUp, Shared, act, choice, edit, open_choices, type_into};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -200,8 +200,13 @@ impl Rows {
         });
     }
 
+    /// The value stands at the end of the row. A long one stands below the title, so that it leaves
+    /// room for the title.
     fn value(&self, title: impl Into<String>, value: impl Into<String>) {
-        let value = value.into();
+        let (title, value) = (title.into(), value.into());
+        if title.chars().count() + value.chars().count() > if is_narrow() { 34 } else { 60 } {
+            return self.row(title, value, || {});
+        }
         self.row(title, "", move || {
             Text(value.clone(), Modifier::empty(), text(palette().label_secondary, size::BODY));
         });
@@ -215,6 +220,11 @@ impl Rows {
             text(palette().label_secondary, size::CAPTION),
         );
     }
+}
+
+/// A window of the settings has only 300 points for its page on such a screen.
+fn is_narrow() -> bool {
+    crate::fb::screen_dims().0 < 1000
 }
 
 fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiAction) {
@@ -423,39 +433,71 @@ fn lock_page(shared: &Shared) {
     }
 }
 
+/// The tag of the choice of the city.
+pub const TIME_ZONE: &str = "time:zone";
+/// Tag of the page that shows the state of the computer.
+pub const DIAGNOSTICS: &str = "settings:triage";
+
+/// Shows the page with a setting and then its choice. `tag` is the tag of its control.
+pub fn show_setting(s: &mut UiShared, tag: &'static str) {
+    let page = match tag {
+        TIME_ZONE => SystemTab::General,
+        DIAGNOSTICS => SystemTab::Triage,
+        _ => return,
+    };
+    select_tab(s, page);
+    // A window that opens closes the menus, so the choice comes after it.
+    s.actions.extend([UiAction::WinOpen(AppId::Triage), UiAction::OpenSetting(tag)]);
+}
+
+/// Opens the choice of a setting at the pointer.
+pub fn open_choice_of(shared: &Shared, tag: &str) {
+    if tag == TIME_ZONE {
+        open_choices(shared, zone_choices(shared));
+    }
+}
+
+/// The first line shows the present value on the button. A region opens the menu of its cities.
+fn zone_choices(shared: &Shared) -> Vec<Choice> {
+    let chosen = crate::system_config::time().zone;
+    let set = |zone| act(shared, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
+    let found = crate::local_time::found_zone();
+    let none = found.map_or_else(|| "Not set, the clock shows UTC".into(), |zone| format!("Automatic ({})", zone.city()));
+    let mut lines = vec![choice(none, chosen.is_none(), set(None))];
+    if let Some(zone) = chosen.filter(|zone| *zone != Zone::UTC) {
+        lines.push(choice(zone.city(), true, || {}));
+    }
+    let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
+    regions.sort_unstable();
+    regions.dedup();
+    for region in regions {
+        let sh = Rc::clone(shared);
+        lines.push(choice(format!("{region}…"), false, move || {
+            let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
+            cities.sort_by(|a, b| a.0.cmp(&b.0));
+            let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
+            open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, chosen == Some(zone), set(zone))).collect());
+        }));
+    }
+    lines.push(choice("UTC", chosen == Some(Zone::UTC), set(Some(Zone::UTC))));
+    lines
+}
+
 /// Time zone and form of the clock.
 fn date_rows(shared: &Shared) {
     let rows = Rows::default();
     let time = crate::system_config::time();
-    let found = crate::local_time::found_zone();
-    let detail = match (time.zone, found) {
+    let detail = match (time.zone, crate::local_time::found_zone()) {
         (Some(_), _) => "",
         (None, Some(_)) => "CranOS uses the time zone of the Linux system on this computer.",
-        (None, None) => "The clock shows UTC until you choose a city.",
+        (None, None) if crate::local_time::zones_differ() => {
+            "The Linux systems on this computer have different time zones. Choose your city."
+        }
+        (None, None) => "Choose your city.",
     };
     let sh = Rc::clone(shared);
     rows.row("Time zone", detail, move || {
-        let automatic = found.map_or_else(|| "Automatic".into(), |zone| format!("Automatic ({})", zone.city()));
-        let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
-        // The first line shows the present value on the button. A region opens the menu of its cities.
-        let mut lines = vec![choice(automatic, time.zone.is_none(), set(None))];
-        if let Some(zone) = time.zone.filter(|zone| *zone != Zone::UTC) {
-            lines.push(choice(zone.city(), true, || {}));
-        }
-        let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
-        regions.sort_unstable();
-        regions.dedup();
-        for region in regions {
-            let sh = Rc::clone(&sh);
-            lines.push(choice(format!("{region}…"), false, move || {
-                let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
-                cities.sort_by(|a, b| a.0.cmp(&b.0));
-                let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
-                open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, time.zone == Some(zone), set(zone))).collect());
-            }));
-        }
-        lines.push(choice("UTC", time.zone == Some(Zone::UTC), set(Some(Zone::UTC))));
-        PopUp(&sh, "time:zone", "Time zone", lines);
+        PopUp(&sh, TIME_ZONE, "Time zone", zone_choices(&sh));
     });
     let hours = time.clock == ClockStyle::Hours24;
     let next = if hours { ClockStyle::Hours12 } else { ClockStyle::Hours24 };
@@ -821,7 +863,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             if running {
                 button(&sh, "storage:stop", "Eject All", ButtonKind::Normal, UiAction::StopStorageService);
             } else {
-                button(&sh, "storage:start", "Start", ButtonKind::Primary, UiAction::StartStorageService);
+                button(&sh, "storage:start", "Open", ButtonKind::Primary, UiAction::StartStorageService);
             }
         });
         if let (Some(free), Some(total)) = (st.esp_free_mib, st.esp_total_mib) {
@@ -925,7 +967,8 @@ fn place_name(path: &str) -> String {
     let (vol, folder) = path.split_once('/').unwrap_or((path, ""));
     let vol = numbered_name(vol.trim_end_matches(':'), &crate::storage_bridge::snapshot_status().partitions);
     match folder.rsplit('/').next() {
-        Some(name) if !name.is_empty() => format!("{name} on {vol}"),
+        // The folder of CranOS is no place that a person knows.
+        Some(name) if !name.is_empty() && !folder.eq_ignore_ascii_case("cranos") => format!("{name} on {vol}"),
         _ => vol,
     }
 }
@@ -1029,7 +1072,7 @@ fn image_rows(store: &Rc<StorageSnapshot>, shared: &Shared) {
         let rows = Rows::default();
         if st.discovered_images.is_empty() {
             let sh = Rc::clone(&sh);
-            rows.row("No image was found", "The App Installer makes an image for a new app.", move || {
+            rows.row("No image was found", "App Installer makes one for each new program.", move || {
                 button(&sh, "storage:installer", "Open App Installer", ButtonKind::Normal, UiAction::OpenAppInstaller);
             });
         }
@@ -1531,7 +1574,8 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             hint("Examples");
-            for name in ["keepassxc", "firefox", "vlc", "gimp", "obsidian"] {
+            let names = ["keepassxc", "firefox", "vlc", "gimp", "obsidian"];
+            for name in names.into_iter().take(if is_narrow() { 3 } else { 5 }) {
                 let search = edit(&sh, move |s| {
                     s.installer_query = name.into();
                     s.actions.push(UiAction::InstallerSearch);
@@ -1628,10 +1672,7 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
 }
 
 /// Behind "Details" of an install without the graphics card.
-const NO_DRIVER: &str = "The file pkgbuilder.img has no driver for the graphics card. Copy a file with the driver to the disk. \
-    Set Graphics of the container to Venus GPU in Containers & Storage. Then install the program again. \
-    scripts/linux_app/build_pkgbuilder.py in the source of CranOS builds such a file with the option --venus. \
-    docs/venus-guest.md has the steps.";
+const NO_DRIVER: &str = "The file pkgbuilder.img has no driver for the graphics card.";
 
 /// Icon, name and description of a package with a button that selects it.
 #[composable]

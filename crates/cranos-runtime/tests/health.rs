@@ -72,6 +72,12 @@ fn a_fault_comes_first_and_hides_the_good_words_about_the_same_part() {
 }
 
 #[test]
+fn a_hot_processor_says_why_it_is_slow() {
+    let parts = parts("  [WARN] CPU thermal: 91 C @ 2200 MHz, thermal tier 3/3, fan setting 31%\n  [OK] CPU MCA crash banks clean");
+    assert_eq!(parts, [part("Processor", State::Warning, "91 °C. It is hot, so it runs slower. Look at the fans and remove the dust.")]);
+}
+
+#[test]
 fn a_clock_without_a_check_is_a_warning() {
     let parts = parts("[OK] CPU MCA crash banks clean\n[WARN] Processor clock: 1.0 MHz, from a fixed value.");
     assert_eq!(parts, [part("Processor", State::Warning, "No second timer checked its clock. The time of day can drift.")]);

@@ -187,6 +187,16 @@ def keep_and_remove(port, capture):
     dock.choose("item:dock")
     d.post("/input", dict(type="key", code="Escape"))
     dock.shows(files, settings, NOTES, DRAWING, installer)
+    # Models was in the dock of earlier versions. A right click brings it back.
+    models = "builtin:models"
+    d.press(tag="dock:launcher")
+    assert dock.menu("launcher:app:models")["item:dock"] == "Keep in Dock"
+    dock.choose("item:dock")
+    d.post("/input", dict(type="key", code="Escape"))
+    dock.shows(files, settings, NOTES, DRAWING, installer, models)
+    dock.menu("dock:models")
+    dock.choose("item:dock")
+    dock.shows(files, settings, NOTES, DRAWING, installer)
     d.press(tag="dock:installer")
     wait(lambda: d.controls(tag="installer:query"), "the icon does not open the App Installer")
     d.post("/desktop", dict(action="close", app="triage"))

@@ -198,7 +198,12 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
     let changed = matches!(reply, Reply::Changed | Reply::Cut(_) | Reply::Full);
     match target {
         _ if reply == Reply::Ignored => return false,
-        InputTarget::EditorBody => s.editor.dirty |= changed,
+        InputTarget::EditorBody => {
+            if changed {
+                s.editor.dirty = true;
+                crate::work_state::editor_edit();
+            }
+        }
         // The terminal runs no command that lost its end.
         InputTarget::TerminalCmd => s.terminal.input_overflow = !empty && (s.terminal.input_overflow || reply == Reply::Full),
         _ => {}

@@ -68,15 +68,31 @@ def counts(d):
     return found
 
 
-def rounds(d, folder):
+WORK_BYTES = 32 << 10
+WORK_LINES = WORK_BYTES // 16
+
+
+def rounds(d, folder, *, strict=False):
     """The number in each of the two files. Every line of a file must have the same text."""
     found = []
     for worker in "ab":
-        lines = set((text(d, f"{folder}/work-{worker}") or f"{worker} 0\n").splitlines())
+        raw = text(d, f"{folder}/work-{worker}")
+        if strict:
+            assert raw is not None, f"{folder}/work-{worker} is missing"
+            encoded = raw.encode("utf-8")
+            assert len(encoded) == WORK_BYTES, f"{folder}/work-{worker} has {len(encoded)} bytes, expected {WORK_BYTES}"
+            split = raw.splitlines()
+            assert len(split) == WORK_LINES, f"{folder}/work-{worker} has {len(split)} lines, expected {WORK_LINES}"
+            lines = set(split)
+        else:
+            lines = set((raw or f"{worker} 0\n").splitlines())
         assert len(lines) == 1, f"{folder}/work-{worker} has {sorted(lines)[:4]}"
         name, number = lines.pop().split()
         assert name == worker, (name, worker)
-        found.append(int(number))
+        value = int(number)
+        if strict:
+            assert value >= 3, f"{folder}/work-{worker} only reached round {value}"
+        found.append(value)
     fault = text(d, f"{folder}/broken")
     assert not fault, f"{folder}: {fault}"
     return found
@@ -166,7 +182,7 @@ def exercise(d, cycles, few_cores):
         wait(f"abrupt program start {cycle + 1}", 20, lambda: starts(d, ABRUPT) >= cycle + 1)
         wait_app_released(d, idle)
         assert starts(d, ABRUPT) == cycle + 1, f"abrupt run {cycle + 1} started {starts(d, ABRUPT)} times"
-        rounds(d, ABRUPT)
+        rounds(d, ABRUPT, strict=True)
     stopped = counts(d)["stopped"] - before_abrupt
     print(
         f"  {abrupt_cycles} abrupt power-offs during file requests: {stopped} stopped in flight, files are whole",

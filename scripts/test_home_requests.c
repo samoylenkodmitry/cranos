@@ -6,14 +6,16 @@
 // folder. A wrong text goes to the file "broken". An error of the system is no fault here, because the
 // test takes the disk away. The thread then starts its round again. A third thread asks for the free
 // space all the time. The kernel of the guest keeps no answer to that, so nearly always a request waits.
-// With a second argument "abrupt", an extra thread on a dedicated CPU issues HC_SHUTDOWN while a
-// statvfs request is in flight on another CPU.
+// With a second argument "abrupt", a pinned thread sends VFS2 OP_STATFS hypercalls directly on one
+// vCPU while a sibling thread on another vCPU issues HC_SHUTDOWN right after the request enters
+// direct_vfs::run(), alongside the concurrent FUSE file writers.
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdalign.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,9 +27,18 @@
 
 enum { WIDTH = 1120, HEIGHT = 700, LINE = 16, SIZE = 32 << 10 };
 
-static _Atomic unsigned completed_rounds = 0;
-static _Atomic unsigned statvfs_seq = 0;
-static _Atomic int active_statvfs = 0;
+#define HC_SHUTDOWN    0xC4A00003ULL
+#define HC_VFS_RO      0xC4A00012ULL
+#define VFS2_MAGIC     0x56465332U
+#define VFS_OP_STATFS  14U
+#define VFS_HDR_BYTES  32U
+#define VFS_PAGE_BYTES 4096U
+
+static _Atomic unsigned completed_rounds[2] = {0, 0};
+static _Atomic int direct_ready = 0;
+static _Atomic unsigned direct_seq = 0;
+static _Atomic int direct_in_flight = 0;
+static alignas(4096) unsigned char direct_rpc_page[VFS_PAGE_BYTES];
 
 static void rest(long ms) {
     nanosleep(&(struct timespec){ms / 1000, ms % 1000 * 1000000}, NULL);
@@ -48,9 +59,32 @@ static void spin_us(uint64_t us) {
     }
 }
 
+static uint64_t vfs_hypercall(void *page, size_t len) {
+#if defined(__x86_64__)
+    uint64_t result = HC_VFS_RO;
+    __asm__ volatile("vmmcall" : "+a"(result) : "b"(page), "c"(len) : "memory");
+    return result;
+#else
+    (void)page;
+    (void)len;
+    return UINT64_MAX;
+#endif
+}
+
+static void pack_statfs(unsigned char *buf, const char *path) {
+    uint32_t path_len = (uint32_t)strlen(path);
+    memset(buf, 0, VFS_HDR_BYTES);
+    uint32_t magic = VFS2_MAGIC;
+    uint16_t op = VFS_OP_STATFS;
+    memcpy(buf + 0, &magic, 4);
+    memcpy(buf + 4, &op, 2);
+    memcpy(buf + 20, &path_len, 4);
+    memcpy(buf + VFS_HDR_BYTES, path, path_len);
+}
+
 static void power_off_now(void) {
 #if defined(__x86_64__)
-    register uint64_t rax __asm__("rax") = 0xC4A00003ULL; /* HC_SHUTDOWN */
+    register uint64_t rax __asm__("rax") = HC_SHUTDOWN;
     register uint64_t rbx __asm__("rbx") = 0;
     __asm__ volatile("vmmcall" : "+r"(rax) : "r"(rbx) : "memory");
 #endif
@@ -90,6 +124,33 @@ static void pin_worker_cpus(long exclude_cpu) {
     (void)sched_setaffinity(0, sizeof(set), &set);
 }
 
+static void *direct_vfs_worker(void *raw) {
+    const char *path = (const char *)raw;
+    pin_single_cpu(0);
+    memset(direct_rpc_page, 0, sizeof(direct_rpc_page));
+    while (atomic_load(&completed_rounds[0]) < 3 || atomic_load(&completed_rounds[1]) < 3)
+        rest(5);
+    // Warm up and prove the direct VFS2 OP_STATFS request succeeds against storage-service.
+    for (;;) {
+        pack_statfs(direct_rpc_page, path);
+        uint64_t rc = vfs_hypercall(direct_rpc_page, sizeof(direct_rpc_page));
+        uint16_t status = 0xffffu;
+        memcpy(&status, direct_rpc_page + 6, 2);
+        if (rc != UINT64_MAX && status == 0)
+            break;
+        rest(5);
+    }
+    atomic_store_explicit(&direct_ready, 1, memory_order_release);
+    for (;;) {
+        pack_statfs(direct_rpc_page, path);
+        atomic_store_explicit(&direct_in_flight, 1, memory_order_release);
+        atomic_fetch_add_explicit(&direct_seq, 1, memory_order_release);
+        (void)vfs_hypercall(direct_rpc_page, sizeof(direct_rpc_page));
+        atomic_store_explicit(&direct_in_flight, 0, memory_order_release);
+    }
+    return NULL;
+}
+
 struct abrupt_args {
     long killer_cpu;
     uint64_t delay_us;
@@ -100,14 +161,12 @@ static void *stop_during_request(void *raw) {
     free(raw);
     if (cfg.killer_cpu > 0)
         pin_single_cpu(cfg.killer_cpu);
-    while (atomic_load(&completed_rounds) < 6)
+    while (!atomic_load_explicit(&direct_ready, memory_order_acquire))
         rest(5);
-    // Keep the killer vCPU busy briefly so Linux schedules vfs_ro on another vCPU.
-    spin_us(2000);
     uint64_t cap = now_ns() + 200000000ULL;
-    unsigned seen = atomic_load(&statvfs_seq);
+    unsigned seen = atomic_load_explicit(&direct_seq, memory_order_acquire);
     while (now_ns() < cap) {
-        unsigned cur = atomic_load(&statvfs_seq);
+        unsigned cur = atomic_load_explicit(&direct_seq, memory_order_acquire);
         if (cur == seen) {
 #if defined(__x86_64__)
             __asm__ volatile("pause" ::: "memory");
@@ -116,7 +175,7 @@ static void *stop_during_request(void *raw) {
         }
         seen = cur;
         spin_us(cfg.delay_us);
-        if (atomic_load(&active_statvfs) > 0)
+        if (atomic_load_explicit(&direct_in_flight, memory_order_acquire) > 0)
             break;
     }
     power_off_now();
@@ -167,7 +226,7 @@ static void *use_files(void *which) {
                 continue;
             if (length != SIZE || memcmp(found, text, SIZE))
                 broken(worker, round, "reads another text");
-            atomic_fetch_add(&completed_rounds, 1);
+            atomic_fetch_add(&completed_rounds[worker == 'b' ? 1 : 0], 1);
             break;
         }
     }
@@ -176,14 +235,9 @@ static void *use_files(void *which) {
 
 static void *ask(void *folder) {
     struct statvfs space;
-    for (;;) {
-        atomic_fetch_add(&active_statvfs, 1);
-        atomic_fetch_add(&statvfs_seq, 1);
-        int failed = statvfs(folder, &space);
-        atomic_fetch_sub(&active_statvfs, 1);
-        if (failed)
+    for (;;)
+        if (statvfs(folder, &space))
             rest(50);
-    }
     return NULL;
 }
 
@@ -214,7 +268,8 @@ int main(int argc, char **argv) {
         if (!cfg)
             return 6;
         cfg->killer_cpu = killer_cpu;
-        cfg->delay_us = 25ULL + (uint64_t)((run ? run - 1 : 0) % 5) * 20ULL;
+        cfg->delay_us = 15ULL + (uint64_t)((run ? run - 1 : 0) % 5) * 15ULL;
+        pthread_create(&thread, NULL, direct_vfs_worker, (void *)"/mounts/work");
         pthread_create(&thread, NULL, stop_during_request, cfg);
     }
     // The window changes all the time, so each turn of the desktop is long.

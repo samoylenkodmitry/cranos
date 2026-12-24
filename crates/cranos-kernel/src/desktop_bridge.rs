@@ -371,7 +371,8 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
             continue;
         }
         if app == AppId::Guest {
-            if let Some(fg) = live_surfaces.first()
+            let common = live_window::common_binding();
+            if let Some(fg) = live_surfaces.iter().find(|live| Some(live.binding) == common)
                 && !emitted_live.contains(&fg.binding)
             {
                 emitted_live.push(fg.binding);

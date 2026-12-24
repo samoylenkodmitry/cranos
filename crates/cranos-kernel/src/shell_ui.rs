@@ -146,6 +146,14 @@ impl Front {
         }
     }
 
+    /// The window of a guest that has windows of its own.
+    fn guest_window(&self) -> Option<HostWindowId> {
+        match self {
+            Self::Guest(host, _) => Some(*host),
+            _ => None,
+        }
+    }
+
     fn name(&self) -> String {
         match self {
             Self::Desktop => String::from("Desktop"),
@@ -198,7 +206,7 @@ fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
             add(Slot::Host { owner: bar.owner, index }, menu.title.clone());
         }
     }
-    if guest && crate::live_window::focused_container_info().is_some() {
+    if guest && crate::live_window::container_info(front.guest_window()).is_some() {
         add(Slot::Own(BarMenu::Container), String::from("Container"));
     }
     add(Slot::Own(BarMenu::Window), String::from("Window"));
@@ -474,7 +482,7 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
             Slot::Own(BarMenu::System) => ("__system_menu", system_menu(&shared, d)),
             Slot::Own(BarMenu::App) => ("__app_menu", app_menu(&shared, &front)),
             Slot::Own(BarMenu::Window) => ("__window_menu", window_menu(&shared, d, &front)),
-            Slot::Own(BarMenu::Container) => ("__container_menu", container_menu(&shared)),
+            Slot::Own(BarMenu::Container) => ("__container_menu", container_menu(&shared, &front)),
             Slot::Host { owner, index } => ("__app_menubar", host_menu(&shared, d, owner, index)),
         };
         if !items.is_empty() {
@@ -605,7 +613,7 @@ pub fn window_name(id: AppId) -> String {
 /// no guest.
 pub fn quit(id: AppId) -> UiAction {
     if id == AppId::Guest && crate::live_window::common_window_name().is_some() {
-        return quit_guest(crate::live_window::surface());
+        return quit_guest(crate::live_window::common_surface());
     }
     UiAction::WinClose(id)
 }
@@ -675,7 +683,7 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
     let mut windows = Vec::new();
     let is_front = |id| matches!(front, Front::Builtin(f) if *f == id);
     for id in crate::dock_ui::open_apps(d) {
-        let command = Command::new(id.name(), act(shared, UiAction::WinOpen(id)));
+        let command = Command::new(id.name(), act(shared, UiAction::open(id)));
         windows.push(command.checked(is_front(id)).into());
     }
     for guest in crate::live_window::common_guests() {
@@ -707,8 +715,8 @@ fn tile_command(shared: &Shared, d: &DesktopState) -> MenuItem {
         .into()
 }
 
-fn container_menu(shared: &Shared) -> Vec<MenuItem> {
-    let Some(info) = crate::live_window::focused_container_info() else {
+fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
+    let Some(info) = crate::live_window::container_info(front.guest_window()) else {
         return Vec::new();
     };
     let surface = info.binding.surface;
@@ -727,8 +735,9 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
     let sessions = crate::live_window::active_sessions_info();
     if sessions.len() >= 2 {
         items.push(MenuItem::Separator);
-        for (other, label, front) in sessions {
-            let run: Rc<dyn Fn()> = if front {
+        for (other, label) in sessions {
+            let chosen = other == surface;
+            let run: Rc<dyn Fn()> = if chosen {
                 Rc::new(change(shared, |_| {}))
             } else {
                 Rc::new(act(shared, UiAction::SelectGuest(surface, other)))
@@ -736,7 +745,7 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
             items.push(
                 Command::new(label, move || run())
                     .tag(format!("menu:container:{other}"))
-                    .checked(front)
+                    .checked(chosen)
                     .into(),
             );
         }
@@ -754,7 +763,7 @@ fn container_menu(shared: &Shared) -> Vec<MenuItem> {
         let run = act(shared, UiAction::SetWinRecoveryDesktop(!open));
         items.push(Command::new(label, run).tag("menu:recovery").into());
     }
-    let all = act(shared, UiAction::SelectGuest(surface, 0));
+    let all = act(shared, UiAction::ShowContainers { dock: false });
     items.push(Command::new("All Containers…", all).tag("menu:containers").into());
     items.push(MenuItem::Separator);
     let close = act(shared, UiAction::CloseGuest(surface));

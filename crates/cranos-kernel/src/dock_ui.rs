@@ -78,7 +78,7 @@ impl Program {
 
     fn open(&self) -> UiAction {
         match self {
-            Self::Builtin(id) => UiAction::WinOpen(*id),
+            Self::Builtin(id) => UiAction::open(*id),
             Self::Linux { index, .. } => UiAction::OpenOrResumeContainer(*index),
             Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, dock: false },
         }
@@ -229,7 +229,7 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
         open: false,
         movable: false,
         on_click: Action::new(move || {
-            shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
+            shared.borrow_mut().actions.push(UiAction::dock_click(id));
         }),
     }
 }
@@ -624,7 +624,7 @@ fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<Menu
                 } else {
                     String::new()
                 };
-                let click = move || shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
+                let click = move || shared.borrow_mut().actions.push(UiAction::dock_click(id));
                 Command::new(id.name(), click).hint(state)
             }
             Program::Linux { label, .. } | Program::Guest(CommonGuest { label, .. }) => {

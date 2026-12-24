@@ -4,6 +4,7 @@
 //! opaque, so the host copies them and blends the corner rows only.
 
 use cranpose::WindowLevel;
+use cranpose::prelude::Color;
 
 use crate::theme::radius;
 
@@ -94,17 +95,41 @@ impl Corners {
         }
     }
 
-    /// Number of pixels at each end of a row that belong to the corner or to the edge line.
-    /// `from_edge` counts rows from the nearer horizontal edge.
-    pub fn inset(&self, from_edge: u32, line: u32) -> u32 {
+    /// Draws the line of [`WindowEdge`](crate::chrome::WindowEdge) in `rows` of a window surface.
+    /// These rows hold a new picture without this line. The result is opaque.
+    pub fn line(&self, rgba: &mut [u8], width: u32, height: u32, rows: core::ops::Range<u32>, line: Color) {
         let r = self.radius;
-        if from_edge >= r {
-            return line;
+        if width < 2 * r.max(1) || height < 2 * r.max(1) {
+            return;
         }
-        let dy = r as f32 - from_edge as f32 - 0.5;
-        let inner = (r - line.min(r)) as f32 - 0.5;
-        let half = libm::sqrtf((inner * inner - dy * dy).max(0.0));
-        (libm::ceilf(r as f32 - half) as u32).clamp(line, r)
+        let ink = [line.r(), line.g(), line.b()].map(|c| c * 255.0);
+        for y in rows {
+            let from_edge = y.min(height - 1 - y);
+            let mut draw = |x: u32| {
+                let cover = self.line_cover(x.min(width - 1 - x), from_edge) * line.a();
+                let at = (y as usize * width as usize + x as usize) * 4;
+                if let Some([red, green, blue, alpha]) = rgba.get_mut(at..at + 4) {
+                    for (old, ink) in [red, green, blue].into_iter().zip(ink) {
+                        *old = libm::roundf(f32::from(*old) + (ink - f32::from(*old)) * cover) as u8;
+                    }
+                    *alpha = 255;
+                }
+            };
+            let side = if from_edge == 0 { width / 2 } else if from_edge < r { r } else { 1 };
+            (0..side).for_each(&mut draw);
+            (width - side..width).for_each(&mut draw);
+        }
+    }
+
+    /// Part of a pixel below the line. `x` and `y` count from the nearer edges.
+    fn line_cover(&self, x: u32, y: u32) -> f32 {
+        let r = self.radius;
+        if x >= r || y >= r {
+            return if x == 0 || y == 0 { 1.0 } else { 0.0 };
+        }
+        let (dx, dy) = ((r - x) as f32 - 0.5, (r - y) as f32 - 0.5);
+        let out = r as f32 - libm::sqrtf(dx * dx + dy * dy);
+        (out + 0.5).clamp(0.0, 1.0) - (out - 0.5).clamp(0.0, 1.0)
     }
 }
 
@@ -252,10 +277,6 @@ mod tests {
         for y in 11..29 {
             assert!((0..w).all(|x| alpha(x, y) == 255));
         }
-        for y in 0..11 {
-            let inset = corners.inset(y, 1);
-            assert!((inset..w - inset).all(|x| alpha(x, y) == 255), "{y} {inset}");
-        }
     }
 
     #[test]
@@ -264,6 +285,5 @@ mod tests {
         let mut rgba = vec![255u8; 32 * 32 * 4];
         corners.cut(&mut rgba, 32, 32);
         assert!(rgba.iter().all(|&b| b == 255));
-        assert_eq!(corners.inset(0, 0), 0);
     }
 }

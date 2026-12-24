@@ -558,7 +558,8 @@ def shared_guest(d):
     dock.choose("item:quit")
     wait_until(lambda: surfaces(d.get("/vm/window")) == {group, twins}, lambda: d.get("/vm/window"))
     wait_windows(d, f"focus of {host} again", lambda ws: ws[host]["focused"])
-    assert not common_window()["open"], common_window()
+    # The common window shows the program that is left, behind the other window.
+    assert common_window()["open"] and list(names()) == ["Backup"], (common_window(), names())
 
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
@@ -850,11 +851,12 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
-def run(doc, programs, exercise, scripts={}, **machine):
+def run(doc, programs, exercise, scripts={}, x11={}, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
-    `programs` is only in the image."""
+    `programs` is only in the image. `x11` names the C file and the arguments of a program for the
+    X11 display. Such a program has no windows of its own."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -870,10 +872,18 @@ def run(doc, programs, exercise, scripts={}, **machine):
                         HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                        check=True)
         starts = {}
-        texts = {name.split("+")[0]: START.replace("{arguments}", name) for name, _ in programs}
+        texts = {name.split("+")[0]: START.replace("{arguments}", name) for name, _ in programs if name not in x11}
         for name, text in {**texts, **scripts}.items():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(text)
+        for name, (source, *words) in x11.items():
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / source, "-o", tmp / name,
+                            "-lX11"], check=True)
+            starts[f"/x11-{name}"] = tmp / name
+            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+            script.write_text(f"#!/bin/bash\nexec /mnt/x11-{name} {' '.join(words)}\n")
+            starts[f"/apps/{name}.x11"] = mark = tmp / f"{name}.x11"
+            mark.touch()
         for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)

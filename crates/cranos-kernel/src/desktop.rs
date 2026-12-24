@@ -642,7 +642,20 @@ impl DesktopState {
         self.context_menu = Some((wx, wy));
     }
 
-    pub fn open_or_focus(&mut self, id: AppId) {
+    /// Opens the window of a built-in app and brings it to the front. The last used guest can have
+    /// windows of its own. The common window of the guests stays as it is then, and the result is
+    /// `false`.
+    pub fn open_or_focus(&mut self, id: AppId) -> bool {
+        if id == AppId::Guest && crate::live_window::last_guest_has_own_windows() {
+            self.close_popovers();
+            return false;
+        }
+        self.bring_to_front(id);
+        true
+    }
+
+    /// Opens the window of a built-in app, whatever the guests show.
+    pub fn bring_to_front(&mut self, id: AppId) {
         let cur_ws = self.active_ws;
         let was_open = self.windows[id.index()].open;
         if !was_open {

@@ -11,7 +11,7 @@
 
 use super::{
     NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
-    ensure_store_open, run, write_index,
+    ensure_store_open, run, wipe, write_index,
 };
 use crate::cpu::now_nanos;
 use crate::nvme;
@@ -78,7 +78,10 @@ static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 /// Queues a copy. It replaces an older copy of the same program.
 pub fn start(copy: Copy) {
     cancel(&copy.key);
-    cancel_prefetch_for(&copy.key);
+    cancel_prefetch_for(|key| key == copy.key);
+    if !wipe::allows(&copy.key) {
+        return;
+    }
     JOBS.lock().push_back(Job {
         key: copy.key.clone(),
         prepared: copy.prepared,
@@ -101,7 +104,16 @@ pub fn step() -> bool {
     REMOVALS.lock().splice(0..0, removals);
     let creating = super::create::step() | removing;
     // A poll can reach the other functions of this file, so it runs without the lock.
-    let Some(mut job) = JOBS.lock().pop_front() else { return creating };
+    let next = JOBS.lock().pop_front();
+    let Some(mut job) = next else {
+        if super::create::is_ending() {
+            wipe::stop();
+            return creating;
+        }
+        return wipe::step() | creating;
+    };
+    // The copy can take a block that gets zeros now.
+    wipe::stop();
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Pending => JOBS.lock().push_front(job),
         Poll::Ready(Ok(())) => {}
@@ -164,6 +176,12 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
+/// Like [`cancel`] for all copies with such a name.
+pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
+    let keys: Vec<String> = JOBS.lock().iter().map(|job| job.key.clone()).filter(|key| ends(key)).collect();
+    keys.iter().for_each(|key| cancel(key));
+}
+
 /// Ends the jobs of prepared programs. A restart does not wait for them.
 pub fn cancel_prepared() {
     let prepared: Vec<_> = JOBS.lock().iter().filter(|job| job.prepared).map(|job| job.key.clone()).collect();
@@ -184,6 +202,7 @@ pub fn abandon() {
     DONE_MIB.store(0, Ordering::Relaxed);
     JOBS.lock().clear();
     REMOVALS.lock().clear();
+    wipe::stop();
     super::create::abandon();
 }
 
@@ -286,13 +305,13 @@ async fn write(copy: Copy) -> Result<(), String> {
 }
 
 /// The open store of one job. It ends when the store opens again, because the index can be another one.
-struct Output {
-    number: u64,
+pub(super) struct Output {
+    pub(super) number: u64,
     disk: nvme::OpenDisk,
 }
 
 impl Output {
-    async fn open() -> Result<Self, String> {
+    pub(super) async fn open() -> Result<Self, String> {
         let mut limit = now_nanos() + OPEN_LIMIT_NS;
         loop {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
@@ -319,14 +338,14 @@ impl Output {
         }
     }
 
-    fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
         store.map(act).ok_or_else(|| format!("{STORE_FILE_PATH} opened again"))
     }
 
     /// Changes the index and waits until the change is on the disk.
-    async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let value = self.store(|store| {
             store.changes += 1;
             change(store)
@@ -335,14 +354,14 @@ impl Output {
         Ok(value)
     }
 
-    async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
+    pub(super) async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
         let ranges = self
             .store(|store| store.translate_slices(at, data.len()))?
             .ok_or("snapshot store write out of extent bounds")?;
         self.command(nvme::Job::write(self.disk, ranges, data.to_vec())).await
     }
 
-    async fn flush(&mut self) -> Result<(), String> {
+    pub(super) async fn flush(&mut self) -> Result<(), String> {
         self.command(nvme::Job::flush(self.disk)).await
     }
 

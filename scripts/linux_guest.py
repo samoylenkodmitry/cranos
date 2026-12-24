@@ -1,4 +1,5 @@
 """Start Linux catalog entries and measure guest memory for the CranOS boot tests."""
+import json
 import time
 
 
@@ -47,8 +48,13 @@ def live_bytes(desktop):
 
     A closed application leaves a warm snapshot for its next start.
     """
-    saved = desktop.get("/vm/snapshots")["snapshots"]
-    return arena_bytes(desktop) - sum(s["footprint_mib"] << 20 for s in saved)
+    memory = desktop.get("/vm/snapshots")
+    if "snapshot_bytes" in memory:
+        # The Linux base and a saved program can share physical frames.
+        assert 0 <= memory["snapshot_bytes"] <= memory["sparse_guest_ram_bytes"] <= memory["vm_arena_used_bytes"], memory
+        return memory["vm_arena_used_bytes"] - memory["snapshot_bytes"]
+    # Earlier EFI images report only the size of each copy.
+    return arena_bytes(desktop) - sum(s["footprint_mib"] << 20 for s in memory["snapshots"])
 
 
 def wait_released(desktop, timeout=15):
@@ -61,10 +67,12 @@ def wait_released(desktop, timeout=15):
     deadline = time.monotonic() + timeout
     while True:
         info = desktop.get("/vm/window")
-        if not info["active"] and not live_bytes(desktop):
+        if not info["active"] and live_bytes(desktop) == 0:
             break
         assert time.monotonic() < deadline, (info, arena_bytes(desktop), desktop.get("/vm/snapshots"))
         time.sleep(.05)
     assert not info["frame_bytes"], info
-    desktop.client.delete("/vm/snapshots")
-    assert arena_bytes(desktop) == 0, desktop.get("/vm/snapshots")
+    # A later GET can already include the next Linux base. Check the reply to DELETE.
+    cleared = json.loads(desktop.client.delete("/vm/snapshots"))["snapshots"]
+    used = cleared["vm_arena_used_bytes"] if "vm_arena_used_bytes" in cleared else arena_bytes(desktop)
+    assert used == 0, cleared

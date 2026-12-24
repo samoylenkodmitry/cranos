@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Turn CranOS off with "Save and Shut Down" or restart it. The open programs must come back.
+
+Two programs show the typed text in the title of their window. A program that starts new has no text.
+Each case starts CranOS again with the same disks.
+
+normal: both programs and a window of CranOS come back at their places, after a shutdown and after a
+  restart. The check box in the question of a restart turns this off.
+power: the power fails after the memory is on the disk and before the list is there. It also fails in
+  the next start, after the list is empty. No program opens by itself. A click brings its old state back.
+stale: the boot disk takes no write, so the list stays there. A person opens a program. Its old state
+  must not come back a second time.
+full: the disk has no place for the memory. "Cancel" brings the programs back from the RAM. "Shut Down
+  Anyway" starts them new.
+image: another image of the programs lies on the disk.
+missing: the disk with the memory is not there, with both answers of the person.
+layout: another CranOS has another number for the devices of a guest. Give it with --other-layout.
+older: the memory comes from an older CranOS. Give it with --older.
+
+It needs the same tools as test_guest_windows_boot.py."""
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
+from linux_guest import start_entry
+from make_usb_image import build_image
+from test_close_boot import Person
+from test_ext4_boot import build_gpt_ext4_disk
+from test_guest_windows_boot import START, build_desktop, wait_windows, windows
+from test_shell_boot import turns_off
+from test_task_boot import probe
+
+MIB = 1 << 20
+BLOCK = 4096
+# The first partition of the test disk begins here.
+PARTITION = MIB
+NAMES = {"notes": "Notes", "letters": "Letters"}
+IN_PLACES = {"Typed abc": (40, 60), "Typed xy": (420, 200)}
+EMPTIED = "[reopen] the list has 0 program(s)"
+LISTED = re.compile(r"\[reopen\] the list has [1-9]")
+
+
+class Desk(Person):
+    """One start of CranOS."""
+
+    def log(self):
+        return self.log_path.read_text(errors="replace")
+
+    def told(self, text, timeout=60):
+        self.wait(text, lambda: text in self.log(), timeout)
+
+    def places(self):
+        return {w["title"]: (w["x"], w["y"], w["w"], w["h"]) for w in windows(self).values()}
+
+    def shows(self, *titles, timeout=60):
+        """Wait until the desktop has exactly these windows of programs."""
+        wait_windows(self, titles, lambda ws: sorted(w["title"] for w in ws.values()) == sorted(titles), timeout)
+
+    def stays(self, *titles, seconds=8):
+        """No other window opens in this time."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            assert self.titles() == sorted(titles), (titles, windows(self))
+            time.sleep(0.2)
+
+    def open(self, name):
+        start_entry(self, list(NAMES).index(name), saved=True)
+
+    def type(self, title, letters, at=None):
+        """Type into the window with this title. Then move it."""
+        [host] = [host for host, w in windows(self).items() if w["title"] == title]
+        self.click(self.center(self.control(tag="window:title", window_id=host)))
+        for letter in letters:
+            self.key(letter)
+        self.wait(letters, lambda: windows(self)[host]["title"] == title + letters)
+        if at:
+            grip, w = self.control(tag="window:title", window_id=host), windows(self)[host]
+            x, y = self.center(grip)
+            to = x + at[0] - round(w["x"]), y + at[1] - round(w["y"])
+            for action, point in (("down", (x, y)), ("move", to), ("move", to), ("up", to)):
+                self.post("/input", dict(type="mouse", action=action, x=point[0], y=point[1]))
+                time.sleep(0.1)
+
+    def two_programs(self):
+        self.open("notes")
+        self.shows("Typed ")
+        self.type("Typed ", "abc", IN_PLACES["Typed abc"])
+        self.open("letters")
+        self.shows("Typed ", "Typed abc")
+        self.type("Typed ", "xy", IN_PLACES["Typed xy"])
+
+    def ask(self, item):
+        self.press(tag="bar:system")
+        self.press(tag=f"menu:{item}")
+        self.control(tag="restart:confirm", reachable=True)
+        return self.controls(tag="restart:about")[0]["label"]
+
+    def save_and_shut_down(self):
+        about = self.ask("save-shutdown")
+        assert about == "Open programs come back at the next start.", about
+        self.press(tag="restart:confirm")
+
+    def turns_off(self):
+        turns_off(self.client, self.log_path, lambda: None)
+
+    def question(self, text):
+        self.wait(text, lambda: any(text in c["label"] for c in self.controls()), 90)
+
+
+class Computer:
+    def __init__(self, tmp, args):
+        self.tmp, self.args = tmp, args
+        self.esp, self.disk, self.cfg = tmp / "esp.img", tmp / "disk.img", tmp / "LINUX.CFG"
+        self.starts = 0
+        self.cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in NAMES.items()))
+        typing = START.replace("{arguments}", "typing")
+        self.image = build_desktop(tmp, args.bundle, [], scripts=dict.fromkeys(NAMES, typing), own_tools=False)
+        # Every image of CranOS gets the same size, so one can take the place of another.
+        self.size = max(efi.stat().st_size for efi in (args.efi, args.older, args.other_layout) if efi)
+        self.new_boot_disk(args.efi)
+        self.build_disk(self.disk, 4096)
+
+    def build_disk(self, disk, store_mib):
+        store = self.tmp / "snapshots.img"
+        others = {}
+        if store_mib:
+            with store.open("wb") as file:
+                for _ in range(store_mib):
+                    file.write(b"\1" * MIB)
+            others["cranos/snapshots.img"] = store
+        build_gpt_ext4_disk(str(self.image), str(disk), str(self.tmp / "root"), kernel=str(self.args.kernel),
+                            others=others)
+        shutil.rmtree(self.tmp / "root")
+        store.unlink(missing_ok=True)
+
+    def padded(self, efi):
+        data = efi.read_bytes()
+        return data + bytes(self.size - len(data))
+
+    def new_boot_disk(self, efi):
+        padded = self.tmp / "cranos.efi"
+        padded.write_bytes(self.padded(efi))
+        build_image(str(padded), str(self.esp), None, extra_esp_files=[
+            ("CRANOSBL.CPO", str(self.args.initrd)), ("LINUX.CFG", str(self.cfg))])
+        self.efi_at = self.esp.read_bytes().index(padded.read_bytes())
+
+    def install(self, efi):
+        """Put another CranOS into the file of the first one. Every other file stays."""
+        with self.esp.open("r+b") as file:
+            file.seek(self.efi_at)
+            file.write(self.padded(efi))
+
+    def change_image(self):
+        """Give the image of the programs another label. Its programs stay the same."""
+        subprocess.run(["tune2fs", "-L", "another", self.image], check=True, capture_output=True)
+        found = subprocess.run(["debugfs", "-R", "bmap /cranos/desktop.img 0", f"{self.disk}?offset={PARTITION}"],
+                               check=True, capture_output=True, text=True).stdout
+        with self.image.open("rb") as image, self.disk.open("r+b") as disk:
+            disk.seek(PARTITION + int(found) * BLOCK)
+            disk.write(image.read(BLOCK))
+
+    def start(self, label, case, esp=None, disk=None, **machine):
+        """Boot and run `case`. The computer loses its power after that."""
+        self.starts += 1
+        began = time.monotonic()
+        log = self.tmp / "serial.log"
+        disk = self.disk if disk is None else disk
+        capture = self.args.capture
+        try:
+            result = probe(self.tmp, esp or self.esp, model_disk=disk or None, **machine,
+                           exercise=lambda port: case(Desk(CranosClient("127.0.0.1", port), log, capture)))
+        finally:
+            shutil.copyfile(log, capture / f"{self.starts:02}-{label}.log")
+        print(f"  {label}: {time.monotonic() - began:.0f} s", flush=True)
+        return result
+
+    def fault_disk(self, image):
+        return FaultDisk(image, self.tmp / f"nbd-{self.starts}-{image.stem}")
+
+    def save(self):
+        """Start both programs, type into them, save and turn off."""
+        def case(d):
+            d.two_programs()
+            d.save_and_shut_down()
+            d.turns_off()
+        self.start("save", case)
+
+
+def same_places(d, places):
+    for title, (x, y, w, h) in places.items():
+        now = d.places()[title]
+        assert max(abs(a - b) for a, b in zip(now, (x, y, w, h))) <= 1, (title, now, places)
+
+
+def normal(pc):
+    places = {}
+
+    def first(d):
+        d.two_programs()
+        d.post("/desktop", dict(action="open", app="files", x=700, y=90, w=520, h=400))
+        d.ask("save-shutdown")
+        d.screen("save-question")
+        d.press(tag="restart:cancel")
+        places.update(d.places())
+        d.screen("save-before")
+        d.save_and_shut_down()
+        d.turns_off()
+
+    def next_start(d):
+        d.shows(*places)
+        d.control(tag="window:close", owner="desktop:files", reachable=True)
+        d.wait("the old places", lambda: d.places() and not time.sleep(0.5) and same_places(d, places) is None, 10)
+        d.screen("save-after")
+        print("PASS two programs and Files come back at their places after Save and Shut Down", flush=True)
+        d.type("Typed abc", "d")
+        about = d.ask("restart")
+        assert about == "Open programs come back at the next start.", about
+        d.screen("restart-question")
+        d.press(tag="restart:confirm")
+        d.told("Clean teardown and reboot")
+        d.wait("the next start", lambda: d.log().count("[CRANOS_READY]") == 2, 90)
+        d.shows("Typed abcd", "Typed xy")
+        print("PASS the programs come back after a restart", flush=True)
+        d.ask("restart")
+        d.press(tag="restart:reopen")
+        d.wait("the old question", lambda: d.controls(tag="restart:about")[0]["label"].startswith("Open programs can"))
+        d.screen("restart-off")
+        d.press(tag="restart:confirm")
+        d.wait("the third start", lambda: d.log().count("[CRANOS_READY]") == 3, 90)
+        time.sleep(5)
+        d.stays()
+        d.ask("restart")
+        assert d.controls(tag="restart:about")[0]["label"].startswith("Open programs can")
+        d.press(tag="restart:reopen")
+        d.press(tag="restart:cancel")
+        print("PASS without the check mark no program comes back, and CranOS remembers the choice", flush=True)
+
+    pc.start("first", first)
+    pc.start("next", next_start, allow_reboot=True)
+
+
+def by_hand(d, name, title, others=()):
+    """No program opened by itself. A click brings this one back with its old state."""
+    d.stays(*others)
+    d.open(name)
+    d.shows(title, *others)
+
+
+def power(pc):
+    esp, disk = pc.fault_disk(pc.esp), pc.fault_disk(pc.disk)
+
+    def before_the_list(d):
+        d.two_programs()
+        d.ask("save-shutdown")
+        time.sleep(3)
+        esp.open.clear()
+        d.press(tag="restart:confirm")
+        d.wait("the write of the list", lambda: esp.held == "write", 60)
+        assert not LISTED.search(d.log())
+        assert d.log().count("persisted") >= 2, d.log()[-3000:]
+        esp.cut_power()
+        disk.cut_power()
+        esp.open.set()
+
+    def after(d):
+        by_hand(d, "notes", "Typed abc")
+        by_hand(d, "letters", "Typed xy", ["Typed abc"])
+        d.save_and_shut_down()
+        d.turns_off()
+
+    pc.start("cut-1", before_the_list, esp=esp.uri, disk=disk.uri)
+    esp.close(), disk.close()
+    pc.start("after-1", after)
+    print("PASS a loss of power before the list keeps the saved memory", flush=True)
+
+    disk = pc.fault_disk(pc.disk)
+    cut = threading.Event()
+
+    def watch():
+        log = pc.tmp / "serial.log"
+        while not cut.is_set():
+            if log.exists() and EMPTIED in log.read_text(errors="replace"):
+                disk.cut_power()
+                cut.set()
+            time.sleep(0.005)
+
+    # The log of the last start has the same line.
+    (pc.tmp / "serial.log").unlink()
+    threading.Thread(target=watch, daemon=True).start()
+    pc.start("cut-2", lambda d: cut.wait(30) or d.wait("an empty list", cut.is_set), disk=disk.uri)
+    disk.close()
+    pc.start("after-2", lambda d: (by_hand(d, "notes", "Typed abc"), by_hand(d, "letters", "Typed xy", ["Typed abc"])))
+    print("PASS a loss of power in the next start keeps the saved memory and opens nothing", flush=True)
+
+
+def stale(pc):
+    pc.save()
+    esp = pc.fault_disk(pc.esp)
+    esp.fail.add("write")
+
+    def refused(d):
+        d.told("CranOS cannot write to its boot disk, so it did not reopen your programs. "
+               "Their memory is still saved.")
+        d.screen("list-stays")
+        by_hand(d, "notes", "Typed abc")
+        d.type("Typed abc", "d")
+
+    def after(d):
+        d.told("Notes did not open, because its memory from the last shutdown is not there any more. "
+               "Open Notes yourself.")
+        d.shows("Typed xy")
+        d.stays("Typed xy")
+        d.open("notes")
+        d.shows("Typed ", "Typed xy")
+
+    pc.start("refused", refused, esp=esp.uri)
+    esp.close()
+    pc.start("after-refused", after)
+    print("PASS an old list does not bring the old state of a used program back", flush=True)
+
+
+def full(pc):
+    small = pc.tmp / "small.img"
+    pc.build_disk(small, 64)
+    lost = "The disk has no place for the memory of Letters and Notes. They start new and lose their unsaved work."
+
+    def case(d):
+        d.two_programs()
+        d.save_and_shut_down()
+        d.question(lost)
+        d.screen("full")
+        d.key("Enter")
+        d.shows("Typed abc", "Typed xy")
+        print("PASS Enter cancels, and the programs come back from the RAM", flush=True)
+        d.type("Typed abc", "d")
+        d.save_and_shut_down()
+        d.question(lost)
+        d.press(tag="session-end:anyway")
+        d.turns_off()
+
+    pc.start("full", case, disk=small)
+    pc.start("after-full", lambda d: (d.shows("Typed ", "Typed "), d.stays("Typed ", "Typed ")), disk=small)
+    small.unlink()
+    print("PASS Shut Down Anyway starts the programs new", flush=True)
+
+
+def starts_new(d):
+    """The programs come back, but not from their copies."""
+    for name in NAMES.values():
+        d.told(f"{name} changed after its memory was saved. It starts new.")
+    d.shows("Typed ", "Typed ")
+    d.stays("Typed ", "Typed ")
+
+
+def image(pc):
+    pc.save()
+    pc.change_image()
+    pc.start("image", starts_new)
+    print("PASS a program of another image starts new and says so", flush=True)
+
+
+def missing(pc):
+    pc.save()
+
+    def closes(d):
+        d.question("Notes did not open")
+        d.screen("missing")
+        d.question("The disk with its memory is missing. Connect the disk, then open Notes.")
+        d.press(tag="reopen:new")
+        d.question("Start Notes new?")
+        d.screen("missing-new")
+        d.press(tag="reopen:cancel")
+        d.question("Notes did not open")
+        d.press(tag="reopen:close")
+        d.question("Letters did not open")
+        d.press(tag="reopen:close")
+        d.wait("no question", lambda: not d.controls(tag="reopen:close"))
+
+    pc.start("missing", closes, disk=False)
+    pc.start("disk-again", lambda d: (by_hand(d, "notes", "Typed abc"), by_hand(d, "letters", "Typed xy", ["Typed abc"]),
+                                      d.save_and_shut_down(), d.turns_off()))
+    print("PASS Close keeps the memory on a missing disk", flush=True)
+
+    other = pc.tmp / "other.img"
+    pc.build_disk(other, 0)
+
+    def news(d):
+        for name in NAMES.values():
+            d.question(f"{name} did not open")
+            d.press(tag="reopen:new")
+            d.question(f"Start {name} new?")
+            d.press(tag="reopen:confirm")
+        d.shows("Typed ", "Typed ")
+
+    pc.start("start-new", news, disk=other)
+    other.unlink()
+    print("PASS Start New opens the programs without their memory", flush=True)
+
+
+def layout(pc):
+    pc.save()
+    pc.install(pc.args.other_layout)
+    pc.start("layout", starts_new)
+    pc.install(pc.args.efi)
+    print("PASS a copy for other devices of a guest does not run", flush=True)
+
+
+def older(pc):
+    pc.install(pc.args.older)
+
+    def closes(d):
+        d.two_programs()
+        for host in list(windows(d)):
+            d.press(tag="window:close", window_id=host)
+        d.shows()
+        d.wait("the copies", lambda: d.log().count("persisted") >= 2 and not d.get("/vm/snapshots")["saving"], 60)
+
+    pc.start("older", closes)
+    pc.install(pc.args.efi)
+    pc.start("newer", lambda d: (by_hand(d, "notes", "Typed abc"), by_hand(d, "letters", "Typed xy", ["Typed abc"]),
+                                 d.type("Typed abc", "d")))
+    print("PASS a copy of an older CranOS goes on in this one", flush=True)
+
+
+CASES = {case.__name__: case for case in (normal, power, stale, full, image, missing, layout, older)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for key in ("efi", "kernel", "initrd", "bundle", "capture"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--other-layout", type=Path, help="this CranOS with another GUEST_LAYOUT")
+    parser.add_argument("--older", type=Path, help="an older CranOS")
+    parser.add_argument("--case", action="append", choices=CASES, help="without it all cases run")
+    args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
+    cases = args.case or [name for name in CASES
+                          if (name != "layout" or args.other_layout) and (name != "older" or args.older)]
+    for name in cases:
+        print(f"--- {name}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="cranos-reopen-") as directory:
+            CASES[name](Computer(Path(directory), args))
+    print("PASS REOPEN", flush=True)
+
+
+if __name__ == "__main__":
+    main()

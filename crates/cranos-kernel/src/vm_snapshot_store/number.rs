@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use cranos_runtime::reopen::Store;
 
-use super::{NEVER, NEXT_PROBE, NO_FILE, Ordering, STORE, create, ensure_store_open, save};
+use super::{Expected, NEVER, NEXT_PROBE, NO_FILE, Ordering, STORE, create, ensure_store_open, save};
 use crate::sync::SpinMutex;
 
 /// The number of the copy of a program in the index. Each new copy gets a higher one.
@@ -15,11 +15,13 @@ pub fn number(key: &str) -> Option<u64> {
     Some(slots.iter().find(|slot| slot.app_key == key)?.generation)
 }
 
-/// The size of the image with which the copy of a program began.
-pub fn image_size(key: &str) -> Option<u64> {
+/// The copy of a program belongs to a guest with another image, memory size or number of processors.
+/// The mark of the home is no part of this answer.
+pub fn is_of_other_guest(key: &str, now: Expected) -> bool {
     let mut guard = STORE.lock();
-    let slots = &ensure_store_open(&mut guard)?.index.slots;
-    Some(slots.iter().find(|slot| slot.app_key == key)?.image_size)
+    let Some(store) = ensure_store_open(&mut guard) else { return false };
+    let slot = store.index.slots.iter().find(|slot| slot.app_key == key);
+    slot.is_some_and(|slot| Expected { home_write_seq: 0, ..now }.difference(slot).is_some())
 }
 
 /// The same number when the newest copy is on the disk.

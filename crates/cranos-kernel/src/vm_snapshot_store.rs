@@ -39,7 +39,7 @@ pub mod create;
 mod number;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
-pub use number::{found_no_place, image_size, look, number, prepare_for_copies, saved_number, takes_copies};
+pub use number::{found_no_place, is_of_other_guest, look, number, prepare_for_copies, saved_number, takes_copies};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
 const MIN_STORE_BYTES: u64 = 64 * 1024 * 1024;

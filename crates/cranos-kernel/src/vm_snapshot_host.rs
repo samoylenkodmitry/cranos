@@ -521,15 +521,18 @@ pub async fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let other_size = crate::vm_snapshot_store::image_size(app_key).is_some_and(|size| size != image.size);
+    let now = Expected { image_size: image.size, home_write_seq: 0, mem_mib, vcpus };
+    let other = crate::vm_snapshot_store::is_of_other_guest(app_key, now);
     let old = AtomicBool::new(false);
     let found = load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &old).await;
-    // A copy without the proof of its home has a text of its own.
-    if found.is_none() && home != Some(0) && (other_size || old.load(Ordering::Relaxed)) {
-        let _ = crate::vm_snapshot_store::forget(app_key);
-        if let Some(label) = program_label(app_key) {
-            tell(format!("{label} changed after its memory was saved. It starts new."));
-        }
+    // The next copy of the program replaces this one. A copy without the proof of its home has a text
+    // of its own.
+    if found.is_none()
+        && home != Some(0)
+        && (other || old.load(Ordering::Relaxed))
+        && let Some(label) = program_label(app_key)
+    {
+        tell(format!("{label} changed after its memory was saved. It starts new."));
     }
     found
 }

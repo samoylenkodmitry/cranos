@@ -195,6 +195,8 @@ pub struct Report {
     /// The addresses of the bad pages, the first ones in the order of the list.
     pub bad: Vec<u64>,
     pub bad_pages: u32,
+    /// The bad pages that somebody still uses.
+    pub in_use: u32,
 }
 
 /// The number of addresses in a [`Report`].
@@ -203,6 +205,9 @@ const SHOWN: usize = 8;
 /// The notice at the first find. A program could have used the memory before.
 pub const NOTICE: &str = "Part of the memory of this computer is faulty. CranOS does not use this part. \
 Files saved while this memory was in use can be damaged. Test the memory modules.";
+/// The notice when a bad page stays in use. The firmware can take a page of the list before the loader.
+pub const NOTICE_IN_USE: &str = "Part of the memory of this computer is faulty. The firmware or CranOS still \
+uses this part. Files can be damaged. Test the memory modules.";
 
 fn gib(bytes: u64) -> String {
     let tenths = (bytes >> 20) * 10 / 1024;
@@ -210,7 +215,7 @@ fn gib(bytes: u64) -> String {
 }
 
 impl Report {
-    pub fn new(round: &Round, runs: bool, bad: &BadPages) -> Self {
+    pub fn new(round: &Round, runs: bool, bad: &BadPages, in_use: u32) -> Self {
         let addresses = bad.ranges().iter().flat_map(|range| (range.start()..range.end()).step_by(PAGE as usize));
         Self {
             checked: round.checked(),
@@ -218,6 +223,7 @@ impl Report {
             runs,
             bad: addresses.take(SHOWN).collect(),
             bad_pages: bad.pages(),
+            in_use,
         }
     }
 
@@ -231,8 +237,19 @@ impl Report {
         format!("Memory: checked {} of {} GiB, {pages}", gib(self.checked), gib(self.total))
     }
 
-    /// The addresses for the memory test of another system, or nothing.
-    pub fn addresses(&self) -> String {
+    /// The state of the bad pages and what the person can do.
+    pub fn detail(&self) -> String {
+        let state = match (self.bad_pages, self.in_use) {
+            (0, _) => return String::from("CranOS checks the free memory once after each start."),
+            (_, 0) => String::from("CranOS does not use the bad memory."),
+            (1, _) => String::from("The firmware or CranOS still uses this page."),
+            (_, some) => format!("The firmware or CranOS still uses {some} of these pages."),
+        };
+        format!("{state} Test the memory modules. {}", self.addresses())
+    }
+
+    /// The addresses for the memory test of another system.
+    fn addresses(&self) -> String {
         let mut text = String::new();
         for address in &self.bad {
             text.push_str(if text.is_empty() { "Address " } else { ", " });
@@ -247,11 +264,12 @@ impl Report {
     pub fn json(&self) -> String {
         let bad: Vec<String> = self.bad.iter().map(|address| format!("\"{address:#x}\"")).collect();
         format!(
-            "{{\"state\":\"{}\",\"checked_mib\":{},\"total_mib\":{},\"bad_pages\":{},\"bad\":[{}]}}",
+            "{{\"state\":\"{}\",\"checked_mib\":{},\"total_mib\":{},\"bad_pages\":{},\"in_use\":{},\"bad\":[{}]}}",
             if self.runs { "runs" } else { "done" },
             self.checked >> 20,
             self.total >> 20,
             self.bad_pages,
+            self.in_use,
             bad.join(",")
         )
     }

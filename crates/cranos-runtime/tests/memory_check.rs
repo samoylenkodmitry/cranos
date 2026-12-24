@@ -198,25 +198,29 @@ fn a_block_that_never_gets_its_time_does_not_hold_the_round() {
 fn the_report_names_the_numbers_and_the_addresses() {
     let mut round = Round::new(vec![Area { start: 0, end: 62 << 30, guests: true }]);
     let mut bad = BadPages::new(0);
-    let report = Report::new(&round, true, &bad);
+    let report = Report::new(&round, true, &bad, 0);
     assert_eq!(report.line(), "Memory: checked 0.0 of 62.0 GiB, no bad page");
-    assert_eq!(report.addresses(), "");
+    assert_eq!(report.detail(), "CranOS checks the free memory once after each start.");
     for _ in 0..100 {
         round.done(round.next());
     }
     bad.add(0x3_1234_5748);
-    let report = Report::new(&round, true, &bad);
+    let report = Report::new(&round, true, &bad, 0);
     assert_eq!(report.line(), "Memory: checked 0.1 of 62.0 GiB, 1 bad page");
-    assert_eq!(report.addresses(), "Address 0x312345000");
+    assert_eq!(report.detail(), "CranOS does not use the bad memory. Test the memory modules. Address 0x312345000");
+    // The firmware can hold a page of the list. Then the text must not say that nobody uses it.
+    let held = Report::new(&round, true, &bad, 1);
+    assert_eq!(held.detail(), "The firmware or CranOS still uses this page. Test the memory modules. Address 0x312345000");
     assert_eq!(
         report.json(),
-        r#"{"state":"runs","checked_mib":200,"total_mib":63488,"bad_pages":1,"bad":["0x312345000"]}"#
+        r#"{"state":"runs","checked_mib":200,"total_mib":63488,"bad_pages":1,"in_use":0,"bad":["0x312345000"]}"#
     );
     for page in 0..10 {
         bad.add(0x3_1234_6000 + page * PAGE);
     }
-    let report = Report::new(&round, false, &bad);
+    let report = Report::new(&round, false, &bad, 3);
     assert_eq!((report.bad_pages, report.bad.len()), (11, 8));
-    assert!(report.line().ends_with("11 bad pages") && report.addresses().ends_with(" and more"));
+    assert!(report.line().ends_with("11 bad pages") && report.detail().ends_with(" and more"));
+    assert!(report.detail().starts_with("The firmware or CranOS still uses 3 of these pages. "));
     assert!(report.json().starts_with(r#"{"state":"done""#));
 }

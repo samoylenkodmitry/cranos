@@ -379,6 +379,20 @@ mod tests {
         assert_eq!(small[0].note, NOTE);
     }
 
+    #[test]
+    fn a_range_over_memory_of_the_firmware_changes_no_region() {
+        let mut map = [REGION; 8];
+        map[0] = MemoryRegion { start: 0, len: 0x10_0000, ..REGION };
+        map[1] = MemoryRegion { start: 0x10_0000, len: 0x2000, kind: MemoryKind::AcpiReclaimable, ..REGION };
+        map[2] = MemoryRegion { start: 0x10_2000, len: 0x2000, kind: MemoryKind::Reserved, ..REGION };
+        map[3] = MemoryRegion { start: 0x10_4000, len: 0x1000, kind: MemoryKind::Mmio, ..REGION };
+        let before: Vec<_> = map.iter().map(|r| (r.start, r.len, r.kind, r.note)).collect();
+        // Free and firmware memory, two kinds of the firmware, firmware only, and no memory at all.
+        let ranges = [(0xff, 2), (0x101, 2), (0x103, 2), (0x100, 1), (0x104, 1), (0x900, 1)];
+        assert_eq!(mark(&mut map, 4, &ranges.map(|(first, pages)| Range { first, pages })), 4);
+        assert!(before.iter().eq(map.iter().map(|r| (r.start, r.len, r.kind, r.note)).collect::<Vec<_>>().iter()));
+    }
+
     fn device(size: u16, texts: &str) -> Vec<u8> {
         let mut entry = Vec::from([0; 40]);
         entry[..2].copy_from_slice(&[17, 40]);

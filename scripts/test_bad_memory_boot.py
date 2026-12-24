@@ -151,7 +151,7 @@ def run(args, tmp, ram):
         result = d.checked()
         watch.join()
         print("first start", result, flush=True)
-        assert result["bad"] == names and result["bad_pages"] == 2, result
+        assert result["bad"] == names and result["bad_pages"] == 2 and result["in_use"] == 0, result
         assert MEMORY_MIB * 0.8 < result["total_mib"] <= MEMORY_MIB, result
         assert result["checked_mib"] > result["total_mib"] * 0.8, result
         text = log()
@@ -202,17 +202,23 @@ def run(args, tmp, ram):
         assert view[place(page):place(page) + PAGE] == mark, f"something wrote into {page:#x}"
     print("PASS the second start leaves both pages alone", flush=True)
 
-    # A list with pages that the firmware, the loader and the kernel use. Their texts tell the pages.
-    used = set()
-    for text in (b"[cranos-boot] FATAL GOP", b"[CRANOS_READY]"):
+    # A list with pages that the loader and the kernel use. Their texts tell the pages. The memory map
+    # of the firmware reserves the page with the entry of the ACPI tables, so the list overlaps the map.
+    used, tables = set(), set()
+    for text, places in ((b"[cranos-boot] FATAL GOP", 25), (b"[CRANOS_READY]", 25), (b"RSD PTR ", 10)):
         at = view.find(text)
         assert at >= 0, text
-        for _ in range(30):
+        while at >= 0 and places:
             first = address(at) // PAGE
-            used.update(range(first, first + 8))
+            if text != b"RSD PTR ":
+                used.update(range(first, first + 8))
+                places -= 1
+            elif view[at + 9:at + 15] == b"BOCHS ":
+                used.add(first)
+                tables.add(first * PAGE)
+                places -= 1
             at = view.find(text, at + 1)
-            if at < 0:
-                break
+    assert tables, "no ACPI tables"
     lists = {
         "used": list_file(state["file"][8:16], used),
         "damaged": state["file"][:-1] + bytes([state["file"][-1] ^ 1]),
@@ -228,6 +234,16 @@ def run(args, tmp, ram):
                 listed, held = map(int, found.groups())
                 print("pages in use", found.group(), flush=True)
                 assert listed == len(used) and 0 < held < listed, (listed, held)
+                in_use = {int(page, 16) for page in re.findall(r"bad page (\w+) from the list is in use", text)}
+                assert in_use & tables, (in_use, tables)
+                assert d.check()["in_use"] == len(in_use), (d.check(), in_use)
+                # CranOS must not say that nobody uses these pages.
+                wait(lambda: any("still uses this part" in c["label"] for c in d.controls()), "no notice")
+                d.screen("bad-memory-in-use")
+                d.post("/desktop", dict(action="open", app="triage"))
+                d.press(tag="settings:triage")
+                still = f"The firmware or CranOS still uses {len(in_use)} of these pages."
+                wait(lambda: any(still in c["label"] for c in d.controls()), still)
             else:
                 assert "the list of bad pages is damaged or belongs to other modules" in text, text[-3000:]
                 assert d.check()["bad_pages"] == 0, d.check()

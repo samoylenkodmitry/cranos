@@ -1692,12 +1692,8 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
     });
     let (memory, sh) = (props.memory.clone(), Rc::clone(shared));
     Group(move || {
-        let detail = match memory.addresses() {
-            none if none.is_empty() => String::from("CranOS checks the free memory once after each start."),
-            addresses => format!("CranOS does not use the bad memory. Test the memory modules. {addresses}"),
-        };
         let (runs, sh) = (memory.runs, Rc::clone(&sh));
-        Rows::default().row(memory.line(), detail, move || {
+        Rows::default().row(memory.line(), memory.detail(), move || {
             if !runs {
                 button(&sh, "diagnostics:memory", "Check Memory Again", ButtonKind::Normal, UiAction::CheckMemory);
             }

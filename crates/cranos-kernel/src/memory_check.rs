@@ -3,11 +3,12 @@
 //! a disk or the sound has work. The logic is in [`cranos_runtime::memory_check`].
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_boot_info::bad_memory::{self, Added, BadPages, MAX_BYTES};
-use cranos_runtime::memory_check::{Found, Memory, NOTICE, Report, Round, check};
+use cranos_runtime::memory_check::{Found, Memory, NOTICE, NOTICE_IN_USE, Report, Round, check};
 
 use crate::desktop::AppId;
 use crate::sync::SpinMutex;
@@ -125,9 +126,11 @@ struct Progress {
     began: u64,
     list: BadPages,
     list_is_known: bool,
+    /// The bad pages that the firmware or CranOS still uses.
+    in_use: Vec<u64>,
     unsaved: bool,
     saved: u64,
-    notice: bool,
+    notice: Option<&'static str>,
     /// The text on the Diagnostics page is not up to date.
     changed: bool,
 }
@@ -144,9 +147,10 @@ impl Progress {
             began: 0,
             list: BadPages::new(unsafe { bad_memory::modules(forensics::smbios_phys()) }),
             list_is_known: false,
+            in_use: Vec::new(),
             unsaved: false,
             saved: 0,
-            notice: false,
+            notice: None,
             changed: true,
         }
     }
@@ -170,11 +174,16 @@ impl Progress {
                 late += 1;
             } else {
                 kprintln!("[memory] bad page {:#x} from the list is in use or not in the memory of CranOS", page);
+                self.in_use.push(page);
             }
         }
         kprintln!("[memory] {} bad pages on the list, {} held by the loader, {} taken out now",
             list.pages(), held.pages(), late);
         self.list = list;
+        if !self.in_use.is_empty() {
+            self.notice = Some(NOTICE_IN_USE);
+        }
+        self.changed = true;
     }
 
     /// Writes the list. The loader reads it at the next start.
@@ -214,7 +223,13 @@ impl Progress {
             let free = mem::retire_page(page);
             let added = self.list.add(page);
             kprintln!("[memory] page {:#x} is bad, {}, {:?}", page, if free { "out of use now" } else { "in use" }, added);
-            self.notice |= added != Added::Known && self.list.pages() == 1;
+            self.in_use.retain(|&used| used != page);
+            if !free {
+                self.in_use.push(page);
+            }
+            if added != Added::Known && self.list.pages() == 1 {
+                self.notice = Some(if free { NOTICE } else { NOTICE_IN_USE });
+            }
             self.unsaved |= added == Added::New;
             self.changed = true;
         }
@@ -270,7 +285,7 @@ impl Progress {
     }
 
     fn report(&self) -> Report {
-        Report::new(&self.round, self.runs, &self.list)
+        Report::new(&self.round, self.runs, &self.list, self.in_use.len() as u32)
     }
 }
 
@@ -309,14 +324,14 @@ pub fn report() -> Report {
 /// Shows the notice at the first find and new numbers on an open Diagnostics page.
 pub fn tell(shared: &Shared) {
     let (notice, changed) = match PROGRESS.lock().as_mut() {
-        Some(progress) => (core::mem::take(&mut progress.notice), core::mem::take(&mut progress.changed)),
+        Some(progress) => (progress.notice.take(), core::mem::take(&mut progress.changed)),
         None => return,
     };
-    if notice {
+    if let Some(notice) = notice {
         // Three sentences need more time than a usual notice.
-        shared.borrow_mut().desktop.show_toast(NOTICE.into(), cpu::now_nanos() + 12_000_000_000);
+        shared.borrow_mut().desktop.show_toast(notice.into(), cpu::now_nanos() + 12_000_000_000);
     }
-    if notice || (changed && shared.borrow().desktop.is_visible(AppId::Triage)) {
+    if notice.is_some() || (changed && shared.borrow().desktop.is_visible(AppId::Triage)) {
         shared.borrow_mut().notify();
     }
 }

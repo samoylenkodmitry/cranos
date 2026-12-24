@@ -18,6 +18,7 @@ fn key(usage: u8, modifiers: u8, us: Option<u32>, layouts: &Layouts) -> GuestKey
     let held = Modifiers(modifiers);
     GuestKey {
         usage,
+        repeat: false,
         modifiers: held,
         text: None,
         us_code: us,
@@ -27,7 +28,7 @@ fn key(usage: u8, modifiers: u8, us: Option<u32>, layouts: &Layouts) -> GuestKey
 }
 
 fn text(c: char, us: Option<u32>, us_modifiers: [bool; 3], layouts: &Layouts) -> GuestKey {
-    GuestKey { usage: 0, modifiers: Modifiers(0), text: Some(c), us_code: us, us_modifiers, layouts: layouts.clone() }
+    GuestKey { usage: 0, repeat: false, modifiers: Modifiers(0), text: Some(c), us_code: us, us_modifiers, layouts: layouts.clone() }
 }
 
 fn show(layouts: &Layouts) -> Event {
@@ -256,4 +257,41 @@ fn a_key_has_the_same_code_in_linux_and_on_the_old_keyboard() {
     }
     assert_eq!(checked, 95);
     assert_eq!([linux_code(0x39), linux_code(0x53), linux_code(0), linux_code(0xE1)], [None; 4]);
+}
+
+#[test]
+fn only_windows_gets_the_repeats_of_a_key() {
+    let us = layouts("us", "us", false);
+    let repeat = |usage, code| GuestKey { repeat: true, ..key(usage, CTRL, Some(code), &us) };
+    let mut linux = guest(&us);
+    let mut old = GuestKeyboard::default();
+    let mut windows = GuestKeyboard::new(GuestLayouts::Own);
+    for keyboard in [&mut linux, &mut old, &mut windows] {
+        keyboard.press(&key(0x2A, CTRL, Some(14), &us));
+    }
+    assert_eq!(linux.press(&repeat(0x2A, 14)), []);
+    assert_eq!(old.press(&repeat(0x2A, 14)), []);
+    assert_eq!(windows.press(&repeat(0x2A, 14)), [down(14)]);
+    assert_eq!(windows.release(14), [up(14), up(29)]);
+    // Another window got the press of this key.
+    assert_eq!(windows.press(&repeat(0x04, 30)), []);
+}
+
+#[test]
+fn a_click_comes_with_shift_ctrl_and_alt() {
+    let us = layouts("us", "us", false);
+    let mut keyboards = [guest(&us), GuestKeyboard::default(), GuestKeyboard::new(GuestLayouts::Own)];
+    for keyboard in &mut keyboards {
+        // The keys alone say nothing to the guest. The click brings them, and only once.
+        assert_eq!(keyboard.hold(Modifiers(CTRL), false), []);
+        assert_eq!(keyboard.hold(Modifiers(CTRL), true), [down(29)]);
+        assert_eq!(keyboard.hold(Modifiers(CTRL), true), []);
+        // Shift goes down during a drag.
+        assert_eq!(keyboard.hold(Modifiers(CTRL | SHIFT), true), [down(42)]);
+        assert_eq!(keyboard.hold(Modifiers(CTRL | ALT), false), [up(42)]);
+        assert_eq!(keyboard.hold(Modifiers(0), false), [up(29)]);
+        assert_eq!(keyboard.hold(Modifiers(ALT | SUPER), true), [down(56)]);
+        keyboard.blur();
+        assert_eq!(keyboard.hold(Modifiers(0), false), []);
+    }
 }

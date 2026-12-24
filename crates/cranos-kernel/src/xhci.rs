@@ -12,6 +12,7 @@ use cranos_runtime::usb_generic::{
     parse_generic_usb_config, resolve_unique_usb_instance, run_bulk_in, run_bulk_out,
     run_ep0_control, run_quiesce_ep, run_reset_ep,
 };
+use cranos_runtime::keyboard::usb_lights;
 use cranos_runtime::worker::{EACCES, EIO, EINVAL, ENOENT};
 use cranos_runtime::xhci_init::{
     ControllerFailReason, ControllerStart, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, ParallelXhciInit,
@@ -277,6 +278,20 @@ enum HidKind {
 
 const HID_IN_SLOTS: usize = 16;
 
+/// Control pipe of a keyboard for its lights.
+struct Lights {
+    ep0_ring: TrbRing,
+    interface: u8,
+    /// Memory for the report, one byte.
+    report: u64,
+    /// The report that the keyboard has. A new keyboard can have a light from the firmware.
+    shown: Option<u8>,
+    /// Address of the last TRB of a transfer that runs, and its report.
+    sending: Option<(u64, u8)>,
+    /// The keyboard refused the report, so its control pipe stands still.
+    refused: bool,
+}
+
 struct HidDevice {
     port: u8,
     route: u32,
@@ -295,6 +310,22 @@ struct HidDevice {
     events: u64,
     errors: u32,
     halted: bool,
+    lights: Option<Lights>,
+}
+
+impl HidDevice {
+    /// Releases the keys of a keyboard that is gone. A held key would repeat without an end.
+    fn release_keys(&self) {
+        if self.kind != HidKind::Keyboard {
+            return;
+        }
+        for &key in self.prev_keys.iter().filter(|&&key| key >= 4) {
+            input::push_key(key, false);
+        }
+        if self.prev_mods != 0 {
+            input::push_modifiers(0);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -872,6 +903,17 @@ impl XhciController {
         let cc = (ev.status >> 24) & 0xFF;
         let residual = (ev.status & 0x00FF_FFFF) as usize;
 
+        if dci == 1
+            && let Some(lights) = self.hid_devices.iter_mut().filter(|dev| dev.slot_id == slot_id).find_map(|dev| dev.lights.as_mut())
+        {
+            match lights.sending {
+                Some((last, report)) if ev.param == last && matches!(cc, 1 | 13) => {
+                    (lights.shown, lights.sending) = (Some(report), None);
+                }
+                _ => lights.refused |= !matches!(cc, 1 | 13 | 26..=28),
+            }
+            return;
+        }
         let mut requeue: Option<(u8, u8)> = None;
         for dev in &mut self.hid_devices {
             if dev.slot_id != slot_id || dev.dci != dci {
@@ -970,6 +1012,9 @@ impl XhciController {
                     _ => {}
                 }
             } else if !matches!(cc, 26..=28) {
+                if dev.kind == HidKind::Keyboard {
+                    input::keys_lost();
+                }
                 dev.errors = dev.errors.saturating_add(1);
                 if dev.errors <= 8 {
                     kprintln!(
@@ -1079,6 +1124,28 @@ impl XhciController {
             if complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev) {
                 return;
             }
+        }
+    }
+
+    /// Sends the state of Caps Lock to each keyboard and does not wait. The end of the transfer comes as
+    /// an event.
+    fn pump_lights(&mut self) {
+        let report = usb_lights(input::caps_lock());
+        for at in 0..self.hid_devices.len() {
+            let dev = &mut self.hid_devices[at];
+            let slot_id = dev.slot_id;
+            let Some(lights) = dev.lights.as_mut() else { continue };
+            if lights.refused || lights.sending.is_some() || lights.shown == Some(report) {
+                continue;
+            }
+            unsafe { (lights.report as *mut u8).write_volatile(report) };
+            let ring = &mut lights.ep0_ring;
+            // SET_REPORT with an output report, then the byte, then the status of the keyboard.
+            ring.push(make_setup(0x21, 0x09, 0x0200, lights.interface.into(), 1), 8, (TRB_TYPE_SETUP << 10) | (1 << 6) | (2 << 16));
+            ring.push(lights.report, 1, TRB_TYPE_DATA << 10);
+            let last = ring.push(0, 0, (TRB_TYPE_STATUS << 10) | (1 << 5) | (1 << 16));
+            lights.sending = Some((last, report));
+            self.ring_doorbell(slot_id, 1);
         }
     }
 
@@ -2259,6 +2326,7 @@ impl XhciController {
     fn detach_port(&mut self, port: u8) {
         let idx = (port as usize).min(MAX_PORTS_TRACKED - 1);
         let prev_count = self.hid_devices.len();
+        self.hid_devices.iter().filter(|d| d.port == port).for_each(HidDevice::release_keys);
         self.hid_devices.retain(|d| d.port != port);
         let gone_sticks: Vec<Stick> = self.sticks.extract_if(.., |stick| stick.is_at(port)).collect();
         if self.ncm_device.as_ref().is_some_and(|d| d.port == port) {
@@ -3152,6 +3220,7 @@ impl XhciController {
             ring: TrbRing,
             buf_phys: u64,
             xhci_interval: u32,
+            interface: u8,
         }
         let mut pending: Vec<PendingEp> = Vec::new();
 
@@ -3210,6 +3279,7 @@ impl XhciController {
                 ring: ep_ring,
                 buf_phys: report_buf,
                 xhci_interval,
+                interface: hid.iface_num,
             });
         }
 
@@ -3265,6 +3335,7 @@ impl XhciController {
             return ProbeOutcome::Retryable;
         }
 
+        let mut ep0_ring = Some(ep0_ring);
         for mut ep in pending {
             // Pipeline HID_IN_SLOTS Interrupt IN Normal TRBs (IOC | ISP) using 64-byte slots
             // in the 4 KiB DMA buffer so rapid mouse movement never drops packets between polls.
@@ -3295,6 +3366,16 @@ impl XhciController {
                 ep.mps
             );
 
+            // The reports use the first part of their page.
+            let report = ep.buf_phys + HID_IN_SLOTS as u64 * 64;
+            let lights = ep0_ring.take_if(|_| ep.kind == HidKind::Keyboard).map(|ep0_ring| Lights {
+                ep0_ring,
+                interface: ep.interface,
+                report,
+                shown: None,
+                sending: None,
+                refused: false,
+            });
             self.hid_devices.push(HidDevice {
                 port: route.root_port,
                 route: route.route_string,
@@ -3313,6 +3394,7 @@ impl XhciController {
                 events: 0,
                 errors: 0,
                 halted: false,
+                lights,
             });
         }
 
@@ -3414,6 +3496,7 @@ impl XhciController {
             self.pass_on(ev);
         }
         self.pump_ncm_tx();
+        self.pump_lights();
         self.step_sticks();
         if scan_hotplug {
             self.recover_halted_hid();

@@ -65,8 +65,9 @@ pub(crate) const HC_SURFACE_META: u64 = 0xC4A0_0021;
 pub(crate) const HC_WINDOW_META_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_META_V2;
 pub(crate) const HC_WINDOW_POLL_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_POLL_V2;
 pub(crate) const HC_WINDOW_PRESENT_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_PRESENT_V2;
-pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
-pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
+pub(crate) use cranos_runtime::surface::{
+    MAX_SURFACE_H as MAX_VM_WINDOW_H, MAX_SURFACE_W as MAX_VM_WINDOW_W,
+};
 
 // VMCB Control Area offsets (AMD APM Vol 2, Table B-1).
 pub(crate) const VMCB_INTERCEPT_EXCEPTIONS: usize = 0x008;

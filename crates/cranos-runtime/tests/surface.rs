@@ -11,7 +11,7 @@ fn only_the_latest_complete_frame_survives() {
     assert_ne!(c.poll(ID, 45), 0);
     let mut buf = vec![0x71; 16];
     assert!(c.publish(ID, 2, 2, &mut buf, 80));
-    assert!(!c.publish(ID, 1921, 1, &mut buf, 80));
+    assert!(!c.publish(ID, MAX_SURFACE_W + 1, 1, &mut buf, 80));
     assert!(!c.publish(ID, 2, 2, &mut vec![0; 15], 80));
     assert!(c.publish(ID, 1, 1, &mut vec![0x91; 4], 80));
     assert!(!c.publish(ID, 1, 1, &mut vec![], 80));
@@ -95,4 +95,19 @@ fn invalid_or_dropped_response_cannot_mark_the_next_frame() {
     c.push(ID, KEY, 42, 1, 200);
     c.poll(ID, 300);
     assert!(!c.mark(ID, words, 21_000));
+}
+
+#[test]
+fn surface_accepts_frames_up_to_shared_4k_limit() {
+    let mut c = Channel::new(ID);
+    let mut wide = vec![0x42; MAX_SURFACE_W as usize * 4];
+    assert!(c.publish(ID, MAX_SURFACE_W, 1, &mut wide, 10));
+    let mut tall = vec![0x43; MAX_SURFACE_H as usize * 4];
+    assert!(c.publish(ID, 1, MAX_SURFACE_H, &mut tall, 20));
+    let mut over_w = vec![0; (MAX_SURFACE_W as usize + 1) * 4];
+    assert!(!c.publish(ID, MAX_SURFACE_W + 1, 1, &mut over_w, 30));
+    let mut over_h = vec![0; (MAX_SURFACE_H as usize + 1) * 4];
+    assert!(!c.publish(ID, 1, MAX_SURFACE_H + 1, &mut over_h, 40));
+    assert!(!c.publish(ID, 0, 1, &mut vec![], 50));
+    assert_eq!(c.rejected, 3);
 }

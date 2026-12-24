@@ -54,6 +54,7 @@ MARKERS = {
     "etc/cran-wait-socket-v1": "cranos_snap_wait",
     "etc/cran-init-v1": "cranos_init",
     "etc/cran-restored-windows-v1": "wl_headless",
+    "etc/cran-x11-randr-v1": "x11",
 }
 FLAGS = ("-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-s")
 

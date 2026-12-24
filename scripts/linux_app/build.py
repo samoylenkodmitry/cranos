@@ -206,6 +206,8 @@ class Image:
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "x11.c",
                             "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
+        if b"cran-x11-randr-v1" in Path(bridge).read_bytes():
+            self.write("etc/cran-x11-randr-v1", "1\n")
         snap_wait = self._prebuilt("cranos_snap_wait")
         if snap_wait is None:
             snap_wait = build / "cranos_snap_wait"
@@ -236,6 +238,10 @@ class Image:
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
             self.binary("/usr/bin/" + program)
+        for randr_lib in ("/usr/lib/libXrandr.so.2", "/usr/lib/x86_64-linux-gnu/libXrandr.so.2"):
+            if Path(randr_lib).exists():
+                self.binary(randr_lib, "usr/lib/libXrandr.so.2")
+                break
         self._install_xkbcomp(build)
         self.put("/usr/bin/bash", "usr/bin/sh")
         for script in ("launch.sh", "session.sh", "open_again.sh"):

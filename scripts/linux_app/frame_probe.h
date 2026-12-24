@@ -10,6 +10,7 @@
 #define HC_WINDOW_MARK 0xc4a00009ULL
 
 struct frame_probe {
+    unsigned x, y;
     size_t pixel;
     uint64_t events, press, received, flushed;
     uint32_t previous;
@@ -29,9 +30,21 @@ static inline int probe_init(struct frame_probe *p, const char *spec, unsigned w
     char extra;
     if (sscanf(spec, "%4u,%4u%c", &x, &y, &extra) != 2 || x >= w || y >= h)
         return -1;
+    p->x = x;
+    p->y = y;
     p->pixel = (size_t)y * w + x;
     p->enabled = 1;
     return 0;
+}
+
+static inline void probe_resize(struct frame_probe *p, unsigned w, unsigned h) {
+    if (!p->enabled)
+        return;
+    p->press = 0;
+    if (p->x < w && p->y < h)
+        p->pixel = (size_t)p->y * w + p->x;
+    else
+        p->enabled = 0;
 }
 
 static inline void probe_event(struct frame_probe *p, uint64_t e, const uint32_t *pixels) {

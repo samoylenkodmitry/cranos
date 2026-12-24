@@ -100,8 +100,15 @@ int main(void) {
         file += 41;
         assert(pwrite(disk, block, sizeof(block), (off_t)places[i]) == (ssize_t)sizeof(block));
     }
-    read_folder_ahead(&table, home);
+    find_records(&table, home);
     assert(is_asked(10 * MIB, 4 * KIB) && is_asked(12 * MIB, 8 * KIB));
+    int parts = 0;
+    for (int before = asks; read_records(&table); before = asks, parts++) {
+        uint64_t bytes = 0;
+        for (int i = before; i < asks; i++) bytes += asked[i].length;
+        assert(bytes > 0 && bytes <= TABLE_BYTES + 1024 && asks - before <= TABLE_RANGES * 2);
+    }
+    assert(parts > 1 && !read_records(&table));
     int second = 0;
     for (int i = 0; i < file; i++) {
         uint64_t at = number(i * 7 % FILES) * 1024;
@@ -125,8 +132,8 @@ int main(void) {
     table_open(&table, "disk", "volume");
     assert(table.disk == -1);
     asks = 0;
-    read_folder_ahead(&table, home);
-    assert(asks == 0);
-    printf("PASS the disk reads the records of a folder together\n");
+    find_records(&table, home);
+    assert(asks == 0 && !read_records(&table));
+    printf("PASS the disk reads the records of a folder in large parts\n");
     return 0;
 }

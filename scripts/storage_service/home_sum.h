@@ -44,8 +44,9 @@ struct home_sum {
     /* The entries of one folder in the order of their numbers, because this is their order on the disk. */
     struct sum_entry *list;
     size_t list_count, list_room, list_at;
-    /* Only for NTFS. */
+    /* Only for NTFS. `ahead`: the records of the next folder are in the cache. */
     struct file_table table;
+    int ahead;
 };
 
 static inline uint64_t sum_bytes(uint64_t hash, const void *data, size_t len) {
@@ -112,10 +113,14 @@ static inline int sum_by_number(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static inline int sum_open_folder(const struct home_sum *work, const char *folder) {
+    return openat(work->home, *folder ? folder : ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
 /* Reads the names in one folder. */
 static inline int sum_read_folder(struct home_sum *work) {
     char *folder = work->folders[--work->folder_count];
-    int fd = openat(work->home, *folder ? folder : ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = sum_open_folder(work, folder);
     int error = fd < 0 ? -errno : 0;
     DIR *dir = error ? NULL : fdopendir(fd);
     if (!dir && !error) {
@@ -123,7 +128,6 @@ static inline int sum_read_folder(struct home_sum *work) {
         close(fd);
     }
     work->list_count = work->list_at = 0;
-    if (!error) read_folder_ahead(&work->table, fd);
     while (!error) {
         errno = 0;
         struct dirent *entry = readdir(dir);
@@ -164,7 +168,14 @@ static inline int sum_step(struct home_sum *work, int limit) {
     for (int i = 0; i < limit; i++) {
         if (work->list_at == work->list_count) {
             if (work->folder_count == 0) return 1;
-            return sum_read_folder(work);
+            if (read_records(&work->table)) return 0;
+            work->ahead = work->table.disk >= 0 && !work->ahead;
+            if (!work->ahead) return sum_read_folder(work);
+            int fd = sum_open_folder(work, work->folders[work->folder_count - 1]);
+            if (fd < 0) return -errno;
+            find_records(&work->table, fd);
+            close(fd);
+            return 0;
         }
         char *path = work->list[work->list_at++].path;
         int error = sum_add_entry(work, path);

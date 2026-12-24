@@ -736,9 +736,8 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
     Group(move || {
         let rows = Rows::default();
         let last = list.len() - 1;
-        let first = Layout::first(&list, crate::keyboard::is_found());
         for (index, layout) in list.iter().enumerate() {
-            let detail = if last > 0 && index == first { "Active after a start" } else { "" };
+            let detail = if last > 0 && index == 0 { "Active after a start" } else { "" };
             let (sh, list, id) = (Rc::clone(&sh), list.clone(), layout.id());
             rows.row(layout.name(), detail, move || {
                 let moved = |to: usize| {
@@ -754,9 +753,6 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
             });
         }
     });
-    if crate::keyboard::is_found() {
-        Note("From your Linux system. A change here replaces the list.".into(), palette().label_secondary);
-    }
     if layouts.iter().any(|layout| *layout != Layout::us()) {
         for (guest, text) in [
             (GuestLayouts::Us, "Some open Linux programs use the English (US) layout. They come from an older Linux image."),

@@ -4502,6 +4502,15 @@ impl NetStack {
             let stopped = crate::svm_uefi::request_stop();
             let body = format!("{{\"ok\":true,\"stopping\":{stopped}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/store" {
+            let body = format!("{{\"ok\":true,\"storing\":{}}}\n", crate::svm_uefi::request_store());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vm/uefi/stored" {
+            let body = crate::svm_uefi::stored::status_json(path.contains("hash=1"));
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "DELETE" && path_base == "/vm/uefi/stored" {
+            let body = format!("{{\"ok\":true,\"removed\":{}}}\n", crate::svm_uefi::stored::forget());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/uefi/shutdown" {
             let sent = crate::svm_uefi::request_graceful_shutdown();
             let body = format!("{{\"ok\":true,\"graceful_shutdown\":{sent}}}\n");

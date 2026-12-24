@@ -112,7 +112,8 @@ def choose_a_city(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     # The disk has the old name of the zone, as many installations do.
     d.shows(r"Fri Jul 2   0[345]:\d\d")
-    assert d.get("/config")["time"] == {"zone": None, "found": "Asia/Kolkata", "clock": "24h", "network": True}
+    wait(lambda: d.get("/config")["time"] == {"zone": "Asia/Kolkata", "found": "Asia/Kolkata", "clock": "24h", "network": True},
+         lambda: d.get("/config")["time"])
     time.sleep(2)
     assert not d.question(), "the desktop asks for a city that it knows"
     print("PASS The clock follows the Linux system on the disk", flush=True)
@@ -144,7 +145,7 @@ def choose_a_city(port, capture):
     d.screen("cities")
     d.post("/input", dict(type="key", code="Escape"))
     wait(lambda: not d.choices(), "the menu stays open")
-    assert d.get("/config")["time"]["zone"] is None
+    assert d.get("/config")["time"]["zone"] == "Asia/Kolkata"
     d.press(tag="time:zone")
     d.choose("Asia…")
     d.choose("Tokyo")

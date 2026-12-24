@@ -43,6 +43,10 @@ pub enum IcrAction {
 /// into host TSC ticks using the host's calibrated `tsc_hz`.
 pub const VLAPIC_BUS_HZ: u64 = 100_000_000;
 
+/// The timer rate of a guest that starts from a PC firmware. OVMF does not measure the timer. It
+/// counts with this rate. With a lower rate each wait of the firmware takes longer than it asked for.
+pub const PC_LAPIC_BUS_HZ: u64 = 1_000_000_000;
+
 /// Per-vCPU virtual Local APIC registers and timer state.
 #[derive(Clone, Debug)]
 pub struct VirtualLapic {
@@ -60,6 +64,7 @@ pub struct VirtualLapic {
     timer_deadline_tsc: Option<u64>,
     timer_period_tsc: u64,
     tsc_hz: u64,
+    bus_hz: u64,
     isr: [u64; 4],
 }
 
@@ -119,8 +124,14 @@ impl VirtualLapic {
             .then(|| now_tsc.saturating_add(st.timer_remaining_tsc));
         self.isr = st.isr;
     }
+    /// The LAPIC of a guest that starts from a PC firmware.
+    pub fn for_pc_firmware(apic_id: u8, tsc_hz: u64) -> Self {
+        Self { bus_hz: PC_LAPIC_BUS_HZ, ..Self::new(apic_id, tsc_hz) }
+    }
+
     pub fn new(apic_id: u8, tsc_hz: u64) -> Self {
         Self {
+            bus_hz: VLAPIC_BUS_HZ,
             apic_id,
             x2apic: false,
             tpr: 0,
@@ -201,7 +212,7 @@ impl VirtualLapic {
     fn ticks_to_tsc(&self, ticks: u64) -> u64 {
         let div = self.timer_divisor();
         let num = (ticks as u128).saturating_mul(div as u128).saturating_mul(self.tsc_hz as u128);
-        let cycles = num / (VLAPIC_BUS_HZ as u128);
+        let cycles = num / (self.bus_hz as u128);
         (cycles as u64).max(1)
     }
 
@@ -210,7 +221,7 @@ impl VirtualLapic {
         if denom == 0 {
             return 0;
         }
-        let ticks = ((cycles as u128).saturating_mul(VLAPIC_BUS_HZ as u128)) / denom;
+        let ticks = ((cycles as u128).saturating_mul(self.bus_hz as u128)) / denom;
         ticks.min(u32::MAX as u128) as u32
     }
 

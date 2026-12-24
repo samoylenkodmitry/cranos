@@ -624,12 +624,16 @@ pub enum VfsRpcDispatch {
     StorageService(StorageVfsForward),
     /// Reads a disk with the drivers of the kernel. Only the desktop core may run it.
     Local(LocalRequest),
+    /// The drivers of the kernel can read this disk after its unmount. The caller asks again.
+    Later { op: u16 },
 }
 
 /// A request on the desktop core, after its local work.
 pub enum DesktopDispatch {
     Reply(VfsReply),
     StorageService(StorageVfsForward),
+    /// See [`VfsRpcDispatch::Later`].
+    Later { op: u16 },
 }
 
 impl VfsRpcDispatch {
@@ -639,6 +643,7 @@ impl VfsRpcDispatch {
             Self::Immediate(reply) => DesktopDispatch::Reply(reply),
             Self::Local(request) => DesktopDispatch::Reply(request.run()),
             Self::StorageService(forward) => DesktopDispatch::StorageService(forward),
+            Self::Later { op } => DesktopDispatch::Later { op },
         }
     }
 }
@@ -708,6 +713,9 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
                 Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => matches!(acc.target, ScopedVfsTarget::Host(_)),
                 _ => false,
             };
+            if reads_disk && acc.service_path().is_some_and(|place| crate::storage_bridge::is_unmounting(&place.vol)) {
+                return VfsRpcDispatch::Later { op };
+            }
             let request = LocalRequest { snap, acc, req, max_pay };
             if reads_disk { VfsRpcDispatch::Local(request) } else { VfsRpcDispatch::Immediate(request.run()) }
         }
@@ -952,6 +960,8 @@ pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRe
     match prepare_rpc_v2(id, req, max_payload).run_local() {
         DesktopDispatch::Reply(reply) => reply,
         DesktopDispatch::StorageService(fwd) => fwd.execute_sync(id),
+        // The desktop core itself runs this guest, so it cannot wait here.
+        DesktopDispatch::Later { op } => VfsReply::error(op, STATUS_EIO),
     }
 }
 

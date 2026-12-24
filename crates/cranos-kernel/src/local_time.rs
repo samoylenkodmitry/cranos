@@ -64,9 +64,13 @@ static NETWORK_CLOCK: SpinMutex<NetworkClock> = SpinMutex::new(NetworkClock::new
 /// Count of malformed, spoofed, or unsynchronized SNTP replies rejected since boot.
 static SNTP_REJECTED: AtomicU32 = AtomicU32::new(0);
 
-/// Looks for the zone after the disks are ready. The result stays out of the settings file, so a
-/// change of the Linux system counts at the next start.
+/// Looks for the zone after the disks are ready, but only when the settings have none. The result goes
+/// into the settings, so CranOS reads the files of a Linux system one time.
 pub fn find_zone() {
+    if system_config::time().zone.is_some() {
+        SEARCH.lock().question = Question::Due;
+        return;
+    }
     let links = (0..ext4::volume_count()).filter_map(|vol| ext4::link_target(&format!("vol{vol}:{LINK}")));
     add_zones(links.filter_map(|target| Zone::from_link(&target)).collect());
     SEARCH.lock().question = Question::Due;
@@ -98,7 +102,7 @@ pub fn poll(shared: &Shared) -> bool {
         return false;
     }
     match &mut search.service {
-        Service::NotAsked if storage_bridge::is_service_ready() => {
+        Service::NotAsked if storage_bridge::is_service_ready() && system_config::time().zone.is_none() => {
             search.service = Service::Reads(Box::pin(zones_of_service()));
         }
         Service::Reads(work) => {
@@ -116,17 +120,25 @@ pub fn poll(shared: &Shared) -> bool {
     if search.question == Question::Done {
         return false;
     }
-    if system_config::time().zone.or_else(found_zone).is_some() {
+    // The service can still find a zone.
+    let later = matches!(search.service, Service::Reads(_))
+        || (tools::is_storage_service_running() && !storage_bridge::is_service_ready());
+    let chosen = system_config::time().zone;
+    if later && chosen.is_none() {
+        return false;
+    }
+    if let Some(zone) = chosen.or_else(found_zone) {
         search.question = Question::Done;
+        if chosen.is_none() {
+            system_config::guess(|config| config.time.zone = Some(zone));
+        }
         let mut s = shared.borrow_mut();
         s.desktop.notices.list.answered(system_ui::TIME_ZONE);
         s.notify();
         return true;
     }
-    // The service can still find a zone. Nobody sees a question behind the lock screen.
-    let later = matches!(search.service, Service::Reads(_))
-        || (tools::is_storage_service_running() && !storage_bridge::is_service_ready());
-    if search.question == Question::Asked || later || lock_screen::is_shown() {
+    // Nobody sees a question behind the lock screen.
+    if search.question == Question::Asked || lock_screen::is_shown() {
         return false;
     }
     search.question = Question::Asked;

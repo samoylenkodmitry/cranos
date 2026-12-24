@@ -385,7 +385,7 @@ pub fn works_once(key: &str) -> bool {
 
 /// Moves the new windows of the opened programs. `area`: the size of the work area.
 pub fn place_windows(area: (f32, f32)) {
-    if PLACES.lock().is_empty() {
+    if PLACES.lock().is_empty(now_nanos()) {
         PLACED.lock().clear();
         return;
     }

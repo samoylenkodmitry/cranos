@@ -418,12 +418,14 @@ impl Places {
         Self(Vec::new())
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// No window waits for a place. A window that never opened loses it after some time.
+    pub fn is_empty(&mut self, now: u64) -> bool {
+        self.0.retain(|(_, until, places)| *until > now && !places.is_empty());
         self.0.is_empty()
     }
 
     pub fn expect(&mut self, program: &str, places: Vec<Place>, now: u64) {
-        self.0.retain(|(name, until, _)| name != program && *until > now);
+        self.0.retain(|(name, ..)| name != program);
         if !places.is_empty() {
             self.0.push((program.into(), now.saturating_add(PLACE_NS), places));
         }
@@ -432,7 +434,9 @@ impl Places {
     /// The place for a new window. The title decides between several windows. A window that a person
     /// cannot resize is often a picture at the start of a program, so it needs its own title.
     pub fn take(&mut self, program: &str, title: &str, resizable: bool, now: u64) -> Option<Place> {
-        self.0.retain(|(_, until, places)| *until > now && !places.is_empty());
+        if self.is_empty(now) {
+            return None;
+        }
         let (.., places) = self.0.iter_mut().find(|(name, ..)| name == program)?;
         let own = places.iter().position(|place| place.title == title);
         Some(places.remove(own.or(resizable.then_some(0))?))

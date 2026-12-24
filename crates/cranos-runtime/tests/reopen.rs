@@ -131,10 +131,14 @@ fn each_window_gets_its_own_place_once() {
     assert_eq!(places.take("Editor", "two", true, S).unwrap().x, 2.0);
     assert_eq!(places.take("Editor", "Welcome", false, S), None, "a picture at the start");
     assert_eq!(places.take("Editor", "new title", true, S).unwrap().x, 1.0);
+    assert!(!places.is_empty(S));
     assert_eq!(places.take("Editor", "three", false, S).unwrap().x, 3.0);
+    assert!(places.is_empty(S), "nobody looks for windows any more");
     assert_eq!(places.take("Editor", "three", true, S), None);
 
     places.expect("Editor", vec![place("one", 1.0)], 0);
+    assert!(!places.is_empty(PLACE_NS - 1));
+    assert!(places.is_empty(PLACE_NS), "a program without a window");
     assert_eq!(places.take("Editor", "one", true, PLACE_NS), None, "too late");
 }
 

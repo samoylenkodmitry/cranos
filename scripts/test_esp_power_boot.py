@@ -109,7 +109,9 @@ def run(efi, tmp):
         # Seven of these names fill a cluster of the folder.
         for number in range(1, 37):
             name = f"{FOLDER}/{number:02d}-{'a long name ' * 17}.cfg"
-            change(client, name, text(number, 600), (number - 1) % 12 + 1, number if number % 2 else None)
+            # Three rounds. Each cut happens with and without the rest of the cache.
+            turn, cut = divmod(number - 1, 12)
+            change(client, name, text(number, 600), cut + 1, number if (turn + cut) % 2 else None)
         print(f"  added {len(confirmed) - 1} files with long names", flush=True)
 
     def first(port):

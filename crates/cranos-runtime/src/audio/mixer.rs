@@ -18,6 +18,24 @@ const RESERVE_NS: u64 = 60_000_000;
 /// Wait for a late source until the device has less than this many frames left.
 pub const LOW: usize = RATE / 50;
 pub const GUARD: usize = RATE / 200;
+/// The mixer adds the sources in blocks of this many frames.
+const BLOCK: usize = 64;
+
+/// A volume as a factor for `scaled`. The product of two 16-bit numbers is fast without a division.
+fn factor(pct: u8, muted: bool) -> i16 {
+    if muted { 0 } else { (i32::from(pct.min(100)) * (1 << 14) / 100) as i16 }
+}
+
+fn scaled(sample: i16, factor: i16) -> i32 {
+    (i32::from(sample) * i32::from(factor)) >> 14
+}
+
+/// The number of zero bytes before the first other byte.
+fn silent(bytes: &[u8]) -> usize {
+    let quiet = |block: &&[u8]| block.iter().fold(0, |all, byte| all | byte) == 0;
+    let blocks = bytes.chunks_exact(BLOCK).take_while(quiet).count() * BLOCK;
+    blocks + bytes[blocks..].iter().take_while(|byte| **byte == 0).count()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -46,6 +64,25 @@ struct Queue {
 impl Queue {
     fn frames(&self) -> usize {
         self.samples.len() / FRAME_BYTES
+    }
+
+    /// Adds the next samples to `sums`. A queue that ends before the last frame leaves the mix.
+    fn add_to(&mut self, sums: &mut [[i32; 2]]) {
+        let mut bytes = [0; BLOCK * FRAME_BYTES];
+        let count = self.frames().min(sums.len());
+        self.started = count == sums.len();
+        let bytes = &mut bytes[..count * FRAME_BYTES];
+        let (front, back) = self.samples.as_slices();
+        let first = front.len().min(bytes.len());
+        bytes[..first].copy_from_slice(&front[..first]);
+        let rest = bytes.len() - first;
+        bytes[first..].copy_from_slice(&back[..rest]);
+        self.samples.drain(..bytes.len());
+        let gain = factor(self.gain_pct, self.muted);
+        // One loop over both channels. The compiler adds several samples at once.
+        for (sum, sample) in sums.as_flattened_mut().iter_mut().zip(bytes.chunks_exact(2)) {
+            *sum += scaled(i16::from_le_bytes([sample[0], sample[1]]), gain);
+        }
     }
 
     fn arrive(&mut self, now: u64) {
@@ -206,8 +243,12 @@ impl Mixer {
     /// some of it and then pauses until its program supplies samples.
     pub fn admit(&mut self, now: u64, reserve: usize) {
         for q in self.streams.iter_mut().flatten().filter(|q| !q.started) {
-            let silent = q.samples.iter().take_while(|byte| **byte == 0).count();
-            q.samples.drain(..silent / FRAME_BYTES * FRAME_BYTES);
+            let (front, back) = q.samples.as_slices();
+            let mut zeros = silent(front);
+            if zeros == front.len() {
+                zeros += silent(back);
+            }
+            q.samples.drain(..zeros / FRAME_BYTES * FRAME_BYTES);
             if q.samples.is_empty() {
                 q.waits_since = None;
                 continue;
@@ -310,35 +351,21 @@ impl Mixer {
         if self.streams.iter().flatten().any(late) {
             self.interrupt(|q| late(q).then_some(Cause::LateInMix));
         }
-        for frame in frames {
-            let mut sum = [0i32; 2];
+        for frames in frames.chunks_mut(BLOCK) {
+            let mut sums = [[0i32; 2]; BLOCK];
+            let sums = &mut sums[..frames.len()];
             for q in self.streams.iter_mut().flatten().filter(|q| q.started) {
-                if q.samples.is_empty() {
-                    q.started = false;
-                    continue;
-                }
-                let src_gain = if q.muted { 0i32 } else { q.gain_pct as i32 };
-                for channel in &mut sum {
-                    let s = i16::from_le_bytes([
-                        q.samples.pop_front().unwrap(),
-                        q.samples.pop_front().unwrap(),
-                    ]) as i32;
-                    *channel += if src_gain == 100 { s } else { (s * src_gain) / 100 };
-                }
+                q.add_to(sums);
             }
-            let out = sum.map(|x| {
-                let scaled = if master == 100 {
-                    x
-                } else if master == 0 {
-                    0
-                } else {
-                    (x * master) / 100
-                };
-                let clamped = scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                peak = peak.max(clamped.unsigned_abs());
-                clamped
-            });
-            *frame = out;
+            for (frame, sum) in frames.iter_mut().zip(sums) {
+                *frame = sum.map(|x| {
+                    // The sum of all sources can need more than 16 bits before this volume.
+                    let x = if master == 100 { x } else { x * master / 100 };
+                    let clamped = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    peak = peak.max(clamped.unsigned_abs());
+                    clamped
+                });
+            }
         }
         peak
     }
@@ -498,6 +525,65 @@ mod tests {
         m.admit(3 + RESERVE_NS, RESERVE);
         assert_eq!(m.underruns, 1);
         assert_eq!((m.pending(), m.active_sources()[1].underruns), (0, 1));
+    }
+
+    #[test]
+    fn blocks_keep_each_frame_across_the_end_of_a_queue_and_of_its_memory() {
+        let frame = |i: usize| [(i * 37 % 20_011) as i16 - 9_000, 5_000 - (i * 53 % 9_001) as i16];
+        let pcm = |frames: core::ops::Range<usize>| -> alloc::vec::Vec<u8> {
+            frames.map(|i| frame(i)).flat_map(|[l, r]| stereo(l, r)).collect()
+        };
+        let mut m = Mixer::new();
+        for id in [1, 2] {
+            assert!(m.open(Source::Process(id)));
+        }
+        m.set_source_gain(Source::Process(2), 30, false);
+        let mut at = 1;
+        for round in 0..40 {
+            // The second source ends inside a block.
+            let (long, short) = (BLOCK * 7 + 5, BLOCK * 3 + round);
+            m.write(0, Source::Process(1), &pcm(at..at + long));
+            m.write(0, Source::Process(2), &pcm(at..at + short));
+            m.admit(0, 0);
+            let mut out = vec![[0; 2]; long];
+            m.render_scaled(&mut out, 80, false);
+            for (i, out) in out.iter().enumerate() {
+                let wanted = frame(at + i).map(|x| {
+                    let second = if i < short { i32::from(x) * 30 / 100 } else { 0 };
+                    ((i32::from(x) + second) * 80 / 100) as i16
+                });
+                // The factor of a volume has 14 bits, so the last bit can differ.
+                let near = out.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 1);
+                assert!(near, "frame {i} of round {round}: {out:?}, not {wanted:?}");
+            }
+            assert_eq!(m.causes.late_in_mix, round as u64 + 1);
+            at += long;
+        }
+        assert!(at * FRAME_BYTES > CAPACITY);
+    }
+
+    #[test]
+    fn a_volume_keeps_the_sample_or_its_part() {
+        for sample in [i16::MIN, -12_345, -1, 0, 1, 777, i16::MAX] {
+            assert_eq!(scaled(sample, factor(100, false)), i32::from(sample));
+            assert_eq!(scaled(sample, factor(0, false)), 0);
+            assert_eq!(scaled(sample, factor(100, true)), 0);
+            for pct in 1..100 {
+                let wanted = f64::from(sample) * f64::from(pct) / 100.0;
+                assert!((f64::from(scaled(sample, factor(pct, false))) - wanted).abs() < 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn silence_ends_at_the_first_sound_in_any_block() {
+        for (length, at) in [(0, 0), (5, 5), (64, 64), (200, 200), (200, 0), (200, 63), (200, 64), (200, 199)] {
+            let mut bytes = vec![0; length];
+            if at < length {
+                bytes[at] = 1;
+            }
+            assert_eq!(silent(&bytes), at, "{at} of {length}");
+        }
     }
 
     #[test]

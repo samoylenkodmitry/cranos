@@ -51,6 +51,10 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
     return cand
 
 
+# The bus starts this program for the first message.
+MESSAGE_SERVICE = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n"
+
+
 def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source=HERE / "wl_headless.c"):
     wl_dir = build / "wl"
     wl_dir.mkdir(exist_ok=True)
@@ -75,6 +79,13 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
     ], check=True)
     return wl_bin
+
+
+def build_notify(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
+    exe = build / "cranos_notify"
+    libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
+    subprocess.run(["cc", *flags, HERE / "cranos_notify.c", *libraries, "-o", exe], check=True)
+    return exe
 
 
 def build_output(build):
@@ -342,6 +353,21 @@ class Image:
         self.binary(helper, "usr/bin/xdg-open")
         self.write("usr/share/applications/cranos-open.desktop", LINK_ENTRY)
         self.write("etc/xdg/mimeapps.list", LINK_DEFAULTS)
+
+    def messages(self, build):
+        """Send the messages of programs to the desktop. Call it after all packages.
+
+        The packages find the service on the session bus. An older builder has no helper or no bus.
+        """
+        daemon, helper = Path("/usr/bin/dbus-daemon"), self._prebuilt("cranos_notify")
+        if not daemon.is_file() or (helper is None and self.prebuilt_dir is not None):
+            return
+        if helper is None:
+            helper = build_notify(build)
+        self.binary(daemon)
+        self.binary(helper, "cranos_notify")
+        self.put(HERE / "bus.conf", "cranos/bus.conf")
+        self.write("cranos/bus/org.freedesktop.Notifications.service", MESSAGE_SERVICE)
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects
@@ -1137,6 +1163,7 @@ def main():
         if args.share:
             image.shared_session(args.share)
         image.open_links(temp)
+        image.messages(temp)
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

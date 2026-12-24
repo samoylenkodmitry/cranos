@@ -240,8 +240,13 @@ pub enum UiAction {
     EndSession(Goal),
     /// Keeps the programs of this panel. See [`crate::session_end::panels`].
     CancelEnd(u64),
+    /// Brings the next program of this panel to the front that waits for the person.
+    ShowWaiting(u64),
     /// Goes on without the programs and the disks on this panel.
     EndAnyway(u64),
+    LockScreen,
+    /// Opens the screen that sets, changes or removes the password.
+    Password(crate::lock_screen::Task),
 }
 
 /// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the

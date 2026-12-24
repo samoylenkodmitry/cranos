@@ -14,6 +14,7 @@ use crate::hotkeys::{
     HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
 };
 use crate::keyboard::Layout;
+use crate::idle::IdleConfig;
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
@@ -47,6 +48,10 @@ pub fn stream_save_outcome(applied_msg: &str, save: Result<(), &str>) -> StreamS
         },
     }
 }
+
+/// Shortcuts with an action that the first versions of the list do not know. Such a version refuses the
+/// whole file for an unknown action in `hotkey.`, but it keeps a line with an unknown key.
+const NEW_HOTKEY: &str = "hotkeys.new.";
 
 pub const STORE_PATH: &str = "/esp/CRANCFG.DAT";
 pub const MAGIC: &[u8; 8] = b"CRNCFG01";
@@ -329,7 +334,10 @@ pub struct SystemConfig {
     /// Keyboard layouts that the person chose. An empty list follows the Linux system on the disk.
     pub keyboard_layouts: Vec<Layout>,
     pub keyboard_switch: KeyboardSwitch,
+    pub idle: IdleConfig,
     pub containers: Vec<ContainerPref>,
+    /// Containers whose messages get no banner.
+    pub muted: Vec<String>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
     pub displays: Vec<DisplayOutputPref>,
@@ -442,6 +450,26 @@ impl SystemConfig {
         let before = self.containers.len();
         self.containers.retain(|c| c.key != key);
         Ok(self.containers.len() != before)
+    }
+
+    pub fn is_muted(&self, key: &str) -> bool {
+        self.muted.iter().any(|k| k == key)
+    }
+
+    pub fn set_muted(&mut self, key: &str, muted: bool) -> Result<(), &'static str> {
+        if !valid_container_key(key) {
+            return Err("invalid container config key");
+        }
+        self.muted.retain(|k| k != key);
+        let line_start = format!("notices.{key}=");
+        self.unknown.retain(|line| !line.trim_start().starts_with(&line_start));
+        if muted {
+            if self.muted.len() >= MAX_CONTAINER_PREFS {
+                return Err("too many container preferences");
+            }
+            self.muted.push(String::from(key));
+        }
+        Ok(())
     }
 
     pub fn intent_binding(&self, media: MediaType, verb: IntentVerb) -> Option<&IntentTarget> {
@@ -621,6 +649,11 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
     }
 
+    pub fn set_idle(&mut self, idle: IdleConfig) {
+        self.idle = idle;
+        self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
+    }
+
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
@@ -767,6 +800,12 @@ impl SystemConfig {
                 body.push_str(&format!("keyboard.switch={}\n", binding.encode_value()?));
             }
         }
+        if let Some(minutes) = self.idle.display_minutes {
+            body.push_str(&format!("idle.display_min={minutes}\n"));
+        }
+        if !self.idle.lock {
+            body.push_str("idle.lock=off\n");
+        }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
                 return Err("invalid container config key");
@@ -779,6 +818,9 @@ impl SystemConfig {
                 pref.key,
                 pref.persistence.as_str()
             ));
+        }
+        for key in &self.muted {
+            body.push_str(&format!("notices.{key}=off\n"));
         }
         for (i, binding) in self.intents.iter().enumerate() {
             if self.intents[..i]
@@ -843,7 +885,8 @@ impl SystemConfig {
                 if self.hotkeys[..i].iter().any(|prev| prev.id == hk.id) {
                     return Err("duplicate hotkey binding id");
                 }
-                body.push_str(&format!("hotkey.{}={}\n", hk.id, hk.encode_value()?));
+                let list = if hk.action == HotkeyAction::LockScreen { NEW_HOTKEY } else { "hotkey." };
+                body.push_str(&format!("{list}{}={}\n", hk.id, hk.encode_value()?));
             }
         }
         encode_profiles(&self.profiles, &mut body)?;
@@ -947,6 +990,14 @@ impl SystemConfig {
                     }
                     _ => cfg.unknown.push(String::from(raw_line)),
                 },
+                "idle.display_min" => match value.parse() {
+                    Ok(minutes @ 1..) => cfg.idle.display_minutes = Some(minutes),
+                    _ => cfg.unknown.push(String::from(raw_line)),
+                },
+                "idle.lock" => match value {
+                    "on" | "off" => cfg.idle.lock = value == "on",
+                    _ => cfg.unknown.push(String::from(raw_line)),
+                },
                 "audio.volume_pct" => {
                     cfg.audio.volume_pct =
                         value.parse().map_err(|_| "invalid audio.volume_pct")?;
@@ -990,6 +1041,12 @@ impl SystemConfig {
                         key: String::from(ckey),
                         persistence: mode,
                     });
+                }
+                _ if key.starts_with("notices.") => {
+                    let ckey = &key["notices.".len()..];
+                    if value != "off" || cfg.set_muted(ckey, true).is_err() {
+                        cfg.unknown.push(String::from(raw_line));
+                    }
                 }
                 _ if key.starts_with("intent.") => {
                     let rest = &key["intent.".len()..];
@@ -1084,9 +1141,17 @@ impl SystemConfig {
                         _ => return Err("invalid hotkeys.custom"),
                     };
                 }
-                _ if key.starts_with("hotkey.") => {
-                    let id = &key["hotkey.".len()..];
-                    let binding = HotkeyBinding::decode_entry(id, value)?;
+                _ if key.starts_with("hotkey.") || key.starts_with(NEW_HOTKEY) => {
+                    let binding = match key.strip_prefix(NEW_HOTKEY) {
+                        None => HotkeyBinding::decode_entry(&key["hotkey.".len()..], value)?,
+                        Some(id) => match HotkeyBinding::decode_entry(id, value) {
+                            Ok(binding) => binding,
+                            Err(_) => {
+                                cfg.unknown.push(String::from(raw_line));
+                                continue;
+                            }
+                        },
+                    };
                     if cfg.hotkeys.iter().any(|b| b.id == binding.id) {
                         return Err("duplicate hotkey binding id");
                     }

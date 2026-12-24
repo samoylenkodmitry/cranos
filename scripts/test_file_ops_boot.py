@@ -802,7 +802,18 @@ def end_in_a_move(f, disk):
     start(f.client)
     names = f.names(f"/{other}")
     assert "set" not in names and len(f.names("/vol0/docs/set/deep")) == SET_FILES // 2, names
-    # The next copy into this folder removes the rest of the lost one.
+    # The window shows the rest of the lost copy, although its name starts with a dot.
+    f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
+    f.open(f"{other}:/", ".cran-copy-1")
+    f.wait(lambda: f.says("Unfinished copy"), "the list does not say that the copy is not complete")
+    f.d.screen("unfinished-copy")
+    # This service ends at its 61st request too, so the next copy gets a new one.
+    f.d.post("/desktop", dict(action="close", app="files"))
+    while f.text("/vol0/docs/report.txt"):
+        pass
+    wait_stopped(f.client)
+    start(f.client)
+    # The next copy into this folder removes the rest.
     f.change("copy", "/vol0/docs/report.txt", to=f"/{other}")
     names = f.names(f"/{other}")
     assert "report.txt" in names and not [name for name in names if name.startswith(".cran-copy")], names

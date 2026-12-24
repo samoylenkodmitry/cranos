@@ -254,8 +254,9 @@ def older_image(client, log_path, capture):
     d.key("q")
     wait_windows(d, "the end of the program", lambda ws: not ws)
     began = time.monotonic()
-    d.wait("the end of the guest", lambda: session not in sessions(), timeout=40)
+    d.wait("the end of the guest", lambda: session not in sessions(), timeout=20)
     took = time.monotonic() - began
+    assert "[guest-app] 'Keeps old' failed" not in log_path.read_text(errors="replace"), "an error ended it"
     print(f"PASS the guest of an older image ends {took:.1f} s after its last window", flush=True)
 
 

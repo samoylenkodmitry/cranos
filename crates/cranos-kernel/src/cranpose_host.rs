@@ -1503,6 +1503,8 @@ pub struct CranposeHost {
     areas_scratch: Vec<PixelRect>,
     shade: ShadePainter,
     needs_initial_paint: bool,
+    /// Another host covers the whole screen. This one keeps its state and draws nothing.
+    hidden: bool,
 }
 
 impl CranposeHost {
@@ -1573,7 +1575,13 @@ impl CranposeHost {
             areas_scratch: Vec::new(),
             shade: ShadePainter::default(),
             needs_initial_paint: true,
+            hidden: false,
         }
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+        self.needs_initial_paint = true;
     }
 
     pub fn set_work_area(&mut self, top: f32, bottom: f32) {
@@ -1680,7 +1688,8 @@ impl CranposeHost {
         hw_fb: &mut fb::Framebuffer,
         show_cursor: bool,
     ) -> bool {
-        if (self.router.scale - 1.0).abs() >= 0.001
+        if self.hidden
+            || (self.router.scale - 1.0).abs() >= 0.001
             || self.needs_initial_paint
             || self.router.z_dirty
             || self.router.active_drag.is_some()
@@ -2014,6 +2023,9 @@ impl CranposeHost {
         force_full: bool,
         show_cursor: bool,
     ) -> bool {
+        if self.hidden {
+            return false;
+        }
         let frame_t0 = crate::cpu::now_nanos();
         let painted = self.tick_and_present_inner(now_nanos, hw_fb, force_full, show_cursor);
         if painted {

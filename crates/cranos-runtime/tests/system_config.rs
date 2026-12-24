@@ -440,6 +440,31 @@ fn the_clock_settings_keep_old_files_and_later_zones() {
 }
 
 #[test]
+fn a_muted_container_stays_muted_until_the_person_changes_it() {
+    let mut cfg = SystemConfig::default();
+    let usual = cfg.encode().unwrap();
+    assert!(!String::from_utf8_lossy(&usual[12..]).contains("notices."));
+    cfg.set_muted("desktop/chat", true).unwrap();
+    cfg.set_muted("desktop/chat", true).unwrap();
+    cfg.set_muted("desktop/mail", true).unwrap();
+    let mut cfg = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
+    assert_eq!(cfg.muted, ["desktop/chat", "desktop/mail"]);
+    cfg.set_muted("desktop/chat", false).unwrap();
+    assert!(!cfg.is_muted("desktop/chat") && cfg.is_muted("desktop/mail"));
+    cfg.set_muted("desktop/mail", false).unwrap();
+    assert_eq!(cfg.encode().unwrap(), usual);
+
+    assert!(cfg.set_muted("desktop/chat=on\nvr.fps", true).is_err());
+    // A value from a later version stays in the file until the person changes it.
+    let mut cfg = SystemConfig::decode(&file("notices.desktop/chat=quiet\n")).unwrap();
+    assert_eq!((cfg.muted.len(), &cfg.unknown[..]), (0, &["notices.desktop/chat=quiet".to_string()][..]));
+    cfg.set_muted("desktop/chat", false).unwrap();
+    assert!(cfg.unknown.is_empty());
+    let twice = "notices.desktop/chat=off\nnotices.desktop/chat=off\n";
+    assert_eq!(SystemConfig::decode(&file(twice)).unwrap().muted, ["desktop/chat"]);
+}
+
+#[test]
 fn the_keyboard_settings_keep_old_files_and_later_layouts() {
     let usual = SystemConfig::default();
     assert!(!String::from_utf8_lossy(&usual.encode().unwrap()[12..]).contains("keyboard"));
@@ -496,6 +521,22 @@ fn file(body: &str) -> Vec<u8> {
     file.extend_from_slice(&crc32_ieee(body.as_bytes()).to_le_bytes());
     file.extend_from_slice(body.as_bytes());
     file
+}
+
+/// A list of shortcuts with the lock screen loads here. The first versions of the list know no lock
+/// screen and refuse a file with an unknown action in `hotkey.`.
+#[test]
+fn an_older_desktop_reads_the_list_with_the_lock_screen() {
+    let mut cfg = SystemConfig::default();
+    assert!(cfg.remove_hotkey("layout"));
+    let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
+    let old: Vec<_> = saved.lines().filter(|line| line.starts_with("hotkey.")).collect();
+    assert_eq!(old.len(), 3, "{saved}");
+    assert!(old.iter().all(|line| !line.contains("lock")), "{saved}");
+    assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
+
+    let later = "hotkeys.custom=on\nhotkeys.new.sleep=super+s|system:sleep|on\n";
+    assert_eq!(SystemConfig::decode(&file(later)).unwrap().unknown, ["hotkeys.new.sleep=super+s|system:sleep|on"]);
 }
 
 /// Lines that a later version may write.

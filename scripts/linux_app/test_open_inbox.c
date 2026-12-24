@@ -1,6 +1,9 @@
 /* Drives the guest side of the open inbox with a host that this test plays. */
 #include <assert.h>
 #include <time.h>
+static char notice_marker[64], notice_helper[64];
+#define CRANOS_NOTICE_MARKER notice_marker
+#define CRANOS_NOTICE_HELPER notice_helper
 #include "open_inbox.h"
 
 struct item {
@@ -113,6 +116,13 @@ int main(void) {
     refused("@link", "", 0, open_dir);
     refused("@link", big, CRANOS_INBOX_MAX_LINK + 1, open_dir);
 
+    put("@notice", "4294967295", 10);
+    assert(cranos_inbox_take(host, 7, open_dir, out, sizeof(out)) == CRANOS_INBOX_NOTICE);
+    assert(!strcmp(out, "4294967295"));
+    refused("@notice", "-1", 2, open_dir);
+    refused("@notice", "12345678901", 11, open_dir);
+    refused("@notice", "", 0, open_dir);
+
     /* The display process starts the handler with one argument. */
     char handler[64], seen[64], script[256];
     snprintf(handler, sizeof(handler), "%s/handler", dir);
@@ -130,7 +140,20 @@ int main(void) {
     memset(out, 0, sizeof(out));
     assert(fd >= 0 && read(fd, out, sizeof(out) - 1) > 0);
     assert(!strcmp(out, "1|/grants/9/it is $(a) test.txt"));
-    assert(cranos_inbox_poll(host) == 0);
+    assert(cranos_inbox_poll(host) == 0 && !(seen_caps & CRANOS_INBOX_NOTICES));
+
+    /* A click on a message goes to its own helper after the desktop said that it shows messages. */
+    snprintf(notice_marker, sizeof(notice_marker), "%s/notices", dir);
+    snprintf(notice_helper, sizeof(notice_helper), "%s", handler);
+    assert(unlink(seen) == 0 && mkdir(notice_marker, 0700) == 0);
+    put("@notice", "17", 2);
+    assert(cranos_inbox_poll(host) == 1 && (seen_caps & CRANOS_INBOX_NOTICES));
+    for (int i = 0; i < 500 && access(seen, F_OK); i++)
+        nanosleep(&(struct timespec){0, 10000000}, NULL);
+    fd = open(seen, O_RDONLY);
+    memset(out, 0, sizeof(out));
+    assert(fd >= 0 && read(fd, out, sizeof(out) - 1) > 0);
+    assert(!strcmp(out, "2|--opened"));
 
     signal(SIGCHLD, SIG_DFL);
     snprintf(script, sizeof(script), "rm -rf %s", dir);

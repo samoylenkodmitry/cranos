@@ -33,6 +33,8 @@ struct Display {
     percent: Option<u8>,
     /// A value that the GPU does not have yet.
     target: Option<u8>,
+    /// Nobody looks at the display, so it has its lowest brightness.
+    rests: bool,
 }
 
 enum State {
@@ -69,10 +71,12 @@ pub fn step(brighter: bool) -> Option<u8> {
 }
 
 /// Works on the last order. `wanted`: a person looks at the brightness. The first look asks the GPU, so
-/// a start of the computer does not touch the mailbox. Returns true when the desktop shows a new value.
-pub fn poll(now_ns: u64, wanted: bool) -> bool {
+/// a start of the computer does not touch the mailbox. `dark`: nobody uses the computer. The light goes
+/// down to its lowest value above zero, so a GPU that misses the order back leaves a picture that a person
+/// can see. Returns true when the desktop shows a new value.
+pub fn poll(now_ns: u64, wanted: bool, dark: bool) -> bool {
     let mut state = STATE.lock();
-    if matches!(*state, State::Unknown) && wanted {
+    if matches!(*state, State::Unknown) && (wanted || dark) {
         *state = find().map_or(State::None, State::Found);
     }
     let State::Found(display) = &mut *state else { return false };
@@ -80,6 +84,10 @@ pub fn poll(now_ns: u64, wanted: bool) -> bool {
         return false;
     }
     display.next_ns = now_ns.saturating_add(PAUSE_NS);
+    if core::mem::replace(&mut display.rests, dark) != dark {
+        // An unknown brightness first needs the answer of the GPU.
+        display.target = display.percent.map(|percent| if dark { LOWEST } else { percent });
+    }
     let Some(work) = &mut display.work else {
         if let Some(target) = display.target.take() {
             display.work = Some(Work::set(display.mailbox, &mut display.gpu, target));
@@ -90,7 +98,10 @@ pub fn poll(now_ns: u64, wanted: bool) -> bool {
     display.work = None;
     match answer {
         // The panel is bright after the start, so an unknown number is no reason to hide the control.
-        Answer::Is(percent) => display.percent = Some(percent.unwrap_or(100).max(LOWEST)),
+        Answer::Is(percent) => {
+            display.percent = Some(percent.unwrap_or(100).max(LOWEST));
+            display.target = display.rests.then_some(LOWEST);
+        }
         Answer::Done => return false,
         Answer::Silent => {
             crate::kprintln!("[brightness] the GPU does not answer");
@@ -111,5 +122,5 @@ fn find() -> Option<Display> {
     })?;
     crate::kprintln!("[brightness] mailbox at {:02x}:{:02x}.{}", gpu.bus, gpu.dev, gpu.func);
     let work = Some(Work::get(mailbox, &mut gpu));
-    Some(Display { mailbox, gpu, work, next_ns: 0, percent: None, target: None })
+    Some(Display { mailbox, gpu, work, next_ns: 0, percent: None, target: None, rests: false })
 }

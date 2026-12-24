@@ -349,6 +349,9 @@ impl VncSession {
     }
 
     fn handle_key_event(&mut self, down: bool, keysym: u32) {
+        if crate::lock_screen::is_shown() {
+            return;
+        }
         match keysym {
             0xFFE1 | 0xFFE2 => {
                 self.shift_down = down;
@@ -408,6 +411,9 @@ impl VncSession {
     }
 
     fn handle_pointer_event(&mut self, mask: u8, px: u16, py: u16) {
+        if crate::lock_screen::is_shown() {
+            return;
+        }
         let (fw, fh) = fb::screen_dims();
         if fw > 1 && fh > 1 {
             let ax = (((px as u32).min(fw - 1) as u64) * 32767 / (fw - 1) as u64) as u16;
@@ -573,6 +579,9 @@ fn parse_key_code(code: &str) -> Option<KeyCode> {
 /// Returns `Ok(true)` if a deferred clean reboot was requested (so the HTTP `200 OK` flushes first).
 pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
     let kind = json_str(body, "type").ok_or("missing type")?;
+    if crate::lock_screen::is_shown() && kind != "reboot" {
+        return Err("The lock screen takes keys and clicks only from this computer.");
+    }
     match kind.as_str() {
         "reboot" => Ok(true),
         "text" => {

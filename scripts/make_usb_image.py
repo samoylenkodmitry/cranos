@@ -206,7 +206,7 @@ def build_image(
             next_cluster += n_cl
             cfg_allocs.append((short11, cl, data))
         for seq, (name, path, sz) in enumerate(extras, 1):
-            short11, needs_lfn = format_short_83(name, seq)
+            short11, needs_lfn = format_short_83(name.removeprefix("/"), seq)
             n_cl = max(1, (sz + cluster_bytes - 1) // cluster_bytes)
             cl = next_cluster
             next_cluster += n_cl
@@ -311,12 +311,16 @@ def build_image(
             cranos_dir[coff : coff + 32] = make_dir_entry(b"CRANOS_BELF", 0x20, slot_b_start, slot_b_size)
             coff += 32
         for name, short11, needs_lfn, cl, _, _, sz in extra_allocs:
+            entry = bytes(make_dir_entry(short11, 0x20, cl, sz))
             if needs_lfn:
-                lfn = encode_lfn_entries(name, short11)
-                cranos_dir[coff : coff + len(lfn)] = lfn
-                coff += len(lfn)
-            cranos_dir[coff : coff + 32] = make_dir_entry(short11, 0x20, cl, sz)
-            coff += 32
+                entry = bytes(encode_lfn_entries(name.removeprefix("/"), short11)) + entry
+            # "/NAME" is a file in the root folder, all others are in EFI/CRANOS.
+            if name.startswith("/"):
+                root_dir[off : off + len(entry)] = entry
+                off += len(entry)
+            else:
+                cranos_dir[coff : coff + len(entry)] = entry
+                coff += len(entry)
         assert coff <= cluster_bytes, "too many files in /EFI/cranos directory cluster"
 
     # Build FAT32 BPB (sector 0 of partition)

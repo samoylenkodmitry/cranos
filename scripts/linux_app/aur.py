@@ -9,6 +9,7 @@ The program prints the files of the built packages. A package comes after the pa
 """
 import argparse
 from dataclasses import dataclass, field
+import http.client
 import json
 import os
 from pathlib import Path
@@ -115,15 +116,18 @@ def plan(wanted: list[str], fetch, official) -> list[tuple[Source, list[str], li
 
 
 def fetch_url(url: str, limit: int) -> bytes:
-    for attempt in range(3):
+    for wait in (2, 4, 8, 0):
         try:
             with urllib.request.urlopen(url, timeout=60) as reply:
                 data = reply.read(limit + 1)
+            # The AUR sometimes sends an archive without content and without an error.
+            if not data:
+                raise OSError("the answer is empty")
             break
-        except OSError as error:
-            if attempt == 2 or getattr(error, "code", 500) < 500:
+        except (OSError, http.client.HTTPException) as error:
+            if not wait or getattr(error, "code", 500) < 500:
                 raise BuildError(f"cannot load {url}: {error}") from error
-            time.sleep(2)
+            time.sleep(wait)
     if len(data) > limit:
         raise BuildError(f"{url} is too large")
     return data

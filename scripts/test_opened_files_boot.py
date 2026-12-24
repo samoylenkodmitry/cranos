@@ -107,7 +107,7 @@ def first_boot(t, addresses):
 
     t.settings()
     t.d.press(tag="files:show:docs/reader")
-    t.wait("the files of the program", lambda: any("letters/forgotten.txt" in label for label in t.labels()))
+    t.wait("the files of the program", lambda: "/vol0/letters/forgotten.txt" in t.labels())
     t.d.screen("files")
     number = next(path for path in t.known() if path.endswith("/forgotten.txt")).split("/")[2]
     t.d.press(tag=f"file:forget:{number}")
@@ -157,7 +157,8 @@ def next_boot(t, addresses, missing):
     assert {name: seen[name] for name in wanted} == wanted, seen
     t.settings()
     t.d.press(tag="files:show:docs/reader")
-    t.wait("the file in the settings", lambda: any("in-place-fixed.txt" in label for label in t.labels()))
+    place = "/cranos/in-place-fixed.txt" if missing else "/vol1/cranos/in-place-fixed.txt"
+    t.wait("the file in the settings", lambda: place in t.labels())
     t.close(surface)
     what = "without the second disk its file is not there, and it stays in the list" if missing else \
         "with the second disk its file is there again"

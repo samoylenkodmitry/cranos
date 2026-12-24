@@ -636,7 +636,10 @@ fn earlier_files(shared: &Shared, shown: Option<String>) {
                 let name = String::from(file.path.rsplit('/').next().unwrap_or(&file.path));
                 let forget = UiAction::ForgetFile { program: program.key.clone(), number: file.number };
                 let (view, tag) = (Rc::clone(&sh), format!("file:forget:{}", file.number));
-                rows.row(name, file.path.clone(), move || button(&view, &tag, "Forget", ButtonKind::Normal, forget.clone()));
+                // The disk of the file can be missing now, or it has another name than before.
+                let vol = crate::storage_bridge::service_vol_with(&file.volume);
+                let place = vol.map_or_else(|| file.path.clone(), |vol| format!("/{vol}{}", file.path));
+                rows.row(name, place, move || button(&view, &tag, "Forget", ButtonKind::Normal, forget.clone()));
             }
         }
     });

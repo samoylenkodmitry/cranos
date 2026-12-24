@@ -1,11 +1,12 @@
 //! One system checkpoint for all application disks with the standard Linux guest layout.
 //! An installed app, a home and a workspace first enter the guest after the fork.
-use super::{GUEST_TOOLS, MAX_BZIMAGE_BYTES, MAX_INITRD_BYTES, TRIMMED_APP_KERNEL_PATH};
+use super::{GUEST_TOOLS, MAX_INITRD_BYTES, OWN_KERNEL_ID};
 use crate::vm_snapshot_host::{self as snapshots, LiveVmSnapshot};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use cranos_runtime::guest_kernel;
 use cranos_runtime::linux_base::{self, BootIdentity, KEY};
 use cranos_runtime::vm_snapshot::{SnapshotCookie, SnapshotImage};
 
@@ -45,10 +46,8 @@ impl Preparation {
     }
 
     pub(crate) async fn run(self, mem_mib: usize, vcpus: u8) -> Result<(), String> {
-        let (kernel, _) =
-            super::read_vm_boot_asset(TRIMMED_APP_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
         let (initrd, _) = super::read_vm_boot_asset(INITRD, MAX_INITRD_BYTES).await?;
-        let image = identity(&kernel, &initrd).await;
+        let image = identity(&initrd).await;
         if load(image, mem_mib, vcpus).await.is_some() {
             crate::kprintln!("[linux-base] ready from storage");
             return Ok(());
@@ -60,7 +59,7 @@ impl Preparation {
             copies: true,
         };
         super::workspace_job_ex(
-            TRIMMED_APP_KERNEL_PATH,
+            guest_kernel::OWN,
             INITRD,
             None,
             mem_mib,
@@ -93,23 +92,22 @@ impl Preparation {
 }
 
 struct CachedIdentity {
-    kernel: Weak<Vec<u8>>,
     initrd: Weak<Vec<u8>>,
     image: SnapshotImage,
 }
 
 static IDENTITY: crate::sync::SpinMutex<Option<CachedIdentity>> = crate::sync::SpinMutex::new(None);
 
-/// Only immutable boot assets participate. A different app image must give the same answer.
-pub(super) async fn identity(kernel: &Arc<Vec<u8>>, initrd: &Arc<Vec<u8>>) -> SnapshotImage {
+/// Only the parts of CranOS and the start disk participate. A different app image must give the same
+/// answer. The build knows the checksum of the kernel.
+pub(super) async fn identity(initrd: &Arc<Vec<u8>>) -> SnapshotImage {
     if let Some(hit) = IDENTITY.lock().as_ref()
-        && hit.kernel.ptr_eq(&Arc::downgrade(kernel))
         && hit.initrd.ptr_eq(&Arc::downgrade(initrd))
     {
         return hit.image;
     }
-    let mut id = BootIdentity::start(kernel.len(), initrd.len(), GUEST_TOOLS.len());
-    for bytes in [kernel.as_slice(), initrd.as_slice(), GUEST_TOOLS.bytes()] {
+    let mut id = BootIdentity::start(OWN_KERNEL_ID.len(), initrd.len(), GUEST_TOOLS.len());
+    for bytes in [OWN_KERNEL_ID.as_bytes(), initrd.as_slice(), GUEST_TOOLS.bytes()] {
         for chunk in bytes.chunks(256 << 10) {
             id.add(chunk);
             cranos_runtime::checkpoint().await;
@@ -117,7 +115,6 @@ pub(super) async fn identity(kernel: &Arc<Vec<u8>>, initrd: &Arc<Vec<u8>>) -> Sn
     }
     let image = id.finish();
     *IDENTITY.lock() = Some(CachedIdentity {
-        kernel: Arc::downgrade(kernel),
         initrd: Arc::downgrade(initrd),
         image,
     });
@@ -131,7 +128,6 @@ async fn load(image: SnapshotImage, mem_mib: usize, vcpus: u8) -> Option<Arc<Liv
 }
 
 pub(super) async fn restore(
-    kernel: &Arc<Vec<u8>>,
     initrd: &Arc<Vec<u8>>,
     mem_mib: usize,
     vcpus: u8,
@@ -141,7 +137,7 @@ pub(super) async fn restore(
     while PREPARING.load(Ordering::Acquire) {
         cranos_runtime::checkpoint().await;
     }
-    let Some(snap) = load(identity(kernel, initrd).await, mem_mib, vcpus).await else {
+    let Some(snap) = load(identity(initrd).await, mem_mib, vcpus).await else {
         request();
         return Err(String::from(
             "Linux is not ready. CranOS will retry preparation.",

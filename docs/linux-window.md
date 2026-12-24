@@ -16,7 +16,7 @@ python3 scripts/linux_app/build.py --out dist/linux/apps \
   --zim /path/to/archlinux_en_all_maxi_2026-10.zim --article Steam --calculator
 ```
 
-The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the SVM guest kernel and initramfs. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs `/boot/vmlinuz-linux-lts` and the generated `/cranos/desktop.img`. The catalog selects one application per line.
+The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the initramfs. The [Linux kernel](guest-kernel.md) is in the EFI. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs the generated `/cranos/desktop.img`. The catalog selects one application per line.
 
 ```text
 desktop chrome Google Chrome

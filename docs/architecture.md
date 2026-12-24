@@ -227,7 +227,7 @@ The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app
 | The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. The program then goes on, and a close asks it to end. The next start is new. | 5, 9 | 111 |
 | A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
 | Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
-| The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
+| The graphics service and a container with a graphics card of its own take their kernel from `/boot` of an installed Linux system. All other guests start with the [Linux kernel in the EFI](guest-kernel.md). | 6 | 104 |
 | `build.py` and `arch_pkg.py` copy programs from an Arch system. The App Installer in CranOS does not need them. | 6 | 105 |
 
 ### How the memory of a container is kept

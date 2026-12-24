@@ -1691,9 +1691,10 @@ fn the_memory_of_a_program_with_the_switch_off_leaves_the_disk() {
 #[test]
 fn a_program_continued_before_the_update_leaves_no_memory_on_the_disk() {
     let _lock = boot();
+    // The older version of CranOS keeps each program and writes no marks.
+    switch(&[("pkg_keepassxc/keepassxc", true)]);
     save_large("pkg_keepassxc/keepassxc", 1, 4).unwrap();
     assert!(forget("pkg_keepassxc/keepassxc"));
-    // The older version of CranOS writes no marks.
     restart();
     assert!(entries().is_empty() && has_memory());
     switch(&[("pkg_keepassxc/keepassxc", false)]);

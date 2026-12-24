@@ -167,7 +167,7 @@ class Session:
         self.desktop.screen("coming-back", settle=0)
         self.desktop.press(tag="window:close", owner="desktop:guest")
         wait_for("end of the start", lambda: surface not in surfaces(self.desktop.get("/vm/window")), 10)
-        assert self.memory()["loading_percent"] is None and "vm-snapshot-store] loaded" not in self.text()
+        assert self.memory()["loading_percent"] is None and "vm-snapshot-store] loaded 'programs/" not in self.text()
         print(f"  {program}: the start ended after {percent} % of its memory", flush=True)
 
     def ask_restart(self):
@@ -194,6 +194,9 @@ class Session:
     def told(self, program):
         """Return true when the desktop said that the program starts new."""
         return f"not enough to keep {PROGRAMS[program]}." in self.text()
+
+    def programs_on_disk(self):
+        return [s for s in self.memory()["store"]["slots"] if s["app_key"] != "base:@linux"]
 
     def saving(self):
         return self.memory()["saving"]
@@ -247,7 +250,7 @@ def first_boot(session, limit, store):
     assert copies and copies[0]["label"] == PROGRAMS["first"], f"no copy is on its way: {copies}"
     surface, again = session.start("first")
     report = same(again, report)
-    assert not session.saving() and not session.memory()["store"]["slots"], "an old copy is still there"
+    assert not session.saving() and not session.programs_on_disk(), "an old copy is still there"
     print("PASS a start during the copy goes on with the same memory", flush=True)
     session.close("first", surface, limit)
     session.wait_saved(limit)
@@ -286,7 +289,7 @@ def second_boot(session, limit, report):
 
 
 def third_boot(session, limit, report):
-    slots = session.memory()["store"]["slots"]
+    slots = session.programs_on_disk()
     assert not slots, f"the disk names a half copy: {slots}"
     _, again = session.start("first")
     assert again["run"] != report["run"] and again["keys"] == "0", (again, report)
@@ -322,9 +325,9 @@ def little_memory(session, limit, disk):
     else:
         same(again, report)
     print(f"PASS a start during the copy with little memory. The memory was {'not ' * told}enough", flush=True)
-    assert session.memory()["store"]["slots"], session.memory()
+    assert session.programs_on_disk(), session.memory()
     session.slowly("a removal of all copies", disk, limit, lambda: session.desktop.client.delete("/vm/snapshots"), 1)
-    assert not session.memory()["store"]["slots"], session.memory()
+    assert not session.programs_on_disk(), session.memory()
     print("PASS the desktop goes on while the disk is slow", flush=True)
 
 

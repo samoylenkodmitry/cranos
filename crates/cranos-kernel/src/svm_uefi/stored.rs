@@ -34,7 +34,7 @@ pub(super) struct StoredGuest {
     manifest: WinSnapshotManifest,
     ram: Vec<(usize, u64)>,
     picture: Vec<(usize, u64)>,
-    disk: Arc<FrozenCowLayer>,
+    disks: Vec<Arc<FrozenCowLayer>>,
     network_card: bool,
     starts: AtomicU64,
 }
@@ -76,13 +76,23 @@ pub(super) fn source_of(
     disk: &UefiDiskSet,
     ram_bytes: usize,
 ) -> Result<WinSourceFingerprint, String> {
-    let [UefiDiskBacking::FileCow { path, file, total_sectors, .. }] = disk.namespaces.as_slice() else {
+    // A disk that CranOS makes itself can stand behind the disk image.
+    let [GuestDisk { source: DiskSource::File { path, file }, total_sectors, .. }, own @ ..] = disk.namespaces.as_slice()
+    else {
         return Err(String::from("only a guest with one disk image can be stored"));
     };
+    let mut own_disks = String::new();
+    for disk in own {
+        let DiskSource::Memory { name, bytes } = &disk.source else {
+            return Err(String::from("only a guest with one disk image can be stored"));
+        };
+        let sum = sha256_bytes(bytes);
+        own_disks += &format!("{name} {:016x} ", u64::from_be_bytes(core::array::from_fn(|i| sum[i])));
+    }
     let stamp = file.stamp().map_err(|err| format!("the disk image {path} has no stamp: {err}"))?;
     Ok(WinSourceFingerprint {
         firmware_sha256: sha256_bytes(firmware),
-        disk_rev_tag: format!("{path} {stamp}"),
+        disk_rev_tag: format!("{own_disks}{path} {stamp}"),
         total_sectors: *total_sectors,
         mem_mib: (ram_bytes >> 20) as u32,
         guest_layout_version: WIN_GUEST_LAYOUT_VERSION,
@@ -222,7 +232,7 @@ pub(super) fn keep(
         manifest,
         ram,
         picture,
-        disk: Arc::new(disk.take_changes()),
+        disks: disk.take_changes(),
         network_card: exec.pci.has_network_card(),
         starts: AtomicU64::new(0),
     });
@@ -234,9 +244,13 @@ pub(super) fn keep(
 }
 
 impl StoredGuest {
-    /// The changed blocks of the stored guest. A container writes above them.
-    pub(super) fn disk(&self) -> Arc<FrozenCowLayer> {
-        self.disk.clone()
+    /// The changed blocks of the stored guest, for each disk. A container writes above them.
+    pub(super) fn disks(&self) -> &[Arc<FrozenCowLayer>] {
+        &self.disks
+    }
+
+    fn changed_pages(&self) -> usize {
+        self.disks.iter().map(|disk| disk.page_count()).sum()
     }
 
     pub(super) fn varstore(&self) -> &[u8] {
@@ -341,7 +355,7 @@ impl StoredGuest {
             "{} MiB of {} MiB RAM, {} MiB changed on the disk {}",
             self.ram.len() * 2,
             self.manifest.source.mem_mib,
-            self.disk.page_count() / 256,
+            self.changed_pages() / 256,
             self.manifest.source.disk_rev_tag,
         )
     }
@@ -353,7 +367,7 @@ impl StoredGuest {
             let bytes = unsafe { core::slice::from_raw_parts(frame as *const u8, PAGE_2M as usize) };
             sums.extend_from_slice(&sha256_bytes(bytes));
         }
-        for (index, page) in self.disk.pages() {
+        for (index, page) in self.disks.iter().flat_map(|disk| disk.pages()) {
             sums.extend_from_slice(&index.to_le_bytes());
             sums.extend_from_slice(&sha256_bytes(page));
         }
@@ -378,7 +392,7 @@ pub fn status_json(with_hash: bool) -> String {
     if let (Some(copy), Some(out)) = (copy, out.as_object_mut()) {
         out.insert(String::from("about"), serde_json::json!(copy.describe()));
         out.insert(String::from("ram_bytes"), serde_json::json!(copy.ram.len() as u64 * PAGE_2M));
-        out.insert(String::from("disk_bytes"), serde_json::json!(copy.disk.page_count() as u64 * 4096));
+        out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
         out.insert(String::from("starts"), serde_json::json!(copy.starts.load(Ordering::Relaxed)));
         if with_hash {
             let hash = copy.hash().iter().map(|byte| format!("{byte:02x}")).collect::<String>();

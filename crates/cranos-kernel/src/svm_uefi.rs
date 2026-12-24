@@ -806,39 +806,48 @@ struct UefiExecBox {
     fw_cfg: FwCfg,
 }
 
-/// Non-destructive NVMe storage backend:
-/// - `Empty`: 0 sectors (pure OVMF firmware boot / UEFI shell)
-/// - `FileCow`: reads an ext4 disk image (`vol0:/cranos/win11.img`) with an in-RAM 4 KiB CoW overlay
-/// - `RawDiskCow`: reads a physical host NVMe drive (`disk:0` or `disk:1`) read-only with an in-RAM
-///   4 KiB CoW overlay so host Windows 11 partitions are NEVER mutated on physical media.
-enum UefiDiskBacking {
-    Empty,
-    FileCow {
-        path: String,
-        file: crate::ext4::OpenFile,
-        total_sectors: u64,
-        cow: LayeredCowOverlay,
-        reads: u64,
-        writes: u64,
-        read_ns: u64,
-        write_ns: u64,
-    },
-    RawDiskCow {
-        disk_idx: usize,
-        hw_identity: String,
-        total_sectors: u64,
-        cow: LayeredCowOverlay,
-        reads: u64,
-        writes: u64,
-        read_ns: u64,
-        write_ns: u64,
-    },
+/// Where the unchanged blocks of a disk come from. CranOS never writes there.
+enum DiskSource {
+    /// `vol0:/cranos/win11.img`
+    File { path: String, file: crate::ext4::OpenFile },
+    /// `disk:0`, a disk of the computer.
+    Raw { disk_idx: usize, hw_identity: String },
+    /// A small disk that CranOS makes itself.
+    Memory { name: &'static str, bytes: Arc<Vec<u8>> },
+}
+
+impl DiskSource {
+    fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
+        match self {
+            Self::File { file, .. } => read_ext4_range(file, at, to),
+            Self::Raw { disk_idx, .. } => crate::nvme::read_bytes(*disk_idx, at, to).is_ok(),
+            Self::Memory { bytes, .. } => {
+                let bytes = bytes.get(at as usize..).unwrap_or_default();
+                let len = bytes.len().min(to.len());
+                to[..len].copy_from_slice(&bytes[..len]);
+                to[len..].fill(0);
+                true
+            }
+        }
+    }
+}
+
+/// One disk of the guest. Its changed blocks lie in the RAM above the source.
+struct GuestDisk {
+    source: DiskSource,
+    total_sectors: u64,
+    cow: LayeredCowOverlay,
+    reads: u64,
+    writes: u64,
+    read_ns: u64,
+    write_ns: u64,
 }
 
 /// Multi-namespace wrapper exposing 1..=N read-only CoW disks over one NVMe 1.4 controller
 /// backed by a single shared VM-wide [`CowBudget`].
 struct UefiDiskSet {
-    namespaces: Vec<UefiDiskBacking>,
+    /// Empty for a guest without a disk, such as the UEFI shell.
+    namespaces: Vec<GuestDisk>,
     budget: CowBudget,
 }
 
@@ -847,7 +856,7 @@ impl UefiDiskSet {
         let budget = CowBudget::for_host_heap(mem::heap_free_bytes());
         let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self {
-                namespaces: alloc::vec![UefiDiskBacking::Empty],
+                namespaces: Vec::new(),
                 budget,
             });
         };
@@ -860,14 +869,14 @@ impl UefiDiskSet {
                 "vol0:/cranos/win_boot_esp.img",
                 "vol0:/cranos/win_esp_test.img",
             ] {
-                if let Ok(esp) = UefiDiskBacking::open(Some(esp_cand)) {
+                if let Ok(esp) = GuestDisk::open(esp_cand) {
                     namespaces.push(esp);
                     break;
                 }
             }
             let count = crate::nvme::disk_count();
             for idx in 0..count {
-                if let Ok(disk) = UefiDiskBacking::open(Some(&format!("disk:{idx}"))) {
+                if let Ok(disk) = GuestDisk::open(&format!("disk:{idx}")) {
                     namespaces.push(disk);
                 }
             }
@@ -880,34 +889,27 @@ impl UefiDiskSet {
         if raw.contains(',') {
             let mut namespaces = Vec::new();
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                namespaces.push(UefiDiskBacking::open(Some(part))?);
-            }
-            if namespaces.is_empty() {
-                namespaces.push(UefiDiskBacking::Empty);
+                namespaces.push(GuestDisk::open(part)?);
             }
             return Ok(Self { namespaces, budget });
         }
         Ok(Self {
-            namespaces: alloc::vec![UefiDiskBacking::open(Some(raw))?],
+            namespaces: alloc::vec![GuestDisk::open(raw)?],
             budget,
         })
     }
 
-    /// Lets the disk image begin with the changes of a stored guest. New changes go above them.
-    fn begin_with(&mut self, changes: Arc<FrozenCowLayer>) {
-        if let [UefiDiskBacking::FileCow { cow, .. }] = self.namespaces.as_mut_slice() {
-            *cow = LayeredCowOverlay::new_shared(changes);
+    /// Lets the disks begin with the changes of a stored guest. New changes go above them.
+    fn begin_with(&mut self, changes: &[Arc<FrozenCowLayer>]) {
+        for (disk, changes) in self.namespaces.iter_mut().zip(changes) {
+            disk.cow = LayeredCowOverlay::new_shared(changes.clone());
         }
     }
 
-    /// Takes the changes out of the disk image. The guest of this disk has ended.
-    fn take_changes(&mut self) -> FrozenCowLayer {
-        match self.namespaces.as_mut_slice() {
-            [UefiDiskBacking::FileCow { cow, .. }] => {
-                core::mem::replace(cow, no_changes()).into_private().into_frozen()
-            }
-            _ => FrozenCowLayer::empty(),
-        }
+    /// Takes the changes out of the disks. The guest of these disks has ended.
+    fn take_changes(&mut self) -> Vec<Arc<FrozenCowLayer>> {
+        let take = |disk: &mut GuestDisk| core::mem::replace(&mut disk.cow, no_changes()).into_private().into_frozen();
+        self.namespaces.iter_mut().map(|disk| Arc::new(take(disk))).collect()
     }
 
     fn configure_budget(&mut self, budget: CowBudget) {
@@ -915,23 +917,21 @@ impl UefiDiskSet {
     }
 
     fn namespace_specs(&mut self) -> Vec<NvmeNamespaceSpec> {
-        self.namespaces
-            .iter_mut()
-            .map(UefiDiskBacking::namespace_spec)
-            .collect()
+        if self.namespaces.is_empty() {
+            return alloc::vec![NvmeNamespaceSpec::from_backing_and_gpt(0, b"cranos:uefi:empty", None)];
+        }
+        self.namespaces.iter_mut().map(GuestDisk::namespace_spec).collect()
     }
 
     fn stats(&self) -> (u64, u64) {
         self.namespaces.iter().fold((0u64, 0u64), |(r, w), ns| {
-            let (nr, nw) = ns.stats();
-            (r.saturating_add(nr), w.saturating_add(nw))
+            (r.saturating_add(ns.reads), w.saturating_add(ns.writes))
         })
     }
 
     fn io_timing_us(&self) -> (u64, u64) {
         let (r_ns, w_ns) = self.namespaces.iter().fold((0u64, 0u64), |(r, w), ns| {
-            let (nr, nw) = ns.io_timing_ns();
-            (r.saturating_add(nr), w.saturating_add(nw))
+            (r.saturating_add(ns.read_ns), w.saturating_add(ns.write_ns))
         });
         (r_ns / 1000, w_ns / 1000)
     }
@@ -963,8 +963,8 @@ impl UefiDiskSet {
     /// Derives the exact reuse classification from the parsed and opened NVMe namespace set,
     /// including live image size + header revision fingerprint and agent capability.
     fn active_backing(&mut self, raw_spec: Option<&str>, agent_enabled: bool) -> ActiveWindowsBacking {
-        if self.namespaces.len() == 1
-            && let UefiDiskBacking::FileCow { path, file, .. } = &mut self.namespaces[0]
+        if let Some(GuestDisk { source: DiskSource::File { path, file }, .. }) = self.namespaces.first_mut()
+            && !raw_spec.is_some_and(|spec| spec.contains(','))
         {
             let rev_tag = managed_image_rev_tag(file);
             ActiveWindowsBacking::ManagedImage {
@@ -985,7 +985,7 @@ impl UefiDiskSet {
 
 impl NvmeBackend for UefiDiskSet {
     fn total_sectors(&self) -> u64 {
-        self.namespaces.first().map_or(0, UefiDiskBacking::total_sectors)
+        self.namespaces.first().map_or(0, |disk| disk.total_sectors)
     }
 
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
@@ -1002,7 +1002,7 @@ impl NvmeBackend for UefiDiskSet {
 
     fn namespace_sectors(&self, nsid: u32) -> u64 {
         if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
-            self.namespaces[(nsid - 1) as usize].total_sectors()
+            self.namespaces[(nsid - 1) as usize].total_sectors
         } else {
             0
         }
@@ -1048,11 +1048,12 @@ impl NvmeBackend for UefiDiskSet {
     }
 }
 
-impl UefiDiskBacking {
-    fn open(spec: Option<&str>) -> Result<Self, String> {
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Self::Empty);
-        };
+impl GuestDisk {
+    fn new(source: DiskSource, total_sectors: u64) -> Self {
+        Self { source, total_sectors, cow: no_changes(), reads: 0, writes: 0, read_ns: 0, write_ns: 0 }
+    }
+
+    fn open(raw: &str) -> Result<Self, String> {
         let disk_idx_str = raw
             .strip_prefix("disk:")
             .or_else(|| raw.strip_prefix("nvme").map(|s| s.strip_suffix(":cow").unwrap_or(s)));
@@ -1073,60 +1074,23 @@ impl UefiDiskBacking {
                 info.nsid,
                 total_sectors
             );
-            return Ok(Self::RawDiskCow {
-                disk_idx,
-                hw_identity,
-                total_sectors,
-                cow: no_changes(),
-                reads: 0,
-                writes: 0,
-                read_ns: 0,
-                write_ns: 0,
-            });
+            return Ok(Self::new(DiskSource::Raw { disk_idx, hw_identity }, total_sectors));
         }
         let file = crate::ext4::OpenFile::open(raw)
             .map_err(|e| format!("failed to open disk image '{raw}': {e}"))?;
         let total_sectors = file.size() / NVME_SECTOR_BYTES;
-        Ok(Self::FileCow {
-            path: String::from(raw),
-            file,
-            total_sectors,
-            cow: no_changes(),
-            reads: 0,
-            writes: 0,
-            read_ns: 0,
-            write_ns: 0,
-        })
+        Ok(Self::new(DiskSource::File { path: String::from(raw), file }, total_sectors))
     }
 
     fn namespace_spec(&mut self) -> NvmeNamespaceSpec {
-        let sectors = self.total_sectors();
-        let backing_id = match self {
-            Self::Empty => String::from("cranos:uefi:empty"),
-            Self::FileCow { path, .. } => format!("cranos:uefi:file:{path}"),
-            Self::RawDiskCow { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
+        let backing_id = match &self.source {
+            DiskSource::File { path, .. } => format!("cranos:uefi:file:{path}"),
+            DiskSource::Raw { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
+            DiskSource::Memory { name, .. } => format!("cranos:uefi:{name}"),
         };
         let mut page0 = [0u8; 4096];
-        let gpt_lba1 = (sectors >= 2 && self.read_backing_page(0, &mut page0))
-            .then_some(&page0[512..1024]);
-        NvmeNamespaceSpec::from_backing_and_gpt(sectors, backing_id.as_bytes(), gpt_lba1)
-    }
-
-    fn stats(&self) -> (u64, u64) {
-        match self {
-            Self::Empty => (0, 0),
-            Self::FileCow { reads, writes, .. } | Self::RawDiskCow { reads, writes, .. } => {
-                (*reads, *writes)
-            }
-        }
-    }
-
-    fn io_timing_ns(&self) -> (u64, u64) {
-        match self {
-            Self::Empty => (0, 0),
-            Self::FileCow { read_ns, write_ns, .. }
-            | Self::RawDiskCow { read_ns, write_ns, .. } => (*read_ns, *write_ns),
-        }
+        let gpt_lba1 = (self.total_sectors >= 2 && self.source.read(0, &mut page0)).then_some(&page0[512..1024]);
+        NvmeNamespaceSpec::from_backing_and_gpt(self.total_sectors, backing_id.as_bytes(), gpt_lba1)
     }
 
     fn write_sectors_budgeted(
@@ -1135,61 +1099,31 @@ impl UefiDiskBacking {
         src: &[u8],
         budget: &mut CowBudget,
     ) -> Result<(), CowRejectReason> {
-        let total = self.total_sectors();
         let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
-        if total == 0 || lba.saturating_add(sectors) > total {
+        if lba.saturating_add(sectors) > self.total_sectors {
             return Err(CowRejectReason::InvalidRange);
         }
-        let Some(byte_off) = lba.checked_mul(NVME_SECTOR_BYTES) else {
-            return Err(CowRejectReason::InvalidRange);
-        };
         let t0 = cpu::now_nanos();
-        match self {
-            Self::Empty => Err(CowRejectReason::InvalidRange),
-            Self::FileCow { file, cow, writes, write_ns, .. } => {
-                let res = cow.write_range_budgeted(
-                    byte_off,
-                    src,
-                    budget,
-                    mem::heap_free_bytes,
-                    |off, buf| read_ext4_range(file, off, buf),
-                );
-                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if res.is_ok() {
-                    *writes = writes.saturating_add(1);
-                }
-                res
-            }
-            Self::RawDiskCow { disk_idx, cow, writes, write_ns, .. } => {
-                let idx = *disk_idx;
-                let res = cow.write_range_budgeted(
-                    byte_off,
-                    src,
-                    budget,
-                    mem::heap_free_bytes,
-                    |off, buf| crate::nvme::read_bytes(idx, off, buf).is_ok(),
-                );
-                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if res.is_ok() {
-                    *writes = writes.saturating_add(1);
-                }
-                res
-            }
-        }
+        let source = &mut self.source;
+        let res = self.cow.write_range_budgeted(lba * NVME_SECTOR_BYTES, src, budget, mem::heap_free_bytes, |off, buf| {
+            source.read(off, buf)
+        });
+        self.write_ns = self.write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+        self.writes = self.writes.saturating_add(u64::from(res.is_ok()));
+        res
     }
 
-    fn read_backing_page(&mut self, page_idx: u64, dst: &mut [u8; 4096]) -> bool {
-        let byte_off = page_idx.saturating_mul(4096);
-        match self {
-            Self::Empty => {
-                dst.fill(0);
-                false
-            }
-            Self::FileCow { file, .. } => read_ext4_range(file, byte_off, dst),
-            Self::RawDiskCow { disk_idx, .. } => {
-                crate::nvme::read_bytes(*disk_idx, byte_off, dst).is_ok()
-            }
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+        let sectors = (dst.len() as u64) / NVME_SECTOR_BYTES;
+        if lba.saturating_add(sectors) > self.total_sectors {
+            return false;
         }
+        let t0 = cpu::now_nanos();
+        let source = &mut self.source;
+        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| source.read(off, buf));
+        self.read_ns = self.read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+        self.reads = self.reads.saturating_add(u64::from(ok));
+        ok
     }
 }
 
@@ -1208,49 +1142,6 @@ fn read_ext4_range(file: &mut crate::ext4::OpenFile, byte_off: u64, dst: &mut [u
         }
     }
     true
-}
-
-impl UefiDiskBacking {
-    fn total_sectors(&self) -> u64 {
-        match self {
-            Self::Empty => 0,
-            Self::FileCow { total_sectors, .. } | Self::RawDiskCow { total_sectors, .. } => {
-                *total_sectors
-            }
-        }
-    }
-
-    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
-        let total = self.total_sectors();
-        let sectors = (dst.len() as u64) / NVME_SECTOR_BYTES;
-        if total == 0 || lba.saturating_add(sectors) > total {
-            return false;
-        }
-        let byte_off = lba * NVME_SECTOR_BYTES;
-        let t0 = cpu::now_nanos();
-        match self {
-            Self::Empty => false,
-            Self::FileCow { file, cow, reads, read_ns, .. } => {
-                let ok = cow.read_range(byte_off, dst, |off, buf| read_ext4_range(file, off, buf));
-                *read_ns = read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if ok {
-                    *reads = reads.saturating_add(1);
-                }
-                ok
-            }
-            Self::RawDiskCow { disk_idx, cow, reads, read_ns, .. } => {
-                let idx = *disk_idx;
-                let ok = cow.read_range(byte_off, dst, |off, buf| {
-                    crate::nvme::read_bytes(idx, off, buf).is_ok()
-                });
-                *read_ns = read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if ok {
-                    *reads = reads.saturating_add(1);
-                }
-                ok
-            }
-        }
-    }
 }
 
 /// Writes into the memory of the guest. A container of a stored guest first gets a private piece here.
@@ -2371,7 +2262,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     };
     let started_from = if copy.is_some() { "copy" } else { "firmware" };
     if let Some(copy) = &copy {
-        disk.begin_with(copy.disk());
+        disk.begin_with(copy.disks());
     }
 
     let control = ControlPagesLease::acquire()?;

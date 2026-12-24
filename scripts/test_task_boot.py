@@ -183,7 +183,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.
-        # The secondary CPU spins while the bootstrap CPU sleeps. Under
+        # A second CPU looks for work in a loop before it sleeps. Under
         # instruction counting that can cost more than 90 host seconds
         # per guest second before a DHCP retry. Let QEMU advance to the
         # next timer when the guest halts. Regular TCG and KVM keep SMP.

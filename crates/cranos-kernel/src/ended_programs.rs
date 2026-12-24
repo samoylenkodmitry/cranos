@@ -1,5 +1,5 @@
-//! The panels for programs that ended without a wish of the person, and for programs whose home is
-//! closed. See [`cranos_runtime::ended_program`].
+//! The panels for programs that ended without a wish of the person, for programs whose home is closed,
+//! and for guests that wait for memory. See [`cranos_runtime::ended_program`].
 
 use alloc::format;
 use alloc::string::String;
@@ -14,6 +14,38 @@ use crate::sync::SpinMutex;
 use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
 
 static PANELS: SpinMutex<Panels<Entry>> = SpinMutex::new(Panels::new());
+
+/// A guest that stands still, because CranOS has no memory for it.
+struct Waiting {
+    guest: Binding,
+    name: String,
+    /// The person closed the panel.
+    seen: bool,
+}
+
+static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
+/// The panels of [`WAITING`] have the numbers from here on. A panel of [`PANELS`] never has one.
+const WAITING_ID: u64 = 1 << 63;
+
+/// The question of a guest for memory. It leaves the desktop when the guest goes on or ends.
+pub struct MemoryQuestion(Binding);
+
+impl MemoryQuestion {
+    pub fn new(guest: Binding, name: &str) -> Self {
+        WAITING.lock().push(Waiting { guest, name: name.into(), seen: false });
+        Self(guest)
+    }
+}
+
+impl Drop for MemoryQuestion {
+    fn drop(&mut self) {
+        WAITING.lock().retain(|one| one.guest != self.0);
+    }
+}
+
+fn waiting_id(guest: Binding) -> u64 {
+    WAITING_ID | guest.instance
+}
 
 /// What the desktop shows for a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,11 +65,19 @@ pub fn panels() -> Vec<Shown> {
         };
         Shown { id: panel.id, title, text, button: panel.program.is_some().then_some(button) }
     };
-    PANELS.lock().iter().map(shown).collect()
+    let mut panels: Vec<_> = PANELS.lock().iter().map(shown).collect();
+    panels.extend(WAITING.lock().iter().filter(|one| !one.seen).map(|one| Shown {
+        id: waiting_id(one.guest),
+        title: format!("{} stands still", one.name),
+        text: "The memory is full. Close another program and it goes on. If you end it, its changes that are not saved are lost.".into(),
+        button: Some("End It"),
+    }));
+    panels
 }
 
 pub fn close(id: u64) {
     PANELS.lock().take(id);
+    WAITING.lock().iter_mut().filter(|one| waiting_id(one.guest) == id).for_each(|one| one.seen = true);
 }
 
 /// The place of a program in the catalog of now. The entry can have other settings than at its start.
@@ -60,10 +100,14 @@ fn add_closed_home(name: &str, entry: &Entry) -> bool {
     true
 }
 
-/// Starts the program of a panel. A program with a closed home starts without its files. The kept
+/// Starts the program of a panel, or ends a guest that waits for memory. A program with a closed home starts without its files. The kept
 /// memory of a program that ended can hold the same fault, so the program starts without it. Other
 /// programs of a shared guest go on.
 pub fn open_again(id: u64) -> Result<(), String> {
+    if WAITING.lock().iter().any(|one| waiting_id(one.guest) == id) {
+        crate::svm_uefi::request_stop();
+        return Ok(());
+    }
     let Some(panel) = PANELS.lock().take(id) else { return Ok(()) };
     let Some(entry) = panel.program else { return Ok(()) };
     let answer = match place_of(&entry) {

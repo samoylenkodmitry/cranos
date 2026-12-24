@@ -11,7 +11,7 @@
 
 use super::{
     NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
-    ensure_store_open, run, write_index,
+    ensure_store_open, run, wipe, write_index,
 };
 use crate::cpu::now_nanos;
 use crate::nvme;
@@ -47,6 +47,8 @@ pub struct Copy {
     pub key: String,
     pub image_size: u64,
     pub home_write_seq: u64,
+    /// No person used the program yet. Its copy takes no place of another program.
+    pub prepared: bool,
 }
 
 /// A copy that is not on the disk yet.
@@ -58,6 +60,7 @@ pub struct Saving {
 
 struct Job {
     key: String,
+    prepared: bool,
     total_mib: u64,
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
@@ -75,9 +78,13 @@ static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 /// Queues a copy. It replaces an older copy of the same program.
 pub fn start(copy: Copy) {
     cancel(&copy.key);
-    cancel_prefetch_for(&copy.key);
+    cancel_prefetch_for(|key| key == copy.key);
+    if !wipe::allows(&copy.key) {
+        return;
+    }
     JOBS.lock().push_back(Job {
         key: copy.key.clone(),
+        prepared: copy.prepared,
         total_mib: copy.snap.chunk_frames.len() as u64 * 2,
         work: Box::pin(write(copy)),
     });
@@ -97,7 +104,16 @@ pub fn step() -> bool {
     REMOVALS.lock().splice(0..0, removals);
     let creating = super::create::step() | removing;
     // A poll can reach the other functions of this file, so it runs without the lock.
-    let Some(mut job) = JOBS.lock().pop_front() else { return creating };
+    let next = JOBS.lock().pop_front();
+    let Some(mut job) = next else {
+        if super::create::is_ending() {
+            wipe::stop();
+            return creating;
+        }
+        return wipe::step() | creating;
+    };
+    // The copy can take a block that gets zeros now.
+    wipe::stop();
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Pending => JOBS.lock().push_front(job),
         Poll::Ready(Ok(())) => {}
@@ -160,11 +176,24 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
+/// Like [`cancel`] for all copies with such a name.
+pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
+    let keys: Vec<String> = JOBS.lock().iter().map(|job| job.key.clone()).filter(|key| ends(key)).collect();
+    keys.iter().for_each(|key| cancel(key));
+}
+
+/// Ends the jobs of prepared programs. A restart does not wait for them.
+pub fn cancel_prepared() {
+    let prepared: Vec<_> = JOBS.lock().iter().filter(|job| job.prepared).map(|job| job.key.clone()).collect();
+    prepared.iter().for_each(|key| cancel(key));
+}
+
 /// Returns true while a copy or a removal can still reach the disk. The last eject before a restart waits for it.
 /// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
 pub fn holds_eject(service_runs: bool) -> bool {
     let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty();
-    (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
+    crate::prepare::is_running()
+        || (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
         || (service_runs && super::create::is_running())
 }
 
@@ -173,6 +202,7 @@ pub fn abandon() {
     DONE_MIB.store(0, Ordering::Relaxed);
     JOBS.lock().clear();
     REMOVALS.lock().clear();
+    wipe::stop();
     super::create::abandon();
 }
 
@@ -181,7 +211,7 @@ fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {
 }
 
 async fn write(copy: Copy) -> Result<(), String> {
-    let Copy { snap, key, image_size, home_write_seq, .. } = copy;
+    let Copy { snap, key, image_size, home_write_seq, prepared } = copy;
     let began = now_nanos();
     BEGAN_NS.store(began, Ordering::Relaxed);
     DONE_MIB.store(0, Ordering::Relaxed);
@@ -205,10 +235,29 @@ async fn write(copy: Copy) -> Result<(), String> {
     while super::LOADS.load(Ordering::Acquire) > 0 {
         checkpoint().await;
     }
-    let place = out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key)).await?;
-    let (place, removed) =
-        place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
-    removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
+    let version = manifest.platform.as_ref().map_or(0, |platform| platform.image.version());
+    let (place, removed) = if prepared {
+        let place = out.change_index(|store| {
+            store.index.make_room_for_prepared(store.capacity, byte_len, &key, version)
+        });
+        let Some(place) = place.await? else {
+            super::change_note(&key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
+            return Err("no free place for a prepared program".to_string());
+        };
+        place
+    } else {
+        let place = out.change_index(|store| {
+            // Nobody misses a prepared program.
+            let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
+            let (place, mut removed) = store.index.make_room(store.capacity, byte_len, &key)?;
+            removed.retain(|key| !quiet.contains(key));
+            Some((place, removed))
+        });
+        place.await?.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?
+    };
+    if !prepared {
+        removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
+    }
 
     let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
     for (i, ((chunk, &(_, frame)), &offset)) in chunks.enumerate() {
@@ -239,7 +288,7 @@ async fn write(copy: Copy) -> Result<(), String> {
         chunk_count: manifest.chunks.len() as u32,
         vcpu_count: manifest.vcpus.len() as u8,
     };
-    let named = out.change_index(|store| store.index.add(entry)).await;
+    let named = out.change_index(|store| store.index.add_copy(entry, version, prepared)).await;
     if named.is_err() {
         // The drive can lose this entry. The next change of the index removes it for sure.
         out.store(|store| store.remove(&key))?;
@@ -256,13 +305,13 @@ async fn write(copy: Copy) -> Result<(), String> {
 }
 
 /// The open store of one job. It ends when the store opens again, because the index can be another one.
-struct Output {
-    number: u64,
+pub(super) struct Output {
+    pub(super) number: u64,
     disk: nvme::OpenDisk,
 }
 
 impl Output {
-    async fn open() -> Result<Self, String> {
+    pub(super) async fn open() -> Result<Self, String> {
         let mut limit = now_nanos() + OPEN_LIMIT_NS;
         loop {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
@@ -289,14 +338,14 @@ impl Output {
         }
     }
 
-    fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
         store.map(act).ok_or_else(|| format!("{STORE_FILE_PATH} opened again"))
     }
 
     /// Changes the index and waits until the change is on the disk.
-    async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let value = self.store(|store| {
             store.changes += 1;
             change(store)
@@ -305,14 +354,14 @@ impl Output {
         Ok(value)
     }
 
-    async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
+    pub(super) async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
         let ranges = self
             .store(|store| store.translate_slices(at, data.len()))?
             .ok_or("snapshot store write out of extent bounds")?;
         self.command(nvme::Job::write(self.disk, ranges, data.to_vec())).await
     }
 
-    async fn flush(&mut self) -> Result<(), String> {
+    pub(super) async fn flush(&mut self) -> Result<(), String> {
         self.command(nvme::Job::flush(self.disk)).await
     }
 

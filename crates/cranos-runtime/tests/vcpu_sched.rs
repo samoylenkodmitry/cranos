@@ -416,3 +416,53 @@ fn a_resumed_guest_wakes_a_worker_for_its_timers() {
     assert_eq!(sched.set_vm_frozen(0, false), [10]);
     assert_eq!(sched.pick_next(ap, 200), PickDecision::Sleep { alarm: Some(5_000) });
 }
+
+#[test]
+fn a_guest_that_nobody_waits_for_runs_last() {
+    let mut pool = PoolScheduler::new(64);
+    assert_eq!(pool.add_worker(1), Some(0));
+    pool.register_vm(0, 1).unwrap();
+    pool.register_vm(1, 1).unwrap();
+    pool.set_vm_background(0, true);
+    // Both guests always have work. The other one gets each turn.
+    for now in 0..20 {
+        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else { panic!("no work") };
+        assert_eq!(key.slot, 1);
+        pool.yield_vcpu(0, key, YieldOutcome::Preempted);
+    }
+    // It sleeps, so the background guest runs.
+    let PickDecision::Run { key, .. } = pool.pick_next(0, 20) else { panic!("no work") };
+    pool.yield_vcpu(0, key, YieldOutcome::Halted { deadline_tsc: Some(1000) });
+    let PickDecision::Run { key, .. } = pool.pick_next(0, 21) else { panic!("no work") };
+    assert_eq!(key.slot, 0);
+    pool.yield_vcpu(0, key, YieldOutcome::Preempted);
+    // A person opens it.
+    pool.set_vm_background(0, false);
+    let mut turns = [0; 2];
+    for now in 1000..1020 {
+        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else { panic!("no work") };
+        turns[key.slot as usize] += 1;
+        pool.yield_vcpu(0, key, YieldOutcome::Preempted);
+    }
+    assert_eq!(turns, [10, 10]);
+}
+
+#[test]
+fn a_warm_cache_does_not_bring_a_background_guest_forward() {
+    let mut pool = PoolScheduler::new(64);
+    let (first, second) = (pool.add_worker(1).unwrap(), pool.add_worker(2).unwrap());
+    let run = |pool: &mut PoolScheduler, worker| match pool.pick_next(worker, 0) {
+        PickDecision::Run { key, .. } => key,
+        _ => panic!("no work"),
+    };
+    pool.register_vm(0, 1).unwrap();
+    pool.register_vm(1, 1).unwrap();
+    pool.set_vm_background(0, true);
+    // The first worker has the cache of the background guest, the second one has the other.
+    let other = run(&mut pool, second);
+    let background = run(&mut pool, first);
+    assert_eq!((other.slot, background.slot), (1, 0));
+    pool.yield_vcpu(second, other, YieldOutcome::Preempted);
+    pool.yield_vcpu(first, background, YieldOutcome::Preempted);
+    assert_eq!(run(&mut pool, first), other);
+}

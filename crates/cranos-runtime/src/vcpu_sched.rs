@@ -157,6 +157,8 @@ pub struct PoolScheduler {
     vm_active: [bool; MAX_POOL_SLOTS],
     vm_active_mask: u64,
     vm_frozen: [bool; MAX_POOL_SLOTS],
+    /// The processors of these guests run only when no other one waits.
+    vm_background: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
     /// The queue head that already waited for a vCPU with a warm cache.
@@ -185,6 +187,7 @@ impl PoolScheduler {
             vm_active: [false; MAX_POOL_SLOTS],
             vm_active_mask: 0,
             vm_frozen: [false; MAX_POOL_SLOTS],
+            vm_background: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             passed_over: None,
@@ -372,6 +375,13 @@ impl PoolScheduler {
             wakeups: self.wakeups,
             migrations: self.migrations,
             sleeps: self.sleeps,
+        }
+    }
+
+    /// A guest that nobody waits for runs after all others.
+    pub fn set_vm_background(&mut self, slot: usize, background: bool) {
+        if let Some(state) = self.vm_background.get_mut(slot) {
+            *state = background;
         }
     }
 
@@ -707,10 +717,14 @@ impl PoolScheduler {
         // second item can pass the head, so each vCPU gets the same time.
         let last_ran_here =
             |k: VcpuKey| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx == ap_idx as u8;
+        let first = |k: &VcpuKey| !self.vm_background[k.slot as usize];
+        let head_first = self.runq.front().is_some_and(first);
+        let ahead = if head_first { None } else { self.runq.iter().position(first) };
         let others_idle = self.workers.iter().enumerate().any(|(i, w)| i != ap_idx && w.is_idle());
         let reach = if others_idle { self.runq.len() } else { 2 };
-        let warm = self.runq.iter().take(reach).position(|key| last_ran_here(*key)).unwrap_or(0);
+        let warm = self.runq.iter().take(reach).position(|key| first(key) == head_first && last_ran_here(*key)).unwrap_or(0);
         let picked = match self.runq.front() {
+            _ if ahead.is_some() => ahead.and_then(|at| self.runq.remove(at)),
             Some(&head) if warm != 0 && self.passed_over != Some(head) => {
                 self.passed_over = Some(head);
                 self.runq.remove(warm)

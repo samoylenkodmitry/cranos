@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
 #include "open_inbox.h"
@@ -405,7 +406,7 @@ static int ensure_xwayland_started(void) {
             "-nolisten", "tcp", "-noreset",
             NULL,
         };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     g_xwayland_pid = xp;
@@ -427,7 +428,7 @@ static int ensure_xwayland_started(void) {
             char *argv[] = {
                 "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
             };
-            execv(argv[0], argv);
+            exec_guest_child(argv);
             _exit(127);
         }
         g_wm_pid = wp;
@@ -493,7 +494,7 @@ static void start_warm_display_stack(void) {
                 "--hypercall",
                 NULL,
             };
-            execv(argv[0], argv);
+            exec_guest_child(argv);
             _exit(127);
         }
         if (ctl_sv[1] >= 0) close(ctl_sv[1]);
@@ -524,7 +525,7 @@ static void start_warm_display_stack(void) {
                 "-extension", "GLX",
                 NULL,
             };
-            execv(argv[0], argv);
+            exec_guest_child(argv);
             _exit(127);
         }
         g_xwayland_pid = xp;
@@ -542,7 +543,7 @@ static void start_warm_display_stack(void) {
                         setenv("CRANOS_X11_READY", "/tmp/cranos-x11-ready", 1);
                     }
                     char *argv[] = { "/mnt/x11", NULL };
-                    execv(argv[0], argv);
+                    exec_guest_child(argv);
                     _exit(127);
                 }
                 g_wl_pid = bp;
@@ -567,7 +568,7 @@ static void start_warm_display_stack(void) {
                     char *argv[] = {
                         "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
                     };
-                    execv(argv[0], argv);
+                    exec_guest_child(argv);
                     _exit(127);
                 }
                 g_wm_pid = wp;
@@ -764,10 +765,10 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         }
         if (staged_open[0] != '\0' && strcmp(req->program, "wine") != 0) {
             char *argv[] = { "/usr/bin/bash", app_script, staged_open, NULL };
-            execv(argv[0], argv);
+            exec_guest_child(argv);
         } else {
             char *argv[] = { "/usr/bin/bash", app_script, NULL };
-            execv(argv[0], argv);
+            exec_guest_child(argv);
         }
         int e = errno ? errno : ENOEXEC;
         ssize_t wr = write(err_pipe[1], &e, sizeof(e));

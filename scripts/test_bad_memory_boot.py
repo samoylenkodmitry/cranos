@@ -234,6 +234,12 @@ def run(args, tmp, ram):
         "long": (state["file"] * 60)[:4096],
     }
 
+    def in_use_text(d, in_use):
+        d.post("/desktop", dict(action="open", app="triage"))
+        d.press(tag="settings:triage")
+        still = f"The firmware or CranOS still uses {len(in_use)} of these pages."
+        wait(lambda: any(still in c["label"] for c in d.controls()), still)
+
     def starts(name):
         def body(d):
             wait(lambda: d.check()["checked_mib"] > 0, "the check did not start", 60)
@@ -244,15 +250,14 @@ def run(args, tmp, ram):
                 print("pages in use", found.group(), flush=True)
                 assert listed == len(used) and 0 < held < listed, (listed, held)
                 in_use = {int(page, 16) for page in re.findall(r"bad page (\w+) from the list is in use", text)}
-                assert in_use & tables, (in_use, tables)
+                firmware = {int(page, 16) for page in re.findall(r"bad page (\w+) from the list belongs to the firmware", text)}
+                assert in_use and firmware & tables and not in_use & tables, (in_use, firmware, tables)
                 assert d.check()["in_use"] == len(in_use), (d.check(), in_use)
                 # CranOS must not say that nobody uses these pages.
                 wait(lambda: any("still uses this part" in c["label"] for c in d.controls()), "no notice")
                 d.screen("bad-memory-in-use")
-                d.post("/desktop", dict(action="open", app="triage"))
-                d.press(tag="settings:triage")
-                still = f"The firmware or CranOS still uses {len(in_use)} of these pages."
-                wait(lambda: any(still in c["label"] for c in d.controls()), still)
+                in_use_text(d, in_use)
+                state["in_use"] = in_use
             else:
                 assert "the list of bad pages is damaged or belongs to other modules" in text, text[-3000:]
                 assert d.check()["bad_pages"] == 0, d.check()
@@ -263,6 +268,18 @@ def run(args, tmp, ram):
                     assert view[place(page):place(page) + PAGE] != mark, f"nothing wrote into {page:#x}"
         return body
 
+    def says_nothing_new(d):
+        wait(lambda: d.check()["in_use"] > 0, "the list is not in use", 60)
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            shown = [c["label"] for c in d.controls() if "memory of this computer is faulty" in c["label"]]
+            assert not shown, shown
+            time.sleep(0.5)
+        in_use = {int(page, 16) for page in re.findall(r"bad page (\w+) from the list is in use", log())}
+        # The places of the pages can change a little between two starts. The notice is only for a new page.
+        assert in_use <= state["in_use"], (in_use, state["in_use"])
+        in_use_text(d, in_use)
+
     for name, content in lists.items():
         other = tmp / f"{name}.img"
         shutil.copyfile(image, other)
@@ -271,6 +288,9 @@ def run(args, tmp, ram):
             view[place(page):place(page) + PAGE] = mark
         boot(starts(name), other)
         print(f"PASS CranOS starts with a list of this kind: {name}", flush=True)
+        if name == "used":
+            boot(says_nothing_new, other)
+            print("PASS the next start says nothing new, and Diagnostics shows the state", flush=True)
 
 
 if __name__ == "__main__":

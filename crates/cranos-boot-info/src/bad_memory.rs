@@ -155,17 +155,17 @@ impl BadPages {
 }
 
 /// The mark of a page of the list in [`MemoryRegion::note`]. An older kernel does not read it. It
-/// sees reserved memory.
+/// sees memory that is not free.
 pub const NOTE: u32 = 0x4241_444D;
 
 /// The loader took `ranges` as its own memory. Gives them a region of their own with [`NOTE`] in the
-/// first `count` regions of the map. A map without place for more regions keeps the pages reserved.
+/// first `count` regions of the map. A map without place for more regions keeps the pages without a mark.
 /// Returns the new number of regions.
 pub fn mark(map: &mut [MemoryRegion], mut count: usize, ranges: &[Range]) -> usize {
     for range in ranges {
         let (start, end) = (range.start(), range.end());
         let Some(at) = map[..count].iter().position(|region| {
-            region.kind == MemoryKind::Reserved && region.start <= start && end <= region.start + region.len
+            region.kind == MemoryKind::Kernel && region.start <= start && end <= region.start + region.len
         }) else {
             continue;
         };
@@ -358,21 +358,21 @@ mod tests {
         let own = |first, pages| Range { first, pages };
         let mut map = [REGION; 8];
         map[0] = MemoryRegion { start: 0, len: 0x10_0000, ..REGION };
-        map[1] = MemoryRegion { start: 0x10_0000, len: 0x5000, kind: MemoryKind::Reserved, ..REGION };
+        map[1] = MemoryRegion { start: 0x10_0000, len: 0x5000, kind: MemoryKind::Kernel, ..REGION };
         map[2] = MemoryRegion { start: 0x10_5000, len: 0x1000, ..REGION };
         // A page in the middle, a page at the end, and a page that the loader does not hold.
         let count = mark(&mut map, 3, &[own(0x101, 1), own(0x104, 1), own(0x105, 1)]);
         let view: Vec<_> = map[..count].iter().map(|r| (r.start, r.len, r.kind, r.note)).collect();
         assert_eq!(view, [
             (0, 0x10_0000, MemoryKind::Usable, 0),
-            (0x10_0000, 0x1000, MemoryKind::Reserved, 0),
-            (0x10_1000, 0x1000, MemoryKind::Reserved, NOTE),
-            (0x10_2000, 0x2000, MemoryKind::Reserved, 0),
-            (0x10_4000, 0x1000, MemoryKind::Reserved, NOTE),
+            (0x10_0000, 0x1000, MemoryKind::Kernel, 0),
+            (0x10_1000, 0x1000, MemoryKind::Kernel, NOTE),
+            (0x10_2000, 0x2000, MemoryKind::Kernel, 0),
+            (0x10_4000, 0x1000, MemoryKind::Kernel, NOTE),
             (0x10_5000, 0x1000, MemoryKind::Usable, 0),
         ]);
-        // A full map loses the mark. The page stays reserved.
-        let mut small = [MemoryRegion { start: 0, len: 0x5000, kind: MemoryKind::Reserved, ..REGION }; 1];
+        // A full map loses the mark. Nobody gets the page.
+        let mut small = [MemoryRegion { start: 0, len: 0x5000, kind: MemoryKind::Kernel, ..REGION }; 1];
         assert_eq!(mark(&mut small, 1, &[own(2, 1)]), 1);
         assert_eq!((small[0].len, small[0].note), (0x5000, 0));
         assert_eq!(mark(&mut small, 1, &[own(0, 5)]), 1);

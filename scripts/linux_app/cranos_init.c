@@ -1670,6 +1670,29 @@ static int run_vfs_daemon(const struct cranos_init_cfg *cfg, int rw) {
     return 0;
 }
 
+/* Makes the socket of the session bus for the programs. The daemon starts with the first program that
+ * connects. An image without the helper has no bus. */
+static void start_session_bus(const struct cranos_init_cfg *cfg) {
+    char helper[320], path[320], address[336];
+    snprintf(helper, sizeof(helper), "%s/cranos_notify", cfg->mnt_dir);
+    snprintf(path, sizeof(path), "%s/bus", cfg->run_dir);
+    if (access(helper, X_OK) != 0) return;
+    pid_t p = fork();
+    if (p == 0) {
+        if (drop_to_unprivileged(cfg) != 0) _exit(1);
+        execl(helper, helper, "--start-bus", path, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    while (p > 0 && waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+    if (p < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return;
+    snprintf(address, sizeof(address), "unix:path=%s", path);
+    setenv("DBUS_SESSION_BUS_ADDRESS", address, 1);
+    /* Nothing in the guest reads the names of buttons aloud. */
+    setenv("NO_AT_BRIDGE", "1", 1);
+    setenv("GTK_A11Y", "none", 1);
+}
+
 static void log_init_serial(const char *line) {
     int fd = open("/dev/ttyS0", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
@@ -1777,6 +1800,8 @@ int main(int argc, char **argv) {
     if (net_rc != 0) {
         return net_rc;
     }
+
+    start_session_bus(cfg);
 
     int is_zygote = (strcmp(prog, "zygote") == 0);
     int64_t setup_ms = init_mono_ms() - t0;

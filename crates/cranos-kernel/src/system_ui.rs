@@ -852,6 +852,7 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
             let changed = cfg.container_persistence(&key).is_some();
             let boot = BootApp::Container(key.clone());
             let on = cfg.boot_on_start(&boot);
+            let muted = cfg.is_muted(&key);
             let sh = Rc::clone(&sh);
             rows.row(entry.label.clone(), detail, move || {
                 let config = |change| act(&sh, UiAction::UpdateConfig(change));
@@ -870,6 +871,9 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
                 hint("At startup");
                 let toggle = config(ConfigChange::SetBootOnStart { app: boot.clone(), enabled: !on });
                 Switch(format!("container:boot:{index}"), "Open at startup".into(), on, toggle);
+                hint("Messages");
+                let toggle = config(ConfigChange::SetMuted { key: key.clone(), muted: !muted });
+                Switch(format!("container:notices:{index}"), "Show messages".into(), !muted, toggle);
                 button(&sh, &format!("container:edit:{index}"), "Edit", ButtonKind::Normal, UiAction::OpenContainerEditor(Some(index)));
             });
         }
@@ -881,6 +885,10 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
         for pref in cfg.containers.iter().filter(|p| !known(&p.key)) {
             let clear = ConfigChange::ClearContainerPersistence { key: pref.key.clone() };
             stale_row(&rows, &sh, &pref.key, &format!("Session setting ({}) without a container", pref.persistence.as_str()), clear);
+        }
+        for key in cfg.muted.iter().filter(|key| !known(key)) {
+            let clear = ConfigChange::SetMuted { key: key.clone(), muted: false };
+            stale_row(&rows, &sh, key, "Messages turned off without a container", clear);
         }
         for app in &cfg.boot_apps {
             if let BootApp::Container(key) = app

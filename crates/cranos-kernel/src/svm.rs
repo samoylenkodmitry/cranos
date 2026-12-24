@@ -6005,6 +6005,7 @@ pub async fn run_installed_with_handoff(
         && !target.vrbus
     {
         let ctl_list = crate::app_registry::programs_for_image(target.image())
+            .await
             .into_iter()
             .map(|(p, _)| p)
             .collect::<Vec<_>>()

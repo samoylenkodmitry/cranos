@@ -13,6 +13,11 @@ const PICTURE: f32 = 44.0;
 const BANNER_LINES: usize = 3;
 const LIST_LINES: usize = 8;
 
+/// A banner of the desktop shows its whole text. A program cannot cover the screen with a long one.
+fn banner_lines(notice: &NoticeText) -> usize {
+    if notice.own { LIST_LINES } else { BANNER_LINES }
+}
+
 /// One message. The name and the icon come from the desktop. The title, the text and the picture
 /// come from the program.
 #[derive(Clone, PartialEq)]
@@ -111,7 +116,7 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
         .lines()
         .map(|line| (text_width(line, size::BODY) / width) as usize + 1)
         .sum();
-    let lines = wrapped.min(BANNER_LINES) + usize::from(!notice.title.is_empty());
+    let lines = wrapped.min(banner_lines(notice)) + usize::from(!notice.title.is_empty());
     let button = if notice.show_files.is_some() { metric::CONTROL_H + space::XS + 4.0 } else { 0.0 };
     let text = 38.0 + 18.0 * lines as f32 + button;
     text.max(20.0 + picture)
@@ -123,7 +128,7 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let id = notice.id;
         let hide = hide.clone();
-        NoticeButton(format!("notice:banner:{id}"), notice.clone(), BANNER_LINES, Modifier::empty().weight(1.0));
+        NoticeButton(format!("notice:banner:{id}"), notice.clone(), banner_lines(&notice), Modifier::empty().weight(1.0));
         IconButton(format!("notice:hide:{id}"), "Hide".into(), Symbol::Close, false, true, move || hide.run());
     });
 }

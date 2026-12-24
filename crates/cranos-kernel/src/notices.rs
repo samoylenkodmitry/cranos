@@ -13,7 +13,7 @@ use crate::cpu::now_nanos;
 use crate::desktop::{AppId, DOCK_AREA_H, DesktopState, TOP_BAR_H};
 use crate::shell_ui::{Banner, GAP, Popover, Shared, change};
 use crate::ui::UiAction;
-use crate::{guest_requests, live_window, system_config};
+use crate::{guest_requests, live_window, system_config, system_ui};
 
 const PANEL_HEIGHT: f32 = 520.0;
 const BANNERS: [&str; MAX_BANNERS] = ["__notice_1", "__notice_2", "__notice_3"];
@@ -61,10 +61,15 @@ pub fn toggle(d: &mut DesktopState, was_open: bool) {
 fn open(shared: &Shared, id: u64) {
     let mut s = shared.borrow_mut();
     let Some(notice) = s.desktop.notices.list.find(id).filter(|n| n.takes_click(now_nanos())) else { return };
-    let Source::Program { guest, launch_id, number } = notice.source else { return };
+    let (source, setting) = (notice.source, notice.setting);
     s.desktop.close_popovers();
     s.desktop.notices.list.end_banner(id);
-    if live_window::open_notice(guest, launch_id, number) {
+    if let Some(setting) = setting {
+        system_ui::show_setting(&mut s, setting);
+    }
+    if let Source::Program { guest, launch_id, number } = source
+        && live_window::open_notice(guest, launch_id, number)
+    {
         s.desktop.open_or_focus(AppId::Guest);
         s.actions.push(UiAction::WinOpen(AppId::Guest));
     }
@@ -95,7 +100,7 @@ fn text_of(shared: &Shared, notice: &Notice) -> NoticeText {
             .picture
             .as_ref()
             .and_then(|p| ImageBitmap::from_rgba8(p.width, p.height, p.rgba.clone()).ok()),
-        open: running.then(|| {
+        open: (running || notice.setting.is_some()).then(|| {
             let shared = shared.clone();
             Action::new(move || open(&shared, id))
         }),

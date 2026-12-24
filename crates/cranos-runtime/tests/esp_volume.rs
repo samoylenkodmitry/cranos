@@ -528,6 +528,33 @@ fn a_power_loss_keeps_the_order_of_the_files() {
     );
 }
 
+/// Both changes take free clusters and entries of the same folder. The second one starts after each step of
+/// the first one.
+#[test]
+fn a_direct_write_waits_for_a_half_written_file() {
+    let mut steps = 0;
+    loop {
+        let _guard = format(1);
+        drive(|d| d.flush_ns = 10 * MS);
+        fat32::save("/esp/a long name of a setting.cfg", &contents(1, 5000)).unwrap();
+        for _ in 0..steps {
+            fat32::poll();
+            drive(|d| d.now += PASS_NS);
+        }
+        let half = fat32::is_saving();
+        fat32::write_file_safe("/esp/another long name of a lock.dat", &contents(2, 5000)).unwrap();
+        assert!(!fat32::is_saving(), "step {steps}");
+        assert_eq!(read("/esp/a long name of a setting.cfg").unwrap(), contents(1, 5000), "step {steps}");
+        assert_eq!(read("/esp/another long name of a lock.dat").unwrap(), contents(2, 5000), "step {steps}");
+        check_filesystem();
+        if !half {
+            break;
+        }
+        steps += 1;
+    }
+    assert!(steps > 3, "the change had {steps} steps");
+}
+
 #[test]
 fn a_reader_finds_a_file_before_it_is_on_the_disk() {
     let _guard = format(8);

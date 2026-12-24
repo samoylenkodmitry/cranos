@@ -59,6 +59,7 @@ devices() {
 storage() {
   boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
+  boot settings_save "${efi[@]}"
 }
 
 updates() {

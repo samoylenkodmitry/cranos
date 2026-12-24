@@ -54,8 +54,10 @@ pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
         for question in open {
             match question {
                 Question::Disk(range) => {
-                    can_change |= crate::fat32::holds(range.disk, range.at);
-                    let mut data = vec![0; range.len];
+                    let size = nvme::disk_info(range.disk).map_or(0, |disk| disk.total_sectors * disk.sector_size as u64);
+                    let end = (range.at + range.len as u64).min(size);
+                    can_change |= crate::fat32::holds(range.disk, range.at..end);
+                    let mut data = vec![0; end.saturating_sub(range.at) as usize];
                     let done = match OpenDisk::new(range.disk) {
                         Ok(mut disk) => disk.read_later(range.at, &mut data).await,
                         Err(why) => Err(why),

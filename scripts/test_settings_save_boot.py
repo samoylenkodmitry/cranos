@@ -9,6 +9,7 @@ The test uses KVM and a disk image. The disk is a program on this machine.
 """
 import argparse
 from pathlib import Path
+from statistics import median
 import tempfile
 import time
 
@@ -22,6 +23,7 @@ from test_task_boot import probe
 FLUSH_SECONDS = 2
 CHANGES = 50
 LONGEST_MS = 20
+ROUNDS = 3
 
 
 def wait(check, message, timeout=60):
@@ -106,10 +108,10 @@ def run(efi, tmp):
         """The desktop never waits for the slow disk.
 
         The picture and other programs on this computer also cost time. So the test compares the longest
-        pass with the one of a fast disk.
+        passes with the ones of a fast disk, in turns.
         """
         rounds = []
-        for slow in (False, True):
+        for slow in (False, True) * ROUNDS:
             disk.slow = {"flush": FLUSH_SECONDS} if slow else {}
             wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
             time.sleep(1)
@@ -118,10 +120,14 @@ def run(efi, tmp):
             assert not slow or sound.saving(), "the disk was too fast for this test"
             wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
             rounds.append(sound.pause())
-        (usual, _), (longest, waited) = rounds
-        print(f"  {name}: the longest wait of the desktop for the disk was {waited:.1f} ms. The longest pass was "
-              f"{longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
-        assert waited < LONGEST_MS and longest < usual + 200, (name, rounds)
+        fast, slow = rounds[::2], rounds[1::2]
+        for kind, values in (("fast", fast), ("slow", slow)):
+            print(f"  {name}, {kind} disk: longest waits for the disk {[round(wait, 1) for _, wait in values]} ms, "
+                  f"longest passes {[round(longest, 1) for longest, _ in values]} ms", flush=True)
+        waited = median(wait for _, wait in slow)
+        assert waited < LONGEST_MS, (name, rounds)
+        usual, longest = (median(longest for longest, _ in values) for values in (fast, slow))
+        assert longest < usual + LONGEST_MS, (name, rounds)
 
     def change(sound):
         nonlocal last

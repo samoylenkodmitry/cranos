@@ -1,8 +1,6 @@
-use cranos_runtime::read_later::{Answers, NOT_HERE, Question, Range, Request, TOO_MUCH};
+use cranos_runtime::read_later::{Answers, BLOCK, NOT_HERE, Question, Range, Request, TOO_MUCH};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::vfs_bridge::{OP_READ, OP_STAT, STATUS_EIO, STATUS_ENOENT};
-
-const BLOCK: usize = 512;
 
 /// A disk with lists. Each block holds the number of the next one. 0 ends a list.
 fn block(next: u64) -> Vec<u8> {
@@ -72,8 +70,39 @@ fn a_reader_sees_the_error_of_a_disk() {
         answers.read(0, 2 * BLOCK as u64, &mut data)
     };
     assert_eq!(run(reader, disk).0, Err("medium error"));
-    // A driver never gives half of a block to a reader.
-    assert_eq!(run(reader, |_| Ok(vec![0; 100])).0, Err("short read"));
+    // The disk ends in the first block.
+    let mut data = [0; 200];
+    assert_eq!(run(|answers| answers.read(0, 0, &mut data[..100]), |_| Ok(vec![0; 100])).0, Ok(()));
+    assert_eq!(run(|answers| answers.read(0, 0, &mut data), |_| Ok(vec![0; 100])).0, Err("the disk ends before this place"));
+}
+
+/// A folder has a small record for each file. The records lie next to each other.
+#[test]
+fn small_records_share_a_request() {
+    const RECORDS: usize = 400;
+    let sum = |answers: &mut Answers| {
+        let mut record = [0; 256];
+        (0..RECORDS).map(|index| answers.read(0, 1000 + index as u64 * 256, &mut record).map_or(0, |()| usize::from(record[3]))).sum()
+    };
+    let data = |range: Range| Ok((range.at..range.at + range.len as u64).map(|at| (at % 251) as u8).collect::<Vec<_>>());
+    let expected = (0..RECORDS).map(|index| (1003 + index * 256) % 251).sum::<usize>();
+    assert_eq!(run(sum, data), (expected, 2, 1));
+    // A bad block hides only its own records.
+    let bad = 5;
+    let mut failed = 0;
+    let (some, runs, requests) = run(sum, |range| {
+        if (range.at..range.at + range.len as u64).contains(&(bad * BLOCK as u64)) {
+            failed += 1;
+            return Err("medium error");
+        }
+        data(range)
+    });
+    let hidden = |index: &usize| {
+        let at = 1000 + index * 256;
+        (at / BLOCK..=(at + 255) / BLOCK).contains(&(bad as usize))
+    };
+    assert_eq!(some, expected - (0..RECORDS).filter(hidden).map(|index| (1003 + index * 256) % 251).sum::<usize>());
+    assert_eq!((runs, requests, failed), (3, 1 + 26, 2));
 }
 
 #[test]
@@ -90,10 +119,11 @@ fn a_question_stays_until_it_has_an_answer() {
     answers.put_disk(range, Ok(block(5)));
     assert_eq!(answers.read(3, 0, &mut data), Ok(()));
     assert_eq!(data[0], 5);
-    // Another disk or another length is another question.
+    assert_eq!(answers.read(3, 9, &mut data[..100]), Ok(()));
+    // Another disk or the next block is another question.
     assert_eq!(answers.read(4, 0, &mut data), Err(NOT_HERE));
-    assert_eq!(answers.read(3, 0, &mut data[..100]), Err(NOT_HERE));
-    assert_eq!(answers.take_open().len(), 2);
+    assert_eq!(answers.read(3, 9, &mut data), Err(NOT_HERE));
+    assert_eq!(answers.take_open(), [Question::Disk(Range { disk: 3, at: BLOCK as u64, len: BLOCK }), Question::Disk(Range { disk: 4, ..range })]);
 }
 
 #[test]
@@ -107,7 +137,8 @@ fn a_reader_of_too_much_data_ends() {
     };
     let (result, _, requests) = run(&mut reader, |range| Ok(vec![0; range.len]));
     assert_eq!(result, Err(TOO_MUCH));
-    assert!((60..=64).contains(&requests), "{requests}");
+    // Each request has 256 KiB.
+    assert!((60 * 4..=64 * 4).contains(&requests), "{requests}");
 }
 
 #[test]

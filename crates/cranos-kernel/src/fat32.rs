@@ -36,11 +36,13 @@ pub(crate) fn writes() -> u64 {
     WRITES.load(Ordering::Acquire)
 }
 
-/// True for the data of a volume with a FAT.
-pub(crate) fn holds(disk: usize, at: u64) -> bool {
+/// True for a range with data of a volume with a FAT.
+pub(crate) fn holds(disk: usize, range: core::ops::Range<u64>) -> bool {
     let volumes = [unsafe { &*(&raw const ESP_VOLUMES) }, unsafe { &*(&raw const DATA_VOLUMES) }];
     volumes.into_iter().flatten().any(|volume| {
-        volume.disk_idx == disk && (volume.fat_byte_start..volume.data_byte_start + volume.total_bytes()).contains(&at)
+        volume.disk_idx == disk
+            && volume.fat_byte_start < range.end
+            && range.start < volume.data_byte_start + volume.total_bytes()
     })
 }
 

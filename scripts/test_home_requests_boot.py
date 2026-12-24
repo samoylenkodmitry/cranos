@@ -95,13 +95,8 @@ def open_program(d, entry, saved, folder):
     return surface
 
 
-def close(d, surface, idle, force=False):
+def close(d, surface, idle):
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
-    if force:
-        # The program answers no request to close, so the person ends it in the middle of its work.
-        button = wait("Force Quit", 40, lambda: next(
-            (c for c in d.controls(clickable=True) if c["label"] == "Force Quit"), None))
-        d.click(d.center(button))
     wait_app_released(d, idle)
 
 
@@ -157,7 +152,8 @@ def exercise(d, cycles, few_cores):
     for cycle in range(cycles):
         surface = open_program(d, 1, False, PLAIN)
         assert starts(d, PLAIN) == cycle + 1, "a temporary program has kept memory"
-        close(d, surface, idle, force=True)
+        # The program knows no request to close, so it ends in the middle of its work.
+        close(d, surface, idle)
         rounds(d, PLAIN)
     print(f"  {cycles} closes without kept memory: the files are whole", flush=True)
     ends = counts(d)

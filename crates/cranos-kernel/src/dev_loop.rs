@@ -1071,6 +1071,55 @@ fn check_policy_or_record_denial(
     Ok(())
 }
 
+/// Returns true when a `/dev/op` or `/dev/llm_op` payload requests a kernel slot operation
+/// that performs large ESP I/O and should run asynchronously via [`start_kernel_op_http`].
+pub fn is_async_kernel_op(body: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    match obj.get("op").and_then(|v| v.as_str()).and_then(DevOp::from_name) {
+        Some(DevOp::KernelTrial | DevOp::KernelPromote) => true,
+        Some(DevOp::Rollback) => obj.get("target").and_then(|v| v.as_str()) == Some("kernel"),
+        _ => false,
+    }
+}
+
+/// Runs `kernel.trial`, `kernel.promote`, or `rollback(target="kernel")` asynchronously on the
+/// `boot_slots` worker queue so kernel ELF reads/writes never stall the desktop core.
+pub fn start_kernel_op_http(client: crate::net::HttpClient, caller: DevCaller, body: String) {
+    boot_slots::enqueue_async(async move {
+        let reply = exec_kernel_op_later(caller, &body).await;
+        match reply {
+            Ok(json) => client.answer(&json),
+            Err((code, err)) => {
+                let json = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                client.answer_status(crate::net::dev_http_status(code), &json);
+            }
+        }
+    });
+}
+
+async fn exec_kernel_op_later(caller: DevCaller, body: &str) -> Result<String, (u16, String)> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| (400, String::from("invalid dev op JSON")))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err((400, String::from("dev op payload must be a JSON object")));
+    };
+    let op_str = obj
+        .get("op")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| (400, String::from("missing string field 'op'")))?;
+    match DevOp::from_name(op_str) {
+        Some(DevOp::KernelTrial) => handle_kernel_trial_later(caller, obj).await,
+        Some(DevOp::KernelPromote) => handle_kernel_promote_later(caller).await,
+        Some(DevOp::Rollback) => handle_rollback_kernel_later(caller).await,
+        _ => exec_op_json(caller, body),
+    }
+}
+
 /// Dispatches any of the 11 structured autonomous development API operations under the given
 /// caller trust domain (`DevCaller::User` or `DevCaller::Llm`).
 pub fn exec_op_json(caller: DevCaller, body: &str) -> Result<String, (u16, String)> {
@@ -2047,65 +2096,11 @@ fn handle_driver_install(
     }
 }
 
-fn handle_kernel_trial(
+fn finish_kernel_trial_receipt(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    tries: u32,
+    res: Result<(String, Option<[u8; 32]>, Option<u64>), String>,
 ) -> Result<String, (u16, String)> {
-    check_policy_or_record_denial(caller, DevOp::KernelTrial, false, "kernel:slot_b", None, None)?;
-    let tries = opt_u64_range(obj, "tries", 1, 5)?.map_or(2u32, |n| n as u32);
-    let build_id = opt_u64_id(obj, "build_id")?;
-    let artifact = opt_str(obj, "artifact")?;
-    let arm_existing = opt_bool(obj, "arm_existing")?.unwrap_or(false);
-    let require_guest_test = opt_bool(obj, "require_guest_test")?.unwrap_or(false);
-    let res = match (build_id, arm_existing) {
-        (Some(_), true) => {
-            return Err((
-                400,
-                String::from("kernel.trial cannot specify both 'build_id' and 'arm_existing': true"),
-            ));
-        }
-        (Some(bid), false) => {
-            let (_name, bytes) = build_service::build_output(Some(bid), artifact, true)
-                .map_err(|e| (422, e))?;
-            let digest = sha256(&bytes);
-            let verified_guest = DEV_STATE
-                .lock()
-                .verified_kernel_guest_receipts
-                .get(&digest)
-                .copied();
-            if require_guest_test && verified_guest.is_none() {
-                Err(String::from(
-                    "kernel.trial requires a passing kernel_guest test.run receipt for this candidate SHA-256",
-                ))
-            } else {
-                boot_slots::stage_and_arm_slot_b(&bytes, tries)
-                    .map(|resp| (resp, Some(digest), verified_guest))
-            }
-        }
-        (None, true) => {
-            let digest = boot_slots::existing_slot_b_sha256();
-            digest.and_then(|d| {
-                let verified_guest = DEV_STATE
-                    .lock()
-                    .verified_kernel_guest_receipts
-                    .get(&d)
-                    .copied();
-                if require_guest_test && verified_guest.is_none() {
-                    Err(String::from(
-                        "kernel.trial requires a passing kernel_guest test.run receipt for this candidate SHA-256",
-                    ))
-                } else {
-                    boot_slots::arm_slot_b(tries).map(|resp| (resp, Some(d), verified_guest))
-                }
-            })
-        }
-        (None, false) => {
-            return Err((
-                400,
-                String::from("kernel.trial requires 'build_id' + 'artifact' (or 'arm_existing': true)"),
-            ));
-        }
-    };
     match res {
         Ok((resp, digest, verified_guest)) => match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
@@ -2147,16 +2142,113 @@ fn handle_kernel_trial(
     }
 }
 
-fn handle_kernel_promote(caller: DevCaller) -> Result<String, (u16, String)> {
-    check_policy_or_record_denial(
-        caller,
-        DevOp::KernelPromote,
-        false,
-        "kernel:stable",
-        None,
-        None,
-    )?;
-    match boot_slots::promote_slot_b() {
+struct ParsedKernelTrial {
+    tries: u32,
+    build_id: Option<u64>,
+    artifact: Option<String>,
+    require_guest_test: bool,
+}
+
+fn parse_kernel_trial(
+    caller: DevCaller,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<ParsedKernelTrial, (u16, String)> {
+    check_policy_or_record_denial(caller, DevOp::KernelTrial, false, "kernel:slot_b", None, None)?;
+    let tries = opt_u64_range(obj, "tries", 1, 5)?.map_or(2u32, |n| n as u32);
+    let build_id = opt_u64_id(obj, "build_id")?;
+    let artifact = opt_str(obj, "artifact")?.map(String::from);
+    let arm_existing = opt_bool(obj, "arm_existing")?.unwrap_or(false);
+    let require_guest_test = opt_bool(obj, "require_guest_test")?.unwrap_or(false);
+    match (build_id, arm_existing) {
+        (Some(_), true) => Err((
+            400,
+            String::from("kernel.trial cannot specify both 'build_id' and 'arm_existing': true"),
+        )),
+        (None, false) => Err((
+            400,
+            String::from("kernel.trial requires 'build_id' + 'artifact' (or 'arm_existing': true)"),
+        )),
+        _ => Ok(ParsedKernelTrial {
+            tries,
+            build_id,
+            artifact,
+            require_guest_test,
+        }),
+    }
+}
+
+fn check_guest_verified(digest: [u8; 32], require_guest_test: bool) -> Result<Option<u64>, String> {
+    let verified_guest = DEV_STATE
+        .lock()
+        .verified_kernel_guest_receipts
+        .get(&digest)
+        .copied();
+    if require_guest_test && verified_guest.is_none() {
+        Err(String::from(
+            "kernel.trial requires a passing kernel_guest test.run receipt for this candidate SHA-256",
+        ))
+    } else {
+        Ok(verified_guest)
+    }
+}
+
+async fn handle_kernel_trial_later(
+    caller: DevCaller,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, (u16, String)> {
+    let req = parse_kernel_trial(caller, obj)?;
+    let res = if let Some(bid) = req.build_id {
+        let (_name, bytes) = build_service::build_output(Some(bid), req.artifact.as_deref(), true)
+            .map_err(|e| (422, e))?;
+        let digest = sha256(&bytes);
+        match check_guest_verified(digest, req.require_guest_test) {
+            Err(err) => Err(err),
+            Ok(verified) => boot_slots::stage_and_arm_slot_b_later(bytes, req.tries)
+                .await
+                .map(|resp| (resp, Some(digest), verified)),
+        }
+    } else {
+        match boot_slots::existing_slot_b_sha256_later().await {
+            Err(err) => Err(err),
+            Ok(digest) => match check_guest_verified(digest, req.require_guest_test) {
+                Err(err) => Err(err),
+                Ok(verified) => boot_slots::arm_slot_b_later(req.tries)
+                    .await
+                    .map(|resp| (resp, Some(digest), verified)),
+            },
+        }
+    };
+    finish_kernel_trial_receipt(caller, req.tries, res)
+}
+
+fn handle_kernel_trial(
+    caller: DevCaller,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, (u16, String)> {
+    let req = parse_kernel_trial(caller, obj)?;
+    let res = if let Some(bid) = req.build_id {
+        let (_name, bytes) = build_service::build_output(Some(bid), req.artifact.as_deref(), true)
+            .map_err(|e| (422, e))?;
+        let digest = sha256(&bytes);
+        check_guest_verified(digest, req.require_guest_test).and_then(|verified| {
+            boot_slots::stage_and_arm_slot_b(&bytes, req.tries)
+                .map(|resp| (resp, Some(digest), verified))
+        })
+    } else {
+        boot_slots::existing_slot_b_sha256().and_then(|digest| {
+            check_guest_verified(digest, req.require_guest_test).and_then(|verified| {
+                boot_slots::arm_slot_b(req.tries).map(|resp| (resp, Some(digest), verified))
+            })
+        })
+    };
+    finish_kernel_trial_receipt(caller, req.tries, res)
+}
+
+fn finish_kernel_promote_receipt(
+    caller: DevCaller,
+    res: Result<String, String>,
+) -> Result<String, (u16, String)> {
+    match res {
         Ok(resp) => {
             let digest = serde_json::from_str::<serde_json::Value>(&resp)
                 .ok()
@@ -2200,31 +2292,43 @@ fn handle_kernel_promote(caller: DevCaller) -> Result<String, (u16, String)> {
     }
 }
 
-fn handle_rollback(
+async fn handle_kernel_promote_later(caller: DevCaller) -> Result<String, (u16, String)> {
+    check_policy_or_record_denial(
+        caller,
+        DevOp::KernelPromote,
+        false,
+        "kernel:stable",
+        None,
+        None,
+    )?;
+    let res = boot_slots::promote_slot_b_later().await;
+    finish_kernel_promote_receipt(caller, res)
+}
+
+fn handle_kernel_promote(caller: DevCaller) -> Result<String, (u16, String)> {
+    check_policy_or_record_denial(
+        caller,
+        DevOp::KernelPromote,
+        false,
+        "kernel:stable",
+        None,
+        None,
+    )?;
+    finish_kernel_promote_receipt(caller, boot_slots::promote_slot_b())
+}
+
+async fn handle_rollback_kernel_later(caller: DevCaller) -> Result<String, (u16, String)> {
+    check_policy_or_record_denial(caller, DevOp::Rollback, false, "kernel:recovery", None, None)?;
+    let res = boot_slots::clear_slot_b_later().await;
+    finish_rollback_receipt(caller, "kernel", "kernel:recovery", res)
+}
+
+fn finish_rollback_receipt(
     caller: DevCaller,
-    obj: &serde_json::Map<String, serde_json::Value>,
+    target: &str,
+    subject: &str,
+    res: Result<String, String>,
 ) -> Result<String, (u16, String)> {
-    let target = opt_str(obj, "target")?.unwrap_or("driver");
-    let subject = match target {
-        "driver" => opt_str(obj, "name")?
-            .ok_or_else(|| (400, String::from("driver rollback requires string field 'name'")))?,
-        "kernel" => "kernel:recovery",
-        other => {
-            return Err((
-                400,
-                format!("unsupported rollback target '{other}' (expected 'driver' or 'kernel')"),
-            ));
-        }
-    };
-    check_policy_or_record_denial(caller, DevOp::Rollback, false, subject, None, None)?;
-    let res = match target {
-        "driver" => {
-            let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
-            driver_host::rollback_json(&body)
-        }
-        "kernel" => boot_slots::clear_slot_b(),
-        _ => unreachable!(),
-    };
     match res {
         Ok(resp) => match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
@@ -2261,6 +2365,34 @@ fn handle_rollback(
             Err((_, pe)) => Err((422, format!("{err} (receipt_persisted=false: {pe})"))),
         },
     }
+}
+
+fn handle_rollback(
+    caller: DevCaller,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, (u16, String)> {
+    let target = opt_str(obj, "target")?.unwrap_or("driver");
+    let subject = match target {
+        "driver" => opt_str(obj, "name")?
+            .ok_or_else(|| (400, String::from("driver rollback requires string field 'name'")))?,
+        "kernel" => "kernel:recovery",
+        other => {
+            return Err((
+                400,
+                format!("unsupported rollback target '{other}' (expected 'driver' or 'kernel')"),
+            ));
+        }
+    };
+    check_policy_or_record_denial(caller, DevOp::Rollback, false, subject, None, None)?;
+    let res = match target {
+        "driver" => {
+            let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
+            driver_host::rollback_json(&body)
+        }
+        "kernel" => boot_slots::clear_slot_b(),
+        _ => unreachable!(),
+    };
+    finish_rollback_receipt(caller, target, subject, res)
 }
 
 fn inject_receipt_id(resp: &str, receipt_id: u64) -> String {

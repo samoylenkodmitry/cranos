@@ -2767,7 +2767,8 @@ fn kernel_main(
             | memory_check::poll()
             | tools_look::poll(&shared)
             | app_installer::poll(&shared)
-            | vr_captures::poll();
+            | vr_captures::poll()
+            | boot_slots::poll();
         if let Some(report) = triage_for_llm {
             start_triage_llm_diagnosis(&shared, &mut session, &report);
         }
@@ -2811,6 +2812,16 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::Bundle { conn_idx } => {
                     triage_look::start_http_bundle(conn_idx);
+                }
+                net::PendingHttpAction::BootSlots { conn_idx, op } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        boot_slots::start_http(client, op);
+                    }
+                }
+                net::PendingHttpAction::DevKernelOp { conn_idx, caller, body } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        dev_loop::start_kernel_op_http(client, caller, body);
+                    }
                 }
                 net::PendingHttpAction::Pcap { conn_idx, duration_ms } => match net::capture_pcap(duration_ms) {
                     Ok((pcap, count)) => {
@@ -2878,6 +2889,27 @@ fn kernel_main(
                         );
                         continue;
                     };
+                    let resolved = if !name.trim().is_empty() {
+                        String::from(name.trim())
+                    } else {
+                        tools::extract_json_str(&payload, "name")
+                            .unwrap_or_else(|| String::from("unknown"))
+                    };
+                    if resolved == "boot_slots" {
+                        if let Some(client) = net::HttpClient::new(conn_idx) {
+                            boot_slots::start_tool_http(client, invocation, resolved, payload, caller);
+                        } else {
+                            let _ = tools::commit_outcome(
+                                invocation,
+                                &tools::ToolOutcome::plain(
+                                    resolved,
+                                    String::from("[tool boot_slots -> client disconnected]"),
+                                    String::from("error: client disconnected"),
+                                ),
+                            );
+                        }
+                        continue;
+                    }
                     let mut outcome = tools::execute_tool(&name, &payload, &ctx);
                     if let Some(mut ticket) = outcome.wait_for_build.take() {
                         ticket.attach_invocation(invocation);

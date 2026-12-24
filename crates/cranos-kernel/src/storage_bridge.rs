@@ -54,6 +54,7 @@ pub(crate) static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageL
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
+const REPLACE_FEATURE: &str = "replace-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 
@@ -65,6 +66,7 @@ pub struct Service {
     guests_stay_in_folder: AtomicBool,
     new_entries_take_owner: AtomicBool,
     marks_homes: AtomicBool,
+    can_replace: AtomicBool,
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
@@ -233,6 +235,7 @@ impl Service {
             guests_stay_in_folder: AtomicBool::new(false),
             new_entries_take_owner: AtomicBool::new(false),
             marks_homes: AtomicBool::new(false),
+            can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
             polling: AtomicBool::new(false),
@@ -336,7 +339,8 @@ pub fn refresh_partitions() {
         if parts.is_empty() {
             // Whole-disk filesystem (e.g. raw ISO-9660 or raw ext4/exfat USB flash).
             let total_bytes = info.total_sectors.saturating_mul(info.sector_size as u64);
-            let fs = crate::block::probe_partition_fs(disk_idx, 0, total_bytes);
+            let probe = crate::block::probe_partition(disk_idx, 0, total_bytes);
+            let fs = probe.kind();
             if fs != FsKind::Unknown {
                 let s = fs_slot(fs);
                 let num = next_idx[s];
@@ -351,12 +355,14 @@ pub fn refresh_partitions() {
                     fs_kind: fs,
                     is_esp: false,
                     writable_backing,
+                    volume_id: probe.volume_id().to_vec(),
                 });
             }
             continue;
         }
         for p in parts {
-            let fs = crate::block::probe_partition_fs(disk_idx, p.byte_start, p.byte_len);
+            let probe = crate::block::probe_partition(disk_idx, p.byte_start, p.byte_len);
+            let fs = probe.kind();
             if fs == FsKind::Unknown {
                 continue;
             }
@@ -378,6 +384,7 @@ pub fn refresh_partitions() {
                 fs_kind: fs,
                 is_esp: p.is_esp,
                 writable_backing,
+                volume_id: probe.volume_id().to_vec(),
             });
         }
     }
@@ -455,6 +462,13 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     service_with(found.0)?.is_ready().then_some(found)
 }
 
+/// The number that the format of this volume gave to it, or nothing. It stays when the disks change
+/// their order.
+pub fn volume_id(vol_name: &str) -> Vec<u8> {
+    let parts = LEASES.lock().snapshot();
+    parts.into_iter().find(|(part, _)| part.vol_name == vol_name).map(|(part, _)| part.volume_id).unwrap_or_default()
+}
+
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.
 pub fn linux_is_asleep() -> bool {
     LEASES.lock().linux_is_asleep
@@ -493,6 +507,11 @@ pub fn new_entries_take_owner() -> bool {
 /// Returns true when the service knows [`cranos_runtime::home_mark`].
 pub fn marks_homes() -> bool {
     main_service().marks_homes.load(Ordering::Acquire)
+}
+
+/// Returns true when the running service can replace a document in one step (`OP_REPLACE`).
+pub fn can_replace() -> bool {
+    main_service().can_replace.load(Ordering::Acquire)
 }
 
 /// Counts the hypercalls that the storage program repeats after a page fault.
@@ -537,6 +556,7 @@ impl Service {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
         }
         self.marks_homes.store(marks, Ordering::Release);
+        self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
         let mut opening = self.opening.lock();
         let now = crate::cpu::now_nanos();

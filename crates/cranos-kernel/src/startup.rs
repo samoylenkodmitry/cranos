@@ -140,7 +140,8 @@ impl Startup {
                     return;
                 }
                 if block::disk_count() > self.usb_disk_start {
-                    self.ext4 = ext4::scan_additional_disks(self.usb_disk_start);
+                    // `sticks` shows these disks to a person.
+                    ext4::scan_additional_disks(self.usb_disk_start);
                 }
                 let exfat = exfat::init();
                 let iso = iso9660::init(info);

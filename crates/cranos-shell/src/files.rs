@@ -35,6 +35,8 @@ pub struct Place {
     pub symbol: Symbol,
     pub selected: bool,
     pub open: Action,
+    /// Closes a disk that a person can take away.
+    pub eject: Option<Action>,
 }
 
 /// Selected file at the right of the list.
@@ -210,8 +212,7 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
                 }
                 SidebarHeader((*header).into());
                 for place in places {
-                    let open = place.open.clone();
-                    SidebarRow(place.tag.clone(), place.symbol, None, place.name.clone(), place.selected, move || open.run());
+                    PlaceRow(place.clone());
                 }
             }
         });
@@ -253,6 +254,29 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
             Separator(0.0);
             PathBar(state.path.clone(), state.status.clone());
         });
+    });
+}
+
+#[composable]
+fn PlaceRow(place: Place) {
+    let open = place.open.clone();
+    let row = {
+        let place = place.clone();
+        move || SidebarRow(place.tag.clone(), place.symbol, None, place.name.clone(), place.selected, {
+            let open = open.clone();
+            move || open.run()
+        })
+    };
+    let Some(eject) = place.eject.clone() else {
+        row();
+        return;
+    };
+    let line = RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically);
+    Row(Modifier::empty().fill_max_width(), line, move || {
+        let row = row.clone();
+        Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || row());
+        let eject = eject.clone();
+        IconButton(format!("{}:eject", place.tag), format!("Eject {}", place.name), Symbol::Eject, false, true, move || eject.run());
     });
 }
 

@@ -7,5 +7,5 @@
 pub fn volume_kind(path: &str) -> Option<&'static str> {
     let first = path.trim().strip_prefix('/')?.split('/').next()?;
     let kind = first.trim_end_matches(|c: char| c.is_ascii_digit());
-    ["ram", "esp", "data", "ntfs", "exfat", "iso"].into_iter().find(|known| *known == kind)
+    ["ram", "esp", "data", "ntfs", "exfat", "iso", "usb"].into_iter().find(|known| *known == kind)
 }

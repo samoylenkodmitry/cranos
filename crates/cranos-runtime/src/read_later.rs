@@ -160,3 +160,34 @@ impl Answers {
         self.service.insert(request, reply);
     }
 }
+
+/// A whole file that comes from a disk in parts.
+pub struct Parts {
+    pub bytes: Vec<u8>,
+    size: usize,
+    part: usize,
+}
+
+impl Parts {
+    const LONGEST: usize = 512 * 1024;
+
+    pub fn new(size: u64, limit: usize) -> Result<Self, &'static str> {
+        let size = usize::try_from(size).ok().filter(|size| *size <= limit).ok_or("the file is too large")?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| "not enough memory for the file")?;
+        Ok(Self { bytes, size, part: 0 })
+    }
+
+    /// The place of the next part in the file and its buffer. `None`: the file is complete.
+    pub fn next_part(&mut self) -> Option<(u64, &mut [u8])> {
+        let start = self.bytes.len();
+        self.part = (self.size - start).min(Self::LONGEST);
+        self.bytes.resize(start + self.part, 0);
+        (self.part > 0).then(|| (start as u64, &mut self.bytes[start..]))
+    }
+
+    /// Takes the length of the last read.
+    pub fn took(&self, read: usize) -> Result<(), &'static str> {
+        if read == self.part { Ok(()) } else { Err("the file is shorter than its size") }
+    }
+}

@@ -123,6 +123,7 @@ def exercise_desktop(client, log_path, capture):
     assert d.get("/desktop")["launcher"] is True
 
     # 2a. Search with the keyboard. The first match opens a settings page. Escape clears, then closes.
+    # The answer for a key comes before the desktop takes the key, so each step waits for its result.
     def key(code, **modifiers):
         d.post("/input", dict(type="key", code=code, **modifiers))
 
@@ -144,26 +145,25 @@ def exercise_desktop(client, log_path, capture):
     wait(lambda: not d.controls(tag="item:startup"), "the menu stays open")
     assert rows() == grid, rows()
     d.post("/input", dict(type="text", text="sound"))
+    wait(lambda: d.get("/desktop")["launcher_query"] == "sound", "no search text")
     d.screen("launcher-search")
-    assert d.get("/desktop")["launcher_query"] == "sound"
     found = rows()
     assert found[0] == "launcher:settings:sound" and "launcher:web" in found, found
     key("Escape")
-    state = d.get("/desktop")
-    assert state["launcher"] and not state["launcher_query"], state
+    wait(lambda: not d.get("/desktop")["launcher_query"], "Escape keeps the search text")
+    assert d.get("/desktop")["launcher"], "the first Escape closed the launcher"
     key("Escape")
-    assert not d.get("/desktop")["launcher"]
+    wait(lambda: not d.get("/desktop")["launcher"], "the second Escape keeps the launcher")
     key(" ", alt=True)
-    assert d.get("/desktop")["launcher"]
+    wait(lambda: d.get("/desktop")["launcher"], "no launcher after the shortcut")
     d.post("/input", dict(type="text", text="no such program"))
-    assert rows() == ["launcher:web", "launcher:files"], rows()
+    wait(lambda: rows() == ["launcher:web", "launcher:files"], "a search without a match has no two rows")
     key("Backspace", ctrl=True)
     d.post("/input", dict(type="text", text="kiwix"))
-    assert rows()[0].startswith("launcher:app:"), rows()
+    wait(lambda: rows()[:1] and rows()[0].startswith("launcher:app:"), "no program in the search")
     key("Enter")
-    state = d.get("/desktop")
-    assert not state["launcher"], state
-    assert next(w for w in state["windows"] if w["app"] == "kiwix")["open"], state
+    wait(lambda: not d.get("/desktop")["launcher"], "Enter keeps the launcher")
+    wait(lambda: next(w for w in d.get("/desktop")["windows"] if w["app"] == "kiwix")["open"], "no window of the program")
     d.post("/desktop", dict(action="close", app="kiwix"))
     d.press(tag="dock:launcher")
 

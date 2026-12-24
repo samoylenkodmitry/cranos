@@ -145,14 +145,15 @@ def fixture(tmp, source):
     return image
 
 
-def cores(d, seconds):
-    """How many cores the virtual CPUs of the programs use."""
+def idle(d, seconds):
+    """How many cores the guests use, and how often in a second a halted virtual CPU goes on at once."""
     def read():
-        return time.monotonic(), d.get("/vm/status")["vcpu_pool"]["guest_us"]
-    start, before = read()
+        state = d.get("/vm/status")
+        return time.monotonic(), state["vcpu_pool"]["guest_us"], state["smp_exits"]["halt_wake"]
+    before = read()
     time.sleep(seconds)
-    end, after = read()
-    return (after - before) / (end - start) / 1e6
+    passed, cores, wakes = (b - a for a, b in zip(before, read()))
+    return cores / passed / 1e6, wakes / passed
 
 
 def keys(d, count):
@@ -177,15 +178,15 @@ def exercise(port, tmp, seconds):
     d = Desktop(CranosClient("127.0.0.1", port), tmp)
     start_entry(d, 0)
     time.sleep(20)
-    used = cores(d, seconds)
-    print(f"one waiting program uses {used:.2f} cores", flush=True)
+    cores, wakes = idle(d, seconds)
+    print(f"one waiting program uses {cores:.2f} cores, a halted CPU goes on {wakes:.0f} times in a second", flush=True)
     pressed = keys(d, ROUNDS)
     start_entry(d, 1, saved=True)
     end = time.monotonic() + 200
     while len(times[KINDS[-1]]) < ROUNDS:
         assert time.monotonic() < end, ("the program does not go on", {k: len(v) for k, v in times.items()})
         time.sleep(1)
-    return used, {"key": pressed, **times}
+    return wakes, {"key": pressed, **times}
 
 
 def main():
@@ -210,7 +211,7 @@ def main():
                                      ("STORAGE.CPO", str(args.storage_initrd))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         try:
-            used, times = probe(
+            wakes, times = probe(
                 tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8, allow_web=True,
                 audio_capture=tmp / "sound.wav", exercise=lambda port: exercise(port, tmp, args.seconds))
         finally:
@@ -223,8 +224,8 @@ def main():
         assert not failed, f"{kind} failed"
     if args.only_measure:
         return
-    # Measured in an emulator with 8 processors: 1.08 cores while the first virtual CPU did not sleep.
-    assert used < 0.5, f"one waiting program uses {used:.2f} cores"
+    # Measured before the repair: WAKES_BEFORE times. The first virtual CPU did not sleep.
+    assert wakes < 20_000, f"a halted CPU goes on {wakes:.0f} times in a second"
     for kind, values in times.items():
         assert max(values) < 1000, f"a wake for {kind} came after {max(values):.0f} ms"
     print("PASS a waiting program sleeps and each wake reaches it")

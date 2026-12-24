@@ -175,9 +175,11 @@ enum ExitStat {
     Xsetbv = 11,
     HaltPollHit = 12,
     IpiSkipped = 13,
+    /// A halted vCPU goes on at once. A high number shows a condition that nothing clears.
+    HaltWake = 14,
 }
 
-const EXIT_STAT_COUNT: usize = 14;
+const EXIT_STAT_COUNT: usize = 15;
 
 #[derive(Default)]
 struct LocalExitCounts([u64; EXIT_STAT_COUNT]);
@@ -225,7 +227,7 @@ pub(crate) fn record_ipi_skipped() {
 
 fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> String {
     format!(
-        "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{}}}",
+        "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{},\"halt_wake\":{}}}",
         stats.load(ExitStat::Intr),
         stats.load(ExitStat::Vintr),
         stats.load(ExitStat::Hlt),
@@ -240,6 +242,7 @@ fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> St
         stats.load(ExitStat::Xsetbv),
         stats.load(ExitStat::HaltPollHit),
         stats.load(ExitStat::IpiSkipped).saturating_add(extra_ipi_skipped),
+        stats.load(ExitStat::HaltWake),
     )
 }
 
@@ -2182,6 +2185,7 @@ pub(super) unsafe fn run_vcpu_slice(
                     };
                     let check_now = core::arch::x86_64::_rdtsc();
                     if check_wake(check_now) {
+                        local_exits.inc(ExitStat::HaltWake);
                         continue;
                     }
                     if let Some(ap_idx) = pool_ap_idx

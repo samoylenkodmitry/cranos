@@ -52,8 +52,6 @@ pub fn enable_listeners() {
     LISTENERS_ENABLED.store(true, Ordering::Release);
 }
 const TCP_MSS: usize = 1460;
-const TCP_MAX_INFLIGHT: usize = 256 * 1024;
-const TCP_RTO_NS: u64 = 150_000_000;
 const MAX_TCP_CONNS: usize = 8;
 const MAX_VR_EVENTS: usize = 1024;
 const MAX_UDP_SUB_QUEUE: usize = 512;
@@ -1134,6 +1132,7 @@ mod client;
 mod dhcp;
 pub mod guest;
 mod listener;
+mod transmit;
 use listener::{ApiConn, ApiConnState, ConnKind, TcpTuple};
 pub mod usb;
 
@@ -1989,62 +1988,7 @@ impl NetStack {
             }
         }
 
-        // Handle RTO retransmission if in-flight segments have not been ACKed within 180 ms
-        let in_flight = self.api_conns[conn_idx].tx_sent.saturating_sub(self.api_conns[conn_idx].tx_acked);
-        if in_flight > 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
-            self.api_conns[conn_idx].tx_sent = self.api_conns[conn_idx].tx_acked;
-        }
-
-        let mut sent_segs = 0usize;
-        while sent_segs < 64 {
-            let (tx_acked, tx_sent, tx_len, peer_wnd, peer_mss, tuple, our_una, peer_seq) = {
-                let c = &self.api_conns[conn_idx];
-                (
-                    c.tx_acked,
-                    c.tx_sent,
-                    c.tx_buf.len(),
-                    c.peer_wnd as usize,
-                    c.peer_mss.clamp(536, TCP_MSS),
-                    c.tuple,
-                    c.our_una,
-                    c.peer_seq,
-                )
-            };
-            if tx_sent >= tx_len {
-                break;
-            }
-            let inflight = tx_sent - tx_acked;
-            let eff_wnd = peer_wnd.min(TCP_MAX_INFLIGHT);
-            if eff_wnd == 0 {
-                // Zero-window probe every RTO
-                if inflight == 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
-                    let b = [self.api_conns[conn_idx].tx_buf[tx_sent]];
-                    let seq = our_una.wrapping_add(inflight as u32);
-                    self.send_tcp_on(tuple, seq, peer_seq, TCP_ACK, &b);
-                    self.api_conns[conn_idx].tx_sent += 1;
-                    self.api_conns[conn_idx].last_tx_ns = now;
-                }
-                break;
-            }
-            if inflight >= eff_wnd {
-                break;
-            }
-            let avail = (tx_len - tx_sent).min(eff_wnd - inflight).min(peer_mss);
-            if avail == 0 {
-                break;
-            }
-            let seq = our_una.wrapping_add(inflight as u32);
-            let is_burst_end = (tx_sent + avail >= tx_len) || (inflight + avail >= eff_wnd);
-            let flags = if is_burst_end { TCP_ACK | TCP_PSH } else { TCP_ACK };
-            let mut seg = [0u8; TCP_MSS];
-            seg[..avail].copy_from_slice(&self.api_conns[conn_idx].tx_buf[tx_sent..tx_sent + avail]);
-            if !self.send_tcp_on(tuple, seq, peer_seq, flags, &seg[..avail]) {
-                break;
-            }
-            self.api_conns[conn_idx].tx_sent += avail;
-            self.api_conns[conn_idx].last_tx_ns = now;
-            sent_segs += 1;
-        }
+        self.send_queued(conn_idx, now);
 
         // Send FIN once all queued bytes have been sent AND acknowledged on close_after_tx connections
         let ready_to_fin = {

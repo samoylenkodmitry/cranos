@@ -25,6 +25,9 @@ pub const HC_WINDOW_PRESENT_V2: u64 = 0xC4A0_0024;
 /// Additional `POLL_V2` event kinds extending v1 `surface::MOTION..CTL`.
 pub const CLOSE_REQUEST: u16 = 9;
 pub const POINTER_LEAVE: u16 = 10;
+/// The display program asks each program if it still answers. See [`crate::silence`]. One window stands
+/// for the whole guest.
+pub const PING: u16 = 12;
 
 /// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
 pub const SCALE_1X_MILLI: u64 = 1000;
@@ -1226,6 +1229,7 @@ impl WindowSurfaceTableV2 {
         matches!(
             kind,
             MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
+                | PING
         )
     }
 

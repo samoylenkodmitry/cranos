@@ -1624,10 +1624,10 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
                     let label = if fits { label } else { "Show".into() };
                     PushButton(end_tag(panel, "session-end:show"), label, ButtonKind::Normal, true, show);
                 }
-                if cancel {
+                if let Some(label) = cancel {
                     let cancel = act(&shared, UiAction::CancelEnd(panel));
                     let tag = end_tag(panel, "session-end:cancel");
-                    PushButton(tag, "Cancel".into(), ButtonKind::Normal, true, cancel);
+                    PushButton(tag, label.into(), ButtonKind::Normal, true, cancel);
                 }
                 if let Some(label) = anyway {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));

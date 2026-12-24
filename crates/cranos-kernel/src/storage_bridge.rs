@@ -516,6 +516,13 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     service_with(found.0)?.is_ready().then_some(found)
 }
 
+/// The volumes that the running service mounted, with their file systems.
+pub fn service_volumes() -> Vec<(String, FsKind)> {
+    let mounted = |owner| matches!(owner, PartitionOwner::StorageService { mounted: true, .. });
+    let volumes = LEASES.lock().snapshot();
+    volumes.into_iter().filter(|(_, owner)| mounted(*owner)).map(|(desc, _)| (desc.vol_name, desc.fs_kind)).collect()
+}
+
 /// The number that the format of this volume gave to it, or nothing. It stays when the disks change
 /// their order.
 pub fn volume_id(vol_name: &str) -> Vec<u8> {

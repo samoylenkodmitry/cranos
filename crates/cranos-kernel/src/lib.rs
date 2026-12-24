@@ -6019,6 +6019,7 @@ fn kernel_main(
                     refresh_app_open_state(&shared, id);
                     open_builtin_window(&mut ui, &shared, id);
                 }
+                UiAction::OpenSetting(tag) => system_ui::open_choice_of(&shared, tag),
                 UiAction::ShowContainers { dock } => {
                     let id = desktop::AppId::Guest;
                     let top = ui
@@ -6930,7 +6931,7 @@ fn kernel_main(
         );
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
-        force_render |= open_wait::poll(&shared) | notices::poll(&shared);
+        force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

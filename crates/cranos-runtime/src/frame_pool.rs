@@ -111,11 +111,15 @@ impl FramePool {
         self.model_first * FRAME_2M
     }
 
-    /// Puts the next model on the larger side of the bad frames. No model may be in memory.
+    /// Puts the next model on the largest run of usable frames, avoiding both faulty (`Bad`)
+    /// and permanently DMA-quarantined (`Quarantined`) frames. No model may be in memory.
     pub fn place_models(&mut self) {
         let mut first = 0;
         let mut best = 0..0;
-        for run in self.frames.split(|&frame| frame == FrameState::Bad) {
+        for run in self
+            .frames
+            .split(|&frame| matches!(frame, FrameState::Bad | FrameState::Quarantined))
+        {
             if run.len() > best.len() {
                 best = first..first + run.len();
             }
@@ -266,6 +270,36 @@ impl FramePool {
         }
         self.contiguous_count -= lease.frame_count;
         self.quarantined_count += lease.frame_count;
+        true
+    }
+
+    /// Permanently quarantines a 2 MiB-aligned physical range (such as a model weights
+    /// [`crate::iommu_domain::ReadWindow`] whose IOMMU close failed) so neither future models,
+    /// dense KV caches, nor guest VMs can ever reuse those pages until reboot.
+    pub fn quarantine_range(&mut self, hpa: u64, bytes: usize) -> bool {
+        let Some(offset) = hpa.checked_sub(self.base_hpa).and_then(|d| usize::try_from(d).ok()) else {
+            return false;
+        };
+        if bytes == 0 || !offset.is_multiple_of(FRAME_2M) || !bytes.is_multiple_of(FRAME_2M) {
+            return false;
+        }
+        let first = offset / FRAME_2M;
+        let count = bytes / FRAME_2M;
+        let Some(end) = first.checked_add(count).filter(|&e| e <= self.frames.len()) else {
+            return false;
+        };
+        if !self.frames[first..end]
+            .iter()
+            .all(|s| matches!(s, FrameState::Free | FrameState::Quarantined | FrameState::Bad))
+        {
+            return false;
+        }
+        for frame in &mut self.frames[first..end] {
+            if *frame == FrameState::Free {
+                *frame = FrameState::Quarantined;
+                self.quarantined_count += 1;
+            }
+        }
         true
     }
 

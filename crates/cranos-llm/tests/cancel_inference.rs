@@ -343,3 +343,62 @@ fn cpu_policy_and_failed_uploads_preserve_the_live_cpu_cache() {
     let mut waiting = Compute::Unavailable;
     assert!(waiting.reconcile(false, || true, || Compute::Gpu));
 }
+
+#[test]
+fn normal_pause_keeps_device_without_replay_while_lost_worker_preserves_sample_and_cancels_cleanly() {
+    let bytes = build_synthetic_qwen3_gguf(2, 32);
+    let model = Model::load(&bytes, 64).unwrap();
+    let runner = CancellingRunner::new(usize::MAX);
+
+    // 1. Normal pause leaves the shared GPU active -> zero rebuild / replay.
+    let mut device = Compute::Gpu;
+    assert!(!device.reconcile(true, || unreachable!(), || unreachable!()));
+    assert_eq!(device, Compute::Gpu);
+
+    // 2. Lost compute worker while an already-sampled token awaits decode:
+    // reconcile detects loss, transitions to Released, and Prompt::rebuild preserves the sample
+    // across replay onto CPU so logits match an uninterrupted run identically.
+    let history = [2u32, 3, 4, 5];
+    let sampled = 7u32;
+    let mut reference = model.new_state();
+    model
+        .forward_batch(&history, &mut reference, &runner, LogitsMode::None, false)
+        .unwrap();
+    model
+        .forward_token(sampled, &mut reference, &runner, true)
+        .unwrap();
+
+    let mut state = model.new_state();
+    state.set_pos(history.len());
+    let mut committed = history.to_vec();
+    let mut prompt = Prompt::default();
+    assert!(device.reconcile(false, || false, || unreachable!()));
+    assert_eq!(device, Compute::Released);
+    prompt.rebuild(&mut state, &mut committed, Some(sampled));
+    assert_eq!(prompt.tokens, history);
+    assert_eq!(state.pos(), 0);
+    model
+        .forward_batch(&prompt.tokens, &mut state, &runner, LogitsMode::None, false)
+        .unwrap();
+    let resumed = prompt.finish().expect("already-sampled token preserved across worker loss");
+    assert_eq!(resumed, sampled);
+    model
+        .forward_token(resumed, &mut state, &runner, true)
+        .unwrap();
+    assert_eq!(state.pos(), reference.pos());
+    assert_eq!(state.logits, reference.logits);
+
+    // 3. Cancelling prefill mid-replay after a lost compute worker drops both the partial prefix
+    // and any saved sample so the next turn cannot reuse a half-rebuilt cache.
+    let mut partial_committed = history.to_vec();
+    let mut cancel_state = model.new_state();
+    cancel_state.set_pos(history.len());
+    let mut cancel_prompt = Prompt::default();
+    cancel_prompt.rebuild(&mut cancel_state, &mut partial_committed, Some(sampled));
+    partial_committed.extend_from_slice(&cancel_prompt.tokens[..2]);
+    cancel_prompt.cursor = 2;
+    cancel_prompt.cancel(&mut partial_committed);
+    assert!(partial_committed.is_empty());
+    assert!(cancel_prompt.tokens.is_empty());
+    assert_eq!(cancel_prompt.finish(), None);
+}

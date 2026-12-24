@@ -152,7 +152,11 @@ if [[ -c /dev/hvc0 ]]; then
             nvenc_args=(--nvenc-socket /run/cranos-nvenc.sock)
         fi
     fi
-    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}" "${display_args[@]}"
+    compute_args=()
+    if [[ -x /usr/bin/cranos_compute_worker ]]; then
+        compute_args=(--compute-worker /usr/bin/cranos_compute_worker)
+    fi
+    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}" "${display_args[@]}" "${compute_args[@]}"
     exit $?
 fi
 

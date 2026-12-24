@@ -2256,6 +2256,11 @@ impl<H: IommuHardware> IsolationSession<H> {
         closed
     }
 
+    /// Returns the currently open [`ReadWindow`], if any.
+    pub const fn read_window(&self) -> Option<ReadWindow> {
+        self.window
+    }
+
     /// Attaches all `funcs` into AMD-Vi domain `1` over 2 MiB-aligned `[guest_hpa, guest_hpa + guest_bytes)`.
     ///
     /// Fails closed if quiesce or `COMPLETION_WAIT` fails. If rollback invalidation also fails,

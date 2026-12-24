@@ -42,6 +42,15 @@ class Fields(Desktop):
             self.post("/input", dict(type="mouse", action="click", x=round(x), y=round(y)))
         time.sleep(0.15)
 
+    def edit_menu(self, command):
+        """Choose a command of the menu Edit. Return the commands that were not gray."""
+        self.press(tag="bar:edit")
+        wait(lambda: self.controls(tag=f"edit:{command}"), "the menu Edit does not open")
+        ready = {c["tag"].removeprefix("edit:") for c in self.controls() if c["tag"].startswith("edit:") and c["enabled"]}
+        self.press(tag=f"edit:{command}")
+        wait(lambda: not self.controls(tag=f"edit:{command}"), "the menu Edit stays open")
+        return ready
+
     def copies(self, text):
         self.key("c", ctrl=True)
         self.clipboard(text)
@@ -107,6 +116,24 @@ def exercise(port, capture):
     d.shows("alpha beta gamma")
     print("PASS Ctrl+Z takes a change back, and Ctrl+Y makes it again", flush=True)
 
+    # The menu Edit does the same as the keys. The field keeps the keyboard.
+    assert d.edit_menu("undo") == {"undo", "all", "paste"}
+    d.shows("again")
+    assert d.edit_menu("redo") == {"undo", "redo", "all", "paste"}
+    d.shows("alpha beta gamma")
+    d.edit_menu("all")
+    d.post("/clipboard", dict(text="old"))
+    assert d.edit_menu("copy") == {"undo", "cut", "copy", "all", "paste"}
+    d.clipboard("alpha beta gamma")
+    d.edit_menu("cut")
+    d.edit_menu("paste")
+    d.edit_menu("paste")
+    d.shows("alpha beta gammaalpha beta gamma")
+    d.edit_menu("undo")
+    d.key("End")
+    d.shows("alpha beta gamma")
+    print("PASS The menu Edit changes the text of the field", flush=True)
+
     # The text begins after the symbol of the field. A press before it gives only the keyboard.
     field = d.control(tag="installer:query")
     left, right = field["x"] + 30, field["x"] + field["w"] - 12
@@ -130,9 +157,14 @@ def exercise(port, capture):
     d.copies("beta gamma")
     print("PASS The mouse selects a word, the whole text and a part of it", flush=True)
 
-    # Without a field the page gets the keys.
+    # Without a field the page gets the keys, and the menu Edit has nothing to change.
     d.key("Escape")
     wait(lambda: d.get("/desktop")["active_input"] == "none", "the field keeps the keyboard")
+    d.press(tag="bar:edit")
+    rows = wait(lambda: [c for c in d.controls() if c["tag"].startswith("edit:")], "the menu Edit does not open")
+    assert len(rows) == 6 and not any(c["enabled"] for c in rows), rows
+    d.key("Escape")
+    wait(lambda: not d.controls(tag="edit:undo"), "Escape does not close the menu Edit")
     d.key("End")
     wait(lambda: [c["y"] for c in d.controls(tag="installer:query")] != [place], "End does not move the page")
     d.key("Home")

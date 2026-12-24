@@ -105,7 +105,7 @@ pub struct FilesUiState {
     pub selected_path: String,
     selection: Selection,
     /// Name of the row that the person renames, and the new text.
-    rename: Option<(String, String)>,
+    pub rename: Option<(String, String)>,
     level: Level,
     bar: Option<Bar>,
     /// Items that wait for Paste. A cut item stays in its folder until then.
@@ -580,74 +580,132 @@ fn with_reason(mut items: Vec<MenuItem>, why: Option<String>) -> Vec<MenuItem> {
     items
 }
 
-/// Commands for the selected rows.
-fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
-    let count = state.selection.names().len();
+/// The commands of the window. The menus of a click and the menu bar show the same ones.
+struct Commands {
+    new: Command,
+    open: Command,
+    rename: Command,
+    duplicate: Command,
+    trash: Command,
+    back: Command,
+    empty: Command,
+    cut: Command,
+    copy: Command,
+    paste: Command,
+    all: Command,
+    /// Why nobody can change the selected items, or copy them.
+    items_closed: Option<String>,
+    /// Why this folder takes no new item.
+    folder_closed: Option<String>,
+}
+
+/// Without a selected item the commands for items are gray. The page of a file and the results of a
+/// search are no `list`, so all commands except the ones for the disks are gray there.
+fn commands(shared: &UiHandle, state: &FilesUiState, list: bool) -> Commands {
+    let count = if list { state.selection.names().len() } else { 0 };
+    let (some, folder) = (count > 0, state.level == Level::Folder);
     // A place that is no disk of the service has no items for a change. The window knows the reason.
     let places: Vec<DiskPlace> = state.chosen().into_iter().map(|item| item.place).collect();
     let closed = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed(place.vol()));
+    let source = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed_source(place.vol()));
+    let folder_closed = match state.place() {
+        Some(folder) => file_ops::closed(folder.vol()).or_else(|| file_ops::refuses_new(&folder)),
+        None => state.closed.clone(),
+    };
+    let fixed = if folder { closed.clone().or_else(|| file_ops::refusal(&places)) } else { closed.clone() };
+    let (change, take, add) = (folder && some && fixed.is_none(), folder && some && source.is_none(), list && folder && folder_closed.is_none());
+
+    let open = state.open_selected().filter(|_| count == 1);
+    let clip = state.clip.as_ref();
+    let trash = if count > 1 { format!("Move {} to Trash", these(count)) } else { "Move to Trash".into() };
+    let back = if count > 1 { format!("Put Back {}", these(count)) } else { "Put Back".into() };
+    let can_empty = list && state.level == Level::Trash && state.closed.is_none() && !state.entries.is_empty();
+    Commands {
+        new: command(shared, "files:menu:new", "New Folder", new_folder).hint("Ctrl+Shift+N").enabled(add),
+        rename: command(shared, "files:menu:rename", "Rename", start_rename).hint("F2").enabled(change && count == 1),
+        duplicate: command(shared, "files:menu:duplicate", with_count("Duplicate", count), duplicate).hint("Ctrl+D").enabled(take && add),
+        trash: command(shared, "files:menu:trash", trash, move_to_trash).hint("Del").enabled(change),
+        back: command(shared, "files:menu:back", back, put_back).enabled(state.level == Level::Trash && some && closed.is_none()),
+        empty: command(shared, "files:menu:empty", "Empty Trash...", ask_empty).enabled(can_empty),
+        cut: command(shared, "files:menu:cut", with_count("Cut", count), |s| keep(s, Way::Move)).hint("Ctrl+X").enabled(change && take),
+        copy: command(shared, "files:menu:copy", with_count("Copy", count), |s| keep(s, Way::Copy)).hint("Ctrl+C").enabled(take),
+        paste: command(shared, "files:menu:paste", with_count("Paste", clip.map_or(0, |(_, items)| items.len())), paste)
+            .hint("Ctrl+V")
+            .enabled(add && clip.is_some()),
+        all: command(shared, "files:menu:all", "Select All", select_all).hint("Ctrl+A").enabled(list),
+        open: command(shared, "files:menu:open", "Open", {
+            let open = open.clone();
+            move |s| s.actions.extend(open.clone())
+        })
+        .enabled(open.is_some()),
+        items_closed: fixed.or(source),
+        folder_closed,
+    }
+}
+
+/// Menu of a click on a row.
+fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
+    let c = commands(shared, state, true);
     let mut items = Vec::new();
-    if let Some(open) = state.open_selected().filter(|_| count == 1) {
-        items.push(command(shared, "files:menu:open", "Open", move |s| s.actions.push(open.clone())).into());
-        items.push(MenuItem::Separator);
+    if state.selection.names().len() == 1 && state.open_selected().is_some() {
+        items.extend([c.open.into(), MenuItem::Separator]);
     }
     match state.level {
         Level::Folder => {
-            let closed_here = closed.clone().or_else(|| state.place().and_then(|folder| file_ops::refuses_new(&folder)));
-            let why = closed.or_else(|| file_ops::refusal(&places));
-            items.push(
-                command(shared, "files:menu:rename", "Rename", start_rename).hint("F2").enabled(why.is_none() && count == 1).into(),
-            );
-            let source = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed_source(place.vol()));
-            let copy = command(shared, "files:menu:copy", with_count("Copy", count), |s| keep(s, Way::Copy));
-            items.push(copy.hint("Ctrl+C").enabled(source.is_none()).into());
-            let cut = command(shared, "files:menu:cut", with_count("Cut", count), |s| keep(s, Way::Move));
-            items.push(cut.hint("Ctrl+X").enabled(why.is_none() && source.is_none()).into());
-            let double = command(shared, "files:menu:duplicate", with_count("Duplicate", count), duplicate);
-            items.push(double.hint("Ctrl+D").enabled(closed_here.is_none() && source.is_none()).into());
-            items.push(MenuItem::Separator);
-            let label = if count > 1 { format!("Move {} to Trash", these(count)) } else { "Move to Trash".into() };
-            items.push(command(shared, "files:menu:trash", label, move_to_trash).hint("Del").enabled(why.is_none()).into());
-            with_reason(items, why.or(source))
+            items.extend([c.rename, c.copy, c.cut, c.duplicate].map(MenuItem::from));
+            items.extend([MenuItem::Separator, c.trash.into()]);
+            with_reason(items, c.items_closed)
         }
         Level::Trash => {
-            let label = if count > 1 { format!("Put Back {}", these(count)) } else { "Put Back".into() };
-            items.push(command(shared, "files:menu:back", label, put_back).enabled(closed.is_none()).into());
-            items.push(empty_command(shared, closed.is_none()));
-            with_reason(items, closed)
+            items.extend([c.back, c.empty].map(MenuItem::from));
+            with_reason(items, c.items_closed)
         }
         Level::InTrash => with_reason(items, Some("Put back the whole folder from the Trash to change its files.".into())),
     }
 }
 
-fn empty_command(shared: &UiHandle, enabled: bool) -> MenuItem {
-    command(shared, "files:menu:empty", "Empty Trash...", ask_empty).enabled(enabled).into()
-}
-
 /// Commands for the folder, above the settings of the list.
 fn space_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
+    let c = commands(shared, state, true);
     let mut items = match state.level {
-        Level::Folder => {
-            let folder = state.place();
-            let why = match &folder {
-                Some(folder) => file_ops::closed(folder.vol()).or_else(|| file_ops::refuses_new(folder)),
-                None => state.closed.clone(),
-            };
-            let new = command(shared, "files:menu:new", "New Folder", new_folder).hint("Ctrl+Shift+N").enabled(why.is_none());
-            let clip = state.clip.as_ref();
-            let label = with_count("Paste", clip.map_or(0, |(_, items)| items.len()));
-            let paste = command(shared, "files:menu:paste", label, paste).hint("Ctrl+V").enabled(why.is_none() && clip.is_some());
-            with_reason(vec![new.into(), paste.into()], why)
-        }
-        Level::Trash => with_reason(vec![empty_command(shared, state.closed.is_none() && !state.entries.is_empty())], state.closed.clone()),
+        Level::Folder => with_reason(vec![c.new.into(), c.paste.into()], c.folder_closed),
+        Level::Trash => with_reason(vec![c.empty.into()], state.closed.clone()),
         Level::InTrash => Vec::new(),
     };
     if !items.is_empty() {
         items.push(MenuItem::Separator);
     }
-    items.push(command(shared, "files:menu:all", "Select All", select_all).hint("Ctrl+A").into());
+    items.push(c.all.into());
     items.extend(folder_menu(shared, state));
     items
+}
+
+/// Menu File of the menu bar.
+pub fn file_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
+    let list = !state.reading && state.search.is_none();
+    let c = commands(shared, state, list);
+    let why = if !list {
+        None
+    } else if state.selection.names().is_empty() {
+        c.folder_closed
+    } else {
+        c.items_closed
+    };
+    let mut items: Vec<MenuItem> = [c.new, c.open, c.rename, c.duplicate].map(MenuItem::from).into();
+    items.push(MenuItem::Separator);
+    match state.level {
+        Level::Folder => items.push(c.trash.into()),
+        Level::Trash | Level::InTrash => items.extend([c.back, c.empty].map(MenuItem::from)),
+    }
+    let eject = command(shared, "files:menu:eject", "Eject All Disks", |s| s.actions.push(UiAction::StopStorageService));
+    items.extend([MenuItem::Separator, eject.enabled(crate::storage_bridge::is_service_ready()).into()]);
+    with_reason(items, why)
+}
+
+/// Menu Edit of the menu bar while no text field has the keyboard.
+pub fn edit_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
+    let c = commands(shared, state, !state.reading && state.search.is_none());
+    [c.cut, c.copy, c.paste, c.all].map(MenuItem::from).into()
 }
 
 fn new_folder(s: &mut UiShared) {

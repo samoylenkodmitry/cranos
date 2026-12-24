@@ -283,6 +283,13 @@ pub enum InputTarget {
     InstallerQuery,
 }
 
+impl AppId {
+    /// The window has text fields, see [`InputTarget::app`].
+    pub const fn has_fields(self) -> bool {
+        matches!(self, Self::Chat | Self::Kiwix | Self::Files | Self::Editor | Self::Web | Self::Terminal | Self::Triage)
+    }
+}
+
 impl InputTarget {
     /// The app with this field.
     pub const fn app(self) -> Option<AppId> {
@@ -341,6 +348,8 @@ pub struct WindowState {
 pub enum BarMenu {
     System,
     App,
+    File,
+    Edit,
     Window,
     Container,
 }

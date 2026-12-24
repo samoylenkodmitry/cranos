@@ -2,7 +2,11 @@
 
 use alloc::string::String;
 
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+
 use cranos_runtime::text_edit::{EditKey, History, Reply, Rules, TextEdit};
+use cranos_shell::menu::{Command, MenuItem};
 
 use crate::desktop::InputTarget;
 use crate::input::KeyCode;
@@ -33,6 +37,31 @@ impl UiShared {
             InputTarget::InstallerQuery => (&mut self.installer_query, LINE),
             InputTarget::None => return None,
         })
+    }
+
+    /// Text of the field that gets the keys, for reading.
+    fn typed_text(&self) -> Option<&str> {
+        Some(match self.desktop.active_input {
+            InputTarget::ChatDraft => &self.draft,
+            InputTarget::KiwixQuery => &self.kiwix.query,
+            InputTarget::FilesSearch => &self.files.search_query,
+            InputTarget::FilesName => &self.files.rename.as_ref()?.1,
+            InputTarget::EditorName => &self.editor.filename,
+            InputTarget::EditorBody => &self.editor.source,
+            InputTarget::WebQuery => &self.web.query,
+            InputTarget::TerminalCmd => &self.terminal.input,
+            InputTarget::WifiSsid => &self.wifi.ssid_input,
+            InputTarget::WifiPassphrase => &self.wifi.passphrase_input,
+            InputTarget::ContainerLabel => &self.container_editor.as_ref()?.label,
+            InputTarget::InstallerQuery => &self.installer_query,
+            InputTarget::None => return None,
+        })
+    }
+
+    /// Whether Undo and Redo have a step for the field that gets the keys.
+    fn steps(&self) -> (bool, bool) {
+        let known = self.histories.iter().find(|(field, _)| *field == self.desktop.active_input);
+        known.zip(self.typed_text()).map_or((false, false), |((_, history), text)| history.has_steps(text))
     }
 
     /// Cursor of the field that gets the keys. A field without a key before has its cursor at the end.
@@ -76,6 +105,33 @@ impl UiShared {
         });
         &mut self.histories[at].1
     }
+}
+
+/// Menu Edit for the field that has the keyboard. Without a field each command is gray.
+pub fn edit_menu(shared: &Shared, s: &UiShared) -> Vec<MenuItem> {
+    let field = s.desktop.active_input;
+    let typing = field != InputTarget::None;
+    let secret = field == InputTarget::WifiPassphrase;
+    let selected = s.field.0 == field && !s.field.1.selection().is_empty();
+    let (undo, redo) = s.steps();
+    let paste = typing && crate::clipboard::current_text().is_some();
+    let command = |tag: &str, label: &str, hint: &str, (letter, shift): (char, bool), enabled: bool| -> MenuItem {
+        let shared = Rc::clone(shared);
+        let run = move || {
+            shared.borrow_mut().desktop.close_popovers();
+            key(&shared, KeyCode::Char(letter), shift, true, false);
+        };
+        Command::new(label, run).tag(tag).hint(hint).enabled(typing && enabled).into()
+    };
+    alloc::vec![
+        command("edit:undo", "Undo", "Ctrl+Z", ('z', false), undo),
+        command("edit:redo", "Redo", "Ctrl+Shift+Z", ('z', true), redo),
+        MenuItem::Separator,
+        command("edit:cut", "Cut", "Ctrl+X", ('x', false), selected && !secret),
+        command("edit:copy", "Copy", "Ctrl+C", ('c', false), selected && !secret),
+        command("edit:paste", "Paste", "Ctrl+V", ('v', false), paste),
+        command("edit:all", "Select All", "Ctrl+A", ('a', false), true),
+    ]
 }
 
 /// The key as a field knows it.

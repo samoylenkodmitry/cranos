@@ -158,6 +158,37 @@ def exercise(port, capture):
     assert [tag for tag, enabled in rows.items() if enabled] == ["files:menu:open"] and len(rows) == 6, rows
     key("Escape")
     wait(lambda: "files:menu:trash" not in shown(), "Escape does not close the menu")
+
+    # The menu bar has the same commands with the same reason.
+    def bar(menu):
+        d.press(tag=f"bar:{menu}")
+        wait(lambda: any(tag.startswith("files:menu:") for tag in shown()), f"the menu {menu} does not open")
+        return {tag.removeprefix("files:menu:"): c["enabled"] for tag, c in shown().items() if tag.startswith("files:menu:")}
+
+    def close():
+        key("Escape")
+        wait(lambda: not any(tag.startswith("files:menu:") for tag in shown()), "Escape does not close the menu")
+
+    rows = bar("file")
+    assert set(rows) == {"new", "open", "rename", "duplicate", "trash", "eject"}, rows
+    assert [name for name, enabled in rows.items() if enabled] == ["open"], rows
+    assert any(c["label"] == access["reason"] for c in d.controls(window="__file_menu")), d.controls(window="__file_menu")
+    d.screen("files-bar-file")
+    close()
+    rows = bar("edit")
+    assert set(rows) == {"cut", "copy", "paste", "all"} and rows["all"], rows
+    d.press(tag="files:menu:all")
+    wait(lambda: all(c["selected"] for tag, c in shown().items() if tag.startswith("files:item:")), "Select All selects not all")
+    d.press(tag="files:item:NOTE.TXT")
+    bar("file")
+    d.press(tag="files:menu:open")
+    wait(lambda: "files:list" in shown(), "Open of the menu bar opens no file")
+    # The page of a file has no list, so only the disks are left.
+    assert not any(bar("edit").values()), "Edit changes a list that nobody sees"
+    close()
+    key("Escape")
+    wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not bring the list back")
+    print("PASS The menus File and Edit have the commands of the list", flush=True)
     for code in ("Delete", "F2"):
         key(code)
         wait(lambda: shown().get("files:notice", {}).get("label") == access["reason"], f"{code} does not say why nothing happens")

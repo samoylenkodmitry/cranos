@@ -209,6 +209,14 @@ fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
             add(Slot::Host { owner: bar.owner, index }, menu.title.clone());
         }
     }
+    if let Front::Builtin(id) = front {
+        if matches!(id, AppId::Files | AppId::Editor) {
+            add(Slot::Own(BarMenu::File), String::from("File"));
+        }
+        if id.has_fields() {
+            add(Slot::Own(BarMenu::Edit), String::from("Edit"));
+        }
+    }
     if guest && crate::live_window::container_info(front.guest_window()).is_some() {
         add(Slot::Own(BarMenu::Container), String::from("Container"));
     }
@@ -503,6 +511,8 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
         let (name, items) = match slot {
             Slot::Own(BarMenu::System) => ("__system_menu", system_menu(&shared, d)),
             Slot::Own(BarMenu::App) => ("__app_menu", app_menu(&shared, &front)),
+            Slot::Own(BarMenu::File) => ("__file_menu", file_menu(&shared, &s, &front)),
+            Slot::Own(BarMenu::Edit) => ("__edit_menu", edit_menu(&shared, &s)),
             Slot::Own(BarMenu::Window) => ("__window_menu", window_menu(&shared, d, &front)),
             Slot::Own(BarMenu::Container) => ("__container_menu", container_menu(&shared, &front)),
             Slot::Host { owner, index } => ("__app_menubar", host_menu(&shared, d, owner, index)),
@@ -670,6 +680,26 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
             Command::new("Show Desktop", act(shared, UiAction::WinMinimizeAll)).into(),
         ],
     }
+}
+
+fn file_menu(shared: &Shared, s: &UiShared, front: &Front) -> Vec<MenuItem> {
+    match front {
+        Front::Builtin(AppId::Files) => crate::files_ui::file_menu(&UiHandle(Rc::clone(shared)), &s.files),
+        _ => vec![
+            Command::new("New File", act(shared, UiAction::EditorNew)).tag("menu:new").into(),
+            Command::new("Save", act(shared, UiAction::EditorSave)).tag("menu:save").hint("Ctrl+S").enabled(s.editor.dirty).into(),
+            MenuItem::Separator,
+            Command::new("Run", act(shared, UiAction::EditorRun)).tag("menu:run").into(),
+        ],
+    }
+}
+
+/// Commands for the text field with the keyboard. In Files they are for the items when no field has it.
+fn edit_menu(shared: &Shared, s: &UiShared) -> Vec<MenuItem> {
+    if s.desktop.is_focused(AppId::Files) && s.desktop.active_input == InputTarget::None {
+        return crate::files_ui::edit_menu(&UiHandle(Rc::clone(shared)), &s.files);
+    }
+    crate::fields::edit_menu(shared, s)
 }
 
 fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem> {

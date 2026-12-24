@@ -311,6 +311,12 @@ impl History {
         self.record(edit, text, false, rules, |edit, text| edit.paste(text, new, rules))
     }
 
+    /// Whether Ctrl+Z and Ctrl+Shift+Z have a step in this text.
+    pub fn has_steps(&self, text: &str) -> (bool, bool) {
+        let known = self.text == text;
+        (known && !self.past.is_empty(), known && !self.next.is_empty())
+    }
+
     fn follow(&mut self, text: &str) {
         if self.text != text {
             *self = Self { text: text.into(), ..Self::default() };

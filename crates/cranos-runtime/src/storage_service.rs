@@ -383,19 +383,29 @@ impl StorageLeaseTable {
         true
     }
 
-    /// Returns the partition that starts at this byte and who can tell the blocks of its files.
-    pub fn file_map(&self, disk_idx: usize, byte_start: u64) -> Option<(PartitionDesc, FileMap)> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|e| e.desc.disk_idx == disk_idx && e.desc.byte_start == byte_start)?;
+    fn entry_file_map(entry: &PartitionEntry) -> (PartitionDesc, FileMap) {
         let map = match entry.owner {
             PartitionOwner::HostReadOnly | PartitionOwner::LegacyCranvol => FileMap::Host,
             PartitionOwner::StorageService { mounted: true, rw: true, generation } => FileMap::Service(generation),
             PartitionOwner::StorageService { mounted: true, rw: false, .. } => FileMap::ReadOnly,
             _ => FileMap::Later,
         };
-        Some((entry.desc.clone(), map))
+        (entry.desc.clone(), map)
+    }
+
+    /// Returns the partition that starts at this byte and who can tell the blocks of its files.
+    pub fn file_map(&self, disk_idx: usize, byte_start: u64) -> Option<(PartitionDesc, FileMap)> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.desc.disk_idx == disk_idx && e.desc.byte_start == byte_start)?;
+        Some(Self::entry_file_map(entry))
+    }
+
+    /// Returns the partition named `vol_name` (such as `"vol0"`) and who can tell the blocks of its files.
+    pub fn file_map_by_vol(&self, vol_name: &str) -> Option<(PartitionDesc, FileMap)> {
+        let entry = self.entries.iter().find(|e| e.desc.vol_name == vol_name)?;
+        Some(Self::entry_file_map(entry))
     }
 
     /// Notes that CranOS writes these blocks of a file past its file system, like Linux writes a swap

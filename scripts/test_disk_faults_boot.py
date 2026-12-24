@@ -6,6 +6,8 @@ Each case boots a new machine with a disposable disk behind a PCIe slot:
 read    a read never completes
 write   a write never completes
 slow    a read completes after 8 s
+flush   a flush never completes
+pause   a flush completes after 4 s, and the save succeeds
 fatal   the controller loses bus master access and reports a fatal status
 remove  the slot loses its power during a save, then the same disk returns
 other   the disk leaves while it is idle, then another disk appears in the slot, then the right one
@@ -27,6 +29,7 @@ import threading
 import time
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_data_volume import create
 from make_usb_image import build_image
 from test_storage_boot import IO_ERROR, NEW, RESTORED
@@ -35,8 +38,8 @@ from test_task_boot import probe
 NAMES = {NEW: "saved a new file", RESTORED: "read the saved file", IO_ERROR: "I/O error"}
 TEXT = "Новый файл".encode()
 APPS = ("ONE.ELF", "TWO.ELF", "THREE.ELF")
-# The driver waits 5 s for a command. A request can also wait 5 s for the recovery.
-LIMIT = 12
+# The driver waits 5 s for a write and 10 s for a flush. A request can also wait 5 s for the recovery.
+LIMIT = 17
 
 
 class Monitor:
@@ -143,6 +146,7 @@ class Watch(threading.Thread):
         super().__init__(daemon=True)
         self.client = CranosClient("127.0.0.1", port)
         self.longest = 0
+        self.answered = time.monotonic()
         self.error = None
         self.active = True
         self.start()
@@ -154,7 +158,8 @@ class Watch(threading.Thread):
                 self.client.get("/health", timeout=60)
             except OSError as error:
                 self.error = error
-            self.longest = max(self.longest, time.monotonic() - asked)
+            self.answered = time.monotonic()
+            self.longest = max(self.longest, self.answered - asked)
             time.sleep(0.02)
 
 
@@ -239,6 +244,29 @@ def slow(test):
     assert "controller reset" not in test.log.read_text(errors="replace")
 
 
+def lost_flush(test, disk, watch):
+    disk.hold["flush"] = None
+    asked = time.monotonic()
+    assert test.open(1, IO_ERROR) > 9, "the disk did not hold the flush"
+    test.wait_for("timed out, sent an abort", 5)
+    # The driver resets the controller 25 s after the abort. A real drive drops the flush then.
+    # QEMU stands still until its disk answers.
+    time.sleep(max(0, asked + 34 - time.monotonic()))
+    while time.monotonic() - watch.answered < 0.3:
+        assert time.monotonic() - asked < 60, "the driver does not reset the controller"
+        time.sleep(0.02)
+    disk.release.set()
+    test.wait_for("controller reset", 5)
+    test.wait_for("ready after a reset", 10)
+
+
+def slow_flush(test, disk):
+    disk.hold["flush"] = 4
+    assert test.open(1, NEW) > 4, "the disk did not hold the flush"
+    log = test.log.read_text(errors="replace")
+    assert "timed out" not in log and "controller reset" not in log
+
+
 def fatal(test):
     disk = test.machine.devices()["disk"]
     with test.machine.paused():
@@ -304,6 +332,9 @@ def run(case, args, tmp):
                 extra_esp_files=files + [(name, str(args.app)) for name in APPS],
                 net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
 
+    # QEMU holds a read or a write by itself. It cannot hold a flush.
+    disk = FaultDisk(data, tmp / "disk") if case in ("flush", "pause") else None
+
     def exercise(port):
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(60)
@@ -316,6 +347,10 @@ def run(case, args, tmp):
                     lost_command(test, case)
                 elif case == "slow":
                     slow(test)
+                elif case == "flush":
+                    lost_flush(test, disk, watch)
+                elif case == "pause":
+                    slow_flush(test, disk)
                 elif case == "fatal":
                     fatal(test)
                 elif case == "remove":
@@ -335,7 +370,7 @@ def run(case, args, tmp):
                # The slot follows the PCIe rules instead of the ACPI rules of QEMU.
                "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
                "-device", "pcie-root-port,id=bay,chassis=1,slot=1",
-               "-drive", f"id=files,if=none,format=raw,file={data}",
+               "-drive", f"id=files,if=none,format=raw,file={disk.uri if disk else data}",
                "-device", "nvme,id=disk,bus=bay,drive=files,serial=FILES")
     try:
         probe(tmp, tmp / "esp.img", extra_devices=devices, exercise=exercise)
@@ -344,7 +379,7 @@ def run(case, args, tmp):
     assert data.read_bytes().count(TEXT) == (3 if case in ("write", "remove") else 2)
 
 
-CASES = ("read", "write", "slow", "fatal", "remove", "other")
+CASES = ("read", "write", "slow", "flush", "pause", "fatal", "remove", "other")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

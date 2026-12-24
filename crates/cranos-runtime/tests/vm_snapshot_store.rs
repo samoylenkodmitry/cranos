@@ -662,6 +662,12 @@ mod read_later {
     }
 }
 
+mod prepare {
+    pub fn is_running() -> bool {
+        false
+    }
+}
+
 mod vm_snapshot_host {
     use cranos_runtime::{frame_pool::SparseVmId, vm_snapshot::SnapshotManifest};
     use std::sync::Arc;
@@ -689,6 +695,7 @@ mod vm_snapshot_host {
         ) -> Self {
             Self { manifest, chunk_frames, id }
         }
+        pub fn set_prepared(&self, _: bool) {}
     }
     pub fn get_snapshot(_: &str) -> Option<Arc<LiveVmSnapshot>> {
         None
@@ -725,6 +732,10 @@ fn manifest_of(key: &str, chunks: usize) -> SnapshotManifest {
 
 /// The memory of a closed program. All chunks have the same pattern.
 fn start_large(key: &str, fill: u8, chunks: usize) {
+    start_copy(key, fill, chunks, false);
+}
+
+fn start_copy(key: &str, fill: u8, chunks: usize, prepared: bool) {
     let memory: &[u8] = (0..2 * MIB).map(|i| (i >> 12) as u8 ^ fill).collect::<Vec<_>>().leak();
     let chunk_frames = (0..chunks).map(|i| (i, memory.as_ptr() as u64)).collect();
     let snap = LiveVmSnapshot { manifest: manifest_of(key, chunks), chunk_frames, id: SparseVmId(0) };
@@ -733,7 +744,15 @@ fn start_large(key: &str, fill: u8, chunks: usize) {
         key: key.into(),
         image_size: 0,
         home_write_seq: 0,
+        prepared,
     });
+}
+
+/// Nobody used this program.
+fn prepare(key: &str, fill: u8) -> Result<(), ()> {
+    start_copy(key, fill, 1, true);
+    while pass() {}
+    save::is_saved(key).then_some(()).ok_or(())
 }
 
 fn start(key: &str, fill: u8) {
@@ -941,8 +960,14 @@ fn power_cut(kept: impl Fn(usize, usize) -> bool) {
 
 /// Two copies, then an entry that fills the store. The next copy takes the place of "old".
 fn full_store() {
-    save("old", 1).unwrap();
-    save("other", 2).unwrap();
+    full_store_after(|| {
+        save("old", 1).unwrap();
+        save("other", 2).unwrap();
+    });
+}
+
+fn full_store_after(copies: impl FnOnce()) {
+    copies();
     let mut index = {
         let disk = disk();
         let bank = |at: u64| disk.data[at as usize..at as usize + 4096].try_into().unwrap();
@@ -1161,6 +1186,56 @@ fn a_copy_that_can_never_fit_keeps_the_others() {
     while pass() {}
     assert!(!save::is_saved("big"));
     assert_eq!(entries().len(), 3);
+}
+
+#[test]
+fn a_prepared_program_takes_no_place_of_a_person() {
+    let _lock = boot();
+    full_store();
+    assert!(prepare("ready", 4).is_err());
+    assert_eq!(entries().len(), 3);
+    assert_eq!((load("old"), load("other")), (Some(1), Some(2)));
+    assert!(disk().removed.is_empty() && disk().notices.is_empty());
+}
+
+#[test]
+fn the_memory_of_a_person_takes_the_place_of_a_prepared_program() {
+    let _lock = boot();
+    prepare("old", 1).unwrap();
+    assert!(vm_snapshot_store::is_prepared("old"));
+    // The program with the name "old" is the only prepared one now.
+    full_store_after(|| save("other", 2).unwrap());
+    restart();
+    save("new", 3).unwrap();
+    assert_eq!((load("old"), load("other"), load("new")), (None, Some(2), Some(3)));
+    // Nobody used the program, so CranOS says nothing.
+    assert!(disk().removed.is_empty(), "{:?}", disk().removed);
+    assert!(!vm_snapshot_store::is_prepared("new"));
+}
+
+#[test]
+fn a_prepared_program_never_replaces_its_kept_memory() {
+    let _lock = boot();
+    save("one", 1).unwrap();
+    assert!(prepare("one", 2).is_err());
+    assert_eq!(load("one"), Some(1));
+    // A person closes a prepared program. Its memory belongs to the person.
+    prepare("two", 3).unwrap();
+    save("two", 4).unwrap();
+    assert_eq!(load("two"), Some(4));
+    assert!(!vm_snapshot_store::is_prepared("two"));
+}
+
+#[test]
+fn notes_of_programs_stay_after_a_restart() {
+    let _lock = boot();
+    save("one", 1).unwrap();
+    vm_snapshot_store::change_note("two", |note| (note.version, note.refused) = (7, true));
+    while pass() {}
+    restart();
+    idle(20);
+    let notes = vm_snapshot_store::notes();
+    assert!(notes.iter().any(|note| note.key == "two" && note.refused && note.version == 7), "{notes:?}");
 }
 
 /// Runs the idle loop of the desktop for some seconds.

@@ -6128,12 +6128,7 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
             .await
             .map_err(|e| format!("fat32 read {path}: {e}"))?
     } else {
-        let mut file = read_later(|| crate::ext4::OpenFile::open(path)).await.map_err(|e| format!("ext4 open {path}: {e}"))?;
-        cranos_runtime::builder::read_image(file.size(), max, async |offset, chunk: &mut [u8]| {
-            read_later(|| file.read_at(offset, chunk)).await
-        })
-        .await
-        .map_err(|e| format!("ext4 read {path}: {e}"))?
+        crate::read_later::ext4_file(path, max).await.map_err(|e| format!("ext4 read {path}: {e}"))?
     };
     let arc = alloc::sync::Arc::new(bytes);
     if cacheable {

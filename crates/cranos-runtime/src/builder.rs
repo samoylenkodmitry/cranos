@@ -569,34 +569,6 @@ pub fn select_named_output<'a>(files: &'a [File], name: &str) -> Result<&'a [u8]
         .ok_or("declared builder output missing")
 }
 
-/// Read a boot image directly into its final buffer. Only one chunk is live
-/// per poll. Cancellation drops the buffer before guest RAM is reserved.
-pub async fn read_image(
-    len: u64,
-    limit: usize,
-    mut read: impl AsyncFnMut(u64, &mut [u8]) -> Result<usize, &'static str>,
-) -> Result<Vec<u8>, &'static str> {
-    const CHUNK: usize = 512 * 1024;
-    if len > limit as u64 {
-        return Err("builder image exceeds size limit");
-    }
-    let len = len as usize;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| "builder image allocation failed")?;
-    while bytes.len() < len {
-        let offset = bytes.len();
-        let end = offset.saturating_add(CHUNK).min(len);
-        bytes.resize(end, 0);
-        if read(offset as u64, &mut bytes[offset..]).await? != end - offset {
-            return Err("short builder image read");
-        }
-        crate::checkpoint().await;
-    }
-    Ok(bytes)
-}
-
 fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
     if disk.get(..8) != Some(b"CRWS0001") {
         return Err("missing workspace header");

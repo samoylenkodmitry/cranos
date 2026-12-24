@@ -1,6 +1,7 @@
 //! Runs a reader of files while the desktop goes on. `cranos_runtime::read_later` has the idea.
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::Poll;
@@ -80,6 +81,24 @@ pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
             (answers, writes) = (Answers::default(), crate::fat32::writes());
         }
     }
+}
+
+/// Reads a whole file of a Linux disk. The memory holds one part of it twice.
+pub async fn ext4_file(path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    const PART: usize = 512 * 1024;
+    let mut file = read_later(|| crate::ext4::OpenFile::open(path)).await?;
+    let size = usize::try_from(file.size()).ok().filter(|size| *size <= limit).ok_or("the file is too large")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| "not enough memory for the file")?;
+    while bytes.len() < size {
+        let start = bytes.len();
+        bytes.resize((start + PART).min(size), 0);
+        let part = &mut bytes[start..];
+        if read_later(|| file.read_at(start as u64, part)).await? != part.len() {
+            return Err("the file is shorter than its size");
+        }
+    }
+    Ok(bytes)
 }
 
 /// A look at the disks for a window. A new one replaces it.

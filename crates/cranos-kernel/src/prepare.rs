@@ -167,9 +167,13 @@ fn drop_changed(key: &str) {
     }
 }
 
-/// A person starts this program. CranOS uses its home for nothing else.
+/// A person opens this program. A job of CranOS itself is no use.
+pub fn note_opened(entry: &Entry) {
+    note_used(&crate::session_end::memory_name(entry));
+}
+
+/// This program starts now. CranOS uses its home for nothing else.
 pub async fn make_way(target: &Entry, key: &str) {
-    note_used(key);
     let same_home = |job: &Job| {
         job.key == key
             || (target.home.is_some() && job.entry.home == target.home)
@@ -274,7 +278,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
         full_screen: live_window::has_fullscreen_v2_window()
             || crate::svm::has_active_vr_guest()
             || crate::vr_host::is_busy(),
-        works: crate::app_installer::snapshot().active_install.is_some()
+        works: crate::app_installer::is_installing()
             || crate::tools::is_building()
             || crate::file_ops::is_busy()
             || live_window::is_starting()
@@ -314,9 +318,16 @@ async fn next_program() -> Option<Candidate> {
     Some(found.swap_remove(first))
 }
 
+/// The usual start of this program does not touch its saved home. A preparation would change the home, and
+/// the click could not use it.
+fn leaves_home(entry: &Entry) -> bool {
+    entry.has_persistent_home() && crate::system_config::default_temporary(entry)
+}
+
 /// CranOS can start this program alone, without a headset and without a folder of the person.
 fn can_prepare(entry: &Entry) -> bool {
     entry.mounts.is_empty()
+        && !leaves_home(entry)
         && entry.program() != "zygote"
         && !entry.vrbus
         && entry.vr_grant.is_none()
@@ -396,9 +407,10 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
     match &mut job.phase {
         Phase::Starts => {
             let needed = job.wanted
+                || leaves_home(&job.entry)
                 || !catalog().contains(&job.entry)
                 || crate::session_end::is_active()
-                || crate::app_installer::snapshot().active_install.is_some()
+                || crate::app_installer::is_installing()
                 || crate::file_ops::is_busy()
                 || computer.free_places == 0
                 || job.entry.render == Some(Backend::Venus) && crate::gpu_bridge::free_client_places() == 0
@@ -487,6 +499,9 @@ fn end(job: &mut Job) {
 }
 
 fn finish(job: &Job, now: u64) {
+    if matches!(job.phase, Phase::Starts) {
+        crate::kprintln!("[prepare] '{}' ended before its picture was complete", job.entry.label);
+    }
     if !matches!(job.phase, Phase::Saves(_)) {
         return;
     }

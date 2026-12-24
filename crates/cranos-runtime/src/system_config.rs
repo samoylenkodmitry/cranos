@@ -670,6 +670,11 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
     }
 
+    pub fn set_network_time(&mut self, on: bool) {
+        self.time.network = on;
+        self.unknown.retain(|line| !line.trim_start().starts_with("time.network="));
+    }
+
     pub fn set_idle(&mut self, idle: IdleConfig) {
         self.idle = idle;
         self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
@@ -809,6 +814,9 @@ impl SystemConfig {
         }
         if self.time.clock != ClockStyle::default() {
             body.push_str(&format!("time.clock={}\n", self.time.clock.as_str()));
+        }
+        if !self.time.network {
+            body.push_str("time.network=off\n");
         }
         if !self.keyboard_layouts.is_empty() {
             let ids: Vec<_> = self.keyboard_layouts.iter().map(|layout| layout.id()).collect();
@@ -999,6 +1007,10 @@ impl SystemConfig {
                 "time.clock" => match ClockStyle::parse(value) {
                     Some(clock) => cfg.time.clock = clock,
                     None => cfg.unknown.push(String::from(raw_line)),
+                },
+                "time.network" => match value {
+                    "on" | "off" => cfg.time.network = value == "on",
+                    _ => cfg.unknown.push(String::from(raw_line)),
                 },
                 "keyboard.layouts" => match Layout::parse_list(value) {
                     Some(layouts) => cfg.keyboard_layouts = layouts,

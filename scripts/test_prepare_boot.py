@@ -205,6 +205,24 @@ def second_boot(s, record, names, limit):
     print(f"PASS a click takes over a preparation, picture after {ms:.0f} ms", flush=True)
     assert s.copies().get(TALKS) is False, s.copies()
 
+    # A program that starts Temporary by default leaves its saved home alone.
+    def usual(mode):
+        s.d.post("/config", dict(container_key=f"{HOME}/{HOME}", persistence=mode))
+
+    def preparation():
+        return s.d.get("/vm/snapshots")["prepare"]["now"]
+
+    s.end(surface, "quit")
+    wait_for("preparation", lambda: (preparation() or {}).get("step") == "starts", 90)
+    usual("temporary")
+    wait_for("end of the preparation", lambda: preparation() is None, 30)
+    starts = s.text().count("'With a home' starts")
+    time.sleep(25)
+    assert s.text().count("'With a home' starts") == starts and not s.copies().get(HOME), s.copies()
+    usual("saved")
+    s.prepared([HOME], 120)
+    print("PASS a preparation ends when the program starts Temporary by default", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

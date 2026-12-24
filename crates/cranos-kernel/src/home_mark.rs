@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use cranos_runtime::close_wait::{Order, SaveOrder};
+use cranos_runtime::close_wait::{Order, SaveOrder, cannot_save_text};
 use cranos_runtime::home_mark::{
     Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
     Watched,
@@ -11,6 +11,7 @@ use cranos_runtime::home_mark::{
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{OP_HOME_MARK, STATUS_ENOSYS};
+use cranos_runtime::vm_snapshot::SNAPSHOT_GOES_ON;
 
 use crate::storage_bridge;
 use crate::sync::SpinMutex;
@@ -114,6 +115,22 @@ fn give(surface: u64, order: Order) -> bool {
 
 pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
     crate::svm_smp::save_order(surface).or_else(|| crate::svm::save_order(surface))
+}
+
+/// Answers [`cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL`]. A guest asks for its order, or it reports
+/// that it cannot save. Its programs then go on, and [`crate::live_window::poll_pending_closes`] asks
+/// them to close. So a program can show its question about unsaved work.
+pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, process: u64) -> u64 {
+    if let Some(id) = id {
+        crate::live_window::note_snapshot_poll(id);
+    }
+    let Some(order) = order else { return 0 };
+    if reason == 0 || !order.refuse() {
+        return order.take();
+    }
+    let label = id.map_or_else(alloc::string::String::new, crate::live_window::guest_label);
+    crate::kprintln!("[close] {}", cannot_save_text(&label, process));
+    SNAPSHOT_GOES_ON
 }
 
 /// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save. A copy

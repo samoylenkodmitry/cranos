@@ -53,8 +53,10 @@ The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with 
 The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and builds the new image. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
 
 ```sh
-python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts
+python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts --venus "$VENUS"
 ```
+
+Set `VENUS` to a folder with the extracted Arch package vulkan-virtio. Without `--venus` the new programs get no graphics card.
 
 pacman requires a valid Arch signature on every downloaded package. Arch does not sign its package databases. The builder makes a new GnuPG home from the public Arch keyring and copies only its public files into the image. It does not read `/etc/pacman.d/gnupg`. The installer rejects a package after any signature failure. It then writes no image. The receipt and the App Installer show the error from pacman.
 

@@ -360,6 +360,21 @@ def _publish_staged(staged_pairs: list[tuple[Path, Path]]) -> None:
                 pass
 
 
+def builder_has_venus(builder_img: Path) -> bool:
+    """Return True when this builder can give the graphics card to the programs that it installs."""
+    try:
+        with _Ext4Reader(builder_img) as ext4:
+            return ext4.exists("venus")
+    except ValueError:
+        return False
+
+
+def loses_venus(report: BuilderMediaReport, cranos_dir: Path, *, replace_builder: bool) -> bool:
+    """Return True when a new builder without the Venus driver replaces one that has it."""
+    installed = cranos_dir / "pkgbuilder.img"
+    return replace_builder and not report.has_venus and installed.is_file() and builder_has_venus(installed)
+
+
 def preflight_builder_install(
     *,
     builder_img: Path,
@@ -442,11 +457,7 @@ def install_builder_media(
             preserved_krel = read_builder_krel(dst_builder)
         except ValueError:
             preserved_krel = "unknown"
-        try:
-            with _Ext4Reader(dst_builder) as ext4:
-                preserved_venus = ext4.exists("venus")
-        except ValueError:
-            preserved_venus = False
+        preserved_venus = builder_has_venus(dst_builder)
         staged_pairs: list[tuple[Path, Path]] = []
         try:
             if merged_cfg is not None and merged_cfg != existing_cfg:
@@ -553,6 +564,12 @@ def main(argv: list[str] | None = None) -> int:
                 replace_builder=args.replace_builder,
             )
             print(f"[media-builder] Preflight OK krel={rep.kernel_release} venus={rep.has_venus}")
+            if loses_venus(rep, args.cranos_dir, replace_builder=args.replace_builder):
+                print(
+                    "warning: the installed pkgbuilder.img has the Venus driver and the new one has none. "
+                    "New programs will get no graphics card. Build the new one with build_pkgbuilder.py --venus DIR.",
+                    file=sys.stderr,
+                )
         else:
             res = install_builder_media(
                 builder_img=args.pkgbuilder,

@@ -474,6 +474,29 @@ class MediaBuilderTests(unittest.TestCase):
         self.assertEqual((esp / "STORAGE.CPO").read_bytes(), old_st.read_bytes())
         self.assertEqual((esp / "LINUX.CFG").read_text(encoding="utf-8"), app_cfg + media_builder.BUILDER_CATALOG_ROW)
 
+    def test_a_new_builder_without_the_venus_driver_warns(self) -> None:
+        with_venus, kernel, app_initrd, storage_initrd = self._assets(name="with-venus")
+        files = {name: b"1\n" for name in media_builder.REQUIRED_MARKERS}
+        without, *_ = self._assets(name="without-venus", builder_files={"cran-krel-v1": b"6.18.65-1-lts\n", **files})
+        for installed, new, replace, warns in (
+            (with_venus, without, True, True),
+            (with_venus, without, False, False),  # The old builder stays.
+            (with_venus, with_venus, True, False),
+            (without, without, True, False),
+            (None, without, True, False),
+        ):
+            with self.subTest(installed=installed, new=new, replace=replace):
+                cranos = Path(tempfile.mkdtemp(dir=self.tmp))
+                if installed:
+                    shutil.copy2(installed, cranos / "pkgbuilder.img")
+                command = [
+                    sys.executable, HERE / "media_builder.py", "preflight", "--pkgbuilder", new,
+                    "--guest-kernel", kernel, "--app-initrd", app_initrd, "--storage-initrd", storage_initrd,
+                    "--cranos-dir", cranos, *(["--replace-builder"] if replace else []),
+                ]
+                done = subprocess.run(command, capture_output=True, text=True, check=True)
+                self.assertEqual("get no graphics card" in done.stderr, warns, done.stderr)
+
     def test_install_samarch_preflights_builder_before_writing_efi(self) -> None:
         text = (SCRIPTS / "install-samarch-uefi.sh").read_text(encoding="utf-8")
         preflight_pos = text.index("media_builder.py\" preflight")

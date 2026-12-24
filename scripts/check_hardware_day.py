@@ -320,7 +320,7 @@ class Machine(Person):
 
     def open(self, entry, temporary=False):
         """Start a program. Return its surface and its first window. The window can be None."""
-        known, began = set(self.windows()), time.monotonic()
+        mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         if temporary:
             sessions = self.sessions()
             self.d.press(tag="dock:launcher")
@@ -346,6 +346,7 @@ class Machine(Person):
                 return next(iter(fresh)) if fresh and (shown or state["presented"]) else None
 
             surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.2)
+            self.start_log = self.log_after(mark)  # From the click to the first picture.
             self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
             time.sleep(6)
             self.steps.picture(entry["label"])
@@ -552,9 +553,8 @@ def first_starts(m, args):
         label = entry if isinstance(entry, str) else entry["label"]
         with steps(f"first start of {label} after the start of the computer"):
             assert entry != label, f"there is no {label}"
-            mark = steps.log_text()[-300:]
             surface, _ = m.open(entry)
-            source = container_source(m.log_after(mark), entry["image"])
+            source = container_source(m.start_log, entry["image"])
             sources[label] = f"{source}, {steps.numbers[f'start of {label}']} s"
             m.close_container(surface)
             keeps[label] = m.kept(entry)

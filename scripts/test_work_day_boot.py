@@ -5,7 +5,8 @@ first  starts CranOS with an empty disk. It shows what a new user reads before t
 day    installs a browser, a second program in the same container and a package from the AUR. Then it
        types, copies, downloads, opens files, plays a sound, restarts and ends programs.
 full   starts from the disks of the case install and saves files until the disk is full.
-cold   starts from the disks of the case install, opens and closes one program and turns the computer off.
+cold   starts from the disks of the case install. It opens and closes one program, installs one more and
+       turns the computer off.
        After the next power on it starts each installed program once. A start must fork a stored
        container or a kept program. A cold start of Linux is a failure.
 many   starts more programs than CranOS can run at one time. The person must see the reason.
@@ -254,6 +255,7 @@ class Person:
 
         A second program of the same container comes into the window of the first one."""
         known, frames = self.sessions(), self.d.get("/vm/window").get("frames") or 0
+        at = len(self.log.read_text(errors="replace"))
         self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
         began = time.monotonic()
 
@@ -269,6 +271,7 @@ class Person:
             return state["surface_id"] if shared and state["frames"] > frames else None
 
         surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.05)
+        self.start_log = self.log.read_text(errors="replace")[at:]  # From the click to the first picture.
         self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
         time.sleep(6)
         self.steps.picture(entry["label"])
@@ -840,15 +843,23 @@ def quiet(p, seconds=100, limit=1500):
 
 
 def container_source(log, image):
-    """Read in the log of one start where its container came from. The value is None without a mark."""
+    """Read in the log of one start where its container came from. The value is None without a mark.
+
+    A start of Linux makes the start cold, also when the program came from a copy after it."""
+    if "[guest-boot-ms] role=app" in log or re.search(r"\[guest-smp\] .* launching .* guest", log):
+        return "cold"
     forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", log)
-    kinds = {"base": "stored container", "app": "kept program"}
-    return next((kinds[kind] for kind, name in forks if name == image),
-                "cold" if "[guest-boot-ms] role=app" in log else None)
+    # One stored container can serve each image. The memory of a program belongs to its own image.
+    return next(("stored container" if kind == "base" else "kept program" for kind, name in forks
+                 if kind == "base" or name == image), None)
+
+
+def stored(p):
+    return [s["name"] for s in p.d.get("/vm/snapshots")["snapshots"]]
 
 
 def before_power_off(p):
-    """Open and close one of the installed programs. Nobody opens the others."""
+    """Open and close one of the installed programs. Install one more. Nobody opens the others."""
     steps, d = p.steps, p.d
     rows = [row for row in p.kept["rows"] if row]
     with steps("open and close one program"):
@@ -856,6 +867,14 @@ def before_power_off(p):
         p.start(rows[-1])
         p.end_all()
         quiet(p)
+    with steps("install a program after the stored container was made"):
+        if not p.args.late:
+            raise NotRun("no --late package")
+        copies = [name for name in stored(p) if name.startswith("base:")]
+        steps.note(f"stored containers before the install: {copies}")
+        p.kept["rows"].append(p.install(p.args.late))
+        if not copies:
+            steps.fault("no stored container is there, so the next power on does not show whether an install spoils it")
     with steps("turn the computer off"):
         d.press(tag="bar:system")
         d.press(tag="menu:shutdown")
@@ -866,24 +885,23 @@ def before_power_off(p):
 
 def after_power_on(p):
     """Start each installed program once. The log names the source of its container."""
-    steps, d = p.steps, p.d
+    steps, starts = p.steps, {}
     # A person starts no service. CranOS must read its stored containers by itself.
     with steps("turn the computer on"):
         quiet(p)
-        stored = [s["name"] for s in d.get("/vm/snapshots")["snapshots"]]
-        steps.note(f"stored: {stored}")
+        steps.note(f"stored: {stored(p)}")
     for entry in [row for row in p.kept["rows"] if row]:
         with steps(f"first start of {entry['label']} after the power on", needs=["turn the computer on"]):
             steps.ready()
-            at = len(p.log.read_text(errors="replace"))
+            quiet(p, 15)  # CranOS writes the memory of the program before this one.
             p.start(entry)
-            text = p.log.read_text(errors="replace")[at:]
-            source = container_source(text, entry["image"])
-            seconds = steps.numbers[f"start of {entry['label']}"]
-            steps.note(f"{entry['label']}: {source}, {seconds} s to the first window")
+            source, seconds = container_source(p.start_log, entry["image"]), steps.numbers[f"start of {entry['label']}"]
+            starts[entry["label"]] = f"{source}, {seconds} s"
+            steps.note(f"{entry['label']}: {source}, {seconds} s from the click to the first window")
             p.end_all()
             assert source, "the log does not name the source of the container"
             assert source != "cold", f"Linux started for this click, {seconds} s to the first window"
+    steps.numbers["first starts after the power on"] = starts
 
 
 def many_programs(p):
@@ -1216,6 +1234,8 @@ def main():
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")
     parser.add_argument("--asks", default="vlc", help="program with a question at its first start, an empty text skips it")
+    parser.add_argument("--late", default="galculator",
+                        help="program for an install after the first stored container, an empty text skips it")
     parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
     parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
     parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")

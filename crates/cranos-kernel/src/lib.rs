@@ -8,6 +8,7 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod blk_channel;
 mod block;
 mod boot_slots;
 mod boot_trace;

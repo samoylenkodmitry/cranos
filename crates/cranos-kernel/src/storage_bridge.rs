@@ -10,9 +10,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
@@ -20,7 +19,8 @@ use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
 };
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
+    CLAIMED_WRITE, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
+    StorageLeaseTable,
 };
 use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
@@ -29,6 +29,7 @@ use cranos_runtime::vfs_bridge::{
     unpack_readdir_page,
 };
 
+use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
 use crate::file_claim::Opening;
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
@@ -65,199 +66,134 @@ static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SERVICE_POOLED_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 
-const PART_OP_READ: u8 = 0;
-const PART_OP_WRITE_NOFLUSH: u8 = 1;
-const PART_OP_FLUSH: u8 = 2;
+/// One partition of the storage guest. It has its own view of the disk, so a lost write of this
+/// partition gives an error to its next flush, also when another partition sent a flush before.
+struct Part {
+    channel: ApBlkChannel,
+    disk: SpinMutex<Option<OpenDisk>>,
+}
 
-/// Partition VirtIO-blk AP-to-BSP mailbox strictly bounds-checked by [`StorageLeaseTable`].
+/// The requests of the storage guest to its partitions. [`StorageLeaseTable`] checks the bounds.
 pub struct StoragePartBlkChannel {
-    mailbox: ApBlkMailbox,
     generation: AtomicU64,
-    slot: AtomicUsize,
-    offset: AtomicU64,
-    ptr: AtomicPtr<u8>,
-    len: AtomicUsize,
-    op: AtomicU8,
-    disks: SpinMutex<Vec<OpenDisk>>,
-    job: SpinMutex<Option<Job>>,
+    parts: [Part; MAX_STORAGE_PARTITIONS],
 }
 
 impl StoragePartBlkChannel {
     pub const fn new() -> Self {
         Self {
-            mailbox: ApBlkMailbox::new(),
             generation: AtomicU64::new(0),
-            slot: AtomicUsize::new(0),
-            offset: AtomicU64::new(0),
-            ptr: AtomicPtr::new(core::ptr::null_mut()),
-            len: AtomicUsize::new(0),
-            op: AtomicU8::new(PART_OP_READ),
-            disks: SpinMutex::new(Vec::new()),
-            job: SpinMutex::new(None),
+            parts: [const {
+                Part {
+                    channel: ApBlkChannel::new(),
+                    disk: SpinMutex::new(None),
+                }
+            }; MAX_STORAGE_PARTITIONS],
         }
     }
 
-    pub fn reset(&self) {
-        *self.job.lock() = None;
-        self.mailbox.reset();
-    }
-
     pub fn abort(&self) {
-        self.mailbox.abort();
-        *self.job.lock() = None;
+        for part in &self.parts {
+            part.channel.abort();
+        }
     }
 
     #[inline]
     pub fn has_pending(&self) -> bool {
-        self.mailbox.has_pending()
+        self.parts.iter().any(|part| part.channel.has_pending())
     }
 
-    /// Invoked from a `storage-service` AP vCPU to read or write sectors inside leased `slot`.
-    pub fn transfer_blocking(
-        &self,
-        generation: u64,
-        slot: usize,
-        part_offset: u64,
-        ptr: *mut u8,
-        len: usize,
-        is_write: bool,
-    ) -> bool {
-        if self.mailbox.is_aborted() || ptr.is_null() || len == 0 {
-            return false;
-        }
-        self.generation.store(generation, Ordering::Relaxed);
-        self.slot.store(slot, Ordering::Relaxed);
-        self.offset.store(part_offset, Ordering::Relaxed);
-        self.ptr.store(ptr, Ordering::Relaxed);
-        self.len.store(len, Ordering::Relaxed);
-        self.op.store(
-            if is_write { PART_OP_WRITE_NOFLUSH } else { PART_OP_READ },
-            Ordering::Relaxed,
-        );
-        if !self.mailbox.submit() {
-            return false;
-        }
-        crate::smp::wake_bsp();
-        loop {
-            if let Some(ok) = self.mailbox.poll_result() {
-                return ok;
-            }
-            core::hint::spin_loop();
-        }
+    #[inline]
+    pub(crate) fn has_reply(&self) -> bool {
+        self.parts.iter().any(|part| part.channel.has_reply())
     }
 
-    /// Invoked from a `storage-service` AP vCPU on `VIRTIO_BLK_T_FLUSH` to issue hardware NVM Flush.
-    pub fn flush_blocking(&self, generation: u64, slot: usize) -> bool {
-        if self.mailbox.is_aborted() {
-            return false;
-        }
-        self.generation.store(generation, Ordering::Relaxed);
-        self.slot.store(slot, Ordering::Relaxed);
-        self.offset.store(0, Ordering::Relaxed);
-        self.ptr.store(core::ptr::null_mut(), Ordering::Relaxed);
-        self.len.store(0, Ordering::Relaxed);
-        self.op.store(PART_OP_FLUSH, Ordering::Relaxed);
-        if !self.mailbox.submit() {
-            return false;
-        }
-        crate::smp::wake_bsp();
-        loop {
-            if let Some(ok) = self.mailbox.poll_result() {
-                return ok;
-            }
-            core::hint::spin_loop();
-        }
+    pub(crate) fn part(&self, slot: usize) -> Option<&ApBlkChannel> {
+        self.parts.get(slot).map(|part| &part.channel)
     }
 
     /// The new guest reads each disk from the start. It has no view of an earlier time.
-    fn open(&self, slots: &[LeasedPartitionSlot]) {
-        self.reset();
-        let mut disks: Vec<OpenDisk> = Vec::new();
-        for slot in slots {
-            if disks.iter().all(|disk| disk.index != slot.desc.disk_idx) {
+    fn open(&self, generation: u64, slots: &[LeasedPartitionSlot]) {
+        self.generation.store(generation, Ordering::Release);
+        for (index, part) in self.parts.iter().enumerate() {
+            part.channel.reset();
+            *part.disk.lock() = slots
+                .iter()
+                .find(|slot| slot.slot == index)
                 // Another drive than NVMe has no entry.
-                disks.extend(OpenDisk::new(slot.desc.disk_idx));
-            }
+                .and_then(|slot| OpenDisk::new(slot.desc.disk_idx).ok());
         }
-        *self.disks.lock() = disks;
     }
 
-    /// Advances the request of the storage guest with strict partition bounds. Returns `true` at
-    /// its end. The guest waits meanwhile. The desktop core continues with its other work.
+    /// Advances the requests and wakes the storage guest for each reply.
     pub fn service_once(&self) -> bool {
-        if !self.mailbox.has_pending() {
-            return false;
+        let ended = self.step();
+        if ended {
+            wake_service_vcpu0();
         }
-        let mut job = self.job.lock();
-        let mut disks = self.disks.lock();
-        if job.is_none() {
-            match self.start(&disks) {
-                Ok(started) => *job = Some(started),
-                Err(ok) => {
-                    let _ = self.mailbox.complete(ok);
-                    return true;
-                }
-            }
-        }
-        let Some((disk, result)) = job.as_mut().and_then(Job::poll) else {
-            return false;
-        };
-        *job = None;
-        if let Some(opened) = disks.iter_mut().find(|opened| opened.index == disk.index) {
-            *opened = disk;
-        }
-        let ok = result.is_ok();
-        if let Ok(data) = result
-            && self.op.load(Ordering::Relaxed) == PART_OP_READ
-        {
-            let ptr = self.ptr.load(Ordering::Relaxed);
-            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
-        }
-        let _ = self.mailbox.complete(ok);
-        true
+        ended
     }
 
-    /// Returns the result of a request that needs no job.
-    fn start(&self, disks: &[OpenDisk]) -> Result<Job, bool> {
-        let generation = self.generation.load(Ordering::Relaxed);
-        let slot = self.slot.load(Ordering::Relaxed);
-        let op = self.op.load(Ordering::Relaxed);
-        let ptr = self.ptr.load(Ordering::Relaxed);
-        let (offset, len) = if op == PART_OP_FLUSH {
-            (0, 512)
-        } else if ptr.is_null() {
-            return Err(false);
-        } else {
-            (self.offset.load(Ordering::Relaxed), self.len.load(Ordering::Relaxed))
-        };
-        let (index, offset) = LEASES
-            .lock()
-            .bounds_check_io(generation, slot, offset, len, op != PART_OP_READ)
-            .map_err(|error| {
-                if error == CLAIMED_WRITE {
-                    crate::kprintln!("[storage] fault: {error}. Partition {slot} is read-only now.");
+    /// Advances the requests of the storage guest with strict partition bounds. Returns `true`
+    /// when a request ended. The desktop core continues with its other work between two calls.
+    pub(crate) fn step(&self) -> bool {
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut ended = false;
+        for (slot, part) in self.parts.iter().enumerate() {
+            ended |= part.channel.step(|request, job| {
+                let mut disk = part.disk.lock();
+                if let Some(request) = request {
+                    match start(generation, slot, request, *disk) {
+                        Ok(started) => *job = Some(started),
+                        Err(reply) => return Some(reply),
+                    }
                 }
-                false
-            })?;
-        let Some(&disk) = disks.iter().find(|disk| disk.index == index) else {
-            // Only NVMe disks accept writes.
-            return Err(match op {
-                PART_OP_READ => {
-                    let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                    crate::block::read_bytes(index, offset, dst).is_ok()
-                }
-                op => op == PART_OP_FLUSH,
+                let Some(job) = job else {
+                    return Some(Err(()));
+                };
+                let (opened, result) = job.poll()?;
+                *disk = Some(opened);
+                Some(result.map(Bytes::from).map_err(|_| ()))
             });
-        };
-        Ok(match op {
-            PART_OP_READ => Job::read(disk, vec![(offset, len)]),
-            PART_OP_FLUSH => Job::flush(disk),
-            _ => {
-                let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-                Job::write(disk, vec![(offset, len)], src)
-            }
-        })
+        }
+        ended
     }
+}
+
+/// Returns the reply to a request that needs no job.
+fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Job, Reply> {
+    let (offset, len) = match &request {
+        Request::Read(offset, len) => (*offset, *len),
+        Request::Write(offset, data) => (*offset, data.len()),
+        Request::Flush => (0, 512),
+    };
+    let changes = !matches!(request, Request::Read(..));
+    let (index, offset) = LEASES
+        .lock()
+        .bounds_check_io(generation, slot, offset, len, changes)
+        .map_err(|error| {
+            if error == CLAIMED_WRITE {
+                crate::kprintln!("[storage] fault: {error}. Partition {slot} is read-only now.");
+            }
+            Err(())
+        })?;
+    let Some(disk) = disk else {
+        // Only NVMe disks accept writes.
+        return Err(match request {
+            Request::Read(..) => {
+                let mut data = vec![0; len];
+                let result = crate::block::read_bytes(index, offset, &mut data);
+                result.map(|_| data.into()).map_err(|_| ())
+            }
+            Request::Write(..) => Err(()),
+            Request::Flush => Ok(Bytes::default()),
+        });
+    };
+    Ok(match request {
+        Request::Read(..) => Job::read(disk, vec![(offset, len)]),
+        Request::Write(_, data) => Job::write(disk, vec![(offset, len)], data),
+        Request::Flush => Job::flush(disk),
+    })
 }
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();
@@ -423,7 +359,7 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     SERVICE_STOPPING.store(false, Ordering::Release);
     EJECT_RECEIVED.store(false, Ordering::Release);
     let (generation, slots) = LEASES.lock().claim_partitions_for_service();
-    STORAGE_PART_BLK_CHANNEL.open(&slots);
+    STORAGE_PART_BLK_CHANNEL.open(generation, &slots);
     RPC.start(generation);
     ACTIVE_GEN.store(generation, Ordering::Release);
     (generation, slots)
@@ -1501,9 +1437,17 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"partitions\":[{}]}}",
+        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"partitions\":[{}]}}",
         snap.state,
         snap.generation,
+        // The side that a request of the storage guest waits for.
+        if STORAGE_PART_BLK_CHANNEL.has_pending() {
+            "disk"
+        } else if STORAGE_PART_BLK_CHANNEL.has_reply() {
+            "guest"
+        } else {
+            "none"
+        },
         guests_stay_in_folder(),
         parts_json
     )

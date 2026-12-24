@@ -488,15 +488,21 @@ pub fn step() -> bool {
     save::step()
 }
 
-/// Frees up to `need` bytes for a guest that starts now. `own` belongs to the starting program and stays.
-pub async fn make_room(own: &str, need: usize) {
+/// Frees up to `want` bytes for a guest that starts now. `own` belongs to the starting program and stays.
+/// The guest does not start with less than `need` bytes, because it would stop in the middle of its work.
+pub async fn make_room(own: &str, want: usize, need: usize) -> Result<(), String> {
     let _own = get_snapshot(own);
     let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
-    while mem::free_guest_ram_bytes() < need
+    while mem::free_guest_ram_bytes() < want
         && take_memory(limit.saturating_sub(crate::cpu::now_nanos()))
     {
         cranos_runtime::checkpoint().await;
     }
+    let free = mem::free_guest_ram_bytes();
+    if free < need {
+        return Err(cranos_runtime::user_message::not_enough_memory(need as u64, free as u64));
+    }
+    Ok(())
 }
 
 /// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.

@@ -1,6 +1,7 @@
 use cranos_runtime::user_message::{
     InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
-    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, windows_vm_failure,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, not_enough_memory,
+    windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -421,6 +422,15 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
     for path in ["/esp0/NEW.CFG", "", &long] {
         assert_clean_toast(&file_not_saved(path, "the NVMe disk is busy"));
     }
+}
+
+#[test]
+fn a_program_without_memory_does_not_start_and_names_both_sizes() {
+    let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
+    let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
+    assert_clean_toast(&near);
+    assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");
 }
 
 #[test]

@@ -65,6 +65,7 @@ use cranos_runtime::win_platform::{
     ovmf_varstore_len,
 };
 
+use crate::ended_programs::MemoryQuestion;
 use crate::npt::NptTable;
 use crate::svm::{
     ControlPagesLease, EFER_LMA, EFER_SVME, GuestRegs, INTERCEPT_XSETBV, MSR_EFER,
@@ -88,6 +89,9 @@ pub mod stored;
 const MAX_OVMF_BYTES: usize = 8 << 20;
 const LAPIC_BASE: u64 = 0xFEE0_0000;
 const LAPIC_END: u64 = LAPIC_BASE + 0x1000;
+/// A device writes the data of one request into this much new memory at most: 32 pages of 4 KiB, and each
+/// of them can lie in its own piece of 2 MiB.
+const ROOM_FOR_DEVICES: usize = 32 * PAGE_2M as usize;
 const BOCHS_FB_FRAMES: usize = (BOCHS_FB_SIZE / PAGE_2M) as usize;
 const MAX_DEBUG_LOG_BYTES: usize = 32 * 1024;
 const VMEXIT_SHUTDOWN: u64 = 0x7F;
@@ -364,6 +368,8 @@ struct UefiStatus {
     copy_refused: String,
     /// Why CranOS could not store this guest.
     store_error: String,
+    /// The guest stands still until another program gives memory back.
+    waits_for_memory: bool,
     /// The time from the call to the first instruction of the guest.
     start_us: u64,
     /// Pieces of 2 MiB that this container copied before its first write to them.
@@ -462,6 +468,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     started_from: "",
     copy_refused: String::new(),
     store_error: String::new(),
+    waits_for_memory: false,
     start_us: 0,
     memory_copies: 0,
     shutdown_reason: String::new(),
@@ -593,6 +600,7 @@ pub fn status_json() -> String {
         obj.insert(String::from("started_from"), serde_json::json!(st.started_from));
         obj.insert(String::from("copy_refused"), serde_json::json!(st.copy_refused));
         obj.insert(String::from("store_error"), serde_json::json!(st.store_error));
+        obj.insert(String::from("waits_for_memory"), serde_json::json!(st.waits_for_memory));
         obj.insert(String::from("start_us"), serde_json::json!(st.start_us));
         obj.insert(String::from("memory_copies"), serde_json::json!(st.memory_copies));
         obj.insert(
@@ -2322,6 +2330,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
+    // The guest can use all its memory later. Then it would stand still in the middle of its work.
+    let rest = fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
+    crate::vm_snapshot_host::make_room("", ram_bytes + rest, ram_bytes + rest).await?;
     let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, agent_mode) {
         Ok(copy) => (copy, String::new()),
         Err(why) => {
@@ -2374,7 +2385,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             .unwrap_or("UEFI / Windows 11"),
     );
     let mut window_sess = if open_window {
-        live_window::Lease::fixed_mode_group(session_id, win_title).ok()
+        live_window::Lease::fixed_mode_group(session_id, win_title.clone()).ok()
     } else {
         None
     };
@@ -2409,6 +2420,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let mut last_rip = 0xFFF0u64;
     let mut slice_start_ns = start_ns;
     let mut cow_budget_configured = false;
+    let mut memory_question = None;
     let mut warm_resets = WarmResetBudget::new(DEFAULT_MAX_WARM_RESETS);
 
     fn push_trace(log: &mut Vec<String>, line: String) {
@@ -3421,6 +3433,28 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         let next_rip = unsafe { rd_u64(vmcb, VMCB_NEXT_RIP) };
         last_exit_code = exit_code;
         last_rip = rip;
+
+        // The guest or one of its devices can need new memory now. Without memory the guest stands still
+        // before this step, so it loses nothing. The step runs again when another program gave memory back.
+        if matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO)
+            && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES
+            && npt.can_grow()
+        {
+            if memory_question.is_none() {
+                kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
+                memory_question = Some(MemoryQuestion::new(net_binding, &win_title));
+                UEFI_STATUS.lock().waits_for_memory = true;
+            }
+            hlt_ctrl.on_yield();
+            cranos_runtime::checkpoint().await;
+            slice_start_ns = cpu::now_nanos();
+            slice_exits = 0;
+            continue;
+        }
+        if memory_question.take().is_some() {
+            kprintln!("[uefi] the guest has memory and goes on");
+            UEFI_STATUS.lock().waits_for_memory = false;
+        }
 
         match exit_code {
             VMEXIT_INTR | VMEXIT_NMI => {

@@ -9,6 +9,9 @@
 //!    From here on every change removes the number.
 //! 3. The next start sends [`STEP_ASK`] before it touches the folder.
 //!
+//! Another system on this computer can use the volume between two starts of CranOS. The service then
+//! compares the files with the state at the close. A program waits for this with a [`Question`].
+//!
 //! The service handles all requests of the desktop and of the programs in one order. So this order
 //! alone decides whether a change came before or after the copy.
 
@@ -17,7 +20,7 @@ use alloc::vec::Vec;
 
 use crate::storage_rpc::RpcTicket;
 use crate::surface::Binding;
-use crate::vfs_bridge::{STATUS_ENOENT, STATUS_ESTALE, STATUS_OK};
+use crate::vfs_bridge::{STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_OK};
 
 pub const STEP_ASK: u32 = 0;
 pub const STEP_WATCH: u32 = 1;
@@ -26,6 +29,12 @@ pub const STEP_FORGET: u32 = 3;
 
 /// A close does not wait longer for the storage service. The program ends without a number then.
 pub const WATCH_NS: u64 = 1_000_000_000;
+
+/// The person hears of a longer check of the files.
+pub const CHECK_NS: u64 = 1_000_000_000;
+
+/// The pause before the same question.
+pub const ASK_AGAIN_NS: u64 = 5_000_000;
 
 /// A folder on a volume of the storage service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,7 +243,7 @@ pub enum Start {
     New,
     /// Somebody changed the folder after the copy.
     Changed,
-    /// The same, or the computer restarted. The volume cannot tell which one.
+    /// The service cannot tell whether a file changed.
     Stale,
     /// The storage service did not answer or it is too old.
     Unknown,
@@ -258,10 +267,35 @@ impl Start {
         match self {
             Self::Continue(_) | Self::New => None,
             Self::Changed => Some(alloc::format!("{label} started fresh, because its files changed.")),
-            Self::Stale => {
-                Some(alloc::format!("{label} started fresh, because its files changed or the computer restarted."))
-            }
+            Self::Stale => Some(alloc::format!("{label} started fresh, because its files may have changed.")),
             Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
         }
+    }
+}
+
+/// The wait for an answer to [`STEP_ASK`]. It has no end, because a fresh start would lose the text of the
+/// person.
+pub struct Question {
+    began_ns: u64,
+    told: bool,
+}
+
+impl Question {
+    pub fn new(now_ns: u64) -> Self {
+        Self { began_ns: now_ns, told: false }
+    }
+
+    /// The service still checks the files. The desktop asks again after [`ASK_AGAIN_NS`].
+    pub fn goes_on(status: i16) -> bool {
+        status == STATUS_EAGAIN
+    }
+
+    /// Tells the person once why the program does not open yet.
+    pub fn notice(&mut self, label: &str, now_ns: u64) -> Option<String> {
+        if self.told || now_ns.saturating_sub(self.began_ns) < CHECK_NS {
+            return None;
+        }
+        self.told = true;
+        Some(alloc::format!("CranOS checks the files of {label}. It opens after that."))
     }
 }

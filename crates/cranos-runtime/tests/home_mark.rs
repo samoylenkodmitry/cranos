@@ -1,7 +1,7 @@
 use cranos_runtime::home_mark::*;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vfs_bridge::{STATUS_EIO, STATUS_ENOENT, STATUS_ENOSYS, STATUS_ESTALE, STATUS_OK};
+use cranos_runtime::vfs_bridge::{STATUS_EAGAIN, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSYS, STATUS_ESTALE, STATUS_OK};
 use cranos_runtime::vm_snapshot::{SnapshotImage, SnapshotManifest, app_slot};
 
 const EDITOR: Binding = Binding { instance: 7, surface: 70 };
@@ -153,9 +153,23 @@ fn a_lost_session_gets_a_notice() {
     let changed = Start::Changed.notice("Text Editor").unwrap();
     assert_eq!(changed, "Text Editor started fresh, because its files changed.");
     let stale = Start::Stale.notice("Text Editor").unwrap();
-    assert_eq!(stale, "Text Editor started fresh, because its files changed or the computer restarted.");
+    assert_eq!(stale, "Text Editor started fresh, because its files may have changed.");
     assert!(Start::Unknown.notice("Text Editor").unwrap().starts_with("Text Editor started fresh."));
     assert!(Start::New.notice("Text Editor").is_none() && Start::Continue(1).notice("Text Editor").is_none());
+}
+
+/// Another system used the volume. A check of many files takes a while.
+#[test]
+fn a_program_waits_for_the_check_of_its_files() {
+    assert!(Question::goes_on(STATUS_EAGAIN));
+    for status in [STATUS_OK, STATUS_ENOENT, STATUS_ESTALE, STATUS_EIO, STATUS_ENOSYS] {
+        assert!(!Question::goes_on(status));
+    }
+    let mut question = Question::new(50);
+    assert_eq!(question.notice("Mail", 49 + CHECK_NS), None);
+    let notice = question.notice("Mail", 50 + CHECK_NS).unwrap();
+    assert_eq!(notice, "CranOS checks the files of Mail. It opens after that.");
+    assert_eq!(question.notice("Mail", u64::MAX), None);
 }
 
 #[test]

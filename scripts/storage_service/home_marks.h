@@ -9,6 +9,9 @@
  * write its last files, everybody else removes the watch. Then the program stands still and the
  * watch becomes a kept mark. From there on every change removes it.
  *
+ * Another system can mount the volume between two starts of CranOS. No service watched the home then, so
+ * the mark is open until the sum over the home proves it. See home_sum.h.
+ *
  * This file has no system calls, so its test runs everywhere.
  */
 #ifndef CRANOS_HOME_MARKS_H
@@ -41,8 +44,16 @@ struct mount_stamp {
     uint32_t mounts;
 };
 
+/* The states of a mark. Watched: the program still ends. Kept: nobody changed the home. Open: only the sum
+ * can tell it. */
+enum { MARK_WATCHED = 0, MARK_KEPT = 1, MARK_OPEN = 2 };
+
 struct mark {
     uint64_t number;
+    /* The sum over the home at the close. 0: nobody made it yet. */
+    uint64_t sum;
+    /* An entry of the home cannot be read, so it has no sum. */
+    int no_sum;
     int part;
     int kept;
     /* The guest of the program. 0 is the desktop, which never owns a watch. */
@@ -56,6 +67,9 @@ struct mark {
 struct marks {
     int count;
     struct mark list[MAX_MARKS];
+    /* The last numbers whose home changed. A number that is on no list says nothing about a change. */
+    uint64_t changed[MAX_MARKS];
+    unsigned changed_count;
 };
 
 /* True when `path` is `folder` or something in it. */
@@ -72,6 +86,17 @@ static inline unsigned remove_mark(struct marks *m, int i) {
     return part;
 }
 
+static inline unsigned remove_changed(struct marks *m, int i) {
+    m->changed[m->changed_count++ % MAX_MARKS] = m->list[i].number;
+    return remove_mark(m, i);
+}
+
+static inline int has_changed(const struct marks *m, uint64_t number) {
+    for (int i = 0; i < MAX_MARKS; i++)
+        if (number != 0 && m->changed[i] == number) return 1;
+    return 0;
+}
+
 /* `path` changes. A folder that gets another name takes the homes in it along. The result has a bit
  * for each volume with a lost mark. */
 static inline unsigned drop_changed(struct marks *m, const char *path, int renamed, uint16_t origin) {
@@ -80,7 +105,7 @@ static inline unsigned drop_changed(struct marks *m, const char *path, int renam
         const struct mark *mark = &m->list[i];
         if (!is_within(path, mark->folder) && !(renamed && is_within(mark->folder, path))) continue;
         if (!mark->kept && origin != 0 && mark->owner == origin) continue;
-        parts |= remove_mark(m, i);
+        parts |= remove_changed(m, i);
     }
     return parts;
 }
@@ -103,7 +128,7 @@ static inline unsigned drop_on_way(struct marks *m, int part, const struct way *
         if (!is_on_way(changed, mark->way.number[0]) && !(renamed && is_on_way(&mark->way, changed->number[0])))
             continue;
         if (!mark->kept && origin != 0 && mark->owner == origin) continue;
-        parts |= remove_mark(m, i);
+        parts |= remove_changed(m, i);
     }
     return parts;
 }
@@ -141,8 +166,39 @@ static inline int watch_folder(struct marks *m, int part, const char *folder, ui
     return (int)parts;
 }
 
-/* Writes the kept marks of one volume as text. `root` is the path of the volume. Too many marks lose
- * the oldest one. Returns the length, or 0 without a mark. */
+/* The mark whose sum comes next: the wanted one, then an open one, then a kept one without a sum. */
+static inline struct mark *next_for_sum(struct marks *m, uint64_t wanted) {
+    struct mark *best = NULL;
+    for (int i = 0; i < m->count; i++) {
+        struct mark *mark = &m->list[i];
+        if (mark->no_sum || !(mark->kept == MARK_OPEN || (mark->kept == MARK_KEPT && mark->sum == 0))) continue;
+        if (mark->number == wanted) return mark;
+        if (!best || (best->kept == MARK_KEPT && mark->kept == MARK_OPEN)) best = mark;
+    }
+    return best;
+}
+
+/* The sum over the home of this mark is ready, or `error` tells that an entry cannot be read. Returns the
+ * bits of `drop_changed` when the mark goes. */
+static inline unsigned take_sum(struct marks *m, struct mark *mark, uint64_t sum, int error) {
+    int i = (int)(mark - m->list);
+    if (mark->kept == MARK_KEPT) {
+        mark->no_sum = error || sum == 0;
+        mark->sum = error ? 0 : sum;
+        return 0;
+    }
+    if (error) return remove_mark(m, i);
+    if (mark->sum != sum) return remove_changed(m, i);
+    mark->kept = MARK_KEPT;
+    return 0;
+}
+
+/* Writes the marks of one volume as text. `root` is the path of the volume. Too many marks lose the oldest
+ * one. Returns the length, or 0 without a mark.
+ *
+ * The first part has the marks that count without a sum while nobody else mounts the volume. A service from
+ * before the sums reads only this part. After the line `sums` come the numbers with their sums. An open
+ * mark has its folder there. */
 static inline size_t marks_to_text(struct marks *m, int part, const char *root, const struct mount_stamp *stamp,
                                    char text[MARKS_TEXT]) {
     for (;;) {
@@ -153,8 +209,18 @@ static inline size_t marks_to_text(struct marks *m, int part, const char *root, 
             const struct mark *mark = &m->list[i];
             if (mark->part != part || !mark->kept) continue;
             if (first < 0) first = i;
-            len += (size_t)snprintf(text + len, MARKS_TEXT - len, "%016" PRIx64 " %s\n", mark->number,
-                                    mark->folder + strlen(root));
+            if (mark->kept == MARK_KEPT)
+                len += (size_t)snprintf(text + len, MARKS_TEXT - len, "%016" PRIx64 " %s\n", mark->number,
+                                        mark->folder + strlen(root));
+        }
+        if (len < MARKS_TEXT) len += (size_t)snprintf(text + len, MARKS_TEXT - len, "sums\n");
+        for (int i = 0; i < m->count && len < MARKS_TEXT; i++) {
+            const struct mark *mark = &m->list[i];
+            if (mark->part != part || !mark->kept || mark->sum == 0) continue;
+            int open = mark->kept == MARK_OPEN;
+            len += (size_t)snprintf(text + len, MARKS_TEXT - len, "%016" PRIx64 " %016" PRIx64 "%s%s\n",
+                                    mark->number, mark->sum, open ? " " : "",
+                                    open ? mark->folder + strlen(root) : "");
         }
         if (first < 0) return 0;
         if (len < MARKS_TEXT) return len;
@@ -162,28 +228,53 @@ static inline size_t marks_to_text(struct marks *m, int part, const char *root, 
     }
 }
 
-/* Reads the marks of a volume. `before` is its stamp from before this mount. Another stamp in the
- * text means that somebody else mounted the volume for writing, so no mark counts. */
+/* Reads 16 digits. */
+static inline int read_number(const char *text, uint64_t *number) {
+    return strspn(text, "0123456789abcdef") == 16 && sscanf(text, "%16" SCNx64, number) == 1;
+}
+
+/* Reads the marks of a volume. `before` is its stamp from before this mount, or NULL when the volume has
+ * none. Another stamp in the text means that somebody else mounted the volume for writing. A mark with a sum
+ * is open then, and a mark without one is gone. `clean`: the last system wrote everything before it left.
+ * Another system that lost its power can leave new data with an old change time, so then no mark counts. */
 static inline void marks_from_text(struct marks *m, int part, const char *root, const struct mount_stamp *before,
-                                   char *text) {
+                                   int clean, char *text) {
     struct mount_stamp was;
-    int len = 0;
+    int len = 0, in_sums = 0, old = m->count;
     if (sscanf(text, "1 %" SCNu64 " %" SCNu32 " %" SCNu32 "%n", &was.mounted, &was.checked, &was.mounts, &len) != 3
-        || text[len] != '\n' || was.mounted != before->mounted || was.checked != before->checked
-        || was.mounts != before->mounts)
+        || text[len] != '\n')
         return;
+    int same = before && was.mounted == before->mounted && was.checked == before->checked
+        && was.mounts == before->mounts;
+    if (!same && !clean) return;
     char *line = text + len + 1;
-    for (char *end; m->count < MAX_MARKS && (end = strchr(line, '\n')) != NULL; line = end + 1) {
+    for (char *end; (end = strchr(line, '\n')) != NULL; line = end + 1) {
         *end = '\0';
-        uint64_t number = 0;
-        len = 0;
-        if (sscanf(line, "%16" SCNx64 "%n", &number, &len) != 1 || len != 16 || number == 0 || line[16] != ' ')
-            return;
+        if (!in_sums && strcmp(line, "sums") == 0) {
+            in_sums = 1;
+            continue;
+        }
+        uint64_t number = 0, sum = 0;
+        if (!read_number(line, &number) || number == 0 || line[16] != ' ') break;
+        const char *folder = line + 17;
+        if (in_sums) {
+            if (!read_number(folder, &sum) || sum == 0 || (folder[16] != ' ' && folder[16] != '\0')) break;
+            if (folder[16] == '\0') {
+                struct mark *mark = find_mark(m, number);
+                if (mark && mark->part == part) mark->sum = sum;
+                continue;
+            }
+            folder += 17;
+        }
+        if (m->count == MAX_MARKS || find_mark(m, number)) continue;
         struct mark *mark = &m->list[m->count];
-        *mark = (struct mark){.number = number, .part = part, .kept = 1};
-        int size = snprintf(mark->folder, MARK_PATH, "%s%s", root, line + 17);
+        *mark = (struct mark){.number = number, .sum = sum, .part = part,
+                              .kept = same && !in_sums ? MARK_KEPT : MARK_OPEN};
+        int size = snprintf(mark->folder, MARK_PATH, "%s%s", root, folder);
         if (size < MARK_PATH) m->count++;
     }
+    for (int i = m->count - 1; i >= old; i--)
+        if (m->list[i].kept == MARK_OPEN && m->list[i].sum == 0) (void)remove_mark(m, i);
 }
 
 #endif

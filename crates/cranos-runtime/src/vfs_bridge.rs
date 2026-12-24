@@ -71,6 +71,7 @@ pub const STATUS_OK: i16 = 0;
 pub const STATUS_EPERM: i16 = -1;
 pub const STATUS_ENOENT: i16 = -2;
 pub const STATUS_EIO: i16 = -5;
+pub const STATUS_EAGAIN: i16 = -11;
 pub const STATUS_EACCES: i16 = -13;
 pub const STATUS_EBUSY: i16 = -16;
 pub const STATUS_EEXIST: i16 = -17;

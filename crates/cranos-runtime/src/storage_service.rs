@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
 use crate::sticks::is_stick;
+use crate::windows_disk::WindowsDisk;
 
 /// Maximum simultaneous physical partitions exposed to `storage-service` (`0xD000_8000..0xD000_F000`).
 pub const MAX_STORAGE_PARTITIONS: usize = 8;
@@ -379,6 +380,8 @@ pub struct StorageLeaseTable {
     protectors: Vec<u64>,
     /// No partition may change now. See [`crate::sleeping_linux`].
     pub linux_is_asleep: bool,
+    /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
+    pub windows: Vec<(String, WindowsDisk)>,
 }
 
 impl StorageLeaseTable {
@@ -391,7 +394,17 @@ impl StorageLeaseTable {
             last_generation: 0,
             protectors: Vec::new(),
             linux_is_asleep: false,
+            windows: Vec::new(),
         }
+    }
+
+    /// Reason why Windows closes this volume for changes. A stick has own rules, see [`crate::sticks`].
+    pub fn closed_by_windows(&self, vol: &str) -> Option<&'static str> {
+        if is_stick(vol) {
+            return None;
+        }
+        let desc = &self.entries.iter().find(|entry| entry.desc.vol_name == vol)?.desc;
+        self.windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, name == vol))
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -633,7 +646,9 @@ impl StorageLeaseTable {
         self.last_generation = self.last_generation.wrapping_add(1).max(1);
         let generation = self.last_generation;
         let mut slots = Vec::new();
-        for entry in &mut self.entries {
+        let by_windows: Vec<bool> =
+            self.entries.iter().map(|entry| self.closed_by_windows(&entry.desc.vol_name).is_some()).collect();
+        for (entry, by_windows) in self.entries.iter_mut().zip(by_windows) {
             if slots.len() >= MAX_STORAGE_PARTITIONS {
                 break;
             }
@@ -647,9 +662,12 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            // The person decides about a stick when a system on another disk sleeps.
-            let asleep = self.linux_is_asleep && !is_stick(&entry.desc.vol_name);
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !asleep;
+            // The person decides about a stick when a system on another disk sleeps. Nobody looked at the
+            // log of an NTFS volume on a stick, so it stays open for reading.
+            let stick = is_stick(&entry.desc.vol_name);
+            let asleep = self.linux_is_asleep && !stick;
+            let unseen = stick && entry.desc.fs_kind == FsKind::Ntfs;
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !asleep && !unseen && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);

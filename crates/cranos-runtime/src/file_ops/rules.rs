@@ -49,6 +49,8 @@ pub struct Partition<'a> {
     /// The volume is on a stick. Its service opens it for reading first. The first change of a person
     /// opens it again.
     pub stick: bool,
+    /// Reason why Windows closes this volume.
+    pub windows: Option<&'static str>,
 }
 
 /// Finds the file system with this label.
@@ -86,6 +88,9 @@ pub fn access(part: Partition) -> Access {
     // The person knows whether the sleeping system has open files on a stick.
     if part.linux_sleeps && !part.stick {
         return Access::Closed(ASLEEP);
+    }
+    if let Some(why) = part.windows {
+        return Access::Closed(why);
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,

@@ -169,6 +169,11 @@ impl Storage for Live {
 /// Facts for the rules about one partition.
 fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
     let stick = is_stick(&part.vol);
+    // One lock for both facts. A second `lock()` in the same expression would wait for the first one.
+    let (linux_sleeps, windows) = {
+        let leases = bridge::LEASES.lock();
+        (leases.linux_is_asleep, leases.closed_by_windows(&part.vol))
+    };
     Partition {
         stick,
         fs: rules::kind_of(&part.fs),
@@ -179,7 +184,8 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
         service_runs: ready,
         service_can_run: ready || crate::svm::is_supported(),
         service_keeps_inside: bridge::requests_stay_inside(&part.vol),
-        linux_sleeps: bridge::LEASES.lock().linux_is_asleep,
+        linux_sleeps,
+        windows,
     }
 }
 
@@ -210,7 +216,7 @@ pub(crate) fn volumes(sleep: bool) -> Vec<Volume> {
             });
             let hiberfile = match stick {
                 Some(_) => Hiberfile::Later,
-                None if sleep && fs == FsKind::Ntfs && !mounted => hiberfile(part.disk, part.part),
+                None if sleep && fs == FsKind::Ntfs && !mounted => crate::ntfs::hiberfile(part.disk, part.part),
                 None => Hiberfile::Unknown,
             };
             Volume {
@@ -223,20 +229,6 @@ pub(crate) fn volumes(sleep: bool) -> Vec<Volume> {
             }
         })
         .collect()
-}
-
-/// Reads the start of the hibernation file with the reader of CranOS.
-fn hiberfile(disk: usize, part: usize) -> Hiberfile {
-    let Some(index) = crate::ntfs::volume_at(disk, part) else { return Hiberfile::Unknown };
-    let root = format!("/ntfs{index}/");
-    let Ok(entries) = crate::ntfs::list_dir(&root) else { return Hiberfile::Unknown };
-    let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(rules::HIBERFILE)) else {
-        return Hiberfile::Missing;
-    };
-    match crate::ntfs::read_file_range(&format!("{root}{}", entry.name), 0, rules::HIBERFILE_BYTES) {
-        Ok((start, size)) => Hiberfile::Found(size, start),
-        Err(_) => Hiberfile::Unknown,
-    }
 }
 
 /// The paths that running programs have, with the names of the programs.

@@ -36,6 +36,14 @@ pub(super) enum ApiConnState {
     FinWait,
 }
 
+/// The receiver has reported the same missing byte since the last advancing ACK.
+#[derive(Clone, Copy)]
+pub(super) enum Recovery {
+    Counting(u8),
+    Pending,
+    Sent,
+}
+
 pub(super) struct ApiConn {
     pub(super) generation: u64,
     pub(super) build: Option<crate::tools::BuildReceipt>,
@@ -45,6 +53,7 @@ pub(super) struct ApiConn {
     pub(super) our_una: u32,
     pub(super) tx_acked: usize,
     pub(super) tx_sent: usize,
+    pub(super) recovery: Recovery,
     pub(super) peer_seq: u32,
     pub(super) peer_wnd: u32,
     peer_wscale: Option<u8>,
@@ -78,6 +87,7 @@ impl ApiConn {
             our_una: 0x4352_0001,
             tx_acked: 0,
             tx_sent: 0,
+            recovery: Recovery::Counting(0),
             peer_seq: 0,
             peer_wnd: 65535,
             peer_wscale: None,
@@ -104,6 +114,7 @@ impl ApiConn {
         self.tx_buf.clear();
         self.tx_acked = 0;
         self.tx_sent = 0;
+        self.recovery = Recovery::Counting(0);
         self.close_after_tx = false;
         self.waits_for_change = None;
         self.without_disk = None;
@@ -336,6 +347,7 @@ impl NetStack {
                 our_una: isn.wrapping_add(1),
                 tx_acked: 0,
                 tx_sent: 0,
+                recovery: Recovery::Counting(0),
                 peer_seq,
                 peer_wnd: peer_wnd.max(1460),
                 peer_wscale,
@@ -374,6 +386,7 @@ impl NetStack {
             return;
         }
         self.api_conns[idx].last_ns = now;
+        let previous_window = self.api_conns[idx].peer_wnd;
         let shift = self.api_conns[idx].peer_wscale.unwrap_or(0);
         self.api_conns[idx].peer_wnd = peer_wnd.saturating_mul(1u32 << shift);
 
@@ -413,6 +426,7 @@ impl NetStack {
             } else {
                 let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
                 if delta > 0 && delta <= in_flight {
+                    c.recovery = Recovery::Counting(0);
                     c.tx_acked += delta;
                     c.our_una = ack_num;
                     c.last_tx_ns = now;
@@ -426,6 +440,21 @@ impl NetStack {
                         c.tx_sent -= c.tx_acked;
                         c.tx_acked = 0;
                     }
+                } else if delta == 0
+                    && in_flight > 0
+                    && payload.is_empty()
+                    && flags & (TCP_SYN | TCP_FIN) == 0
+                    && c.peer_wnd != 0
+                    && c.peer_wnd == previous_window
+                    && seq == c.peer_seq
+                    && let Recovery::Counting(count) = c.recovery
+                {
+                    // RFC 5681 sections 2 and 3.2. Window updates do not report loss.
+                    c.recovery = if count == 2 {
+                        Recovery::Pending
+                    } else {
+                        Recovery::Counting(count + 1)
+                    };
                 }
             }
         }

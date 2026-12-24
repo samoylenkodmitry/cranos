@@ -672,3 +672,28 @@ fn the_panel_leaves_the_window_with_the_question_free() {
     assert_eq!(corner(600.0, 0.0, 1320.0, 1080.0), (12.0, 40.0));
     assert_eq!(corner(0.0, 0.0, 1920.0, 1080.0), usual, "a window over the whole screen");
 }
+
+#[test]
+fn windows_without_acpi_offers_force_quit_immediately_and_upgrades_when_acpi_enables() {
+    let mut desk = quit(Way::Nothing);
+    desk.program(1).picture = Some(5);
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), []);
+    let view = desk.view();
+    assert_eq!(view.anyway, Some("Force Quit"));
+    assert_eq!(view.show.as_deref(), Some("Notes"));
+    assert!(view.cancel);
+
+    // If ACPI becomes ready while the panel is open, send the graceful request automatically.
+    desk.program(1).way = ASKS;
+    assert_eq!(desk.pass(), [Step::Ask(1)]);
+
+    // Clicking Force Quit emits Step::End so the kernel terminates the VM.
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+
+    // Before ACPI becomes ready, Force Quit emits Step::Stop immediately.
+    let mut desk = quit(Way::Nothing);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
+}

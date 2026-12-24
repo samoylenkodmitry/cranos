@@ -12,13 +12,17 @@ use alloc::vec::Vec;
 
 use crate::kprintln;
 use crate::nvme;
+use cranos_runtime::file_ops::rules::{self, Hiberfile};
+use cranos_runtime::windows_disk::{self, WindowsDisk};
 
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_VOLUME_NAME: u32 = 0x60;
+const ATTR_VOLUME_INFORMATION: u32 = 0x70;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_INDEX_ROOT: u32 = 0x90;
 const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
 const ROOT_MFT_REC: u64 = 5;
+const LOG_MFT_REC: u64 = 2;
 const VOLUME_MFT_REC: u64 = 3;
 
 #[derive(Clone, Copy, Debug)]
@@ -435,6 +439,17 @@ impl NtfsVolume {
         Ok((cur, true))
     }
 
+    fn hiberfile(&self) -> Hiberfile {
+        let Ok(entries) = self.list_dir_mft(ROOT_MFT_REC) else { return Hiberfile::Unknown };
+        let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(rules::HIBERFILE)) else {
+            return Hiberfile::Missing;
+        };
+        match self.read_file_range_mft(entry.mft_ref, 0, rules::HIBERFILE_BYTES) {
+            Ok((start, size)) => Hiberfile::Found(size, start),
+            Err(_) => Hiberfile::Unknown,
+        }
+    }
+
     fn read_file_range_mft(
         &self,
         mft_num: u64,
@@ -609,6 +624,24 @@ pub fn init() -> usize {
 pub fn volume_at(disk_idx: usize, part_num: usize) -> Option<usize> {
     let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
     vols.iter().position(|v| v.disk_idx == disk_idx && v.part_num == part_num)
+}
+
+/// Reads the start of the hibernation file on this partition.
+pub fn hiberfile(disk_idx: usize, part_num: usize) -> Hiberfile {
+    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    volume_at(disk_idx, part_num).and_then(|index| vols.get(index)).map_or(Hiberfile::Unknown, NtfsVolume::hiberfile)
+}
+
+/// What Windows left on the volume at this place of an NVMe disk. The list of the volumes knows only
+/// partitions with a type of Windows, so this function opens the volume itself.
+pub fn windows_disk(disk_idx: usize, part_num: usize, byte_start: u64) -> WindowsDisk {
+    let Some(vol) = try_mount_ntfs(disk_idx, part_num, byte_start) else { return WindowsDisk::Unknown };
+    let flags = vol.read_mft_record(VOLUME_MFT_REC).ok().and_then(|record| {
+        let info = collect_attrs(&record).into_iter().find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;
+        resident_payload(&info).filter(|info| info.len() >= 12).map(|info| le16(info, 10))
+    });
+    let log = vol.read_file_range_mft(LOG_MFT_REC, 0, windows_disk::LOG_BYTES).ok().map(|(bytes, _)| bytes);
+    WindowsDisk::new(flags, log.as_deref(), &vol.hiberfile())
 }
 
 pub fn volume_count() -> usize {

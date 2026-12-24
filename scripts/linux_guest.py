@@ -2,8 +2,10 @@
 import time
 
 
-def start_entry(desktop, index, saved=False):
+def start_entry(desktop, index, saved=False, wait=None):
     """Start one catalog entry and return the surface ID of its new session.
+
+    `wait` waits for something else, for example for a message in place of a window.
 
     The launcher has no row for XCalc or for a group. The CranVR menu accepts
     any catalog row and queues the same launch as a row click. The desktop
@@ -16,7 +18,7 @@ def start_entry(desktop, index, saved=False):
         action = "cranos.open" if saved else "cranos.open_temp"
         reply = desktop.post("/vr/menu/request", dict(action="run", id=action, subject=f"linux:{index}"))
         assert reply["notice"] == f"Starting {label} ({'Saved' if saved else 'Temporary'})", reply
-        return new_surface(desktop, known)
+        return wait() if wait else new_surface(desktop, known)
     finally:
         desktop.post("/vr/desktop/revoke", {})
 

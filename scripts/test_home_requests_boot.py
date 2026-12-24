@@ -134,28 +134,29 @@ def exercise(d, cycles, few_cores):
     idle = live_bytes(d)
     surface = open_program(d, 0, True, KEPT)
     answers(d, few_cores)
-    cycle = 0
-    # At least one close must come during the wait of a request. This is a matter of chance.
-    while cycle < cycles or not (few_cores or counts(d)["stopped"] or cycle >= 40):
+    for cycle in range(cycles):
         close(d, surface, idle)
         rounds(d, KEPT)
         surface = open_program(d, 0, True, KEPT)
-        cycle += 1
-        assert starts(d, KEPT) == 1, f"the program started again after close {cycle}"
-    print(f"  {cycle} closes with kept memory: the files are whole and the program goes on", flush=True)
+        assert starts(d, KEPT) == 1, f"the program started again after close {cycle + 1}"
+    print(f"  {cycles} closes with kept memory: the files are whole and the program goes on", flush=True)
     for cycle in range(cycles):
         restart_service(d, cycle % 2)
         go_on(d, KEPT, 60)
         assert starts(d, KEPT) == 1, f"the program ended with stop {cycle + 1} of the storage service"
     print(f"  {cycles} stops of the storage service: the files are whole and the program goes on", flush=True)
     close(d, surface, idle)
-    for cycle in range(cycles):
+    cycle = 0
+    # At least one close must come during the wait of a request. This is a matter of chance. A close with
+    # kept memory first lets the program finish its request, so only these closes can meet one.
+    while cycle < cycles or not (few_cores or counts(d)["stopped"] or cycle >= 40):
         surface = open_program(d, 1, False, PLAIN)
-        assert starts(d, PLAIN) == cycle + 1, "a temporary program has kept memory"
+        cycle += 1
+        assert starts(d, PLAIN) == cycle, "a temporary program has kept memory"
         # The program knows no request to close, so it ends in the middle of its work.
         close(d, surface, idle)
         rounds(d, PLAIN)
-    print(f"  {cycles} closes without kept memory: the files are whole", flush=True)
+    print(f"  {cycle} closes without kept memory: the files are whole", flush=True)
     ends = counts(d)
     print(f"  all requests: {ends}", flush=True)
     assert few_cores or ends["stopped"], "no close came during the wait of a request"

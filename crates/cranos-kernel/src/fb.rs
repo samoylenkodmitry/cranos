@@ -38,6 +38,18 @@ unsafe fn sfence() {
         asm!("sfence", options(nostack, preserves_flags));
     }
 }
+/// Pixels of the screen for 120 points. The desktop chooses it at its start.
+static SCALE_120: AtomicU64 = AtomicU64::new(120);
+
+pub fn set_scale(scale: f32) {
+    SCALE_120.store((scale * 120.0) as u64, Ordering::Release);
+}
+
+/// The scale of the desktop as the programs learn it, in parts of 120.
+pub fn scale_120() -> u64 {
+    SCALE_120.load(Ordering::Acquire)
+}
+
 static UI_LAST_US: AtomicU64 = AtomicU64::new(0);
 static UI_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static UI_GPU_BLITS: AtomicU64 = AtomicU64::new(0);

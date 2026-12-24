@@ -99,7 +99,7 @@ def exercise(d):
     time.sleep(3)
     assert window(d)["viewport"] == size, "the window did not keep the size of the person"
     drawing(d)
-    print(f"  {sharp(d, 'smaller'):.0%} of the columns are sharp in the smaller window")
+    d.screen("smaller")
     d.post("/desktop", dict(action="close", app="guest", surface_id=surface))
     wait("closed program", 30, lambda: not window(d)["active"])
 

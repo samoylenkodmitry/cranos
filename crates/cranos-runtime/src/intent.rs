@@ -285,6 +285,12 @@ impl MediaType {
         )
     }
 
+    /// Returns `true` for a file that people change in a program: text, office documents and images.
+    /// A program gets every other file only for reading.
+    pub fn is_editable(self) -> bool {
+        self.is_text_like() || self.is_document() || self.is_image()
+    }
+
     pub fn is_image(self) -> bool {
         matches!(
             self,

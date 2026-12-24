@@ -378,14 +378,13 @@ pub struct DesktopState {
     pub snap_preview: Option<SnapZone>,
     pub toast_text: String,
     pub toast_until_ns: u64,
+    pub notices: crate::notices::Notices,
     pub active_input: InputTarget,
     pub clock_text: String,
     pub keyboard: crate::input::KeyboardStatus,
     pub gpu: crate::gpu_status::GpuStatus,
     pub layout_rev: u64,
     next_open_gen: u64,
-    last_title_click_ns: u64,
-    last_title_click_app: Option<AppId>,
 }
 
 fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
@@ -467,14 +466,13 @@ impl DesktopState {
             snap_preview: None,
             toast_text: String::new(),
             toast_until_ns: 0,
+            notices: Default::default(),
             active_input: InputTarget::None,
             clock_text: String::from("--:--"),
             keyboard: crate::input::keyboard_status(),
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
             next_open_gen: 1,
-            last_title_click_ns: 0,
-            last_title_click_app: None,
         }
     }
 
@@ -562,17 +560,28 @@ impl DesktopState {
     }
 
     pub fn show_toast(&mut self, msg: String, now_ns: u64) {
+        self.show_toast_for(msg, now_ns, 3_500_000_000);
+    }
+
+    pub fn show_toast_for(&mut self, msg: String, now_ns: u64, time_ns: u64) {
+        self.notices.list.add_own(&msg, now_ns, crate::lock_screen::covers_desktop());
         self.toast_text = msg;
-        self.toast_until_ns = now_ns.saturating_add(3_500_000_000);
+        self.toast_until_ns = now_ns.saturating_add(time_ns);
     }
 
     pub fn expire_toast(&mut self, now_ns: u64) -> bool {
+        let ended = self.notices.list.expire(now_ns);
         if !self.toast_text.is_empty() && now_ns >= self.toast_until_ns {
             self.toast_text.clear();
             self.toast_until_ns = 0;
             return true;
         }
-        false
+        ended
+    }
+
+    /// A message covers a part of the desktop.
+    pub fn has_banner(&self) -> bool {
+        !self.toast_text.is_empty() || self.notices.list.banners().next().is_some()
     }
 
     pub fn focused(&self) -> Option<AppId> {
@@ -587,6 +596,7 @@ impl DesktopState {
         self.launcher.is_some()
             || self.power_menu_open
             || self.calendar.is_some()
+            || self.notices.open
             || self.end_dialog.is_some()
             || self.link_question.is_some()
             || self.clipboard_open
@@ -603,6 +613,7 @@ impl DesktopState {
         self.launcher = None;
         self.power_menu_open = false;
         self.calendar = None;
+        self.notices.open = false;
         self.end_dialog = None;
         self.link_question = None;
         self.clipboard_open = false;
@@ -642,7 +653,20 @@ impl DesktopState {
         self.context_menu = Some((wx, wy));
     }
 
-    pub fn open_or_focus(&mut self, id: AppId) {
+    /// Opens the window of a built-in app and brings it to the front. The last used guest can have
+    /// windows of its own. The common window of the guests stays as it is then, and the result is
+    /// `false`.
+    pub fn open_or_focus(&mut self, id: AppId) -> bool {
+        if id == AppId::Guest && crate::live_window::last_guest_has_own_windows() {
+            self.close_popovers();
+            return false;
+        }
+        self.bring_to_front(id);
+        true
+    }
+
+    /// Opens the window of a built-in app, whatever the guests show.
+    pub fn bring_to_front(&mut self, id: AppId) {
         let cur_ws = self.active_ws;
         let was_open = self.windows[id.index()].open;
         if !was_open {
@@ -932,14 +956,6 @@ impl DesktopState {
         win.rect.w = nw;
         win.rect.h = nh;
         true
-    }
-
-    pub fn record_title_click_is_double(&mut self, id: AppId, now_ns: u64) -> bool {
-        let is_dbl = self.last_title_click_app == Some(id)
-            && now_ns.saturating_sub(self.last_title_click_ns) < 400_000_000;
-        self.last_title_click_app = Some(id);
-        self.last_title_click_ns = now_ns;
-        is_dbl
     }
 
     pub fn snap_zone_for(&self, sx: f32, sy: f32) -> Option<SnapZone> {

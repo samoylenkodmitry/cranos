@@ -24,6 +24,7 @@ use cranos_runtime::guest_keyboard::GuestLayouts;
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::intent::MediaType;
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
+use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
@@ -65,6 +66,7 @@ pub enum SystemTab {
     Network,
     Displays,
     Keyboard,
+    LockScreen,
     Triage,
 }
 
@@ -82,6 +84,7 @@ impl SystemTab {
             Self::Audio => "Sound",
             Self::Network => "Network",
             Self::Displays => "Displays",
+            Self::LockScreen => "Lock Screen",
             Self::Triage => "Diagnostics",
         }
     }
@@ -99,6 +102,7 @@ impl SystemTab {
             Self::Audio => "audio",
             Self::Network => "network",
             Self::Displays => "displays",
+            Self::LockScreen => "lock",
             Self::Triage => "triage",
         }
     }
@@ -215,7 +219,7 @@ fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiA
 }
 
 const PAGES: [&[(SystemTab, Symbol)]; 3] = [
-    &[(SystemTab::General, Symbol::Gear), (SystemTab::Appearance, Symbol::Moon), (SystemTab::Network, Symbol::Globe), (SystemTab::Audio, Symbol::Speaker), (SystemTab::Displays, Symbol::Display)],
+    &[(SystemTab::General, Symbol::Gear), (SystemTab::Appearance, Symbol::Moon), (SystemTab::Network, Symbol::Globe), (SystemTab::Audio, Symbol::Speaker), (SystemTab::Displays, Symbol::Display), (SystemTab::LockScreen, Symbol::Lock)],
     &[(SystemTab::Apps, Symbol::Grid), (SystemTab::Installer, Symbol::Download), (SystemTab::Storage, Symbol::Drive)],
     &[(SystemTab::Keyboard, Symbol::Keyboard), (SystemTab::Shortcuts, Symbol::Grid), (SystemTab::Triage, Symbol::Pulse)],
 ];
@@ -223,7 +227,7 @@ const PAGES: [&[(SystemTab, Symbol)]; 3] = [
 fn tint(tab: SystemTab) -> Color {
     let p = palette();
     match tab {
-        SystemTab::General | SystemTab::Storage | SystemTab::Keyboard | SystemTab::Shortcuts => p.gray,
+        SystemTab::General | SystemTab::Storage | SystemTab::Keyboard | SystemTab::Shortcuts | SystemTab::LockScreen => p.gray,
         SystemTab::Network | SystemTab::Installer => p.blue,
         SystemTab::Audio => p.pink,
         SystemTab::Displays => p.teal,
@@ -282,6 +286,7 @@ pub fn SystemWindowView(props: SystemViewProps, scroll: ScrollState, shared: Sha
                 SystemTab::Audio => sound_page(&props, &shared),
                 SystemTab::Network => network_page(&props, &shared),
                 SystemTab::Displays => displays_page(&props, &shared),
+                SystemTab::LockScreen => lock_page(&shared),
                 SystemTab::Triage => diagnostics_page(&props, &shared),
             },
         );
@@ -354,6 +359,66 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
         }
     });
     Note("Linux and Windows apps have their own switch under Applications and Containers.".into(), palette().label_secondary);
+}
+
+/// The password of the lock screen. A person types it only on the lock screen itself.
+fn lock_page(shared: &Shared) {
+    use crate::lock_screen::{Task, has_password};
+    title(SystemTab::LockScreen, || {});
+    let (locks, sh) = (has_password(), Rc::clone(shared));
+    Group(move || {
+        let rows = Rows::default();
+        let detail = if locks {
+            "CranOS asks for it at each start and after each lock."
+        } else {
+            "Without a password every person at this computer can use the desktop."
+        };
+        let sh2 = Rc::clone(&sh);
+        rows.row("Password", detail, move || {
+            if locks {
+                button(&sh2, "lock:change", "Change…", ButtonKind::Normal, UiAction::Password(Task::Change));
+                Spacer(Modifier::empty().width(space::S));
+                button(&sh2, "lock:remove", "Remove…", ButtonKind::Normal, UiAction::Password(Task::Remove));
+            } else {
+                button(&sh2, "lock:set", "Set Password…", ButtonKind::Primary, UiAction::Password(Task::Set));
+            }
+        });
+        if locks {
+            let sh2 = Rc::clone(&sh);
+            let keys = crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::LockScreen);
+            rows.row("Lock the screen", keys, move || {
+                button(&sh2, "lock:now", "Lock Now", ButtonKind::Normal, UiAction::LockScreen);
+            });
+        }
+    });
+    let sh = Rc::clone(shared);
+    Group(move || {
+        let rows = Rows::default();
+        let idle = crate::system_config::idle();
+        let set = |idle| UiAction::UpdateConfig(ConfigChange::SetIdle(idle));
+        let sh2 = Rc::clone(&sh);
+        rows.row("Turn the display off", "Sound and a full screen program keep it on. CranOS does not see a film without sound in a window.", move || {
+            let choices = IdleConfig::MINUTES.into_iter().map(|display_minutes| {
+                let name = display_minutes.map_or_else(|| "Never".into(), |minutes| format!("After {minutes} minutes"));
+                choice(name, idle.display_minutes == display_minutes, act(&sh2, set(IdleConfig { display_minutes, ..idle })))
+            });
+            PopUp(&sh2, "idle:display", "Turn the display off", choices.collect());
+        });
+        if locks && idle.display_minutes.is_some() {
+            let next = act(&sh, set(IdleConfig { lock: !idle.lock, ..idle }));
+            rows.switch("idle:lock", "Lock when the display turns off", "", idle.lock, next);
+        }
+    });
+    let ink = palette().label_secondary;
+    for line in [
+        "The lock screen takes keys only from this computer, not from the network. Open programs continue behind it.",
+        "The password does not encrypt the disk. A person can start another system on this computer and read the \
+         files. A program with access to the raw disk can remove the password while the desktop is open.",
+        "If you forget the password, start another system and remove the file EFI/cranos/LOCK.KEY from the EFI \
+         partition.",
+    ] {
+        Note(line.into(), ink);
+    }
 }
 
 /// Time zone and form of the clock.
@@ -468,6 +533,27 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
             });
         }
     });
+
+    let files = crate::vfs_ro::open_files();
+    if !files.is_empty() {
+        SectionTitle("Open Files".into());
+        let sh = Rc::clone(shared);
+        Group(move || {
+            let rows = Rows::default();
+            for file in files.clone() {
+                let program = crate::live_window::trusted_label(file.guest, 0);
+                let right = if file.change { "can change this file" } else { "can only read this file" };
+                let sh = Rc::clone(&sh);
+                rows.row(file.name, format!("{program} {right}. {}", file.path), move || {
+                    if file.change {
+                        let stop = UiAction::StopFileChanges { guest: file.guest, grant: file.grant };
+                        let tag = format!("file:stop:{}:{}", file.guest.instance, file.grant);
+                        button(&sh, &tag, "Make Read-Only", ButtonKind::Normal, stop);
+                    }
+                });
+            }
+        });
+    }
 
     SectionTitle(format!("Linux Apps ({})", linux.len()));
     let (sh, profs, cfg) = (Rc::clone(shared), Rc::clone(&profiles), props.cfg.clone());
@@ -852,6 +938,7 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
             let changed = cfg.container_persistence(&key).is_some();
             let boot = BootApp::Container(key.clone());
             let on = cfg.boot_on_start(&boot);
+            let muted = cfg.is_muted(&key);
             let sh = Rc::clone(&sh);
             rows.row(entry.label.clone(), detail, move || {
                 let config = |change| act(&sh, UiAction::UpdateConfig(change));
@@ -870,6 +957,9 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
                 hint("At startup");
                 let toggle = config(ConfigChange::SetBootOnStart { app: boot.clone(), enabled: !on });
                 Switch(format!("container:boot:{index}"), "Open at startup".into(), on, toggle);
+                hint("Messages");
+                let toggle = config(ConfigChange::SetMuted { key: key.clone(), muted: !muted });
+                Switch(format!("container:notices:{index}"), "Show messages".into(), !muted, toggle);
                 button(&sh, &format!("container:edit:{index}"), "Edit", ButtonKind::Normal, UiAction::OpenContainerEditor(Some(index)));
             });
         }
@@ -881,6 +971,10 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
         for pref in cfg.containers.iter().filter(|p| !known(&p.key)) {
             let clear = ConfigChange::ClearContainerPersistence { key: pref.key.clone() };
             stale_row(&rows, &sh, &pref.key, &format!("Session setting ({}) without a container", pref.persistence.as_str()), clear);
+        }
+        for key in cfg.muted.iter().filter(|key| !known(key)) {
+            let clear = ConfigChange::SetMuted { key: key.clone(), muted: false };
+            stale_row(&rows, &sh, key, "Messages turned off without a container", clear);
         }
         for app in &cfg.boot_apps {
             if let BootApp::Container(key) = app

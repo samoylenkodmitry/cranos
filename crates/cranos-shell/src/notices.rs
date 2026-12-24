@@ -1,0 +1,163 @@
+//! Messages of programs and of the desktop: the list of the last ones and the banner of a new one.
+
+use cranpose::prelude::*;
+
+use crate::controls::{Action, ButtonKind, EmptyState, IconButton, Label, PushButton, Separator};
+use crate::icons::{AppIcon, AppIconView, Symbol};
+use crate::shell::{RoundSymbol, text_width};
+use crate::theme::{metric, palette, radius, size, space, strong, text};
+
+pub const WIDTH: f32 = 380.0;
+const ICON: f32 = 32.0;
+const PICTURE: f32 = 44.0;
+const BANNER_LINES: usize = 3;
+const LIST_LINES: usize = 8;
+
+/// One message. The name and the icon come from the desktop. The title, the text and the picture
+/// come from the program.
+#[derive(Clone, PartialEq)]
+pub struct NoticeText {
+    pub id: u64,
+    pub name: String,
+    /// `true` for a message of the desktop itself.
+    pub own: bool,
+    pub time: String,
+    pub title: String,
+    pub text: String,
+    pub picture: Option<ImageBitmap>,
+    /// Brings the program to the front. `None` when it ended.
+    pub open: Option<Action>,
+}
+
+#[composable]
+fn NoticeBody(notice: NoticeText, lines: usize) {
+    Row(
+        Modifier::empty().fill_max_width().padding_symmetric(space::M, 10.0),
+        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
+        move || {
+            let NoticeText { name, own, time, title, text: body, picture, .. } = notice.clone();
+            if own {
+                RoundSymbol(Symbol::Info, true, ICON);
+            } else {
+                AppIconView(AppIcon::Letter(name.clone()), ICON, String::new());
+            }
+            Column(
+                Modifier::empty().weight(1.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                move || {
+                    let p = palette();
+                    let (name, time) = (name.clone(), time.clone());
+                    Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
+                        Label(name.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty().weight(1.0));
+                        Label(time.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty());
+                    });
+                    if !title.is_empty() {
+                        Label(title.clone(), strong(p.label, size::BODY), Modifier::empty());
+                    }
+                    if !body.is_empty() {
+                        BasicText(
+                            body.clone(),
+                            Modifier::empty(),
+                            text(p.label, size::BODY),
+                            TextOverflow::Ellipsis,
+                            true,
+                            lines,
+                            1,
+                        );
+                    }
+                },
+            );
+            if let Some(picture) = picture {
+                Image(
+                    Painter::from_bitmap(picture),
+                    None,
+                    Modifier::empty().size_points(PICTURE, PICTURE).rounded_corners(radius::ROW).clip_to_bounds(),
+                    Alignment::CENTER,
+                    ContentScale::Fit,
+                    1.0,
+                    None,
+                );
+            }
+        },
+    );
+}
+
+/// A message that a click can open.
+#[composable]
+fn NoticeButton(tag: String, notice: NoticeText, lines: usize, modifier: Modifier) {
+    let modifier = modifier.fill_max_width().test_tag(tag);
+    match notice.open.clone() {
+        Some(open) => {
+            Button(modifier, ButtonSpec::default(), move || open.run(), move || NoticeBody(notice.clone(), lines));
+        }
+        None => {
+            Box(modifier, BoxSpec::default(), move || NoticeBody(notice.clone(), lines));
+        }
+    }
+}
+
+/// Height of the banner for this message. The banner is `WIDTH` wide.
+pub fn banner_height(notice: &NoticeText) -> f32 {
+    let picture = if notice.picture.is_some() { PICTURE + space::M } else { 0.0 };
+    let width = WIDTH - 2.0 * space::M - ICON - space::M - picture - metric::CONTROL_H;
+    let wrapped: usize = notice
+        .text
+        .lines()
+        .map(|line| (text_width(line, size::BODY) / width) as usize + 1)
+        .sum();
+    let lines = wrapped.min(BANNER_LINES) + usize::from(!notice.title.is_empty());
+    let text = 38.0 + 18.0 * lines as f32;
+    text.max(20.0 + picture)
+}
+
+/// Content of the banner of a new message.
+#[composable]
+pub fn NoticeBanner(notice: NoticeText, hide: Action) {
+    Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
+        let id = notice.id;
+        let hide = hide.clone();
+        NoticeButton(format!("notice:banner:{id}"), notice.clone(), BANNER_LINES, Modifier::empty().weight(1.0));
+        IconButton(format!("notice:hide:{id}"), "Hide".into(), Symbol::Close, false, true, move || hide.run());
+    });
+}
+
+/// Content of the panel with the last messages. The newest one is the first.
+#[composable]
+pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
+    let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
+        let clear = clear.clone();
+        let any = !notices.is_empty();
+        Row(
+            Modifier::empty().fill_max_width().height(48.0).padding_symmetric(space::M, 0.0),
+            RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+            move || {
+                Label("Messages".into(), strong(palette().label, size::HEADING), Modifier::empty().weight(1.0));
+                let clear = clear.clone();
+                if any {
+                    PushButton("notices:clear".into(), "Clear".into(), ButtonKind::Normal, true, move || clear.run());
+                }
+            },
+        );
+        Separator(0.0);
+        if any {
+            let notices = notices.clone();
+            Column(
+                Modifier::empty().fill_max_width().weight(1.0).vertical_scroll(scroll, false),
+                ColumnSpec::default(),
+                move || {
+                    for (at, notice) in notices.iter().enumerate() {
+                        if at > 0 {
+                            Separator(space::M);
+                        }
+                        let tag = format!("notice:{}", notice.id);
+                        NoticeButton(tag, notice.clone(), LIST_LINES, Modifier::empty());
+                    }
+                },
+            );
+        } else {
+            let detail = "The last messages of programs and of CranOS stay here.";
+            EmptyState(Symbol::Bell, "No Messages".into(), detail.into(), || {});
+        }
+    });
+}

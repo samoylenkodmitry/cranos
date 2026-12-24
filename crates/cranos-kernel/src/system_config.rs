@@ -18,6 +18,7 @@ use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::dock::DockItems;
 use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
 use cranos_runtime::keyboard::Layout;
+use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
 use cranos_runtime::render::Backend;
@@ -49,7 +50,9 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     time: TimeConfig::new(),
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,
+    idle: IdleConfig::new(),
     containers: Vec::new(),
+    muted: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
     displays: Vec::new(),
@@ -121,6 +124,10 @@ pub enum ConfigChange {
         app: BootApp,
         enabled: bool,
     },
+    SetMuted {
+        key: String,
+        muted: bool,
+    },
     SetDisplayMode(DisplayOutputPref),
     SetHotkey(HotkeyBinding),
     RemoveHotkey(String),
@@ -144,6 +151,7 @@ pub enum ConfigChange {
     SetClock(ClockStyle),
     /// An empty list goes back to the layouts that the system finds on the disks.
     SetKeyboardLayouts(Vec<Layout>),
+    SetIdle(IdleConfig),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -192,6 +200,10 @@ pub fn time() -> TimeConfig {
 
 pub fn keyboard_layouts() -> Vec<Layout> {
     CONFIG.lock().keyboard_layouts.clone()
+}
+
+pub fn idle() -> IdleConfig {
+    CONFIG.lock().idle
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -269,6 +281,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetBootOnStart { app, enabled } => {
                 cfg.set_boot_on_start(app, enabled)?;
             }
+            ConfigChange::SetMuted { key, muted } => cfg.set_muted(&key, muted)?,
             ConfigChange::SetDisplayMode(pref) => {
                 cfg.set_display_pref(pref)?;
             }
@@ -299,6 +312,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
+            ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
@@ -397,13 +411,26 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
     StorageSnapshot {
         disks,
         volumes,
-        discovered_images: ext4::discover_container_images(),
+        discovered_images: container_images(),
         writable_volumes: fat32::data_volume_infos(),
         esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
         captures_root: crate::vr_captures::active_storage_root(),
         shares: share_folders(),
     }
+}
+
+/// The images that a person copied to the disk and the images of the App Installer.
+fn container_images() -> Vec<DiscoveredContainerImage> {
+    let mut images = ext4::discover_container_images();
+    for entry in live_window::catalog().iter() {
+        if images.iter().all(|known| known.image != entry.image())
+            && let Ok(Some(found)) = ext4::inspect_installed_image(entry.image())
+        {
+            images.push(found);
+        }
+    }
+    images
 }
 
 /// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)

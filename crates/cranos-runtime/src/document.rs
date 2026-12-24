@@ -1,0 +1,404 @@
+//! One document that a guest can change.
+//!
+//! Open gives a program one file and not its folder. Many programs save through a second file: they
+//! write a new file next to the document and rename it, or they rename the document first and write
+//! a new one. The guest sees a folder with the document and with the files that it made there
+//! itself. Each such file has a hidden name in the real folder.
+//!
+//! The document exists under its real name at every moment. The guest can delete or rename it. The
+//! old content then stays in place until the guest gives a new complete content.
+
+use alloc::{format, string::String, vec::Vec};
+
+use sha2::{Digest, Sha256};
+
+use crate::vfs_bridge::{
+    STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
+};
+
+/// Every hidden file starts with this name.
+pub const HIDDEN: &str = ".cran-save-";
+/// The files that a program can have next to the document at one time.
+const MAX_FILES: usize = 16;
+const MAX_WASTE: usize = 32;
+const O_EXCL: u32 = 0o200;
+const RENAME_NOREPLACE: u32 = 1;
+
+/// The state of the document name in the guest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Name {
+    /// The guest sees the real document.
+    Document,
+    /// The guest deleted or renamed it.
+    Gone,
+    /// The guest made a new file with this name. A hidden file has its content until the next flush.
+    New(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Place {
+    Hidden(String),
+    /// The real document under another name. The guest can only read it.
+    Document,
+}
+
+#[derive(Clone, Debug)]
+struct File {
+    name: String,
+    place: Place,
+}
+
+/// What one request needs from the volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The volume does not change.
+    Nothing,
+    /// The same request for this name in the real folder.
+    Same(String),
+    /// A new empty file. The request fails when the name exists.
+    Create(String),
+    Remove(String),
+    /// The hidden file becomes the document in one step. `keep_old` gives the old content the
+    /// hidden name.
+    Replace { hidden: String, keep_old: bool },
+}
+
+/// The change of the names after a successful step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    None,
+    DocumentIs(NewName),
+    Add { name: String, hidden: String },
+    Drop(String),
+    Replaced { hidden: String, helper: Option<String> },
+}
+
+/// The document name gets a new file or no file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewName {
+    Gone,
+    File(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub step: Step,
+    pub change: Change,
+}
+
+impl Plan {
+    fn only(step: Step) -> Self {
+        Self { step, change: Change::None }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    /// The name in the guest. It has only simple letters.
+    shown: String,
+    /// The name on the volume.
+    real: String,
+    /// The start of all hidden names of this session.
+    mark: String,
+    next: u32,
+    name: Name,
+    files: Vec<File>,
+    /// Hidden files without a name in the guest.
+    waste: Vec<String>,
+    /// The volume has not confirmed this new file yet. The guest can end before that.
+    unconfirmed: Option<String>,
+}
+
+impl Document {
+    /// `session` is a number that no other session used for this document.
+    pub fn new(shown: &str, real: &str, session: u64) -> Self {
+        Self {
+            shown: String::from(shown),
+            real: String::from(real),
+            mark: format!("{}{session:016x}-", hidden_start(real)),
+            next: 1,
+            name: Name::Document,
+            files: Vec::new(),
+            waste: Vec::new(),
+            unconfirmed: None,
+        }
+    }
+
+    pub fn real(&self) -> &str {
+        &self.real
+    }
+
+    /// Returns `true` for a hidden file of this session.
+    pub fn owns(&self, real_name: &str) -> bool {
+        real_name.starts_with(&self.mark)
+    }
+
+    /// The person opens the document again. The guest sees it again, also after a delete.
+    pub fn show_again(&mut self) {
+        self.set_name(Name::Document);
+        self.files.retain(|f| f.place != Place::Document);
+    }
+
+    /// Ends the access and returns the hidden files. The document needs none of them.
+    pub fn end(&mut self) -> Vec<String> {
+        self.set_name(Name::Document);
+        let mut out = self.take_waste();
+        out.extend(self.unconfirmed.take());
+        for file in self.files.drain(..) {
+            if let Place::Hidden(hidden) = file.place {
+                out.push(hidden);
+            }
+        }
+        out
+    }
+
+    /// Takes the hidden files that have no name in the guest any more. The caller deletes them.
+    pub fn take_waste(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.waste)
+    }
+
+    /// The names that the guest sees in the folder of the document.
+    pub fn list(&self) -> Vec<&str> {
+        let document = (self.name != Name::Gone).then_some(self.shown.as_str());
+        document.into_iter().chain(self.files.iter().map(|f| f.name.as_str())).collect()
+    }
+
+    /// Plans a request for the file `name`. `Err` holds the status for the guest.
+    pub fn plan(&mut self, name: &str, request: &Vfs2Request) -> Result<Plan, i16> {
+        match request {
+            Vfs2Request::Create { flags, .. } => self.create(name, *flags),
+            Vfs2Request::Unlink { .. } => self.remove(name),
+            Vfs2Request::Fsync { .. } if name == self.shown => match &self.name {
+                Name::New(hidden) => {
+                    let hidden = hidden.clone();
+                    Ok(self.replace(hidden, None))
+                }
+                _ => self.same(name),
+            },
+            Vfs2Request::Write { .. }
+            | Vfs2Request::Truncate { .. }
+            | Vfs2Request::Fallocate { .. }
+            | Vfs2Request::Chmod { .. }
+            | Vfs2Request::Utimens { .. }
+                if self.is_old_document(name) =>
+            {
+                Err(STATUS_EACCES)
+            }
+            Vfs2Request::Mkdir { .. } | Vfs2Request::Rmdir { .. } | Vfs2Request::Symlink { .. } => {
+                Err(STATUS_EACCES)
+            }
+            _ => self.same(name),
+        }
+    }
+
+    /// Plans a rename in the folder of the document.
+    pub fn plan_rename(&mut self, from: &str, to: &str, flags: u32) -> Result<Plan, i16> {
+        if flags & !RENAME_NOREPLACE != 0 {
+            return Err(STATUS_EINVAL);
+        }
+        let place = self.place(from).ok_or(STATUS_ENOENT)?;
+        if flags & RENAME_NOREPLACE != 0 && self.place(to).is_some() {
+            return Err(STATUS_EEXIST);
+        }
+        if from == to {
+            return Ok(Plan::only(Step::Nothing));
+        }
+        if to == self.shown {
+            return Ok(match place {
+                Place::Hidden(hidden) => self.replace(hidden, Some(String::from(from))),
+                // The program takes its rename back.
+                Place::Document => {
+                    self.show_again();
+                    Plan::only(Step::Nothing)
+                }
+            });
+        }
+        check_name(to)?;
+        self.forget(to);
+        if from == self.shown {
+            self.name = Name::Gone;
+            self.files.push(File { name: String::from(to), place });
+        } else if let Some(file) = self.files.iter_mut().find(|f| f.name == from) {
+            file.name = String::from(to);
+        }
+        Ok(Plan::only(Step::Nothing))
+    }
+
+    /// Notes that the step of a plan succeeded. `kept_old` is the answer of a replace.
+    pub fn done(&mut self, change: Change, kept_old: bool) {
+        match change {
+            Change::None => {}
+            Change::DocumentIs(NewName::Gone) => self.name = Name::Gone,
+            Change::DocumentIs(NewName::File(hidden)) => {
+                self.unconfirmed = None;
+                self.set_name(Name::New(hidden));
+            }
+            Change::Add { name, hidden } => {
+                self.unconfirmed = None;
+                self.files.push(File { name, place: Place::Hidden(hidden) });
+            }
+            Change::Drop(name) => self.files.retain(|f| f.name != name),
+            Change::Replaced { hidden, helper } => {
+                if let Some(helper) = helper {
+                    self.files.retain(|f| f.name != helper);
+                }
+                if self.name == Name::New(hidden.clone()) {
+                    self.name = Name::Document;
+                } else {
+                    self.set_name(Name::Document);
+                }
+                // The other name of the old document now has the content that the replace kept.
+                if let Some(at) = self.files.iter().position(|f| f.place == Place::Document) {
+                    if kept_old {
+                        self.files[at].place = Place::Hidden(hidden);
+                    } else {
+                        self.files.remove(at);
+                    }
+                } else if kept_old {
+                    self.waste.push(hidden);
+                }
+            }
+        }
+    }
+
+    /// Notes that the volume refused the step of a plan. A new file does not exist then.
+    pub fn refused(&mut self, change: &Change) {
+        let (Change::Add { hidden, .. } | Change::DocumentIs(NewName::File(hidden))) = change else { return };
+        if self.unconfirmed.as_ref() == Some(hidden) {
+            self.unconfirmed = None;
+        }
+    }
+
+    fn create(&mut self, name: &str, flags: u32) -> Result<Plan, i16> {
+        match self.place(name) {
+            Some(_) if flags & O_EXCL != 0 => Err(STATUS_EEXIST),
+            Some(Place::Document) if name != self.shown => Err(STATUS_EACCES),
+            Some(_) => self.same(name),
+            None => {
+                check_name(name)?;
+                let hidden = self.new_hidden()?;
+                let change = if name == self.shown {
+                    Change::DocumentIs(NewName::File(hidden.clone()))
+                } else if self.files.len() < MAX_FILES {
+                    Change::Add { name: String::from(name), hidden: hidden.clone() }
+                } else {
+                    return Err(STATUS_ENOSPC);
+                };
+                self.unconfirmed = Some(hidden.clone());
+                Ok(Plan { step: Step::Create(hidden), change })
+            }
+        }
+    }
+
+    fn remove(&mut self, name: &str) -> Result<Plan, i16> {
+        let place = self.place(name).ok_or(STATUS_ENOENT)?;
+        let change = if name == self.shown {
+            Change::DocumentIs(NewName::Gone)
+        } else {
+            Change::Drop(String::from(name))
+        };
+        match place {
+            Place::Hidden(hidden) => Ok(Plan { step: Step::Remove(hidden), change }),
+            Place::Document => {
+                self.done(change, false);
+                Ok(Plan::only(Step::Nothing))
+            }
+        }
+    }
+
+    fn replace(&mut self, hidden: String, helper: Option<String>) -> Plan {
+        let keep_old = self.files.iter().any(|f| f.place == Place::Document);
+        Plan {
+            step: Step::Replace { hidden: hidden.clone(), keep_old },
+            change: Change::Replaced { hidden, helper },
+        }
+    }
+
+    fn same(&self, name: &str) -> Result<Plan, i16> {
+        let place = self.place(name).ok_or(STATUS_ENOENT)?;
+        Ok(Plan::only(Step::Same(match place {
+            Place::Hidden(hidden) => hidden,
+            Place::Document => self.real.clone(),
+        })))
+    }
+
+    fn place(&self, name: &str) -> Option<Place> {
+        if name == self.shown {
+            return match &self.name {
+                Name::Document => Some(Place::Document),
+                Name::Gone => None,
+                Name::New(hidden) => Some(Place::Hidden(hidden.clone())),
+            };
+        }
+        self.files.iter().find(|f| f.name == name).map(|f| f.place.clone())
+    }
+
+    fn is_old_document(&self, name: &str) -> bool {
+        name != self.shown && self.place(name) == Some(Place::Document)
+    }
+
+    fn set_name(&mut self, name: Name) {
+        if let Name::New(old) = core::mem::replace(&mut self.name, name) {
+            self.waste.push(old);
+        }
+    }
+
+    fn forget(&mut self, name: &str) {
+        if let Some(at) = self.files.iter().position(|f| f.name == name)
+            && let Place::Hidden(hidden) = self.files.remove(at).place
+        {
+            self.waste.push(hidden);
+        }
+    }
+
+    fn new_hidden(&mut self) -> Result<String, i16> {
+        // The volume refused the last new file, or its answer got lost.
+        self.waste.extend(self.unconfirmed.take());
+        if self.waste.len() >= MAX_WASTE {
+            return Err(STATUS_ENOSPC);
+        }
+        let name = format!("{}{}", self.mark, self.next);
+        self.next += 1;
+        Ok(name)
+    }
+}
+
+/// The start of the hidden names for one document, in all sessions. A later session uses it to find
+/// the files that a power loss left.
+pub fn hidden_start(real: &str) -> String {
+    let hash = real.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{HIDDEN}{hash:016x}-")
+}
+
+/// CranOS makes this file once. No program can read it.
+pub const SECRET_FILE_NAME: &str = "OPENED.KEY";
+
+/// The number in the address of an opened file, `/grants/<number>/<name>`. The same file gets the same
+/// number after each start, so a program finds the files of its last session. The number tells nothing
+/// about the path. The caller takes the next number when another file in this guest has it.
+pub fn grant_number(secret: &[u8; 32], volume_id: &[u8], path: &str) -> u64 {
+    let mut hash = Sha256::new();
+    hash.update(secret);
+    hash.update([volume_id.len() as u8]);
+    hash.update(volume_id);
+    hash.update(path.as_bytes());
+    let hash: [u8; 32] = hash.finalize().into();
+    let [a, b, c, d, e, f, g, h, ..] = hash;
+    // A guest reads the number in decimal digits. A number with 53 bits is exact in every program.
+    (u64::from_le_bytes([a, b, c, d, e, f, g, h]) >> 11).max(1)
+}
+
+/// Splits `/grants/<number>/<name>`. The name is empty for the folder itself.
+pub fn grant_place(path: &str) -> Option<(u64, &str)> {
+    let rest = path.strip_prefix("/grants/")?;
+    let (id, name) = rest.split_once('/').unwrap_or((rest, ""));
+    (!name.contains('/')).then_some((id.parse().ok()?, name))
+}
+
+fn check_name(name: &str) -> Result<(), i16> {
+    let valid = !name.is_empty() && name.len() <= 255 && name != "." && name != ".."
+        && !name.bytes().any(|b| b == b'/' || b == 0);
+    if valid { Ok(()) } else { Err(STATUS_EINVAL) }
+}

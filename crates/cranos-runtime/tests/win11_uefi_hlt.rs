@@ -756,6 +756,14 @@ fn default_guest_ws(cur: FixedGuestRect, top_chrome: f32) -> FixedGuestWorkspace
 }
 
 #[test]
+fn a_guest_in_a_used_window_leaves_it_at_its_place() {
+    let used = FixedGuestRect { x: 20.0, y: 20.0, w: 1120.0, h: 735.0 };
+    let with_strip = default_guest_ws(used, 63.0);
+    let fit = FixedGuestFit::in_place().on_frame(1120, 700, with_strip);
+    assert_eq!(fit, Some(FixedGuestRect { h: 763.0, ..used }));
+}
+
+#[test]
 fn fixed_guest_fit_centers_first_frame_tracks_mode_and_strip_and_clamps_dragged_window() {
     let mut fit = FixedGuestFit::new();
     let default_rect = FixedGuestRect {

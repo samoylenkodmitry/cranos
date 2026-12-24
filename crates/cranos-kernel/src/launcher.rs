@@ -71,7 +71,7 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
         running: crate::dock_ui::open_apps(&s.desktop).any(|open| open == id),
         section: Some(SYSTEM),
         words,
-        open: Action::new(act(shared, UiAction::WinOpen(id))),
+        open: Action::new(act(shared, UiAction::open(id))),
     }
 }
 
@@ -142,6 +142,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         (SystemTab::Audio, "audio volume speaker microphone"),
         (SystemTab::Network, "wifi wlan ethernet internet address"),
         (SystemTab::Displays, "screen monitor resolution"),
+        (SystemTab::LockScreen, "password lock security"),
         (SystemTab::Triage, "hardware report diagnostics about"),
     ] {
         items.push(LaunchItem {
@@ -335,7 +336,7 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         items,
         board,
         selected: state.selected,
-        keys: crate::shell_ui::launcher_shortcut(),
+        keys: crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::OpenLauncher),
         height,
         on_menu: sink,
     };

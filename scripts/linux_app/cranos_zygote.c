@@ -510,12 +510,16 @@ static void start_warm_display_stack(void) {
             }
         }
     } else if (has_xvfb) {
+        int use_randr = access("/mnt/etc/cran-x11-randr-v1", R_OK) == 0 &&
+                        (access("/usr/lib/libXrandr.so.2", R_OK) == 0 ||
+                         access("/usr/lib64/libXrandr.so.2", R_OK) == 0 ||
+                         access("/usr/lib/x86_64-linux-gnu/libXrandr.so.2", R_OK) == 0);
         pid_t xp = fork();
         if (xp == 0) {
             if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
             char *argv[] = {
                 "/usr/bin/Xvfb", ":0",
-                "-screen", "0", "1120x700x24",
+                "-screen", "0", use_randr ? "3840x2160x24" : "1120x700x24",
                 "-nolisten", "tcp", "-noreset",
                 "-extension", "GLX",
                 NULL,
@@ -527,15 +531,31 @@ static void start_warm_display_stack(void) {
         if (wait_for_socket(g_xwayland_pid, "/tmp/.X11-unix/X0", 3000) == 0) {
             g_caps |= CAP_X11;
             if (access("/mnt/x11", X_OK) == 0) {
+                if (use_randr) (void)unlink("/tmp/cranos-x11-ready");
                 pid_t bp = fork();
                 if (bp == 0) {
                     if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
                     setenv("DISPLAY", ":0", 1);
+                    if (use_randr) {
+                        const char *geom = getenv("CRANOS_X11_GEOMETRY");
+                        setenv("CRANOS_X11_INIT_MODE", (geom && geom[0]) ? geom : "1120x700", 1);
+                        setenv("CRANOS_X11_READY", "/tmp/cranos-x11-ready", 1);
+                    }
                     char *argv[] = { "/mnt/x11", NULL };
                     execv(argv[0], argv);
                     _exit(127);
                 }
                 g_wl_pid = bp;
+                if (use_randr) {
+                    for (int ms = 0; ms < 1000 && access("/tmp/cranos-x11-ready", F_OK) != 0; ++ms) {
+                        siginfo_t si;
+                        memset(&si, 0, sizeof(si));
+                        int wrc = waitid(P_PID, (id_t)bp, &si, WEXITED | WNOHANG | WNOWAIT);
+                        if ((wrc == 0 && si.si_pid == bp) || (wrc < 0 && errno != EINTR)) break;
+                        struct timespec ts = {0, 1000000};
+                        nanosleep(&ts, NULL);
+                    }
+                }
             }
             if (access("/usr/bin/xfwm4", X_OK) == 0) {
                 pid_t wp = fork();

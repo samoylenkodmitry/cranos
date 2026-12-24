@@ -119,7 +119,7 @@ CranOS runs a few programs of its own in each Linux guest: the start scripts, th
 
 The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
 
-- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it.
+- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
@@ -150,7 +150,7 @@ The existing home identifiers and other grants stay unchanged.
 
 ## Running applications together
 
-The Containers window also lists the running sessions. **Open Temporary** and **Open Saved** start an isolated guest. **Show** resumes a running session. Both guests keep running while you switch. The desktop displays one session at a time. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
+The Containers window also lists the running sessions. **Open Temporary** and **Open Saved** start an isolated guest. **Show** resumes a running session. Both guests keep running while you switch. A program with windows of its own has them on the desktop. All other programs share one window. It shows the last used one of them and stays open beside the other windows. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
 
 The image builder can also install a group of trusted programs. The group shares one guest account. Its home remains temporary unless the installer assigns a volume to the group. The programs can see each other's files and input. The group has a single network policy. The builder requires an explicit `--share-web` grant for group web access. Individual grants stay with the individual entries. A group with Steam can also use `--share-steam-ports` to grant every member access to ports 27015 through 27050. A web grant alone leaves those ports closed. The default group uses Xfwm4 for window management. Alt+Tab switches between programs inside the group. Closing one client leaves the other running. The CranOS close control ends the entire session.
 
@@ -200,6 +200,31 @@ A program opens an `http`, `https` or `mailto` address with `xdg-open` or its ow
 A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
+
+## Documents that a program can change
+
+**Open With** gives a program one file. The program can change a text, a document or a picture until its session ends. It can only read programs, disk images, sound and video. The message after the open says which case holds and why. **Settings**, **Applications**, **Open Files** lists each open file with its program. **Make Read-Only** takes the right back at once.
+
+- The program sees a folder with this file and with the files that it makes there. It sees no other file of the real folder. Its new files have hidden names with the start `.cran-save-` in the real folder.
+- A program can write into the file, or make a new file and rename it over the old one. It can also keep a backup file. The [rules](../crates/cranos-runtime/src/document.rs) hold the document under its real name at every moment. The storage service replaces it in one step after the new content is on the disk. The new file gets the owner and the mode of the old one.
+- The first program with a file can change it. Another container can only read it until the first session ends. The message names the first program.
+- An older `STORAGE.CPO`, a volume that is read-only and a document that is a link give a file for reading only.
+- The file bridge in the guest says with each request that it can save a document. A program from kept memory can still have an older bridge. The desktop then takes the right back and tells the person to quit the program and to open the file again.
+- A power cut can leave hidden files. The next open of the same document deletes them when the document is there and no other session uses them.
+
+The [boot test](../scripts/test_guest_documents_boot.py) covers a full volume, a power cut in the middle of a save, two programs with one file and a volume that is read-only.
+
+## Messages of programs
+
+A program sends a message with `org.freedesktop.Notifications`, for example with `notify-send`. The guest has a session bus for its programs. The daemon of the bus starts with the first program that connects. The service [`cranos_notify`](../scripts/linux_app/cranos_notify.c) starts with the first message. It sends the title, the text and a small picture to the desktop as a [request](../crates/cranos-runtime/src/guest_request.rs).
+
+- The desktop shows its own name for the program. The name in the message has no effect.
+- A banner stays for 7 seconds. A click brings the program to the front and tells it which message the person clicked. At most three banners show at a time.
+- The bell in the menu bar opens the list. It keeps the last 60 messages of programs and of CranOS. One program can have 20 of them. The list lives until the next start of CranOS.
+- A program can send six messages at once and then one every two seconds. A title has at most 100 letters and a text 500. Marks, control characters and letters that change the direction of a line go away. An address in a text is plain text.
+- The switch **Show messages** of a container in **Containers & Storage** turns the banners off. The messages stay in the list.
+
+The service is one of the [guest tools](#guest-tools). An installed program from an older builder gets it when its image has `dbus-daemon`. An image without this program has no bus, as before. An older desktop refuses the request. The service then ends, so a program that can show its own message does this. The [boot test](../scripts/test_guest_notices_boot.py) covers both. It needs KVM with nested AMD SVM.
 
 ## Public web access
 
@@ -264,7 +289,7 @@ A local model can call `vm_exec` with action `window`. The following request to 
 
 The receipt includes a `build_id` and a `surface_id`. The caller supplies the build ID for `status` or `cancel`. An explicit `cmd` replaces the example. Window jobs start with an empty input selection unless the request supplies `inputs`. The command runs in the existing builder environment. A custom program must implement the display protocol below. A regular command with no frames exits without a persistent view. The `start` action still runs background commands without a window.
 
-`GET /vm/window` reports the current instance and surface ID. The desktop API requires that surface ID for operations on an active guest. A `focus` request can also name another surface ID from the `sessions` list. That guest then becomes the current one. An expired ID returns HTTP 409. A request to `POST /desktop` can resize the window. The example assumes a surface ID of 7.
+`GET /vm/window` reports the instance and surface ID of the last used guest. The desktop API requires that surface ID or the surface ID of the guest in the shared window for operations on an active guest. A `focus` request can also name another surface ID from the `sessions` list. That guest then becomes the current one. An expired ID returns HTTP 409. A request to `POST /desktop` can resize the window. The example assumes a surface ID of 7.
 
 ```json
 {"action":"focus","app":"guest","surface_id":7,"x":100,"y":72,"w":624,"h":398}

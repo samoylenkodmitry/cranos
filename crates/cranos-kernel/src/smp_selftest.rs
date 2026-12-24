@@ -125,7 +125,10 @@ static TIMER_SLEEP_NS: AtomicU64 = AtomicU64::new(0);
 extern "C" fn sleep_with_timer(_: *mut ()) {
     let start = cpu::now_nanos();
     smp::arm_ap_oneshot_timer_ticks(smp::ap_lapic_ticks_per_ms().saturating_mul(2));
-    smp::enter_deep_idle_sti();
+    // The wake for the start of this core can come late and end a sleep. Without the timer the last sleep never ends.
+    while cpu::now_nanos() - start < 1_900_000 {
+        smp::enter_deep_idle_sti();
+    }
     TIMER_SLEEP_NS.store(cpu::now_nanos() - start, Ordering::SeqCst);
 }
 

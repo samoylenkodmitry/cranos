@@ -74,6 +74,7 @@ mod net;
 mod net_tasks;
 mod npt;
 mod ntfs;
+mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
@@ -6556,6 +6557,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::CancelEnd(panel) => session_end::cancel(panel),
+                UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
                 UiAction::CloseEnded(panel) => ended_programs::close(panel),
                 UiAction::OpenAgain(panel) => {
@@ -6857,7 +6859,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared) | notices::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();
@@ -7170,6 +7172,11 @@ fn kernel_main(
                 mem::release_model_arena();
             }
             cpu::finish(goal);
+        }
+        if let Some(action) = session_end::take_show() {
+            let mut s = shared.borrow_mut();
+            s.actions.push(action);
+            s.notify();
         }
         let panels = session_end::panels();
         if panels != end_panels {

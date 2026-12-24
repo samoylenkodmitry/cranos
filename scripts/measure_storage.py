@@ -211,6 +211,7 @@ def measure(person, test, kind, data):
             text = wait_for("result of the program", ended, 240, 0.1)
         except AssertionError:
             person.steps.note(f"the result so far: {last}")
+            person.steps.picture(f"{name} after 240 s")
             raise
         spent = time.monotonic() - clicked
         rows = [line.split(" ", 1) for line in text.splitlines()]
@@ -243,7 +244,7 @@ def run(person, args, chosen, data):
     saved = args.folder / "homes.json"
     results = json.loads(saved.read_text()) if saved.exists() else {"kinds": {}}
     results["stores"] = speeds(person.steps.log_text())  # The log loses its first lines later.
-    for test in TESTS:
+    for test in args.test or TESTS:
         for kind in chosen:
             with person.steps(f"{test}-{kind}"):
                 numbers = measure(person, test, kind, data)
@@ -377,6 +378,7 @@ def main():
         part.add_argument("--profile", type=Path, required=part is linux, help="the used home from the part emulator")
     for part in (linux, machine, qemu):
         part.add_argument("--kind", action="append", metavar="NAME[=OPTIONS]", help="the default is folder and image")
+        part.add_argument("--test", action="append", choices=tuple(TESTS), help="the default is both")
     for part in (machine, only_log, qemu):
         part.add_argument("--folder", type=Path, required=True, help="for the numbers and the pictures")
     args = parser.parse_args()

@@ -919,16 +919,22 @@ def waiting(p, number, seconds=60):
     d = p.d
     time.sleep(20)
     d.get("/desktop/pause")
-    exits, used, began = d.get("/vm/status")["smp_exits"], emulator_seconds(), time.monotonic()
+    before, used, began = d.get("/vm/status"), emulator_seconds(), time.monotonic()
     time.sleep(seconds)
     passed, used = time.monotonic() - began, emulator_seconds() - used
     after = d.get("/vm/status")
     name = f"{number} waiting programs"
+    pool = {key: after["vcpu_pool"][key] - before["vcpu_pool"].get(key, 0) for key in after["vcpu_pool"]}
+    for key, what in ("guest_us", "in the programs"), ("look_us", "for looks at them"):
+        if key in pool:
+            p.steps.number(f"{name}, core time {what}", round(pool[key] / passed / 1e4, 2), "% of one core")
     if used:
-        p.steps.number(f"{name}, processor time", round(100 * used / passed, 1), "% of one core")
+        # The idle cores of CranOS do not sleep in an emulator, so this number is large without a program too.
+        p.steps.note(f"{name}: the emulator uses {100 * used / passed:.0f} % of one core")
+    p.steps.note(f"{name}, processors in a second: {({k: round(v / passed) for k, v in pool.items() if v > 0})}")
     p.steps.number(f"{name}, longest pause of the desktop", d.get("/desktop/pause")["longest_us"] / 1000, "ms")
     p.steps.number(f"{name}, memory", after["vm_arena_used_bytes"] >> 20, "MiB")
-    rates = {key: round((value - exits[key]) / passed) for key, value in after["smp_exits"].items()}
+    rates = {key: round((value - before["smp_exits"][key]) / passed) for key, value in after["smp_exits"].items()}
     p.steps.note(f"{name}, exits of the guests in a second: {({k: v for k, v in rates.items() if v})}")
 
 
@@ -1160,7 +1166,7 @@ def boot(case, args):
             seed = tmp / "room.img"
             subprocess.run(["truncate", "-s", "2G", seed], check=True)
             files["/cranos/desktop.img"] = test_image(tmp, args.image, many=10)
-            catalog = "".join(f"desktop many{number}+ram=512 Program {number}\n" for number in range(1, 11))
+            catalog = "".join(f"desktop many{number}+ram=512{args.row} Program {number}\n" for number in range(1, 11))
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -1269,6 +1275,8 @@ def main():
     parser.add_argument("--asks", default="vlc", help="program with a question at its first start, an empty text skips it")
     parser.add_argument("--late", default="galculator",
                         help="program for an install after the first stored container, an empty text skips it")
+    parser.add_argument("--row", default="", metavar="OPTIONS",
+                        help="more options for each program of the case many, such as +web")
     parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
     parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
     parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")

@@ -739,11 +739,37 @@ class Offline:
 
 
 def difference(found, whole):
-    """Shows whether one bit changed in the memory of this computer or blocks changed on the disk."""
+    """Says how two copies of a file differ. Bad memory of this computer changes one bit. A fault of
+    CranOS changes a block or the length."""
     wrong = [at for at, (a, b) in enumerate(zip(found, whole)) if a != b]
     blocks = sorted({at // 4096 for at in wrong})
-    samples = [(at, f"{found[at]:02x}", f"{whole[at]:02x}") for at in wrong[:8]]
-    return f"{len(found)} of {len(whole)} bytes, {len(wrong)} differ in {len(blocks)} blocks {blocks[:8]}, {samples}"
+    text = [f"{len(found)} and {len(whole)} bytes, {len(wrong)} differ in {len(blocks)} blocks"]
+    text += [f"offset {at} (byte {at % 8} of its word) {found[at]:02x} and {whole[at]:02x}, xor {found[at] ^ whole[at]:02x}"
+             for at in wrong[:16]]
+    text += [f"block {block} starts with {found[block * 4096:][:16].hex()} and {whole[block * 4096:][:16].hex()}"
+             for block in blocks[:4]]
+    return "; ".join(text)
+
+
+def forget(path):
+    """Drops a file from the memory of this computer, so the next read asks the disk below it."""
+    with open(path, "rb") as file:
+        os.fsync(file.fileno())
+        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def same_bytes(tmp, volume, inner, outer):
+    """Compares a file of the first volume with the file from which the test made the disk."""
+    found, whole = volume.read(inner), outer.read_bytes()
+    if found == whole:
+        return
+    lines = [f"{inner} has other bytes: {difference(found, whole)}"]
+    forget(tmp / "data.img")
+    forget(outer)
+    found_again, whole_again = two_volumes(tmp)[0].read(inner), outer.read_bytes()
+    lines.append(f"a new read of the disk against the first one: {difference(found_again, found)}")
+    lines.append(f"a new read of the source against the first one: {difference(whole_again, whole)}")
+    raise AssertionError("\n".join(lines))
 
 
 def two_volumes(tmp):
@@ -862,8 +888,7 @@ def after_shut_down(tmp):
     source = tmp / "person/docs"
     for path in (path for path in source.rglob("*") if path.is_file() and not path.is_symlink()):
         name = path.relative_to(source)
-        found, whole = person.read(f"/docs/{name}"), path.read_bytes()
-        assert found == whole, f"{name} is not complete: {difference(found, whole)}"
+        same_bytes(tmp, person, f"/docs/{name}", path)
 
 
 CASES = {

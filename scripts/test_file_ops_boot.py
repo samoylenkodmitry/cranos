@@ -219,7 +219,7 @@ class Files:
 
 def use_window(f):
     # The saved states of the programs share the disk with the files of the person.
-    f.wait(lambda: '"mounted":true' in f.client.get("/vm/snapshots")[0], "CranOS does not open its saved states", 60)
+    f.wait(lambda: f.d.get("/vm/snapshots")["store"]["mounted"], "CranOS does not open its saved states", 60)
     f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
     # The menu knows the folders of the programs before anybody looked at the disk.
     f.open("vol0:/", "cranos")

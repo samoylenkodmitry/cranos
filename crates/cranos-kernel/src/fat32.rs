@@ -27,6 +27,22 @@ pub(crate) use snapshot::Snapshot;
 type Result<T> = core::result::Result<T, &'static str>;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
+/// Counts the start and the end of each write.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// A reader that takes more than one step compares this number before and after. A change can move the
+/// data under it.
+pub(crate) fn writes() -> u64 {
+    WRITES.load(Ordering::Acquire)
+}
+
+/// True for the data of a volume with a FAT.
+pub(crate) fn holds(disk: usize, at: u64) -> bool {
+    let volumes = [unsafe { &*(&raw const ESP_VOLUMES) }, unsafe { &*(&raw const DATA_VOLUMES) }];
+    volumes.into_iter().flatten().any(|volume| {
+        volume.disk_idx == disk && (volume.fat_byte_start..volume.data_byte_start + volume.total_bytes()).contains(&at)
+    })
+}
 
 pub(crate) fn revision() -> u64 {
     REVISION.load(Ordering::Acquire)
@@ -91,7 +107,10 @@ impl Io {
     }
 
     async fn write(&mut self, at: u64, data: &[u8]) -> Result<()> {
-        if self.now { self.disk.write(at, data) } else { self.disk.write_later(at, data).await }
+        WRITES.fetch_add(1, Ordering::AcqRel);
+        let done = if self.now { self.disk.write(at, data) } else { self.disk.write_later(at, data).await };
+        WRITES.fetch_add(1, Ordering::AcqRel);
+        done
     }
 
     async fn flush(&mut self) -> Result<()> {
@@ -225,8 +244,8 @@ impl Fat32Volume {
         Ok(free.saturating_mul(self.cluster_bytes as u64))
     }
 
-    fn free_now(&self) -> Result<u64> {
-        now(self.free_bytes(&mut Io::new(self, true)?))
+    async fn free(&self, now: bool) -> Result<u64> {
+        self.free_bytes(&mut Io::new(self, now)?).await
     }
 
     fn total_bytes(&self) -> u64 {
@@ -949,25 +968,46 @@ pub fn data_count() -> usize {
     unsafe { (*(&raw const DATA_VOLUMES)).len() }
 }
 
-pub fn data_volume_infos() -> Vec<WritableVolumeInfo> {
+pub fn data_mounts() -> Vec<String> {
     let vols = unsafe { &*(&raw const DATA_VOLUMES) };
-    vols.iter()
-        .enumerate()
-        .map(|(i, v)| WritableVolumeInfo {
+    (0..vols.len()).map(|index| format!("/data{index}")).collect()
+}
+
+/// The volumes that CranOS can write, with their free space.
+#[derive(Clone, Debug, Default)]
+pub struct Sizes {
+    pub data: Vec<WritableVolumeInfo>,
+    pub esp_free: Option<u64>,
+}
+
+async fn find_sizes(now: bool) -> Sizes {
+    let mut data = Vec::new();
+    for (i, v) in unsafe { &*(&raw const DATA_VOLUMES) }.iter().enumerate() {
+        data.push(WritableVolumeInfo {
             mount: format!("/data{i}"),
             label: v.label.clone(),
             disk_idx: v.disk_idx,
             part_num: v.part_num,
-            free_bytes: v.free_now().unwrap_or(0),
+            free_bytes: v.free(now).await.unwrap_or(0),
             total_bytes: v.total_bytes(),
             is_esp: false,
-        })
-        .collect()
+        });
+    }
+    let esp_free = match unsafe { &*(&raw const ESP_VOLUMES) }.first() {
+        Some(esp) => esp.free(now).await.ok(),
+        None => None,
+    };
+    Sizes { data, esp_free }
 }
 
-pub fn esp_free_bytes() -> Option<u64> {
-    let vols = unsafe { &*(&raw const ESP_VOLUMES) };
-    vols.first().and_then(|v| v.free_now().ok())
+/// Counts the free space. The caller waits for each table.
+pub fn sizes() -> Sizes {
+    now(async { Ok(find_sizes(true).await) }).unwrap_or_default()
+}
+
+/// See [`sizes`]. The desktop goes on.
+pub async fn sizes_later() -> Sizes {
+    find_sizes(false).await
 }
 
 pub fn esp_total_bytes() -> Option<u64> {

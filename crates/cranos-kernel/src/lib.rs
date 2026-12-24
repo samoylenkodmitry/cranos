@@ -127,6 +127,7 @@ mod process;
 mod program_icons;
 mod worker;
 mod dev_loop;
+mod disk_look;
 mod driver_host;
 mod driver_service;
 mod toolchain;
@@ -137,6 +138,7 @@ mod ui_kit;
 mod app_views;
 mod remote_window;
 #[cfg(feature = "wgpu-custom")]
+mod read_later;
 mod render_bench;
 mod virtio_gpu;
 mod vfs_ro;
@@ -1199,7 +1201,7 @@ fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: de
         if tab == system_ui::SystemTab::Triage && shared.borrow().triage_report.is_empty() {
             shared.borrow_mut().triage_report = forensics::triage_report();
         }
-        let storage = system_config::discover_storage_snapshot();
+        disk_look::start();
         let (outputs, vdisps) = if tab == system_ui::SystemTab::Displays {
             (
                 Some(gpu_bridge::display_outputs_snapshot().map(Rc::new)),
@@ -1209,7 +1211,6 @@ fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: de
             (None, None)
         };
         let mut s = shared.borrow_mut();
-        s.storage_snapshot = storage;
         if let Some(outputs) = outputs {
             s.display_outputs = outputs;
         }
@@ -2656,7 +2657,8 @@ fn kernel_main(
         } else {
             false
         };
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared);
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
+            | disk_look::poll(&shared);
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -3740,12 +3742,8 @@ fn kernel_main(
                 net::PendingHttpAction::ContainersConfig { conn_idx, payload } => {
                     match system_config::apply_container_json(&payload) {
                         Ok(json_body) => {
-                            let storage = system_config::discover_storage_snapshot();
-                            {
-                                let mut s = shared.borrow_mut();
-                                s.storage_snapshot = storage;
-                                s.notify();
-                            }
+                            disk_look::start();
+                            shared.borrow_mut().notify();
                             let body = format!("{json_body}\n");
                             net::finish_http_response(
                                 conn_idx,
@@ -5299,11 +5297,10 @@ fn kernel_main(
                     let opening = !shared.borrow().desktop.is_visible(desktop::AppId::Triage);
                     if opening {
                         let rep = forensics::triage_report();
-                        let storage = system_config::discover_storage_snapshot();
+                        disk_look::start();
                         {
                             let mut s = shared.borrow_mut();
                             s.triage_report = rep;
-                            s.storage_snapshot = storage;
                             s.desktop.open_or_focus(desktop::AppId::Triage);
                             s.scroll_app_to_top(desktop::AppId::Triage);
                             s.notify();
@@ -5326,12 +5323,7 @@ fn kernel_main(
                     memory_check::again();
                     shared.borrow_mut().notify();
                 }
-                UiAction::RefreshStorage => {
-                    let storage = system_config::discover_storage_snapshot();
-                    let mut s = shared.borrow_mut();
-                    s.storage_snapshot = storage;
-                    s.notify();
-                }
+                UiAction::RefreshStorage => disk_look::start(),
                 UiAction::RefreshDisplays => {
                     let outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
                     let vdisps = Rc::new(vr_host::virtual_displays_summary());
@@ -5577,12 +5569,9 @@ fn kernel_main(
                     shared.borrow_mut().desktop.dock_pull = None;
                     match system_config::apply_change(change) {
                         Ok(_) => {
-                            let _ = app_registry::refresh();
-                            let storage = system_config::discover_storage_snapshot();
-                            let mut s = shared.borrow_mut();
-                            s.storage_snapshot = storage;
+                            app_registry::refresh();
                             // The control shows the new value. Only a failure needs a message.
-                            s.notify();
+                            shared.borrow_mut().notify();
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
@@ -5620,14 +5609,13 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::OpenContainerEditor(idx_opt) => {
-                    let storage = system_config::discover_storage_snapshot();
+                    disk_look::start();
                     let draft = idx_opt.and_then(|idx| {
                         live_window::catalog()
                             .get(idx)
                             .map(|e| ui::ContainerEditorDraft::from_entry(idx, e))
                     });
                     let mut s = shared.borrow_mut();
-                    s.storage_snapshot = storage;
                     s.system_tab = system_ui::SystemTab::Storage;
                     s.container_editor = draft;
                     s.desktop.open_or_focus(desktop::AppId::Triage);
@@ -5662,9 +5650,8 @@ fn kernel_main(
                             .and_then(|entry| system_config::upsert_container_entry(draft.index, entry));
                         match res {
                             Ok(()) => {
-                                let storage = system_config::discover_storage_snapshot();
+                                disk_look::start();
                                 let mut s = shared.borrow_mut();
-                                s.storage_snapshot = storage;
                                 s.container_editor = None;
                                 if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
                                     s.desktop.active_input = desktop::InputTarget::None;
@@ -5688,9 +5675,8 @@ fn kernel_main(
                 }
                 UiAction::RemoveContainer(idx) => match system_config::remove_container_entry(idx) {
                     Ok(()) => {
-                        let storage = system_config::discover_storage_snapshot();
+                        disk_look::start();
                         let mut s = shared.borrow_mut();
-                        s.storage_snapshot = storage;
                         s.container_editor = None;
                         if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
                             s.desktop.active_input = desktop::InputTarget::None;
@@ -6434,15 +6420,7 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::RefreshApps(tell) => {
-                    let (_, apps, _) = app_registry::refresh();
-                    let mut s = shared.borrow_mut();
-                    if tell {
-                        let found = format!("Found {}", ui_kit::counted(apps.len(), "program", "programs"));
-                        s.desktop.show_toast(found, cpu::now_nanos());
-                    }
-                    s.notify();
-                }
+                UiAction::RefreshApps(tell) => if tell { disk_look::find_programs() } else { disk_look::start() },
                 UiAction::CancelWindowsLaunch(run) => {
                     let msg = if win_agent_host::cancel_launch(run) {
                         "Launch cancelled"

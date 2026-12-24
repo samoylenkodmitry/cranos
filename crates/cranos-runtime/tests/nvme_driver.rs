@@ -135,6 +135,12 @@ mod file_claim {
         }
     }
 }
+/// No reader runs beside the desktop here.
+mod read_later {
+    pub fn read(_: usize, _: u64, _: &mut [u8]) -> Option<Result<(), &'static str>> {
+        None
+    }
+}
 mod storage_bridge {
     pub async fn ensure_service_ready() -> Result<(), String> {
         Ok(())

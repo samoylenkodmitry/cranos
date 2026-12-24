@@ -89,6 +89,7 @@ pub mod pit;
 pub mod power_policy;
 pub mod process;
 pub mod program_types;
+pub mod read_later;
 pub mod render;
 pub mod saved_apps;
 pub mod scheduler;

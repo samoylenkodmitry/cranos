@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
+use crate::read_later;
 use crate::pci::{Device, pci_disable_bus_master, pci_read32, pci_write32};
 pub(crate) mod background;
 mod controller;

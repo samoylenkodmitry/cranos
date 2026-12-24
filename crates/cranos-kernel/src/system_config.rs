@@ -352,7 +352,7 @@ fn share_folders() -> Vec<ContainerMount> {
 
 /// Scans live NVMe namespaces, verified GPT/raw/file-backed `CRANVOL1` home volumes,
 /// and installed `vol0:/cranos/*.img` container images cross-referenced against `LINUX.CFG`.
-pub fn discover_storage_snapshot() -> StorageSnapshot {
+pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes: fat32::Sizes) -> StorageSnapshot {
     let count = nvme::disk_count();
     let mut disks = Vec::with_capacity(count);
     for idx in 0..count {
@@ -397,11 +397,11 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
     StorageSnapshot {
         disks,
         volumes,
-        discovered_images: ext4::discover_container_images(),
-        writable_volumes: fat32::data_volume_infos(),
-        esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
+        discovered_images,
+        esp_free_mib: sizes.esp_free.map(|b| b >> 20),
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
-        captures_root: crate::vr_captures::active_storage_root(),
+        captures_root: crate::vr_captures::storage_root(&sizes),
+        writable_volumes: sizes.data,
         shares: share_folders(),
     }
 }
@@ -481,7 +481,7 @@ pub fn register_installed_in_container(
             let _ = reconcile_promoted_container_config(cfg, &old_id, &added_for_cfg);
             Ok(())
         })?;
-        let _ = crate::app_registry::refresh();
+        crate::app_registry::refresh();
     }
     Ok(added)
 }
@@ -505,7 +505,7 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
 
 pub fn status_json() -> String {
     let cfg = snapshot();
-    let storage = discover_storage_snapshot();
+    let storage = storage_snapshot(ext4::discover_container_images(), fat32::sizes());
     let catalog = live_window::catalog();
 
     let disks_json: Vec<serde_json::Value> = storage

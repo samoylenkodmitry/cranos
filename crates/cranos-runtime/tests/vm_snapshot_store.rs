@@ -1666,6 +1666,8 @@ fn a_free_core_copies_and_checks_the_memory() {
 #[test]
 fn a_late_core_never_reaches_the_memory_of_the_next_start() {
     let _lock = boot();
+    save_large("one", 7, 3).unwrap();
+    let next = disk().data.clone();
     save_large("one", 1, 3).unwrap();
     smp::FREE_CORE.store(true, Ordering::Relaxed);
     let frames = || mem::RAM.lock().unwrap().owned.values().flatten().copied().collect::<Vec<u64>>();
@@ -1678,7 +1680,8 @@ fn a_late_core_never_reaches_the_memory_of_the_next_start() {
     drop(start);
     assert_eq!((old.len(), frames()), (3, old.clone()), "the memory went back before the core left it");
     // The next copy of the program has other data.
-    save_large("one", 7, 3).unwrap();
+    disk().data = next;
+    restart();
     let mut start = begin_start("one");
     for _ in 0..20 {
         assert!(start.pass().is_none());

@@ -56,6 +56,17 @@ def wait_stopped(client, seconds=10):
         time.sleep(0.2)
 
 
+def next_start(client, ended):
+    """The start after the crash of this one. CranOS makes it by itself, but not again and again."""
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        state = json.loads(client.get("/storage/service")[0])
+        if state["state"] == "ready" and state["generation"] > ended:
+            return state["generation"]
+        time.sleep(0.2)
+    return start(client)
+
+
 def debugfs(image, command, *flags):
     # The first partition starts at 1 MiB.
     done = subprocess.run(["debugfs", *flags, "-R", command, f"{image}?offset=1048576"],
@@ -96,8 +107,7 @@ def stop_in_a_request(client):
     waited = time.monotonic() - asked
     print(f"  the request in the stopped guest failed after {waited:.2f} s: {reply}", flush=True)
     assert not reply["ok"] and waited < 2, (waited, reply)
-    wait_stopped(client)
-    second = start(client)
+    second = next_start(client, first)
     assert second > first, (first, second)
     assert vfs(client, "read", "/vol0/kept")["text"] == "before the stop"
 

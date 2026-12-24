@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -90,6 +91,13 @@ def compile_snap_init(src: Path, out_bin: Path) -> None:
         [compiler, "-O2", "-static", "-Wall", "-Wextra", str(src), "-o", str(out_bin)],
         check=True,
     )
+
+
+RANDOM = re.compile(r" random=([0-9a-f]+)")
+
+
+def without_random(serial: str) -> str:
+    return RANDOM.sub("", serial)
 
 
 def find_linux_kernel(explicit: Path | None) -> Path:
@@ -265,6 +273,7 @@ def main() -> None:
             )
             assert snap_entry is not None, listing
             assert snap_entry["version"] == 2 and snap_entry["has_platform"] is True, snap_entry
+            assert listing["snapshot_bytes"] == snap_entry["footprint_mib"] << 20, listing
 
             # 2. Restore Clone 1 with Google URL + first file grant.
             rst_timeout = 15000 if use_kvm else 60000
@@ -285,7 +294,7 @@ def main() -> None:
             assert "file=/grants/first.pdf " in c1["serial"], c1
             # The saved memory has TZ from its own start. The desktop has UTC. A program with TZ of its
             # own keeps this zone, because nobody can change the environment of a running program.
-            assert " zone=UTC+0000 kept=UTC+0000 kept_tz=OLD-0300 " in c1["serial"], c1
+            assert " zone=UTC+0000 kept=UTC+0000 kept_tz=OLD-0300 " in without_random(c1["serial"]), c1
             assert "before=55aa55aa12345678 after=cafe000000000001" in c1["serial"], c1
             print(
                 f"[clone1] ok fork_us={c1['fork_us']} total_us={c1['total_us']} "
@@ -313,7 +322,7 @@ def main() -> None:
             assert "SNAP_CLONE_OK gen=2 " in c2["serial"], c2
             assert "url=https://example.org " in c2["serial"], c2
             assert "file=/grants/second.txt " in c2["serial"], c2
-            assert " zone=JST+0900 kept=JST+0900 kept_tz=OLD-0300 " in c2["serial"], c2
+            assert " zone=JST+0900 kept=JST+0900 kept_tz=OLD-0300 " in without_random(c2["serial"]), c2
             assert "before=55aa55aa12345678 after=cafe000000000002" in c2["serial"], c2
             print(
                 f"[clone2] ok fork_us={c2['fork_us']} total_us={c2['total_us']} "
@@ -339,7 +348,7 @@ def main() -> None:
             assert "SNAP_CLONE_OK gen=3 " in c3["serial"], c3
             assert "url=https://www.google.com/search?q=cranos " in c3["serial"], c3
             assert "file=/grants/cold.bin " in c3["serial"], c3
-            assert " zone=JST+0900 kept=JST+0900 kept_tz=OLD-0300 " in c3["serial"], c3
+            assert " zone=JST+0900 kept=JST+0900 kept_tz=OLD-0300 " in without_random(c3["serial"]), c3
             assert "before=55aa55aa12345678 after=cafe000000000003" in c3["serial"], c3
             print(
                 f"[clone3-disk] ok fork_us={c3['fork_us']} total_us={c3['total_us']} "
@@ -348,10 +357,18 @@ def main() -> None:
                 flush=True,
             )
 
+            # Each clone asked Linux for random bytes right after its wake. So did two programs that
+            # already ran at the save. Equal bytes would give equal keys for TLS.
+            drawn = [RANDOM.findall(c["serial"]) for c in (c1, c2, c3)]
+            print(f"[random] {drawn}", flush=True)
+            assert [len(own) for own in drawn] == [3, 3, 3], drawn
+            assert len({number for own in drawn for number in own}) == 9, f"clones share random bytes: {drawn}"
+
             # 5. Delete snapshot and assert 100% FramePool reclamation (zero leaks).
             deleted = request("/vm/snapshots", {"name": "linux-test"}, method="DELETE", timeout=10.0)
             assert deleted.get("removed") == 1, deleted
             assert deleted["snapshots"]["sparse_guest_ram_bytes"] == 0, deleted
+            assert deleted["snapshots"]["snapshot_bytes"] == 0, deleted
             print("LINUX_SNAPSHOT_BOOT_PASS", flush=True)
         except Exception:
             if log.exists():

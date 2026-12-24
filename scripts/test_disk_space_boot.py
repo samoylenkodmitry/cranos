@@ -19,7 +19,7 @@ import tempfile
 import time
 
 from linux_guest import start_entry
-from test_home_files_boot import build_guest, must, text, wait
+from test_home_files_boot import build_guest, messages, must, text, wait
 from test_pooled_vfs_boot import (
     NET_CFG, CranosClient, Desktop, build_data_disk, build_image, build_initrd, build_storage_initrd,
     start_qemu, vfs, wait_present, wait_storage_ready,
@@ -72,10 +72,7 @@ class Disk:
 
     def messages(self):
         """The titles in the list of the messages."""
-        self.d.press(tag="bar:notices")
-        time.sleep(0.5)
-        titles = [c["label"] for c in self.d.controls(window="__notices") if c["label"] in (LOW, FAILED)]
-        self.d.press(tag="bar:notices")
+        titles = [label for label in messages(self.d) if label in (LOW, FAILED)]
         return sorted(titles)
 
     def banner(self):

@@ -636,6 +636,8 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      # The account has about 20 machines for all its repositories, and GitHub serves them in order.
+      max-parallel: 4
       matrix:
         suite: [desktop, updates, storage, workers, devices, programs, toolchain]
     steps:

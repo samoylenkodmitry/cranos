@@ -838,25 +838,11 @@ impl HeadlessProcess {
                         return None;
                     }
                 };
-                if !crate::pal::cpu_has_rdrand() {
-                    ENOSYS
-                } else {
-                    let mut buf = vec![0u8; len];
-                    let mut failed = false;
-                    for chunk in buf.chunks_mut(8) {
-                        let Some(word) = crate::pal::try_rdrand_u64() else {
-                            failed = true;
-                            break;
-                        };
-                        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
-                    }
-                    if failed {
-                        EAGAIN
-                    } else if self.space.write_user(a0, &buf) {
-                        len as i64
-                    } else {
-                        EFAULT
-                    }
+                let mut buf = vec![0u8; len];
+                match crate::pal::fill_random(&mut buf) {
+                    Err(_) => EAGAIN,
+                    Ok(()) if self.space.write_user(a0, &buf) => len as i64,
+                    Ok(()) => EFAULT,
                 }
             }
             SYS_READDIR => match self.read_scoped_path(a0, a1) {

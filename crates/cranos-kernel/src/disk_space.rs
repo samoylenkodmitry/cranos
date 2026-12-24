@@ -70,7 +70,7 @@ pub fn poll(shared: &Shared) -> bool {
     true
 }
 
-fn tell(shared: &Shared, vol: &str, title: String, text: impl Fn(&str) -> String) {
+pub(crate) fn tell(shared: &Shared, vol: &str, title: String, text: impl Fn(&str) -> String) {
     let mut s = shared.borrow_mut();
     let (disk, folder) = files_ui::disk_of(files_ui::disks(&s), vol);
     let text = text(&disk);
@@ -81,7 +81,7 @@ fn tell(shared: &Shared, vol: &str, title: String, text: impl Fn(&str) -> String
 
 /// The guest names no program in a request, so a shared guest with several programs has the name of
 /// the group.
-fn name_of(guest: Binding) -> String {
+pub(crate) fn name_of(guest: Binding) -> String {
     match zygote_bridge::programs_of(&live_window::catalog(), guest).as_slice() {
         [(launch, ..)] => live_window::trusted_label(guest, *launch),
         _ => live_window::trusted_label(guest, 0),

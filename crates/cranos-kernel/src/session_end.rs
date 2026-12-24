@@ -205,7 +205,9 @@ pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
 /// [`tools::start_guest`].
 pub fn start_fresh(app: usize) -> String {
     if let Some(entry) = live_window::catalog().get(app) {
-        forget_memory(&memory_name(entry));
+        let name = memory_name(entry);
+        crate::prepare::start_fresh(&name);
+        delete_memory(&name);
     }
     tools::start_guest(Some(app), false)
 }
@@ -219,6 +221,15 @@ pub fn memory_name(entry: &Entry) -> String {
 }
 
 fn forget_memory(name: &str) {
+    crate::prepare::look_again();
+    // A program without a home starts from its prepared copy again.
+    if crate::vm_snapshot_host::is_prepared(name) {
+        return;
+    }
+    delete_memory(name);
+}
+
+pub fn delete_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }
@@ -397,7 +408,11 @@ fn leave() {
     }
     SAVES_DISKS.store(false, Ordering::Release);
     storage_bridge::forget_last_eject();
-    if let Outcome::OutOfTime(names) = STATE.lock().outcome() {
+    let state = STATE.lock();
+    if !matches!(state.outcome(), Outcome::None) {
+        crate::card_test::forget();
+    }
+    if let Outcome::OutOfTime(names) = state.outcome() {
         crate::kprintln!("[session] no restart. Still open: {}", names.join(", "));
     }
 }
@@ -562,12 +577,16 @@ pub fn status_json() -> String {
 /// Works on `POST /reboot` and `POST /poweroff` and returns the answer. Nobody sits at the computer, so
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
-    let RemoteEnd::Begin(goal) = wish else {
-        cancel(SESSION);
-        return status_json();
-    };
     let names = programs().into_iter().map(|program| program.name).collect();
-    match request(goal, Origin::Remote) {
+    let (goal, begun) = match wish {
+        RemoteEnd::Cancel => {
+            cancel(SESSION);
+            return status_json();
+        }
+        RemoteEnd::Begin(goal) => (goal, request(goal, Origin::Remote)),
+        RemoteEnd::TestCard(test) => (Goal::Restart { entry: None }, crate::card_test::ask(test)),
+    };
+    match begun {
         Ok(()) => remote_answer(goal, names),
         Err(why) => format!("{}\n", serde_json::json!({"ok": false, "error": why})),
     }

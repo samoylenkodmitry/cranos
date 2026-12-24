@@ -1,7 +1,8 @@
 // A program with much memory for the test of a close. Each page has values that depend on its number,
 // on a random number of this run and on the version of its block. The key F3 checks all pages, writes
 // the result into the home and then changes every seventh block. The result shows if the memory is
-// whole and if it belongs to the same run. Each letter counts as typed text.
+// whole and if it belongs to the same run. Each letter counts as typed text. The second argument is a
+// text for the memory. Each of its letters is one too high, so no file of the test holds the text.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -9,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <time.h>
@@ -77,7 +79,7 @@ static int report(int checks, int keys, struct damage damage) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || getrandom(&run, sizeof(run), 0) != sizeof(run))
+    if (argc < 2 || argc > 3 || getrandom(&run, sizeof(run), 0) != sizeof(run))
         return 2;
     pages = strtoul(argv[1], NULL, 10) * 256;
     memory = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -86,6 +88,9 @@ int main(int argc, char **argv) {
         return 3;
     for (size_t page = 0; page < pages; page++)
         fill(page);
+    volatile char *text = argc == 3 ? calloc(256, PAGE) : NULL;
+    for (int i = 0; text && i < 256 * PAGE; i++)
+        text[i] = argv[2][i % strlen(argv[2])] - 1;
     Display *display = XOpenDisplay(NULL);
     if (!display)
         return 4;

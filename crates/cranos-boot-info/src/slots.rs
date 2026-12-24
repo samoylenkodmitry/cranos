@@ -24,6 +24,29 @@ pub struct BootInfoV2 {
     pub update: BootUpdate,
     pub esp_guid: [u8; 16],
     pub hibernate_location: HibernateLocation,
+    pub firmware_random: FirmwareRandom,
+}
+
+/// Random bytes of the firmware.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FirmwareRandom {
+    /// A loader without this field leaves other bytes here.
+    mark: u64,
+    bytes: [u8; 64],
+}
+
+impl FirmwareRandom {
+    const MARK: u64 = u64::from_le_bytes(*b"CRANRND1");
+    pub const NONE: Self = Self { mark: 0, bytes: [0; 64] };
+
+    pub const fn new(bytes: [u8; 64]) -> Self {
+        Self { mark: Self::MARK, bytes }
+    }
+
+    pub fn bytes(&self) -> Option<&[u8; 64]> {
+        (self.mark == Self::MARK).then_some(&self.bytes)
+    }
 }
 
 /// The EFI variable `HibernateLocation` of systemd. It exists while a Linux system sleeps on a disk.

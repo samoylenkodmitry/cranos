@@ -5,7 +5,8 @@ first  starts CranOS with an empty disk. It shows what a new user reads before t
 day    installs a browser, a second program in the same container and a package from the AUR. Then it
        types, copies, downloads, opens files, plays a sound, restarts and ends programs.
 full   starts from the disks of the case install and saves files until the disk is full.
-cold   starts from the disks of the case install, opens and closes one program and turns the computer off.
+cold   starts from the disks of the case install. It opens and closes one program, installs one more and
+       turns the computer off.
        After the next power on it starts each installed program once. A start must fork a stored
        container or a kept program. A cold start of Linux is a failure.
 many   starts more programs than CranOS can run at one time. The person must see the reason.
@@ -254,13 +255,15 @@ class Person:
 
         A second program of the same container comes into the window of the first one."""
         known, frames = self.sessions(), self.d.get("/vm/window").get("frames") or 0
+        at = len(self.log.read_text(errors="replace"))
         self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
         began = time.monotonic()
 
         def drawn():
             text = self.message()
             # The message of the program before this one can still be there.
-            failed = entry["label"] in text and ("could not" in text or "closed unexpectedly" in text)
+            failed = entry["label"] in text and any(
+                words in text for words in ("could not", "did not start", "closed unexpectedly"))
             assert not failed, text
             state = self.d.get("/vm/window")
             if state.get("surface_id") in surfaces(state) - known:
@@ -269,6 +272,7 @@ class Person:
             return state["surface_id"] if shared and state["frames"] > frames else None
 
         surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.05)
+        self.start_log = self.log.read_text(errors="replace")[at:]  # From the click to the first picture.
         self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
         time.sleep(6)
         self.steps.picture(entry["label"])
@@ -352,6 +356,14 @@ class Person:
         self.steps.number("restart until the desktop answers", round(time.monotonic() - at, 1), "s")
 
 
+def leads(d):
+    """Look into the list of messages for the way to the first program."""
+    d.press(tag="bar:notices")
+    texts = [c["label"] for c in d.controls(window="__notices")]
+    d.press(tag="bar:notices")
+    return any("Choose your first program" in text for text in texts)
+
+
 def first_start(p):
     steps, d = p.steps, p.d
     with steps("first look at the desktop"):
@@ -359,8 +371,7 @@ def first_start(p):
         steps.picture("desktop")
         shown = p.labels()
         steps.note(f"texts: {shown}")
-        if not any(word in text.lower() for text in shown for word in ("welcome", "start here", "first")):
-            steps.fault("an empty CranOS shows no hint about the first step")
+        wait_for("message about the first program", lambda: leads(d), 30, 1)  # CranOS still looks at the disks.
     with steps("the system menu can switch the computer off"):
         d.press(tag="bar:system")
         rows = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("menu:")]
@@ -383,7 +394,7 @@ def first_start(p):
         steps.picture("details")
         button = next(iter(d.controls(tag="installer:install")), None)
         told = [text for text in p.labels() if any(word in text.lower() for word in (
-            "pkgbuilder", "builder", "cannot", "not installed"))]
+            "one more file", "no longer on the disk", "pkgbuilder", "cannot"))]
         steps.note(f"texts about it: {told}, button: {button and button['enabled']}")
         if button and button["enabled"]:
             d.press(tag="installer:install")
@@ -408,9 +419,15 @@ def installs(p):
 
         assert wait_for("look at pkgbuilder.img", builder, 60)["venus"], "it has no Venus driver"
     with steps("install a browser"):
+        if p.catalog():
+            time.sleep(15)
+            assert not leads(d), "CranOS asks for the first program although programs are there"
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
+        assert not leads(d), "CranOS asks for the first program after its install"
     with steps("install a second program into the same container", needs=["install a browser"]):
+        if not args.second:
+            raise NotRun("no --second package")
         steps.ready()
         second = kept[1] or p.install(args.second, into=browser["label"])
         steps.note(f"row: {second}")
@@ -840,27 +857,39 @@ def quiet(p, seconds=100, limit=1500):
 
 
 def container_source(log, image):
-    """Read in the log of one start where its container came from. The value is None without a mark."""
-    if "[guest-boot-ms] role=app" in log:
+    """Read in the log of one start where its container came from. The value is None without a mark.
+
+    A start of Linux makes the start cold, also when the program came from a copy after it."""
+    if "[guest-boot-ms] role=app" in log or re.search(r"\[guest-smp\] .* launching .* guest", log):
         return "cold"
     forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", log)
-    for kind, name in forks:
-        if kind == "base" and name in ("@linux", image):
-            return "stored container"
-        if kind == "app" and name == image:
-            return "kept program"
-    return None
+    # One stored container can serve each image. The memory of a program belongs to its own image.
+    return next(("stored container" if kind == "base" else "kept program" for kind, name in forks
+                 if kind == "base" or name == image), None)
+
+
+def stored(p):
+    return [s["name"] for s in p.d.get("/vm/snapshots")["snapshots"]]
 
 
 def before_power_off(p):
-    """Open and close one of the installed programs. Nobody opens the others."""
+    """Open and close one of the installed programs. Install one more. Nobody opens the others."""
     steps, d = p.steps, p.d
     rows = [row for row in p.kept["rows"] if row]
     with steps("open and close one program"):
         quiet(p)
         p.start(rows[-1])
+        p.kept["opened"] = [rows[-1]["label"]]
         p.end_all()
         quiet(p)
+    with steps("install a program after the stored container was made"):
+        if not p.args.late:
+            raise NotRun("no --late package")
+        copies = [name for name in stored(p) if name.startswith("base:")]
+        steps.note(f"stored containers before the install: {copies}")
+        p.kept["rows"].append(p.install(p.args.late))
+        if not copies:
+            steps.fault("no stored container is there, so the next power on does not show whether an install spoils it")
     with steps("turn the computer off"):
         d.press(tag="bar:system")
         d.press(tag="menu:shutdown")
@@ -871,24 +900,58 @@ def before_power_off(p):
 
 def after_power_on(p):
     """Start each installed program once. The log names the source of its container."""
-    steps, d = p.steps, p.d
+    steps, starts = p.steps, {}
     # A person starts no service. CranOS must read its stored containers by itself.
     with steps("turn the computer on"):
         quiet(p)
-        stored = [s["name"] for s in d.get("/vm/snapshots")["snapshots"]]
-        steps.note(f"stored: {stored}")
+        steps.note(f"stored: {stored(p)}")
     for entry in [row for row in p.kept["rows"] if row]:
         with steps(f"first start of {entry['label']} after the power on", needs=["turn the computer on"]):
             steps.ready()
-            at = len(p.log.read_text(errors="replace"))
+            quiet(p, 15)  # CranOS writes the memory of the program before this one.
             p.start(entry)
-            text = p.log.read_text(errors="replace")[at:]
-            source = container_source(text, entry["image"])
-            seconds = steps.numbers[f"start of {entry['label']}"]
-            steps.note(f"{entry['label']}: {source}, {seconds} s to the first window")
+            source, seconds = container_source(p.start_log, entry["image"]), steps.numbers[f"start of {entry['label']}"]
+            if source == "kept program" and entry["label"] not in p.kept["opened"]:
+                source = "prepared after the install, never opened by a person"
+            starts[entry["label"]] = f"{source}, {seconds} s, load {os.getloadavg()[0]:.0f}"
+            steps.note(f"{entry['label']}: {starts[entry['label']]}")
             p.end_all()
             assert source, "the log does not name the source of the container"
             assert source != "cold", f"Linux started for this click, {seconds} s to the first window"
+    steps.numbers["first starts after the power on"] = starts
+
+
+def emulator_seconds():
+    """The processor time of the emulator. A real computer has no such number."""
+    ticks = 0
+    for pid in subprocess.run(["pgrep", "-P", str(os.getpid()), "qemu"], capture_output=True, text=True).stdout.split():
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        ticks += int(fields[11]) + int(fields[12])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def waiting(p, number, seconds=60):
+    """Nobody touches the computer. Measure what the open programs cost."""
+    d = p.d
+    time.sleep(20)
+    d.get("/desktop/pause")
+    before, used, began = d.get("/vm/status"), emulator_seconds(), time.monotonic()
+    time.sleep(seconds)
+    passed, used = time.monotonic() - began, emulator_seconds() - used
+    after = d.get("/vm/status")
+    name = f"{number} waiting programs"
+    pool = {key: after["vcpu_pool"][key] - before["vcpu_pool"].get(key, 0) for key in after["vcpu_pool"]}
+    for key, what in ("guest_us", "in the programs"), ("look_us", "for looks at them"):
+        if key in pool:
+            p.steps.number(f"{name}, core time {what}", round(pool[key] / passed / 1e4, 2), "% of one core")
+    if used:
+        # The idle cores of CranOS do not sleep in an emulator, so this number is large without a program too.
+        p.steps.note(f"{name}: the emulator uses {100 * used / passed:.0f} % of one core")
+    p.steps.note(f"{name}, processors in a second: {({k: round(v / passed) for k, v in pool.items() if v > 0})}")
+    p.steps.number(f"{name}, longest pause of the desktop", d.get("/desktop/pause")["longest_us"] / 1000, "ms")
+    p.steps.number(f"{name}, memory", after["vm_arena_used_bytes"] >> 20, "MiB")
+    rates = {key: round((value - before["smp_exits"][key]) / passed) for key, value in after["smp_exits"].items()}
+    p.steps.note(f"{name}, exits of the guests in a second: {({k: v for k, v in rates.items() if v})}")
 
 
 def many_programs(p):
@@ -897,8 +960,9 @@ def many_programs(p):
     entries = [e for e in p.catalog() if e["program"].startswith("many")]
     refused = None
     with steps("start more programs than CranOS can run"):
+        waiting(p, 0)
         for number, entry in enumerate(entries, 1):
-            known, p.said = p.sessions(), []
+            known, p.said, began = p.sessions(), [], time.monotonic()
             p.launcher(entry["label"], f"launcher:container:{p.index(entry)}")
 
             def seen():
@@ -914,7 +978,12 @@ def many_programs(p):
                 steps.picture(f"message for program {number}")
                 refused = entry
                 break
-            time.sleep(1)
+            steps.note(f"program {number}: window after {time.monotonic() - began:.1f} s")
+            time.sleep(3)
+            assert p.sessions() - known, f"program {number} ended at once"
+            if number in (1, 3):
+                waiting(p, number)
+        waiting(p, number - 1)
         assert refused, f"all {len(entries)} programs run. Give this case more of them"
         steps.number("programs at one time", number - 1)
         assert any("too many programs" in text for text in p.said), p.said
@@ -1114,7 +1183,7 @@ def boot(case, args):
             seed = tmp / "room.img"
             subprocess.run(["truncate", "-s", "2G", seed], check=True)
             files["/cranos/desktop.img"] = test_image(tmp, args.image, many=10)
-            catalog = "".join(f"desktop many{number}+ram=512 Program {number}\n" for number in range(1, 11))
+            catalog = "".join(f"desktop many{number}+ram=512{args.row} Program {number}\n" for number in range(1, 11))
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -1221,6 +1290,10 @@ def main():
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")
     parser.add_argument("--asks", default="vlc", help="program with a question at its first start, an empty text skips it")
+    parser.add_argument("--late", default="galculator",
+                        help="program for an install after the first stored container, an empty text skips it")
+    parser.add_argument("--row", default="", metavar="OPTIONS",
+                        help="more options for each program of the case many, such as +web")
     parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
     parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
     parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")

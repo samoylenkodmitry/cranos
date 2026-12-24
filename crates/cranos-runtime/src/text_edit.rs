@@ -74,6 +74,11 @@ impl TextEdit {
         Self { cursor, mark: cursor, len: text.len(), column: None }
     }
 
+    /// The range is selected, and the cursor stands at its end.
+    pub fn selecting(text: &str, range: Range<usize>) -> Self {
+        Self { mark: start_of_character(text, range.start), ..Self::at(text, range.end) }
+    }
+
     /// The same places, or the end of a text that changed somewhere else.
     pub fn within(self, text: &str) -> Self {
         let same = self.len == text.len() && text.is_char_boundary(self.cursor) && text.is_char_boundary(self.mark);

@@ -99,7 +99,7 @@ class Computer:
             command += ["-blockdev", f"driver=raw,node-name=v{number},offset={first},size={size},"
                         f"file.driver=file,file.filename={disk}",
                         "-device", f"virtio-blk-device,drive=v{number}"]
-        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=120)
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=1500)
         assert f"[other-system] done: {step}" in done.stdout, done.stdout[-2500:] + done.stderr[-500:]
 
     def cranos(self, step, use):

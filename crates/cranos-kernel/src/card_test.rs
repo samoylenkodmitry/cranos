@@ -13,12 +13,11 @@ use cranos_runtime::session_end::{Goal, Origin};
 
 use crate::cpu::{self, now_nanos};
 use crate::gpu_status::GpuStatus;
-use crate::svm::{self, TestCard};
+use crate::svm::{self, GRAPHICS_KERNEL_PATH, TestCard};
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, fb, gpu_bridge, iommu, power, session_end, smp};
 
 const ANSWER: &str = "/EFI/cranos/CARDTEST.TXT";
-const KERNEL: &str = "vol0:/boot/vmlinuz-linux-lts";
 const START_IMAGE: &str = "CRANOSBL.CPO";
 /// The restart of the test. Another restart or a power off runs no test.
 const RESTART: Goal = Goal::Restart { entry: None };
@@ -46,7 +45,7 @@ pub fn ask(request: Request) -> Result<(), &'static str> {
     if iommu::is_quarantined() {
         return Err("The graphics card had an error. Restart the computer first.");
     }
-    for file in [KERNEL, &request.image] {
+    for file in [GRAPHICS_KERNEL_PATH, &request.image] {
         ext4::OpenFile::open(file)?;
     }
     if !fat32::list_dir("/EFI/cranos")?.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(START_IMAGE)) {
@@ -84,7 +83,7 @@ pub fn run_before(goal: Goal) {
     let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
     let result = svm::boot_linux_bzimage_from_ext4(
-        KERNEL,
+        GRAPHICS_KERNEL_PATH,
         Some(&format!("/EFI/cranos/{START_IMAGE}")),
         Some(&request.image),
         2048,

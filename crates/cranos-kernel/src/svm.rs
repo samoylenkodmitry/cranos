@@ -6037,7 +6037,7 @@ fn application_result(
 
 /// The modules in the images with a graphics driver fit only to this kernel. The next images bring
 /// their own one (point 104 of issue 415).
-const GRAPHICS_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
+pub(crate) const GRAPHICS_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
 
 pub(crate) const GRAPHICS_IMAGE: &str = "vol0:/cranos/gpu-service.img";
 

@@ -321,11 +321,13 @@ pub(crate) fn reveal(surface: u64, index: usize, entry: &Entry) -> bool {
         }
         group.binding
     };
-    if let Err(reason) = enqueue_spawn_entry_on_binding(binding, Some(index), entry, None) {
-        crate::kprintln!("[zygote] '{}' does not start: {reason}", entry.label);
-        return false;
-    }
+    let ordered = enqueue_spawn_entry_on_binding(binding, Some(index), entry, None);
     if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        if let Err(reason) = ordered {
+            crate::kprintln!("[zygote] '{}' does not start: {reason}", entry.label);
+            group.hidden = true;
+            return false;
+        }
         let others: Vec<u32> =
             group.table.active_apps().filter(|app| app.program != entry.program()).map(|app| app.app_id).collect();
         for app_id in others {

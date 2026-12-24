@@ -282,6 +282,8 @@ pub enum HostVfsTarget {
     Data { rel: String, is_root: bool },
     Exfat { path: String, is_root: bool },
     Iso { path: String, is_root: bool },
+    /// A volume of a USB stick. Only its storage service can read it. See [`crate::sticks`].
+    Usb { path: String, is_root: bool },
     Ram { path: String, is_root: bool },
 }
 
@@ -308,7 +310,8 @@ impl HostVfsTarget {
             | Self::Vfat { path, .. }
             | Self::F2fs { path, .. }
             | Self::Exfat { path, .. }
-            | Self::Iso { path, .. } => {
+            | Self::Iso { path, .. }
+            | Self::Usb { path, .. } => {
                 let trimmed = path.trim_start_matches('/');
                 let (vol, rest) = match trimmed.split_once('/') {
                     Some((v, r)) => (v, r),
@@ -604,6 +607,12 @@ fn map_mount_and_tail(mount: &str, tail: &[&str]) -> Result<HostVfsTarget, i16> 
             is_root: joined_tail.is_empty(),
         });
     }
+    if let Some(num) = mount.strip_prefix(crate::sticks::PREFIX)
+        && is_ascii_digits(num)
+    {
+        let path = format!("/{mount}/{joined_tail}");
+        return Ok(HostVfsTarget::Usb { path, is_root: joined_tail.is_empty() });
+    }
     if mount == "ram" {
         let path = if joined_tail.is_empty() {
             String::from("/ram")
@@ -742,6 +751,10 @@ pub fn join_host_subpath(base: &HostVfsTarget, tail: &[&str]) -> Result<HostVfsT
                 is_root: false,
             })
         }
+        HostVfsTarget::Usb { path, .. } => Ok(HostVfsTarget::Usb {
+            path: format!("{}/{suffix}", path.trim_end_matches('/')),
+            is_root: false,
+        }),
         HostVfsTarget::Ram { path, .. } => Ok(HostVfsTarget::Ram {
             path: format!("{path}/{suffix}"),
             is_root: false,

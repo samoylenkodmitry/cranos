@@ -1,7 +1,10 @@
 //! Kernel host broker for the isolated single-owner multi-FS `storage-service` micro-VM.
 //!
+//! Each start of the storage service has a [`Service`] with the state of its requests. The table of
+//! the partitions tells which service has a volume.
+//!
 //! Coordinates exclusive physical partition leases ([`StorageLeaseTable`]), bounds-checked
-//! VirtIO-blk sector I/O proxying (`STORAGE_PART_BLK_CHANNEL`), and synchronous bulk `VFS2`
+//! VirtIO-blk sector I/O proxying ([`StoragePartBlkChannel`]), and synchronous bulk `VFS2`
 //! POSIX RPCs (`HC_STORAGE_SVC_HELLO`, `HC_STORAGE_SVC_RECV`, `HC_STORAGE_SVC_SEND`) so
 //! multiple concurrent containers and CranOS native apps share `ext4`, `ntfs3`, `btrfs`,
 //! `xfs`, `exfat`, `vfat`, `f2fs`, and `iso9660` partitions safely without dual-mount corruption.
@@ -13,8 +16,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
+use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
 };
@@ -46,29 +51,94 @@ pub(crate) const HC_STORAGE_SVC_RECV: u64 = 0xC4A0_0016;
 pub(crate) const HC_STORAGE_SVC_SEND: u64 = 0xC4A0_0017;
 
 pub(crate) static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
-static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
-static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 /// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
-static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
-static NEW_ENTRIES_TAKE_OWNER: AtomicBool = AtomicBool::new(false);
-static MARKS_HOMES: AtomicBool = AtomicBool::new(false);
-static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
-/// The service took an eject. It ends by itself when everything is saved.
-static EJECT_RECEIVED: AtomicBool = AtomicBool::new(false);
-static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
-static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
-static SERVICE_POOLED_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// One storage guest and the requests to its volumes.
+pub struct Service {
+    /// The number of the present start, or 0 without one. No two starts have the same number.
+    generation: AtomicU64,
+    ready: AtomicBool,
+    guests_stay_in_folder: AtomicBool,
+    new_entries_take_owner: AtomicBool,
+    marks_homes: AtomicBool,
+    stopping: AtomicBool,
+    /// The service took an eject. It ends by itself when everything is saved.
+    eject_received: AtomicBool,
+    /// The desktop core waited in vain for a stick behind this service.
+    slow: AtomicBool,
+    polling: AtomicBool,
+    pooled_slot: AtomicU32,
+    pub(crate) disks: StoragePartBlkChannel,
+    broker: SpinMutex<StorageRpcBroker>,
+    rpc: RpcMailbox,
+    /// The volumes of a service that still gets the open claims. Lock this before `broker`. Lock
+    /// `LEASES` after both.
+    opening: SpinMutex<Option<Opening>>,
+    last_eject: SpinMutex<Option<LastEject>>,
+}
+
+/// The storage guests that can run at the same time: one for the disks in the computer and one for
+/// each open USB stick.
+static SERVICES: [Service; 1 + sticks::OPEN] =
+    [Service::new(0), Service::new(1), Service::new(2), Service::new(3), Service::new(4)];
+
+/// The service with the disks in the computer.
+pub(crate) fn main_service() -> &'static Service {
+    &SERVICES[0]
+}
+
+pub(crate) fn services() -> &'static [Service] {
+    &SERVICES
+}
+
+/// The service for the open stick at this place. See [`crate::sticks`].
+pub(crate) fn stick_service(place: usize) -> &'static Service {
+    &SERVICES[1 + place]
+}
+
+/// The service that opens this volume. A closed stick has none.
+fn service_for_volume(vol: &str) -> Option<&'static Service> {
+    if sticks::is_stick(vol) { crate::sticks::place(vol).map(stick_service) } else { Some(main_service()) }
+}
+
+/// Returns true when the service of this volume takes requests.
+pub fn is_ready_for(vol: &str) -> bool {
+    service_for_volume(vol).is_some_and(Service::is_ready)
+}
+
+/// Starts the service of this volume when it does not run.
+pub async fn ensure_ready_for(vol: &str) -> Result<(), String> {
+    if sticks::is_stick(vol) { crate::sticks::open(vol).await } else { ensure_service_ready().await }
+}
+
+fn service_with(generation: u64) -> Option<&'static Service> {
+    SERVICES.iter().find(|service| generation != 0 && service.generation() == generation)
+}
+
+/// The service that got the request. A ticket names it.
+fn service_for(ticket: RpcTicket) -> &'static Service {
+    SERVICES.get(ticket.broker()).unwrap_or(main_service())
+}
+
+/// Advances the requests of the storage guests to their disks.
+pub(crate) fn serve_disks() {
+    for service in &SERVICES {
+        service.serve_disks();
+    }
+}
 
 /// One partition of the storage guest. It has its own view of the disk, so a lost write of this
 /// partition gives an error to its next flush, also when another partition sent a flush before.
 struct Part {
     channel: ApBlkChannel,
     disk: SpinMutex<Option<OpenDisk>>,
+    /// The answer of a USB disk comes here.
+    usb: SpinMutex<Option<crate::xhci::Reply>>,
 }
 
 /// The requests of the storage guest to its partitions. [`StorageLeaseTable`] checks the bounds.
@@ -85,6 +155,7 @@ impl StoragePartBlkChannel {
                 Part {
                     channel: ApBlkChannel::new(),
                     disk: SpinMutex::new(None),
+                    usb: SpinMutex::new(None),
                 }
             }; MAX_STORAGE_PARTITIONS],
         }
@@ -115,21 +186,13 @@ impl StoragePartBlkChannel {
         self.generation.store(generation, Ordering::Release);
         for (index, part) in self.parts.iter().enumerate() {
             part.channel.reset();
+            *part.usb.lock() = None;
             *part.disk.lock() = slots
                 .iter()
                 .find(|slot| slot.slot == index)
                 // Another drive than NVMe has no entry.
                 .and_then(|slot| OpenDisk::new(slot.desc.disk_idx).ok());
         }
-    }
-
-    /// Advances the requests and wakes the storage guest for each reply.
-    pub fn service_once(&self) -> bool {
-        let ended = self.step();
-        if ended {
-            wake_service_vcpu0();
-        }
-        ended
     }
 
     /// Advances the requests of the storage guest with strict partition bounds. Returns `true`
@@ -140,11 +203,19 @@ impl StoragePartBlkChannel {
         for (slot, part) in self.parts.iter().enumerate() {
             ended |= part.channel.step(|request, job| {
                 let mut disk = part.disk.lock();
+                let mut usb = part.usb.lock();
                 if let Some(request) = request {
+                    *usb = None;
                     match start(generation, slot, request, *disk) {
-                        Ok(started) => *job = Some(started),
+                        Ok(Started::Nvme(started)) => *job = Some(started),
+                        Ok(Started::Usb(reply)) => *usb = Some(reply),
                         Err(reply) => return Some(reply),
                     }
+                }
+                if let Some(reply) = &*usb {
+                    let data = reply.take()?;
+                    *usb = None;
+                    return Some(data.map(Bytes::from).map_err(|_| ()));
                 }
                 let Some(job) = job else {
                     return Some(Err(()));
@@ -158,8 +229,14 @@ impl StoragePartBlkChannel {
     }
 }
 
-/// Returns the reply to a request that needs no job.
-fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Job, Reply> {
+/// A request that a disk works on.
+enum Started {
+    Nvme(Job),
+    Usb(crate::xhci::Reply),
+}
+
+/// Returns the reply to a request that is complete at once.
+fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Started, Reply> {
     let (offset, len) = match &request {
         Request::Read(offset, len) => (*offset, *len),
         Request::Write(offset, data) => (*offset, data.len()),
@@ -176,6 +253,9 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Err(())
         })?;
     let Some(disk) = disk else {
+        if let (Request::Read(..), Some(number)) = (&request, crate::block::usb_number(index)) {
+            return Ok(Started::Usb(crate::xhci::read(number, offset, len)));
+        }
         // Only NVMe disks accept writes.
         return Err(match request {
             Request::Read(..) => {
@@ -187,61 +267,104 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Request::Flush => Ok(Bytes::default()),
         });
     };
-    Ok(match request {
+    Ok(Started::Nvme(match request {
         Request::Read(..) => Job::read(disk, vec![(offset, len)]),
         Request::Write(_, data) => Job::write(disk, vec![(offset, len)], data),
         Request::Flush => Job::flush(disk),
-    })
+    }))
 }
 
-pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();
-
-static RPC_BROKER: SpinMutex<StorageRpcBroker> = SpinMutex::new(StorageRpcBroker::new());
-static RPC: RpcMailbox = RpcMailbox::new();
-/// The volumes of a service that still gets the open claims. Lock this before `RPC_BROKER`. Lock
-/// `LEASES` after both.
-static OPENING: SpinMutex<Option<Opening>> = SpinMutex::new(None);
-
-fn wake_service_vcpu0() {
-    if SERVICE_POLLING.load(Ordering::SeqCst) {
-        return;
+impl Service {
+    /// `index` is the place in [`SERVICES`].
+    const fn new(index: usize) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            ready: AtomicBool::new(false),
+            guests_stay_in_folder: AtomicBool::new(false),
+            new_entries_take_owner: AtomicBool::new(false),
+            marks_homes: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            eject_received: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
+            pooled_slot: AtomicU32::new(u32::MAX),
+            disks: StoragePartBlkChannel::new(),
+            broker: SpinMutex::new(StorageRpcBroker::numbered(index)),
+            rpc: RpcMailbox::new(),
+            opening: SpinMutex::new(None),
+            last_eject: SpinMutex::new(None),
+        }
     }
-    let pooled = SERVICE_POOLED_SLOT.load(Ordering::Acquire);
-    if pooled != u32::MAX && crate::svm_smp::wake_app_vcpu0(pooled as usize) {
-        return;
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
-    let apic = SERVICE_WAKE_APIC.load(Ordering::Acquire);
-    if apic != u32::MAX {
-        crate::smp::wake_ap(apic);
+
+    fn stays_in_folder(&self) -> bool {
+        self.guests_stay_in_folder.load(Ordering::Acquire)
+    }
+
+    fn eject_received(&self) -> bool {
+        self.eject_received.load(Ordering::Acquire)
+    }
+
+    fn wake(&self) {
+        if self.polling.load(Ordering::SeqCst) {
+            return;
+        }
+        let pooled = self.pooled_slot.load(Ordering::Acquire);
+        if pooled != u32::MAX {
+            crate::svm_smp::wake_app_vcpu0(pooled as usize);
+        }
+    }
+
+    pub(crate) fn set_pooled_slot(&self, slot: Option<usize>) {
+        self.pooled_slot.store(slot.map_or(u32::MAX, |slot| slot as u32), Ordering::Release);
+    }
+
+    pub(crate) fn set_polling(&self, polling: bool) {
+        self.polling.store(polling, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_rpc(&self) -> bool {
+        self.rpc.pending()
+    }
+
+    #[inline]
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// The desktop core has work for the task of this guest.
+    pub(crate) fn needs_poll(&self) -> bool {
+        self.disks.has_pending() || !self.is_ready() || self.is_stopping()
+    }
+
+    /// Advances the requests to the disks and wakes the storage guest for each reply.
+    pub(crate) fn serve_disks(&self) -> bool {
+        let ended = self.disks.step();
+        if ended {
+            self.wake();
+        }
+        ended
     }
 }
 
-pub(crate) fn set_service_wake_target(pooled_slot: Option<usize>, dedicated_apic: Option<u32>) {
-    SERVICE_POOLED_SLOT.store(pooled_slot.map_or(u32::MAX, |s| s as u32), Ordering::Release);
-    SERVICE_WAKE_APIC.store(dedicated_apic.unwrap_or(u32::MAX), Ordering::Release);
-}
-
-pub(crate) fn set_service_polling(polling: bool) {
-    SERVICE_POLLING.store(polling, Ordering::SeqCst);
-}
-
-#[inline]
-pub(crate) fn has_pending_rpc_for_service() -> bool {
-    RPC.pending()
-}
-
-#[inline]
-pub(crate) fn is_service_stopping() -> bool {
-    SERVICE_STOPPING.load(Ordering::Acquire)
-}
-
+/// Returns true when the service with the disks of the computer takes requests.
 #[inline]
 pub fn is_service_ready() -> bool {
-    SERVICE_READY.load(Ordering::Acquire)
+    main_service().is_ready()
 }
 
-/// Scans all discovered NVMe, SATA AHCI, and USB partitions, probes their filesystems,
+/// Scans all discovered NVMe and SATA AHCI partitions, probes their filesystems,
 /// and registers any newly found partitions in the single-owner [`StorageLeaseTable`].
+/// [`crate::sticks`] does the same for USB sticks, because they come and go.
 pub fn refresh_partitions() {
     let mut next_idx = [0usize; 9];
     let fs_slot = |fs: FsKind| -> usize {
@@ -259,8 +382,7 @@ pub fn refresh_partitions() {
     };
 
     let mut discovered = Vec::new();
-    let count = crate::block::disk_count();
-    for disk_idx in 0..count {
+    for disk_idx in 0..crate::block::inside_count() {
         let Some(info) = crate::block::disk_info(disk_idx) else {
             continue;
         };
@@ -333,7 +455,7 @@ pub fn release_legacy_range(disk_idx: usize, byte_start: u64, byte_len: u64) {
 
 fn find_sleeping_linux() -> bool {
     let mut partitions = Vec::new();
-    for disk in 0..crate::block::disk_count() {
+    for disk in 0..crate::block::inside_count() {
         let found = crate::block::disk_partitions(disk);
         if let (Some(info), true) = (crate::block::disk_info(disk), found.is_empty()) {
             partitions.push((disk, 0, info.total_sectors.saturating_mul(info.sector_size as u64)));
@@ -345,6 +467,14 @@ fn find_sleeping_linux() -> bool {
     })
 }
 
+/// Leases the partitions of the open stick at this place for its service.
+pub(crate) fn begin_stick_session(place: usize, number: usize) -> (u64, Vec<LeasedPartitionSlot>) {
+    let disk = crate::block::usb_disk(number);
+    let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index == disk);
+    stick_service(place).begin(generation, &slots);
+    (generation, slots)
+}
+
 /// Acquires exclusive single-owner partition leases for a new `storage-service` launch.
 pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
@@ -354,34 +484,69 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
         crate::kprintln!("[storage] {ASLEEP}");
         crate::zygote_bridge::set_notice(String::from(ASLEEP));
     }
-    SERVICE_READY.store(false, Ordering::Release);
-    SERVICE_STOPPING.store(false, Ordering::Release);
-    EJECT_RECEIVED.store(false, Ordering::Release);
-    let (generation, slots) = LEASES.lock().claim_partitions_for_service();
-    STORAGE_PART_BLK_CHANNEL.open(generation, &slots);
-    RPC.start(generation);
-    ACTIVE_GEN.store(generation, Ordering::Release);
+    let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index < crate::block::inside_count());
+    main_service().begin(generation, &slots);
     (generation, slots)
 }
 
-/// Releases all partition leases and aborts any waiting RPC when `storage-service` exits.
-pub(crate) fn end_service_session(generation: u64) {
-    close_volumes();
-    SERVICE_STOPPING.store(false, Ordering::Release);
-    SERVICE_POLLING.store(false, Ordering::SeqCst);
-    set_service_wake_target(None, None);
-    STORAGE_PART_BLK_CHANNEL.abort();
-    RPC.abort(generation);
-    let _ = LEASES.lock().release_service_generation(generation);
-    let _ = ACTIVE_GEN.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+impl Service {
+    fn begin(&self, generation: u64, slots: &[LeasedPartitionSlot]) {
+        self.ready.store(false, Ordering::Release);
+        self.stopping.store(false, Ordering::Release);
+        self.eject_received.store(false, Ordering::Release);
+        self.slow.store(false, Ordering::Release);
+        self.disks.open(generation, slots);
+        self.rpc.start(generation);
+        self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Ends the guest without an eject, because its disk is gone or cannot be used. Each open request
+    /// ends with an error.
+    pub(crate) fn disconnect(&self) {
+        // A guest that still loads its kernel has no number. A later call ends it.
+        if self.generation() == 0 || self.is_stopping() {
+            return;
+        }
+        self.stopped();
+        self.stopping.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    /// Returns true when the guest opened at least one volume.
+    pub(crate) fn has_volumes(&self) -> bool {
+        LEASES.lock().has_mounted(self.generation())
+    }
+
+    /// Like [`Service::eject`]. The desktop runs on.
+    pub(crate) async fn eject_later(&self) -> Result<(), String> {
+        let generation = self.generation();
+        self.may_eject()?;
+        let _ = LEASES.lock().begin_unmount(generation);
+        let ticket = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX);
+        let reply = match ticket {
+            Ok(ticket) => wait_for_rpc_async(ticket).await,
+            Err(status) => Err(status),
+        };
+        self.end_eject(generation, reply)
+    }
+
+    /// Releases all partition leases and aborts any waiting RPC when `storage-service` exits.
+    pub(crate) fn end(&self, generation: u64) {
+        self.close_volumes();
+        self.stopping.store(false, Ordering::Release);
+        self.set_polling(false);
+        self.set_pooled_slot(None);
+        self.disks.abort();
+        self.rpc.abort(generation);
+        let _ = LEASES.lock().release_service_generation(generation);
+        let _ = self.generation.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 /// Returns `Some((generation, rw))` if `vol_name` is actively mounted by `storage-service`.
 pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
-    if !SERVICE_READY.load(Ordering::Acquire) {
-        return None;
-    }
-    LEASES.lock().active_service_vol(vol_name)
+    let found = LEASES.lock().active_service_vol(vol_name)?;
+    service_with(found.0)?.is_ready().then_some(found)
 }
 
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.
@@ -406,111 +571,30 @@ pub fn why_read_only(vol: &str) -> String {
     if LEASES.lock().linux_is_asleep {
         return String::from(ASLEEP);
     }
+    if sticks::is_stick(vol) {
+        return String::from("CranOS only reads USB sticks.");
+    }
     format!("The storage service cannot write to '{vol}'. Eject the disks and try again. An old STORAGE.CPO can be the reason too.")
 }
 
 /// Returns true when the running service follows no link that a guest made.
 pub fn guests_stay_in_folder() -> bool {
-    GUESTS_STAY_IN_FOLDER.load(Ordering::Acquire)
+    main_service().stays_in_folder()
+}
+
+/// Like [`guests_stay_in_folder`] for the service of this volume.
+pub fn requests_stay_inside(vol: &str) -> bool {
+    service_for_volume(vol).is_some_and(Service::stays_in_folder)
 }
 
 /// Returns true when a new file gets the owner of its folder. An older service leaves it to root.
 pub fn new_entries_take_owner() -> bool {
-    NEW_ENTRIES_TAKE_OWNER.load(Ordering::Acquire)
+    main_service().new_entries_take_owner.load(Ordering::Acquire)
 }
 
 /// Returns true when the service knows [`cranos_runtime::home_mark`].
 pub fn marks_homes() -> bool {
-    MARKS_HOMES.load(Ordering::Acquire)
-}
-
-/// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
-/// and the names of features).
-pub(crate) fn handle_hello(report: &[u8]) -> u64 {
-    let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    if generation == 0 {
-        return u64::MAX;
-    }
-    let Ok(text) = core::str::from_utf8(report) else {
-        return u64::MAX;
-    };
-    let volumes: Vec<_> = text
-        .lines()
-        .filter_map(|line| line.trim().split_once(':'))
-        .map(|(vol, mode)| (String::from(vol), mode == "rw"))
-        .collect();
-    let confirmed = volumes.len() as u64;
-    let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
-    if !confined {
-        crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
-    }
-    GUESTS_STAY_IN_FOLDER.store(confined, Ordering::Release);
-    let owner = text.lines().any(|line| line.trim() == FOLDER_OWNER_FEATURE);
-    NEW_ENTRIES_TAKE_OWNER.store(owner, Ordering::Release);
-    let marks = text.lines().any(|line| line.trim() == HOME_MARK_FEATURE);
-    if !marks {
-        crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
-    }
-    MARKS_HOMES.store(marks, Ordering::Release);
-    let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
-    let mut opening = OPENING.lock();
-    let now = crate::cpu::now_nanos();
-    *opening = Some(Opening::new(&mut RPC_BROKER.lock(), generation, protects, volumes, now));
-    drop(opening);
-    open_volumes();
-    confirmed
-}
-
-/// Opens the volumes of a new service after its answers to the open claims.
-fn open_volumes() {
-    let mut opening = OPENING.lock();
-    if opening.as_mut().is_some_and(|new| new.poll(&mut RPC_BROKER.lock()))
-        && let Some(new) = opening.take()
-    {
-        new.finish();
-        SERVICE_READY.store(true, Ordering::Release);
-        crate::smp::wake_bsp();
-    }
-}
-
-/// Closes all volumes for requests.
-fn close_volumes() {
-    let mut opening = OPENING.lock();
-    SERVICE_READY.store(false, Ordering::Release);
-    if let Some(new) = opening.take() {
-        new.cancel(&mut RPC_BROKER.lock());
-    }
-}
-
-/// Handles `HC_STORAGE_SVC_RECV`: passes the pending `VFS2` request frame to `deliver` and returns
-/// its length, or `0` without a request.
-pub(crate) fn handle_recv<E>(
-    max_buf: usize,
-    deliver: impl FnOnce(&[u8; HEADER_BYTES], &[u8]) -> Result<(), E>,
-) -> Result<usize, E> {
-    let max_pay = max_buf.saturating_sub(HEADER_BYTES).min(MAX_VFS_BULK_PAYLOAD_BYTES);
-    let received = RPC.receive(|op, frame| {
-        let payload = &frame.payload[..frame.payload.len().min(max_pay)];
-        let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
-            cranos_runtime::vfs_bridge::VfsReplyHeader {
-                magic: VFS2_MAGIC,
-                op,
-                status: frame.status,
-                arg0: frame.arg0,
-                arg1: frame.arg1,
-                payload_len: payload.len(),
-                aux0: frame.aux0,
-                aux1: frame.aux1,
-            },
-        );
-        deliver(&hdr, payload)?;
-        // The mailbox is locked here, so a request that is out of time is never marked.
-        if op == OP_SYNC_UNMOUNT {
-            EJECT_RECEIVED.store(true, Ordering::Release);
-        }
-        Ok(HEADER_BYTES + payload.len())
-    })?;
-    Ok(received.unwrap_or(0))
+    main_service().marks_homes.load(Ordering::Acquire)
 }
 
 /// Counts the hypercalls that the storage program repeats after a page fault.
@@ -526,61 +610,184 @@ pub(crate) fn note_page_fault(fault: PageFault) {
     }
 }
 
-/// Ends the open request when the storage guest stops. `tools::poll_guest` then finishes the
-/// session, because it polls each guest that is not ready.
-pub(crate) fn service_stopped() {
-    let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    close_volumes();
-    RPC.abort(generation);
-    RPC_BROKER.lock().abort_generation(generation);
-}
-
-/// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
-pub(crate) fn handle_send(reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool {
-    let message = reply.and_then(|(hdr, payload)| {
-        if hdr[..4] != VFS2_MAGIC.to_le_bytes() {
-            return None;
+impl Service {
+    /// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
+    /// and the names of features).
+    pub(crate) fn handle_hello(&self, report: &[u8]) -> u64 {
+        let generation = self.generation();
+        if generation == 0 {
+            return u64::MAX;
         }
-        let op = u16::from_le_bytes([hdr[4], hdr[5]]);
-        let data = VfsMessage {
-            status: i16::from_le_bytes([hdr[6], hdr[7]]),
-            arg0: u64::from_le_bytes(hdr[8..16].try_into().ok()?),
-            arg1: u32::from_le_bytes(hdr[16..20].try_into().ok()?),
-            aux0: u32::from_le_bytes(hdr[24..28].try_into().ok()?),
-            aux1: u32::from_le_bytes(hdr[28..32].try_into().ok()?),
-            payload,
+        let Ok(text) = core::str::from_utf8(report) else {
+            return u64::MAX;
         };
-        Some((op, data))
-    });
-    let accepted = RPC.complete(message);
-    crate::smp::wake_bsp();
-    accepted
+        let volumes: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.trim().split_once(':'))
+            .map(|(vol, mode)| (String::from(vol), mode == "rw"))
+            .collect();
+        let confirmed = volumes.len() as u64;
+        let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
+        if !confined {
+            crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
+        }
+        self.guests_stay_in_folder.store(confined, Ordering::Release);
+        let owner = text.lines().any(|line| line.trim() == FOLDER_OWNER_FEATURE);
+        self.new_entries_take_owner.store(owner, Ordering::Release);
+        let marks = text.lines().any(|line| line.trim() == HOME_MARK_FEATURE);
+        if !marks {
+            crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
+        }
+        self.marks_homes.store(marks, Ordering::Release);
+        let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
+        let mut opening = self.opening.lock();
+        let now = crate::cpu::now_nanos();
+        *opening = Some(Opening::new(&mut self.broker.lock(), generation, protects, volumes, now));
+        drop(opening);
+        self.open_volumes();
+        confirmed
+    }
+
+    /// Opens the volumes of a new service after its answers to the open claims.
+    fn open_volumes(&self) {
+        let mut opening = self.opening.lock();
+        if opening.as_mut().is_some_and(|new| new.poll(&mut self.broker.lock()))
+            && let Some(new) = opening.take()
+        {
+            new.finish();
+            self.ready.store(true, Ordering::Release);
+            crate::smp::wake_bsp();
+        }
+    }
+
+    /// Closes all volumes for requests.
+    fn close_volumes(&self) {
+        let mut opening = self.opening.lock();
+        self.ready.store(false, Ordering::Release);
+        if let Some(new) = opening.take() {
+            new.cancel(&mut self.broker.lock());
+        }
+    }
+
+    /// Handles `HC_STORAGE_SVC_RECV`: passes the pending `VFS2` request frame to `deliver` and returns
+    /// its length, or `0` without a request.
+    pub(crate) fn handle_recv<E>(
+        &self,
+        max_buf: usize,
+        deliver: impl FnOnce(&[u8; HEADER_BYTES], &[u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let max_pay = max_buf.saturating_sub(HEADER_BYTES).min(MAX_VFS_BULK_PAYLOAD_BYTES);
+        let received = self.rpc.receive(|op, frame| {
+            let payload = &frame.payload[..frame.payload.len().min(max_pay)];
+            let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
+                cranos_runtime::vfs_bridge::VfsReplyHeader {
+                    magic: VFS2_MAGIC,
+                    op,
+                    status: frame.status,
+                    arg0: frame.arg0,
+                    arg1: frame.arg1,
+                    payload_len: payload.len(),
+                    aux0: frame.aux0,
+                    aux1: frame.aux1,
+                },
+            );
+            deliver(&hdr, payload)?;
+            // The mailbox is locked here, so a request that is out of time is never marked.
+            if op == OP_SYNC_UNMOUNT {
+                self.eject_received.store(true, Ordering::Release);
+            }
+            Ok(HEADER_BYTES + payload.len())
+        })?;
+        Ok(received.unwrap_or(0))
+    }
+
+    /// Ends the open request when the storage guest stops. `tools::poll_guest` then finishes the
+    /// session, because it polls each guest that is not ready.
+    pub(crate) fn stopped(&self) {
+        let generation = self.generation();
+        self.close_volumes();
+        self.rpc.abort(generation);
+        self.broker.lock().abort_generation(generation);
+    }
+
+    /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
+    pub(crate) fn handle_send(&self, reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool {
+        let message = reply.and_then(|(hdr, payload)| {
+            if hdr[..4] != VFS2_MAGIC.to_le_bytes() {
+                return None;
+            }
+            let op = u16::from_le_bytes([hdr[4], hdr[5]]);
+            let data = VfsMessage {
+                status: i16::from_le_bytes([hdr[6], hdr[7]]),
+                arg0: u64::from_le_bytes(hdr[8..16].try_into().ok()?),
+                arg1: u32::from_le_bytes(hdr[16..20].try_into().ok()?),
+                aux0: u32::from_le_bytes(hdr[24..28].try_into().ok()?),
+                aux1: u32::from_le_bytes(hdr[28..32].try_into().ok()?),
+                payload,
+            };
+            Some((op, data))
+        });
+        let accepted = self.rpc.complete(message);
+        crate::smp::wake_bsp();
+        accepted
+    }
 }
 
 pub(crate) const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
 
-fn pump_rpc_broker() {
-    while STORAGE_PART_BLK_CHANNEL.service_once() {}
-    let need_wake = RPC_BROKER.lock().advance(crate::cpu::now_nanos(), &RPC);
-    if need_wake {
-        wake_service_vcpu0();
+impl Service {
+    /// Advances the requests to the disks and to the service.
+    pub(crate) fn pump(&self) {
+        while self.serve_disks() {}
+        let need_wake = self.broker.lock().advance(crate::cpu::now_nanos(), &self.rpc);
+        if need_wake {
+            self.wake();
+        }
+        self.open_volumes();
     }
-    open_volumes();
+
+    fn enqueue(&self, generation: u64, op: u16, request: VfsMessage, deadline_ns: u64) -> Result<RpcTicket, i16> {
+        let sent = self.put(&mut self.broker.lock(), generation, op, request, deadline_ns);
+        self.wake_for(sent)
+    }
+
+    /// Puts a request into the locked broker. The second value tells if the service needs a wake.
+    fn put(
+        &self,
+        broker: &mut StorageRpcBroker,
+        generation: u64,
+        op: u16,
+        request: VfsMessage,
+        deadline_ns: u64,
+    ) -> Result<(RpcTicket, bool), i16> {
+        let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
+        Ok((ticket, broker.advance(crate::cpu::now_nanos(), &self.rpc)))
+    }
+
+    /// Call this without the lock of the broker.
+    fn wake_for(&self, sent: Result<(RpcTicket, bool), i16>) -> Result<RpcTicket, i16> {
+        let (ticket, need_wake) = sent?;
+        if need_wake {
+            self.wake();
+        }
+        Ok(ticket)
+    }
 }
 
 /// Sends a request to one start of the service, also before its volumes open. Nobody waits for the
 /// answer.
 pub(crate) fn leave_message(generation: u64, op: u16, request: VfsMessage) {
+    let Some(service) = service_with(generation) else { return };
     let now = crate::cpu::now_nanos();
     let need_wake = {
-        let mut broker = RPC_BROKER.lock();
+        let mut broker = service.broker.lock();
         if let Ok(ticket) = broker.enqueue(generation, op, request, now.saturating_add(VFS2_RPC_TIMEOUT_NS)) {
             broker.leave(ticket);
         }
-        broker.advance(now, &RPC)
+        broker.advance(now, &service.rpc)
     };
     if need_wake {
-        wake_service_vcpu0();
+        service.wake();
     }
 }
 
@@ -621,10 +828,15 @@ pub fn submit_while(
     request: VfsMessage,
     go_on: Option<&mut dyn FnMut() -> bool>,
 ) -> Option<Result<RpcTicket, i16>> {
+    let generation = match generation_for(vol_name, require_rw) {
+        Ok(generation) => generation,
+        Err(status) => return Some(Err(status)),
+    };
+    let Some(service) = service_with(generation) else { return Some(Err(STATUS_EIO)) };
     let mut broker = match go_on {
-        None => RPC_BROKER.lock(),
+        None => service.broker.lock(),
         Some(go_on) => loop {
-            if let Some(broker) = RPC_BROKER.try_lock() {
+            if let Some(broker) = service.broker.try_lock() {
                 break broker;
             }
             if !go_on() {
@@ -634,84 +846,66 @@ pub fn submit_while(
         },
     };
     let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
-    let sent = enqueue(&mut broker, vol_name, require_rw, op, request, deadline_ns);
+    // An eject on the desktop core closes the volume first and sends its request after that. This looks
+    // at the volume again under the lock of the broker, so no request of a guest comes behind the eject.
+    let sent = match generation_for(vol_name, require_rw) {
+        Ok(now) if now == generation => service.put(&mut broker, generation, op, request, deadline_ns),
+        Ok(_) => Err(STATUS_EIO),
+        Err(status) => Err(status),
+    };
     drop(broker);
-    Some(wake_for(sent))
+    Some(service.wake_for(sent))
 }
 
-/// Puts a request into the locked broker. The second value tells if the service needs a wake.
-///
-/// An eject on the desktop core closes the volume first and sends its request after that. This looks
-/// at the volume under the lock of the broker, so no request of a guest comes behind the eject.
-fn enqueue(
-    broker: &mut StorageRpcBroker,
-    vol_name: &str,
-    require_rw: bool,
-    op: u16,
-    request: VfsMessage,
-    deadline_ns: u64,
-) -> Result<(RpcTicket, bool), i16> {
-    let generation = generation_for(vol_name, require_rw, op)?;
-    let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
-    Ok((ticket, broker.advance(crate::cpu::now_nanos(), &RPC)))
-}
-
-/// Call this without the lock of the broker.
-fn wake_for(sent: Result<(RpcTicket, bool), i16>) -> Result<RpcTicket, i16> {
-    let (ticket, need_wake) = sent?;
-    if need_wake {
-        wake_service_vcpu0();
-    }
-    Ok(ticket)
-}
-
-fn generation_for(vol_name: &str, require_rw: bool, op: u16) -> Result<u64, i16> {
-    if op == OP_SYNC_UNMOUNT {
-        if !SERVICE_READY.load(Ordering::Acquire) {
-            return Err(STATUS_EIO);
-        }
-        return Ok(ACTIVE_GEN.load(Ordering::Acquire));
-    }
+fn generation_for(vol_name: &str, require_rw: bool) -> Result<u64, i16> {
     let (generation, rw) = active_service_vol(vol_name).ok_or(STATUS_EIO)?;
     if require_rw && !rw { Err(STATUS_EROFS) } else { Ok(generation) }
 }
 
+/// Returns true when the service of this request waits for a disk. Only the desktop core reads it.
+/// Without a ticket this is the service with the disks in the computer.
+pub fn disks_have_work(ticket: Option<RpcTicket>) -> bool {
+    ticket.map_or(main_service(), service_for).disks.has_pending()
+}
+
 /// Looks for the answer to `ticket` from the processor of a guest. Unlike [`poll_vfs2_rpc`] it waits
-/// for no lock and does nothing for [`STORAGE_PART_BLK_CHANNEL`], because only the desktop core uses
-/// the disks.
+/// for no lock and does nothing for the disks of the service, because only the desktop core uses them.
 pub fn try_take_reply(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
-    let mut broker = RPC_BROKER.try_lock()?;
-    let need_wake = broker.advance(crate::cpu::now_nanos(), &RPC);
+    let service = service_for(ticket);
+    let mut broker = service.broker.try_lock()?;
+    let need_wake = broker.advance(crate::cpu::now_nanos(), &service.rpc);
     let reply = broker.take_completed(ticket);
     drop(broker);
     if need_wake {
-        wake_service_vcpu0();
+        service.wake();
     }
     reply
 }
 
-/// Pumps `STORAGE_PART_BLK_CHANNEL` and advances the single-owner broker, returning `Some(result)`
-/// once `ticket` resolves.
+/// Advances the service of the request, returning `Some(result)` once `ticket` resolves.
 pub fn poll_vfs2_rpc(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
-    pump_rpc_broker();
-    RPC_BROKER.lock().take_completed(ticket)
+    let service = service_for(ticket);
+    service.pump();
+    service.broker.lock().take_completed(ticket)
 }
 
 /// Cancels a pending or completed non-blocking storage RPC ticket without corrupting the mailbox.
 pub fn cancel_vfs2_rpc(ticket: RpcTicket) {
-    RPC_BROKER.lock().cancel(ticket);
+    service_for(ticket).broker.lock().cancel(ticket);
 }
 
 /// The service gets the request and nobody waits for the reply.
 pub fn leave_rpc(ticket: RpcTicket) {
-    RPC_BROKER.lock().leave(ticket);
+    service_for(ticket).broker.lock().leave(ticket);
 }
 
 /// Sends the next request when nobody waits for one.
 pub fn pump_left_rpcs() {
-    let opens = OPENING.lock().is_some();
-    if opens || RPC_BROKER.lock().has_pending() {
-        pump_rpc_broker();
+    for service in &SERVICES {
+        let opens = service.opening.lock().is_some();
+        if opens || service.broker.lock().has_pending() {
+            service.pump();
+        }
     }
 }
 
@@ -757,7 +951,7 @@ pub async fn wait_for_rpc_async(ticket: RpcTicket) -> Result<VfsMessage, i16> {
 }
 
 /// Executes one host-validated `VFS2` POSIX RPC on `storage-service`, pumping
-/// [`STORAGE_PART_BLK_CHANNEL`] and the single-owner broker on BSP while waiting so neither
+/// the requests to the disks and the broker of the service on BSP while waiting so neither
 /// cache-miss disk I/O nor concurrent non-blocking pooled callers can deadlock.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_vfs2_rpc(
@@ -770,17 +964,41 @@ pub fn execute_vfs2_rpc(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<VfsMessage, i16> {
+    // A reader that runs beside the desktop only reads.
+    if !require_rw
+        && matches!(op, OP_READ | OP_READDIR | OP_STAT | OP_STATFS)
+        && let Some(reply) =
+            crate::read_later::ask(|| Question { vol: vol_name.into(), op, arg0, arg1, aux0, aux1, payload: payload.clone() })
+    {
+        return reply;
+    }
     wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
 }
 
+/// The desktop core waits for a slow stick once for this time. After that only callers that let the
+/// desktop go on can use the stick.
+const STICK_WAIT_NS: u64 = 3_000_000_000;
+
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
+    let _wait = crate::pass_time::disk_wait();
     let mut guard = PendingRpcTicket { ticket, completed: false };
-    let mut last_power_ns = crate::cpu::now_nanos();
+    let begin = crate::cpu::now_nanos();
+    let mut last_power_ns = begin;
+    // The guest of a stick waits for blocks, and only the desktop core reads them from USB.
+    let reads_usb = ticket.broker() != 0 && crate::core_tls::is_bsp();
     loop {
         if let Some(result) = poll_vfs2_rpc(guard.ticket) {
             guard.completed = true;
             return result;
+        }
+        if reads_usb {
+            let slow = &service_for(ticket).slow;
+            if slow.load(Ordering::Acquire) || crate::cpu::now_nanos().saturating_sub(begin) > STICK_WAIT_NS {
+                slow.store(true, Ordering::Release);
+                return Err(STATUS_EIO);
+            }
+            crate::xhci::poll_transfers_only();
         }
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();
@@ -789,52 +1007,61 @@ pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
 
 /// Flushes all dirty caches and cleanly unmounts every RW filesystem owned by `storage-service`.
 /// The service stops also when a volume did not save every change. A service that does not answer in
-/// time keeps running, because `SERVICE_STOPPING` ends its VM in the middle of a write. The error is
-/// a text for the person.
+/// time keeps running, because [`Service::is_stopping`] ends its VM in the middle of a write. The
+/// error is a text for the person.
 pub fn sync_and_unmount_all() -> Result<(), String> {
-    let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    if generation == 0 {
-        return Ok(());
-    }
-    may_eject()?;
-    let _ = LEASES.lock().begin_unmount(generation);
-    let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
-    end_eject(generation, reply)
+    main_service().eject()
 }
 
-fn may_eject() -> Result<(), String> {
-    if SERVICE_STOPPING.load(Ordering::Acquire) {
-        return Err(String::from("The storage service is stopping already."));
-    }
-    if !SERVICE_READY.load(Ordering::Acquire) {
-        return Err(String::from("The storage service is not ready. Try again in a moment."));
-    }
-    if EJECT_RECEIVED.load(Ordering::Acquire) {
-        return Err(String::from(EJECT_STILL_SAVES));
-    }
-    Ok(())
-}
+const UNMOUNT: VfsMessage =
+    VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
 
-fn end_eject(generation: u64, reply: Result<VfsMessage, i16>) -> Result<(), String> {
-    let runs = SERVICE_READY.load(Ordering::Acquire);
-    let received = EJECT_RECEIVED.load(Ordering::Acquire);
-    let result = match eject_result(reply, runs, received) {
-        Eject::Pending(why) => {
-            if !received {
-                LEASES.lock().cancel_unmount(generation);
+impl Service {
+    fn eject(&self) -> Result<(), String> {
+        let generation = self.generation();
+        if generation == 0 {
+            return Ok(());
+        }
+        self.may_eject()?;
+        let _ = LEASES.lock().begin_unmount(generation);
+        let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+        let reply = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns).and_then(wait_for_rpc);
+        self.end_eject(generation, reply)
+    }
+
+    fn may_eject(&self) -> Result<(), String> {
+        if self.is_stopping() {
+            return Err(String::from("The storage service is stopping already."));
+        }
+        if !self.is_ready() {
+            return Err(String::from("The storage service is not ready. Try again in a moment."));
+        }
+        if self.eject_received() {
+            return Err(String::from(EJECT_STILL_SAVES));
+        }
+        Ok(())
+    }
+
+    fn end_eject(&self, generation: u64, reply: Result<VfsMessage, i16>) -> Result<(), String> {
+        let received = self.eject_received();
+        let result = match eject_result(reply, self.is_ready(), received) {
+            Eject::Pending(why) => {
+                if !received {
+                    LEASES.lock().cancel_unmount(generation);
+                }
+                Err(String::from(why))
             }
-            Err(String::from(why))
+            Eject::Ended(result) => {
+                self.stopping.store(true, Ordering::Release);
+                self.wake();
+                result
+            }
+        };
+        if let Err(ref why) = result {
+            crate::kprintln!("[storage] {why}");
         }
-        Eject::Ended(result) => {
-            SERVICE_STOPPING.store(true, Ordering::Release);
-            wake_service_vcpu0();
-            result
-        }
-    };
-    if let Err(ref why) = result {
-        crate::kprintln!("[storage] {why}");
+        result
     }
-    result
 }
 
 /// The last eject for a restart. The desktop runs on while a slow disk saves.
@@ -845,68 +1072,75 @@ struct LastEject {
     fault: Option<String>,
 }
 
-static LAST_EJECT: SpinMutex<Option<LastEject>> = SpinMutex::new(None);
-
 /// Starts the last eject. [`poll_last_eject`] tells how it goes.
 pub fn begin_last_eject() {
-    *LAST_EJECT.lock() =
-        Some(LastEject { generation: ACTIVE_GEN.load(Ordering::Acquire), ticket: None, fault: None });
+    main_service().begin_last_eject();
 }
 
 /// Returns true while the shutdown/restart last-eject sequence is active.
 pub fn is_last_eject_active() -> bool {
-    LAST_EJECT.lock().is_some()
+    main_service().last_eject.lock().is_some()
 }
 
 /// Returns the state of the disks for [`cranos_runtime::session_end`].
 pub fn poll_last_eject() -> Disks {
-    let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    let saves_home = crate::guest_volume::is_closing();
-    let mut guard = LAST_EJECT.lock();
-    let Some(eject) = guard.as_mut() else {
-        return if generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
-    };
-    // The memory of a closed program can go into a file of a volume, so the eject comes after it.
-    if (eject.ticket.is_none() || generation == 0) && save::holds_eject(generation != 0) {
-        return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
-    }
-    if generation == 0 {
-        if saves_home {
-            return Disks::Saving;
-        }
-        return eject.fault.clone().map_or(Disks::Clean, Disks::Failed);
-    }
-    if eject.generation != generation {
-        // The service that had the eject has ended. This one started later.
-        *eject = LastEject { generation, ticket: None, fault: None };
-    }
-    match eject.ticket {
-        // A service that still starts, or that has an eject from the person, is asked in a later pass.
-        None if may_eject().is_ok() => {
-            let _ = LEASES.lock().begin_unmount(generation);
-            let request =
-                VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
-            let sent =
-                enqueue(&mut RPC_BROKER.lock(), "", false, OP_SYNC_UNMOUNT, request, u64::MAX);
-            eject.ticket = wake_for(sent).ok();
-        }
-        None => pump_rpc_broker(),
-        Some(ticket) => {
-            if let Some(reply) = poll_vfs2_rpc(ticket) {
-                eject.fault = end_eject(generation, reply).err();
-                if !SERVICE_STOPPING.load(Ordering::Acquire) {
-                    eject.ticket = None;
-                }
-            }
-        }
-    }
-    Disks::Saving
+    main_service().poll_last_eject()
 }
 
 /// Forgets the last eject, because the restart is cancelled.
 pub fn forget_last_eject() {
-    if let Some(LastEject { ticket: Some(ticket), .. }) = LAST_EJECT.lock().take() {
-        leave_rpc(ticket);
+    main_service().forget_last_eject();
+}
+
+impl Service {
+    fn begin_last_eject(&self) {
+        *self.last_eject.lock() = Some(LastEject { generation: self.generation(), ticket: None, fault: None });
+    }
+
+    fn poll_last_eject(&self) -> Disks {
+        let generation = self.generation();
+        let saves_home = crate::guest_volume::is_closing();
+        let mut guard = self.last_eject.lock();
+        let Some(eject) = guard.as_mut() else {
+            return if generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
+        };
+        // The memory of a closed program can go into a file of a volume, so the eject comes after it.
+        if (eject.ticket.is_none() || generation == 0) && save::holds_eject(generation != 0) {
+            return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
+        }
+        if generation == 0 {
+            if saves_home {
+                return Disks::Saving;
+            }
+            return eject.fault.clone().map_or(Disks::Clean, Disks::Failed);
+        }
+        if eject.generation != generation {
+            // The service that had the eject has ended. This one started later.
+            *eject = LastEject { generation, ticket: None, fault: None };
+        }
+        match eject.ticket {
+            // A service that still starts, or that has an eject from the person, is asked in a later pass.
+            None if self.may_eject().is_ok() => {
+                let _ = LEASES.lock().begin_unmount(generation);
+                eject.ticket = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX).ok();
+            }
+            None => self.pump(),
+            Some(ticket) => {
+                if let Some(reply) = poll_vfs2_rpc(ticket) {
+                    eject.fault = self.end_eject(generation, reply).err();
+                    if !self.is_stopping() {
+                        eject.ticket = None;
+                    }
+                }
+            }
+        }
+        Disks::Saving
+    }
+
+    fn forget_last_eject(&self) {
+        if let Some(LastEject { ticket: Some(ticket), .. }) = self.last_eject.lock().take() {
+            leave_rpc(ticket);
+        }
     }
 }
 
@@ -916,13 +1150,14 @@ pub fn unmount_before_restart() {
     const START_NS: u64 = 5_000_000_000;
     let start = crate::cpu::now_nanos();
     let mut last_power_ns = start;
-    while sync_and_unmount_all().is_err() && !SERVICE_STOPPING.load(Ordering::Acquire) {
+    let service = main_service();
+    while service.eject().is_err() && !service.is_stopping() {
         // A service that still starts can have mounted its volumes already.
-        let limit = if SERVICE_READY.load(Ordering::Acquire) { 2 * VFS2_RPC_TIMEOUT_NS } else { START_NS };
+        let limit = if service.is_ready() { 2 * VFS2_RPC_TIMEOUT_NS } else { START_NS };
         if crate::cpu::now_nanos() >= start.saturating_add(limit) {
             break;
         }
-        pump_rpc_broker();
+        service.pump();
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();
     }
@@ -950,7 +1185,8 @@ pub struct LivePartitionStatus {
     pub rw: bool,
 }
 
-/// Live snapshot of the isolated multi-FS `storage-service` and all discovered partitions.
+/// Live snapshot of the isolated multi-FS `storage-service` and the partitions of the disks in the
+/// computer. A USB stick is not in it, because no home and no image of a program lies there.
 #[derive(Clone, Debug)]
 pub struct StorageServiceSnapshot {
     pub state: &'static str,
@@ -958,23 +1194,28 @@ pub struct StorageServiceSnapshot {
     pub partitions: Vec<LivePartitionStatus>,
 }
 
-/// Captures a structured snapshot of `storage-service` state and every discovered partition.
+/// Captures a structured snapshot of `storage-service` state and every partition of the disks in the
+/// computer.
 pub fn snapshot_status() -> StorageServiceSnapshot {
-    let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    let state = if generation != 0
-        && (SERVICE_STOPPING.load(Ordering::Acquire) || EJECT_RECEIVED.load(Ordering::Acquire))
-    {
+    let service = main_service();
+    let generation = service.generation();
+    let state = if generation != 0 && (service.is_stopping() || service.eject_received()) {
         "unmounting"
-    } else if SERVICE_READY.load(Ordering::Acquire) {
+    } else if service.is_ready() {
         "ready"
     } else if generation != 0 {
         "starting"
     } else {
         "stopped"
     };
+    let partitions = partitions().into_iter().filter(|part| !sticks::is_stick(&part.vol)).collect();
+    StorageServiceSnapshot { state, generation, partitions }
+}
+
+/// Every partition, also those of USB sticks.
+pub fn partitions() -> Vec<LivePartitionStatus> {
     let snap = LEASES.lock().snapshot();
-    let partitions = snap
-        .into_iter()
+    snap.into_iter()
         .map(|(desc, owner)| {
             let (owner_str, rw) = match owner {
                 PartitionOwner::HostReadOnly => ("host_ro", false),
@@ -999,12 +1240,7 @@ pub fn snapshot_status() -> StorageServiceSnapshot {
                 rw,
             }
         })
-        .collect();
-    StorageServiceSnapshot {
-        state,
-        generation,
-        partitions,
-    }
+        .collect()
 }
 
 /// Ensures `storage-service` is booted and ready to serve `VFS2` RPCs, starting it on demand.
@@ -1012,16 +1248,17 @@ pub async fn ensure_service_ready() -> Result<(), String> {
     if is_service_ready() {
         return Ok(());
     }
-    if ACTIVE_GEN.load(Ordering::Acquire) == 0 {
+    let service = main_service();
+    if service.generation() == 0 {
         crate::tools::start_storage_service_vm()?;
     }
     let deadline_ns = crate::cpu::now_nanos().saturating_add(25_000_000_000);
     loop {
-        pump_rpc_broker();
+        service.pump();
         if is_service_ready() {
             return Ok(());
         }
-        if !crate::tools::is_storage_service_running() && ACTIVE_GEN.load(Ordering::Acquire) == 0 {
+        if !crate::tools::is_storage_service_running() && service.generation() == 0 {
             return Err(String::from("storage-service exited before becoming ready"));
         }
         if crate::cpu::now_nanos() >= deadline_ns {
@@ -1065,9 +1302,6 @@ pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), St
 /// Normalizes a CranOS host path (`/ntfs2/foo`, `/vol0/bar`, `vol0:/bar`, `/btrfs0/baz`) to
 /// `(vol_name, service_path, rw)` when that volume is actively owned by `storage-service`.
 pub fn parse_live_service_target(host_path: &str) -> Option<(String, String, bool)> {
-    if !is_service_ready() {
-        return None;
-    }
     let trimmed = host_path.trim();
     let normalized = if let Some((vol, rel)) = trimmed.split_once(':') {
         let rel = rel.trim_start_matches('/');
@@ -1480,9 +1714,9 @@ pub(crate) fn status_json() -> String {
         snap.state,
         snap.generation,
         // The side that a request of the storage guest waits for.
-        if STORAGE_PART_BLK_CHANNEL.has_pending() {
+        if main_service().disks.has_pending() {
             "disk"
-        } else if STORAGE_PART_BLK_CHANNEL.has_reply() {
+        } else if main_service().disks.has_reply() {
             "guest"
         } else {
             "none"

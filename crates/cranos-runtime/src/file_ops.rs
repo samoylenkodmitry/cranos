@@ -218,6 +218,18 @@ impl Change {
         }
     }
 
+    /// The volumes that the change needs, first the one that it reads.
+    pub fn volumes(&self) -> Vec<&str> {
+        let mut volumes = Vec::new();
+        if let Self::Transfer { items, .. } = self {
+            volumes.extend(items.first().map(|item| item.place.vol()));
+        }
+        if volumes.first() != Some(&self.vol()) {
+            volumes.push(self.vol());
+        }
+        volumes
+    }
+
     /// Text for the time of the work.
     pub fn doing(&self) -> &'static str {
         match self {

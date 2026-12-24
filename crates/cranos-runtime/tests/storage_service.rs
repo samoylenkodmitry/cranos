@@ -1,6 +1,6 @@
 use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, FileMap, FsKind, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
+    CLAIMED_WRITE, FileMap, FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
     STORAGE_PART_MMIO_STRIDE, StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled,
     parts_from_bytes, parts_to_bytes,
 };
@@ -72,7 +72,7 @@ fn enforces_single_owner_exclusivity_bounds_and_clean_handback() {
     // Overlapping partition on disk 0 is rejected.
     assert!(!table.register_partition(make_part("dup", 0, 2 * gib, gib, FsKind::Xfs, false)));
 
-    let (gen1, slots) = table.claim_partitions_for_service();
+    let (gen1, slots) = table.claim_partitions_for_service(|_| true);
     assert_eq!(gen1, 1);
     // ESP is excluded; vol0 (rw), ntfs2 (rw), btrfs0 (rw), iso0 (ro) are leased.
     assert_eq!(slots.len(), 4);
@@ -124,7 +124,7 @@ fn enforces_single_owner_exclusivity_bounds_and_clean_handback() {
     assert!(table.claim_legacy_range(0, 2 * gib, 64 << 20).is_ok());
 
     // Next storage-service generation skips vol0 while legacy CRANVOL1 holds it.
-    let (gen2, slots2) = table.claim_partitions_for_service();
+    let (gen2, slots2) = table.claim_partitions_for_service(|_| true);
     assert_eq!(gen2, 2);
     assert!(!slots2.iter().any(|s| s.desc.vol_name == "vol0"));
     assert!(table
@@ -157,14 +157,72 @@ fn shared_partition() -> (StorageLeaseTable, u64) {
     (table, id)
 }
 
+/// Each service has its own volumes, also when both count their devices from 0.
+#[test]
+fn two_services_cannot_use_the_volumes_of_each_other() {
+    let (mut table, _) = shared_partition();
+    let (first, slots) = table.claim_partitions_for_service(|_| true);
+    assert_eq!(slots.len(), 2);
+    assert!(table.register_partition(make_part("vol2", 3, GIB, GIB, FsKind::Ext4, false)));
+    let (second, slots) = table.claim_partitions_for_service(|_| true);
+    assert_eq!(slots.iter().map(|slot| slot.desc.vol_name.as_str()).collect::<Vec<_>>(), ["vol2"]);
+    assert_ne!(first, second);
+
+    assert_eq!(table.bounds_check_io(first, 0, 512, 512, false), Ok((0, GIB + 512)));
+    assert_eq!(table.bounds_check_io(second, 0, 512, 512, false), Ok((3, GIB + 512)));
+    assert!(table.bounds_check_io(second, 1, 512, 512, false).is_err());
+    assert_eq!((table.files_of_service(first).len(), table.files_of_service(second).len()), (1, 0));
+
+    // The protection of a claimed file belongs to one service.
+    table.add_protector(first);
+    let protectors = ["/vol0/a", "/vol2/a", "/vol9/a"].map(|path| table.protector_of(path));
+    assert_eq!(protectors, [Some(first), None, None]);
+    assert!(table.protects_files(first) && !table.protects_files(second));
+
+    // A service cannot open a volume of the other one.
+    assert!(!table.confirm_mounted(second, "vol0", true));
+    assert!(table.confirm_mounted(first, "vol0", true) && table.confirm_mounted(second, "vol2", true));
+    assert_eq!(table.active_service_vol("vol0"), Some((first, true)));
+    // Its end takes away only its own volumes.
+    assert_eq!(table.release_service_generation(second), 1);
+    assert_eq!((table.active_service_vol("vol0"), table.active_service_vol("vol2")), (Some((first, true)), None));
+    assert_eq!(table.protector_of("/vol0/a"), Some(first));
+    table.release_service_generation(first);
+    assert!(!table.has_protector());
+}
+
+#[test]
+fn a_service_gets_only_the_disk_that_it_takes() {
+    let (mut table, _) = shared_partition();
+    assert!(table.register_partition(make_part("usb1", 9, GIB, GIB, FsKind::Exfat, false)));
+    let names = |slots: &[LeasedPartitionSlot]| slots.iter().map(|slot| slot.desc.vol_name.clone()).collect::<Vec<_>>();
+    let (main, slots) = table.claim_partitions_for_service(|disk| disk < 9);
+    assert_eq!(names(&slots), ["vol0", "vol1"]);
+    let (stick, slots) = table.claim_partitions_for_service(|disk| disk == 9);
+    assert_eq!((names(&slots), slots[0].serial.as_str()), (vec!["usb1".to_string()], "p0:usb1:exfat:ro"));
+    assert!(table.confirm_mounted(stick, "usb1", true));
+    assert_eq!(table.active_service_vol("usb1"), Some((stick, false)), "nobody writes to a disk without a driver for it");
+    assert!(table.bounds_check_io(stick, 0, 0, 512, true).is_err());
+
+    // Somebody pulls the stick out. Its guest still runs.
+    table.remove_disk(9);
+    assert!(table.bounds_check_io(stick, 0, 0, 512, false).is_err());
+    assert_eq!(table.active_service_vol("usb1"), None);
+    assert!(table.bounds_check_io(main, 0, 0, 512, false).is_ok());
+    // The next stick gets the same place in its own guest.
+    assert!(table.register_partition(make_part("usb2", 10, GIB, GIB, FsKind::Vfat, false)));
+    let (_, slots) = table.claim_partitions_for_service(|disk| disk == 10);
+    assert_eq!(names(&slots), ["usb2"]);
+}
+
 #[test]
 fn the_service_gets_a_partition_with_a_claimed_file() {
     let (mut table, id) = shared_partition();
-    let (generation, slots) = table.claim_partitions_for_service();
+    let (generation, slots) = table.claim_partitions_for_service(|_| true);
     let serials: Vec<_> = slots.iter().map(|slot| slot.serial.as_str()).collect();
     assert_eq!(serials, ["p0:vol0:ext4:rc", "p1:vol1:ext4:rw"]);
     assert!(slots[0].rw);
-    let files = table.files_of_service();
+    let files = table.files_of_service(generation);
     assert_eq!(files.len(), 1);
     assert_eq!((files[0].0.as_str(), files[0].1), ("/vol0/cranos/snapshots.img", 16384));
     // The service counts from the start of the partition.
@@ -175,8 +233,8 @@ fn the_service_gets_a_partition_with_a_claimed_file() {
     assert!(table.confirm_mounted(generation, "vol0", true));
     assert_eq!(table.release_file(id).as_deref(), Some("/vol0/cranos/snapshots.img"));
     assert_eq!(table.release_file(id), None);
-    assert!(table.files_of_service().is_empty());
-    let (_, slots) = table.claim_partitions_for_service();
+    assert!(table.files_of_service(generation).is_empty());
+    let (_, slots) = table.claim_partitions_for_service(|_| true);
     assert!(slots.iter().all(|slot| slot.serial.ends_with(":rw")));
 }
 
@@ -200,7 +258,7 @@ fn a_write_of_the_service_into_a_claimed_file_ends_its_writes() {
         (2 * GIB - 4096, 2 << 30, true),
     ] {
         let (mut table, _) = shared_partition();
-        let (generation, _) = table.claim_partitions_for_service();
+        let (generation, _) = table.claim_partitions_for_service(|_| true);
         // The repair of the journal writes before the end of the mount.
         for mounted in [false, true] {
             if mounted {
@@ -253,7 +311,7 @@ fn the_owner_of_the_partition_tells_the_blocks() {
     assert_eq!(map(&table), is(FileMap::Host));
     assert_eq!(table.file_map(0, GIB + 4096), None);
     assert_eq!(table.file_map(1, GIB), None);
-    let (first, _) = table.claim_partitions_for_service();
+    let (first, _) = table.claim_partitions_for_service(|_| true);
     assert_eq!(map(&table), is(FileMap::Later));
     assert!(table.confirm_mounted(first, "vol0", true));
     assert_eq!(map(&table), is(FileMap::Service(first)));
@@ -261,7 +319,7 @@ fn the_owner_of_the_partition_tells_the_blocks() {
     assert_eq!(map(&table), is(FileMap::Later));
     table.release_service_generation(first);
     assert_eq!(map(&table), is(FileMap::Host));
-    let (second, _) = table.claim_partitions_for_service();
+    let (second, _) = table.claim_partitions_for_service(|_| true);
     assert!(second != first && table.confirm_mounted(second, "vol0", false));
     assert_eq!(map(&table), is(FileMap::ReadOnly));
 }

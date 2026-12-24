@@ -925,7 +925,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 if kw_ws.catalog.len() == 1 { "archive" } else { "archives" },
                                 kw_sz_ws
                             ),
-                            AppId::Files => fs_ws.current_path.clone(),
+                            AppId::Files => crate::files_ui::title(&fs_ws, disks),
                             AppId::Editor => format!(
                                 "{}{} | {}",
                                 ed_ws.filename,

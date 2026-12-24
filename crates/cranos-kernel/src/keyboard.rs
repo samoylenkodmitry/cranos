@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use cranos_runtime::keyboard::Layout;
 
 use crate::sync::SpinMutex;
-use crate::{ext4, input, kprintln, system_config};
+use crate::{ext4, input, kprintln, lock_screen, system_config};
 
 /// Layouts of a Linux system on the disks of this computer.
 static FOUND: SpinMutex<Vec<Layout>> = SpinMutex::new(Vec::new());
@@ -34,7 +34,7 @@ pub fn find_layouts() {
         *FOUND.lock() = layouts;
     }
     if is_found() {
-        input::start_layouts(layouts(), true);
+        input::start_layouts(with_us(), true);
     } else {
         apply();
     }
@@ -42,7 +42,7 @@ pub fn find_layouts() {
 
 /// Starts with the list of the settings file.
 pub fn start() {
-    input::start_layouts(layouts(), false);
+    input::start_layouts(with_us(), false);
 }
 
 /// The list comes from a Linux system on the disk, because the person chose none.
@@ -60,9 +60,18 @@ pub fn layouts() -> Vec<Layout> {
     if found.is_empty() { vec![Layout::us()] } else { found }
 }
 
-/// Gives the list to the input queue after a change of the settings.
+/// The lock screen always offers the US layout. A person can have set the password with it.
+fn with_us() -> Vec<Layout> {
+    let mut list = layouts();
+    if lock_screen::is_shown() && !list.contains(&Layout::us()) {
+        list.push(Layout::us());
+    }
+    list
+}
+
+/// Gives the list to the input queue after a change of the settings or of the lock.
 pub fn apply() {
-    input::set_layouts(layouts());
+    input::set_layouts(with_us());
 }
 
 /// Names in xkb, as in `us,de`.

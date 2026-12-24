@@ -71,6 +71,16 @@ pub fn panel_was_read() -> bool {
     now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + READ_NS
 }
 
+/// The number of the programs that still hold a restart or a shutdown.
+pub fn open_programs() -> usize {
+    STATE.lock().waiting_for().len()
+}
+
+/// A restart or a shutdown, without the ends of single programs.
+pub fn session_view() -> Option<View> {
+    STATE.lock().view(now_nanos())
+}
+
 /// The panels with their numbers. A guest has the number of its surface.
 pub fn panels() -> Vec<(u64, View)> {
     let now = now_nanos();

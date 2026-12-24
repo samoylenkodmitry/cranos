@@ -31,6 +31,26 @@ fn announce() {
     }
 }
 
+/// Shows another user interface in the place of the desktop. The state of [`FollowLook`] ends with its
+/// own user interface, so the views of the other one keep the look of their start.
+pub struct OtherInterface(Option<MutableState<u32>>);
+
+impl OtherInterface {
+    /// Call it before the first view of the other user interface.
+    pub fn begin() -> Self {
+        Self(CHANGES.take())
+    }
+}
+
+impl Drop for OtherInterface {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            CHANGES.set(self.0);
+            announce();
+        }
+    }
+}
+
 fn current_appearance() -> Appearance {
     if APPEARANCE.load(Ordering::Relaxed) == Appearance::Light as u8 {
         Appearance::Light

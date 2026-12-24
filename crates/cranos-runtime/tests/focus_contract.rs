@@ -211,6 +211,26 @@ fn shortcuts_key_down_recipient_repeat_suppression_and_blur_release() {
         ),
         KeyDownDecision::InvokeFocusedMenuBar(win_native)
     );
+
+    // 5. The lock screen takes the keys, so the release of its own shortcut does not come here. The
+    // same shortcut works again later. The guest still gets the release of its key.
+    const KEY_A: u32 = 30;
+    let press = |tracker: &KeyRecipientTracker, key_code, matches_host_global| KeyDownInput {
+        key_code,
+        is_repeat: tracker.is_held(key_code),
+        matches_host_global,
+        one_shot_global: true,
+        intercept_in_guest: true,
+        matches_focused_menu_shortcut: false,
+    };
+    let input = press(&tracker, KEY_A, false);
+    assert_eq!(tracker.on_key_down(input, &snap_guest), KeyDownDecision::DeliverToGuest(win_guest));
+    for _ in 0..2 {
+        let input = press(&tracker, KEY_L, true);
+        assert_eq!(tracker.on_key_down(input, &snap_guest), KeyDownDecision::InvokeHostGlobal);
+        tracker.forget_host_keys();
+    }
+    assert_eq!(tracker.release_for_blur(win_guest), vec![(KEY_A, KeyRecipient::GuestWindow(win_guest))]);
 }
 
 #[test]

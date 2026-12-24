@@ -248,6 +248,9 @@ pub enum UiAction {
     CloseEnded(u64),
     /// Starts the program of this panel.
     OpenAgain(u64),
+    LockScreen,
+    /// Opens the screen that sets, changes or removes the password.
+    Password(crate::lock_screen::Task),
 }
 
 /// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the

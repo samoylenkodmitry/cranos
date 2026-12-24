@@ -1616,7 +1616,6 @@ fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
 }
 
 /// Returns `true` while any visible, non-minimized v2 guest window is in full screen.
-#[allow(dead_code)] // Power management uses this to keep the display on during full-screen playback.
 pub fn has_fullscreen_v2_window() -> bool {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     V2_HOST_WINDOWS

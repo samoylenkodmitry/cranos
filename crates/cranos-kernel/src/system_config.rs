@@ -18,6 +18,7 @@ use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::dock::DockItems;
 use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
 use cranos_runtime::keyboard::Layout;
+use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
 use cranos_runtime::render::Backend;
@@ -49,6 +50,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     time: TimeConfig::new(),
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,
+    idle: IdleConfig::new(),
     containers: Vec::new(),
     muted: Vec::new(),
     intents: Vec::new(),
@@ -149,6 +151,7 @@ pub enum ConfigChange {
     SetClock(ClockStyle),
     /// An empty list goes back to the layouts that the system finds on the disks.
     SetKeyboardLayouts(Vec<Layout>),
+    SetIdle(IdleConfig),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -197,6 +200,10 @@ pub fn time() -> TimeConfig {
 
 pub fn keyboard_layouts() -> Vec<Layout> {
     CONFIG.lock().keyboard_layouts.clone()
+}
+
+pub fn idle() -> IdleConfig {
+    CONFIG.lock().idle
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -305,6 +312,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
+            ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()

@@ -283,6 +283,9 @@ class MediaBuilderTests(unittest.TestCase):
         (cranos / "homes" / "keepassxc").mkdir(parents=True)
         vault = cranos / "homes" / "keepassxc" / "vault.kdbx"
         vault.write_bytes(b"secret-user-vault")
+        letter = cranos / "user" / "Documents" / "letter.txt"
+        letter.parent.mkdir(parents=True)
+        letter.write_bytes(b"a file of the person")
         shutil.copy2(old_builder, cranos / "pkgbuilder.img")
         shutil.copy2(old_kernel, cranos / "vmlinuz-cranos-app")
         shutil.copy2(old_kernel, cranos / "vmlinuz-cranos-storage")
@@ -413,6 +416,7 @@ class MediaBuilderTests(unittest.TestCase):
         self.assertFalse(res2["kept_existing_kernel"])
         self.assertTrue(res2["updated_storage_initrd_override"])
         self.assertEqual(res2["kernel_release"], "6.18.65-1-lts")
+        self.assertEqual(letter.read_bytes(), b"a file of the person")
         self.assertEqual((cranos / "pkgbuilder.img").read_bytes(), new_builder.read_bytes())
         self.assertEqual((cranos / "vmlinuz-cranos-app").read_bytes(), new_kernel.read_bytes())
         self.assertEqual((cranos / "vmlinuz-cranos-storage").read_bytes(), new_kernel.read_bytes())

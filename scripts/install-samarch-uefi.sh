@@ -10,6 +10,8 @@
 #   - Places the LLM GGUF in /cranos/model.gguf on the root ext4 partition (or
 #     /media/data/cranos/model.gguf when /media/data is a separate ext4 mount),
 #     so the 512 MiB ESP only stores the ~7 MiB cranos.efi binary.
+#   - NEVER deletes or replaces the folder /cranos. It has the homes of the programs (homes) and the
+#     files of the person (user).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

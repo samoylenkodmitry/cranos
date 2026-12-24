@@ -456,6 +456,7 @@ jobs:
           python3 -m py_compile scripts/test_home_requests_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py
           python3 -m py_compile scripts/test_usb_stick_boot.py
+          python3 -m py_compile scripts/test_home_folder_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
           "$RUNNER_TEMP/test-home-marks"
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"

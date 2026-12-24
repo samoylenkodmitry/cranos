@@ -178,6 +178,7 @@ pub enum HotkeyAction {
     ToggleClipboard,
     /// Goes to the next keyboard layout. Only the binding [`KEYBOARD_SWITCH`] has this action.
     SwitchKeyboard,
+    LockScreen,
     OpenBuiltin(BuiltinBootApp),
     LaunchApp(String),
 }
@@ -190,6 +191,7 @@ impl HotkeyAction {
             Self::ToggleLayout => Ok(String::from("system:layout")),
             Self::ToggleClipboard => Ok(String::from("system:clipboard")),
             Self::SwitchKeyboard => Ok(String::from("system:keyboard")),
+            Self::LockScreen => Ok(String::from("system:lock")),
             Self::OpenBuiltin(app) => Ok(format!("builtin:{}", app.id())),
             Self::LaunchApp(id) => {
                 if !valid_hotkey_ident(id) {
@@ -207,6 +209,7 @@ impl HotkeyAction {
             "system:layout" => Ok(Self::ToggleLayout),
             "system:clipboard" => Ok(Self::ToggleClipboard),
             "system:keyboard" => Ok(Self::SwitchKeyboard),
+            "system:lock" => Ok(Self::LockScreen),
             other => {
                 if let Some(id) = other.strip_prefix("builtin:") {
                     return BuiltinBootApp::parse(id)
@@ -231,6 +234,7 @@ impl HotkeyAction {
             Self::ToggleLayout => String::from("Toggle Tiled / Floating Layout"),
             Self::ToggleClipboard => String::from("Open Clipboard Manager"),
             Self::SwitchKeyboard => String::from("Next Keyboard Layout"),
+            Self::LockScreen => String::from("Lock Screen"),
             Self::OpenBuiltin(app) => format!("Open {}", app.id()),
             Self::LaunchApp(id) => format!("Launch app '{id}'"),
         }
@@ -374,6 +378,18 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
                 key: String::from("v"),
             },
             action: HotkeyAction::ToggleClipboard,
+            intercept_in_guest: true,
+        },
+        HotkeyBinding {
+            id: String::from("lock"),
+            chord: HotkeyChord {
+                mods: HotkeyModifiers {
+                    meta: true,
+                    ..HotkeyModifiers::none()
+                },
+                key: String::from("l"),
+            },
+            action: HotkeyAction::LockScreen,
             intercept_in_guest: true,
         },
     ]

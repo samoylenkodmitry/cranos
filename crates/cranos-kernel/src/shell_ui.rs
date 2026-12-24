@@ -14,6 +14,7 @@ use core::cell::RefCell;
 use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
+use cranos_runtime::hotkeys::HotkeyAction;
 use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
@@ -572,7 +573,7 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         MenuItem::Separator,
         Command::new("Applications…", launcher)
             .tag("menu:launcher")
-            .hint(launcher_shortcut())
+            .hint(shortcut(&HotkeyAction::OpenLauncher))
             .into(),
         Command::new("Show Desktop", act(shared, UiAction::WinMinimizeAll))
             .tag("menu:show-desktop")
@@ -583,6 +584,11 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).tag("menu:restart").into(),
         Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff)))
             .tag("menu:shutdown")
+            .into(),
+        MenuItem::Separator,
+        Command::new("Lock Screen", act(shared, UiAction::LockScreen))
+            .tag("menu:lock")
+            .hint(shortcut(&HotkeyAction::LockScreen))
             .into(),
     ]
 }
@@ -600,12 +606,11 @@ fn workspace_command(shared: &Shared, d: &DesktopState, ws: u8) -> Command {
         .checked(d.active_ws == ws)
 }
 
-/// Keys that open the launcher, as the user set them.
-pub fn launcher_shortcut() -> String {
-    use cranos_runtime::hotkeys::HotkeyAction;
+/// Keys of an action, as the user set them.
+pub fn shortcut(action: &HotkeyAction) -> String {
     crate::system_config::effective_hotkeys()
         .into_iter()
-        .find(|h| h.action == HotkeyAction::OpenLauncher)
+        .find(|h| h.action == *action)
         .and_then(|h| h.chord.encode().ok())
         .map(|chord| {
             let keys = chord.split('+').map(|key| {

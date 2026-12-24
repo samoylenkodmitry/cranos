@@ -523,6 +523,22 @@ fn file(body: &str) -> Vec<u8> {
     file
 }
 
+/// A list of shortcuts with the lock screen loads here. The first versions of the list know no lock
+/// screen and refuse a file with an unknown action in `hotkey.`.
+#[test]
+fn an_older_desktop_reads_the_list_with_the_lock_screen() {
+    let mut cfg = SystemConfig::default();
+    assert!(cfg.remove_hotkey("layout"));
+    let saved = String::from_utf8(cfg.encode().unwrap()[12..].to_vec()).unwrap();
+    let old: Vec<_> = saved.lines().filter(|line| line.starts_with("hotkey.")).collect();
+    assert_eq!(old.len(), 3, "{saved}");
+    assert!(old.iter().all(|line| !line.contains("lock")), "{saved}");
+    assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
+
+    let later = "hotkeys.custom=on\nhotkeys.new.sleep=super+s|system:sleep|on\n";
+    assert_eq!(SystemConfig::decode(&file(later)).unwrap().unknown, ["hotkeys.new.sleep=super+s|system:sleep|on"]);
+}
+
 /// Lines that a later version may write.
 const LATER: [&str; 7] = [
     "network.proxy = http://10.0.2.2:3128?a=b",

@@ -93,7 +93,7 @@ class Person(links.Links):
         d.post("/config", {"dock": ["builtin:files", FIREFOX]})
         d.press(tag="dock:launcher")
         self.shows_picture("launcher", d.control(tag="launcher:container:0"))
-        self.key("esc")
+        self.key("Escape")
         self.wait("no launcher", lambda: not d.controls(tag="launcher:search"))
         self.shows_picture("dock", d.control(tag=f"dock:{FIREFOX}"))
         print("PASS the launcher and the dock show the picture of the program", flush=True)

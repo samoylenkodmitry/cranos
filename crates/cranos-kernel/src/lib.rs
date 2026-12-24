@@ -221,7 +221,8 @@ trait InteractiveHost {
     fn pointer_move(&mut self, x: f32, y: f32) -> bool;
     fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool;
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool;
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool;
+    /// `shortcut` is the same key with its Latin letter.
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool;
 }
 
 impl InteractiveHost for CranposeHost {
@@ -240,8 +241,8 @@ impl InteractiveHost for CranposeHost {
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
         CranposeHost::pointer_wheel(self, dx, dy, uptime_ms)
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        CranposeHost::key_event(self, key, event_type)
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        CranposeHost::key_event(self, key, shortcut, event_type)
     }
 }
 
@@ -262,8 +263,8 @@ impl InteractiveHost for demo_host::DemoSession {
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
         demo_host::DemoSession::pointer_wheel(self, dx, dy, uptime_ms)
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        demo_host::DemoSession::key_event(self, key, event_type)
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        demo_host::DemoSession::key_event(self, key, shortcut, event_type)
     }
 }
 
@@ -284,8 +285,8 @@ impl InteractiveHost for wgpu_host::CranposeWgpuHost {
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
         wgpu_host::CranposeWgpuHost::pointer_wheel(self, dx, dy, uptime_ms)
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        wgpu_host::CranposeWgpuHost::key_event(self, key, event_type)
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        wgpu_host::CranposeWgpuHost::key_event(self, key, shortcut, event_type)
     }
 }
 
@@ -302,7 +303,7 @@ enum RoutedInput {
 #[allow(clippy::too_many_arguments)]
 fn route_host_input<H: InteractiveHost>(
     host: &mut H,
-    ev: InputEvent,
+    keyed: &input::KeyedEvent,
     fb_w: u32,
     fb_h: u32,
     ui_scale: f32,
@@ -311,7 +312,7 @@ fn route_host_input<H: InteractiveHost>(
     cursor_moved: &mut bool,
     pointer_dirty: &mut bool,
 ) -> RoutedInput {
-    match ev {
+    match keyed.event {
         InputEvent::MouseMove { dx, dy } => {
             *cursor_x = (*cursor_x + dx as f32).clamp(0.0, (fb_w - 1) as f32);
             *cursor_y = (*cursor_y + dy as f32).clamp(0.0, (fb_h - 1) as f32);
@@ -383,14 +384,14 @@ fn route_host_input<H: InteractiveHost>(
                 alt,
                 meta: cur.meta,
             });
-            if host.key_event(key, KeyEventType::KeyDown) {
+            if host.key_event(key, keyed.shortcut(key), KeyEventType::KeyDown) {
                 RoutedInput::Consumed(true)
             } else {
                 RoutedInput::UnhandledKeyDown { key, ctrl, alt }
             }
         }
         InputEvent::KeyUp { key } => {
-            RoutedInput::Consumed(host.key_event(key, KeyEventType::KeyUp))
+            RoutedInput::Consumed(host.key_event(key, keyed.shortcut(key), KeyEventType::KeyUp))
         }
     }
 }
@@ -472,11 +473,14 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         xhci::poll();
         i2c_hid::poll();
         input::poll_serial();
+        let polled_ns = cpu::now_nanos();
         net::poll();
         vr_host::poll();
         let mut exit = false;
-        while let Some(ev) = input::pop() {
-            match ev {
+        while let Some(keyed) = input::pop_key(polled_ns) {
+            match keyed.event {
+                // The key that opened the picture can still be down.
+                InputEvent::KeyDown { .. } if keyed.repeat => {}
                 InputEvent::KeyDown { .. }
                 | InputEvent::MouseButton { pressed: true, .. } => {
                     exit = true;
@@ -1140,6 +1144,16 @@ enum KeyReader {
     /// The control or the window that has the focus of Cranpose.
     Cranpose,
     Nobody,
+}
+
+/// Return opens, sends and presses only once, like Space on a control with the ring. In the editor Return
+/// makes a new line for each repeat.
+fn takes_repeat(s: &ui::UiShared, key: KeyCode) -> bool {
+    match key {
+        KeyCode::Enter => s.desktop.active_input == desktop::InputTarget::EditorBody,
+        KeyCode::Char(' ') => !cranpose_ui::keyboard_focus_visible(),
+        _ => true,
+    }
 }
 
 /// Finds the reader of `key`.
@@ -1871,11 +1885,11 @@ impl InteractiveHost for ExternalHost {
             Self::Gpu(h) => h.pointer_wheel(dx, dy, uptime_ms),
         }
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
         match self {
-            Self::Cpu(h) => h.key_event(key, event_type),
+            Self::Cpu(h) => h.key_event(key, shortcut, event_type),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(h) => h.key_event(key, event_type),
+            Self::Gpu(h) => h.key_event(key, shortcut, event_type),
         }
     }
 }
@@ -1955,11 +1969,12 @@ fn run_external_app(
     loop {
         i2c_hid::poll();
         input::poll_serial();
+        let polled_ns = cpu::now_nanos();
         let mut pointer_dirty = false;
-        while let Some(ev) = input::pop() {
+        while let Some(keyed) = input::pop_key(polled_ns) {
             let _ = route_host_input(
                 &mut host,
-                ev,
+                &keyed,
                 hw_fb.width,
                 hw_fb.height,
                 ui_scale,
@@ -2585,6 +2600,7 @@ fn kernel_main(
         xhci::poll();
         i2c_hid::poll();
         input::poll_serial();
+        let polled_ns = cpu::now_nanos();
         // Start DHCP + BootAutostart (including GPU-service pre-warm) as soon as core
         // NVMe/SATA volumes, audio, and wired Ethernet are up, overlapping them with slow
         // xHCI USB enumeration and Wi-Fi firmware load. Keep external API/VR listeners gated
@@ -4262,8 +4278,9 @@ fn kernel_main(
         }
         let mut first_action = None;
         let mut pointer_dirty = false;
-        while let Some((ev, usage)) = input::pop_key() {
-            let guest_key = input::guest_key(ev, usage);
+        while let Some(keyed) = input::pop_key(polled_ns) {
+            let (ev, repeat) = (keyed.event, keyed.repeat);
+            let guest_key = input::guest_key(&keyed);
             let key_code = guest_key.as_ref().map_or(0, |key| key.id());
             if first_action.is_none()
                 && matches!(
@@ -4294,7 +4311,7 @@ fn kernel_main(
                 }
                 match route_host_input(
                     d_ui,
-                    ev,
+                    &keyed,
                     boot_info.fb.width,
                     boot_info.fb.height,
                     ui_scale,
@@ -4345,6 +4362,9 @@ fn kernel_main(
                 }
                 let recording_hk = shared.borrow().hotkey_recording_id.clone();
                 if let Some(rec_id) = recording_hk {
+                    if repeat {
+                        continue;
+                    }
                     if key == KeyCode::Escape {
                         shared.borrow_mut().actions.push(UiAction::HotkeyCancelRecord);
                         input_triggered_render = true;
@@ -4423,6 +4443,10 @@ fn kernel_main(
                     let matched = system_config::effective_hotkeys()
                         .into_iter()
                         .find(|h| h.chord.matches(mods, &key_tok));
+                    // The press of a repeat can be the end of the record of this shortcut.
+                    if matched.is_some() && repeat && !key_tracker.is_held(key_code) {
+                        continue;
+                    }
                     if let Some(binding) = matched {
                         let decision = key_tracker.on_key_down(
                             cranos_runtime::focus_contract::KeyDownInput {
@@ -4573,6 +4597,7 @@ fn kernel_main(
             }
             // The open launcher takes the keys before every window.
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev
+                && !(repeat && key == KeyCode::Enter)
                 && launcher::key(&shared, key, shift, ctrl, alt)
             {
                 input_triggered_render = true;
@@ -4607,6 +4632,15 @@ fn kernel_main(
                 {
                     continue;
                 }
+            }
+            if let InputEvent::KeyDown { key, .. } = ev
+                && repeat
+                && !takes_repeat(&shared.borrow(), key)
+            {
+                continue;
+            }
+            if let InputEvent::ModifiersChanged { .. } = ev {
+                live_window::change_modifiers(ui.pressed_window_state().is_some());
             }
             if let InputEvent::KeyDown {
                 key: KeyCode::Char('t' | 'T'),
@@ -4679,7 +4713,7 @@ fn kernel_main(
                 InputEvent::KeyDown { .. } if reader == KeyReader::Nobody => RoutedInput::Consumed(false),
                 _ => route_host_input(
                     &mut ui,
-                    ev,
+                    &keyed,
                     boot_info.fb.width,
                     boot_info.fb.height,
                     ui_scale,
@@ -4728,11 +4762,14 @@ fn kernel_main(
                         )
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
-                    match key {
+                    let moves = matches!(key, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown);
+                    // A field gets the typed letter. The shortcuts below compare the Latin one.
+                    match keyed.shortcut(key) {
                         // Files knows Enter and Escape for a name.
-                        _ if files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
+                        _ if (moves || !repeat) && files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
                         // The field with the focus comes first. The page gets Home and End only without one.
                         _ if fields::key(&shared, key, ui.modifiers().shift, ctrl, alt) => {}
+                        _ if repeat && !moves => {}
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }

@@ -15,7 +15,6 @@ import time
 
 from linux_guest import start_entry, wait_released
 from make_usb_image import build_image
-from test_driver_boot import qmp_exec
 from test_ext4_boot import build_gpt_ext4_disk
 from test_guest_windows_boot import HERE, START, add_files, build_client, libraries, wait_windows, windows
 from test_keyboard_boot import SWITCH, Keyboard
@@ -35,12 +34,30 @@ class Guest(Keyboard):
     def shows(self, text):
         wait_windows(self, text, lambda ws: ws[self.host]["title"].rstrip() == f"Typed {text}".rstrip())
 
-    def key(self, name, down):
-        event = {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}
-        qmp_exec(self.monitor, "input-send-event", {"events": [event]})
+    def in_window(self):
+        """A point in the window of the program."""
+        return self.center(self.control(window_id=self.host, tag="guest:view"))
 
     def close_guest(self, session):
         self.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+
+
+def clicks(d):
+    d.tap("esc")
+    x, y = d.in_window()
+    d.click((x, y))
+    d.key("ctrl", True)
+    d.click((x, y))
+    d.key("shift", True)
+    d.click((x, y))
+    d.key("shift", False)
+    d.post("/input", dict(type="mouse", action="wheel", x=x, y=y, delta=1))
+    d.key("ctrl", False)
+    d.click((x, y))
+    d.type("c")
+    d.shows("[click][ctrl+click][ctrl+shift+click][ctrl+wheel][click]c")
+    d.screen("clicks")
+    print("PASS a click and the wheel come with the held keys, and their release comes too", flush=True)
 
 
 def new_image(d):
@@ -61,6 +78,8 @@ def new_image(d):
 
     # The key goes down in one layout and up in the next one.
     d.key("a", True)
+    # The program repeats a held key by itself, so the desktop sends no repeats.
+    time.sleep(1)
     d.shows("ф")
     d.tap(*SWITCH)
     d.state(keyboard_layout="us")
@@ -86,6 +105,8 @@ def new_image(d):
     d.shows("zö@[dead_circumflex]eZ7")
     d.screen("german")
     print("PASS a new list, AltGr, a dead key, Caps Lock and the number block", flush=True)
+
+    clicks(d)
 
     # The program comes back from its saved memory, where the German layout is active.
     d.tap("esc")
@@ -125,6 +146,7 @@ def old_image(d):
     d.tap("ctrl", "c")
     d.shows("Ghbz^c")
     print("PASS a program of an older image keeps the US keys", flush=True)
+    clicks(d)
     d.close_guest(session)
     wait_released(d)
 

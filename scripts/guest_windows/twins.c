@@ -15,6 +15,7 @@
  *
  * With the argument "typing" the program opens one window and shows the typed text in its title and
  * on its output. A shortcut looks like ^c and a dead key like [dead_acute]. Escape clears the text.
+ * A click looks like [click] or [ctrl+shift+click] and a turn of the wheel like [ctrl+wheel].
  *
  * With the argument "keep" this window stays open after a close request, like a program that asks
  * about unsaved work. Only the key Q ends it. After the key H it hangs. */
@@ -222,13 +223,27 @@ static void keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t fd, 
     letters = xkb_state_new(layouts);
     xkb_keymap_unref(layouts);
 }
+static int is_held(const char *modifier) {
+    return xkb_state_mod_name_is_active(letters, modifier, XKB_STATE_MODS_EFFECTIVE) > 0;
+}
+static void show_text(struct twin *t) {
+    puts(text);
+    fflush(stdout);
+    show_counts(t);
+}
+static void type_pointer(const char *what) {
+    size_t used = strlen(text);
+    snprintf(text + used, sizeof text - used, "[%s%s%s]", is_held(XKB_MOD_NAME_CTRL) ? "ctrl+" : "",
+             is_held(XKB_MOD_NAME_SHIFT) ? "shift+" : "", what);
+    show_text(pointer_twin);
+}
 static void type_key(uint32_t code) {
     char name[64] = "", letter[8] = "";
     size_t used = strlen(text);
     xkb_keysym_get_name(xkb_state_key_get_one_sym(letters, code + 8), name, sizeof name);
     if (code == KEY_ESC)
         text[0] = 0;
-    else if (xkb_state_mod_name_is_active(letters, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
+    else if (is_held(XKB_MOD_NAME_CTRL))
         snprintf(text + used, sizeof text - used, "^%s", name);
     else if (xkb_state_key_get_utf8(letters, code + 8, letter, sizeof letter) > 0)
         snprintf(text + used, sizeof text - used, "%s", letter);
@@ -236,9 +251,7 @@ static void type_key(uint32_t code) {
         snprintf(text + used, sizeof text - used, "[%s]", name);
     else
         return;
-    puts(text);
-    fflush(stdout);
-    show_counts(keyboard_twin);
+    show_text(keyboard_twin);
 }
 static void key_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *surface,
                       struct wl_array *keys) {
@@ -345,12 +358,16 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time
         pointer_twin->presses++;
     else
         pointer_twin->releases++;
+    if (letters && state == WL_POINTER_BUTTON_STATE_PRESSED)
+        type_pointer("click");
     show_counts(pointer_twin);
     if (own_bar && state == WL_POINTER_BUTTON_STATE_RELEASED)
         use_bar(pointer_twin);
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t which, wl_fixed_t value) {
     (void)d, (void)p, (void)time, (void)which, (void)value;
+    if (letters && pointer_twin)
+        type_pointer("wheel");
 }
 static void pointer_frame(void *d, struct wl_pointer *p) { (void)d, (void)p; }
 static void axis_source(void *d, struct wl_pointer *p, uint32_t source) {

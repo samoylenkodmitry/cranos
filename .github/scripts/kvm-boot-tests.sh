@@ -61,6 +61,7 @@ storage() {
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
   boot settings_save "${efi[@]}"
   boot diagnostics_slow_disk "${efi[@]}"
+  timed stored_memory "${efi[@]}"
 }
 
 updates() {

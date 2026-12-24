@@ -2,7 +2,7 @@ use core::cell::RefCell;
 
 use cranos_runtime::storage_rpc::{
     DIRECT_CORE_NS, DIRECT_WAIT_NS, DirectEnd, DirectWait, FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
-    StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
+    STATUS_NOT_SENT, StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{PickDecision, PoolScheduler, VcpuKey, YieldOutcome};
@@ -180,7 +180,7 @@ fn timeout_late_reply_discard_and_generation_abort_do_not_wedge_mailbox() {
     let t3 = broker.enqueue(1, OP_WRITE, msg(b"queued"), 500).unwrap();
     mailbox.abort_generation(1);
     broker.abort_generation(1);
-    assert_eq!(broker.take_completed(t3), Some(Err(STATUS_EIO)));
+    assert_eq!(broker.take_completed(t3), Some(Err(STATUS_NOT_SENT)), "the next service can get it");
     assert!(!broker.advance(130, &mailbox));
     assert_eq!(broker.take_completed(t2), Some(Err(STATUS_EIO)));
 

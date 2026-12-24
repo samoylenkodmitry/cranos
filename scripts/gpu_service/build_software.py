@@ -6,6 +6,7 @@ image has the same supervisor and the same renderer as the image of `build.py`. 
 place of the driver of the card, so a guest draws with real Vulkan commands. It says nothing about the driver
 or the speed of a card."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,9 +27,10 @@ def main():
         tmp = Path(directory)
         tree = tmp / "tree"
         tree.mkdir()
+        os.umask(0o022)  # The workers of the service are other users. They read the image too.
         image = ServiceImage(tree)
         image.install_renderer(tmp, archive=args.virgl_archive)
-        for program in ("bash", "insmod", "ln", "mkdir", "mount"):
+        for program in ("bash", "chmod", "insmod", "ln", "mkdir", "mount"):
             image.binary(Path("/usr/bin") / program)
         image.put(HERE / "init_software.sh", "init.sh")
         (tree / "init.sh").chmod(0o755)

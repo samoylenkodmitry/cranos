@@ -156,7 +156,7 @@ def exercise(d, cycles, few_cores):
     ends = counts(d)
     print(f"  all requests: {ends}", flush=True)
     if not ends["stopped"]:
-        # A close first ends the program, so the processors of the guest have no open request at its end.
+        # A close meets an open request only by chance.
         print("  not tested: a guest that ends while its processor waits for a file request", flush=True)
 
 

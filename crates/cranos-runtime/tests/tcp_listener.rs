@@ -195,6 +195,22 @@ impl NetStack {
     fn packet(&mut self, flags: u8, seq: u32, ack: u32, data: &[u8]) {
         self.packet_on(IfaceId(1), [192, 0, 2, 10], flags, seq, ack, data);
     }
+    fn packet_from(&mut self, sport: u16, flags: u8, seq: u32, ack: u32, data: &[u8]) {
+        let mut h = vec![0; 20];
+        h[..2].copy_from_slice(&sport.to_be_bytes());
+        h[2..4].copy_from_slice(&self.port.to_be_bytes());
+        h[4..8].copy_from_slice(&seq.to_be_bytes());
+        h[8..12].copy_from_slice(&ack.to_be_bytes());
+        h[12] = 5 << 4;
+        h[13] = flags;
+        h[14..16].copy_from_slice(&self.window.to_be_bytes());
+        h.extend_from_slice(data);
+        self.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &h);
+    }
+    fn open_from(&mut self, sport: u16, isn: u32) -> u32 {
+        self.packet_from(sport, TCP_SYN, isn, 0, &[]);
+        self.replies.last().unwrap().seq.wrapping_add(1)
+    }
     fn open_on(&mut self, iface: IfaceId, local_ip: [u8; 4], seq: u32) -> u32 {
         self.packet_on(iface, local_ip, TCP_SYN, seq, 0, &[]);
         let reply = self.replies.last().unwrap();
@@ -677,37 +693,15 @@ fn http_keep_alive_handles_sequential_and_pipelined_requests_and_respects_close(
 fn idle_keep_alive_slot_evicts_gracefully_when_connection_table_is_full() {
     let mut n = NetStack::new(API_PORT);
     // Fill both slots of our 2-slot mock NetStack with idle HTTP keep-alive connections.
-    let open_port = |n: &mut NetStack, sport: u16, isn: u32| -> u32 {
-        let mut h = vec![0; 20];
-        h[..2].copy_from_slice(&sport.to_be_bytes());
-        h[2..4].copy_from_slice(&API_PORT.to_be_bytes());
-        h[4..8].copy_from_slice(&isn.to_be_bytes());
-        h[12] = 5 << 4;
-        h[13] = TCP_SYN;
-        h[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
-        n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &h);
-        let reply = n.replies.last().unwrap();
-        let our_seq = reply.seq.wrapping_add(1);
-        h[4..8].copy_from_slice(&isn.wrapping_add(1).to_be_bytes());
-        h[8..12].copy_from_slice(&our_seq.to_be_bytes());
-        h[13] = TCP_ACK;
-        n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &h);
-        our_seq
-    };
-    let _s1 = open_port(&mut n, 51001, 100);
-    let _s2 = open_port(&mut n, 51002, 200);
+    for (sport, isn) in [(51001, 100), (51002, 200)] {
+        let seq = n.open_from(sport, isn);
+        n.packet_from(sport, TCP_ACK, isn + 1, seq, &[]);
+    }
     assert_eq!(n.receive.full, 0);
     n.replies.clear();
 
-    // Third client arrives: oldest idle keep-alive slot (51001) gets graceful FIN|ACK and is reused.
-    let mut syn3 = vec![0; 20];
-    syn3[..2].copy_from_slice(&51003u16.to_be_bytes());
-    syn3[2..4].copy_from_slice(&API_PORT.to_be_bytes());
-    syn3[4..8].copy_from_slice(&300u32.to_be_bytes());
-    syn3[12] = 5 << 4;
-    syn3[13] = TCP_SYN;
-    syn3[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
-    n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &syn3);
+    // Third client arrives: oldest idle slot (51001) gets graceful FIN|ACK and is reused.
+    n.packet_from(51003, TCP_SYN, 300, 0, &[]);
 
     assert_eq!(n.receive.full, 0);
     assert_eq!(n.replies.len(), 2);
@@ -725,4 +719,61 @@ fn stale_keep_alive_data_after_server_reset_receives_immediate_rst() {
     n.packet(TCP_ACK | TCP_PSH, 500, 9999, b"GET /health HTTP/1.1\r\n\r\n");
     assert_eq!(n.replies.len(), 1);
     assert_eq!((n.replies[0].flags, n.replies[0].seq), (TCP_RST, 9999));
+}
+
+#[test]
+fn silent_half_open_syn_flood_cannot_hold_all_slots() {
+    let mut n = NetStack::new(API_PORT);
+    // Silent client fills all slots with bare SYNs and never sends ACK.
+    n.packet_from(52001, TCP_SYN, 100, 0, &[]);
+    n.packet_from(52002, TCP_SYN, 200, 0, &[]);
+    assert!(n.api_conns.iter().all(|c| c.state == ApiConnState::SynRecvd));
+    n.replies.clear();
+
+    // Real client arrives: oldest SynRecvd (52001) is reclaimed silently (no FIN) and request works.
+    let our_seq = n.open_from(52003, 300);
+    assert_eq!(n.receive.full, 0);
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!(n.replies[0].flags, TCP_SYN | TCP_ACK);
+    n.packet_from(52003, TCP_ACK, 301, our_seq, POST);
+    assert_eq!(n.requests, [POST]);
+}
+
+#[test]
+fn silent_established_slot_evicts_before_warm_keep_alive() {
+    let mut n = NetStack::new(API_PORT);
+    // Slot 0: real client warms a persistent keep-alive connection.
+    let seq1 = n.open_from(53001, 100);
+    let req = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    n.packet_from(53001, TCP_ACK, 101, seq1, req);
+    assert!(n.api_conns[0].keep_alive);
+
+    // Slot 1: silent client finishes handshake later and sends nothing.
+    let seq2 = n.open_from(53002, 200);
+    n.packet_from(53002, TCP_ACK, 201, seq2, &[]);
+    assert!(!n.api_conns[1].keep_alive);
+    n.replies.clear();
+
+    // Third client arrives: silent slot 1 (Tier 2) is evicted even though slot 0 is older (Tier 3).
+    n.packet_from(53003, TCP_SYN, 300, 0, &[]);
+    assert_eq!(n.receive.full, 0);
+    assert_eq!(n.api_conns[0].tuple.peer_port, 53001);
+    assert_eq!(n.api_conns[1].tuple.peer_port, 53003);
+    assert_eq!(n.replies[0].flags, TCP_ACK | TCP_FIN);
+    assert_eq!(n.replies[1].flags, TCP_SYN | TCP_ACK);
+}
+
+#[test]
+fn active_http_connections_are_never_evicted_when_table_is_full() {
+    let mut n = NetStack::new(API_PORT);
+    for (sport, isn) in [(54001, 100), (54002, 200)] {
+        let s = n.open_from(sport, isn);
+        n.packet_from(sport, TCP_ACK, isn + 1, s, &POST[..10]);
+    }
+    n.replies.clear();
+    n.packet_from(54003, TCP_SYN, 300, 0, &[]);
+    assert_eq!(n.receive.full, 1);
+    assert!(n.replies.is_empty());
+    assert_eq!(n.api_conns[0].tuple.peer_port, 54001);
+    assert_eq!(n.api_conns[1].tuple.peer_port, 54002);
 }

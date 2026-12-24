@@ -97,6 +97,26 @@ def run(efi, mode):
                 _, close_hdrs = client_b.get("/health", timeout=15, headers={"Connection": "close"})
                 assert close_hdrs.get("Connection", "").lower() == "close", close_hdrs
                 print("PASS 2 MiB download + HTTP/1.1 keep-alive reuse + Connection: close on remaining interface", flush=True)
+                # Verify a client that opens all 24 server slots and sends nothing cannot hold
+                # every place or starve a real HTTP client.
+                silent_socks = []
+                try:
+                    for _ in range(26):
+                        silent_socks.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+                    time.sleep(0.25)
+                    probe_client = CranosClient("127.0.0.1", port)
+                    try:
+                        h_probe = json.loads(probe_client.get("/health", timeout=10)[0].decode())
+                        assert h_probe["status"] == "ok", h_probe
+                    finally:
+                        probe_client.close()
+                finally:
+                    for sock_item in silent_socks:
+                        try:
+                            sock_item.close()
+                        except OSError:
+                            pass
+                print("PASS silent 26-socket client cannot starve HTTP server", flush=True)
                 hb2 = json.loads(client_b.get("/health")[0].decode())
                 by_name = {i["name"]: i for i in hb2["interfaces"]}
                 assert not by_name[eth_a_name]["link_up"] and by_name[eth_a_name]["ip"] == "0.0.0.0", by_name

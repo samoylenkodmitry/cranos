@@ -158,6 +158,28 @@ impl ApiConn {
             && self.waits_for_change.is_none()
     }
 
+    /// Priority key `(tier, last_ns)` for reclaiming a slot when the connection table is full.
+    ///
+    /// Lower tiers are reclaimed first so silent/half-open clients can never hold all places:
+    /// - `0`: half-open `SynRecvd` (client sent `SYN` and never finished the handshake)
+    /// - `1`: `FinWait` (server already sent `FIN` and is only waiting for the peer's final `ACK`)
+    /// - `2`: silent `Established` HTTP slot that has never sent a request (`!keep_alive`)
+    /// - `3`: idle `Established` HTTP keep-alive slot between requests (`keep_alive`)
+    ///
+    /// Active requests, waiting/streaming replies, VNC and CranVR sessions return `None`.
+    #[inline]
+    pub(super) fn eviction_priority(&self) -> Option<(u8, u64)> {
+        match self.state {
+            ApiConnState::SynRecvd => Some((0, self.last_ns)),
+            ApiConnState::FinWait => Some((1, self.last_ns)),
+            ApiConnState::Established if self.is_idle_keep_alive_http() => {
+                let tier = if self.keep_alive { 3 } else { 2 };
+                Some((tier, self.last_ns))
+            }
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(super) fn our_nxt(&self) -> u32 {
         self.our_una
@@ -360,22 +382,25 @@ impl NetStack {
                 {
                     Some(i) => i,
                     None => {
-                        // Evict the oldest idle HTTP keep-alive socket gracefully so persistent
-                        // clients can never starve new incoming connections.
+                        // Reclaim the lowest-value half-open or idle HTTP slot so silent clients
+                        // or persistent pools can never starve new incoming connections.
                         let victim = self
                             .api_conns
                             .iter()
                             .enumerate()
-                            .filter(|(_, c)| c.is_idle_keep_alive_http())
-                            .min_by_key(|(_, c)| c.last_ns)
+                            .filter_map(|(i, c)| c.eviction_priority().map(|prio| (i, prio)))
+                            .min_by_key(|&(_, prio)| prio)
                             .map(|(i, _)| i);
                         let Some(i) = victim else {
                             self.receive.full += 1;
                             return;
                         };
-                        let old = &self.api_conns[i];
-                        let (old_tuple, old_seq, old_ack) = (old.tuple, old.our_una, old.peer_seq);
-                        self.send_tcp_on(old_tuple, old_seq, old_ack, TCP_ACK | TCP_FIN, &[]);
+                        if self.api_conns[i].state == ApiConnState::Established {
+                            let old = &self.api_conns[i];
+                            let (old_tuple, old_seq, old_ack) =
+                                (old.tuple, old.our_una, old.peer_seq);
+                            self.send_tcp_on(old_tuple, old_seq, old_ack, TCP_ACK | TCP_FIN, &[]);
+                        }
                         self.api_conns[i].reset();
                         i
                     }

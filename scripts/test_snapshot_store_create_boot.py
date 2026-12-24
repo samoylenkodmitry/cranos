@@ -409,7 +409,8 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
             args.capture.mkdir(parents=True, exist_ok=True)
             (args.capture / "diagnostics_creating.bmp").write_bytes(run.d.client.get("/screen.bmp", timeout=30)[0])
 
-        # Start a second program mid-creation; creation must pause immediately during startup.
+        # Creation must pause during startup. The RAM copy must stay usable during that pause.
+        at = len(run.text())
         surface1 = start_entry(run.d, 1, saved=False)
         paused_state = wait_for(
             "creation paused while program starts",
@@ -424,6 +425,12 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
             0.05,
         )
         mib_at_pause = paused_state.get("done_mib", 0)
+        wait_for(
+            "Linux fork from RAM before the 15 s store timeout",
+            lambda: "forked 'base:@linux'" in run.text()[at:],
+            10,
+            0.05,
+        )
         print(
             f"  startup deferral engaged at {mib_at_pause}/{paused_state.get('total_mib')} MiB "
             f"(activity={paused_state.get('activity')})",

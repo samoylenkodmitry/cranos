@@ -49,7 +49,6 @@ impl Preparation {
             super::read_vm_boot_asset(TRIMMED_APP_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
         let (initrd, _) = super::read_vm_boot_asset(INITRD, MAX_INITRD_BYTES).await?;
         let image = identity(&kernel, &initrd).await;
-        crate::vm_snapshot_store::opened().await;
         if load(image, mem_mib, vcpus).await.is_some() {
             crate::kprintln!("[linux-base] ready from storage");
             return Ok(());
@@ -142,7 +141,6 @@ pub(super) async fn restore(
     while PREPARING.load(Ordering::Acquire) {
         cranos_runtime::checkpoint().await;
     }
-    crate::vm_snapshot_store::opened().await;
     let Some(snap) = load(identity(kernel, initrd).await, mem_mib, vcpus).await else {
         request();
         return Err(String::from(

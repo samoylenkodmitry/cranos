@@ -419,6 +419,10 @@ pub async fn load_or_get_app_snapshot_checked(
     if let Some(snap) = in_ram(slot, accept) {
         return Some(snap);
     }
+    // Only a cache miss needs the initial disk probe at power-on.
+    if slot == cranos_runtime::linux_base::KEY {
+        crate::vm_snapshot_store::opened().await;
+    }
     // When either layout is possible the manifest above makes the final decision.
     let (mem_mib, vcpus) = if previous.is_some() { (0, 0) } else { (mem_mib, vcpus) };
     let expected =

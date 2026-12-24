@@ -27,12 +27,10 @@ pub struct DiscoveredVrGame {
 #[derive(Clone, Debug, Default)]
 struct VrGamesState {
     games: Vec<DiscoveredVrGame>,
-    scanned: bool,
 }
 
 static STATE: SpinMutex<VrGamesState> = SpinMutex::new(VrGamesState {
     games: Vec::new(),
-    scanned: false,
 });
 
 /// Looks up known Steam VR AppID metadata from shared `cranvr-host-core` (single source with macOS).
@@ -156,8 +154,8 @@ fn find_game_exe(library_root: &str, install_dir: &str, app_id: &str) -> Option<
     }
 }
 
-/// Rescans mounted Steam libraries for installed VR games and refreshes the cache.
-pub fn scan() -> Vec<DiscoveredVrGame> {
+/// Looks for VR games in the Steam libraries of all disks. The caller gives the result to [`show`].
+pub fn find() -> Vec<DiscoveredVrGame> {
     let mut found: Vec<DiscoveredVrGame> = Vec::new();
     for root in candidate_steam_libraries() {
         let steamapps = format!("{root}/steamapps");
@@ -205,21 +203,16 @@ pub fn scan() -> Vec<DiscoveredVrGame> {
         }
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut st = STATE.lock();
-    st.games = found.clone();
-    st.scanned = true;
     found
 }
 
-/// Returns cached discovered VR games (performing a single lazy scan on first access).
+pub fn show(found: Vec<DiscoveredVrGame>) {
+    STATE.lock().games = found;
+}
+
+/// The VR games of the last look at the disks.
 pub fn list() -> Vec<DiscoveredVrGame> {
-    {
-        let st = STATE.lock();
-        if st.scanned {
-            return st.games.clone();
-        }
-    }
-    scan()
+    STATE.lock().games.clone()
 }
 
 /// Stages a direct VR game launch env file (`cranvr_launch.env` via `OpenHandoff::CopiedFile`)

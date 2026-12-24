@@ -151,6 +151,20 @@ class Desk(Person):
         slots = self.get("/vm/snapshots")["store"].get("slots", [])
         return [slot["app_key"] for slot in slots if not slot["app_key"].startswith("base:")]
 
+    def reads(self, *texts):
+        """The person can read each of these notices, one after the other."""
+        seen = {}
+
+        def all_gone():
+            label, now = " ".join(c["label"] for c in self.controls(window="__toast")), time.monotonic()
+            shown = [text for text in texts if text in label]
+            for text in shown:
+                seen.setdefault(text, [now, now])[1] = now
+            return len(seen) == len(texts) and not shown
+        self.wait(f"the notices {texts}", all_gone, 60)
+        times = [last - first for first, last in seen.values()]
+        assert list(seen) == list(texts) and min(times) > 2.5, (seen, times)
+
     def question(self, text):
         self.wait(text, lambda: any(text in c["label"] for c in self.controls()), 90)
 
@@ -400,6 +414,16 @@ def full(pc):
         for name in NAMES.values():
             d.question(f"The disk has no place for the memory of {name}. {name} starts new and loses its unsaved work.")
 
+    def close_one(d):
+        d.open("letters")
+        d.shows(NEW)
+        d.type(NEW, "xy")
+        d.close("letters")
+        d.told("The disk has no place for the memory of Letters. "
+               "Open Letters and save your text before you restart the computer.")
+        by_hand(d, "letters", "Typed xy")
+        print("PASS the person reads after a close that only the RAM has the memory", flush=True)
+
     def case(d):
         d.two_programs()
         d.save_and_shut_down()
@@ -414,6 +438,7 @@ def full(pc):
         d.press(tag="session-end:anyway")
         d.turns_off()
 
+    pc.start("close", close_one, disk=small)
     pc.start("full", case, disk=small)
     pc.start("after-full", lambda d: (d.shows(NEW, NEW), d.stays(NEW, NEW)), disk=small)
     small.unlink()
@@ -454,14 +479,13 @@ def room(pc):
     print("PASS the person reads about each memory that leaves the disk for another one", flush=True)
 
 
-def refused(d, name):
-    d.told(f"{name} started new after a change of CranOS or of {name}. {GONE}")
+def refused(name):
+    return f"{name} started new after a change of CranOS or of {name}. {GONE}"
 
 
 def starts_new(d):
     """The programs come back, but not from their copies."""
-    for name in NAMES.values():
-        refused(d, name)
+    d.reads(*map(refused, NAMES.values()))
     d.shows(NEW, NEW)
     d.stays(NEW, NEW)
 
@@ -539,9 +563,10 @@ def older(pc):
         for name, others in (("notes", []), ("letters", [NEW])):
             d.open(name)
             d.shows(NEW, *others)
-            refused(d, NAMES[name])
-        # The older CranOS could still use these copies. The next close replaces them.
-        assert len(d.copies()) == 2, d.copies()
+            d.told(refused(NAMES[name]))
+        # The older CranOS could still use this copy. The next close replaces it. Notes changes its home
+        # now, so its copy is gone.
+        assert d.copies() == ["desktop/letters"], d.copies()
         assert d.new_starts() == 2
         diary = d.post("/storage/vfs", dict(action="read", path=f"{HOME}/diary"))
         assert diary["text"] == "a file from before\n", diary

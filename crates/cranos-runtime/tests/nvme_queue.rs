@@ -13,6 +13,10 @@ mod cpu {
     }
 }
 
+mod pass_time {
+    pub fn disk_wait() {}
+}
+
 struct Rings {
     sq: [NvmeCmd; Q_DEPTH],
     cq: [[u32; 4]; Q_DEPTH],

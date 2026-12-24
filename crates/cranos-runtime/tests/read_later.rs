@@ -1,4 +1,4 @@
-use cranos_runtime::read_later::{Answers, BLOCK, NOT_HERE, Question, Range, Request, TOO_MUCH};
+use cranos_runtime::read_later::{Answers, BLOCK, NOT_HERE, Parts, Question, Range, Request, TOO_MUCH};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::vfs_bridge::{OP_READ, OP_STAT, STATUS_EIO, STATUS_ENOENT};
 
@@ -155,4 +155,31 @@ fn the_storage_service_answers_too() {
     assert_eq!(answers.ask(request(OP_STAT, 0)), Err(STATUS_ENOENT));
     assert!(answers.take_open().is_empty());
     assert_eq!(answers.ask(request(OP_READ, 3)), Err(STATUS_EIO));
+}
+
+#[test]
+fn a_file_comes_in_parts() {
+    const PART: usize = 512 * 1024;
+    let len = 2 * PART + 31;
+    let mut parts = Parts::new(len as u64, len).unwrap();
+    let mut places = Vec::new();
+    while let Some((at, part)) = parts.next_part() {
+        places.push(at as usize);
+        part.fill(places.len() as u8);
+        let read = part.len();
+        parts.took(read).unwrap();
+    }
+    assert_eq!(places, [0, PART, 2 * PART]);
+    assert_eq!(parts.bytes.len(), len);
+    assert!(parts.bytes.chunks(PART).zip(1..).all(|(part, value)| part.iter().all(|byte| *byte == value)));
+    assert!(Parts::new(0, len).unwrap().next_part().is_none());
+}
+
+#[test]
+fn a_short_or_large_file_gives_an_error() {
+    let mut parts = Parts::new(48, 48).unwrap();
+    assert_eq!(parts.next_part().unwrap().1.len(), 48);
+    assert_eq!(parts.took(47), Err("the file is shorter than its size"));
+    assert_eq!(Parts::new(49, 48).err(), Some("the file is too large"));
+    assert_eq!(Parts::new(u64::MAX, 48).err(), Some("the file is too large"));
 }

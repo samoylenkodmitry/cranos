@@ -5,11 +5,13 @@ The kernel, the applications and the boot tests do not read the folders in GUEST
 the guest tools, so their sources select its jobs too.
 An unknown file selects every job. A push to main always runs every job.
 """
+import ast
 import json
 import os
 import re
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +20,7 @@ GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/", "scripts/gues
 GPU = ("scripts/gpu_service/", "scripts/venus_test/", ".github/")
 
 
+@cache
 def job_scripts():
     """Return each script that the other jobs run or name, also through other scripts."""
     workflow = (ROOT / ".github/workflows/cranos.yml").read_text()
@@ -36,18 +39,28 @@ def job_scripts():
     return found
 
 
+@cache
 def guest_tools():
     """Return each file that goes into the guest tools of the EFI."""
     folder = ROOT / "scripts/linux_app"
     builder = folder / "guest_tools.py"
     names = set(re.findall(r"[\w.]+", builder.read_text()))
-    todo = {builder, folder / "build.py"} | {folder / name for name in names | {f"{name}.c" for name in names}}
+    todo = {builder} | {folder / name for name in names | {f"{name}.c" for name in names}}
     found = set()
     while todo:
         path = todo.pop().resolve()
         if path not in found and path.is_file():
             found.add(path)
-            todo |= {path.parent / name for name in re.findall(r'^#include "(.+)"', path.read_text(), re.M)}
+            source = path.read_text()
+            if path.suffix == ".py":
+                # Follow local imports at module load without executing the builder.
+                for statement in ast.parse(source).body:
+                    if isinstance(statement, ast.Import):
+                        todo.update(path.with_name(f"{item.name}.py") for item in statement.names)
+                    elif isinstance(statement, ast.ImportFrom) and statement.module:
+                        todo.add(path.with_name(f"{statement.module}.py"))
+            else:
+                todo.update(path.parent / name for name in re.findall(r'^\s*#\s*include\s*"([^"]+)"', source, re.M))
     return {str(path.relative_to(ROOT)) for path in found}
 
 
@@ -55,6 +68,9 @@ def plan(files, draft=False):
     used, tools = job_scripts(), guest_tools()
 
     def guest_only(name):
+        # The checkout cannot tell which removed or renamed files went into the previous EFI.
+        if name.startswith(("scripts/linux_app/", "scripts/gpu_service/")) and not (ROOT / name).is_file():
+            return False
         test = re.fullmatch(r"scripts/(test_\w+)\.py", name)
         # A removed script can no longer show which job used it.
         unused = test and test[1] not in used and (ROOT / name).is_file()
@@ -76,6 +92,9 @@ def self_test():
         (["scripts/linux_app/arch_pkg.py", "scripts/test_base_template_boot.py"], host),
         (["scripts/linux_app/launch.sh"], kernel), (["scripts/linux_app/wl_headless.c"], kernel),
         (["scripts/linux_app/open_file_stage.h"], kernel), (["scripts/linux_app/guest_tools.py"], kernel),
+        (["scripts/linux_app/program_icon.py"], kernel), (["scripts/linux_app/removed.h"], kernel),
+        (["scripts/linux_app/old.c", "scripts/linux_app/arch_pkg.py"], kernel),
+        (["scripts/gpu_service/removed.h"], every),
         (["scripts/gpu_service/display_frame.h"], every),
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], kernel),
         (["docs/audio.md", "README.md"], host), ([".github/workflows/cranos.yml"], every),

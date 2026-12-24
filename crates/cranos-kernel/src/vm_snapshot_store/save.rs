@@ -11,7 +11,7 @@
 
 use super::{
     NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
-    ensure_store_open,
+    ensure_store_open, run, write_index,
 };
 use crate::cpu::now_nanos;
 use crate::nvme;
@@ -23,7 +23,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::{Future, poll_fn};
+use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -67,6 +67,8 @@ struct Job {
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
 /// The jobs of these copies failed. The disk can still have an older copy of the same program.
 static FAILED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+/// Removed entries that are not on the disk yet.
+static REMOVALS: SpinMutex<Vec<Pin<Box<dyn Future<Output = bool> + Send>>>> = SpinMutex::new(Vec::new());
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 
@@ -81,9 +83,19 @@ pub fn start(copy: Copy) {
     });
 }
 
-/// Does one short step. Returns false when no copy waits.
+/// Runs the work that takes entries out of the index. It does not wait for the copies.
+pub(super) fn remove_later(work: impl Future<Output = bool> + Send + 'static) {
+    REMOVALS.lock().push(Box::pin(work));
+}
+
+/// Does one short step. Returns false when nothing waits.
 pub fn step() -> bool {
-    let creating = super::create::step();
+    // A removal of an old copy comes before a new copy of the same program.
+    let mut removals = core::mem::take(&mut *REMOVALS.lock());
+    removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let removing = !removals.is_empty();
+    REMOVALS.lock().splice(0..0, removals);
+    let creating = super::create::step() | removing;
     // A poll can reach the other functions of this file, so it runs without the lock.
     let Some(mut job) = JOBS.lock().pop_front() else { return creating };
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
@@ -152,10 +164,11 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
-/// Returns true while a copy can still reach the disk. The last eject before a restart waits for it.
+/// Returns true while a copy or a removal can still reach the disk. The last eject before a restart waits for it.
 /// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
 pub fn holds_eject(service_runs: bool) -> bool {
-    (!JOBS.lock().is_empty() && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
+    let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty();
+    (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
         || (service_runs && super::create::is_running())
 }
 
@@ -163,6 +176,7 @@ pub fn holds_eject(service_runs: bool) -> bool {
 pub fn abandon() {
     DONE_MIB.store(0, Ordering::Relaxed);
     JOBS.lock().clear();
+    REMOVALS.lock().clear();
     super::create::abandon();
 }
 
@@ -197,12 +211,13 @@ async fn write(copy: Copy) -> Result<(), String> {
     }
     // The copies of the programs that come back belong together.
     let stays = crate::reopen::copies();
-    let place = out.change_index(|store| {
-        let stays = |other: &str| stays.iter().any(|key| key == other);
-        store.index.make_room_beside(store.capacity, byte_len, &key, stays)
-    })?;
+    let place = out
+        .change_index(|store| {
+            let stays = |other: &str| stays.iter().any(|key| key == other);
+            store.index.make_room_beside(store.capacity, byte_len, &key, stays)
+        })
+        .await?;
     super::number::note_place(&key, place.is_some());
-    out.flush().await?;
     let (place, removed) =
         place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
     removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
@@ -236,13 +251,10 @@ async fn write(copy: Copy) -> Result<(), String> {
         chunk_count: manifest.chunks.len() as u32,
         vcpu_count: manifest.vcpus.len() as u8,
     };
-    let mut named = out.change_index(|store| store.index.add(entry));
-    if named.is_ok() {
-        named = out.flush().await;
-    }
+    let named = out.change_index(|store| store.index.add(entry)).await;
     if named.is_err() {
         // The drive can lose this entry. The next change of the index removes it for sure.
-        out.store(|store| store.index.slots.retain(|slot| slot.app_key != key))?;
+        out.store(|store| store.remove(&key))?;
     }
     named?;
     crate::kprintln!(
@@ -295,14 +307,13 @@ impl Output {
         store.map(act).ok_or_else(|| format!("{STORE_FILE_PATH} opened again"))
     }
 
-    /// Changes the index and writes it without a flush. Another change of the index can follow at
-    /// once. Its page has a higher number and goes to the disk later.
-    fn change_index<T>(&mut self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
-        let (value, written, disk) =
-            self.store(|store| (change(store), store.write_index(), store.disk))?;
-        // The flush of this job covers the page.
-        self.disk = disk;
-        written.map_err(|error| format!("write CRANIDX1 bank: {error}"))?;
+    /// Changes the index and waits until the change is on the disk.
+    async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+        let value = self.store(|store| {
+            store.changes += 1;
+            change(store)
+        })?;
+        write_index(self.number).await.map_err(|error| format!("write CRANIDX1 bank: {error}"))?;
         Ok(value)
     }
 
@@ -314,14 +325,11 @@ impl Output {
     }
 
     async fn flush(&mut self) -> Result<(), String> {
-        self.command(nvme::Job::flush(self.disk)).await?;
-        // Only this job writes the index without a flush. It did not write since the start of this one.
-        self.store(|store| store.unflushed = false)
+        self.command(nvme::Job::flush(self.disk)).await
     }
 
     async fn command(&mut self, job: nvme::Job) -> Result<(), String> {
-        let mut job = job.without_wait();
-        let (disk, result) = poll_fn(|_| job.poll().map_or(Poll::Pending, Poll::Ready)).await;
+        let (disk, result) = run(job).await;
         self.disk = disk;
         // The drive takes one command at a time. In this pass the running programs can use it.
         checkpoint().await;

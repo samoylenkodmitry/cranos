@@ -218,10 +218,11 @@ pub fn temporary_memory_name(entry: &Entry) -> String {
     memory_name(&entry)
 }
 
-/// The program with this memory runs now, so nobody needs the copy any more.
+/// The program with this memory runs now, so nobody needs the copy any more. A program that a person
+/// closed needs it, also before its guest has ended.
 pub fn runs(name: &str) -> bool {
     let catalog = live_window::catalog();
-    live_window::running().iter().any(|guest| {
+    live_window::running().iter().filter(|guest| !live_window::is_closing(guest.id)).any(|guest| {
         guest.entry.and_then(|entry| catalog.get(entry)).is_some_and(|entry| {
             name == if guest.saved { memory_name(entry) } else { temporary_memory_name(entry) }
         })

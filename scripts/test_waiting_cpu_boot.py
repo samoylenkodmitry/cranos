@@ -158,6 +158,8 @@ def cores(d, seconds):
 def keys(d, count):
     """The time from a key to its picture, in milliseconds. The program sleeps before each key."""
     times = []
+    # The keys go to the program below the pointer. This point is the number field of the calculator.
+    d.post("/input", dict(type="mouse", x=950, y=275))
     d.post("/input", dict(type="key", code="5"))
     for _ in range(count):
         time.sleep(0.4)

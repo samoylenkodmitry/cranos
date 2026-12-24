@@ -44,6 +44,8 @@ class Guest(Keyboard):
 
 def clicks(d):
     d.tap("esc")
+    # The keys come from the keyboard of QEMU, and the clicks come over the network.
+    d.shows("")
     x, y = d.in_window()
     d.click((x, y))
     d.key("ctrl", True)
@@ -134,7 +136,7 @@ def old_image(d):
     d.layouts("us,ru,de")
     d.tap(*SWITCH)
     d.state(keyboard_layout="ru")
-    session = d.open(0)
+    d.open(0)
     d.type("Ghb")
     d.shows("Ghb")
     d.post("/desktop", {"action": "system_tab", "tab": "keyboard"})
@@ -147,8 +149,7 @@ def old_image(d):
     d.shows("Ghbz^c")
     print("PASS a program of an older image keeps the US keys", flush=True)
     clicks(d)
-    d.close_guest(session)
-    wait_released(d)
+    # This image keeps its own bridge, which has no close request. The program ends with the computer.
 
 
 def old_desktop(d):

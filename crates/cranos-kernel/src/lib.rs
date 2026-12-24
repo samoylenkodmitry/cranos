@@ -986,8 +986,13 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
     }
 }
 
-fn effective_gpu_status(bare_metal_ready: bool, venus_gpu: gpu_status::GpuStatus) -> String {
-    if bare_metal_ready {
+/// The model computes with the driver of CranOS, or beside the programs through the graphics service.
+fn model_has_gpu() -> bool {
+    nvgpu::is_ready() || nvgpu_exec::is_shared_compute_ready()
+}
+
+fn effective_gpu_status(model_has_gpu: bool, venus_gpu: gpu_status::GpuStatus) -> String {
+    if model_has_gpu {
         String::from("Runs on the graphics card")
     } else if !matches!(venus_gpu, gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed) {
         String::from("An app uses the graphics card")
@@ -1066,7 +1071,7 @@ fn ensure_gpu_compute_for_llm(
     hw_fb: &mut fb::Framebuffer,
     show_cursor: bool,
 ) -> bool {
-    if nvgpu::is_ready() {
+    if model_has_gpu() {
         return true;
     }
     if power::snapshot().is_hypervisor || !nvgpu::has_supported_gpu() {
@@ -1084,16 +1089,17 @@ fn ensure_gpu_compute_for_llm(
                 }
             }
             Err(reason) => {
-                let why = kept_cards::text().map_or_else(cranos_runtime::user_message::gpu_busy_notice, |kept| {
-                    format!("The model runs on the processor. {kept}")
-                });
+                // Open programs and closed programs with a place keep the service. The model joins them there.
+                let ready = nvgpu_exec::try_attach_shared_compute();
+                kprintln!("[llm] keeping the graphics service: {reason}. The model shares the card: {ready}");
                 let mut s = shared.borrow_mut();
-                s.gpu_ready = false;
-                s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
-                kprintln!("[llm] keeping the graphics service: {}", reason);
-                s.desktop.show_toast(why, cpu::now_nanos());
+                s.gpu_ready = ready;
+                s.gpu_status = effective_gpu_status(ready, gpu_bridge::desktop_status());
+                if !ready {
+                    s.desktop.show_toast(cranos_runtime::user_message::gpu_busy_notice(), cpu::now_nanos());
+                }
                 s.notify();
-                return false;
+                return ready;
             }
             Ok(false) => {}
         }
@@ -2677,7 +2683,7 @@ fn kernel_main(
         && model_cfg.is_some();
     if !start_gpu {
         let mut s = shared.borrow_mut();
-        s.gpu_status = effective_gpu_status(nvgpu::is_ready(), gpu_bridge::desktop_status());
+        s.gpu_status = effective_gpu_status(model_has_gpu(), gpu_bridge::desktop_status());
     }
     if !startup.pending() && start_gpu {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
@@ -3299,7 +3305,7 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         apply_session_summary(&mut s.sys, None);
                         s.active_model_idx = None;
-                        s.gpu_ready = nvgpu::is_ready();
+                        s.gpu_ready = model_has_gpu();
                         s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
                         s.messages.clear();
                         s.draft.clear();
@@ -5451,7 +5457,7 @@ fn kernel_main(
                     let mut s = shared.borrow_mut();
                     apply_session_summary(&mut s.sys, None);
                     s.active_model_idx = None;
-                    s.gpu_ready = nvgpu::is_ready();
+                    s.gpu_ready = model_has_gpu();
                     s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
                     s.messages.clear();
                     s.draft.clear();
@@ -6835,7 +6841,7 @@ fn kernel_main(
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
                 let clk = local_time::clock_text();
-                let gr = nvgpu::is_ready();
+                let gr = model_has_gpu();
                 let mut s = shared.borrow_mut();
                 let mut changed = false;
                 if s.desktop.clock_text != clk {

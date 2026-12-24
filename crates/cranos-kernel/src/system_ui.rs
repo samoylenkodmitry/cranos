@@ -996,7 +996,7 @@ fn home_name(entry: &Entry, store: &StorageSnapshot) -> String {
     found.map_or_else(|| "home volume is missing".into(), |v| format!("home on {}", v.short_name))
 }
 
-/// The closed programs that keep the graphics card. A local model cannot use it in this time.
+/// The closed programs that keep a place on the graphics card.
 fn kept_card_rows(shared: &Shared) {
     let programs = crate::kept_cards::list();
     if programs.is_empty() {
@@ -1012,7 +1012,6 @@ fn kept_card_rows(shared: &Shared) {
                 button(&sh, &format!("card:end:{index}"), "End", ButtonKind::Normal, UiAction::EndKeptCard(program.clone()));
             });
         }
-        rows.note("A local model runs on the processor while a program keeps the graphics card.");
     });
 }
 

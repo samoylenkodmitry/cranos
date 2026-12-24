@@ -321,7 +321,9 @@ def power(pc):
         esp.hold["write"] = None
         d.press(tag="restart:confirm")
         d.wait("the write of the list", lambda: "write" not in esp.hold, 60)
-        assert d.get("/health")["ok"], "the desktop waits for the disk"
+        began = time.monotonic()
+        d.get("/health")
+        assert time.monotonic() - began < 2, "the desktop waits for the disk"
         assert "[reopen] the list gets 2 program(s)" in d.log() and LISTED not in d.log(), d.log()[-3000:]
         assert d.log().count("persisted") >= 2, d.log()[-3000:]
         esp.cut_power()

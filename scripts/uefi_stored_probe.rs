@@ -20,6 +20,7 @@ const RESET_AT: u64 = 80;
 const BLOCK: u64 = 1000;
 const HPET: *mut u64 = 0xFED0_0000 as *mut u64;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
+const REFERENCE_TSC: u32 = 0x4000_0021;
 const BLOCK_IO: [u8; 16] = [
     0x21, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
 ];
@@ -111,6 +112,17 @@ unsafe fn outd(port: u16, val: u32) {
     unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
 }
 
+unsafe fn wrmsr(msr: u32, val: u64) {
+    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") val as u32, in("edx") (val >> 32) as u32, options(nostack, preserves_flags)) };
+}
+
+/// The time that a guest computes itself from the page of the host.
+unsafe fn page_time(page: *const u64) -> u64 {
+    let (scale, offset) = unsafe { (page.add(1).read_volatile(), page.add(2).read_volatile()) };
+    let counter = u128::from(unsafe { core::arch::x86_64::_rdtsc() });
+    (((counter * u128::from(scale)) >> 64) as u64).wrapping_add(offset)
+}
+
 unsafe fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
@@ -199,6 +211,9 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         // The firmware leaves the counter of the HPET stopped.
         HPET.add(0x10 / 8).write_volatile(1);
 
+        let page = Sector([0; 64]);
+        wrmsr(REFERENCE_TSC, page.0.as_ptr() as u64 | 1);
+
         // Each step writes another place of this memory and checks all the places before it.
         let mut notes = [0u64; 1024];
         let mut sector = Sector([0; 64]);
@@ -224,6 +239,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
             put_number(" hpet=", HPET.add(0xF0 / 8).read_volatile());
             put_number(" pm=", u64::from(ind(pm_port)));
             put_number(" ref=", rdmsr(TIME_REF_COUNT));
+            put_number(" page=", page_time(page.0.as_ptr()));
             put_number(" clock=", u64::from(time.hour) * 3600 + u64::from(time.minute) * 60 + u64::from(time.second));
             put("\r\n");
             if n == RESET_AT {

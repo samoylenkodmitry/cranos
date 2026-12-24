@@ -59,6 +59,7 @@ use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
     HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
+    HV_X64_MSR_REFERENCE_TSC,
     HV_X64_MSR_TPR, HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, Ps2Controller, RtcUtc,
     VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet, WarmResetBudget,
     WarmResetOutcome, WarmResetSource, WinPointerRouter, ovmf_varstore_header_len,
@@ -3705,6 +3706,14 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                             let _ = exec.hyperv.write_msr(msr, val);
                             if (val & 1) != 0 {
                                 write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &[0u8; 4096]);
+                            }
+                        }
+                        HV_X64_MSR_REFERENCE_TSC => {
+                            let _ = exec.hyperv.write_msr(msr, val);
+                            if (val & 1) != 0 {
+                                let guest_tsc = unsafe { crate::guest_clock::guest_tsc(vmcb, now_tsc) };
+                                let page = exec.hyperv.reference_tsc_page(now_msr, guest_tsc);
+                                write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &page);
                             }
                         }
                         0x0048 => guest_spec_ctrl = val & 0x7,

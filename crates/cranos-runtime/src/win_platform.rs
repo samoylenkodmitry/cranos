@@ -674,10 +674,10 @@ impl HyperVState {
             )),
             0x4000_0001 => Some((u32::from_le_bytes(*b"Hv#1"), 0, 0, 0)),
             0x4000_0002 => Some((0, 0, 0, 0)),
-            // Features: TimeRefCount (bit 1), ApicAccess (bit 4), Hypercall (bit 5),
-            // AccessVpIndex (bit 6), AccessFrequencyMsrs (bit 11); EDX bit 8 = FrequencyRegsAvailable.
+            // Features: TimeRefCount (bit 1), ApicAccess (bit 4), Hypercall (bit 5), AccessVpIndex (bit 6),
+            // ReferenceTsc (bit 9), AccessFrequencyMsrs (bit 11); EDX bit 8 = FrequencyRegsAvailable.
             0x4000_0003 => Some((
-                (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 11),
+                (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 11),
                 0,
                 0,
                 1 << 8,
@@ -703,6 +703,20 @@ impl HyperVState {
             HV_X64_MSR_VP_ASSIST_PAGE => Some(self.vp_assist_page_msr),
             _ => None,
         }
+    }
+
+    /// The page from which the guest computes the time of [`HV_X64_MSR_TIME_REF_COUNT`] itself. Without
+    /// it, each look of a Windows program at the clock stops the guest. The page stays right in a guest
+    /// from a stored copy, because its counter and its time go on from the same moment.
+    pub fn reference_tsc_page(&self, now_ns: u64, guest_tsc: u64) -> [u8; 24] {
+        let scale = ((10_000_000u128 << 64) / u128::from(self.tsc_hz.max(10_000_001))) as u64;
+        let counted = ((u128::from(guest_tsc) * u128::from(scale)) >> 64) as u64;
+        let offset = (self.elapsed_ns(now_ns) / 100).wrapping_sub(counted);
+        let mut page = [0; 24];
+        page[0] = 1; // The number of this version. Zero means that the page is not valid.
+        page[8..16].copy_from_slice(&scale.to_le_bytes());
+        page[16..].copy_from_slice(&offset.to_le_bytes());
+        page
     }
 
     pub fn write_msr(&mut self, msr: u32, val: u64) -> bool {
@@ -2429,6 +2443,22 @@ impl FwCfg {
 mod tests {
     use super::*;
     use crate::guest_acpi::{ACPI_PM1A_CNT_PORT, ACPI_PM_TMR_PORT};
+
+    #[test]
+    fn the_guest_computes_the_same_time_as_the_host() {
+        let hz = 3_493_311_000;
+        let hyperv = HyperVState::new(5_000_000_000, hz);
+        assert_ne!(hyperv.cpuid(0x4000_0003).unwrap().0 & (1 << 9), 0);
+        let page = hyperv.reference_tsc_page(7_000_000_000, 1_000_000);
+        let word = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
+        assert_eq!(word(0), 1);
+        for later in [0, 1, 3600, 30 * 86_400] {
+            let tsc = 1_000_000 + u128::from(hz) * later;
+            let guest = (((tsc * u128::from(word(8))) >> 64) as u64).wrapping_add(word(16));
+            let host = hyperv.read_msr(HV_X64_MSR_TIME_REF_COUNT, 0, 7_000_000_000 + later as u64 * 1_000_000_000);
+            assert!(guest.abs_diff(host.unwrap()) <= 1 + later as u64 / 86_400, "{later}: {guest} {host:?}");
+        }
+    }
 
     #[test]
     fn hpet_pm_cmos_fwcfg_and_hyperv_respond_to_ovmf_and_windows_probes() {

@@ -35,7 +35,7 @@ from test_uefi_vm_boot import build_ext4_with_files
 
 SCRIPTS = Path(__file__).resolve().parent
 IMAGE = "/cranos/stored_probe.img"
-FIELDS = "n born disk memory_wrong tsc hpet pm ref clock".split()
+FIELDS = "n born disk memory_wrong tsc hpet pm ref page clock".split()
 LINE = re.compile("STORED_PROBE " + " ".join(rf"{name}=(\d+)" for name in FIELDS))
 STEP = 0.2
 RESET_AT = 80
@@ -127,6 +127,9 @@ def check_steps(seen: list[dict], what: str) -> None:
         assert two["n"] == one["n"] + 1, f"{what}: the count jumped from {one['n']} to {two['n']}"
         assert two["disk"] == one["n"], f"{what}: the disk holds {two['disk']} at the count {two['n']}"
         assert two["memory_wrong"] == 0, f"{what}: the memory of the guest is wrong at {two['n']}"
+    # A guest reads the clock from a page of CranOS too. The guest prints a while between the two readings.
+    apart = [line["page"] - line["ref"] for line in seen]
+    assert 0 <= min(apart) and max(apart) < 100_000, f"{what}: the page shows another time {apart}"
     if len(seen) < 5:
         return
     first, last = seen[0], seen[-1]

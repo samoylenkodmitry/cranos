@@ -71,6 +71,12 @@ class Desktop:
     def center(control):
         return round(control["x"] + control["w"] / 2), round(control["y"] + control["h"] / 2)
 
+    def banner(self, text):
+        """The tags of the banners with this text. A click on one leads to its program or setting."""
+        shown = {c["window"] for c in self.controls() if c["window"].startswith("__notice_") and text in c["label"]}
+        return [c["tag"] for c in self.controls(clickable=True)
+                if c["window"] in shown and c["tag"].startswith("notice:banner:")]
+
     def press(self, timeout=15, **want):
         """Click a named control with the real pointer. Return its screen position."""
         point = self.center(self.control(timeout, clickable=True, **want))

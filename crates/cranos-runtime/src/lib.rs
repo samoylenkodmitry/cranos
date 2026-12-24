@@ -31,6 +31,7 @@ pub mod file_ops;
 pub mod files;
 pub mod focus_contract;
 pub mod window_protocol_v2;
+pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
 pub mod gpu_protocol;
@@ -138,10 +139,12 @@ pub mod wifi;
 pub mod win_agent_proto;
 pub mod win_lifecycle;
 pub mod win_platform;
+pub mod windows_disk;
 pub mod worker;
 pub mod write_queue;
 pub mod xhci_init;
 pub mod xhci_quirks;
+pub mod zone_search;
 pub mod zygote;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

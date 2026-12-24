@@ -11,6 +11,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use crate::unsaved_files::Unsaved;
 use crate::wifi::storage::is_restricted_secret_path;
 
 /// VMMCALL hypercall number for host VFS RPC (`VFS1` RO and `VFS2` POSIX RO+RW).
@@ -182,24 +183,38 @@ pub enum Vfs2Request {
     /// `can_save` tells if the bridge can save a document.
     Stat { path: String, can_save: bool },
     ReadDir { path: String, cursor: u64 },
-    Read { path: String, offset: u64, max_len: u32 },
-    Write { path: String, offset: u64, flags: u32, data: Vec<u8> },
+    Read { path: String, offset: u64, max_len: u32, unsaved: Unsaved },
+    Write { path: String, offset: u64, flags: u32, data: Vec<u8>, unsaved: Unsaved },
     Create { path: String, mode: u32, flags: u32 },
     Mkdir { path: String, mode: u32 },
     Unlink { path: String },
     Rmdir { path: String },
     Rename { old_path: String, new_path: String, flags: u32 },
-    Truncate { path: String, size: u64 },
+    Truncate { path: String, size: u64, unsaved: Unsaved },
     Chmod { path: String, mode: u32 },
     Symlink { link_path: String, target: String },
     Readlink { path: String },
     StatFs { path: String },
-    Fsync { path: String },
+    Fsync { path: String, unsaved: Unsaved },
     Utimens { path: String, mtime_sec: u64, mtime_nsec: u32 },
-    Fallocate { path: String, offset: u64, len: u64, mode: u32 },
+    Fallocate { path: String, offset: u64, len: u64, mode: u32, unsaved: Unsaved },
 }
 
 impl Vfs2Request {
+    /// The changes of the file that no save to the drive followed. A crash of the storage service can take
+    /// them. The bridge knows them only for the open file, or for a save of the whole file. An older
+    /// bridge sends none.
+    pub const fn unsaved(&self) -> Unsaved {
+        match self {
+            Self::Read { unsaved, .. }
+            | Self::Write { unsaved, .. }
+            | Self::Truncate { unsaved, .. }
+            | Self::Fallocate { unsaved, .. }
+            | Self::Fsync { unsaved, .. } => *unsaved,
+            _ => Unsaved::NONE,
+        }
+    }
+
     pub const fn opcode(&self) -> u16 {
         match self {
             Self::Stat { .. } => OP_STAT,
@@ -988,6 +1003,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
         return Err(STATUS_EINVAL);
     }
     let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let unsaved = Unsaved::at(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]));
     if magic == VFS_MAGIC {
         let req = decode_request_with_max(buf, max_payload)?;
         return Ok((
@@ -1003,6 +1019,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
                     path,
                     offset,
                     max_len,
+                    unsaved,
                 },
             },
         ));
@@ -1042,6 +1059,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
             path: single_path()?,
             offset: arg0,
             max_len: arg1.min(cap as u32),
+            unsaved,
         },
         OP_WRITE => {
             if aux0 == 0 || aux0 > MAX_VFS_PATH_BYTES || aux0 > payload_len {
@@ -1053,6 +1071,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
                 offset: arg0,
                 flags: arg1,
                 data: payload[aux0..].to_vec(),
+                unsaved,
             }
         }
         OP_CREATE => Vfs2Request::Create {
@@ -1089,6 +1108,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
         OP_TRUNCATE => Vfs2Request::Truncate {
             path: single_path()?,
             size: arg0,
+            unsaved,
         },
         OP_CHMOD => Vfs2Request::Chmod {
             path: single_path()?,
@@ -1120,6 +1140,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
         },
         OP_FSYNC => Vfs2Request::Fsync {
             path: single_path()?,
+            unsaved: Unsaved { first: aux0 as u32, ..unsaved },
         },
         OP_UTIMENS => Vfs2Request::Utimens {
             path: single_path()?,
@@ -1138,6 +1159,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
                 offset: arg0,
                 len,
                 mode: arg1,
+                unsaved,
             }
         }
         _ => return Err(STATUS_ENOSYS),

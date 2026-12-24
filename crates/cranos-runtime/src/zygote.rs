@@ -436,6 +436,17 @@ impl ZygoteGroupTable {
         self.capabilities = capabilities;
     }
 
+    /// A late hello must never deliver a launch after the user cancelled the whole group.
+    /// A ready supervisor can already have running programs that need a normal close.
+    pub fn cancel_before_ready(&mut self) -> bool {
+        if self.ready {
+            return false;
+        }
+        self.begin_shutdown();
+        self.apps.clear();
+        true
+    }
+
     /// Stops the guest. It takes no more applications.
     pub fn begin_shutdown(&mut self) {
         if !self.closing {

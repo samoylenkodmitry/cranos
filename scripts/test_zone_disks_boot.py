@@ -59,6 +59,8 @@ def learns(d, zone, clock):
     assert zone_of(d) is None
     wait_storage_ready(d)
     wait(lambda: zone_of(d) == zone, lambda: d.get("/config")["time"])
+    # CranOS keeps its first guess, so the next start does not read the Linux system.
+    wait(lambda: d.get("/config")["time"]["zone"] == zone, lambda: d.get("/config")["time"])
     d.shows(clock)
     wait(lambda: not d.question(), "the question stays")
 

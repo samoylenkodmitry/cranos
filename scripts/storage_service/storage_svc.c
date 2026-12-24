@@ -474,7 +474,10 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         if (rc != 0 && want_rw) {
             /* Graceful read-only fallback (e.g. dirty NTFS Windows fast-startup flag). */
             actual_rw = 0;
-            rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, ro_opts);
+            /* Without "noload" Linux first brings the changes of the journal to their place. */
+            if (strcmp(fs, "ext4") == 0)
+                rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, "");
+            if (rc != 0) rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, ro_opts);
             if (rc != 0 && ro_opts[0] != '\0') {
                 rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, "");
             }
@@ -1096,6 +1099,15 @@ int main(void) {
     char report[2048];
     mount_all_leased_partitions(report, sizeof(report));
 
+#ifdef STORAGE_TEST_CRASH_STARTS
+    /* The file has one byte for each start that ends here. */
+    int left = open(STORAGE_ROOT "/" STORAGE_TEST_CRASH_STARTS, O_RDWR | O_CLOEXEC);
+    struct stat starts;
+    if (left >= 0 && fstat(left, &starts) == 0 && starts.st_size > 0) {
+        if (ftruncate(left, starts.st_size - 1) == 0) fsync(left);
+        vmcall2(HC_SHUTDOWN, 1, 0);
+    }
+#endif
     uint64_t confirmed = vmcall2(HC_STORAGE_SVC_HELLO, (uint64_t)(uintptr_t)report, strlen(report));
     fprintf(stderr, "[storage-svc] HELLO confirmed=%llu\n", (unsigned long long)confirmed);
     fflush(stderr);
@@ -1132,6 +1144,11 @@ int main(void) {
 #ifdef STORAGE_TEST_EXIT_AFTER
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;
+#endif
+#ifdef STORAGE_TEST_CRASH_NAME
+        /* The disk keeps what a crash leaves there. The payload of the request has the path. */
+        if (memmem(buf + VFS_HEADER_BYTES, rd_u32(buf + 20), STORAGE_TEST_CRASH_NAME,
+                   sizeof(STORAGE_TEST_CRASH_NAME) - 1)) vmcall2(HC_SHUTDOWN, 1, 0);
 #endif
         if (!only_reads(rd_u16(buf + 4))) follow_clock();
         int should_exit = handle_rpc(buf);

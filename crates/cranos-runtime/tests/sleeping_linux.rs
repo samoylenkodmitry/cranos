@@ -129,6 +129,6 @@ fn a_sleeping_system_makes_each_partition_read_only() {
             assert_eq!(table.bounds_check_io(generation, slot.slot, 0, 4096, true).is_err(), asleep);
             assert!(table.bounds_check_io(generation, slot.slot, 0, 4096, false).is_ok());
         }
-        table.release_service_generation(generation);
+        table.release_service_generation(generation, 1);
     }
 }

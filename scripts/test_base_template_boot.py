@@ -872,6 +872,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert_not_zygote_ready(delta_pre, "group_c", "btst")
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_cancel})
     wait_app_released(d, baseline, drop_snapshots=False)
+    cancelled = log.read_text(errors="replace")[off_cancel:]
+    assert "[zygote] group='group_c' spawned" not in cancelled, cancelled
     # Prove the cancelled run left no stale report that could satisfy the retry.
     assert vfs(d, "read", "/vol0/homes/gc/report_gc1.txt").get("ok") is False, (
         "cancelled mid-restore run must not leave a stale report_gc1.txt"

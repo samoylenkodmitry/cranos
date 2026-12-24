@@ -218,20 +218,25 @@ fn the_first_guess_comes_from_a_linux_system() {
 
 #[test]
 fn a_found_list_starts_with_latin_letters_and_a_chosen_one_with_its_first_layout() {
-    let start = |layouts: Vec<Layout>, found| {
+    let start = |layouts: Vec<Layout>| {
         let mut keys = Keyboard::new();
         // The desktop runs with the US layout until the disks are ready.
-        keys.start(vec![Layout::us()], false);
-        keys.start(layouts, found);
+        keys.start(vec![Layout::us()]);
+        keys.start(layouts);
         let list: Vec<_> = keys.layouts().iter().map(|layout| layout.id()).collect();
         (list.join(","), keys.layout().id())
     };
-    assert_eq!(start(Layout::guess(&["XKBLAYOUT=de"]), true), ("de".into(), "de"));
-    assert_eq!(start(Layout::guess(&["XKBLAYOUT=de,us"]), true), ("de,us".into(), "de"));
-    assert_eq!(start(Layout::guess(&["XKBLAYOUT=ru,us"]), true), ("ru,us".into(), "us"));
-    assert_eq!(start(Layout::guess(&["KEYMAP=ru"]), true), ("us,ru".into(), "us"));
+    for (file, list, first) in [
+        ("XKBLAYOUT=de", "de", "de"),
+        ("XKBLAYOUT=de,us", "de,us", "de"),
+        ("XKBLAYOUT=ru,us", "us,ru", "us"),
+        ("XKBLAYOUT=ru,ua,fr", "fr,ru,ua", "fr"),
+        ("KEYMAP=ru", "us,ru", "us"),
+    ] {
+        assert_eq!(start(Layout::guess(&[file])), (list.into(), first), "{file}");
+    }
     for (list, first) in [("ru,us", "ru"), ("de,us", "de"), ("us,ru", "us")] {
-        assert_eq!(start(Layout::parse_list(list).unwrap(), false), (list.into(), first));
+        assert_eq!(start(Layout::parse_list(list).unwrap()), (list.into(), first));
     }
 }
 

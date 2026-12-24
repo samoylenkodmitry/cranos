@@ -18,17 +18,20 @@ use alloc::{format, string::String, vec::Vec};
 use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
 use cranos_runtime::surface::Binding;
+use cranos_runtime::unsaved_files::{Time, Unsaved, time};
 use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
-    MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_MKDIR, OP_READ, OP_RENAME, OP_REPLACE,
-    OP_RMDIR, OP_STAT, OP_SYMLINK, OP_UNLINK, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
+    MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ, OP_RENAME,
+    OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE, OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
     STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EEXIST, STATUS_EROFS, STATUS_EXDEV,
     STATUS_OK, ScopedAccess, ScopedVfsTarget,
     ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
 };
 
+use crate::storage_bridge::{Direct, active_service_vol, comes_back, direct_read, lost_changes};
 use crate::sync::SpinMutex;
+use crate::unsaved_files::Touch;
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 
 const MAX_VFS_LEASES: usize = 32;
@@ -378,7 +381,7 @@ impl SessionSnapshot {
 
 /// Returns the path of a target on a volume of `storage-service`.
 fn live_service_path(acc: &ScopedAccess) -> Option<ServicePath> {
-    acc.service_path().filter(|p| crate::storage_bridge::active_service_vol(&p.vol).is_some())
+    acc.service_path().filter(|p| active_service_vol(&p.vol).is_some())
 }
 
 /// Checks a target before the kernel reads it from the disk. That reader follows links, so the file
@@ -449,6 +452,8 @@ impl VfsReply {
 #[derive(Clone, Copy)]
 enum StorageReplyKind {
     Raw,
+    /// A change of the content or of the name of a file. The answer has the time.
+    Changed,
     Stat { writable: bool },
     Read,
 }
@@ -459,7 +464,10 @@ pub struct PendingStorageReply {
     kind: StorageReplyKind,
     guest: Binding,
     vol: String,
+    sent: Time,
     after: Option<AfterStep>,
+    /// The file of a save to the drive.
+    save: Option<String>,
 }
 
 /// A request that changes a file of a document. The names in its folder change only after the volume did
@@ -517,8 +525,16 @@ impl PendingStorageReply {
         if is_full(status) {
             crate::disk_space::failed(self.guest, &self.vol);
         }
+        if status == STATUS_OK && let Some(path) = self.save.take() {
+            crate::unsaved_files::saved(self.guest, &self.vol, &path, self.sent);
+        }
         match self.kind {
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
+            // This answer has the time of the file in the usual place.
+            StorageReplyKind::Changed if self.op == OP_CREATE => {
+                VfsReply { payload: self.sent.to_le_bytes().to_vec(), ..VfsReply::from_raw(self.op, res) }
+            }
+            StorageReplyKind::Changed => VfsReply { aux1: self.sent, ..VfsReply::from_raw(self.op, res) },
             StorageReplyKind::Stat { writable } => match res {
                 Ok(r) if r.status == STATUS_OK => {
                     let mut flags = r.arg1 & !FLAG_WRITABLE;
@@ -571,6 +587,7 @@ pub struct StorageVfsForward {
     payload: Vec<u8>,
     kind: StorageReplyKind,
     after: Option<AfterStep>,
+    touch: Option<Touch>,
 }
 
 impl StorageVfsForward {
@@ -595,10 +612,16 @@ impl StorageVfsForward {
             aux1: self.aux1,
             payload: self.payload,
         };
-        let sent =
+        let sent = time(crate::cpu::now_nanos());
+        let result =
             crate::storage_bridge::submit_while(&self.vol, self.require_rw, self.op, request, go_on)?;
-        let reply = PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol: self.vol, after: self.after };
-        Some(sent.map(|ticket| (ticket, reply)))
+        if let (Ok(_), Some(touch)) = (&result, &self.touch) {
+            crate::unsaved_files::sent(id, &self.vol, touch);
+        }
+        let save = if let Some(Touch::Saved(path)) = self.touch { Some(path) } else { None };
+        let reply =
+            PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol: self.vol, sent, after: self.after, save };
+        Some(result.map(|ticket| (ticket, reply)))
     }
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
@@ -669,6 +692,25 @@ impl LocalRequest {
 /// Requests backed by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests
 /// can submit and poll them without blocking BSP.
 pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
+    let (op, unsaved) = (req.opcode(), req.unsaved());
+    match prepare_request(id, req, max_payload) {
+        VfsRpcDispatch::StorageService(forward) => wait_or_refuse(op, &forward.vol, unsaved)
+            .unwrap_or(VfsRpcDispatch::StorageService(forward)),
+        dispatch => dispatch,
+    }
+}
+
+/// After a crash of the service its volumes come back in a moment. The file on the disk can be older than
+/// the file that the program has open, or another file can have its name. The program gets an error for
+/// such a file until it closes it.
+fn wait_or_refuse(op: u16, vol: &str, unsaved: Unsaved) -> Option<VfsRpcDispatch> {
+    if comes_back(vol) {
+        return Some(VfsRpcDispatch::Later { op });
+    }
+    lost_changes(vol, unsaved).then(|| VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EIO)))
+}
+
+fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
     if let Some(out) = prepare_document(id, &req, max_pay) {
@@ -713,8 +755,12 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
                 Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => matches!(acc.target, ScopedVfsTarget::Host(_)),
                 _ => false,
             };
-            if reads_disk && acc.service_path().is_some_and(|place| crate::storage_bridge::is_unmounting(&place.vol)) {
-                return VfsRpcDispatch::Later { op };
+            if reads_disk && let Some(place) = acc.service_path() {
+                match direct_read(&place.vol) {
+                    Direct::Now => {}
+                    Direct::Later => return VfsRpcDispatch::Later { op },
+                    Direct::Never => return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EIO)),
+                }
             }
             let request = LocalRequest { snap, acc, req, max_pay };
             if reads_disk { VfsRpcDispatch::Local(request) } else { VfsRpcDispatch::Immediate(request.run()) }
@@ -780,7 +826,7 @@ fn one_path(req: &Vfs2Request) -> &str {
         | Vfs2Request::Chmod { path, .. }
         | Vfs2Request::Readlink { path }
         | Vfs2Request::StatFs { path }
-        | Vfs2Request::Fsync { path }
+        | Vfs2Request::Fsync { path, .. }
         | Vfs2Request::Utimens { path, .. }
         | Vfs2Request::Fallocate { path, .. }
         | Vfs2Request::Symlink { link_path: path, .. }
@@ -791,12 +837,20 @@ fn one_path(req: &Vfs2Request) -> &str {
 /// Builds the request for one file on a volume of `storage-service`.
 fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize) -> StorageVfsForward {
     let (op, require_rw) = (req.opcode(), req.is_mutating());
+    let touch = match op {
+        OP_WRITE | OP_TRUNCATE | OP_FALLOCATE => Some(Touch::Changed(place.path.clone())),
+        OP_UNLINK | OP_RMDIR => Some(Touch::Removed(place.path.clone())),
+        OP_FSYNC => Some(Touch::Saved(place.path.clone())),
+        // A new empty file has no content that a crash can take.
+        _ => None,
+    };
+    let changes = op == OP_CREATE || matches!(touch, Some(Touch::Changed(_)));
+    let mut kind = if changes { StorageReplyKind::Changed } else { StorageReplyKind::Raw };
     let mut payload = place.path.into_bytes();
     let path_len = payload.len() as u32;
-    let mut kind = StorageReplyKind::Raw;
     let (arg0, arg1, aux0) = match req {
         Vfs2Request::Stat { .. } => {
-            let rw = crate::storage_bridge::active_service_vol(&place.vol).is_some_and(|(_, rw)| rw);
+            let rw = active_service_vol(&place.vol).is_some_and(|(_, rw)| rw);
             kind = StorageReplyKind::Stat { writable: writable && rw };
             (0, 0, 0)
         }
@@ -829,12 +883,12 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
         | Vfs2Request::Rename { .. } => (0, 0, 0),
     };
     let (vol, aux1) = (place.vol, place.base);
-    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1, payload, kind, after: None }
+    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1, payload, kind, after: None, touch }
 }
 
 /// Builds a request for two files on one volume.
 fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageVfsForward {
-    let mut payload = old.path.into_bytes();
+    let mut payload = old.path.clone().into_bytes();
     let aux0 = payload.len() as u32;
     payload.extend_from_slice(new.path.as_bytes());
     StorageVfsForward {
@@ -846,8 +900,9 @@ fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageV
         aux0,
         aux1: old.base | new.base << 16,
         payload,
-        kind: StorageReplyKind::Raw,
+        kind: StorageReplyKind::Changed,
         after: None,
+        touch: Some(Touch::Moved { from: old.path, to: new.path }),
     }
 }
 
@@ -885,6 +940,9 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
         open_at(first)?
     };
     let open = &mut documents[at];
+    if let Some(answer) = wait_or_refuse(op, &open.vol, req.unsaved()) {
+        return Some(answer);
+    }
     let (grant, name) = first?;
     // The program can read a document that is a link, as before. A change follows no link.
     let document = String::from(open.rules.real());
@@ -948,6 +1006,13 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
             two_paths(OP_REPLACE, service(&hidden), service(&document), keep)
         }
     };
+    // The person knows only the document. A replace returns after the disk has everything.
+    let shown = format!("{}/{document}", open.folder);
+    forward.touch = match forward.touch {
+        Some(Touch::Changed(_)) => Some(Touch::Changed(shown)),
+        Some(Touch::Moved { .. } | Touch::Saved(_)) => Some(Touch::Saved(shown)),
+        _ => None,
+    };
     if plan.change != Change::None || req.is_mutating() {
         open.rules.began();
         forward.after = Some(AfterStep { guest, grant, change: plan.change });
@@ -971,8 +1036,9 @@ fn writable_place(snap: &SessionSnapshot, guest_path: &str, op: u16) -> Result<S
         OP_CREATE | OP_MKDIR | OP_UNLINK | OP_RMDIR | OP_SYMLINK => acc.entry_path()?,
         _ => acc.writable_path()?,
     };
-    match crate::storage_bridge::active_service_vol(&place.vol) {
+    match active_service_vol(&place.vol) {
         Some((_, true)) => Ok(place),
+        _ if comes_back(&place.vol) => Ok(place),
         _ => Err(STATUS_EROFS),
     }
 }
@@ -1011,7 +1077,7 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
     for prefix in ["btrfs", "xfs", "vfat", "f2fs"] {
         for idx in 0..8usize {
             let name = format!("{prefix}{idx}");
-            if crate::storage_bridge::active_service_vol(&name).is_some()
+            if active_service_vol(&name).is_some()
                 && !out.iter().any(|e| e.name == name)
             {
                 out.push(VfsDirEntry {

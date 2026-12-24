@@ -224,16 +224,20 @@ class Person:
                     if (e["image"], e["program"]) == (entry["image"], entry["program"]))
 
     def start(self, entry):
-        """Start a program from the launcher. Return its surface after the first picture."""
-        known = self.sessions()
+        """Start a program from the launcher. Return its surface after the first picture.
+
+        A second program of the same container comes into the window of the first one."""
+        known, frames = self.sessions(), self.d.get("/vm/window").get("frames") or 0
         began = time.monotonic()
         self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
 
         def drawn():
             self.message()
             state = self.d.get("/vm/window")
-            fresh = surfaces(state) - known
-            return state["surface_id"] if state.get("surface_id") in fresh and state["presented"] else None
+            if state.get("surface_id") in surfaces(state) - known:
+                return state["surface_id"] if state["presented"] else None
+            shared = any("," in text and entry["label"] in text.split(", ") for text in self.labels())
+            return state["surface_id"] if shared and state["frames"] > frames else None
 
         surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.3)
         self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")

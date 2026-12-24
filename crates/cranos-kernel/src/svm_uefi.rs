@@ -3341,7 +3341,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 }
                 Err(why) => {
                     kprintln!("[uefi] cannot store this guest: {why}");
-                    UEFI_STATUS.lock().store_error = why;
+                    UEFI_STATUS.lock().store_error = why.clone();
+                    // No later moment helps. The programs that wait get this answer.
+                    if cfg.role == Role::Preparation {
+                        shutdown_reason = format!("CranOS cannot store it: {why}");
+                        break;
+                    }
                 }
             }
         }

@@ -68,6 +68,7 @@ updates() {
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group compatibility
   boot files "${efi[@]}" --capture "$tmp/files"
   boot files_slow_disk "${efi[@]}"
+  boot tools_slow_disk "${efi[@]}"
   boot key_press "${efi[@]}" --capture "$tmp/keys"
   boot wifi_input "${efi[@]}"
   boot persistent_captures "${efi[@]}"

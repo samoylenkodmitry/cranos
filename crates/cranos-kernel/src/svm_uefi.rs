@@ -2335,13 +2335,16 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         Role::Programs => one_container,
     };
     // The copy for this guest does not leave the RAM.
-    let _copy = (cfg.role != Role::Desktop).then(stored::current).flatten();
+    let uses_copy = !matches!(cfg.role, Role::Desktop | Role::Preparation);
+    let _copy = uses_copy.then(stored::current).flatten();
     // Nobody waits for a preparation in the background, so other programs keep their copies.
     if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
         crate::vm_snapshot_host::make_room("", need).await;
     }
     crate::vm_snapshot_host::has_room(need)?;
     let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, &cfg) {
+        // A new copy comes from a start of its own, also when an early one is there.
+        Ok(_) if cfg.role == Role::Preparation => (None, String::new()),
         Ok(copy) => (copy, String::new()),
         Err(why) => {
             kprintln!("[uefi] starts the firmware, the stored guest does not fit: {why}");
@@ -2407,6 +2410,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
     let mut preparation = Preparation::new(start_ns);
+    let mut quiet = true;
     UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
     if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
@@ -3091,12 +3095,14 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
         if cfg.role == Role::Preparation {
             let (reads, writes) = disk.stats();
-            let wanted = crate::win_agent_host::is_waited_for();
+            // With an early copy the programs do not wait for this one.
+            let wanted = crate::win_agent_host::is_waited_for() && !stored::is_there();
             // No program is open, so only the clock service reads this page.
             let asked_ns = UEFI_CLOCK_READ_NS.load(Ordering::Relaxed);
             match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, hlt_ctrl.hlt_count()) {
                 Next::Wait => {}
-                Next::Store => {
+                Next::Store { quiet: now_quiet } => {
+                    quiet = now_quiet;
                     if !preparation.clock_works(now_ns, asked_ns) && !UEFI_STORE_REQ.load(Ordering::Acquire) {
                         kprintln!("[windows-base] Windows did not start the clock service");
                     }
@@ -3346,7 +3352,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
                 };
                 stored::source_of(&fw_bytes, &disk, ram_bytes)
-                    .and_then(|source| stored::keep(stopped, &mut disk, source))
+                    .and_then(|source| stored::keep(stopped, &mut disk, source, quiet))
             };
             match done {
                 Ok(()) => {

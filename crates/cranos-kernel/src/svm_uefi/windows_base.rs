@@ -2,7 +2,10 @@
 //!
 //! After the start of CranOS a Windows starts once and shows nothing. CranOS stores it when its agent is
 //! ready and Windows is quiet, see [`super::stored`]. Programs open in a container that goes on from this
-//! copy, so no program waits for a start of Windows. A click before that waits until the copy is there.
+//! copy, so no program waits for a start of Windows. A click before that waits until the copy is there. This
+//! early copy still has work of the start before it, and each container repeats this work. So CranOS prepares
+//! Windows again when no Windows program is open. The new copy takes the place of the early one. A click ends
+//! this second preparation and opens from the early copy.
 
 use super::*;
 
@@ -11,6 +14,7 @@ const LOOK_NS: u64 = 250_000_000;
 const FIRST_NS: u64 = 20_000_000_000;
 /// A failed preparation starts again after this time, or at once after a click.
 const AGAIN_NS: u64 = 600_000_000_000;
+const STOP_LOOK_NS: u64 = 10_000_000;
 /// A container without a window and without a waiting program ends after this time.
 const EMPTY_NS: u64 = 60_000_000_000;
 
@@ -19,6 +23,8 @@ struct Base {
     next_try_ns: u64,
     /// The container for the programs that wait in the queue of the agent.
     wanted: Option<UefiVmLaunchConfig>,
+    /// The last container. An early copy came from its Windows.
+    last: Option<UefiVmLaunchConfig>,
     ended: Option<(Role, Result<(), String>)>,
     /// The copy did not fit the wanted container, for example after a change of its disk.
     refused: bool,
@@ -31,6 +37,7 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     next_look_ns: 0,
     next_try_ns: 0,
     wanted: None,
+    last: None,
     ended: None,
     refused: false,
     empty_since_ns: None,
@@ -58,11 +65,11 @@ impl State {
 }
 
 pub fn state() -> State {
-    if is_preparing() {
-        return State::Prepares;
-    }
     if stored::is_there() {
         return State::Ready;
+    }
+    if is_preparing() {
+        return State::Prepares;
     }
     match &BASE.lock().problem {
         why if why.is_empty() => State::Nothing,
@@ -82,7 +89,10 @@ pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
         (Some(waiting), Some(new)) => {
             cranos_runtime::win_lifecycle::check_running_windows_reuse(Some(&waiting), &new)?;
         }
-        _ => base.wanted = Some(container),
+        _ => {
+            base.last = Some(container.clone());
+            base.wanted = Some(container);
+        }
     }
     // The next try gives its own answer.
     base.problem.clear();
@@ -116,6 +126,10 @@ pub fn poll() {
         let role = *UEFI_ROLE.lock();
         if role == Role::Programs {
             base.end_when_empty(now);
+        } else if role == Role::Preparation && stored::is_there() && crate::win_agent_host::is_waited_for() {
+            // The program opens from the early copy.
+            request_stop();
+            base.next_look_ns = now + STOP_LOOK_NS;
         }
         return;
     }
@@ -131,8 +145,8 @@ pub fn poll() {
     let next = match &base.wanted {
         Some(container) if stored::is_there() => container.clone(),
         Some(container) => preparation(container),
-        None if stored::is_there() || now < base.next_try_ns => return,
-        None => match crate::app_registry::first_windows_container() {
+        None if stored::is_quiet() || now < base.next_try_ns => return,
+        None => match base.last.clone().filter(|_| stored::is_there()).or_else(crate::app_registry::first_windows_container) {
             Some(container) => preparation(&container),
             None => {
                 base.next_try_ns = now + FIRST_NS;
@@ -177,13 +191,18 @@ impl Base {
     fn after(&mut self, role: Role, result: Result<(), String>, now: u64) {
         self.empty_since_ns = None;
         let why = match (role, result) {
-            (Role::Preparation, _) if stored::is_there() => {
-                kprintln!("[windows-base] the stored Windows is ready");
+            (Role::Preparation, result) if stored::is_there() => {
+                // Without a better copy the early one stays, so a person hears nothing about it.
+                let end = result.err().unwrap_or_else(|| UEFI_STATUS.lock().shutdown_reason.clone());
+                let kind = if stored::is_quiet() { "quiet" } else { "early" };
+                kprintln!("[windows-base] the stored Windows is {kind}, the preparation ended: {end}");
                 self.problem.clear();
+                self.next_try_ns = now + if end == "stored" { FIRST_NS } else { AGAIN_NS };
                 return;
             }
             (Role::Programs, Ok(())) => {
                 self.refused = false;
+                self.next_try_ns = now + FIRST_NS;
                 // A program can wait already, because its click came near the end of the container.
                 let Some(why) = error_of_last_guest() else { return };
                 kprintln!("[windows-base] the container ended: {why}");

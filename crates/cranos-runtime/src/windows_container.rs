@@ -46,7 +46,9 @@ pub struct Preparation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     Wait,
-    Store,
+    /// `quiet`: Windows ended the work after its start. An early copy for a waiting person repeats the rest of
+    /// this work in each container, so CranOS makes another one later.
+    Store { quiet: bool },
     /// The agent does not come. The sign-in can wait for a password.
     GiveUp,
 }
@@ -81,7 +83,7 @@ impl Preparation {
     pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, requests: u64, halts: u64) -> Next {
         let clock = self.clock_works(now_ns, asked_ns) || self.ready_ns.is_some_and(|since| now_ns - since > Self::LONGEST_CLOCK_NS);
         if ready && clock && wanted {
-            return Next::Store;
+            return Next::Store { quiet: false };
         }
         let (then_ns, old_requests, old_halts) = self.last;
         if now_ns.saturating_sub(then_ns) < Self::LOOK_NS {
@@ -101,7 +103,7 @@ impl Preparation {
         self.quiet_looks = if quiet { self.quiet_looks + 1 } else { 0 };
         let worked_ns = now_ns - *self.ready_ns.get_or_insert(now_ns);
         if (clock && self.quiet_looks >= Self::QUIET_LOOKS) || worked_ns > Self::LONGEST_WORK_NS {
-            return Next::Store;
+            return Next::Store { quiet: true };
         }
         Next::Wait
     }
@@ -333,7 +335,7 @@ mod tests {
     #[test]
     fn a_started_windows_is_stored_when_its_work_ends() {
         // It halts and reads nothing before the sign-in, but no program can open there.
-        assert_eq!(answers(&[(60, false, 0, 64), (30, true, 900, 0), (20, true, 10, 64)]), (Next::Store, 95));
+        assert_eq!(answers(&[(60, false, 0, 64), (30, true, 900, 0), (20, true, 10, 64)]), (Next::Store { quiet: true }, 95));
         // Work on the processor without the disk, and work on the disk between halts.
         assert_eq!(answers(&[(50, true, 0, 0), (50, true, 500, 64)]).0, Next::Wait);
         // The agent goes away for a moment, so the count of the quiet looks starts again.
@@ -345,7 +347,7 @@ mod tests {
     fn a_waiting_program_gets_its_windows_after_the_sign_in() {
         let mut preparation = Preparation::new(0);
         assert_eq!(preparation.look(60 * SECOND, false, 60 * SECOND, true, 0, 0), Next::Wait);
-        assert_eq!(preparation.look(60 * SECOND + 1, true, 60 * SECOND, true, 9000, 0), Next::Store);
+        assert_eq!(preparation.look(60 * SECOND + 1, true, 60 * SECOND, true, 9000, 0), Next::Store { quiet: false });
     }
 
     #[test]
@@ -357,12 +359,12 @@ mod tests {
                 let next = preparation.look(second * SECOND, second > 20, second.min(12) * SECOND, wanted, 0, 64 * second);
                 assert_eq!(next, Next::Wait, "{second}");
             }
-            assert_eq!(preparation.look(41 * SECOND, true, 41 * SECOND, wanted, 0, 64 * 41), Next::Store);
+            assert_eq!(preparation.look(41 * SECOND, true, 41 * SECOND, wanted, 0, 64 * 41), Next::Store { quiet: !wanted });
             // Windows refuses the service.
             let mut preparation = Preparation::new(0);
             let limit = Preparation::LONGEST_CLOCK_NS / SECOND;
             let stored = (1..).find(|&second| {
-                preparation.look(second * SECOND, true, 0, wanted, 0, 64 * second) == Next::Store
+                preparation.look(second * SECOND, true, 0, wanted, 0, 64 * second) == Next::Store { quiet: !wanted }
             });
             assert_eq!(stored, Some(limit + 2));
         }
@@ -371,7 +373,8 @@ mod tests {
     #[test]
     fn a_windows_that_never_rests_or_never_signs_in_has_a_limit() {
         let (next, at) = answers(&[(10, false, 0, 0), (1000, true, 900, 0)]);
-        assert_eq!(next, Next::Store);
+        // A later copy would not be better.
+        assert_eq!(next, Next::Store { quiet: true });
         assert!((910..=915).contains(&at), "{at}");
         let (next, at) = answers(&[(5000, false, 0, 64)]);
         assert_eq!(next, Next::GiveUp);

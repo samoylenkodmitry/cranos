@@ -243,6 +243,20 @@ jobs:
           test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --runs 3
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --invalid
+      # Only for the first run of this pull request.
+      - name: Compare it with the two kernels before this change
+        if: always()
+        run: |
+          git fetch -q --depth 1 origin main
+          mkdir -p "$RUNNER_TEMP/old"
+          git archive FETCH_HEAD scripts/guest_kernel | tar -x -C "$RUNNER_TEMP/old"
+          for variant in app storage; do
+            python3 -B "$RUNNER_TEMP/old/scripts/guest_kernel/build.py" --variant "$variant" --jobs "$(nproc)" \
+              --archive dist/guest-kernel/source/linux-6.18.65.tar.xz --out "$RUNNER_TEMP/$variant" || echo "no $variant kernel"
+          done
+          python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage \
+            --compare-kernel "$RUNNER_TEMP/app/bzImage" --runs 20
+          grep -H bytes dist/guest-kernel/manifest.json "$RUNNER_TEMP"/*/manifest.json
       # Linux has the license GPL-2.0. It asks for the source at the place of the binary.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

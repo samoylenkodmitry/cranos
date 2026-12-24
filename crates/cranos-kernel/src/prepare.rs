@@ -263,6 +263,7 @@ async fn next_program() -> Option<Candidate> {
         let Some(image) = image.await.filter(|image| image.has_identity()) else { continue };
         let version = image.version();
         if TRIED.lock().iter().any(|(tried, of)| *tried == key && *of == version)
+            || !store::can_prepare(&key, version)
             || has_copy(entry, &key, image).await
         {
             continue;

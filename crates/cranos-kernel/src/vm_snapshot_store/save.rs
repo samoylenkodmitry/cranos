@@ -221,7 +221,11 @@ async fn write(copy: Copy) -> Result<(), String> {
         let place = out.change_index(|store| {
             store.index.make_room_for_prepared(store.capacity, byte_len, &key, version)
         });
-        place.await?.ok_or("no free place for a prepared program")?
+        let Some(place) = place.await? else {
+            super::change_note(&key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
+            return Err("no free place for a prepared program".to_string());
+        };
+        place
     } else {
         let place = out.change_index(|store| {
             // Nobody misses a prepared program.

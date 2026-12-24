@@ -12,8 +12,10 @@ const MAX_KEY: usize = 128;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProgramNote {
     pub key: String,
-    /// The version of the program that `refused` means.
+    /// The version of the program that `refused` and `mib` mean.
     pub version: u64,
+    /// The size of its last copy. 0: unknown.
+    pub mib: u32,
     /// The entry in the store has the program before its first use. It holds nothing of a person.
     pub prepared: bool,
     /// CranOS could not keep this version.
@@ -28,7 +30,7 @@ impl ProgramNote {
     }
 
     fn bytes(&self) -> usize {
-        1 + self.key.len() + 8 + 1 + 4
+        1 + self.key.len() + 8 + 4 + 1 + 4
     }
 }
 
@@ -71,6 +73,7 @@ pub fn encode(notes: &[ProgramNote], room: usize) -> Vec<u8> {
         out.push(note.key.len() as u8);
         out.extend_from_slice(note.key.as_bytes());
         out.extend_from_slice(&note.version.to_le_bytes());
+        out.extend_from_slice(&note.mib.to_le_bytes());
         out.push(if note.prepared { PREPARED } else { 0 } | if note.refused { REFUSED } else { 0 });
         out.extend_from_slice(&note.used.to_le_bytes());
     }
@@ -95,11 +98,13 @@ fn read(bytes: &[u8]) -> Option<Vec<ProgramNote>> {
             let len = take(1)?[0] as usize;
             let key = core::str::from_utf8(take(len)?).ok().filter(|key| !key.is_empty())?;
             let version = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            let mib = u32::from_le_bytes(take(4)?.try_into().ok()?);
             let marks = take(1)?[0];
             let used = u32::from_le_bytes(take(4)?.try_into().ok()?);
             Some(ProgramNote {
                 key: key.into(),
                 version,
+                mib,
                 prepared: marks & PREPARED != 0,
                 refused: marks & REFUSED != 0,
                 used,

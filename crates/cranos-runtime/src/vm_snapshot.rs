@@ -1645,6 +1645,15 @@ impl SnapshotStoreIndex {
         Some(place)
     }
 
+    /// Returns false when a copy of this version had no place before and would get none now.
+    pub fn can_prepare(&self, capacity_bytes: u64, key: &str, version: u64) -> bool {
+        let known = self.note(key).filter(|note| note.version == version && note.mib != 0);
+        known.is_none_or(|note| {
+            let need_bytes = u64::from(note.mib) << 20;
+            self.clone().make_room_for_prepared(capacity_bytes, need_bytes, key, version).is_some()
+        })
+    }
+
     /// Removes entries until `need_bytes` are free. Only entries that `may_go` can leave.
     fn take_place(
         &mut self,
@@ -1710,6 +1719,7 @@ impl SnapshotStoreIndex {
         if version != 0 || self.note(&slot.app_key).is_some() {
             program_note::change(&mut self.notes, &slot.app_key, |note| {
                 (note.version, note.prepared, note.refused) = (version, prepared, false);
+                note.mib = slot.byte_len.div_ceil(1 << 20) as u32;
             });
         }
         self.slots.push(slot);

@@ -1200,6 +1200,10 @@ fn a_prepared_program_takes_no_place_of_a_person() {
     assert_eq!(entries().len(), 3);
     assert_eq!((load("old"), load("other")), (Some(1), Some(2)));
     assert!(disk().removed.is_empty() && disk().notices.is_empty());
+    // CranOS knows the size now and does not start this version again in vain.
+    let version = SnapshotImage { size: 1, superblock_sha256: [1; 32] }.version();
+    assert!(!vm_snapshot_store::can_prepare("ready", version));
+    assert!(vm_snapshot_store::can_prepare("ready", version + 1));
 }
 
 #[test]

@@ -608,6 +608,11 @@ pub fn has_version(app_key: &str, version: u64) -> bool {
     ask(|index| index.has_version(app_key, version)).unwrap_or(false)
 }
 
+/// See [`SnapshotStoreIndex::can_prepare`].
+pub fn can_prepare(app_key: &str, version: u64) -> bool {
+    ensure_store_open(&mut STORE.lock()).is_some_and(|store| store.index.can_prepare(store.capacity, app_key, version))
+}
+
 /// What CranOS knows about the use of the programs.
 pub fn notes() -> Vec<ProgramNote> {
     ask(|index| index.notes.clone()).unwrap_or_default()

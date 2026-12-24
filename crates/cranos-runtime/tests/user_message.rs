@@ -428,6 +428,8 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 fn a_program_without_memory_does_not_start_and_names_both_sizes() {
     let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
     assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
+    let linux = app_launch_failure("Notes", &not_enough_memory(512 << 20, 62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 512 MB of memory and 62 MB is free. Close another program.");
     let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
     assert_clean_toast(&near);
     assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");

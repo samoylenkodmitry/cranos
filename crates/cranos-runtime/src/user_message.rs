@@ -30,8 +30,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let lower = stripped.to_ascii_lowercase();
     let exit_code = parse_exit_status(&lower);
 
-    let msg = if let Some(sizes) = lower.strip_prefix(MEMORY_NEED) {
-        format!("{name} cannot start: it needs {}. Close another program.", sizes.replace("gb", "GB"))
+    let msg = if stripped.starts_with(MEMORY_NEED) {
+        format!("{name} cannot start: {stripped}. Close another program.")
     } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
     } else if is_windows_already_running(&lower) {
@@ -111,9 +111,12 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
 /// The reason when CranOS starts nothing, because the program would have too little memory later. It has
 /// both sizes. [`app_launch_failure`] keeps this text for the person.
 pub fn not_enough_memory(need: u64, free: u64) -> String {
-    let tenths = |mib: u64| format!("{}.{}", mib * 10 / 1024 / 10, mib * 10 / 1024 % 10);
+    let size = |mib: u64, round: u64| match mib {
+        0..1024 => format!("{mib} MB"),
+        _ => format!("{}.{} GB", (mib + round) * 10 / 1024 / 10, (mib + round) * 10 / 1024 % 10),
+    };
     // The larger number never looks like the smaller one.
-    format!("{MEMORY_NEED}{} GB of memory and {} GB is free", tenths((need >> 20) + 102), tenths(free >> 20))
+    format!("{MEMORY_NEED}{} of memory and {} is free", size(need.div_ceil(1 << 20), 102), size(free >> 20, 0))
 }
 
 const MEMORY_NEED: &str = "it needs ";

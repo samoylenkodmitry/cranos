@@ -9,6 +9,10 @@ reads from its disk. The test does this in one run of CranOS:
    person. The guest goes on when the memory comes back, and each piece of its memory is right.
 3. The person ends the guest that stands still.
 
+With `--app-kernel` a second run starts a Linux program while a guest uses the memory. The program does
+not start, and the message names both sizes. It starts when the memory is free again. This needs the
+Arch Linux packages for the guest image.
+
 The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and the Rust target x86_64-unknown-uefi.
 """
 
@@ -18,6 +22,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -25,7 +30,12 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
+from cranos_ctl import CranosClient
+from linux_guest import start_entry
 from make_usb_image import build_image
+from test_home_files_boot import MEMORY, NET_CFG, build_guest
+from test_pooled_vfs_boot import build_initrd, wait_present
+from test_rust_app import Desktop
 from test_task_boot import probe
 from test_uefi_vm_boot import build_ext4_with_files
 
@@ -36,15 +46,17 @@ MIB = 1 << 20
 # The firmware, the picture and the room for the devices.
 REST_MIB = 4 + 16 + 64
 HOLD = "bench-cow-32m"
+TOKEN = secrets.token_hex(32)
 
 
 class Cranos:
-    def __init__(self, port: int):
+    def __init__(self, port: int, token: str = ""):
         self.port = port
+        self.headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {token}"} if token else {})
 
     def call(self, path: str, body: dict | None = None, method: str | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
-        request = Request(f"http://127.0.0.1:{self.port}{path}", data, {"Content-Type": "application/json"}, method=method)
+        request = Request(f"http://127.0.0.1:{self.port}{path}", data, self.headers, method=method)
         with urlopen(request, timeout=60) as reply:
             return json.loads(reply.read().decode())
 
@@ -129,11 +141,37 @@ def exercise(cranos: Cranos) -> None:
     print("PASS the person ends a guest that stands still", flush=True)
 
 
+def linux_program(cranos: Cranos, capture: Path) -> None:
+    desktop = Desktop(CranosClient("127.0.0.1", cranos.port, token=TOKEN), capture)
+    free = cranos.free_mib() & ~1
+    start_and_starve(cranos, free)
+
+    def refusal() -> str | None:
+        return next((one["label"] for one in desktop.controls() if "Notes cannot start: it needs" in one["label"]), None)
+
+    text = start_entry(desktop, 0, wait=lambda: cranos.until("the message for the program", refusal, 20))
+    assert "512 MB of memory" in text and "MB is free" in text, text
+    print(f"PASS a Linux program without memory does not start: {text}", flush=True)
+    cranos.call("/vm/uefi/stop", {})
+    cranos.until("the free memory", lambda: cranos.free_mib() >= free)
+    surface = start_entry(desktop, 0)
+    wait_present(desktop, surface, max_rtt_ms=5000)
+    print("PASS the program starts when the memory is free", flush=True)
+
+
+def linux_files(tmp: Path, app_kernel: Path) -> dict[str, Path]:
+    build_initrd(tmp / "CRANOSBL.CPO")
+    build_guest(tmp / "guest.img", {"memory": MEMORY}, ("cat", "rm", "sleep"))
+    (tmp / "LINUX.CFG").write_text("guest memory Notes\n")
+    return {"cranos_root/cranos/guest.img": tmp / "guest.img", "cranos_root/cranos/vmlinuz-cranos-app": app_kernel}
+
+
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--efi", required=True, type=Path)
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--probe-efi", type=Path, help="a compiled uefi_memory_probe.rs")
+    args.add_argument("--app-kernel", type=Path, help="the kernel for Linux programs, for the second run")
     args.add_argument("--log", type=Path, help="keep the log of CranOS here")
     args = args.parse_args()
     with tempfile.TemporaryDirectory(prefix="cranos-guest-memory-") as folder:
@@ -150,10 +188,18 @@ def main() -> None:
             assert not any(file.read(BLOCKS * 512)), "the blocks before the first partition are in use"
             file.seek(FIRST_BLOCK * 512)
             file.write(b"".join(struct.pack("<Q", 0xD15C_0000 + i).ljust(512, b"\0") for i in range(BLOCKS)))
+        files = {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image}
         build_image(str(args.efi), str(esp), None)
-        build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image})
+        build_ext4_with_files(data, files)
         try:
             probe(tmp, esp, model_disk=data, memory_mib=3072, exercise=lambda port: exercise(Cranos(port)))
+            if args.app_kernel:
+                build_ext4_with_files(data, files | linux_files(tmp, args.app_kernel))
+                build_image(str(args.efi), str(esp), None, token=TOKEN, net_cfg=NET_CFG, extra_esp_files=[
+                    (name, str(tmp / name)) for name in ("CRANOSBL.CPO", "LINUX.CFG")])
+                # On a computer with two processors CranOS stores no Linux, so nothing else takes memory.
+                probe(tmp, esp, model_disk=data, memory_mib=3072, console_token=TOKEN,
+                      exercise=lambda port: linux_program(Cranos(port, TOKEN), tmp / "pictures"))
         finally:
             if args.log and (tmp / "serial.log").exists():
                 shutil.copyfile(tmp / "serial.log", args.log)

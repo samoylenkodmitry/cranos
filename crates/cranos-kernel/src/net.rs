@@ -1977,8 +1977,14 @@ impl NetStack {
             if let Err(why) = result {
                 c.tx_buf.clear();
                 c.changes_before = number;
-                let body = format!("{{\"ok\":false,\"error\":\"the boot disk did not take the change ({why})\"}}\n");
-                self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                let (status, body) = match c.without_disk.take() {
+                    Some(body) => ("200 OK", body),
+                    None => {
+                        let error = format!("the boot disk did not take the change ({why})");
+                        ("400 Bad Request", format!("{{\"ok\":false,\"error\":\"{error}\"}}\n"))
+                    }
+                };
+                self.send_api_http_response(conn_idx, status, "application/json", &body);
                 return;
             }
         }
@@ -6044,6 +6050,14 @@ pub fn finish_http_response_for(
 
 pub fn finish_http_response(conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
     finish_http_response_extra(conn_idx, status, content_type, "", body);
+}
+
+/// Answers a request that works for this session also without the disk.
+pub fn finish_http_change(conn_idx: usize, saved: &str, not_saved: String) {
+    if let Some(conn) = NET_STATE.lock().as_mut().and_then(|net| net.api_conns.get_mut(conn_idx)) {
+        conn.without_disk = Some(not_saved);
+    }
+    finish_http_response(conn_idx, "200 OK", "application/json", saved.as_bytes());
 }
 
 pub fn finish_http_response_extra(

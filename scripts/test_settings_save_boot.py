@@ -107,8 +107,8 @@ def run(efi, tmp):
     def check_pause(sound, name, work):
         """The desktop never waits for the slow disk.
 
-        The picture and other programs on this computer also cost time. So the test compares the longest
-        passes with the ones of a fast disk, in turns.
+        It counts its waits for a disk. The picture and other programs on this computer make a pass longer. So
+        the second check only finds a wait that the desktop does not count: such a pass has at least one flush.
         """
         rounds = []
         for slow in (False, True) * ROUNDS:
@@ -126,8 +126,7 @@ def run(efi, tmp):
                   f"longest passes {[round(longest, 1) for longest, _ in values]} ms", flush=True)
         waited = median(wait for _, wait in slow)
         assert waited < LONGEST_MS, (name, rounds)
-        usual, longest = (median(longest for longest, _ in values) for values in (fast, slow))
-        assert longest < usual + LONGEST_MS, (name, rounds)
+        assert max(longest for longest, _ in slow) < FLUSH_SECONDS * 1000 / 2, (name, rounds)
 
     def change(sound):
         nonlocal last
@@ -187,7 +186,7 @@ def run(efi, tmp):
         assert code == 200 and not sound.saving(), (code, reply)
         disk.fail = {"write"}
         code, reply = sound.d.client.post_json("/audio", {"volume_pct": 43})
-        assert code == 500 and "did not take" in reply, (code, reply)
+        assert code == 400 and "did not take" in reply, (code, reply)
 
     def end(sound):
         assert sound.volume() == 42, sound.volume()

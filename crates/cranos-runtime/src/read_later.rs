@@ -82,8 +82,12 @@ impl Answers {
                     out[done..done + len].copy_from_slice(data);
                 }
                 Some(Err(why)) => return Err(why),
-                None if self.note(disk, number) => missing = Some(NOT_HERE),
-                None => return Err(TOO_MUCH),
+                None => {
+                    if !self.note(disk, number) {
+                        return Err(TOO_MUCH);
+                    }
+                    missing = Some(NOT_HERE);
+                }
             }
             done += len;
         }

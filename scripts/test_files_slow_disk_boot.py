@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open folders and files of a disk that needs a long time for each read.
+"""Open folders, files and the settings while a disk needs a long time for each read.
 
 The desktop must go on while the Files window waits. The window says that it reads the disk. The last click of
 the person counts. A folder that the disk cannot read gives a message, and the window stays where it is.
@@ -8,6 +8,7 @@ The test uses KVM and disk images. The slow disk is a program on this machine.
 """
 import argparse
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -53,6 +54,42 @@ class Files:
         return self.d.get("/desktop/pause")["disk_us"] / 1000
 
 
+def settings(files, disk):
+    """Open the launcher and the pages that look at all disks and at the installed images."""
+    reads = 0
+
+    def look(work):
+        """Do the work and wait for the end of its reads."""
+        nonlocal reads
+        before = last = disk.count["read"]
+        work()
+        time.sleep(4 * READ_SECONDS)
+        while last != (last := disk.count["read"]):
+            time.sleep(4 * READ_SECONDS)
+        reads += last - before
+        return last - before
+
+    # The first looks for the pictures of the programs end 30 s after the start.
+    time.sleep(10)
+    files.waited()
+    disk.slow = {"read": READ_SECONDS}
+    launcher = lambda: files.d.press(tag="dock:launcher")
+    assert look(launcher), "the launcher did not look for the picture of a program"
+    launcher()
+    files.d.post("/desktop", dict(action="open", app="triage"))
+    files.d.press(tag="settings:installer")
+    files.wait(lambda: any("Looking for the package builder" in t for t in files.labels()), "the page does not say that it looks")
+    look(lambda: None)
+    assert not any("package builder" in t.lower() for t in files.labels()), files.labels()
+    for page in ("storage", "apps"):
+        look(lambda: files.d.press(tag=f"settings:{page}"))
+    disk.slow = {}
+    waited = files.waited()
+    print(f"  the launcher and the settings: {reads} reads. The longest wait of the desktop was {waited:.1f} ms", flush=True)
+    files.d.post("/desktop", dict(action="close", app="triage"))
+    return waited
+
+
 def exercise(port, disk):
     files = Files(port)
     files.d.press(tag="files:place:vol0")
@@ -87,6 +124,7 @@ def exercise(port, disk):
     check("two folders", two, lambda: "only.txt" in files.names())
     time.sleep(3)
     assert "only.txt" in files.names(), files.names()
+    results.append(("settings", settings(files, disk)))
     assert max(waited for _, waited in results) < LONGEST_MS, results
 
     files.d.press(tag="files:back")
@@ -111,11 +149,21 @@ def main():
         (tmp / "tree/one").mkdir()
         (tmp / "tree/note.txt").write_text("The walrus reads slowly.\n")
         (tmp / "tree/one/only.txt").write_text("one\n")
+        # Two installed images. The settings read their files.
+        (tmp / "image/apps").mkdir(parents=True)
+        (tmp / "image/cran-install-names-v1").write_text("")
+        (tmp / "image/apps/demo.sh").write_text("#!/bin/sh\n")
+        (tmp / "tree/cranos").mkdir()
+        mke2fs = ("mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d")
+        subprocess.run([*mke2fs, tmp / "image", tmp / "tree/cranos/demo.img", "8M"], check=True)
+        shutil.copyfile(tmp / "tree/cranos/demo.img", tmp / "tree/cranos/pkgbuilder.img")
         for index in range(400):
             (tmp / f"tree/many/file-{index:03}.txt").write_text(f"{index}\n")
         # A disk of a person has blocks of 4 KiB.
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tmp / "tree", tmp / "linux.img", "64M"], check=True)
-        build_image(str(args.efi), str(tmp / "esp.img"), None)
+        subprocess.run([*mke2fs, tmp / "tree", tmp / "linux.img", "64M"], check=True)
+        # The launcher looks again for the picture of a program without an image.
+        (tmp / "LINUX.CFG").write_text("demo demo Demo\ngone gone Gone\n")
+        build_image(str(args.efi), str(tmp / "esp.img"), None, extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG"))])
         disk = FaultDisk(tmp / "linux.img", tmp / "disk")
         probe(tmp, tmp / "esp.img", volumes=[disk.uri], exercise=lambda port: exercise(port, disk))
         disk.close()

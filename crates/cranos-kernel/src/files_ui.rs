@@ -28,9 +28,9 @@ use crate::file_ops::{self, Running};
 use crate::input::KeyCode;
 use crate::intents::Preview as FilePreview;
 use crate::read_later::{Look, read_later};
-use crate::sync::SpinMutex;
 use crate::search_index::IndexHit;
 use crate::sticks;
+use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiHandle, UiShared};
 use crate::ui_kit;
 

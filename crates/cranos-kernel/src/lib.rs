@@ -91,6 +91,7 @@ mod gpu_compositor;
 mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
+mod open_wait;
 mod openai;
 mod pal;
 mod pass_time;
@@ -2738,8 +2739,10 @@ fn kernel_main(
         } else {
             false
         };
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared) | sticks::is_busy()
-            | disk_look::poll(&shared);
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
+            | disk_look::poll(&shared)
+            | app_installer::poll(&shared)
+            | sticks::is_busy();
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -3566,15 +3569,7 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::VrSetStream { conn_idx, payload } => {
                     match vr_host::update_stream_config(&payload) {
-                        Ok(json_body) => {
-                            let body = format!("{json_body}\n");
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
-                        }
+                        Ok([saved, not_saved]) => net::finish_http_change(conn_idx, &saved, not_saved),
                         Err(err) => {
                             let body = format!(
                                 "{{\"ok\":false,\"error\":\"{}\"}}\n",
@@ -6948,7 +6943,8 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared) | notices::poll(&shared);
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= open_wait::poll(&shared) | notices::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

@@ -1,6 +1,6 @@
 //! Pictures of the Linux programs in the catalog. Each image holds the pictures of its programs.
 //!
-//! The main loop reads one picture in a pass without input. A program shows the first letter of its
+//! They come from the disk one by one beside the desktop. A program shows the first letter of its
 //! name until then, and also without a picture.
 
 use alloc::collections::BTreeMap;
@@ -8,11 +8,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::linux_app::Entry;
+use cranos_runtime::linux_app::{Entry, image_disk};
 use cranos_shell::icons::AppIcon;
 use cranos_shell::picture::Picture;
 
 use crate::live_window;
+use crate::read_later::{Look, read_later};
 use crate::sync::SpinMutex;
 
 /// Times between a change and the looks at the images. The storage service can still hold a part of
@@ -45,6 +46,9 @@ static SHELF: SpinMutex<Shelf> = SpinMutex::new(Shelf {
     changed: false,
 });
 
+/// The file of a picture. An image without this file gives `None`.
+static LOOK: SpinMutex<Look<(Key, Result<Option<Vec<u8>>, String>)>> = SpinMutex::new(Look::new());
+
 /// Reads the pictures again, because the catalog or an image changed.
 pub fn look_again() {
     let now = crate::cpu::now_nanos();
@@ -59,9 +63,13 @@ pub fn retry() {
     }
 }
 
-/// Reads one picture. Returns `true` at the end of a look that found a change.
+/// One step of a look. Returns `true` at the end of a look that found a change.
 pub fn step() -> bool {
-    let key = {
+    let mut look = LOOK.lock();
+    let Some((key, file)) = look.poll() else {
+        if look.is_running() {
+            return false;
+        }
         let mut shelf = SHELF.lock();
         let Some(key) = shelf.wanted.pop() else {
             if shelf.looks.first().is_some_and(|&at| at <= crate::cpu::now_nanos()) {
@@ -78,9 +86,13 @@ pub fn step() -> bool {
             }
             return core::mem::take(&mut shelf.changed);
         };
-        key
+        look.start(async move {
+            let (disk, name) = (image_disk(&key.0), format!("{}.icon", key.1));
+            let file = read_later(|| crate::ext4::read_container_app_file(&disk, &name)).await;
+            (key, file)
+        });
+        return false;
     };
-    let file = crate::ext4::read_container_app_file(&format!("vol0:/cranos/{}.img", key.0), &format!("{}.icon", key.1));
     let picture = match file {
         Ok(Some(file)) => Picture::from_file(&file).map(Some).ok_or(()),
         Ok(None) => Ok(None),

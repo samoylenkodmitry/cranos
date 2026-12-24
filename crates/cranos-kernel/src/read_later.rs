@@ -21,8 +21,8 @@ const RESTARTS: usize = 3;
 static ANSWERS: SpinMutex<Option<Answers>> = SpinMutex::new(None);
 
 /// Reads a disk for the running reader. `None`: the caller waits for the disk itself.
-pub(crate) fn read(disk: usize, at: u64, out: &mut [u8]) -> Option<Result<(), &'static str>> {
-    Some(ANSWERS.lock().as_mut()?.read(disk, at, out))
+pub(crate) fn read<'a>(disk: usize, at: u64, out: impl FnOnce() -> &'a mut [u8]) -> Option<Result<(), &'static str>> {
+    Some(ANSWERS.lock().as_mut()?.read(disk, at, out()))
 }
 
 /// Asks the storage service for the running reader. See [`read`].

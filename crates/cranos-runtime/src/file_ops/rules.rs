@@ -66,10 +66,6 @@ pub fn access(part: Partition) -> Access {
     if part.fs == FsKind::Iso9660 {
         return Access::Closed("A disc image cannot change.");
     }
-    // The driver can write, but no test covers changes of Files on NTFS yet.
-    if part.fs == FsKind::Ntfs {
-        return Access::Closed("Files does not change Windows disks with NTFS yet. It can read them.");
-    }
     if !part.fs.supports_rw() {
         return Access::Closed("CranOS cannot write to this kind of disk.");
     }

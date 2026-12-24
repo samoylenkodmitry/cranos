@@ -2805,8 +2805,7 @@ impl VmExecState<'_> {
                 };
                 match hc {
                     HC_CLOCK => unsafe {
-                        let now = crate::local_time::unix_now();
-                        wr_u64(v, SAVE_RAX, now.map_or(u64::MAX, |now| now as u64));
+                        wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
                         wr_u64(v, SAVE_RIP, next_pc);
                     },
                     HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {

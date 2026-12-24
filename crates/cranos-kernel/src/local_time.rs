@@ -210,6 +210,12 @@ pub fn unix_now_ns() -> Option<i64> {
     CLOCK.now_ns(cpu::now_nanos())
 }
 
+/// Unix time for a guest. A guest cannot run without a time, so it gets the day of the build while the
+/// time is unknown. The network tool of a guest ends after the answer -1 and after a time in 1970.
+pub fn unix_or_built() -> u64 {
+    unix_now().unwrap_or(BUILT) as u64
+}
+
 /// Date and time in UTC, as in `2026-12-23 14:05:09 UTC`.
 pub fn utc_text() -> String {
     unix_now().map(DateTime::from_unix).map_or_else(

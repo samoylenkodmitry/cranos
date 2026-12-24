@@ -4176,7 +4176,7 @@ fn kernel_main(
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
                 let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
-                let created = local_time::unix_now().unwrap_or(0) as u64;
+                let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
                 let stream_ok = if req.stream {

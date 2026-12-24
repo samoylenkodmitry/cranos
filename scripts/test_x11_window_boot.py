@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Show a program of the X11 display in a window with the size of this display.
+"""Verify X11 guest display sizing: dynamic RandR resize and fixed-display fallback.
 
-The display of `scripts/linux_app/session.sh` has a fixed size and ignores a new size of its window.
-A window with another size stretches each picture. The letters are then blurred, and the desktop draws
-each pixel of each picture again. The program test_x11_window.c shows columns that are one pixel wide.
+The program test_x11_window.c fills its window with alternating one-pixel black and white columns.
 
-1. The window starts with the size of the display. Each column has its own pixel on the screen, and
-   the frames take the short way to the screen.
-2. The window gets a wrong size before the program starts. It gets the size of the display again.
-3. A person gives the running program another size. The window keeps it.
+1. With libXrandr.so.2 in the image, the X11 display starts at 1120x700 and follows every window
+   resize (shrink, continuous drag past the 0.7 s FixedGuestFit wait without pullback, grow beyond
+   1120x700, and reopen at the resized window) with crisp 1:1 columns and fast-blit frames.
+2. On an image without libXrandr.so.2, the guest tools upgrade still runs x11 cleanly, the display
+   stays at 1120x700, a wrong start size snaps back to 1120x700, and a later user resize stays.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and a guest kernel.
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,7 +28,7 @@ from test_pooled_vfs_boot import (
 DISPLAY = [1120, 700]
 
 
-def build_guest(out):
+def build_guest(out, with_randr=True):
     with tempfile.TemporaryDirectory(prefix="cranos-x11-", dir=out.parent) as directory:
         temp = Path(directory)
         tree = temp / "tree"
@@ -41,6 +41,12 @@ def build_guest(out):
         image.write("apps/columns.sh", "#!/bin/bash\nexec /mnt/columns\n")
         (tree / "apps/columns.sh").chmod(0o755)
         shutil.copyfile(tree / "apps/calc.x11", tree / "apps/columns.x11")
+        if not with_randr:
+            for lib in (tree / "usr/lib").glob("libXrandr.so*"):
+                lib.unlink()
+            marker = tree / "etc/cran-x11-randr-v1"
+            if marker.exists():
+                marker.unlink()
         size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file()) + (128 << 20)
         with out.open("xb") as file:
             file.truncate(size >> 20 << 20)
@@ -83,30 +89,71 @@ def set_window(d, surface, w, h):
     d.post("/desktop", dict(action="focus", app="guest", surface_id=surface, x=60, y=40, w=w, h=h))
 
 
+def assert_matched_sharp(d, label, want_w=None):
+    def matched():
+        w = window(d)
+        vp = w["viewport"]
+        return w["width"] == vp[0] and w["height"] == vp[1] and (want_w is None or vp[0] == want_w)
+
+    wait(f"display matched {label}", 5, matched)
+    before_blits = window(d)["fast_blits"]
+    # Wait for any transient close toast to clear before measuring steady fast-blit rate.
+    wait(f"short way active for {label}", 8, lambda: window(d)["fast_blits"] > before_blits)
+    short, _, _ = drawing(d, seconds=3)
+    part = sharp(d, label)
+    assert part == 1, f"{label}: only {part:.0%} of the columns have their own pixel"
+    assert short > 5, f"{label}: frames did not take the short way ({short:.1f}/s)"
+
+
 def exercise(d):
+    # 1. Resizable X11 guest (with libXrandr.so.2).
     surface = start_entry(d, 0)
     wait_present(d, surface, max_rtt_ms=5000)
     wait("window with the size of the display", 5, lambda: window(d)["viewport"] == DISPLAY)
-    time.sleep(1)
-    short, _, _ = drawing(d)
-    part = sharp(d, "columns")
-    assert part == 1, f"only {part:.0%} of the columns have their own pixel"
-    assert short > 5, "the frames do not take the short way"
+    assert_matched_sharp(d, "columns", want_w=DISPLAY[0])
 
+    # Shrink below 1120x700: display follows, remains 1:1 sharp and fast-blitted.
     set_window(d, surface, 1000, 600)
-    wait("smaller window", 5, lambda: window(d)["viewport"] != DISPLAY)
-    size = window(d)["viewport"]
-    time.sleep(3)
-    assert window(d)["viewport"] == size, "the window did not keep the size of the person"
-    drawing(d)
-    d.screen("smaller")
-    d.post("/desktop", dict(action="close", app="guest", surface_id=surface))
-    wait("closed program", 30, lambda: not window(d)["active"])
+    assert_matched_sharp(d, "smaller", want_w=1000)
 
+    # Continuous drag past FOLLOW_NS (0.7 s) growing past 1120x700: FixedGuestFit must not pull back.
+    drag_steps = [(1060, 630), (1140, 670), (1220, 710), (1300, 750), (1380, 790), (1440, 820)]
+    for w_req, h_req in drag_steps:
+        set_window(d, surface, w_req, h_req)
+        time.sleep(0.2)
+        cur = window(d)
+        assert cur["viewport"][0] == w_req, f"window pulled back during drag: {cur}"
+    time.sleep(1.2)
+    cur = window(d)
+    assert cur["viewport"][0] == drag_steps[-1][0], f"window pulled back after drag: {cur}"
+    assert_matched_sharp(d, "larger", want_w=drag_steps[-1][0])
+
+    d.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+    wait("closed resizable program", 30, lambda: not window(d)["active"])
+
+    # Reopen resizable program while window is at 1440x820: guest adopts that viewport cleanly
+    # and continues following resizes after live-session snapshot restore.
     surface = start_entry(d, 0)
     wait_present(d, surface, max_rtt_ms=5000)
-    wait("window with the size of the display after a wrong start size", 5, lambda: window(d)["viewport"] == DISPLAY)
-    assert sharp(d, "again") == 1
+    assert_matched_sharp(d, "reopened", want_w=drag_steps[-1][0])
+    set_window(d, surface, 1200, 700)
+    assert_matched_sharp(d, "reopened-resized", want_w=1200)
+    d.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+    wait("closed reopened program", 30, lambda: not window(d)["active"])
+
+    # 2. Old image without libXrandr.so.2: keeps fixed 1120x700 display and FixedGuestFit behavior.
+    surface = start_entry(d, 1)
+    wait_present(d, surface, max_rtt_ms=5000)
+    wait("fixed guest snaps wrong start size back to 1120x700", 5, lambda: window(d)["viewport"] == DISPLAY)
+    assert_matched_sharp(d, "fixed-fallback", want_w=DISPLAY[0])
+    set_window(d, surface, 1000, 600)
+    wait("fixed guest keeps user resize", 5, lambda: window(d)["viewport"][0] == 1000)
+    size = window(d)["viewport"]
+    time.sleep(1.5)
+    assert window(d)["viewport"] == size, "fixed guest did not keep the size of the person"
+    d.screen("fixed-smaller")
+    d.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+    wait("closed fixed program", 30, lambda: not window(d)["active"])
     print("PASS x11 window")
 
 
@@ -124,12 +171,23 @@ def main():
 def run(args, tmp):
     build_initrd(tmp / "CRANOSBL.CPO")
     guest = (args.keep or tmp) / "columns.img"
+    fixed_guest = (args.keep or tmp) / "columns-fixed.img"
     if not guest.exists():
-        build_guest(guest)
-    (tmp / "LINUX.CFG").write_text(f"{guest.stem} columns Columns\n")
+        build_guest(guest, with_randr=True)
+    if not fixed_guest.exists():
+        build_guest(fixed_guest, with_randr=False)
+    (tmp / "LINUX.CFG").write_text(
+        f"{guest.stem} columns Columns\n{fixed_guest.stem} columns Fixed\n"
+    )
     build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
         (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO")])
-    build_data_disk(guest, tmp / "data.img", tmp / "root", args.app_kernel, args.app_kernel)
+    extra = tmp / "extra"
+    (extra / "cranos").mkdir(parents=True)
+    try:
+        os.link(fixed_guest, extra / "cranos" / fixed_guest.name)
+    except OSError:
+        shutil.copyfile(fixed_guest, extra / "cranos" / fixed_guest.name)
+    build_data_disk(guest, tmp / "data.img", tmp / "root", args.app_kernel, args.app_kernel, extra=extra)
     process, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4)
     try:
         exercise(Desktop(CranosClient("127.0.0.1", port), args.capture))

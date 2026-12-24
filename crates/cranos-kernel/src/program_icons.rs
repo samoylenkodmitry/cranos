@@ -8,7 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::linux_app::Entry;
+use cranos_runtime::linux_app::{Entry, image_disk};
 use cranos_shell::icons::AppIcon;
 use cranos_shell::picture::Picture;
 
@@ -80,7 +80,7 @@ pub fn step() -> bool {
         };
         key
     };
-    let file = crate::ext4::read_container_app_file(&format!("vol0:/cranos/{}.img", key.0), &format!("{}.icon", key.1));
+    let file = crate::ext4::read_container_app_file(&image_disk(&key.0), &format!("{}.icon", key.1));
     let picture = match file {
         Ok(Some(file)) => Picture::from_file(&file).map(Some).ok_or(()),
         Ok(None) => Ok(None),

@@ -188,16 +188,13 @@ pub fn running_binding_for_app(index: usize) -> Option<Binding> {
         .map(|w| w.channel.id)
 }
 
-/// A session with a saved home and a temporary one are two different programs for a person, so this
-/// finds only the kind that the settings of the program want.
-pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str, saved: bool) -> Option<Binding> {
+pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Option<Binding> {
     windows()
         .items
         .iter()
         .rev()
         .find(|w| {
             w.app == Some(index)
-                && w.saved == saved
                 && w.profile_id
                     .as_deref()
                     .is_none_or(|pid| pid == profile_id)
@@ -206,7 +203,7 @@ pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str, saved
 }
 
 /// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
-pub fn running_binding_for_profile(profile_id: &str, program: &str, saved: bool) -> Option<Binding> {
+pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
     windows()
         .items
         .iter()
@@ -214,7 +211,6 @@ pub fn running_binding_for_profile(profile_id: &str, program: &str, saved: bool)
         .find(|w| {
             w.profile_id.as_deref() == Some(profile_id)
                 && w.profile_program.as_deref() == Some(program)
-                && w.saved == saved
         })
         .map(|w| w.channel.id)
 }

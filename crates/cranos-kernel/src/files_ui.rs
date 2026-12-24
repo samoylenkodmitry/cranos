@@ -382,16 +382,17 @@ fn open_action(path: String, is_dir: bool) -> UiAction {
 }
 
 /// The disks of the sidebar.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Disks {
     /// Number of disks of each kind: Linux, Windows, CranOS storage, boot volume.
     inside: [usize; 4],
-    sticks: Vec<StickRow>,
+    /// Changes with the rows of [`sticks::rows`].
+    sticks: u32,
 }
 
 /// Disks that CranOS has found.
 pub fn disks(s: &UiShared) -> Disks {
-    Disks { inside: [s.ext4_count, s.ntfs_count, crate::fat32::data_count(), s.esp_count.min(1)], sticks: sticks::rows() }
+    Disks { inside: [s.ext4_count, s.ntfs_count, crate::fat32::data_count(), s.esp_count.min(1)], sticks: sticks::revision() }
 }
 
 /// Disk in the sidebar.
@@ -416,7 +417,7 @@ pub fn volume_name(root: &str) -> &'static str {
 }
 
 /// Disks in the order of the sidebar.
-fn volumes(disks: &Disks) -> Vec<Volume> {
+fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
     let [linux, windows, data, boot] = disks.inside;
     let mut out = Vec::new();
     let mut add = |count: usize, kind: &str, symbol, root: &dyn Fn(usize) -> String| {
@@ -430,10 +431,12 @@ fn volumes(disks: &Disks) -> Vec<Volume> {
     add(windows, "ntfs", Symbol::Windows, &|i| format!("/ntfs{i}/"));
     add(data, "data", Symbol::Box, &|i| format!("/data{i}/"));
     add(boot, "esp", Symbol::Bolt, &|_| String::from("/esp0/"));
-    for row in &disks.sticks {
-        let eject = (!row.ends).then(|| row.vol.clone());
-        out.push(Volume { root: format!("/{}/", row.vol), name: row.title.clone(), symbol: Symbol::Stick, eject });
-    }
+    out.extend(sticks.into_iter().map(|row| Volume {
+        root: format!("/{}/", row.vol),
+        name: row.title,
+        symbol: Symbol::Stick,
+        eject: (!row.ends).then_some(row.vol),
+    }));
     out.push(Volume { root: "/ram".into(), name: "Memory".into(), symbol: Symbol::Chip, eject: None });
     out
 }
@@ -445,7 +448,7 @@ pub fn load_first(s: &mut UiShared) {
         return;
     }
     // A stick opens only for a person who asks for it.
-    let volumes = volumes(&Disks { sticks: Vec::new(), ..disks(s) });
+    let volumes = volumes(disks(s), Vec::new());
     ask(s, async move {
         let first = || volumes.iter().find_map(|volume| Some((volume.root.clone(), crate::desktop::list_any_dir(&volume.root).ok()?)));
         Found::First(read_later(first).await)
@@ -914,7 +917,7 @@ fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHa
 
 fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
     let here = full_path(&state.current_path);
-    let volumes = volumes(&disks);
+    let volumes = volumes(disks, sticks::rows());
     let volume = volumes.iter().find(|v| format!("{}/", here.trim_end_matches('/')).starts_with(&format!("{}/", v.root.trim_end_matches('/'))));
     let place = state.place();
     let downloads = download_places(state, place.as_ref(), shared);
@@ -1211,7 +1214,7 @@ pub fn sticks_changed(shared: &UiHandle) {
     if !DiskPlace::parse(&full_path(&s.files.current_path)).is_ok_and(|place| gone(place.vol())) {
         return;
     }
-    if let Some(first) = volumes(&disks(&s)).into_iter().next() {
+    if let Some(first) = volumes(disks(&s), Vec::new()).into_iter().next() {
         s.files.bar = None;
         s.files.search = None;
         s.files.reading = false;

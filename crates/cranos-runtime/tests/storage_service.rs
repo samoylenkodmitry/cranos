@@ -1,6 +1,6 @@
 use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, FileMap, FsKind, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
+    CLAIMED_WRITE, FileMap, FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
     STORAGE_PART_MMIO_STRIDE, StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled,
     parts_from_bytes, parts_to_bytes,
 };

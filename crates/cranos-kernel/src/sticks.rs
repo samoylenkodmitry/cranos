@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::stick::{Blocks, Volume, volumes};
@@ -42,6 +43,8 @@ struct Work {
     /// The disks from the start of CranOS. They are here after the first pass.
     quiet: Vec<usize>,
     started: bool,
+    /// The rows of the last pass.
+    shown: Vec<Row>,
 }
 
 static WORK: SpinMutex<Work> = SpinMutex::new(Work {
@@ -50,7 +53,10 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
     looks: Vec::new(),
     quiet: Vec::new(),
     started: false,
+    shown: Vec::new(),
 });
+/// Counts the changes of the rows.
+static REVISION: AtomicU32 = AtomicU32::new(0);
 /// What a person started: an eject, or the start of a guest over the desktop API.
 static JOBS: SpinMutex<Vec<Job<()>>> = SpinMutex::new(Vec::new());
 
@@ -79,11 +85,22 @@ fn say(text: String) {
 /// Runs in each pass of the main loop. Returns true when the rows changed.
 pub fn poll() -> bool {
     let mut jobs = core::mem::take(&mut *JOBS.lock());
-    let running = jobs.len();
     jobs.retain_mut(|job| job.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    let ended = jobs.len() != running;
     JOBS.lock().append(&mut jobs);
-    look() | ended
+    look();
+    let mut work = WORK.lock();
+    let rows = work.sticks.rows();
+    let changed = rows != work.shown;
+    if changed {
+        work.shown = rows;
+        REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+    changed
+}
+
+/// A window shows other rows when this number changes.
+pub fn revision() -> u32 {
+    REVISION.load(Ordering::Relaxed)
 }
 
 /// Returns true while CranOS looks at a new stick or does a job of a person.
@@ -92,13 +109,13 @@ pub fn is_busy() -> bool {
 }
 
 /// Looks for new sticks and for sticks that are gone.
-fn look() -> bool {
+fn look() {
     let mut work = WORK.lock();
     let started = core::mem::replace(&mut work.started, true);
     if xhci::attached_count() == 0 && work.known.is_empty() && work.sticks.is_empty() {
-        return false;
+        return;
     }
-    let mut changed = drop_gone(&mut work);
+    drop_gone(&mut work);
     for place in work.sticks.unwanted() {
         bridge::stick_service(place).disconnect();
     }
@@ -124,12 +141,11 @@ fn look() -> bool {
     });
     for (number, product, found) in done {
         let speaks = !work.quiet.contains(&number);
-        changed |= add(&mut work.sticks, number, product.trim(), found, speaks);
+        add(&mut work.sticks, number, product.trim(), found, speaks);
     }
-    changed
 }
 
-fn drop_gone(work: &mut Work) -> bool {
+fn drop_gone(work: &mut Work) {
     let there = |number: usize| xhci::disk_info(number).is_some();
     work.known.retain(|number| there(*number));
     work.looks.retain(|look| there(look.number));
@@ -138,13 +154,12 @@ fn drop_gone(work: &mut Work) -> bool {
         LEASES.lock().remove_disk(crate::block::usb_disk(*number));
         crate::kprintln!("[sticks] usb disk {number} is gone");
     }
-    !gone.is_empty()
 }
 
-fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volume>>, speaks: bool) -> bool {
+fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volume>>, speaks: bool) {
     let Some(volumes) = found else {
         say(format!("CranOS cannot read the USB stick {product}."));
-        return false;
+        return;
     };
     if volumes.is_empty() && speaks {
         say(format!("The USB stick {product} has no volume that CranOS can open."));
@@ -172,7 +187,6 @@ fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volu
             writable_backing: false,
         });
     }
-    !stick.volumes.is_empty()
 }
 
 /// The volumes of the sticks for a person.

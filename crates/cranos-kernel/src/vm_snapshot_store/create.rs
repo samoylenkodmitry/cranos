@@ -564,6 +564,7 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
     Ok(target_bytes)
 }
 
+#[cfg(not(test))]
 fn guest_samples() -> Vec<GuestSample> {
     crate::live_window::running()
         .into_iter()
@@ -571,12 +572,50 @@ fn guest_samples() -> Vec<GuestSample> {
         .collect()
 }
 
+#[cfg(test)]
+fn guest_samples() -> Vec<GuestSample> {
+    Vec::new()
+}
+
+#[cfg(not(test))]
+fn other_guest_running() -> bool {
+    crate::svm_uefi::is_running() || crate::svm::has_active_vr_guest()
+}
+
+#[cfg(test)]
+fn other_guest_running() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+fn file_transfer_busy() -> bool {
+    crate::file_ops::is_busy()
+}
+
+#[cfg(test)]
+fn file_transfer_busy() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+fn session_is_ending() -> bool {
+    crate::session_end::is_active()
+}
+
+#[cfg(test)]
+fn session_is_ending() -> bool {
+    false
+}
+
 fn sample_activity(pacer: &mut CreatePacer, now_ns: u64) -> CreateActivity {
     let guests = guest_samples();
-    let other_running = crate::svm_uefi::is_running() || crate::svm::has_active_vr_guest();
-    let file_busy = crate::file_ops::is_busy();
-    let ending = crate::session_end::is_active();
-    let activity = pacer.classify(&guests, other_running, file_busy, ending, now_ns);
+    let activity = pacer.classify(
+        &guests,
+        other_guest_running(),
+        file_transfer_busy(),
+        session_is_ending(),
+        now_ns,
+    );
     *ACTIVITY.lock() = activity;
     activity
 }
@@ -604,7 +643,7 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
                 let mut next_sample = now_ns.saturating_add(50_000_000);
                 while crate::cpu::now_nanos() < resume_at {
                     cranos_runtime::checkpoint().await;
-                    if crate::session_end::is_active() {
+                    if session_is_ending() {
                         break;
                     }
                     let now = crate::cpu::now_nanos();

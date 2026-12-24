@@ -35,7 +35,7 @@ CATALOG = """pkg_firefox firefox+web+share=firefox+home=dir:/vol0/cranos/homes/p
 pkg_firefox keepassxc+web+share=firefox KeePassXC
 desktop sender Sender
 """
-FOLDER = "/vol0/cranos/docs"
+FOLDER = "vol0:/cranos/docs"
 
 
 class Web:

@@ -9,9 +9,10 @@ use core::sync::atomic::{Ordering, fence};
 use cranos_runtime::process::is_device_range;
 use cranos_runtime::wifi::controller::{WifiHardware, WifiRxEvent};
 use cranos_runtime::wifi::frame::{
-    ETH_TYPE_EAPOL, FC_FROM_DS, FC_ORDER, FC_PROTECTED, FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP,
-    FC_SUBTYPE_QOS_DATA, FC_TO_DS, FC_TYPE_DATA, FC_TYPE_MGMT, channel_to_freq_mhz,
-    decap_80211_data_to_eth_frames, encap_eth_to_80211_data,
+    AssocLinkConfig, ChannelWidth, ETH_TYPE_EAPOL, FC_FROM_DS, FC_ORDER, FC_PROTECTED, FC_RETRY,
+    FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP, FC_SUBTYPE_QOS_DATA, FC_TO_DS, FC_TYPE_DATA,
+    FC_TYPE_MGMT, SecondaryChannel, WifiMode, channel_to_freq_mhz, decap_80211_data_to_eth_frames,
+    encap_eth_to_80211_data, encap_eth_to_80211_qos_data,
 };
 
 use crate::wifi::firmware::{
@@ -22,8 +23,9 @@ use crate::wifi::firmware::{
 };
 use crate::wifi::regs::*;
 use crate::wifi::rings::{
-    CcmpReplayError, CcmpReplayState, CmdComplete, CmdRingState, RxRingState, TxRingState,
-    qos_control_offset,
+    CcmpReplayError, CcmpReplayState, CmdComplete, CmdRingState, NON_QOS_TID, RxRingState,
+    TxRingState, decode_iwl_rate_mbps, qos_control_offset, vht_ctrl_pos_for_center,
+    vht_mcs_mask_for_nss,
 };
 use crate::{cpu, kprintln, mem, pci};
 
@@ -220,6 +222,8 @@ pub struct Ax200Hw {
     active_freq_mhz: u16,
     active_bssid: [u8; 6],
     active_beacon_interval: u16,
+    link_config: AssocLinkConfig,
+    link_speed_mbps: u32,
 
     ccmp_replay: CcmpReplayState,
     tx_seq: u16,
@@ -233,6 +237,8 @@ pub struct Ax200Hw {
     tx_errors: u64,
     rx_ccmp_errors: u64,
     rx_replays: u64,
+    rx_duplicates: u64,
+    rx_replays_ooo: u64,
 }
 
 pub struct Ax200PciProbe {
@@ -369,6 +375,8 @@ impl Ax200Hw {
             active_freq_mhz: 0,
             active_bssid: [0; 6],
             active_beacon_interval: 100,
+            link_config: AssocLinkConfig::default(),
+            link_speed_mbps: 0,
 
             ccmp_replay: CcmpReplayState::new(),
             tx_seq: 1,
@@ -382,6 +390,8 @@ impl Ax200Hw {
             tx_errors: 0,
             rx_ccmp_errors: 0,
             rx_replays: 0,
+            rx_duplicates: 0,
+            rx_replays_ooo: 0,
         })
     }
 
@@ -411,6 +421,26 @@ impl Ax200Hw {
 
     pub fn error_counters(&self) -> (u64, u64, u64) {
         (self.tx_errors, self.rx_ccmp_errors, self.rx_replays)
+    }
+
+    pub fn replay_diagnostics(&self) -> (u64, u64) {
+        (self.rx_duplicates, self.rx_replays_ooo)
+    }
+
+    pub fn link_mode(&self) -> WifiMode {
+        self.link_config.mode
+    }
+
+    pub fn channel_width_mhz(&self) -> u16 {
+        self.link_config.width.mhz()
+    }
+
+    pub fn link_speed_mbps(&self) -> u32 {
+        if self.associated {
+            self.link_speed_mbps.max(54)
+        } else {
+            0
+        }
     }
 
     pub fn has_active_bss(&self) -> bool {
@@ -1233,6 +1263,25 @@ impl Ax200Hw {
     }
 
     fn send_phy_context(&mut self, channel: u8, freq_mhz: u16, action: u32) -> Result<(), String> {
+        self.send_phy_context_ex(
+            channel,
+            freq_mhz,
+            PHY_CHANNEL_MODE20,
+            PHY_VHT_CTRL_POS_1_BELOW,
+            1,
+            action,
+        )
+    }
+
+    fn send_phy_context_ex(
+        &mut self,
+        channel: u8,
+        freq_mhz: u16,
+        width: u8,
+        ctrl_pos: u8,
+        rx_chains: u8,
+        action: u32,
+    ) -> Result<(), String> {
         let is_2g = freq_mhz < 5000;
         let band = if is_2g { PHY_BAND_24 } else { PHY_BAND_5 };
         let lmac_id: u32 = if is_2g || !self.has_capa(CAPA_CDB_SUPPORT) {
@@ -1240,13 +1289,14 @@ impl Ax200Hw {
         } else {
             1
         };
+        let chains = (rx_chains as u32).clamp(1, self.rx_ant.count_ones().clamp(1, 2));
         let use_rlc_v2 = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_RLC_CONFIG) == 2;
         let rxchain_info = if use_rlc_v2 {
             0
         } else {
             ((self.rx_ant as u32) << PHY_RX_CHAIN_VALID_POS)
-                | (1u32 << PHY_RX_CHAIN_CNT_POS)
-                | (1u32 << PHY_RX_CHAIN_MIMO_CNT_POS)
+                | (chains << PHY_RX_CHAIN_CNT_POS)
+                | (chains << PHY_RX_CHAIN_MIMO_CNT_POS)
         };
 
         if self.has_capa(CAPA_ULTRA_HB_CHANNELS) {
@@ -1255,8 +1305,8 @@ impl Ax200Hw {
                 action: action.to_le(),
                 channel: (channel as u32).to_le(),
                 band,
-                width: 0, // 20 MHz
-                ctrl_pos: 0,
+                width,
+                ctrl_pos,
                 ci_reserved: 0,
                 lmac_id: lmac_id.to_le(),
                 rxchain_info: rxchain_info.to_le(),
@@ -1270,8 +1320,8 @@ impl Ax200Hw {
                 action: action.to_le(),
                 band,
                 channel,
-                width: 0,
-                ctrl_pos: 0,
+                width,
+                ctrl_pos,
                 lmac_id: lmac_id.to_le(),
                 rxchain_info: rxchain_info.to_le(),
                 dsp_cfg_flags: 0,
@@ -1284,8 +1334,8 @@ impl Ax200Hw {
             let rlc = RlcConfigCmd {
                 phy_id: 0,
                 rx_chain_info: (((self.rx_ant as u32) << PHY_RX_CHAIN_VALID_POS)
-                    | (1u32 << PHY_RX_CHAIN_CNT_POS)
-                    | (1u32 << PHY_RX_CHAIN_MIMO_CNT_POS))
+                    | (chains << PHY_RX_CHAIN_CNT_POS)
+                    | (chains << PHY_RX_CHAIN_MIMO_CNT_POS))
                     .to_le(),
                 rlc_reserved: 0,
                 chain_a_sad_mode: 0,
@@ -1327,6 +1377,14 @@ impl Ax200Hw {
         cmd.short_slot = MAC_FLG_SHORT_SLOT.to_le();
         cmd.filter_flags =
             (MAC_FILTER_ACCEPT_GRP | if !assoc { MAC_FILTER_IN_BEACON } else { 0 }).to_le();
+        let mut qos_flags = 0u32;
+        if assoc && self.link_config.qos {
+            qos_flags |= MAC_QOS_FLG_UPDATE_EDCA;
+            if self.link_config.mode != WifiMode::Legacy {
+                qos_flags |= MAC_QOS_FLG_TGN;
+            }
+        }
+        cmd.qos_flags = qos_flags.to_le();
 
         // Standard IEEE 802.11 EDCA parameters mapped to Gen2 FIFOs (BK=0, BE=1, VI=2, VO=3)
         let ac_params: [(u16, u16, u8, u16); 4] = [
@@ -1384,7 +1442,13 @@ impl Ax200Hw {
         Ok(())
     }
 
-    fn send_add_sta(&mut self, bssid: [u8; 6], update: bool) -> Result<(), String> {
+    fn send_add_sta(
+        &mut self,
+        bssid: [u8; 6],
+        update: bool,
+        aid: u16,
+        link: Option<AssocLinkConfig>,
+    ) -> Result<(), String> {
         let mut cmd = unsafe { core::mem::zeroed::<AddStaCmd>() };
         cmd.sta_id = AP_STA_ID;
         cmd.station_type = STA_TYPE_LINK;
@@ -1393,7 +1457,27 @@ impl Ax200Hw {
             cmd.addr = bssid;
         }
         cmd.add_modify = u8::from(update);
-        cmd.station_flags_msk = (STA_FLG_FAT_EN_MSK | STA_FLG_MIMO_EN_MSK).to_le();
+        cmd.assoc_id = (aid & 0x3FFF).to_le();
+        let mut flg_msk = STA_FLG_FAT_EN_MSK | STA_FLG_MIMO_EN_MSK;
+        let mut flg = STA_FLG_FAT_EN_20MHZ | STA_FLG_MIMO_EN_SISO;
+        if let Some(link) = link
+            && link.mode != WifiMode::Legacy
+        {
+            flg_msk |= STA_FLG_MAX_AGG_SIZE_MSK | STA_FLG_AGG_MPDU_DENS_MSK;
+            if self.rx_ant.count_ones() >= 2 && self.tx_ant.count_ones() >= 2 && link.peer_supports_mimo2() {
+                flg |= STA_FLG_MIMO_EN_MIMO2;
+            }
+            flg |= match link.width {
+                ChannelWidth::Mhz80 => STA_FLG_FAT_EN_80MHZ,
+                ChannelWidth::Mhz40 => STA_FLG_FAT_EN_40MHZ,
+                ChannelWidth::Mhz20 => STA_FLG_FAT_EN_20MHZ,
+            };
+            let agg = (link.max_ampdu_exp as u32).min(7);
+            flg |= agg << STA_FLG_MAX_AGG_SIZE_SHIFT;
+            flg |= ((link.min_mpdu_spacing as u32) & 0x07) << STA_FLG_AGG_MPDU_DENS_SHIFT;
+        }
+        cmd.station_flags_msk = flg_msk.to_le();
+        cmd.station_flags = flg.to_le();
         let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA, 0, as_bytes(&cmd))?;
         if resp.len() >= 4 {
             let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
@@ -1499,7 +1583,7 @@ impl Ax200Hw {
             self.send_binding(FW_CTXT_ACTION_ADD)?;
             self.binding_active = true;
 
-            self.send_add_sta(bssid, false)?;
+            self.send_add_sta(bssid, false, 0, None)?;
             self.sta_active = true;
 
             self.enable_mgmt_txq()?;
@@ -1533,6 +1617,7 @@ impl Ax200Hw {
         bssid: [u8; 6],
         aid: u16,
         beacon_interval: u16,
+        link: AssocLinkConfig,
     ) -> Result<(), String> {
         if !self.sta_active || !self.mac_active {
             return Err(String::from(
@@ -1541,8 +1626,36 @@ impl Ax200Hw {
         }
         self.active_bssid = bssid;
         self.active_beacon_interval = beacon_interval.max(100);
+        self.link_config = link;
 
-        self.send_add_sta(bssid, true)?;
+        let local_mimo = self.rx_ant.count_ones() >= 2 && self.tx_ant.count_ones() >= 2;
+        if link.mode != WifiMode::Legacy {
+            let (phy_width, ctrl_pos) = match link.width {
+                ChannelWidth::Mhz80 => (
+                    PHY_CHANNEL_MODE80,
+                    vht_ctrl_pos_for_center(self.active_channel, link.vht_center_chan),
+                ),
+                ChannelWidth::Mhz40 => (
+                    PHY_CHANNEL_MODE40,
+                    match link.secondary_channel {
+                        SecondaryChannel::Below => PHY_VHT_CTRL_POS_1_ABOVE,
+                        _ => PHY_VHT_CTRL_POS_1_BELOW,
+                    },
+                ),
+                ChannelWidth::Mhz20 => (PHY_CHANNEL_MODE20, PHY_VHT_CTRL_POS_1_BELOW),
+            };
+            let rx_chains = if local_mimo { 2 } else { 1 };
+            self.send_phy_context_ex(
+                self.active_channel,
+                self.active_freq_mhz,
+                phy_width,
+                ctrl_pos,
+                rx_chains,
+                FW_CTXT_ACTION_MODIFY,
+            )?;
+        }
+
+        self.send_add_sta(bssid, true, aid, Some(link))?;
 
         let mac_cmd = self.build_mac_ctx(bssid, FW_CTXT_ACTION_MODIFY, true, aid, beacon_interval);
         self.send_cmd_sync(LEGACY_GROUP, CMD_MAC_CONTEXT, 0, as_bytes(&mac_cmd))?;
@@ -1573,22 +1686,110 @@ impl Ax200Hw {
         };
         let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_MCAST_FILTER, 0, as_bytes(&mcast));
 
-        // Enable firmware TLC rate scaling on the AP station (legacy OFDM/CCK rates).
-        let mut tlc = unsafe { core::mem::zeroed::<TlcConfigCmdV4>() };
-        tlc.sta_id = AP_STA_ID;
-        tlc.max_ch_width = TLC_MNG_CH_WIDTH_20MHZ;
-        tlc.mode = TLC_MNG_MODE_NON_HT;
-        tlc.chains = TLC_MNG_CHAIN_A_MSK;
-        tlc.non_ht_rates = if self.active_freq_mhz >= 5000 {
-            0x0FF0u16.to_le() // 6..54 Mbps OFDM (bits 4..11)
-        } else {
-            0x0FFFu16.to_le() // CCK + OFDM (bits 0..11)
-        };
-        tlc.max_mpdu_len = 2346u16.to_le();
-        let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_TLC_MNG_CONFIG, 0, as_bytes(&tlc));
-
+        self.send_tlc_config(link, local_mimo);
+        self.link_speed_mbps = link.max_phy_mbps(self.tx_ant.count_ones().clamp(1, 2) as u8);
         self.associated = true;
+        kprintln!(
+            "[wifi] AX200 link configured: mode={} width={}MHz qos={} mimo={} peak={}Mbps",
+            link.mode.as_str(),
+            link.width.mhz(),
+            link.qos,
+            local_mimo && link.peer_supports_mimo2(),
+            self.link_speed_mbps
+        );
         Ok(())
+    }
+
+    fn send_tlc_config(&mut self, link: AssocLinkConfig, local_mimo: bool) {
+        let max_ch_width = match link.width {
+            ChannelWidth::Mhz80 => TLC_MNG_CH_WIDTH_80MHZ,
+            ChannelWidth::Mhz40 => TLC_MNG_CH_WIDTH_40MHZ,
+            ChannelWidth::Mhz20 => TLC_MNG_CH_WIDTH_20MHZ,
+        };
+        let mode = match link.mode {
+            WifiMode::Vht => TLC_MNG_MODE_VHT,
+            WifiMode::Ht => TLC_MNG_MODE_HT,
+            WifiMode::Legacy => TLC_MNG_MODE_NON_HT,
+        };
+        let mut chains = 0u8;
+        if (self.tx_ant & 0x01) != 0 {
+            chains |= TLC_MNG_CHAIN_A_MSK;
+        }
+        if link.mode != WifiMode::Legacy && local_mimo && (self.tx_ant & 0x02) != 0 {
+            chains |= TLC_MNG_CHAIN_B_MSK;
+        }
+        if chains == 0 {
+            chains = TLC_MNG_CHAIN_A_MSK;
+        }
+        let mut sgi = 0u8;
+        if link.mode != WifiMode::Legacy {
+            if link.sgi_20 {
+                sgi |= 1 << TLC_MNG_CH_WIDTH_20MHZ;
+            }
+            if link.sgi_40 {
+                sgi |= 1 << TLC_MNG_CH_WIDTH_40MHZ;
+            }
+            if link.sgi_80 {
+                sgi |= 1 << TLC_MNG_CH_WIDTH_80MHZ;
+            }
+        }
+        let mut flags = 0u16;
+        if self.tx_ant.count_ones() >= 2 && link.rx_stbc {
+            flags |= TLC_MNG_CFG_FLAGS_STBC_MSK;
+        }
+        if link.mode != WifiMode::Legacy && link.rx_ldpc {
+            flags |= TLC_MNG_CFG_FLAGS_LDPC_MSK;
+        }
+        let is_20mhz = link.width == ChannelWidth::Mhz20;
+        let (nss1_rates, nss2_rates) = match link.mode {
+            WifiMode::Vht => (
+                vht_mcs_mask_for_nss(link.vht_rx_mcs_map, 1, is_20mhz),
+                if local_mimo {
+                    vht_mcs_mask_for_nss(link.vht_rx_mcs_map, 2, is_20mhz)
+                } else {
+                    0
+                },
+            ),
+            WifiMode::Ht => (
+                link.ht_rx_mcs[0] as u16,
+                if local_mimo { link.ht_rx_mcs[1] as u16 } else { 0 },
+            ),
+            WifiMode::Legacy => (0, 0),
+        };
+        let max_mpdu_len: u16 = match link.mode {
+            WifiMode::Vht => 3895,
+            WifiMode::Ht => 3839,
+            WifiMode::Legacy => 2346,
+        };
+        let tlc_ver = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_TLC_MNG_CONFIG);
+        if tlc_ver != FW_CMD_VER_UNKNOWN && tlc_ver < 4 {
+            let mut tlc = unsafe { core::mem::zeroed::<TlcConfigCmdV3>() };
+            tlc.sta_id = AP_STA_ID;
+            tlc.max_ch_width = max_ch_width;
+            tlc.mode = mode;
+            tlc.chains = chains;
+            tlc.amsdu = u8::from(link.mode != WifiMode::Legacy);
+            tlc.flags = flags.to_le();
+            tlc.non_ht_rates = link.non_ht_rates.to_le();
+            tlc.ht_rates[0][0] = nss1_rates.to_le();
+            tlc.ht_rates[1][0] = nss2_rates.to_le();
+            tlc.max_mpdu_len = max_mpdu_len.to_le();
+            tlc.sgi_ch_width_supp = sgi;
+            let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_TLC_MNG_CONFIG, 0, as_bytes(&tlc));
+        } else {
+            let mut tlc = unsafe { core::mem::zeroed::<TlcConfigCmdV4>() };
+            tlc.sta_id = AP_STA_ID;
+            tlc.max_ch_width = max_ch_width;
+            tlc.mode = mode;
+            tlc.chains = chains;
+            tlc.sgi_ch_width_supp = sgi;
+            tlc.flags = flags.to_le();
+            tlc.non_ht_rates = link.non_ht_rates.to_le();
+            tlc.ht_rates[0][0] = nss1_rates.to_le();
+            tlc.ht_rates[1][0] = nss2_rates.to_le();
+            tlc.max_mpdu_len = max_mpdu_len.to_le();
+            let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_TLC_MNG_CONFIG, 0, as_bytes(&tlc));
+        }
     }
 
     fn uses_sec_key_cmd(&self) -> bool {
@@ -1761,6 +1962,8 @@ impl Ax200Hw {
             }
             self.associated = false;
         }
+        self.link_config = AssocLinkConfig::default();
+        self.link_speed_mbps = 0;
 
         if self.sta_active {
             let flush = TxPathFlushCmd {
@@ -1835,9 +2038,18 @@ impl Ax200Hw {
             }
         }
 
-        let hdr_len = 24usize;
+        let fc = u16::from_le_bytes([frame[0], frame[1]]);
+        let hdr_len = if (fc & 0x000C) == FC_TYPE_DATA && (fc & FC_SUBTYPE_QOS_DATA) != 0 {
+            26usize
+        } else {
+            24usize
+        };
+        if frame.len() < hdr_len {
+            return false;
+        }
+        let pad = (4 - (hdr_len & 3)) & 3;
         let payload_len = frame.len() - hdr_len;
-        let prefix_len = size_of::<CmdHeader>() + size_of::<TxCmdGen2>() + hdr_len;
+        let prefix_len = size_of::<CmdHeader>() + size_of::<TxCmdGen2>() + hdr_len + pad;
         if prefix_len + payload_len > TX_SLOT_SIZE {
             return false;
         }
@@ -1847,7 +2059,10 @@ impl Ax200Hw {
             return false;
         };
         let slot_phys = self.txq[1].slot_phys(idx);
-        let offload_assist = tx_cmd_offld_mh_size((hdr_len / 2) as u16);
+        let mut offload_assist = tx_cmd_offld_mh_size((hdr_len / 2) as u16);
+        if pad != 0 {
+            offload_assist |= TX_CMD_OFFLD_PAD;
+        }
 
         {
             let buf = self.txq[1].slot_bytes_mut(idx);
@@ -1870,9 +2085,12 @@ impl Ax200Hw {
             };
             buf[0..4].copy_from_slice(as_bytes(&cmd_hdr));
             buf[4..24].copy_from_slice(as_bytes(&tx_cmd));
-            buf[24..48].copy_from_slice(&frame[..hdr_len]);
+            buf[24..24 + hdr_len].copy_from_slice(&frame[..hdr_len]);
+            if pad > 0 {
+                buf[24 + hdr_len..prefix_len].fill(0);
+            }
             if payload_len > 0 {
-                buf[48..48 + payload_len].copy_from_slice(&frame[hdr_len..]);
+                buf[prefix_len..prefix_len + payload_len].copy_from_slice(&frame[hdr_len..]);
             }
         }
 
@@ -1952,8 +2170,12 @@ impl Ax200Hw {
             return false;
         }
         let seq = self.next_tx_seq();
-        let Some(frame) = encap_eth_to_80211_data(self.active_bssid, eth_frame, seq, protected)
-        else {
+        let frame = if self.link_config.qos {
+            encap_eth_to_80211_qos_data(self.active_bssid, eth_frame, seq, 0, protected)
+        } else {
+            encap_eth_to_80211_data(self.active_bssid, eth_frame, seq, protected)
+        };
+        let Some(frame) = frame else {
             return false;
         };
         let flags = if protected { 0 } else { TX_FLAGS_ENCRYPT_DIS };
@@ -2159,10 +2381,28 @@ impl Ax200Hw {
             (LEGACY_GROUP | LONG_GROUP, CMD_REPLY_RX_MPDU) if is_unsolicited => {
                 self.handle_rx_mpdu(payload);
             }
+            (DATA_PATH_GROUP, DP_TLC_MNG_UPDATE_NOTIF) if is_unsolicited => {
+                self.handle_tlc_update_notif(payload);
+            }
             (LEGACY_GROUP | LONG_GROUP, CMD_REPLY_ERROR) => {
                 kprintln!("[wifi] AX200 firmware REPLY_ERROR (len={})", payload.len());
             }
             _ => {}
+        }
+    }
+
+    fn handle_tlc_update_notif(&mut self, payload: &[u8]) {
+        if payload.len() < size_of::<TlcUpdateNotif>() {
+            return;
+        }
+        let notif = unsafe { core::ptr::read_unaligned(payload.as_ptr() as *const TlcUpdateNotif) };
+        if notif.sta_id != AP_STA_ID || (u32::from_le(notif.flags) & TLC_NOTIF_FLAG_RATE) == 0 {
+            return;
+        }
+        let notif_ver = self.lookup_notif_ver(DATA_PATH_GROUP, DP_TLC_MNG_UPDATE_NOTIF);
+        let is_v2 = notif_ver != FW_CMD_VER_UNKNOWN && notif_ver >= 3;
+        if let Some(mbps) = decode_iwl_rate_mbps(u32::from_le(notif.rate), is_v2) {
+            self.link_speed_mbps = mbps;
         }
     }
 
@@ -2314,7 +2554,7 @@ impl Ax200Hw {
             let tid = if is_qos && qos_off < mpdu.len() {
                 mpdu[qos_off] & 0x0F
             } else {
-                0
+                NON_QOS_TID
             };
             let seq_num = u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4;
             let pn: u64 = (iv[0] as u64)
@@ -2338,6 +2578,15 @@ impl Ax200Hw {
                 }
                 Err(CcmpReplayError::Replay) => {
                     self.rx_replays = self.rx_replays.saturating_add(1);
+                    if let Some((last_pn, last_seq)) =
+                        self.ccmp_replay.last_accepted(is_mcast, kid, tid)
+                    {
+                        if (fc & FC_RETRY) != 0 && pn == last_pn && seq_num == last_seq {
+                            self.rx_duplicates = self.rx_duplicates.saturating_add(1);
+                        } else if pn < last_pn {
+                            self.rx_replays_ooo = self.rx_replays_ooo.saturating_add(1);
+                        }
+                    }
                     return;
                 }
             }
@@ -2457,8 +2706,9 @@ impl WifiHardware for Ax200Hw {
         bssid: [u8; 6],
         aid: u16,
         beacon_interval: u16,
+        link: AssocLinkConfig,
     ) -> Result<(), String> {
-        Ax200Hw::configure_associated(self, bssid, aid, beacon_interval)
+        Ax200Hw::configure_associated(self, bssid, aid, beacon_interval, link)
     }
 
     fn send_mgmt(&mut self, frame: &[u8]) -> Result<(), String> {

@@ -58,6 +58,11 @@ pub struct WifiInterfaceInfo {
     pub tx_errors: u64,
     pub rx_ccmp_errors: u64,
     pub rx_replays: u64,
+    pub rx_duplicates: u64,
+    pub rx_replays_ooo: u64,
+    pub link_mode: &'static str,
+    pub channel_width_mhz: u16,
+    pub link_speed_mbps: u32,
 }
 
 impl WifiInterfaceInfo {
@@ -92,6 +97,11 @@ impl WifiInterfaceInfo {
             tx_errors: 0,
             rx_ccmp_errors: 0,
             rx_replays: 0,
+            rx_duplicates: 0,
+            rx_replays_ooo: 0,
+            link_mode: "legacy",
+            channel_width_mhz: 20,
+            link_speed_mbps: 0,
         }
     }
 }
@@ -506,7 +516,12 @@ impl NetDevice for Ax200NetDevice {
             return (false, 0, false);
         };
         let open = svc.ctrl.is_data_port_open();
-        (open, if open { 54 } else { 0 }, true)
+        let speed = if open {
+            svc.ctrl.hw().link_speed_mbps().max(54)
+        } else {
+            0
+        };
+        (open, speed, true)
     }
 
     fn link_epoch(&self) -> u64 {
@@ -827,6 +842,10 @@ pub fn status_info() -> WifiInterfaceInfo {
     let snap = svc.ctrl.status();
     let (tx_packets, rx_packets) = svc.ctrl.hw().counters();
     let (tx_errors, rx_ccmp_errors, rx_replays) = svc.ctrl.hw().error_counters();
+    let (rx_duplicates, rx_replays_ooo) = svc.ctrl.hw().replay_diagnostics();
+    let link_mode = svc.ctrl.hw().link_mode().as_str();
+    let channel_width_mhz = svc.ctrl.hw().channel_width_mhz();
+    let link_speed_mbps = svc.ctrl.hw().link_speed_mbps();
     WifiInterfaceInfo {
         available: true,
         airgap_blocked: false,
@@ -847,6 +866,11 @@ pub fn status_info() -> WifiInterfaceInfo {
         tx_errors,
         rx_ccmp_errors,
         rx_replays,
+        rx_duplicates,
+        rx_replays_ooo,
+        link_mode,
+        channel_width_mhz,
+        link_speed_mbps,
     }
 }
 
@@ -969,7 +993,7 @@ pub fn status_json() -> String {
     prof_arr.push(']');
 
     format!(
-        "{{\"available\":{},\"airgap_blocked\":{},\"state\":\"{}\",\"data_port_open\":{},\"mac\":\"{}\",\"fw_version\":\"{}\",\"ssid\":{},\"bssid\":{},\"channel\":{},\"freq_mhz\":{},\"rssi_dbm\":{},\"security\":{},\"retry_attempts\":{},\"last_error\":{},\"tx_packets\":{},\"rx_packets\":{},\"tx_errors\":{},\"rx_ccmp_errors\":{},\"rx_replays\":{},\"scan_results\":{},\"saved_profiles\":{}}}",
+        "{{\"available\":{},\"airgap_blocked\":{},\"state\":\"{}\",\"data_port_open\":{},\"mac\":\"{}\",\"fw_version\":\"{}\",\"ssid\":{},\"bssid\":{},\"channel\":{},\"freq_mhz\":{},\"rssi_dbm\":{},\"security\":{},\"link_mode\":\"{}\",\"channel_width_mhz\":{},\"link_speed_mbps\":{},\"retry_attempts\":{},\"last_error\":{},\"tx_packets\":{},\"rx_packets\":{},\"tx_errors\":{},\"rx_ccmp_errors\":{},\"rx_replays\":{},\"rx_duplicates\":{},\"rx_replays_ooo\":{},\"scan_results\":{},\"saved_profiles\":{}}}",
         info.available,
         info.airgap_blocked,
         info.state,
@@ -982,6 +1006,9 @@ pub fn status_json() -> String {
         info.freq_mhz,
         info.rssi_dbm,
         sec_json,
+        info.link_mode,
+        info.channel_width_mhz,
+        info.link_speed_mbps,
         info.retry_attempts,
         err_json,
         info.tx_packets,
@@ -989,6 +1016,8 @@ pub fn status_json() -> String {
         info.tx_errors,
         info.rx_ccmp_errors,
         info.rx_replays,
+        info.rx_duplicates,
+        info.rx_replays_ooo,
         scan_arr,
         prof_arr,
     )

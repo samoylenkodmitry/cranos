@@ -34,6 +34,25 @@ DEFAULT_XKB_SPEC = (
 )
 
 
+def host_program(name: str, *, required: bool = True) -> Path | None:
+    """Return the host path of an executable from /usr/bin or /usr/sbin."""
+    for folder in ("/usr/bin", "/usr/sbin"):
+        path = Path(folder) / name
+        if path.is_file():
+            return path
+    return Path("/usr/bin") / name if required else None
+
+
+def host_lib_dir() -> Path:
+    """Return /usr/lib on Arch or the Debian/Ubuntu multiarch library folder."""
+    if (Path("/usr/lib") / "libGL.so.1").exists():
+        return Path("/usr/lib")
+    multiarch = Path("/usr/lib/x86_64-linux-gnu")
+    if (multiarch / "libGL.so.1").exists():
+        return multiarch
+    return Path("/usr/lib")
+
+
 def fnv1a64(data: bytes) -> int:
     h = 0xCBF29CE484222325
     for b in data:
@@ -237,7 +256,8 @@ class Image:
             self.write("cran-group-home-v1", "1\n")
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
-            self.binary("/usr/bin/" + program)
+            src = host_program(program)
+            self.binary(str(src), f"usr/bin/{program}" if src.parent != Path("/usr/bin") else None)
         for randr_lib in ("/usr/lib/libXrandr.so.2", "/usr/lib/x86_64-linux-gnu/libXrandr.so.2"):
             if Path(randr_lib).exists():
                 self.binary(randr_lib, "usr/lib/libXrandr.so.2")
@@ -259,8 +279,12 @@ class Image:
         self.write("etc/group", "root:x:0:\napp:x:1000:\n")
         self.write("etc/hosts", "127.0.0.1 localhost\n")
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
-        for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
-            self.put(font)
+        for font_dir in (Path("/usr/share/fonts/TTF"), Path("/usr/share/fonts/truetype/dejavu")):
+            fonts = sorted(font_dir.glob("DejaVu*.ttf"))
+            if fonts:
+                for font in fonts:
+                    self.put(font, f"usr/share/fonts/TTF/{font.name}")
+                break
         self.put(HERE / "fonts.conf", "etc/fonts/fonts.conf")
 
     def takes_files(self, program, types):
@@ -542,7 +566,8 @@ class Image:
             self.module(release, mod)
         self.put("/usr/share/alsa/alsa.conf")
         for sub in ("cards", "pcm", "ctl"):
-            self.directory("/usr/share/alsa/" + sub)
+            if Path("/usr/share/alsa/" + sub).is_dir():
+                self.directory("/usr/share/alsa/" + sub)
         self.write("etc/asound.conf", """pcm.cranvr_dmix {
     type dmix
     ipc_key 48000
@@ -606,11 +631,20 @@ ctl.!default {
         self.write("etc/cran-dxvk", "1\n")
 
     def software_graphics(self, mesa):
-        for lib in ("libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
-                    "libGLU.so.1", "dri/swrast_dri.so", "gbm/dri_gbm.so"):
-            self.binary("/usr/lib/" + lib)
-        gallium, = Path("/usr/lib").glob("libgallium-*.so")
-        self.binary(gallium)
+        lib_dir = host_lib_dir()
+        libs = ["libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
+                "libGLU.so.1", "dri/swrast_dri.so"]
+        if lib_dir == Path("/usr/lib") or (lib_dir / "gbm/dri_gbm.so").exists():
+            libs.append("gbm/dri_gbm.so")
+        for lib in libs:
+            self.binary(lib_dir / lib, "usr/lib/" + lib)
+        galliums = sorted(lib_dir.glob("libgallium-*.so"))
+        if lib_dir == Path("/usr/lib"):
+            gallium, = galliums
+            self.binary(gallium, "usr/lib/" + gallium.name)
+        else:
+            for gallium in galliums:
+                self.binary(gallium, "usr/lib/" + gallium.name)
         self.put("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
         self.binary("/usr/bin/glxinfo")
         if mesa:
@@ -659,11 +693,16 @@ ctl.!default {
         if prebuilt_ko is not None:
             self.put(prebuilt_ko, name + ".ko")
             return
-        if self.prebuilt_dir is not None and shutil.which("modinfo") is None:
-            # Running inside pkgbuilder with prebuilt modules; modules absent from
-            # prebuilt_dir (such as fuse/tun) are built directly into the guest kernel.
-            return
-        query = ["modinfo"]
+        modinfo = shutil.which("modinfo")
+        if modinfo is None:
+            found = host_program("modinfo", required=False)
+            if self.prebuilt_dir is not None and found is None:
+                # Running inside pkgbuilder with prebuilt modules; modules absent from
+                # prebuilt_dir (such as fuse/tun) are built directly into the guest kernel.
+                return
+            query = [str(found) if found is not None else "modinfo"]
+        else:
+            query = ["modinfo"]
         if self.modules_root:
             if not re.fullmatch(r"[0-9][a-zA-Z0-9._+-]*", release):
                 raise ValueError("invalid module release")
@@ -699,8 +738,11 @@ ctl.!default {
             if Path(tls_bundle).is_file():
                 self.put(tls_bundle)
         for nss_lib in ("libnss_files.so.2", "libnss_dns.so.2"):
-            if Path("/usr/lib/" + nss_lib).is_file():
-                self.binary("/usr/lib/" + nss_lib)
+            for lib_dir in (Path("/usr/lib"), Path("/usr/lib/x86_64-linux-gnu")):
+                cand = lib_dir / nss_lib
+                if cand.is_file():
+                    self.binary(cand, "usr/lib/" + nss_lib)
+                    break
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
         self.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
         if url:

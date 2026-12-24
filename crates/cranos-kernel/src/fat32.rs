@@ -21,7 +21,10 @@ use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_uni
 mod queue;
 #[path = "fat32/snapshot.rs"]
 mod snapshot;
-pub(crate) use queue::{finish, is_saving, number, poll, result, save, save_new, settled, take_failure, write_after_fault};
+pub(crate) use queue::{
+    finish, is_saving, number, poll, replace_verified_later, result, save, save_new, settled,
+    take_failure, wait_result, write_after_fault,
+};
 pub(crate) use snapshot::{Snapshot, read_complete_later};
 
 type Result<T> = core::result::Result<T, &'static str>;

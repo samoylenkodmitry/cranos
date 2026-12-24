@@ -7065,11 +7065,9 @@ fn kernel_main(
 
         // Only a completed input pass after startup may certify this boot.
         for surface in live_window::poll_pending_closes(cpu::now_nanos()) {
-            // The program can show a question now.
+            // The program can show a question now. The next pass opens the common window for it.
             if live_window::focus_surface(surface) {
-                let mut s = shared.borrow_mut();
-                s.desktop.open_or_focus(desktop::AppId::Guest);
-                s.notify();
+                shared.borrow_mut().notify();
             }
         }
         session_end::poll_quits();

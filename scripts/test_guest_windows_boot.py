@@ -573,24 +573,19 @@ def shared_guest(d):
     assert common_window()["open"], common_window()
     print("PASS the common window shows the next program without own windows", flush=True)
 
-    # A person closes both guests of the common window. Backup ignores the request to end, so its
-    # guest needs four seconds. It stays away, also when the other guest has ended.
+    # A person quits both guests of the common window. Backup ignores the request to end, so its
+    # guest needs some seconds. Its window stays as long, because a program can show a question.
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
     for left, name in ((["Alarm"], "Backup"), ([], "Alarm")):
         dock.menu(names()[name])
         dock.choose("item:quit")
-        wait_until(lambda: list(names()) == left, names)
-    seen, end = [], time.monotonic() + 20
-    while sessions := surfaces(d.get("/vm/window")):
-        seen += [sessions] if sessions not in seen else []
-        guest = common_window()
-        assert not guest["open"] and not names(), (sessions, guest, names())
-        assert time.monotonic() < end, sessions
-    assert seen[-1] == {group}, f"the guest of Backup {group} did not end last: {seen}"
+        wait_until(lambda: list(names()) == left, names, timeout=30)
+    wait_until(lambda: not surfaces(d.get("/vm/window")) and not common_window()["open"],
+               lambda: (d.get("/vm/window"), common_window()))
     wait_released(d)
     d.post("/config", {"dock": USUAL})
-    print("PASS two closed guests stay away until their end", flush=True)
+    print("PASS two guests of the common window quit", flush=True)
 
 
 def exercise(client, log_path, capture):

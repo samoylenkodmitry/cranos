@@ -16,8 +16,8 @@ static int ask_session_to_end(void) {
 }
 
 // Tells the session script if a window is there. The display process calls this after its first frame.
-// The session ends when also no program runs.
-static void tell_windows(int windows) {
+// The session ends when also no program runs. A test without the loop of the display does not call it.
+static inline void tell_windows(int windows) {
     static int told_none;
     if (told_none == !windows)
         return;

@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 use cranos_runtime::{
     audio::{
         FRAME_BYTES, PACKET_BYTES,
+        gaps::{Causes, Gap, KEPT},
         mixer::{ActiveSource, Source},
         player::{Action, Frame, Player},
     },
@@ -47,8 +48,11 @@ pub unsafe fn packet(id: Binding, host: u64, len: usize) -> Option<u64> {
         *byte = unsafe { (host as *const u8).add(i).read_volatile() };
     }
     let mut player = PLAYER.lock();
-    let written = player.mixer.write_or_drop(Source::Guest(id), &buf[..len])?;
-    service(&mut player, false);
+    // The step has the time of the packet. A packet that finds a gap is therefore late.
+    let now = crate::cpu::now_nanos();
+    let owner = Source::Guest(id);
+    let written = player.mixer.write_or_drop(now, owner, &buf[..len])?;
+    service(&mut player, now, false);
     Some(written as u64)
 }
 
@@ -57,11 +61,12 @@ pub(super) fn submit(id: u64, pcm: &[u8]) -> Result<(), OutputError> {
         return Err(OutputError::Busy);
     }
     let mut player = PLAYER.lock();
+    let now = crate::cpu::now_nanos();
     let owner = Source::Process(id);
-    let written = if let Some(n) = player.mixer.write(owner, pcm) {
+    let written = if let Some(n) = player.mixer.write(now, owner, pcm) {
         Some(n)
     } else if player.open(owner) {
-        player.mixer.write(owner, pcm)
+        player.mixer.write(now, owner, pcm)
     } else {
         return Err(OutputError::Busy);
     };
@@ -79,7 +84,9 @@ pub(super) fn release(id: u64) {
 pub struct Status {
     pub sources: Vec<ActiveSource>,
     pub underruns: u64,
+    pub causes: Causes,
     pub dropped_frames: u64,
+    pub start_ahead: Option<i64>,
     pub peak: u16,
 }
 
@@ -88,16 +95,25 @@ pub fn status() -> Status {
     Status {
         sources: player.mixer.active_sources(),
         underruns: player.mixer.underruns,
+        causes: player.mixer.causes,
         dropped_frames: player.mixer.dropped_frames,
+        start_ahead: player.start_ahead,
         peak: player.peak,
     }
+}
+
+/// The last gaps. The oldest one comes first.
+pub fn gaps() -> Vec<Gap> {
+    let mut gaps = Vec::with_capacity(KEPT);
+    gaps.extend(PLAYER.lock().mixer.gaps.iter());
+    gaps
 }
 
 pub(super) fn poll() {
     let Some(mut player) = PLAYER.try_lock() else {
         return;
     };
-    service(&mut player, true);
+    service(&mut player, crate::cpu::now_nanos(), true);
     let mut packet = [0u8; PACKET_BYTES];
     let now = crate::cpu::now_nanos();
     loop {
@@ -110,12 +126,11 @@ pub(super) fn poll() {
 }
 
 /// Move the playback clock. Only the desktop core changes the state of the device.
-fn service(player: &mut Player, desktop: bool) {
+fn service(player: &mut Player, now: u64, desktop: bool) {
     let Some(mut device) = DEVICE.try_lock() else {
         return;
     };
     let route = crate::audio::route();
-    let now = crate::cpu::now_nanos();
     let Some(c) = device.as_mut().filter(|c| c.dma_verified) else {
         if desktop {
             player.step(now, route, None, &mut []);

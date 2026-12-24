@@ -35,6 +35,10 @@ struct PooledVmEntry {
 unsafe impl Send for PooledVmEntry {}
 unsafe impl Sync for PooledVmEntry {}
 
+/// An idle worker looks at the vCPUs again after this time, also without an alarm. Each event for an
+/// idle worker comes with an interrupt, so this is only a limit for a mistake.
+const MAX_SLEEP_MS: u32 = 100;
+
 struct PoolInner {
     sched: PoolScheduler,
     nasid_synced: bool,
@@ -133,13 +137,14 @@ pub(crate) fn vcpu_pool_stats_json() -> String {
             .map_or_else(Default::default, |inner| inner.sched.stats())
     };
     format!(
-        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{}}}",
+        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{},\"sleeps\":{}}}",
         stats.active_workers,
         stats.pooled_vms,
         stats.runnable_vcpus,
         stats.preemptions,
         stats.wakeups,
         stats.migrations,
+        stats.sleeps,
     )
 }
 
@@ -657,9 +662,10 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     }
                     PickDecision::Sleep { .. } | PickDecision::ExitWorker => None,
                 };
-                let extra = matches!(dec, PickDecision::Run { .. })
-                    .then(|| inner.sched.sleeping_worker_for_runq())
-                    .flatten();
+                let extra = match dec {
+                    PickDecision::Sleep { .. } => None,
+                    _ => inner.sched.worker_to_wake(),
+                };
                 ((dec, ptrs), extra)
             });
             if let Some(other_apic) = extra_wake {
@@ -668,35 +674,18 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
 
             match pick {
                 (PickDecision::ExitWorker, _) => break,
-                (
-                    PickDecision::Sleep {
-                        earliest_deadline,
-                        need_1ms_poll,
-                    },
-                    _,
-                ) => {
-                    let sleep_ticks = if ap.host_ticks_per_ms > 0 {
-                        let max_ms = if need_1ms_poll { 1 } else { 4 };
-                        if let Some(deadline) = earliest_deadline {
-                            let rem = deadline.saturating_sub(now);
-                            cranos_runtime::vlapic::oneshot_host_lapic_ticks(
-                                rem,
-                                tsc_hz,
-                                ap.host_ticks_per_ms,
-                                max_ms,
-                            )
-                            .unwrap_or_else(|| ap.host_ticks_per_ms.saturating_mul(max_ms).max(1))
-                        } else {
-                            ap.host_ticks_per_ms.saturating_mul(max_ms).max(1)
-                        }
-                    } else {
-                        0
-                    };
-                    if sleep_ticks > 0 {
-                        crate::smp::arm_ap_oneshot_timer_ticks(sleep_ticks);
+                (PickDecision::Sleep { alarm }, _) => {
+                    let rem = alarm.map_or(u64::MAX, |alarm| alarm.saturating_sub(now));
+                    if let Some(ticks) = cranos_runtime::vlapic::oneshot_host_lapic_ticks(
+                        rem,
+                        tsc_hz,
+                        ap.host_ticks_per_ms,
+                        MAX_SLEEP_MS,
+                    ) {
+                        crate::smp::arm_ap_oneshot_timer_ticks(ticks);
                         ap.host_timer = ApHostTimer::Oneshot {
-                            deadline_tsc: earliest_deadline,
-                            horizon_ms: if need_1ms_poll { 1 } else { 4 },
+                            deadline_tsc: alarm,
+                            horizon_ms: MAX_SLEEP_MS,
                             expired_possible: true,
                         };
                     }
@@ -719,13 +708,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     let slice_res = run_vcpu_slice(vc, shared, &mut ap, Some(ap_idx));
                     let outcome = match slice_res {
                         VcpuSliceResult::Preempted => YieldOutcome::Preempted,
-                        VcpuSliceResult::Halted {
-                            deadline_tsc,
-                            poll_1ms,
-                        } => YieldOutcome::Halted {
-                            deadline_tsc,
-                            poll_1ms,
-                        },
+                        VcpuSliceResult::Halted { deadline_tsc } => YieldOutcome::Halted { deadline_tsc },
                         VcpuSliceResult::Exited => YieldOutcome::Exited,
                     };
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {

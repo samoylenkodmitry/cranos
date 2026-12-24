@@ -1112,6 +1112,9 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppInstallStatus {
+        conn_idx: usize,
+    },
     AppInstallCancel {
         conn_idx: usize,
         payload: String,
@@ -3174,12 +3177,12 @@ impl NetStack {
                 query,
             });
         } else if method == "GET" && path_base == "/apps/install/status" {
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/rescan" {
             crate::app_installer::rescan_builder();
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/cancel" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
@@ -6008,8 +6011,9 @@ impl HttpClient {
         http_conn_token(conn_idx).map(|token| Self { conn_idx, token })
     }
 
-    pub fn answer(self, body: &str) {
-        finish_http_response_for(self.conn_idx, self.token, "200 OK", "application/json", body.as_bytes());
+    /// `status` is a line like `200 OK`. The body is JSON.
+    pub fn answer(self, status: &str, body: &str) {
+        finish_http_response_for(self.conn_idx, self.token, status, "application/json", body.as_bytes());
     }
 }
 

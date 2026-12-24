@@ -254,7 +254,7 @@ pub fn renew_old_template() {
     let Some(image) = crate::vm_snapshot_host::take_old_template() else {
         return;
     };
-    match make_template(&image, None) {
+    match make_template(&image, false) {
         Ok(id) => {
             crate::kprintln!("[base-pool] new template for {image}: the guest tools are other ones");
             *TEMPLATE_WORK.lock() = Some((id, image));
@@ -3323,15 +3323,11 @@ fn start_entry(
 
 /// Pre-warms an immutable, app-agnostic empty Linux base container snapshot (`base:{image}`)
 /// in the background so closing & relaunching ANY app in `image` starts in <150 ms with a fresh GPU.
-/// It waits for the disk, because the answer tells if the image has its template.
+/// A job reads the image. It keeps a template that still fits. A fault gives a message later.
 pub fn warm_base_container(image: &str) -> Result<String, String> {
-    let snapshot_image = image_identity(image)?;
-    let (mem_mib, vcpus) = template_size();
-    if crate::vm_snapshot_host::base_in_ram(image, snapshot_image, mem_mib, vcpus) {
-        return Ok(format!("base:{image} already warm"));
-    }
-    make_template(image, Some(snapshot_image))?;
-    Ok(format!("warming base:{image} in background"))
+    let known = crate::vm_snapshot_host::has_base_snapshot(image);
+    make_template(image, true)?;
+    Ok(if known { format!("base:{image} already warm") } else { format!("warming base:{image} in background") })
 }
 
 fn image_identity(image: &str) -> Result<cranos_runtime::vm_snapshot::SnapshotImage, String> {
@@ -3349,12 +3345,9 @@ fn template_size() -> (usize, u8) {
     (sized.virtual_ram_mib, sized.vcpus)
 }
 
-/// Makes the template of an image unless it is there. Returns the number of the job. The job reads the
-/// identity of the image when the caller does not know it.
-pub fn make_template(
-    image: &str,
-    identity: Option<cranos_runtime::vm_snapshot::SnapshotImage>,
-) -> Result<u64, String> {
+/// Makes the template of an image unless it is there. Returns the number of the job. `asked`: the person
+/// asked for it and gets a message about a fault.
+pub fn make_template(image: &str, asked: bool) -> Result<u64, String> {
     let (mem_mib, vcpus) = template_size();
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
@@ -3362,16 +3355,15 @@ pub fn make_template(
     let image_s = String::from(image);
     slot.start(|| {
         (id, async move {
-            let identity = match identity {
-                Some(identity) => Ok(identity),
-                None => crate::read_later::read_later(|| image_identity(&image_s)).await,
-            };
-            let snapshot_image = match identity {
-                Ok(identity) => identity,
-                Err(err) => {
-                    crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
-                    return;
+            let skipped = |err: String| {
+                crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
+                if asked {
+                    crate::cranpose_services_host::show_toast(format!("Warm pool failed: {err}"));
                 }
+            };
+            let snapshot_image = match crate::read_later::read_later(|| image_identity(&image_s)).await {
+                Ok(identity) => identity,
+                Err(err) => return skipped(err),
             };
             if crate::vm_snapshot_host::base_in_ram(&image_s, snapshot_image, mem_mib, vcpus) {
                 return;
@@ -3383,7 +3375,7 @@ pub fn make_template(
                 return;
             }
             if let Err(err) = crate::svm::capture_base_container_template(&image_s).await {
-                crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
+                skipped(err);
             }
         })
     })

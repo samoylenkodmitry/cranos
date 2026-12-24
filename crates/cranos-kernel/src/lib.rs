@@ -1360,7 +1360,7 @@ impl BootAutostart {
                     }) {
                         let image = primary.image();
                         if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::make_template(image, None) {
+                            match tools::make_template(image, false) {
                                 Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
                                 Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
                             }
@@ -3876,64 +3876,14 @@ fn kernel_main(
                     net_tasks.spawn_http_app_search(conn_idx, query);
                 }
                 net::PendingHttpAction::AppInstall { conn_idx, payload } => {
-                    let res: Result<String, String> = (|| {
-                        let val: serde_json::Value = serde_json::from_str(&payload)
-                            .map_err(|_| String::from("invalid JSON"))?;
-                        let package = val
-                            .get("package")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| String::from("missing package name"))?;
-                        let source = val
-                            .get("source")
-                            .and_then(|v| v.as_str())
-                            .and_then(app_installer::PackageSource::parse)
-                            .unwrap_or(app_installer::PackageSource::Official);
-                        let opts = app_installer::InstallOptions {
-                            package: String::from(package),
-                            source,
-                            target_container: val
-                                .get("target_container")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(String::from),
-                            web: val.get("web").and_then(|v| v.as_bool()).unwrap_or(true),
-                            gpu: val.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true),
-                            audio: val.get("audio").and_then(|v| v.as_bool()).unwrap_or(true),
-                            persistent_home: val
-                                .get("persistent_home")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true),
-                            auto_clipboard: val
-                                .get("auto_clipboard")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
-                        };
-                        let msg = app_installer::start_install(opts)?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"message\":\"{}\"}}\n",
-                            tools::json_escape(&msg)
-                        ))
-                    })();
-                    shared.borrow_mut().notify();
-                    match res {
-                        Ok(b) => net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            b.as_bytes(),
-                        ),
-                        Err(e) => {
-                            let b = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&e)
-                            );
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                b.as_bytes(),
-                            );
-                        }
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        app_installer::http_install(client, &payload);
+                        shared.borrow_mut().notify();
+                    }
+                }
+                net::PendingHttpAction::AppInstallStatus { conn_idx } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        app_installer::answer_status(client);
                     }
                 }
                 net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {

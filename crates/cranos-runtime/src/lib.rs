@@ -74,6 +74,7 @@ pub mod interactive;
 pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_guest;
+pub mod kept_memory;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;

@@ -77,6 +77,8 @@ pub struct Entry {
     pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
     pub vcpus: usize,
+    /// The switch "Keep memory after a close". See [`crate::kept_memory`].
+    pub keep_memory: bool,
     pub wine_launch: Option<WineLaunchSpec>,
 }
 
@@ -108,6 +110,7 @@ impl Entry {
         vcpus: usize,
     ) -> Result<Self, &'static str> {
         let entry = Self {
+            keep_memory: crate::kept_memory::by_default(&image, &program),
             image,
             program,
             label: label.trim().into(),
@@ -146,6 +149,16 @@ impl Entry {
     pub fn with_clipboard_policy(mut self, policy: ClipboardPolicy) -> Self {
         self.clipboard_policy = policy;
         self
+    }
+
+    /// Sets the switch "Keep memory after a close".
+    pub fn with_keep_memory(mut self, keeps: bool) -> Self {
+        self.keep_memory = keeps;
+        self
+    }
+
+    fn keeps_memory_by_default(&self) -> bool {
+        crate::kept_memory::by_default(&self.image, &self.program)
     }
 
     /// Applies and validates per-container mount, on-demand grant, and sharing policy.
@@ -382,6 +395,11 @@ pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) 
 /// homes skips the line. It refuses a file with one home in two rows.
 const GROUP_HOME_LINE: &str = "#group-home";
 
+/// The row after such a line has the other switch "Keep memory after a close" than
+/// [`crate::kept_memory::by_default`]. An option in the row itself would make an older CranOS refuse the
+/// whole file.
+const KEEP_MEMORY_LINES: [(&str, bool); 2] = [("#keep-memory=on", true), ("#keep-memory=off", false)];
+
 /// Returns the saved home of the share group of `entry`.
 fn group_home<'a>(rows: &'a [Entry], entry: &Entry) -> Option<&'a String> {
     entry.share_group.as_ref()?;
@@ -589,6 +607,11 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
     let mut out = String::new();
     for (i, entry) in entries.iter().enumerate() {
         validate_entry(entry)?;
+        if entry.keep_memory != entry.keeps_memory_by_default() {
+            let line = KEEP_MEMORY_LINES.iter().find(|(_, keeps)| *keeps == entry.keep_memory);
+            out.push_str(line.map_or("", |(line, _)| line));
+            out.push('\n');
+        }
         if entry.home_dir.is_some() && group_home(&entries[..i], entry) == entry.home_dir.as_ref() {
             let mut row = entry.clone();
             row.home_dir = None;
@@ -749,6 +772,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut uses_group_home = false;
+    let mut keep_memory = None;
     for line in core::str::from_utf8(data)
         .map_err(|_| "invalid Linux catalog encoding")?
         .lines()
@@ -756,6 +780,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let line = line.trim();
         if line == GROUP_HOME_LINE {
             uses_group_home = true;
+        }
+        if let Some((_, keeps)) = KEEP_MEMORY_LINES.iter().find(|(name, _)| *name == line) {
+            keep_memory = Some(*keeps);
         }
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -974,6 +1001,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             vr_grant,
             memory_mib: memory.unwrap_or(0),
             vcpus: vcpus.unwrap_or(0),
+            keep_memory: keep_memory
+                .take()
+                .unwrap_or_else(|| crate::kept_memory::by_default(image, program)),
             wine_launch: None,
         };
         if core::mem::take(&mut uses_group_home) {
@@ -1589,6 +1619,44 @@ mod tests {
         let own = parse(b"a one+share=work+home=dir:/vol0/homes/a A\na two+share=work+home=dir:/vol0/homes/b B\n").unwrap();
         assert_eq!(own[1].home_dir.as_deref(), Some("/vol0/homes/b"));
         assert_eq!(parse(format_catalog(&own).unwrap().as_bytes()).unwrap(), own);
+    }
+
+    #[test]
+    fn the_switch_for_the_memory_is_a_line_that_an_older_version_skips() {
+        let rows = "pkg_keepassxc keepassxc KeePassXC\n#keep-memory=on\npkg_bitwarden bitwarden Bitwarden\n\
+                    #keep-memory=off\npkg_mail mail+share=work+home=dir:/vol0/homes/a Mail\n#keep-memory=off\n\
+                    #group-home\npkg_mail news+share=work News\npkg_gimp gimp GIMP\n";
+        let entries = parse(rows.as_bytes()).unwrap();
+        let keeps = |entries: &[Entry]| entries.iter().map(|e| e.keep_memory).collect::<Vec<_>>();
+        // A row from an older version names no switch. A password manager then keeps nothing.
+        assert_eq!(keeps(&entries), [false, true, false, false, true]);
+        assert_eq!(entries[3].home_dir, entries[2].home_dir);
+        assert_eq!(format_catalog(&entries).unwrap(), rows);
+
+        // An older version reads each row without an option that it does not know.
+        let old: String = rows.lines().filter(|l| !l.starts_with("#keep")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(keeps(&parse(old.as_bytes()).unwrap()), [false, false, true, true, true]);
+        assert!(!format_entry(&entries[1]).contains("memory"));
+
+        // The person changes one row. The line belongs to the next row only.
+        let mut entries = entries;
+        entries[0].keep_memory = true;
+        entries[2].keep_memory = true;
+        let changed = format_catalog(&entries).unwrap();
+        assert!(changed.starts_with("#keep-memory=on\npkg_keepassxc keepassxc KeePassXC\n#keep-memory=on\npkg_bit"));
+        assert_eq!(parse(changed.as_bytes()).unwrap(), entries);
+
+        // An install gets the switch of its name. A second install changes nothing.
+        let new = |image: &str, program: &str| {
+            let (image, program) = (String::from(image), String::from(program));
+            let label = program.clone();
+            Entry::new(image, program, label, false, false, false, None, None, false, false, None, None, None, 0, 0)
+                .unwrap()
+        };
+        assert!(!new("pkg_enpass-bin", "enpass").keep_memory);
+        assert!(new("pkg_krita", "krita").keep_memory);
+        register_install(&mut entries, new("pkg_keepassxc", "keepassxc"));
+        assert_eq!(keeps(&entries), [true, true, true, false, true]);
     }
 
     #[test]

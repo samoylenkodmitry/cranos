@@ -1096,6 +1096,14 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         rows.switch("container:shared", "Share the session with other apps", "", dr.share_group.is_some(), toggle(|d| {
             d.share_group = if d.share_group.is_some() { None } else { Some("desktop".into()) };
         }));
+        let why = if dr.share_group.is_some() || !dr.mounts.is_empty() {
+            "A container with a shared session or a folder never keeps its memory."
+        } else {
+            "Off: the program closes completely. Its memory, with open passwords, is never saved."
+        };
+        rows.switch("container:keep-memory", "Keep memory after a close", why, dr.keeps_memory(), toggle(|d| {
+            d.keep_memory = Some(!d.keeps_memory());
+        }));
         if dr.render == Some(Backend::Venus) {
             rows.switch("container:nvenc", "Video encoder", "NVENC of the graphics card", dr.nvenc, toggle(|d| {
                 d.nvenc = !d.nvenc;

@@ -124,6 +124,11 @@ pub fn catalog() -> Arc<[linux_app::Entry]> {
         .unwrap_or_else(|| Arc::from(Vec::new()))
 }
 
+/// Like [`catalog`]. `None`: CranOS found no file or cannot read it.
+pub fn saved_catalog() -> Option<Arc<[linux_app::Entry]>> {
+    CATALOG.lock().clone()
+}
+
 /// Saves a validated Linux container catalog to `/esp/EFI/cranos/LINUX.CFG` in the background
 /// and updates the live in-memory catalog immediately without requiring a reboot.
 pub fn save_catalog_edit(

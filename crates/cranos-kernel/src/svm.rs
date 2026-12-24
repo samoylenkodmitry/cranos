@@ -5576,7 +5576,11 @@ pub async fn run_installed_with_handoff(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
+        // A program that keeps no memory has no old one to miss.
+        home_number = Some(match target.keep_memory {
+            true => crate::home_mark::start(&app_key, &folder, &target.label).await,
+            false => 0,
+        });
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5714,7 +5718,8 @@ pub async fn run_installed_with_handoff(
     // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
     // instead of reusing or capturing `app:{app_key}`, because `app_key` does not capture per-run
     // mount policies and a restored `app:` snapshot would keep stale mounts/vfs_ro flags.
-    let allow_app_snap = !is_zygote && target.mounts.is_empty();
+    // The memory of a program with the switch off never becomes a copy.
+    let allow_app_snap = !is_zygote && target.mounts.is_empty() && target.keep_memory;
     let base_mounts_str: String = target
         .mounts
         .iter()

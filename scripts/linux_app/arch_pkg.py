@@ -517,6 +517,8 @@ def _append_home_to_row(row: str, home: str) -> str:
 
 # CranOS gives the row after this line the saved home of its share group.
 GROUP_HOME_LINE = "#group-home\n"
+# The person changed the switch "Keep memory after a close" of the application in the row after such a line.
+KEEP_MEMORY_LINES = ("#keep-memory=on\n", "#keep-memory=off\n")
 
 
 def merge_catalog(
@@ -534,14 +536,19 @@ def merge_catalog(
 
     parsed_existing: list[tuple[str, tuple[str, str, str | None, bool, str | None, str, str | None]]] = []
     mark = ""
+    switch = ""
+    switches: list[str] = []
     for raw in existing_text.splitlines():
         line = raw.strip()
         if line == GROUP_HOME_LINE.strip():
             mark = GROUP_HOME_LINE
+        if line + "\n" in KEEP_MEMORY_LINES:
+            switch = line + "\n"
         if not line or line.startswith("#"):
             continue
-        parsed_existing.append((mark + line, _entry_identity(line)))
-        mark = ""
+        parsed_existing.append((switch + mark + line, _entry_identity(line)))
+        switches.append(switch)
+        mark = switch = ""
 
     effective_row = " ".join(_split_catalog_row(new_row))
     effective_home = n_home
@@ -563,7 +570,7 @@ def merge_catalog(
     rows: list[str] = []
     for idx, (line, ident) in enumerate(parsed_existing):
         if idx == replaced_index:
-            rows.append(effective_row)
+            rows.append(switches[idx] + effective_row)
             continue
         e_img, e_prog, _e_ren, _e_vrbus, _e_ovr, e_lbl, e_home = ident
         if e_img == n_img:

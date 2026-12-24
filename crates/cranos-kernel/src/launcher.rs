@@ -8,13 +8,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_runtime::system_config::{BootApp, container_key};
-use cranos_runtime::text_edit::{EditKey, TextEdit};
+use cranos_runtime::text_edit::{EditKey, History, TextEdit};
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::launcher::{
     Board, LaunchItem, Launcher, LauncherPanel, MenuSink, Step, WIDTH, search,
 };
 use cranos_shell::menu::{Command, MenuItem};
+use cranos_shell::text_mouse::OnEdit;
 use cranpose::prelude::*;
 
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, SYSTEM_APPS, TOOL_APPS, TOP_BAR_H};
@@ -31,6 +32,7 @@ const SYSTEM: &str = "CranOS";
 pub struct LauncherState {
     pub query: String,
     pub edit: TextEdit,
+    pub history: History,
     /// Place in the visible items.
     pub selected: Option<usize>,
     /// Tag of the item with an open menu and the place of the pointer on the screen.
@@ -248,7 +250,7 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
         match key {
             _ if let Some(key) = edit_key => {
                 let mut query = next.query.clone();
-                crate::fields::press(&mut query, &mut next.edit, key, shift, ctrl, crate::fields::LINE);
+                crate::fields::press((&mut query, &mut next.edit, &mut next.history), key, shift, ctrl, crate::fields::LINE);
                 if query != next.query {
                     next.set_query(query);
                 }
@@ -330,6 +332,14 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
             }
         })
     };
+    let owner = Rc::clone(&shared);
+    let on_edit = OnEdit::new(move |edit| {
+        let mut s = owner.borrow_mut();
+        if let (Some(state), Some(edit)) = (&mut s.desktop.launcher, edit) {
+            state.edit = edit;
+            s.notify();
+        }
+    });
     let panel = Launcher {
         query: state.query,
         edit: state.edit,
@@ -339,6 +349,7 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         keys: crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::OpenLauncher),
         height,
         on_menu: sink,
+        on_edit,
     };
     drop(s);
     Popover("__launcher", place, move || LauncherPanel(panel.clone()));

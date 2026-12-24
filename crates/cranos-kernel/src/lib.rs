@@ -6263,7 +6263,7 @@ fn kernel_main(
                 UiAction::EditorNew => {
                     let mut s = shared.borrow_mut();
                     let is_asm = s.editor.is_asm;
-                    s.editor.load_source(
+                    s.open_in_editor(
                         if is_asm { "untitled.asm" } else { "untitled.cs" },
                         if is_asm { "mov rax, 42\nret" } else { "return 42;" },
                         is_asm,
@@ -6279,7 +6279,7 @@ fn kernel_main(
                         let is_asm = path.ends_with(".asm") || path.ends_with(".s");
                         {
                             let mut s = shared.borrow_mut();
-                            s.editor.load_source(&path, &src, is_asm);
+                            s.open_in_editor(&path, &src, is_asm);
                             s.editor.dirty = false;
                             s.editor.ram_files = cranscript::ram_list();
                             s.desktop.open_or_focus(desktop::AppId::Editor);
@@ -6425,7 +6425,7 @@ fn kernel_main(
                 UiAction::OpenSnippetInEditor { name, code, is_asm } => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.editor.load_source(&name, &code, is_asm);
+                        s.open_in_editor(&name, &code, is_asm);
                         s.editor.ram_files = cranscript::ram_list();
                         s.desktop.open_or_focus(desktop::AppId::Editor);
                         s.desktop.show_toast(
@@ -6439,7 +6439,7 @@ fn kernel_main(
                 UiAction::RunCodeSnippet { code, is_asm } => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.editor.load_source(
+                        s.open_in_editor(
                             if is_asm { "snippet.asm" } else { "snippet.cs" },
                             &code,
                             is_asm,

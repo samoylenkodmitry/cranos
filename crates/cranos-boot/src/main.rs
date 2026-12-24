@@ -834,7 +834,8 @@ fn classify_efi_mem(ty: u32) -> MemoryKind {
         EFI_BOOT_SERVICES_CODE | EFI_BOOT_SERVICES_DATA => MemoryKind::BootReclaimable,
         EFI_ACPI_RECLAIM_MEMORY => MemoryKind::AcpiReclaimable,
         EFI_MEMORY_MAPPED_IO => MemoryKind::Mmio,
-        EFI_LOADER_CODE | EFI_LOADER_DATA => MemoryKind::Reserved,
+        // The kernel, the page tables and the other pages that the loader took for CranOS.
+        EFI_LOADER_CODE | EFI_LOADER_DATA => MemoryKind::Kernel,
         _ => MemoryKind::Reserved,
     }
 }

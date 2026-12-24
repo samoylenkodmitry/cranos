@@ -1,4 +1,10 @@
 # tzdata 2026f, written by scripts/make_time_zones.py
+until 1772956800 CST6CDT,M3.2.0,M11.1.0 America/Winnipeg
+until 1772960400 MST7MDT,M3.2.0,M11.1.0 America/Edmonton
+until 1772960400 MST7MDT,M3.2.0,M11.1.0 America/Inuvik
+until 1772964000 PST8PDT,M3.2.0,M11.1.0 America/Vancouver
+until 1789866000 <+01>-1 Africa/Casablanca
+until 1789866000 <+01>-1 Africa/El_Aaiun
 until 1805000400 CDT4 America/Havana
 link Africa/Abidjan Iceland Africa/Timbuktu
 link Africa/Cairo Egypt

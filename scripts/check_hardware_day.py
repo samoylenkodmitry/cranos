@@ -565,14 +565,16 @@ def first_starts(m, args):
 
 
 def text_stays(m, args):
-    """Type into a program and close its container. The program must be kept, or it must ask."""
+    """Type into a program and close its container. The program must be kept, or it must ask.
+
+    The last program has the graphics card in its container and draws without it, so it must be kept."""
     steps = m.steps
-    for name in (args.aur, args.gtk4):
+    for name in (args.aur, args.gtk4, args.plain):
         with steps(f"text that nobody saved in {name} stays after Close Container"):
             made = next((item for item in m.state["created"] if item["image"] == f"pkg_{name}"), None)
             if not made:
                 if any(e["image"] == f"pkg_{name}" for e in m.catalog()):
-                    raise NotRun(f"the owner has the container pkg_{name}. Name another package with --gtk4")
+                    raise NotRun(f"the owner has the container pkg_{name}. Name another package with --gtk4 or --plain")
                 entry = m.install(name)
                 made = {"image": entry["image"], "homes": [entry["home_dir"]], "label": entry["label"],
                         "programs": [entry["program"]]}
@@ -589,7 +591,10 @@ def text_stays(m, args):
             m.text(WORDS)
             time.sleep(2)
             steps.picture("before the close")
-            m.close_container(surface)
+            before = sorted(w["title"] for w in m.windows().values())
+            log = m.close_container(surface)
+            if name == args.plain:
+                assert "[snap-abort]" not in log and surface not in m.sessions(), "the program uses no graphics card"
             if surface in m.sessions():
                 steps.picture("the program asks")
                 assert not browser or any(WORDS in w["title"] for w in m.windows().values()), "the text is gone"
@@ -601,6 +606,7 @@ def text_stays(m, args):
             steps.picture("after the new start")
             titles = [w["title"] for w in m.windows().values()]
             assert not browser or any(WORDS in title for title in titles), f"the text is gone: {titles}"
+            assert name != args.plain or sorted(titles) == before, f"another state: {before}, then {titles}"
             m.finish(surface)
 
 
@@ -839,6 +845,7 @@ def main():
     desk.add_argument("--installed", action="append", default=[], metavar="LABEL",
                       help="a program that the owner has. The script only starts and closes it. Repeat it for each one")
     desk.add_argument("--gtk4", default="gnome-text-editor", help="package of an editor with GTK 4")
+    desk.add_argument("--plain", default="mousepad", help="package of an editor that draws without the graphics card")
     desk.add_argument("--sound", type=int, default=75, help="seconds of sound")
     desk.add_argument("--volume-percent", dest="volume", type=int, default=15)
     desk.add_argument("--timeout", type=int, default=1500, help="seconds for one install")

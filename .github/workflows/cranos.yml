@@ -244,20 +244,6 @@ jobs:
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --runs 3
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --invalid
           python3 -B scripts/guest_kernel/test_late_disks.py --kernel dist/guest-kernel/bzImage
-      # Only for the first run of this pull request.
-      - name: Compare it with the two kernels before this change
-        if: always()
-        run: |
-          git fetch -q --depth 1 origin main
-          mkdir -p "$RUNNER_TEMP/old"
-          git archive FETCH_HEAD scripts/guest_kernel | tar -x -C "$RUNNER_TEMP/old"
-          for variant in app storage; do
-            python3 -B "$RUNNER_TEMP/old/scripts/guest_kernel/build.py" --variant "$variant" --jobs "$(nproc)" \
-              --archive dist/guest-kernel/source/linux-6.18.65.tar.xz --out "$RUNNER_TEMP/$variant" || echo "no $variant kernel"
-          done
-          python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage \
-            --compare-kernel "$RUNNER_TEMP/app/bzImage" --runs 20
-          grep -H bytes dist/guest-kernel/manifest.json "$RUNNER_TEMP"/*/manifest.json
       # Linux has the license GPL-2.0. It asks for the source at the place of the binary.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -538,6 +524,8 @@ jobs:
           python3 -m py_compile scripts/test_fastboot_lazy_scan.py scripts/test_file_ops_boot.py scripts/test_key_press_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vfs_ro.c -o "$RUNNER_TEMP/vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/cranos_snap_wait.c -o "$RUNNER_TEMP/cranos-snap-wait"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_snap_wait.c -o "$RUNNER_TEMP/test-snap-wait"
+          sudo "$RUNNER_TEMP/test-snap-wait"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
           "$RUNNER_TEMP/test-vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_kept.c -o "$RUNNER_TEMP/test-vfs-kept"
@@ -545,7 +533,11 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_guest_tools.c -o "$RUNNER_TEMP/test-guest-tools"
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
+          python3 -m py_compile scripts/test_linux_base_boot.py scripts/test_base_template_boot.py
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          cc -O2 -Wall -Wextra -Werror scripts/test_unsaved.c -lX11 -o "$RUNNER_TEMP/unsaved"
+          cc -O2 -Wall -Wextra -Werror scripts/home_speed.c -o "$RUNNER_TEMP/home-speed"
+          python3 -m py_compile scripts/day_steps.py scripts/test_restart_loss_boot.py scripts/test_work_day_boot.py scripts/check_hardware_day.py scripts/measure_storage.py
           python3 -m py_compile scripts/test_ntfs_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py

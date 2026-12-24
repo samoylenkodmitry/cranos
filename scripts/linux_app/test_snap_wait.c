@@ -1,0 +1,182 @@
+/* Host test: the guest goes on when it cannot save. It needs root for its own mounts and processes. The
+ * test answers the calls in the place of CranOS. */
+#define CRANOS_TEST
+#define main cranos_snap_wait_main
+#include "cranos_snap_wait.c"
+#undef main
+#include <assert.h>
+#include <sched.h>
+#include <sys/prctl.h>
+
+enum { OLD_DESKTOP = 2, NEW_DESKTOP = SNAP_GOES_ON };
+
+/* What the desktop and the display of the guest see. */
+static struct {
+    uint64_t order, answer, reason, flags;
+    char name[9];
+    int count_at_report, went_on, copied;
+    volatile sig_atomic_t detached, attached;
+} *g_seen;
+
+/* The program writes here how often it has worked. */
+static int count(void) {
+    int value = 0, fd = open("/tmp/count", O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0 && read(fd, &value, sizeof(value)) >= 0 && !close(fd));
+    return value;
+}
+
+static uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
+    if (nr == HC_SNAPSHOT_READY) {
+        g_seen->copied = 1;
+        g_seen->flags = rcx;
+        _exit(0);
+    }
+    assert(nr == HC_SNAPSHOT_POLL);
+    if (rbx) {
+        assert(!g_seen->reason);
+        g_seen->reason = rbx;
+        memcpy(g_seen->name, &rcx, sizeof(rcx));
+        g_seen->count_at_report = count();
+        return g_seen->answer;
+    }
+    if (g_seen->reason) {
+        if (count() < g_seen->count_at_report + 20) return 0;
+        g_seen->went_on = 1;
+        _exit(0);
+    }
+    return count() < 5 ? 0 : g_seen->order;
+}
+
+static void put(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    assert(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+}
+
+static volatile sig_atomic_t g_end;
+
+static void on_term(int number) {
+    (void)number;
+    g_end = 1;
+}
+
+/* A program with unsaved work. */
+static int program(int holds_card) {
+    assert(!prctl(PR_SET_NAME, "draws-itself"));
+    assert(!holds_card || open("/dev/dri/renderD128", O_RDONLY) >= 0);
+    signal(SIGTERM, on_term);
+    int fd = open("/tmp/count", O_WRONLY);
+    assert(fd >= 0);
+    for (int value = 1; !g_end; value++) {
+        assert(pwrite(fd, &value, sizeof(value), 0) == sizeof(value));
+        usleep(1000);
+    }
+    put("/tmp/ended", "1");
+    return 0;
+}
+
+static void on_display(int number) {
+    if (number == SIGUSR2) {
+        g_seen->attached = 1;
+        return;
+    }
+    g_seen->detached = 1;
+    int fd = open("/tmp/cranos-venus-detached", O_WRONLY | O_CREAT, 0666);
+    if (fd >= 0) close(fd);
+}
+
+static int has_text(const char *path) {
+    struct stat info;
+    return !stat(path, &info) && info.st_size > 0;
+}
+
+/* Closes the program. `drops_card`: the driver takes the card away when the guest wants this. */
+static void run(int holds_card, int drops_card, uint64_t order, uint64_t answer) {
+    memset(g_seen, 0, sizeof(*g_seen));
+    g_seen->order = order;
+    g_seen->answer = answer;
+    const char *old[] = {"/tmp/ended", "/tmp/cranos-venus-detached"};
+    for (size_t i = 0; i < sizeof(old) / sizeof(*old); i++) (void)unlink(old[i]);
+    const char *files[] = {"/tmp/count", "/dev/dri/renderD128", "/sys/bus/virtio/drivers/virtio_gpu/bind",
+                           "/sys/bus/virtio/drivers/virtio_gpu/unbind"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) put(files[i], "");
+
+    /* The real display server keeps its table of formats open too. */
+    int table = memfd_create("cranos-dmabuf-fmt", MFD_CLOEXEC);
+    pid_t display = fork();
+    if (display == 0) {
+        for (;;) pause();
+    }
+    assert(table >= 0 && !close(table));
+    char number[16];
+    snprintf(number, sizeof(number), "%d\n", (int)display);
+    put("/tmp/cranos-wl.pid", number);
+    pid_t driver = fork();
+    if (driver == 0) {
+        while (!drops_card || !has_text(files[3])) usleep(200);
+        _exit(unlink(files[1]));
+    }
+    pid_t guest = fork();
+    if (guest == 0) {
+        alarm(20);
+        char *words[] = {"/proc/self/exe", "program", holds_card ? "card" : "none", NULL};
+        _exit(run_live_session(3, words, 0));
+    }
+    assert(display > 0 && driver > 0 && guest > 0);
+    int status = 0;
+    assert(waitpid(guest, &status, 0) == guest && WIFEXITED(status) && !WEXITSTATUS(status));
+    /* This process has the number 1 here, so the signal reaches the processes of the test only. */
+    assert(getpid() == 1);
+    kill(-1, SIGKILL);
+    while (waitpid(-1, NULL, 0) > 0) {}
+    assert(g_seen->detached);
+}
+
+static int tests(void) {
+    assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) && !mount("proc", "/proc", "proc", 0, NULL));
+    const char *places[] = {"/sys", "/dev", "/tmp"};
+    for (size_t i = 0; i < sizeof(places) / sizeof(*places); i++)
+        assert(!mount("test", places[i], "tmpfs", 0, "mode=0755,size=1m"));
+    const char *folders[] = {"/dev/dri", "/sys/bus", "/sys/bus/virtio", "/sys/bus/virtio/drivers",
+                             "/sys/bus/virtio/drivers/virtio_gpu", "/sys/bus/virtio/drivers/virtio_gpu/virtio9"};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) assert(!mkdir(folders[i], 0755));
+    g_seen = mmap(NULL, sizeof(*g_seen), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(g_seen != MAP_FAILED);
+    signal(SIGUSR1, on_display);
+    signal(SIGUSR2, on_display);
+
+    assert(is_card_file("/dev/dri/renderD128") && is_card_file("/dev/dri/card0"));
+    assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture"));
+    assert(!is_card_file("/memfd:cranos-dmabuf-fmt (deleted)") && !is_card_file("/home/person/dmabuf.txt"));
+
+    /* The program holds the card at a close, and at a copy of an open program. */
+    for (uint64_t order = 1; order <= 2; order++) {
+        run(1, 1, order, NEW_DESKTOP);
+        assert(g_seen->went_on && !g_seen->copied && access("/tmp/ended", F_OK));
+        assert(g_seen->reason == SNAP_CANNOT_GRAPHICS && !strcmp(g_seen->name, "draws-it"));
+        assert(g_seen->attached && has_text("/sys/bus/virtio/drivers/virtio_gpu/bind"));
+    }
+    /* An older CranOS answers with the order again and waits for the end. */
+    run(1, 1, 2, OLD_DESKTOP);
+    assert(!g_seen->went_on && !g_seen->copied && !access("/tmp/ended", F_OK));
+
+    /* The driver keeps the card. No process is in the way. */
+    run(0, 0, 2, NEW_DESKTOP);
+    assert(g_seen->went_on && g_seen->reason == SNAP_CANNOT_GRAPHICS && !g_seen->name[0]);
+
+    /* CranOS can copy the memory. */
+    run(0, 1, 2, NEW_DESKTOP);
+    assert(g_seen->copied && !g_seen->reason && access("/tmp/ended", F_OK));
+    assert(g_seen->flags == (SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE));
+    puts("test_snap_wait: a program goes on when CranOS cannot keep its memory");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3) return program(!strcmp(argv[2], "card"));
+    assert(!unshare(CLONE_NEWNS | CLONE_NEWPID));
+    pid_t first = fork();
+    if (first == 0) _exit(tests());
+    int status = 0;
+    assert(waitpid(first, &status, 0) == first);
+    return !(WIFEXITED(status) && !WEXITSTATUS(status));
+}

@@ -276,15 +276,15 @@ def first(boot, tools, image):
     assert "cran-own-tools" in own[0], own
     print(f"PASS an image with its own tools kept them, first window after {boot.took:.2f} s", flush=True)
     lines, text = boot.report(0)
-    assert "forked" not in text, text[-3000:]
+    assert "forked 'base:@linux'" in text, text[-3000:]
     expect(lines[0], {name: tools.sum(name) for name in image})
     assert lines[0]["link"] == "/mnt/cranos/bin/xdg-open", lines
-    print(f"PASS a cold start took the tools of the EFI, first window after {boot.took:.2f} s", flush=True)
+    print(f"PASS a new container took the tools of the EFI, first window after {boot.took:.2f} s", flush=True)
 
     d.post("/vm/warm_base", {"image": "desktop"})
-    boot.wait("the template", lambda: boot.saved("base:desktop"), 90)
+    boot.wait("the template", lambda: boot.saved("base:@linux"), 90)
     lines, text = boot.report(0)
-    assert "forked 'base:desktop'" in text, text[-3000:]
+    assert "forked 'base:@linux'" in text, text[-3000:]
     expect(lines[0], {name: tools.sum(name) for name in image})
     if "cranos_snap_wait" in image:
         assert lines[0].get("cran-wait-socket-v1") == "mark", lines
@@ -312,7 +312,7 @@ def first(boot, tools, image):
 def second(boot, tools, image, old, kinds, older):
     """The desktop with the tools B. The template and the kept memory have the tools A."""
     d = boot.d
-    assert boot.saved("base:desktop") or "slot(s)" in boot.text(), d.get("/vm/snapshots")
+    assert boot.saved("base:@linux") or "slot(s)" in boot.text(), d.get("/vm/snapshots")
     before = len(boot.text())
     lines, text = boot.report(0, kept=True)
     assert "forked 'app:desktop/report'" in text, text[-3000:]
@@ -328,20 +328,15 @@ def second(boot, tools, image, old, kinds, older):
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
     boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
     text = boot.text()[before:]
-    assert "forked 'base:desktop'" not in text, text[-3000:]
-    boot.wait("work on the template", lambda: "[base-pool] new template for desktop" in boot.text()[before:])
-    # The person starts a program in the middle of this work.
-    surface = start_entry(d, 1)
-    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
-    assert "[base-pool] the template of desktop waits" in boot.text()[before:], boot.text()[-3000:]
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
-    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
-    boot.wait("the new template", lambda: "base:desktop warm template ready" in boot.text()[before:], 120)
-    print("PASS the desktop made the old template again and stopped for a program", flush=True)
+    assert "forked 'base:@linux'" in text, text[-3000:]
+    trace = boot.text()
+    assert trace.count("[linux-base] preparing") == 1, trace[-3000:]
+    assert trace.index("[linux-base] preparing") < trace.index("forked 'base:@linux'")
+    print("PASS the desktop rebuilt Linux once before the first fresh launch", flush=True)
 
     # The program ended by itself. Its next start is a fresh one.
     if boot.saved("app:desktop/report"):
-        d.client.delete("/vm/snapshots")
+        d.client.delete("/vm/snapshots", {"name": "app:desktop/report"})
     lines, text = boot.report(0)
     assert "forked 'app:desktop/report'" not in text, text[-3000:]
     expect(lines[0], {name: tools.sum(name) for name in image})
@@ -356,7 +351,7 @@ def second(boot, tools, image, old, kinds, older):
 
 def broken(boot, tools, image):
     """The display programs of this EFI do not start in the image."""
-    boot.d.client.delete("/vm/snapshots")
+    boot.d.client.delete("/vm/snapshots", {"name": "app:desktop/report"})
     lines, text = boot.report(0)
     want = {name: tools.sum(name) for name in image} | {name: image[name] for name in ("x11", "wl_headless")}
     expect(lines[0], want)
@@ -403,13 +398,14 @@ def main():
         for name, efi, exercise in (("a", start, lambda b: kinds.append(first(b, before, image))),
                                     ("b", tmp / "later.efi", lambda b: second(b, later, image, before, kinds[0], bool(args.before))),
                                     ("c", tmp / "broken.efi", lambda b: broken(b, no_start, image))):
-            home = tmp / name
+            # The automatic size of a guest follows the memory of the computer. An update changes it too.
+            home, memory = tmp / name, 8192 if name == "a" else 8128
             home.mkdir()
             esp = home / "esp.img"
             build_image(str(efi), str(esp), None,
                         extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
             try:
-                probe(home, esp, model_disk=disk, memory_mib=8192, cpus=4, exercise=lambda port: exercise(
+                probe(home, esp, model_disk=disk, memory_mib=memory, cpus=4, exercise=lambda port: exercise(
                     Boot(CranosClient("127.0.0.1", port), home / "serial.log", args.capture)))
             finally:
                 shutil.copyfile(home / "serial.log", args.capture / f"serial-{name}.log")

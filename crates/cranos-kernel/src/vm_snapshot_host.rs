@@ -378,51 +378,11 @@ impl LiveVmSnapshot {
     }
 }
 
-/// Returns true if an immutable base container template (`base:<image>`) is cached in RAM or on disk.
-pub fn has_base_snapshot(image: &str) -> bool {
-    let key = format!("base:{image}");
-    get_snapshot(&key).is_some() || crate::vm_snapshot_store::has_slot(&key)
-}
-
-/// A base template predates the app and its home volume. It belongs to one image, to the
-/// guest tools and to the Linux kernel of this CranOS.
-pub async fn load_or_get_base_snapshot_checked(
-    image: &str,
-    expected_image: SnapshotImage,
-    mem_mib: usize,
-    vcpus: u8,
-) -> Option<Arc<LiveVmSnapshot>> {
-    let expected = expected_image.with_system(&crate::svm::GUEST_SYSTEM);
-    let slot = format!("base:{image}");
-    let old = AtomicBool::new(false);
-    let found = load_checked(&slot, expected, None, mem_mib, vcpus, &old).await;
-    if found.is_none() && old.load(Ordering::Relaxed) {
-        let _ = crate::vm_snapshot_store::delete_slot(&slot);
-        add_old_template(image);
-    }
-    found
-}
-
-/// Returns true when the RAM has the template of this image for this CranOS.
-pub fn base_in_ram(image: &str, expected_image: SnapshotImage, mem_mib: usize, vcpus: u8) -> bool {
-    let expected = expected_image.with_system(&crate::svm::GUEST_SYSTEM);
-    let slot = format!("base:{image}");
-    in_ram(&slot, |manifest| manifest.matches_guest(&slot, expected, None, mem_mib, vcpus)).is_some()
-}
-
-static OLD_TEMPLATES: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
-
-pub fn add_old_template(image: &str) {
-    let mut old = OLD_TEMPLATES.lock();
-    if !old.iter().any(|name| name == image) {
-        old.push(String::from(image));
-    }
-}
-
-/// Returns the next image with an old template. An update of CranOS changes the guest tools, so the
-/// desktop makes these templates again while no program runs.
-pub fn take_old_template() -> Option<String> {
-    OLD_TEMPLATES.lock().pop()
+/// All managed images use the same diskless guest.
+pub fn has_base_snapshot(_image: &str) -> bool {
+    use cranos_runtime::linux_base::{KEY, ready};
+    get_snapshot(KEY).is_some_and(|s| ready(&s.manifest, s.cookie_version()))
+        || save::is_saved(KEY)
 }
 
 /// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
@@ -431,16 +391,6 @@ pub fn saved_home_seq(app_key: &str) -> Option<u64> {
         return crate::vm_snapshot_store::home_seq(app_key);
     };
     Some(snap.manifest.platform.as_ref().map_or(0, |p| p.home_write_seq))
-}
-
-pub async fn load_or_get_app_snapshot_checked(
-    app_key: &str,
-    image: SnapshotImage,
-    home: Option<u64>,
-    mem_mib: usize,
-    vcpus: u8,
-) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(app_key, image, home, mem_mib, vcpus, &AtomicBool::new(false)).await
 }
 
 /// Returns the memory of a program or template from the RAM. The name alone proves nothing.
@@ -453,24 +403,28 @@ fn in_ram(slot: &str, accept: impl Fn(&SnapshotManifest) -> bool) -> Option<Arc<
     None
 }
 
-/// Sets `old` when it meets a memory of another image or of other guest tools.
-async fn load_checked(
+/// An existing program can still have its old processor and memory settings.
+pub async fn load_or_get_app_snapshot_checked(
     slot: &str,
     image: SnapshotImage,
     home: Option<u64>,
     mem_mib: usize,
     vcpus: u8,
-    old: &AtomicBool,
+    previous: Option<(usize, u8)>,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let accept = |manifest: &SnapshotManifest| {
-        if manifest.platform.as_ref().is_some_and(|p| p.image != image) {
-            old.store(true, Ordering::Relaxed);
-        }
-        manifest.matches_guest(slot, image, home, mem_mib, vcpus)
+    let accept = |m: &SnapshotManifest| {
+        m.matches_guest(slot, image, home, mem_mib, vcpus)
+            || previous.is_some_and(|(mem, n)| m.matches_guest(slot, image, home, mem, n))
     };
     if let Some(snap) = in_ram(slot, accept) {
         return Some(snap);
     }
+    // Only a cache miss needs the initial disk probe at power-on.
+    if slot == cranos_runtime::linux_base::KEY {
+        crate::vm_snapshot_store::opened().await;
+    }
+    // When either layout is possible the manifest above makes the final decision.
+    let (mem_mib, vcpus) = if previous.is_some() { (0, 0) } else { (mem_mib, vcpus) };
     let expected =
         Expected { image_size: image.size, home_write_seq: home.unwrap_or(0), mem_mib, vcpus };
     let mut snap = crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await?;
@@ -490,6 +444,10 @@ pub fn tell_unreadable(slot: &str) {
 
 /// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
 pub fn tell_removed(slot: &str) {
+    if slot == cranos_runtime::linux_base::KEY && get_snapshot(slot).is_none() {
+        crate::svm::linux_base::request();
+        return;
+    }
     if get_snapshot(&cache_name(slot)).is_none()
         && let Some(label) = program_label(slot)
     {
@@ -543,6 +501,18 @@ pub async fn make_room(own: &str, need: usize) {
 
 /// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.
 fn take_memory(patience_ns: u64) -> bool {
+    // A persisted system can leave RAM before a saved or unsaved program.
+    // Keep the last usable copy when the disk is absent or a save failed.
+    let key = cranos_runtime::linux_base::KEY;
+    if save::is_saved(key) {
+        let mut list = SNAPSHOTS.lock();
+        if let Some(index) = list.iter().position(|s| s.name == key && Arc::strong_count(s) == 1) {
+            let released = list.swap_remove(index);
+            drop(list);
+            drop(released);
+            return true;
+        }
+    }
     let list = SNAPSHOTS.lock();
     // A guest uses the blocks of its copy. The removal of this copy frees nothing.
     let unused = |snap: &&Arc<LiveVmSnapshot>| {
@@ -816,15 +786,7 @@ pub(crate) fn make_fresh_cookie(
     open_url: &str,
     open_file: &str,
 ) -> SnapshotCookie {
-    let rtc = crate::power::rtc_utc();
-    let epoch_secs = crate::openai::rtc_to_unix_secs(
-        rtc.year,
-        rtc.month,
-        rtc.day,
-        rtc.hour,
-        rtc.minute,
-        rtc.second,
-    );
+    let epoch_secs = crate::local_time::unix_or_built();
     let tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let mut seed = tsc
         ^ restore_gen.wrapping_mul(0xD1B5_4A32_D192_ED03)
@@ -849,33 +811,6 @@ pub(crate) fn make_fresh_cookie(
         launch_share_group: String::new(),
         zone: Some(crate::local_time::zone()),
     }
-}
-
-/// Launch payload injected into a generic `base:{image}` warm container snapshot on restore.
-pub(crate) struct BaseLaunchSpec<'a> {
-    pub program: &'a str,
-    pub home_mode: &'a str,
-    pub flags: &'a str,
-    pub mounts: &'a str,
-    pub share_group: &'a str,
-    pub open_url: &'a str,
-    pub open_file: &'a str,
-}
-
-/// Constructs a per-clone [`SnapshotCookie`] targeting a generic `base:{image}` warm container
-/// snapshot, injecting the concrete app program, home mode, capability flags, host mounts, and
-/// optional shared zygote group on restore.
-pub(crate) fn make_base_launch_cookie(
-    restore_gen: u64,
-    spec: &BaseLaunchSpec<'_>,
-) -> SnapshotCookie {
-    let mut c = make_fresh_cookie(restore_gen, spec.open_url, spec.open_file);
-    c.launch_program = String::from(spec.program);
-    c.launch_home = String::from(spec.home_mode);
-    c.launch_flags = String::from(spec.flags);
-    c.launch_mounts = String::from(spec.mounts);
-    c.launch_share_group = String::from(spec.share_group);
-    c
 }
 
 /// Privatizes the 2 MiB CoW chunk containing `cookie_gpa` and writes the encoded v1 (1024 B) or

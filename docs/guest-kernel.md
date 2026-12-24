@@ -16,9 +16,12 @@ any more. An older CranOS still needs these files.
 - The drivers are part of the kernel. It loads no modules and has no PCI bus.
 - [CranOS names the devices](../crates/cranos-runtime/src/guest_kernel.rs) on the command line at each start.
   A container has seven of them. The storage service has one for each partition.
-- A [stored container](architecture.md) holds the kernel of its start in its memory. An update with
-  another kernel makes the empty containers again in the background. A program with a kept memory
-  runs on with its old kernel until it starts new.
+- The [stored Linux](architecture.md#the-container-model) for all programs has this kernel in its
+  memory. A checksum from the build is a part of its identity, so an update with another kernel
+  prepares it again one time.
+- A program from its kept memory comes back as it was after an update. It runs on with its old kernel
+  and its old memory size until the person quits it. A size that the person sets in the settings
+  still counts.
 - A request can name another kernel as a file. The name `cranos` means this one.
 
 ## Build

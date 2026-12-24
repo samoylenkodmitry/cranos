@@ -3,6 +3,7 @@
 
 driver  Read sticks byte by byte over the raw interface. Pull a stick and put another one into its
         port. Let a stick give errors, no answer, or late answers, and pull it during a read.
+hub     Plug sticks, a keyboard and another hub into hubs that were empty at the start. Pull them out.
 start   Start CranOS from a stick with a GPT, and from one with the older partition table.
 
 The emulator shows the order of the requests. It does not show the speed or the faults of a real
@@ -31,7 +32,7 @@ MIB = 1 << 20
 SECTOR = 512
 # A caller that cannot do other work waits so long for a stick.
 PATIENCE = 3
-CASES = ("driver", "start", "start-mbr")
+CASES = ("driver", "hub", "start", "start-mbr")
 
 
 class Sticks(Machine):
@@ -68,10 +69,19 @@ class Disks:
         """The number of the stick that opened at `port` after `before` lines."""
         deadline = time.monotonic() + timeout
         while True:
-            text = "\n".join(self.log.read_text(errors="replace").splitlines()[before:])
+            text = self.text(before)
             if found := re.findall(rf"is usb(\d+) on port {port} ", text):
                 return int(found[-1])
             assert time.monotonic() < deadline, text[-2000:]
+            time.sleep(0.05)
+
+    def text(self, before=0):
+        return "\n".join(self.log.read_text(errors="replace").splitlines()[before:])
+
+    def says(self, words, before, timeout=10):
+        deadline = time.monotonic() + timeout
+        while words not in self.text(before):
+            assert time.monotonic() < deadline, (words, self.text(before)[-2000:])
             time.sleep(0.05)
 
     def lines(self):
@@ -179,6 +189,72 @@ def driver(client, machine, disks, tmp):
     print("PASS a read ends when the stick is pulled, and the next stick works", flush=True)
 
 
+def hub(client, machine, disks, tmp):
+    """Port 1 has an empty hub from the start. Port 2 has a hub with a stick in its first port."""
+    images = {name: tmp / f"{name}.img" for name in ("early", "first", "second", "third")}
+    for name in ("first", "second", "third"):
+        images[name].write_bytes(os.urandom(4 * MIB))
+    early = disks.number("2.1")
+    disks.same(early, images["early"])
+    print("PASS a stick in a hub from the start returns its bytes", flush=True)
+
+    before = disks.lines()
+    machine.plug("first", images["first"], "1.2", bus="slow.0")
+    first = disks.number("1.2", before)
+    machine.plug("second", images["second"], "1.3", bus="slow.0")
+    second = disks.number("1.3", before)
+    for number, name in ((first, "first"), (second, "second"), (early, "early")):
+        disks.same(number, images[name])
+    disks.answers()
+    print("PASS an empty hub takes two sticks later", flush=True)
+
+    before = disks.lines()
+    machine.pull("first")
+    disks.says("Unplugged USB Mass Storage on port 1.2", before)
+    assert disks.read(first, 0, 4096) is None
+    machine.plug("third", images["third"], "1.2", bus="slow.0")
+    third = disks.number("1.2", before)
+    assert third not in (first, second, early) and disks.read(first, 0, 4096) is None
+    for number, name in ((third, "third"), (second, "second"), (early, "early")):
+        disks.same(number, images[name])
+    print("PASS a pull in a hub leaves its other devices alone", flush=True)
+
+    before = disks.lines()
+    machine.call("device_add", driver="usb-kbd", id="keys", bus="slow.0", port="1.4")
+    disks.says("on port 1.4 (", before)
+    machine.call("device_del", id="keys")
+    disks.says("Unplugged USB HID device(s) on port 1.4", before)
+    disks.same(third, images["third"])
+    print("PASS a keyboard comes and goes at the hub", flush=True)
+
+    # A hub behind a hub. Its pull takes the stick away.
+    before = disks.lines()
+    machine.call("device_add", driver="usb-hub", id="inner", bus="slow.0", port="1.5")
+    machine.plug("first", images["first"], "1.5.3", bus="slow.0")
+    inner = disks.number("1.5.3", before)
+    disks.same(inner, images["first"])
+    machine.call("device_del", id="inner")
+    disks.says("Unplugged USB Mass Storage on port 1.5", before)
+    assert disks.read(inner, 0, 4096) is None
+    disks.same(second, images["second"])
+    disks.answers()
+    print("PASS a hub behind a hub works, and its pull ends its devices", flush=True)
+
+    # The hub at the computer goes away with all its devices and comes back.
+    before = disks.lines()
+    machine.call("device_del", id="dock")
+    disks.says("Unplugged USB Mass Storage on port 1", before)
+    assert disks.read(second, 0, 4096) is None and disks.read(third, 0, 4096) is None
+    disks.same(early, images["early"])
+    before = disks.lines()
+    machine.call("device_add", driver="usb-hub", id="dock", bus="slow.0", port="1")
+    machine.call("blockdev-add", **{"node-name": "again", "driver": "raw", "read-only": True,
+                                    "file": {"driver": "file", "filename": str(images["early"]), "locking": "off"}})
+    machine.call("device_add", driver="usb-storage", id="again", bus="slow.0", port="1.1", drive="again")
+    disks.same(disks.number("1.1", before), images["early"])
+    print("PASS a hub that comes back takes new devices", flush=True)
+
+
 def with_old_table(image):
     """Replaces the GPT of a disk with one partition by a table in the first sector."""
     with open(image, "r+b") as disk:
@@ -227,19 +303,24 @@ def main():
                 sock = socket.socket(socket.AF_UNIX)
                 sock.connect(str(endpoint))
                 machine = Sticks(sock, sock.makefile("r"))
-                if case == "driver":
-                    driver(client, machine, Disks(client, tmp / "serial.log", 1), tmp)
+                if case in ("driver", "hub"):
+                    {"driver": driver, "hub": hub}[case](client, machine, Disks(client, tmp / "serial.log", 1), tmp)
                 else:
                     start_stick(client, machine, tmp)
 
             devices = ["-qmp", f"unix:{endpoint},server=on,wait=off", "-device", "qemu-xhci,id=usb,p2=8,p3=8"]
-            if case == "driver":
+            if case in ("driver", "hub"):
                 devices += ["-device", "qemu-xhci,id=slow,p2=4,p3=0"]
                 boot = "nvme"
             else:
                 devices += ["-drive", f"id=other,if=none,format=raw,file={tmp / 'other.img'}",
                             "-device", "usb-storage,bus=usb.0,port=2,drive=other"]
                 boot = "usb-storage,bus=usb.0,port=1"
+            if case == "hub":
+                (tmp / "early.img").write_bytes(os.urandom(4 * MIB))
+                devices += ["-device", "usb-hub,id=dock,bus=slow.0,port=1", "-device", "usb-hub,id=desk,bus=slow.0,port=2",
+                            "-drive", f"id=early,if=none,format=raw,file={tmp / 'early.img'},file.locking=off",
+                            "-device", "usb-storage,bus=slow.0,port=2.1,drive=early"]
             try:
                 probe(tmp, tmp / "esp.img", cpus=4, console_token=token, exercise=run,
                       first_devices=devices, esp_device=boot)

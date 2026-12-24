@@ -24,6 +24,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/random.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,6 +34,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -43,6 +46,9 @@
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
+/* With this reason the call says that the guest cannot save. */
+#define SNAP_CANNOT_GRAPHICS         1ULL
+#define SNAP_GOES_ON                 3ULL
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
 #define SNAP_FLAG_BASE_TEMPLATE      (1ULL << 2)
@@ -79,6 +85,9 @@ _Static_assert(offsetof(struct cranos_snap_cookie, launch_mounts) == 1024, "v1 p
 _Static_assert(offsetof(struct cranos_snap_cookie, launch_share_group) == 1536, "share_group offset mismatch");
 _Static_assert(sizeof(struct cranos_snap_cookie) == 2048, "cookie v2 layout must match Rust");
 
+#ifdef CRANOS_TEST
+static uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx);
+#else
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
     __asm__ volatile(
@@ -88,6 +97,7 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         : "memory", "cc");
     return ret;
 }
+#endif
 
 static void prewarm_path(const char *path) {
     int fd = open(path, O_RDONLY);
@@ -197,14 +207,18 @@ static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
     }
 }
 
-static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
-                               int before_launch) {
+static void apply_clone_clock(const struct cranos_snap_cookie *c) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
         ts.tv_sec = (time_t)c->epoch_secs;
         ts.tv_nsec = 0;
         (void)clock_settime(CLOCK_REALTIME, &ts);
     }
+}
+
+static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
+                               int before_launch) {
+    apply_clone_clock(c);
     int rfd = open("/dev/urandom", O_WRONLY);
     if (rfd >= 0) {
         ssize_t wr = write(rfd, c->rng64, sizeof(c->rng64));
@@ -286,6 +300,7 @@ static int is_session_descendant(pid_t pid, pid_t root_pid, pid_t root_pgid) {
     return 0;
 }
 
+/* Code for one family of programs. It goes away when each program can give the graphics card back. */
 static int cmdline_is_gpu_process(pid_t pid) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
@@ -487,8 +502,16 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
     _exit(0);
 }
 
-static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) {
+/* `name` gets the first letters of the process that has the file open. */
+/* `target` is the name of an open file in /proc. The kernel names a graphics buffer "/dmabuf:" and an own
+ * name. The display server has a table of formats open, "/memfd:cranos-dmabuf-fmt", and the copy keeps it. */
+static int is_card_file(const char *target) {
+    return strncmp(target, "/dev/dri/", 9) == 0 || strncmp(target, "/dmabuf:", 8) == 0;
+}
+
+static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, uint64_t *name) {
     if (out && out_sz > 0) out[0] = '\0';
+    *name = 0;
     DIR *pdir = opendir("/proc");
     if (!pdir) return 0;
     struct dirent *pde;
@@ -509,7 +532,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) 
             ssize_t n = readlink(link_path, target, sizeof(target) - 1);
             if (n <= 0) continue;
             target[n] = '\0';
-            if (strncmp(target, "/dev/dri/", 9) == 0 || strstr(target, "dmabuf") != NULL) {
+            if (is_card_file(target)) {
                 if (out && out_sz > 0) {
                     char comm[64] = "?";
                     char cpath[64];
@@ -525,6 +548,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) 
                             }
                         }
                     }
+                    memcpy(name, comm, strnlen(comm, sizeof(*name)));
                     snprintf(out, out_sz, "pid=%ld(%.32s) fd=%.16s target=%.160s", v, comm, fde->d_name, target);
                 }
                 closedir(fdir);
@@ -582,11 +606,12 @@ static void run_live_snapshot_cycle(
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
     int drm_unbound_clean = 1;
+    uint64_t holder = 0;
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
         char busy_detail[256];
         int fd_busy = 0;
         for (int tries = 0; tries < 20; tries++) {
-            fd_busy = find_open_drm_or_dmabuf_fd(self_pid, busy_detail, sizeof(busy_detail));
+            fd_busy = find_open_drm_or_dmabuf_fd(self_pid, busy_detail, sizeof(busy_detail), &holder);
             if (!fd_busy) break;
             usleep(5000);
         }
@@ -608,7 +633,10 @@ static void run_live_snapshot_cycle(
     }
 
     if (!drm_unbound_clean) {
-        if (exit_after) {
+        /* A program can have unsaved work, so the desktop asks it to close. An older CranOS does not know
+         * this report and waits for the end. */
+        uint64_t answer = vmcall2(HC_SNAPSHOT_POLL, SNAP_CANNOT_GRAPHICS, holder);
+        if (exit_after && answer != SNAP_GOES_ON) {
             for (size_t i = 0; i < stopped_cnt; i++) {
                 (void)kill(stopped[i], SIGTERM);
                 (void)kill(stopped[i], SIGCONT);
@@ -1015,6 +1043,52 @@ static int run_wait_socket(int argc, char **argv, int idx) {
     }
 }
 
+/* The host boots this PID 1 from the initramfs with both block devices absent.
+ * The kernel has registered its platform slots. No application file has been read.
+ * Each clone gets its own devices before the normal /init probes the root disk. */
+static int run_linux_base(void) {
+    static struct cranos_snap_cookie cookie __attribute__((aligned(4096)));
+    memcpy(cookie.magic, "CRNSCKY1", 8);
+    cookie.version = SNAPSHOT_COOKIE_VERSION;
+    if (mlock(&cookie, sizeof cookie) != 0) return 1;
+    if (vmcall2(HC_SNAPSHOT_READY, (uintptr_t)&cookie,
+                SNAP_FLAG_BASE_TEMPLATE | SNAP_FLAG_EXIT_AFTER_CAPTURE) != 1 ||
+        !cookie.restore_gen) return 1;
+
+    (void)mkdir("/dev", 0755);
+    (void)mkdir("/sys", 0755);
+    if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0 ||
+        mount("sysfs", "/sys", "sysfs", 0, NULL) != 0) return 1;
+    /* The booted topology stays fixed. Only this clone inherits this CPU mask. */
+    cpu_set_t mask, actual;
+    CPU_ZERO(&mask);
+    for (unsigned int cpu = 0; cpu < 32; ++cpu)
+        if (cookie.flags & (1U << cpu)) CPU_SET(cpu, &mask);
+    if (sched_setaffinity(0, sizeof mask, &mask) != 0 ||
+        sched_getaffinity(0, sizeof actual, &actual) != 0 ||
+        !CPU_EQUAL(&mask, &actual)) return 1;
+    apply_clone_clock(&cookie);
+    /* A cloned random generator must absorb host entropy before any app starts. */
+    int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
+    struct {
+        int entropy_count;
+        int buf_size;
+        uint64_t seed[4];
+    } entropy = { .entropy_count = 256, .buf_size = sizeof cookie.rng64 };
+    memcpy(entropy.seed, cookie.rng64, sizeof entropy.seed);
+    if (fd < 0 || ioctl(fd, RNDADDENTROPY, &entropy) != 0 ||
+        ioctl(fd, RNDRESEEDCRNG, 0) != 0) return 1;
+    explicit_bzero(&entropy, sizeof entropy);
+    explicit_bzero(cookie.rng64, sizeof cookie.rng64);
+    close(fd);
+    /* A kernel with virtio-mmio built in saw empty slots. A modular kernel
+     * will probe them when /init loads the driver. */
+    (void)bind_unbound_virtio_mmio_devices();
+    if (umount("/sys") != 0 || umount("/dev") != 0) return 1;
+    execl("/init", "/init", (char *)NULL);
+    return 1;
+}
+
 static int run_base_template(void) {
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -1156,6 +1230,8 @@ static void ask_program(struct kept_program kept, char *zone, size_t size) {
 }
 
 int main(int argc, char **argv) {
+    if (getpid() == 1 && argc == 2 && !strcmp(argv[1], "--linux-base"))
+        return run_linux_base();
     int exit_after_capture = 0;
     int test_init = 0;
     int live_session = 0;

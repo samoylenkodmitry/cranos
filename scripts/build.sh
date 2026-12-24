@@ -50,6 +50,12 @@ else
     export CRANOS_GUEST_KERNEL
 fi
 
+# A time server cannot set the clock to a time before this one.
+if [[ -z "${CRANOS_BUILD_TIME:-}" ]]; then
+    CRANOS_BUILD_TIME="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || true)"
+    export CRANOS_BUILD_TIME
+fi
+
 echo "==> [1/2] Building cranos-kernel (x86_64-cranos.json, $PROFILE${CRANOS_FEATURES:+, features=$CRANOS_FEATURES})..."
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-kernel/linker.ld --cfg getrandom_backend=\"custom\"" \
     cargo "+$TOOLCHAIN" build \

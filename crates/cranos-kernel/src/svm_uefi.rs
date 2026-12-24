@@ -2711,10 +2711,6 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
 
         // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE
         //    buffers on the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
-        // Seed the cached hardware clock epoch once on BSP so guest RTC reads never touch CMOS ports.
-        if crate::power::unix_secs_fast().is_none() {
-            let _ = crate::power::rtc_utc();
-        }
         let boot_start_ns = cpu::now_nanos();
         let mut fw_cfg_init = FwCfg::new(&acpi_cfg);
         // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
@@ -5000,7 +4996,7 @@ fn uefi_io_read(
         0x0402 => 0xE9, // QEMU/OVMF debugcon presence probe!
         // Windows reads the hardware RTC as local wall-clock time in its default configuration.
         0x0071 => u32::from(cmos.answer(
-            crate::local_time::unix_now_fast()
+            crate::local_time::unix_now()
                 .map(|unix| RtcUtc::from_local(unix, crate::local_time::zone())),
         )),
         0x0CF8 => pci.read_cf8(),

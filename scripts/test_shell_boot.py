@@ -110,10 +110,10 @@ def exercise_desktop(client, log_path, capture):
             assert time.monotonic() < end, f"no frame for {item}"
             time.sleep(0.02)
 
-    # 1. Clean daily shell defaults: no color theme field, 4 anchors only, zero auto-opened windows on boot.
+    # 1. Clean daily shell defaults: no color theme field, 5 anchors only, zero auto-opened windows on boot.
     state = d.get("/desktop")
     assert "theme" not in state, state
-    assert state["dock_apps"] == ["launcher", "files", "chat", "models"], state
+    assert state["dock_apps"] == ["launcher", "files", "chat", "installer", "system"], state
     assert state["focused"] == "none", state
     assert all(not w["open"] for w in state["windows"]), state
 
@@ -396,7 +396,7 @@ def exercise_narrow(client, log_path, capture):
     assert (width, height) == (832, 624), (width, height)
 
     # 1. Open all 7 built-in windows outside the dock and 4 native processes on a narrow screen.
-    for name in ("guest", "triage", "terminal", "editor", "kiwix", "web", "apps"):
+    for name in ("guest", "models", "terminal", "editor", "kiwix", "web", "apps"):
         d.post("/desktop", {"action": "open", "app": name})
     running = [app("open", a) for a in app("list") if a["kind"] == "Process"]
     for item in running:

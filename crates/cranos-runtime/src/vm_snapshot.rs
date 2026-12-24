@@ -5,7 +5,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
-use crate::guest_tools::GuestTools;
 use crate::time_zone::Zone;
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
@@ -31,7 +30,14 @@ pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 /// Hypercall invoked by a live app supervisor to poll whether the host requested a
 /// clean suspend-to-snapshot (e.g. hibernate-on-close or periodic checkpoint).
 /// Returns `0` (none), `1` (capture & continue), or `2` (capture & exit).
+///
+/// `rbx` is 0 for this question. The guest also reports here that it cannot save. `rbx` then has the
+/// reason, 1 for a process that holds the graphics card, and `rcx` the first letters of its name. The answer
+/// [`SNAPSHOT_GOES_ON`] tells the guest to go on without a copy. An older CranOS ignores the report and
+/// answers with the order again.
 pub const HC_SNAPSHOT_POLL: u64 = 0xC4A0_001F;
+/// The answer to a guest that cannot save. Its programs run on, and the desktop asks them to close.
+pub const SNAPSHOT_GOES_ON: u64 = 3;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` asking the host to shut down the
 /// template VM immediately after capturing the snapshot.
 pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;
@@ -305,29 +311,9 @@ pub struct SnapshotImage {
     pub superblock_sha256: [u8; 32],
 }
 
-/// The parts of CranOS in the memory of a Linux guest.
-pub struct GuestSystem<'a> {
-    pub tools: &'a GuestTools,
-    /// A name for the content of the Linux kernel, empty when this CranOS has none.
-    pub kernel: &'a str,
-}
-
 impl SnapshotImage {
     pub fn has_identity(self) -> bool {
         self.size != 0 && self.superblock_sha256 != [0; 32]
-    }
-
-    /// The identity of a template. It has a Linux kernel and the guest tools in its memory, so a
-    /// CranOS with others makes another template. The kept memory of a program does not use this
-    /// identity: it can hold work that the person did not save, and it runs on with its own parts.
-    pub fn with_system(self, system: &GuestSystem) -> Self {
-        if !self.has_identity() || system.tools.is_empty() && system.kernel.is_empty() {
-            return self;
-        }
-        let mut all = self.superblock_sha256.to_vec();
-        all.extend(system.tools.digest());
-        all.extend(system.kernel.bytes());
-        Self { superblock_sha256: sha256_chunk(&all), ..self }
     }
 
     /// The disk is reopened after loading the boot assets. A normal app can
@@ -655,6 +641,7 @@ impl SnapshotManifest {
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.
     /// `home` is `None` for a program without a home. 0 stands for a home without proof.
+    /// 0 for `mem_mib` fits every size. A guest continues with the size in its manifest.
     pub fn matches_guest(
         &self,
         key: &str,
@@ -669,10 +656,20 @@ impl SnapshotManifest {
                 && p.image == image
                 && home != Some(0)
                 && p.home_write_seq == home.unwrap_or(0)
-                && self.mem_mib as usize == mem_mib
+                && kept_size_fits(self.mem_mib as usize, mem_mib)
                 && self.vcpus.len() == vcpus as usize
         })
     }
+}
+
+/// The size that a start expects from kept memory. 0 stands for every size. The automatic size of a
+/// guest follows the size of CranOS and the memory map of the computer, so an update changes it.
+pub fn kept_size(configured_mib: usize, today_mib: usize) -> usize {
+    if configured_mib == 0 { 0 } else { today_mib }
+}
+
+fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {
+    kept_mib == expected_mib || expected_mib == 0 && (64..=crate::guest_memory::MAX_GUEST_RAM_MIB).contains(&kept_mib)
 }
 
 fn push_u16(out: &mut Vec<u8>, v: u16) {
@@ -1562,9 +1559,32 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        // The old per-image bases hold no user work. Retire them on upgrade only
+        // when the new system actually fits. A failed attempt leaves the index intact.
+        if key == crate::linux_base::KEY {
+            let mut kept = self.clone();
+            let mut removed = Vec::new();
+            kept.slots.retain(|s| {
+                if s.app_key == key {
+                    return false;
+                }
+                if s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@") {
+                    removed.push(s.app_key.clone());
+                    return false;
+                }
+                true
+            });
+            if kept.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
+                return None;
+            }
+            let at = kept.find_free_region(capacity_bytes, need_bytes, None)?;
+            *self = kept;
+            return Some((at, removed));
+        }
         self.slots.retain(|s| s.app_key != key);
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
-        self.slots.sort_by_key(|s| s.generation);
+        // A reproducible system copy always yields to the memory of a program.
+        self.slots.sort_by_key(|s| (!s.app_key.starts_with("base:"), s.generation));
         let mut removed = Vec::new();
         loop {
             let place = self

@@ -570,12 +570,11 @@ impl VcpuNotify {
 }
 
 /// Host hypercall request proxied synchronously from an AP vCPU to BSP for drivers
-/// that remain BSP-only (`xhci` USB CDC-NCM, `nvgpu_exec` UI GPU XRGB import, CMOS fallback).
-/// Network (`HC_NET_*`), window (`HC_WINDOW_*` / `HC_VENUS_PRESENT`), and calibrated
+/// that remain BSP-only (`xhci` USB CDC-NCM, `nvgpu_exec` UI GPU XRGB import).
+/// Network (`HC_NET_*`), window (`HC_WINDOW_*` / `HC_VENUS_PRESENT`), and
 /// `HC_CLOCK` execute directly on the calling AP core without waiting for BSP UI redraws.
 enum ProxyRequest {
     None,
-    Clock,
     UsbNetTransfer {
         id: Binding,
         buf: *mut u8,
@@ -675,12 +674,6 @@ impl BspVmProxy {
         let mut out_val = u64::MAX;
         match req {
             ProxyRequest::None => {}
-            ProxyRequest::Clock => {
-                let rtc = crate::power::rtc_utc();
-                out_val = crate::openai::rtc_to_unix_secs(
-                    rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,
-                );
-            }
             ProxyRequest::UsbNetTransfer { id, buf, len, send } => {
                 let page = unsafe { core::slice::from_raw_parts_mut(buf, len) };
                 if !send && crate::net::usb::is_owner(id) && !crate::net::usb::readable(id) {
@@ -3033,13 +3026,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             break;
                         }
                         HC_CLOCK => {
-                            let val = crate::power::unix_secs_fast().unwrap_or_else(|| {
-                                shared
-                                    .proxy
-                                    .call(ap.host_apic_id, ProxyRequest::Clock, &shared.stop)
-                                    .unwrap_or(u64::MAX)
-                            });
-                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
@@ -3209,15 +3196,12 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                         }
                         HC_SNAPSHOT_POLL => {
-                            if let Some(Window::Application(id, ..)) = shared.window {
-                                crate::live_window::note_snapshot_poll(id);
-                            }
-                            let val = match shared.pooled_slot {
-                                Some(slot_idx) if slot_idx < MAX_SMP_APP_SLOTS => {
-                                    SMP_APP_SAVE_ORDER[slot_idx].take()
-                                }
-                                _ => 0,
+                            let id = match shared.window {
+                                Some(Window::Application(id, ..)) => Some(id),
+                                _ => None,
                             };
+                            let order = shared.pooled_slot.and_then(|slot| SMP_APP_SAVE_ORDER.get(slot));
+                            let val = crate::home_mark::guest_asks(id, order, regs.rbx, regs.rcx);
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
@@ -4270,8 +4254,6 @@ pub(crate) async fn run_smp_guest<'a>(
         (ReservationMode::Pooled { active: true, .. }, SmpSlot::App(i)) => Some(i),
         _ => None,
     };
-    // Seed the lock-free UTC epoch anchor on BSP so `HC_CLOCK` runs directly on AP cores.
-    let _ = crate::power::rtc_utc();
     if args.direct_gpu || args.gpu_service_ctrl || args.venus_grant.is_some() {
         crate::power::pre_spin_for_gpu_workload();
     }

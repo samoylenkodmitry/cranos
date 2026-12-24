@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 const KEPT: &str = include_str!("guest_layout.txt");
 
-/// The constants that a guest knows. A name ends with `*` for each longer name, or begins with it.
+/// The constants that a guest knows. A `*` stands for any letters.
 const CONSTANTS: [(&str, &[&str]); 16] = [
     ("cranos-kernel/src/gpu_bridge.rs", &["VENUS_SHM_GUEST_BASE"]),
     ("cranos-kernel/src/live_window.rs", &["SURFACE_META_*"]),
@@ -30,7 +30,10 @@ const CONSTANTS: [(&str, &[&str]); 16] = [
     ("cranos-runtime/src/vfs_bridge.rs", &["*"]),
     ("cranos-runtime/src/virtio_balloon.rs", &["VIRTIO_*", "BALLOON_*"]),
     ("cranos-runtime/src/vm_snapshot.rs", &["SNAPSHOT_COOKIE_*", "SNAP_FLAG_*"]),
-    ("cranos-runtime/src/window_protocol_v2.rs", &["*"]),
+    (
+        "cranos-runtime/src/window_protocol_v2.rs",
+        &["WM_V2_*", "CLOSE_REQUEST", "POINTER_LEAVE", "SCALE_*", "STATE_*", "REQUEST_SHIFT", "META_*", "PRESENT_*"],
+    ),
 ];
 /// The numbers of the calls to CranOS begin with these digits.
 const CALL: &str = "0xC4A0_";

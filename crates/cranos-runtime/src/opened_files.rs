@@ -142,9 +142,20 @@ impl OpenedFiles {
         self.keep(|owner, file| owner != program || file.number != number)
     }
 
-    /// Keeps only the files of programs that are still there. Returns `true` when the list changed.
-    pub fn keep_programs(&mut self, is_there: impl Fn(&str) -> bool) -> bool {
-        self.keep(|owner, _| is_there(owner))
+    /// The person removed this program. Returns `true` when the list changed.
+    pub fn remove_program(&mut self, program: &str) -> bool {
+        self.keep(|owner, _| owner != program)
+    }
+
+    /// The key of a program changed. The part after the first "+" names settings, for example the
+    /// graphics. Another program in the same place gets no file of the old one.
+    pub fn rename_program(&mut self, old: &str, new: &str) -> bool {
+        let changed = self.keep(|owner, _| owner != new);
+        if old.split('+').next() != new.split('+').next() {
+            return self.remove_program(old) | changed;
+        }
+        let files = self.0.iter_mut().filter(|(owner, _)| owner == old);
+        files.map(|(owner, _)| *owner = new.into()).count() > 0 || changed
     }
 
     fn keep(&mut self, stays: impl Fn(&str, &OpenedFile) -> bool) -> bool {

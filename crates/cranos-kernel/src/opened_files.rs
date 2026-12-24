@@ -135,11 +135,14 @@ pub fn poll() {
     change(|files| files.opened(&look.program, file));
 }
 
-/// Ends the lists of the programs that the person removed. A new program with the name of an old one
-/// starts with an empty list.
-pub fn programs_changed() {
-    let catalog = live_window::catalog();
-    change(|files| files.keep_programs(|program| catalog.iter().any(|entry| container_key(entry) == program)));
+/// The person removed this program. A new program with its name starts with an empty list.
+pub fn removed(program: &str) {
+    change(|files| files.remove_program(program));
+}
+
+/// The settings of a program gave it a new key.
+pub fn renamed(old: &str, new: &str) {
+    change(|files| files.rename_program(old, new));
 }
 
 fn keep(look: Look, ticket: Option<RpcTicket>) {

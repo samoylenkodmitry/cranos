@@ -461,6 +461,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     if let Some(index) = index {
         let (old, new) = (container_key(&catalog[index]), container_key(&next[index]));
         if old != new {
+            crate::opened_files::renamed(&old, &new);
             update_and_save(|cfg| cfg.rename_container(&old, &new)).map_err(|e| {
                 format!("The app is saved. Its place in the dock and its startup choice are not: {e}")
             })?;
@@ -519,8 +520,10 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
     if index >= next.len() {
         return Err(String::from("container index out of range"));
     }
-    let app = BootApp::Container(container_key(&next.remove(index)));
+    let key = container_key(&next.remove(index));
     live_window::save_catalog_edit(next, Some(index))?;
+    crate::opened_files::removed(&key);
+    let app = BootApp::Container(key);
     // The dock shows no icon for a program without a catalog entry, also when this fails.
     if dock().contains(&app)
         && let Err(e) = update_and_save(|cfg| cfg.dock.keep(&app, false))

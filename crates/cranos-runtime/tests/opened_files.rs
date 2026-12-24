@@ -64,9 +64,21 @@ fn the_person_takes_a_file_away() {
     assert!(files.forget(WRITER, 1));
     assert!(!files.forget(WRITER, 1));
     assert_eq!((numbers(&files, WRITER, NOW), numbers(&files, BROWSER, NOW)), (vec![], vec![1]));
-    // The person removes the program.
-    assert!(files.keep_programs(|program| program != BROWSER));
+    assert!(files.remove_program(BROWSER));
+    assert!(!files.remove_program(BROWSER));
     assert_eq!(files, OpenedFiles::new());
+}
+
+#[test]
+fn a_changed_setting_keeps_the_files_and_another_program_gets_none() {
+    let mut files = OpenedFiles::new();
+    files.opened(WRITER, file(1, NOW));
+    let venus = format!("{WRITER}+venus");
+    assert!(files.rename_program(WRITER, &venus));
+    assert_eq!((numbers(&files, WRITER, NOW), numbers(&files, &venus, NOW)), (vec![], vec![1]));
+    assert!(files.rename_program(&venus, BROWSER));
+    assert_eq!(files, OpenedFiles::new());
+    assert!(!files.rename_program(WRITER, BROWSER));
 }
 
 #[test]

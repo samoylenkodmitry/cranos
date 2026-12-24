@@ -156,7 +156,6 @@ pub fn save_catalog_edit(
     // installed, edited, or removed catalog entries appear immediately in `/apps` and Apps UI.
     let _ = crate::app_registry::refresh();
     crate::program_icons::look_again();
-    crate::opened_files::programs_changed();
     Ok(next)
 }
 

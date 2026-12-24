@@ -101,6 +101,13 @@ pub struct RtcDateTime {
     pub second: u8,
 }
 
+impl RtcDateTime {
+    /// A clock that lost its power can give a month or a day that does not exist.
+    pub fn is_date(&self) -> bool {
+        (1..=12).contains(&self.month) && (1..=31).contains(&self.day)
+    }
+}
+
 static IS_HYPERVISOR: AtomicBool = AtomicBool::new(false);
 static HAS_AMD_PSTATES: AtomicBool = AtomicBool::new(false);
 static HAS_AMD_SMN_TEMP: AtomicBool = AtomicBool::new(false);
@@ -1116,7 +1123,8 @@ pub fn rtc_utc() -> RtcDateTime {
         dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
     );
     let boot_epoch = unix_secs.saturating_sub(cpu::now_nanos() / 1_000_000_000);
-    if boot_epoch != 0 {
+    // A clock without power gives impossible dates. A guest must not get a time from them.
+    if boot_epoch != 0 && dt.is_date() {
         RTC_BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Release);
     }
     dt

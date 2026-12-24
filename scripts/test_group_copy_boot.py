@@ -113,6 +113,8 @@ def first_boot(s, limit):
     print(f"PASS a start of the other program continues the first one after {ms:.0f} ms", flush=True)
     s.close(surface)
     wait_for("saved copy", lambda: not s.d.get("/vm/snapshots")["saving"], 60)
+    # The journal of the volume takes the mark of the home to the disk each second.
+    time.sleep(3)
     return now
 
 

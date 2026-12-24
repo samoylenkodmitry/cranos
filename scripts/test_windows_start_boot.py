@@ -36,6 +36,7 @@ SCREENS = {
     "firmware": ("tianocore", "start boot option"),
     "repair": ("automatic repair", "diagnosing your pc", "recovery"),
     "stop error": ("ran into a problem", "stop code"),
+    "devices": ("getting devices ready", "getting ready"),
     "update": ("working on updates", "getting windows ready", "don't turn off"),
     "greeting": ("welcome", "preparing windows"),
     "sign-in": ("password", "sign-in options", "enter your pin", "i forgot my pin"),
@@ -109,7 +110,7 @@ def say(text: str) -> None:
 
 def watch(guest: Guest, seconds: int, ready) -> float:
     """Prints the state of the guest until `ready` finds what it wants."""
-    before = b""
+    before, kinds = b"", ""
     while (now := time.monotonic() - guest.begin) < seconds:
         time.sleep(8)
         state, picture = guest.call("/vm/uefi/status"), guest.picture()
@@ -121,6 +122,9 @@ def watch(guest: Guest, seconds: int, ready) -> float:
             f"dark={sum(p < 16 for p in picture) / max(len(picture), 1):.2f} "
             f"changed={changed(before, picture):.3f} screen={guest.screen()} agent={agent['phase']} "
             f"stop_error={state['stop_error']!r}")
+        if state.get("layer_kinds", "") != kinds:
+            kinds = state["layer_kinds"]
+            say(f"         {kinds}")
         before = picture
         assert state["running"], f"the guest ended: {state['shutdown_reason']!r} {state['last_error']!r}"
         if ready(state):
@@ -136,19 +140,26 @@ def wait_ended(guest: Guest, seconds: int) -> dict:
     return state
 
 
-def open_program(guest: Guest) -> tuple[float, dict]:
-    """Opens the editor of Windows and waits for its first picture."""
-    begin = time.monotonic()
-    before = guest.call("/vm/uefi/status")["win_agent"]["frames_decoded"] if guest.begin < begin - 60 else 0
+def open_program(guest: Guest, disk: int) -> None:
+    """Starts a container out of the copy and opens the editor of Windows at once. The time counts from
+    the click to the first picture of the window."""
+    start(guest, disk, "agent", True)
     reply = guest.call("/vm/uefi/launch_app", {"exe": PROGRAM, "label": "Editor"})
     assert reply.get("ok"), reply
+    connected = 0.0
     while True:
-        agent = guest.call("/vm/uefi/status")["win_agent"]
-        if agent["mapped_windows"] and agent["frames_decoded"] > before:
-            return time.monotonic() - begin, agent
-        assert not agent["launches_failed"], "Windows did not start the program"
-        assert time.monotonic() - begin < 300, f"no window: {agent['phase']} launches={agent['launches_sent']}"
+        state = guest.call("/vm/uefi/status")
+        agent, now = state["win_agent"], time.monotonic() - guest.begin
+        assert state["running"], f"the container ended: {state['shutdown_reason']!r} {state['last_error']!r}"
+        connected = connected or (now if agent["phase"] == "ready" else 0.0)
+        if agent["mapped_windows"] and agent["frames_decoded"]:
+            break
+        assert not agent["launches_failed"], f"Windows did not start the program: {agent['last_launch_error']!r}"
+        assert now < 300, f"no window: phase={agent['phase']} launches={agent['launches_sent']}"
         time.sleep(0.02)
+    assert state["started_from"] == "copy", f"{state['started_from']} {state['copy_refused']!r}"
+    say(f"first picture of the program after {now:.2f} s, agent connected after {connected:.2f} s, "
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied")
 
 
 def start(guest: Guest, disk: int, network: str, container: bool) -> None:
@@ -161,12 +172,24 @@ def start(guest: Guest, disk: int, network: str, container: bool) -> None:
 
 
 def in_container(guest: Guest, disk: int, seconds: int) -> None:
-    """The agent opens instead of the desktop. CranOS stores this Windows and starts the editor in a copy."""
+    """The agent opens instead of the desktop. CranOS stores this Windows and opens a program in two copies."""
     start(guest, disk, "agent", True)
     ready = watch(guest, seconds, lambda state: state["win_agent"]["phase"] == "ready")
     say(f"the agent is ready after {ready:.0f} s")
     end = time.monotonic() + 60
     watch(guest, seconds + 120, lambda state: time.monotonic() > end)
+    guest.call("/vm/uefi/store", {})
+    begin = time.monotonic()
+    state = wait_ended(guest, 60)
+    stored = guest.call("/vm/uefi/stored")
+    say(f"stored after {time.monotonic() - begin:.1f} s: {stored}")
+    assert stored["present"], state["store_error"]
+    for _ in range(2):
+        open_program(guest, disk)
+        end = time.monotonic() + 40
+        watch(guest, 60, lambda state: time.monotonic() > end)
+        guest.call("/vm/uefi/stop", {})
+        wait_ended(guest, 30)
 
 
 def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:

@@ -3,6 +3,9 @@
 //! The program counts with a timer of the firmware. At each step it reads one block of its disk,
 //! writes the new count there and prints one line to COM1. Between two steps the processor halts.
 //! A guest that goes on from a stored copy prints the next count, not the first one.
+//!
+//! With the text `WORK` in the block after the count the processor never halts. It works with values in
+//! all its registers between two steps and stops the program when one of them changes.
 #![no_std]
 #![no_main]
 
@@ -47,7 +50,9 @@ struct BootServices {
     create_event: unsafe extern "efiapi" fn(u32, usize, usize, *const u8, *mut Handle) -> Status,
     set_timer: unsafe extern "efiapi" fn(Handle, u32, u64) -> Status,
     wait_for_event: unsafe extern "efiapi" fn(usize, *const Handle, *mut usize) -> Status,
-    events: [usize; 6],
+    events: [usize; 3],
+    check_event: unsafe extern "efiapi" fn(Handle) -> Status,
+    protocols: [usize; 2],
     handle_protocol: unsafe extern "efiapi" fn(Handle, *const [u8; 16], *mut *const BlockIo) -> Status,
     images: [usize; 12],
     set_watchdog: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
@@ -194,6 +199,53 @@ unsafe fn whole_disk(boot: &BootServices) -> &'static BlockIo {
     stop()
 }
 
+/// Works for a while with a value in each free register. The processor leaves the guest at each `cpuid`.
+/// Returns the number of the registers that lost their value.
+unsafe fn work(seed: u64) -> u64 {
+    let values: [u64; 32] = core::array::from_fn(|i| seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i as u32 * 2) ^ i as u64);
+    let mut after = [0u64; 32];
+    let mut numbers = [0u64; 7];
+    unsafe {
+        asm!(
+            "push rbx",
+            "push rbp",
+            "movdqu xmm0, [rsi]", "movdqu xmm1, [rsi+16]", "movdqu xmm2, [rsi+32]", "movdqu xmm3, [rsi+48]",
+            "movdqu xmm4, [rsi+64]", "movdqu xmm5, [rsi+80]", "movdqu xmm6, [rsi+96]", "movdqu xmm7, [rsi+112]",
+            "movdqu xmm8, [rsi+128]", "movdqu xmm9, [rsi+144]", "movdqu xmm10, [rsi+160]", "movdqu xmm11, [rsi+176]",
+            "movdqu xmm12, [rsi+192]", "movdqu xmm13, [rsi+208]", "movdqu xmm14, [rsi+224]", "movdqu xmm15, [rsi+240]",
+            "mov r9, [rsi]", "mov r10, [rsi+8]", "mov r11, [rsi+16]", "mov r12, [rsi+24]",
+            "mov r13, [rsi+32]", "mov r14, [rsi+40]", "mov rbp, [rsi+48]",
+            "mov r15d, 300",
+            "2:",
+            "xor eax, eax",
+            "xor ecx, ecx",
+            "cpuid",
+            "mov ecx, 2000",
+            "3:",
+            "dec ecx",
+            "jnz 3b",
+            "dec r15d",
+            "jnz 2b",
+            "movdqu [rdi], xmm0", "movdqu [rdi+16], xmm1", "movdqu [rdi+32], xmm2", "movdqu [rdi+48], xmm3",
+            "movdqu [rdi+64], xmm4", "movdqu [rdi+80], xmm5", "movdqu [rdi+96], xmm6", "movdqu [rdi+112], xmm7",
+            "movdqu [rdi+128], xmm8", "movdqu [rdi+144], xmm9", "movdqu [rdi+160], xmm10", "movdqu [rdi+176], xmm11",
+            "movdqu [rdi+192], xmm12", "movdqu [rdi+208], xmm13", "movdqu [rdi+224], xmm14", "movdqu [rdi+240], xmm15",
+            "mov [r8], r9", "mov [r8+8], r10", "mov [r8+16], r11", "mov [r8+24], r12",
+            "mov [r8+32], r13", "mov [r8+40], r14", "mov [r8+48], rbp",
+            "pop rbp",
+            "pop rbx",
+            in("rsi") values.as_ptr(), in("rdi") after.as_mut_ptr(), in("r8") numbers.as_mut_ptr(),
+            out("rax") _, out("rcx") _, out("rdx") _, out("r9") _, out("r10") _, out("r11") _, out("r12") _,
+            out("r13") _, out("r14") _, out("r15") _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _, out("xmm6") _,
+            out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _, out("xmm12") _,
+            out("xmm13") _, out("xmm14") _, out("xmm15") _,
+        );
+    }
+    let wrong = |one: &[u64], two: &[u64]| one.iter().zip(two).filter(|(a, b)| a != b).count() as u64;
+    wrong(&values, &after) + wrong(&values[..7], &numbers)
+}
+
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
     let (boot, runtime) = unsafe { (&*(*st).boot, &*(*st).runtime) };
@@ -218,8 +270,16 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         let mut notes = [0u64; 1024];
         let mut sector = Sector([0; 64]);
         let mut n = 0u64;
+        check("read", (disk.read)(disk, media, BLOCK + 1, 512, sector.0.as_mut_ptr().cast()));
+        let works = sector.0[0] == u64::from_le_bytes(*b"WORK\0\0\0\0");
         loop {
-            check("wait", (boot.wait_for_event)(1, &timer, &mut index));
+            if works {
+                while (boot.check_event)(timer) != 0 {
+                    check("work", work(n + 1) as Status);
+                }
+            } else {
+                check("wait", (boot.wait_for_event)(1, &timer, &mut index));
+            }
             n += 1;
             check("read", (disk.read)(disk, media, BLOCK, 512, sector.0.as_mut_ptr().cast()));
             let on_disk = sector.0[0];

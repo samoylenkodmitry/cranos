@@ -1,4 +1,4 @@
-//! The stored guest. CranOS stops a started Windows at a halt and keeps its memory, its processor,
+//! The stored guest. CranOS stops a started Windows between two instructions and keeps its memory, its processor,
 //! its devices and its changed disk blocks. Each new container goes on from this copy.
 //!
 //! A container reads the memory and the disk blocks of the copy. A write makes a private piece first,
@@ -49,8 +49,8 @@ impl Drop for StoredGuest {
     }
 }
 
-/// The parts of a halted guest that its loop owns.
-pub(super) struct Halted<'a> {
+/// The parts of a stopped guest that its loop owns.
+pub(super) struct Stopped<'a> {
     pub vmcb: u64,
     pub vm_id: SparseVmId,
     pub npt: &'a NptTable,
@@ -72,6 +72,7 @@ pub(super) struct Registers {
     pub spec_ctrl: u64,
     pub apic_base: u64,
     pub irr: [u64; 4],
+    pub halted: bool,
 }
 
 /// Names everything on which the memory of a guest depends.
@@ -146,14 +147,14 @@ pub(super) fn find(
 /// Makes the copy from a guest that never runs again. Nothing is copied: the memory and the disk layer
 /// change their owner. After an error the guest is unchanged and can go on.
 ///
-/// The guest is halted and the caller has no event for it, so no instruction and no request of a
+/// The guest is between two instructions and has no event on its way, so no request of a
 /// device is half done. The devices work inside the loop of the guest, and nobody else writes there.
 pub(super) fn keep(
-    guest: Halted<'_>,
+    guest: Stopped<'_>,
     disk: &mut UefiDiskSet,
     source: WinSourceFingerprint,
 ) -> Result<(), String> {
-    let Halted { vmcb, exec, now_ns, now_tsc, registers, .. } = guest;
+    let Stopped { vmcb, exec, now_ns, now_tsc, registers, .. } = guest;
     let kernel_devices = {
         let mut blob = BinWriter::new();
         exec.legacy.save(&mut blob);
@@ -203,7 +204,7 @@ pub(super) fn keep(
             spec_ctrl: registers.spec_ctrl,
             apic_base_msr: registers.apic_base,
             lapic_irr: registers.irr,
-            halted: true,
+            halted: registers.halted,
         },
         lapic: exec.lapic.snapshot_state(now_tsc),
         bochs_fb_gpa: guest.picture_gpa,
@@ -241,7 +242,7 @@ pub(super) fn keep(
         agent: guest.agent,
         starts: AtomicU64::new(0),
     });
-    kprintln!("[uefi] stored the halted guest: {}", copy.describe());
+    kprintln!("[uefi] stored the guest: {}", copy.describe());
     // The old copy gives its memory back after the lock is free.
     let old = STORED.lock().replace(copy);
     drop(old);
@@ -320,7 +321,7 @@ impl StoredGuest {
         Ok(())
     }
 
-    /// Puts the processor back, halted as it was.
+    /// Puts the processor back as it was.
     ///
     /// # Safety
     /// `vmcb` is the control block of a guest that has not run yet. Its control fields are set.
@@ -357,6 +358,7 @@ impl StoredGuest {
             spec_ctrl: cpu.spec_ctrl,
             apic_base: cpu.apic_base_msr,
             irr: cpu.lapic_irr,
+            halted: cpu.halted,
         }
     }
 

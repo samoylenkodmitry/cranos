@@ -12,6 +12,8 @@ disk and prints one line for each step. The test does this in one run of CranOS:
 4. The hashes of the stored copy stay the same.
 5. Another memory size starts the firmware and keeps the copy.
 6. One changed byte on the disk starts the firmware. CranOS names the reason and drops the copy.
+7. A second guest never halts. CranOS stores it in the middle of its work, and two containers go on with
+   the same values in all registers.
 
 The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and the Rust target x86_64-unknown-uefi.
 """
@@ -35,6 +37,8 @@ from test_uefi_vm_boot import build_ext4_with_files
 
 SCRIPTS = Path(__file__).resolve().parent
 IMAGE = "/cranos/stored_probe.img"
+WORKING_IMAGE = "/cranos/working_probe.img"
+BLOCK = 1000
 FIELDS = "n born disk memory_wrong tsc hpet pm ref page clock".split()
 LINE = re.compile("STORED_PROBE " + " ".join(rf"{name}=(\d+)" for name in FIELDS))
 STEP = 0.2
@@ -55,10 +59,10 @@ class Cranos:
     def status(self) -> dict:
         return self.call("/vm/uefi/status")
 
-    def start(self, mem_mib: int = 512) -> float:
+    def start(self, mem_mib: int = 512, image: str = IMAGE) -> float:
         begin = time.monotonic()
         reply = self.call("/vm/uefi/boot", {
-            "firmware": "vol0:/cranos/OVMF.fd", "disk": f"vol0:{IMAGE}", "mem_mib": mem_mib,
+            "firmware": "vol0:/cranos/OVMF.fd", "disk": f"vol0:{image}", "mem_mib": mem_mib,
             "max_ms": 0, "window": False, "background": True, "title": "Stored guest"})
         assert reply.get("ok"), reply
         return begin
@@ -248,6 +252,23 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     assert not cranos.call("/vm/uefi/stored")["present"], "the copy of an older disk must go"
     assert cranos.guest_memory() == 0, "the dropped copy left memory behind"
 
+    working = Run(cranos, image=WORKING_IMAGE)
+    working.until(lambda seen: seen[-1]["n"] >= 8)
+    before = cranos.status()["hlt_count"]
+    working.until(lambda seen: seen[-1]["n"] >= 12)
+    assert cranos.status()["hlt_count"] == before, "the guest halts, so this is no test of its work"
+    state = working.take(cranos.store())
+    assert state["shutdown_reason"] == "stored", state["store_error"]
+    last = working.seen[-1]
+    for what in ("first container of the working guest", "second container of the working guest"):
+        container = Run(cranos, image=WORKING_IMAGE)
+        state = container.until(lambda seen: seen[-1]["n"] >= last["n"] + 15)
+        assert state["started_from"] == "copy", state["copy_refused"]
+        first = container.seen[0]
+        assert (first["born"], first["n"], first["disk"]) == (last["born"], last["n"] + 1, last["n"]), (first, last)
+        check_steps(container.seen, what)
+        cranos.stop()
+
 
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -265,8 +286,14 @@ def main() -> None:
                             str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
         image, esp, data = tmp / "probe.img", tmp / "esp.img", tmp / "data.img"
         build_image(str(guest), str(image), None)
+        working = tmp / "working.img"
+        shutil.copyfile(image, working)
+        with open(working, "r+b") as file:
+            file.seek((BLOCK + 1) * 512)
+            file.write(b"WORK")
         build_image(str(args.efi), str(esp), None)
-        build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image})
+        build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image,
+                                     f"cranos_root{WORKING_IMAGE}": working})
         try:
             probe(tmp, esp, model_disk=data, exercise=lambda port: exercise(Cranos(port), data))
         finally:

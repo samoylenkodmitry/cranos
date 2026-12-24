@@ -2971,7 +2971,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             guest_spec_ctrl = registers.spec_ctrl;
             apic_base_msr = registers.apic_base;
             lapic_irr = registers.irr;
-            hlt_ctrl.on_vmexit_hlt();
+            if registers.halted {
+                hlt_ctrl.on_vmexit_hlt();
+            }
         }
         let mut flushed_moves = 0u64;
         let mut shutdown_reason = String::new();
@@ -3199,56 +3201,60 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
         let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
         let eventinj_valid = (unsafe { rd_u64(vmcb, VMCB_EVENTINJ) } & (1 << 31)) != 0;
-        match hlt_ctrl.prepare_entry(
+        let entry = hlt_ctrl.prepare_entry(
             &mut exec.lapic,
             &mut lapic_irr,
             rflags,
             shadow,
             eventinj_valid,
-        ) {
-            VcpuEntryAction::StayHalted => {
-                if UEFI_STORE_REQ.swap(false, Ordering::AcqRel) {
-                    let mut flash = alloc::vec![0u8; fw_bytes.len()];
-                    unsafe { read_flash_slice(&flash_frames, fw_start_off, &mut flash) };
-                    let done = if started_from != "firmware" {
-                        Err(String::from("this guest came from a stored one"))
-                    } else if flash[fw_varstore_len..] != fw_bytes[fw_varstore_len..] {
-                        Err(String::from("the guest changed its firmware"))
-                    } else {
-                        flash.truncate(fw_varstore_len);
-                        let halted = stored::Halted {
-                            vmcb,
-                            vm_id,
-                            npt: &npt,
-                            exec: &exec,
-                            picture: &fb_frames,
-                            picture_gpa: bochs_fb_gpa,
-                            varstore: flash,
-                            now_ns,
-                            now_tsc,
-                            registers: stored::Registers {
-                                xcr0: guest_xcr0,
-                                tsc_aux: guest_tsc_aux,
-                                spec_ctrl: guest_spec_ctrl,
-                                apic_base: apic_base_msr,
-                                irr: lapic_irr,
-                            },
-                            agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
-                        };
-                        stored::source_of(&fw_bytes, &disk, ram_bytes)
-                            .and_then(|source| stored::keep(halted, &mut disk, source))
-                    };
-                    match done {
-                        Ok(()) => {
-                            shutdown_reason = String::from("stored");
-                            break;
-                        }
-                        Err(why) => {
-                            kprintln!("[uefi] cannot store this guest: {why}");
-                            UEFI_STATUS.lock().store_error = why;
-                        }
-                    }
+        );
+        // A guest without an event on its way is between two instructions, so CranOS can store it now.
+        let between = shadow & 1 == 0 && !eventinj_valid && !matches!(entry, VcpuEntryAction::Run { inject_vector: Some(_), .. });
+        if between && UEFI_STORE_REQ.swap(false, Ordering::AcqRel) {
+            let mut flash = alloc::vec![0u8; fw_bytes.len()];
+            unsafe { read_flash_slice(&flash_frames, fw_start_off, &mut flash) };
+            let done = if started_from != "firmware" {
+                Err(String::from("this guest came from a stored one"))
+            } else if flash[fw_varstore_len..] != fw_bytes[fw_varstore_len..] {
+                Err(String::from("the guest changed its firmware"))
+            } else {
+                flash.truncate(fw_varstore_len);
+                let stopped = stored::Stopped {
+                    vmcb,
+                    vm_id,
+                    npt: &npt,
+                    exec: &exec,
+                    picture: &fb_frames,
+                    picture_gpa: bochs_fb_gpa,
+                    varstore: flash,
+                    now_ns,
+                    now_tsc,
+                    registers: stored::Registers {
+                        xcr0: guest_xcr0,
+                        tsc_aux: guest_tsc_aux,
+                        spec_ctrl: guest_spec_ctrl,
+                        apic_base: apic_base_msr,
+                        irr: lapic_irr,
+                        halted: hlt_ctrl.is_halted(),
+                    },
+                    agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
+                };
+                stored::source_of(&fw_bytes, &disk, ram_bytes)
+                    .and_then(|source| stored::keep(stopped, &mut disk, source))
+            };
+            match done {
+                Ok(()) => {
+                    shutdown_reason = String::from("stored");
+                    break;
                 }
+                Err(why) => {
+                    kprintln!("[uefi] cannot store this guest: {why}");
+                    UEFI_STATUS.lock().store_error = why;
+                }
+            }
+        }
+        match entry {
+            VcpuEntryAction::StayHalted => {
                 let capture_debug =
                     now_ns.saturating_sub(last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS;
                 let snap = UefiScalarSnap {

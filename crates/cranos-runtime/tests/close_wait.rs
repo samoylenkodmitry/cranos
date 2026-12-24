@@ -1,6 +1,13 @@
-use cranos_runtime::close_wait::{CloseWait, Order, Progress, SAVE_NS, SaveOrder, Step, TAKE_NS};
+use cranos_runtime::close_wait::{CloseWait, Order, Progress, SAVE_NS, SaveOrder, Step, TAKE_NS, cannot_save_text};
 
 const END: Order = Order::SaveAndEnd;
+
+/// The order for a guest whose memory CranOS can copy.
+fn with_copies() -> SaveOrder {
+    let order = SaveOrder::new();
+    order.open(true);
+    order
+}
 
 #[test]
 fn a_guest_reads_its_order_until_it_is_done() {
@@ -17,7 +24,7 @@ fn a_guest_reads_its_order_until_it_is_done() {
 
 #[test]
 fn a_program_that_still_saves_is_not_ended_by_force() {
-    let order = SaveOrder::new();
+    let order = with_copies();
     order.give(END);
     let mut wait = CloseWait::new(0, 0);
     assert_eq!(wait.update(TAKE_NS - 1, Some(&order)), Step::Wait);
@@ -50,7 +57,7 @@ fn a_program_without_a_copy_still_writes_its_files() {
 
 #[test]
 fn a_program_that_never_asks_for_its_order_ends_in_the_ordinary_way() {
-    let order = SaveOrder::new();
+    let order = with_copies();
     order.give(END);
     let mut wait = CloseWait::new(0, 5);
     assert_eq!(wait.update(TAKE_NS + 4, Some(&order)), Step::Wait);
@@ -60,7 +67,7 @@ fn a_program_that_never_asks_for_its_order_ends_in_the_ordinary_way() {
 
 #[test]
 fn a_program_that_could_not_save_ends_in_the_ordinary_way() {
-    let order = SaveOrder::new();
+    let order = with_copies();
     order.give(END);
     order.take();
     let mut quick = CloseWait::new(0, 0);
@@ -80,4 +87,43 @@ fn a_program_without_a_way_to_save_does_not_wait() {
     let mut wait = CloseWait::new(0, 0);
     wait.cannot_save(7);
     assert_eq!(wait.update(7, None), Step::Quit);
+}
+
+#[test]
+fn a_program_goes_on_when_its_guest_cannot_save() {
+    let order = with_copies();
+    order.give(END);
+    let mut wait = CloseWait::new(0, 0);
+    order.take();
+    assert_eq!(wait.update(1, Some(&order)), Step::Wait);
+    assert!(order.refuse(), "the unsaved work is only in the program");
+    // The desktop asks at once, and the guest gets the order no second time.
+    assert_eq!((wait.update(2, Some(&order)), order.take()), (Step::Quit, 0));
+    assert!(!order.copies(), "the next close is a question from the start");
+
+    // A copy of an open program. The guest must not stand still again and again.
+    let order = with_copies();
+    order.give(Order::Checkpoint);
+    assert_eq!((order.take(), order.refuse(), order.take()), (1, true, 0));
+
+    // The desktop took the order back before the report.
+    let order = with_copies();
+    assert!(order.refuse());
+
+    // The person has accepted the loss.
+    let order = with_copies();
+    order.give(Order::WriteAndEnd);
+    assert_eq!((order.take(), order.refuse(), order.take()), (2, false, 2));
+}
+
+#[test]
+fn the_log_names_the_program_that_holds_the_graphics_card() {
+    let text = cannot_save_text("Notes", u64::from_le_bytes(*b"gedit\0\0\0"));
+    assert_eq!(
+        text,
+        "Notes: CranOS cannot keep the memory, because the program 'gedit' in the container holds the graphics card"
+    );
+    assert!(cannot_save_text("Notes", u64::from_le_bytes(*b"long-nam")).contains("'long-nam'"));
+    // A guest can send anything.
+    assert!(cannot_save_text("Notes", u64::from_le_bytes(*b"\x1b[31m\0\0\0")).contains("because a program in"));
 }

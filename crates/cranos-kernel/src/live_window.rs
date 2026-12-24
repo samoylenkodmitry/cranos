@@ -3635,6 +3635,11 @@ pub fn quit(surface: u64) -> bool {
     end_guest(surface, |_| false)
 }
 
+/// The name of the program or of the container in the log.
+pub fn guest_label(id: Binding) -> String {
+    windows().find(id).map_or_else(String::new, |w| w.label(&catalog()))
+}
+
 /// Quits the programs of these windows in order. The other programs of a shared guest go on.
 pub fn quit_programs(hosts: &[HostWindowId]) {
     let mut programs = Vec::new();

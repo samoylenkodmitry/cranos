@@ -57,6 +57,11 @@ def exercise(client, log_path, capture):
     session = start_entry(d, THREE)
     wait_windows(d, "three windows", lambda ws: len(ws) == 3)
     fresh = titles()
+    # A program without a first picture ends after 34 s. The pictures of its own windows count too.
+    for _ in range(60):
+        time.sleep(1)
+        assert titles() == fresh, (titles(), log_path.read_text(errors="replace")[-1500:])
+    print("PASS a program with own windows stays open", flush=True)
     key("a")
     wait("a key", lambda: titles() != fresh)
     before = titles()

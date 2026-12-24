@@ -33,10 +33,12 @@ const READ_ONLY: &str = "This disk is read-only now, so CranOS cannot write to t
 struct World {
     settled: bool,
     now: u64,
+    /// The disk answers so many readers. Then it is silent.
+    answers: usize,
     /// The step and the path of each request that the service got.
     requests: Vec<(u32, String)>,
 }
-static WORLD: Mutex<World> = Mutex::new(World { settled: true, now: 0, requests: Vec::new() });
+static WORLD: Mutex<World> = Mutex::new(World { settled: true, now: 0, answers: usize::MAX, requests: Vec::new() });
 
 fn world() -> MutexGuard<'static, World> {
     WORLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -82,6 +84,21 @@ mod ext4 {
             assert_eq!(bytes, 8192);
             Ok((0, 512, blocks(START + 4096)))
         }
+    }
+}
+
+mod read_later {
+    pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
+        std::future::poll_fn(|_| {
+            let mut world = super::world();
+            let Some(left) = world.answers.checked_sub(1) else {
+                return super::Poll::Pending;
+            };
+            world.answers = left;
+            super::Poll::Ready(())
+        })
+        .await;
+        reader()
     }
 }
 
@@ -196,7 +213,7 @@ fn boot() -> MutexGuard<'static, ()> {
     *RPC_BROKER.lock() = Default::default();
     RPC.start(0);
     RPC.abort(0);
-    *world() = World { settled: true, now: 0, requests: Vec::new() };
+    *world() = World { settled: true, now: 0, answers: usize::MAX, requests: Vec::new() };
     lock
 }
 
@@ -344,6 +361,27 @@ fn the_desktop_runs_while_the_service_looks_for_the_blocks() {
     assert!(is(&[TAKE]));
     drop(claim);
     assert!(is(&[RELEASE]));
+}
+
+#[test]
+fn a_service_that_starts_during_a_slow_read_owns_the_file() {
+    let _lock = boot();
+    // The disk is silent at the path of the file, at the journal or at the blocks.
+    for (answers, expected) in [(0, "a question"), (1, LATER), (2, LATER)] {
+        world().answers = answers;
+        let mut slow = take();
+        assert!(poll(&mut slow).is_pending());
+        let generation = mount(true, true);
+        world().answers = usize::MAX;
+        if expected == LATER {
+            assert_eq!(error(&mut slow), LATER, "{answers}");
+        } else {
+            assert!(poll(&mut slow).is_pending() && serve(0, &parts(START + 65536)));
+            assert_eq!(result(&mut slow).unwrap().extents, blocks(START + 65536));
+        }
+        unmount(generation);
+    }
+    assert!(result(&mut take()).is_ok());
 }
 
 #[test]

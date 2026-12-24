@@ -5781,6 +5781,10 @@ pub async fn run_installed_with_handoff(
         }
         None
     };
+    // This start changes the home. An older CranOS must not continue from a refused copy after it.
+    if app_snap_candidate.is_none() && target.home.is_some() {
+        let _ = crate::vm_snapshot_store::forget(&app_key);
+    }
     // The template is large too. A program with its own memory does not need it.
     let base_snap_candidate = if app_snap_candidate.is_none()
         && base_compatible_target

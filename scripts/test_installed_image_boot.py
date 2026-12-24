@@ -114,12 +114,13 @@ class Person(links.Links):
         assert found >= 40, (place, control, wanted, found)
 
     def types(self):
-        """The desktop knows the types from the package. Without the list, Firefox does not fit a text."""
+        """The first menu of Open With has the programs whose package names the type. The second has the rest."""
         for name in ("photo.png", "page.html", "note.txt"):
             path = urllib.parse.quote(f"{FOLDER}/{name}", safe="")
             found = [c for c in self.d.get(f"/intents?path={path}")["candidates"] if c["target"].startswith("container:")]
-            fits = [c["target"] for c in found if "zero-copy" in c["detail"]]
-            assert fits == [FIREFOX] == [found[0]["target"]], (name, found)
+            first = [c["target"] for c in found if c["fits"]]
+            assert first == [FIREFOX] == [found[0]["target"]], (name, found)
+            assert {c["target"] for c in found} == set(PROGRAMS), (name, found)
         print("PASS the desktop knows the file types of the installed programs", flush=True)
 
     def open_page(self):

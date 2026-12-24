@@ -100,25 +100,41 @@ def make_pkg(
     make_archive(path, [(".PKGINFO", pkginfo, 0o644), *files])
 
 
-def write_repo_db(path: Path, entries: list[dict]) -> None:
+def read_pkginfo(path: Path) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    with tarfile.open(path, "r:*") as tar:
+        raw = tar.extractfile(".PKGINFO").read().decode("utf-8")
+    for line in raw.splitlines():
+        if " = " not in line:
+            continue
+        key, val = line.split(" = ", 1)
+        fields.setdefault(key.strip(), []).append(val.strip())
+    return fields
+
+
+def write_repo_db(path: Path, pkg_files: list[Path]) -> None:
     db_files: list[tuple[str, bytes, int]] = []
-    for entry in entries:
-        file: Path = entry["file"]
+    for file in pkg_files:
+        info = read_pkginfo(file)
+        name = info["pkgname"][0]
+        version = info["pkgver"][0]
+        arch = info["arch"][0]
+        isize = info["size"][0]
         data = file.read_bytes()
         fields = [
             ("FILENAME", [file.name]),
-            ("NAME", [entry["name"]]),
-            ("VERSION", [entry["version"]]),
-            ("ARCH", [entry["arch"]]),
+            ("NAME", [name]),
+            ("VERSION", [version]),
+            ("ARCH", [arch]),
             ("PACKAGER", ["Test <packager@example.org>"]),
             ("CSIZE", [str(len(data))]),
-            ("ISIZE", [str(entry.get("isize", 4096))]),
+            ("ISIZE", [isize]),
             ("SHA256SUM", [hashlib.sha256(data).hexdigest()]),
         ]
-        if entry.get("depends"):
-            fields.append(("DEPENDS", list(entry["depends"])))
+        if info.get("depend"):
+            fields.append(("DEPENDS", info["depend"]))
         desc = "".join(f"%{key}%\n" + "\n".join(vals) + "\n\n" for key, vals in fields)
-        db_files.append((f"{entry['name']}-{entry['version']}/desc", desc.encode("utf-8"), 0o644))
+        db_files.append((f"{name}-{version}/desc", desc.encode("utf-8"), 0o644))
     make_archive(path, db_files)
 
 
@@ -174,7 +190,11 @@ def host_runtime_libs(sample_bin: Path) -> list[tuple[str, bytes, int]]:
         [str(rtld), "--library-path", str(sample_bin.parent), "--list", str(sample_bin)],
         text=True,
     )
-    files: dict[str, bytes] = {"usr/lib/ld-linux-x86-64.so.2": rtld.read_bytes()}
+    rtld_bytes = rtld.read_bytes()
+    files: dict[str, bytes] = {
+        "lib64/ld-linux-x86-64.so.2": rtld_bytes,
+        "usr/lib/ld-linux-x86-64.so.2": rtld_bytes,
+    }
     for found in re.findall(r"(/[^\s()]+) \(0x", report):
         src = Path(found)
         if src.name == "libtinygreet.so":
@@ -294,14 +314,12 @@ def build_local_mirror(base: Path, gpg_home: Path, packager: str) -> Path:
     # Replace the archive after signing so the database checksum matches but the PGP signature fails.
     make_pkg(tampered_pkg, "tampered-app", [("usr/bin/tampered-app", b"#!/bin/sh\necho altered\n", 0o755)])
 
-    extra_entries = [
-        {"file": rt_pkg, "name": "tiny-rt", "version": "1.0-1", "arch": "x86_64"},
-        {"file": app_pkg, "name": "tiny-app", "version": "1.0-1", "arch": "x86_64", "depends": ("tiny-rt",)},
-        {"file": note_pkg, "name": "tiny-note", "version": "1.0-1", "arch": "x86_64", "depends": ("tiny-rt",)},
-        {"file": tampered_pkg, "name": "tampered-app", "version": "1.0-1", "arch": "x86_64"},
-    ]
-    write_repo_db(mirror / "extra/extra.db", extra_entries)
-    write_repo_db(mirror / "core/core.db", [{"file": rt_pkg, "name": "base-stub", "version": "1.0-1", "arch": "x86_64"}])
+    core_stub = mirror / "core/core-stub-1.0-1-x86_64.pkg.tar.xz"
+    make_pkg(core_stub, "core-stub", [("usr/share/core-stub.txt", b"stub\n", 0o644)])
+    sign(core_stub)
+
+    write_repo_db(mirror / "extra/extra.db", [rt_pkg, app_pkg, note_pkg, tampered_pkg])
+    write_repo_db(mirror / "core/core.db", [core_stub])
     return mirror
 
 
@@ -474,14 +492,16 @@ def main() -> None:
                 "ok": True,
                 "package": "tiny-app",
                 "job_id": 42,
-                "image": "pkg_tiny_app",
+                "image": "pkg_tiny-app",
                 "program": "tiny-app",
                 "label": "Tiny App",
             }, f"unexpected receipt: {receipt}\n{log}"
-            assert list(images) == ["pkg_tiny_app.img"], (images, log)
+            image_name = receipt["image"]
+            image_file = f"{image_name}.img"
+            assert list(images) == [image_file], (images, log)
 
             app_tree = base / "case-install-unpacked"
-            unpack_ext4(images["pkg_tiny_app.img"], app_tree)
+            unpack_ext4(images[image_file], app_tree)
             for rel in (
                 "etc/cran-guest",
                 "launch.sh",
@@ -527,7 +547,7 @@ def main() -> None:
                     "gpu": False,
                     "audio": True,
                     "web": True,
-                    "image": "pkg_tiny_app",
+                    "image": image_name,
                     "programs": ["tiny-app"],
                     "add": True,
                     "installed": "tiny-app official tiny-app\n",
@@ -538,13 +558,13 @@ def main() -> None:
                 "ok": True,
                 "package": "tiny-note",
                 "job_id": 43,
-                "image": "pkg_tiny_app",
+                "image": image_name,
                 "program": "tiny-note",
                 "label": "Tiny Note",
             }, f"unexpected add receipt: {receipt2}\n{log2}"
-            assert list(images2) == ["pkg_tiny_app.img"], (images2, log2)
+            assert list(images2) == [image_file], (images2, log2)
             app_tree2 = base / "case-add-unpacked"
-            unpack_ext4(images2["pkg_tiny_app.img"], app_tree2)
+            unpack_ext4(images2[image_file], app_tree2)
             assert (app_tree2 / "cranos-packages").read_text(encoding="utf-8") == (
                 "tiny-app official tiny-app\ntiny-note official tiny-note\n"
             )

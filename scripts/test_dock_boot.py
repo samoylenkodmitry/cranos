@@ -247,16 +247,19 @@ def after_restart(port, capture):
     d.post("/input", dict(type="key", code="Escape"))
     print(f"PASS the dock comes back after a restart with {len(kept)} icons and {len(rows)} names in its list", flush=True)
 
-    # The disk takes no changes. The dock stays as the settings file has it.
+    # The disk takes no changes. The dock follows the person, and a message tells what a restart does.
     dock.menu(tag(CROWD[0]))
     dock.choose("item:dock")
-    wait(lambda: d.controls(window="__toast"), "no message about the failed change")
+    message = wait(lambda: [c["label"] for c in d.controls(window="__toast")], "no message about the failed change")
+    assert any("will be lost at a restart" in text for text in message), message
     d.screen("dock-failed")
-    assert dock.saved() == MANY
-    dock.pull(CROWD[0], CROWD[2])
-    time.sleep(0.5)
-    dock.shows(*MANY[:5])
-    print("PASS a change that the disk refuses leaves the dock as it was", flush=True)
+    left = [item for item in MANY if item != CROWD[0]]
+    assert dock.saved() == left
+    dock.pull(CROWD[1], CROWD[3])
+    left[1:4] = CROWD[2], CROWD[3], CROWD[1]
+    dock.shows(*left[:5])
+    wait(lambda: dock.saved() == left, dock.saved)
+    print("PASS a change that the disk refuses stays for this session, and a message says it", flush=True)
 
 
 def main():

@@ -1,7 +1,7 @@
 //! The clock registers of a guest, as Linux and Windows read them.
 
 use cranos_runtime::guest_memory::GuestRamLayout;
-use cranos_runtime::time_zone::DateTime;
+use cranos_runtime::time_zone::{DateTime, Zone};
 use cranos_runtime::win_platform::{RtcUtc, VirtualCmos, VirtualRtc};
 
 /// Second, minute, hour, day, month, year, century.
@@ -118,4 +118,66 @@ fn a_guest_gets_no_date_while_cranos_does_not_know_the_time() {
     assert_eq!(rtc.answer(Some(1_798_079_879)), 0x26);
     rtc.write_index(0x15);
     assert_eq!(rtc.answer(Some(1_798_079_879)), 0);
+}
+
+#[test]
+fn windows_cmos_gives_local_time_across_zones_dst_and_unknown_clock() {
+    let mut cmos = VirtualCmos::new(GuestRamLayout::new(4 << 30), 4);
+    let read_date = |cmos: &mut VirtualCmos, clock: Option<RtcUtc>| {
+        DATE.map(|index| {
+            cmos.write_index(index);
+            cmos.answer(clock)
+        })
+    };
+
+    // Positive offset crossing year boundary: 2026-12-31 23:30:00 UTC -> 2027-01-01 08:30:00 in Asia/Tokyo (+9).
+    let tokyo = Zone::find("Asia/Tokyo").unwrap();
+    assert_eq!(
+        read_date(&mut cmos, Some(RtcUtc::from_local(1_798_759_800, tokyo))),
+        [0x00, 0x30, 0x08, 0x01, 0x01, 0x27, 0x20]
+    );
+
+    // Negative offset crossing year boundary backwards: 2027-01-01 02:15:30 UTC -> 2026-12-31 21:15:30 in New York (-5).
+    let ny = Zone::find("America/New_York").unwrap();
+    assert_eq!(
+        read_date(&mut cmos, Some(RtcUtc::from_local(1_798_769_730, ny))),
+        [0x30, 0x15, 0x21, 0x31, 0x12, 0x26, 0x20]
+    );
+
+    // Non-integer offset: 2026-12-24 02:37:59 UTC -> 08:07:59 in Asia/Kolkata (+5:30).
+    let kolkata = Zone::find("Asia/Kolkata").unwrap();
+    assert_eq!(
+        read_date(&mut cmos, Some(RtcUtc::from_local(1_798_079_879, kolkata))),
+        [0x59, 0x07, 0x08, 0x24, 0x12, 0x26, 0x20]
+    );
+
+    // DST shift in Europe/Berlin: +1 in December (03:37), +2 in July (2026-07-15 12:00:00 UTC -> 14:00:00).
+    let berlin = Zone::find("Europe/Berlin").unwrap();
+    assert_eq!(
+        read_date(&mut cmos, Some(RtcUtc::from_local(1_798_079_879, berlin))),
+        [0x59, 0x37, 0x03, 0x24, 0x12, 0x26, 0x20]
+    );
+    assert_eq!(
+        read_date(&mut cmos, Some(RtcUtc::from_local(1_784_116_800, berlin))),
+        [0x00, 0x00, 0x14, 0x15, 0x07, 0x26, 0x20]
+    );
+
+    // Binary mode via port 0x71 write works through VirtualCmos, and guest clock-set writes are ignored.
+    cmos.write_index(0x0B);
+    cmos.write_data(0x06);
+    cmos.write_index(0x09);
+    cmos.write_data(0x99);
+    assert_eq!(
+        read_date(&mut cmos, Some(RtcUtc::from_local(1_798_759_800, tokyo))),
+        [0, 30, 8, 1, 1, 27, 20]
+    );
+    cmos.write_index(0x0B);
+    cmos.write_data(0x02);
+
+    // When CranOS does not know the time, clock registers return 0 while RAM & SMP registers stay intact.
+    assert_eq!(read_date(&mut cmos, None), [0; 7]);
+    for (index, want) in [(0x0A, 0), (0x0B, 0), (0x0D, 0), (0x15, 0x80), (0x16, 0x02), (0x5F, 3)] {
+        cmos.write_index(index);
+        assert_eq!(cmos.answer(None), want, "{index:#x}");
+    }
 }

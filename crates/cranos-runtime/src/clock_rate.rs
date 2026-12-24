@@ -1,16 +1,34 @@
 //! The rate of the time stamp counter (TSC), measured against the timer of ACPI.
 //!
-//! The first rate comes from the processor or from a very short measurement. It can be wrong by more
+//! The first rate comes from the processor or from very short measurements. It can be wrong by more
 //! than 1 %. Every clock then runs wrong, also in the guests. Their sound then arrives too slowly and
-//! has gaps. Two readings of the ACPI timer correct the rate soon after the boot.
+//! has gaps. Readings of the ACPI timer correct the rate soon after the boot.
+//!
+//! The firmware or the host of a virtual machine can stop the processor at any moment. The TSC goes on
+//! during such a pause. A measurement with a pause gives a rate that is too high.
+
+use alloc::{format, string::String};
+
+/// No processor with AVX2 has a rate outside of these limits.
+const POSSIBLE_HZ: core::ops::RangeInclusive<u64> = 400_000_000..=10_000_000_000;
+/// Two short measurements without a pause differ less than this.
+const SHORT_PPM: u64 = 5_000;
+const SHORT_TRIES: usize = 8;
 
 /// The ACPI timer counts at this rate and shows at least 24 bits.
 const TIMER_HZ: u64 = 3_579_545;
 const WRAP: u64 = 1 << 24;
 /// The readings may add this error at most. The quartz of the timer adds up to about 50 ppm.
 const ERROR_PPM: u64 = 20;
-/// The first guest cannot wait longer for a better result. The first rate can be far worse than this.
-const LAST_ERROR_PPM: u64 = 1_000;
+/// The first guest waits for the result. After this time a result with a larger error is good enough,
+/// because the first rate can be far worse.
+const LOOSE_AFTER_S: u64 = 2;
+const LOOSE_ERROR_PPM: u64 = 1_000;
+/// The measurement ends at this time in any case.
+const END_AFTER_S: u64 = 12;
+/// A result this far from the first rate needs a second one that agrees with it.
+const FAR_PPM: u64 = 50_000;
+const AGREE_PPM: u64 = 2_500;
 /// Two boots of one computer measure the same rate within this limit.
 const SAME_PPM: u64 = 100;
 
@@ -59,32 +77,138 @@ impl Reading {
     }
 }
 
+/// The first rate from short measurements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct First {
+    pub hz: u64,
+    /// Two measurements agree.
+    pub agree: bool,
+}
+
+impl First {
+    /// Measures until a result agrees with the lowest one. A pause makes a result higher, so two results
+    /// above a third one are false, also when they agree. `measure` returns `None` when the computer has
+    /// no timer for it.
+    pub fn find(mut measure: impl FnMut() -> Option<u64>) -> Option<Self> {
+        let mut lowest = None;
+        for _ in 0..SHORT_TRIES {
+            let hz = measure()?;
+            if !POSSIBLE_HZ.contains(&hz) {
+                continue;
+            }
+            match lowest {
+                Some(other) if !differs(hz, other, SHORT_PPM) => return Some(Self { hz: hz.min(other), agree: true }),
+                Some(other) if other < hz => {}
+                _ => lowest = Some(hz),
+            }
+        }
+        lowest.map(|hz| Self { hz, agree: false })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rate {
     /// A later reading gives a better result.
     Early,
+    /// This result is far from the rate before it. A longer measurement has to agree with it.
+    Far(u64),
     Found(u64),
-    /// The measured rate is more than 5 % away from the first one, or the timer stands still.
+    /// The measurement ended without a result that counts. The number is the last one, or zero.
     Unusable(u64),
 }
 
-/// Computes the rate from two readings, less than a minute apart. `first_hz` has an error below 5 %.
-/// The `last` call never returns [`Rate::Early`].
-pub fn measure(first_hz: u64, start: Reading, end: Reading, last: bool) -> Rate {
-    let cycles = end.middle().saturating_sub(start.middle());
-    let error = (start.width() + end.width()) / 2 + 2 * first_hz / TIMER_HZ;
-    let allowed = cycles / 1_000_000 * if last { LAST_ERROR_PPM } else { ERROR_PPM };
-    if allowed < error {
-        return if last { Rate::Unusable(0) } else { Rate::Early };
+/// Compares the TSC with the ACPI timer until the rate is sure.
+#[derive(Clone, Copy, Debug)]
+pub struct Check {
+    begin: u64,
+    /// The time limits use the first rate. A false result must not move them.
+    first: u64,
+    /// The first rate, or the far result that the next one has to confirm.
+    expected: u64,
+    /// Length of the measurement with the far result, in cycles.
+    far: Option<u64>,
+    shown: u64,
+    start: Reading,
+    end: Reading,
+    ticks: u64,
+    /// The timer starts again at zero after 4.7 seconds. After a longer time without a reading the number
+    /// of its rounds is a guess from the expected rate, and a wrong rate then confirms itself.
+    sure: bool,
+}
+
+impl Check {
+    pub fn new(first_hz: u64, start: Reading) -> Self {
+        Self {
+            begin: start.middle(),
+            first: first_hz.max(1),
+            expected: first_hz.max(1),
+            far: None,
+            shown: 0,
+            start,
+            end: start,
+            ticks: 0,
+            sure: true,
+        }
     }
-    let cycles = cycles as u128;
-    let expected = (cycles * TIMER_HZ as u128 / first_hz.max(1) as u128) as u64;
-    let shown = (end.timer.wrapping_sub(start.timer)) as u64 % WRAP;
-    // The timer started again at zero this many times.
-    let wraps = (expected + WRAP / 2).saturating_sub(shown) / WRAP;
-    let ticks = shown + wraps * WRAP;
-    let hz = (cycles * TIMER_HZ as u128).checked_div(ticks as u128).unwrap_or(0) as u64;
-    if differs(hz, first_hz, 50_000) { Rate::Unusable(hz) } else { Rate::Found(hz) }
+
+    /// Takes one more reading of the timer.
+    pub fn add(&mut self, now: Reading) -> Rate {
+        let gap = now.middle().saturating_sub(self.end.middle());
+        let shown = now.timer.wrapping_sub(self.end.timer) as u64 % WRAP;
+        let guess = (gap as u128 * TIMER_HZ as u128 / self.expected as u128) as u64;
+        self.ticks += shown + (guess + WRAP / 2).saturating_sub(shown) / WRAP * WRAP;
+        self.sure &= gap <= self.expected;
+        self.end = now;
+
+        let seconds = now.middle().saturating_sub(self.begin) / self.first;
+        let (loose, last) = (seconds >= LOOSE_AFTER_S, seconds >= END_AFTER_S);
+        let cycles = now.middle().saturating_sub(self.start.middle());
+        let error = (self.start.width() + now.width()) / 2 + 2 * self.expected / TIMER_HZ;
+        let allowed = cycles / 1_000_000 * if loose { LOOSE_ERROR_PPM } else { ERROR_PPM };
+        if allowed < error || self.far.is_some_and(|before| cycles < 4 * before) {
+            return if last { Rate::Unusable(self.shown) } else { Rate::Early };
+        }
+        let hz = (cycles as u128 * TIMER_HZ as u128).checked_div(self.ticks as u128).unwrap_or(0);
+        let hz = u64::try_from(hz).unwrap_or(0);
+        self.shown = hz;
+        let limit = if self.far.is_some() { AGREE_PPM } else { FAR_PPM };
+        if self.sure && !differs(hz, self.expected, limit) {
+            return Rate::Found(hz);
+        }
+        if last {
+            return Rate::Unusable(hz);
+        }
+        let far = self.sure && POSSIBLE_HZ.contains(&hz);
+        if far {
+            (self.expected, self.far) = (hz, Some(cycles));
+        }
+        (self.start, self.ticks, self.sure) = (now, 0, true);
+        if far { Rate::Far(hz) } else { Rate::Early }
+    }
+}
+
+/// The rates of the processor clock as a person reads them. `source` gave the first rate, `timer` is the
+/// last result of the ACPI timer or zero, and the clock runs with `used`. `runs` is true before the end
+/// of the check.
+pub fn text(source: &str, first: First, timer: u64, used: u64, runs: bool) -> String {
+    let mhz = |hz: u64| format!("{}.{} MHz", hz / 1_000_000, hz / 100_000 % 10);
+    let source = match source {
+        "crystal" => "the processor (CPUID 15h)",
+        "base_mhz" => "the processor (CPUID 16h)",
+        "amd_p0" => "the processor (P-state)",
+        "hypervisor" => "the host of this virtual machine",
+        "pit" => "the PIT timer",
+        _ => "a fixed value",
+    };
+    let doubt = if first.agree { "" } else { " The first measurements did not agree." };
+    let first = mhz(first.hz);
+    let used_text = mhz(used);
+    match timer {
+        _ if runs => format!("{used_text}, from {source}. The check with a second timer runs.{doubt}"),
+        0 => format!("{used_text}, from {source}. No second timer checked it.{doubt}"),
+        timer if timer == used => format!("{used_text}, from the ACPI timer. At the start {source} gave {first}.{doubt}"),
+        timer => format!("{used_text}, from {source}. The ACPI timer gave {} and did not repeat it.{doubt}", mhz(timer)),
+    }
 }
 
 /// Returns true when a guest from a boot with the rate `a` keeps the right time in a boot with `b`.

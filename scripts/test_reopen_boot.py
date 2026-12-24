@@ -49,6 +49,8 @@ BLOCK = 4096
 PARTITION = MIB
 NAMES = {"notes": "Notes", "letters": "Letters"}
 HOME = "/vol1/notes"
+# The title of a program that started new.
+NEW = "Typed"
 IN_PLACES = {"Typed abc": (40, 60), "Typed xy": (420, 200)}
 EMPTIED = "[reopen] the list has 0 program(s)"
 LISTED = re.compile(r"\[reopen\] the list has [1-9]")
@@ -86,7 +88,8 @@ class Desk(Person):
         self.click(self.center(self.control(tag="window:title", window_id=host)))
         for letter in letters:
             self.key(letter)
-        self.wait(letters, lambda: windows(self)[host]["title"] == title + letters)
+        after = title + letters if title != NEW else f"{NEW} {letters}"
+        self.wait(after, lambda: windows(self)[host]["title"] == after)
         if at:
             grip, w = self.control(tag="window:title", window_id=host), windows(self)[host]
             x, y = self.center(grip)
@@ -97,11 +100,11 @@ class Desk(Person):
 
     def two_programs(self):
         self.open("notes")
-        self.shows("Typed ")
-        self.type("Typed ", "abc", IN_PLACES["Typed abc"])
+        self.shows(NEW)
+        self.type(NEW, "abc", IN_PLACES["Typed abc"])
         self.open("letters")
-        self.shows("Typed ", "Typed abc")
-        self.type("Typed ", "xy", IN_PLACES["Typed xy"])
+        self.shows(NEW, "Typed abc")
+        self.type(NEW, "xy", IN_PLACES["Typed xy"])
 
     def ask(self, item):
         self.press(tag="bar:system")
@@ -347,7 +350,7 @@ def stale(pc):
         d.shows("Typed xy")
         d.stays("Typed xy")
         d.open("notes")
-        d.shows("Typed ", "Typed xy")
+        d.shows(NEW, "Typed xy")
 
     pc.start("refused", refused, esp=esp.uri)
     esp.close()
@@ -378,7 +381,7 @@ def full(pc):
         d.turns_off()
 
     pc.start("full", case, disk=small)
-    pc.start("after-full", lambda d: (d.shows("Typed ", "Typed "), d.stays("Typed ", "Typed ")), disk=small)
+    pc.start("after-full", lambda d: (d.shows(NEW, NEW), d.stays(NEW, NEW)), disk=small)
     small.unlink()
     print("PASS Shut Down Anyway starts the programs new", flush=True)
 
@@ -391,8 +394,8 @@ def starts_new(d):
     """The programs come back, but not from their copies."""
     for name in NAMES.values():
         refused(d, name)
-    d.shows("Typed ", "Typed ")
-    d.stays("Typed ", "Typed ")
+    d.shows(NEW, NEW)
+    d.stays(NEW, NEW)
 
 
 def image(pc):
@@ -433,7 +436,7 @@ def missing(pc):
             d.press(tag="reopen:new")
             d.question(f"Start {name} new?")
             d.press(tag="reopen:confirm")
-        d.shows("Typed ", "Typed ")
+        d.shows(NEW, NEW)
 
     pc.start("start-new", news, disk=other)
     other.unlink()
@@ -465,9 +468,9 @@ def older(pc):
 
     def refuses(d):
         d.stays()
-        for name, others in (("notes", []), ("letters", ["Typed "])):
+        for name, others in (("notes", []), ("letters", [NEW])):
             d.open(name)
-            d.shows("Typed ", *others)
+            d.shows(NEW, *others)
             refused(d, NAMES[name])
         # The older CranOS could still use these copies. The next close replaces them.
         assert len(d.copies()) == 2, d.copies()

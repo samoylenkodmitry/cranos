@@ -7,7 +7,7 @@ panel. It needs the same tools as test_guest_windows_boot.py."""
 import json
 import time
 
-from linux_guest import start_entry
+from linux_guest import close_programs, start_entry
 from test_guest_windows_boot import run, wait_windows, windows
 from test_rust_app import Desktop
 from test_shell_boot import TEARDOWN, turns_off
@@ -67,6 +67,7 @@ def exercise(client, log_path, capture):
     # 2. The menu asks. Then the panel names the program. No program starts now.
     d.press(tag="bar:system")
     d.press(tag="menu:restart")
+    close_programs(d)
     d.press(tag="restart:confirm")
     panel(KEEPS)
     assert d.control(tag="session-end:anyway")["label"] == "Restart Anyway"

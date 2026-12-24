@@ -8,7 +8,7 @@ has an older X11 bridge. The same image with the tools of the EFI needs no click
 EFI with guest tools. It needs the same tools as test_guest_windows_boot.py."""
 import time
 
-from linux_guest import start_entry
+from linux_guest import close_programs, start_entry
 from test_close_boot import Person
 from test_guest_windows_boot import run, wait_windows
 from test_shell_boot import turns_off
@@ -28,6 +28,7 @@ class Desk(Person):
     def end(self, goal="restart"):
         self.press(tag="bar:system")
         self.press(tag=f"menu:{goal}")
+        close_programs(self)
         self.press(tag="restart:confirm")
 
     def settings_in_front(self, **place):

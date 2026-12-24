@@ -21,6 +21,14 @@ def start_entry(desktop, index, saved=False):
         desktop.post("/vr/desktop/revoke", {})
 
 
+def close_programs(desktop):
+    """Take the check mark out of the question of a restart. Each program gets the request to close then,
+    and none comes back. CranOS remembers this."""
+    about = desktop.control(tag="restart:confirm", reachable=True) and desktop.controls(tag="restart:about")[0]
+    if about["label"].startswith("Open programs come back"):
+        desktop.press(tag="restart:reopen")
+
+
 def surfaces(state):
     return {session["surface_id"] for session in state.get("sessions", [])}
 

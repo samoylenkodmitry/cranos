@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::prepare::{Computer, Look, Pictures, Signs, order};
+use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, order};
 use cranos_runtime::program_note::{ProgramNote, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
@@ -281,7 +281,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
 async fn next_program() -> Option<Candidate> {
     let mut found = Vec::new();
     for (index, entry) in catalog().iter().enumerate() {
-        if !can_prepare(entry) || live_window::is_in_use(index) {
+        if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
             continue;
         }
         let key = crate::session_end::memory_name(entry);
@@ -314,6 +314,12 @@ fn can_prepare(entry: &Entry) -> bool {
         && entry.vr_grant.is_none()
         && entry.render != Some(Backend::DirectGpu)
         && !crate::app_registry::shares_home(entry)
+}
+
+/// A program with the graphics card leaves one place free for the person. CranOS does not start the
+/// graphics service for a preparation, because the service takes the screen and ends a loaded model.
+fn gets_card(entry: &Entry) -> bool {
+    entry.render != Some(Backend::Venus) || crate::gpu_bridge::free_client_places() >= START_PLACES
 }
 
 /// Returns true when the next start continues a copy. A changed home makes a copy worthless.
@@ -387,6 +393,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
                 || crate::app_installer::snapshot().active_install.is_some()
                 || crate::file_ops::is_busy()
                 || computer.free_places == 0
+                || job.entry.render == Some(Backend::Venus) && crate::gpu_bridge::free_client_places() == 0
                 || computer.free_bytes < LEAST_BYTES;
             if needed {
                 crate::kprintln!("[prepare] '{label}' ends. CranOS needs its place.");

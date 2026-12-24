@@ -109,7 +109,7 @@ pub struct Computer {
 
 /// A program can need this much while it starts. The person gets the same again.
 const START_BYTES: u64 = 2 << 30;
-const START_PLACES: usize = 2;
+pub const START_PLACES: usize = 2;
 
 impl Computer {
     /// CranOS can start the preparation of a program.

@@ -322,18 +322,22 @@ int main(void) {
     assert(vfs_state_init(&st) == 0);
     static uint8_t resp[VFS_MAX_READ_REPLY + 4096];
 
-    /* 1. FUSE_INIT negotiates 7.23 without write capabilities. */
+    /* 1. FUSE_INIT negotiates 7.23. The guest gives the flags of its kernel. */
     struct fuse_init_in init_in;
     memset(&init_in, 0, sizeof(init_in));
     init_in.major = 7;
     init_in.minor = 38;
     init_in.max_readahead = 131072;
+    init_in.flags = UINT32_MAX;
     size_t n = send_msg(&st, FUSE_INIT, 1, 0, &init_in, sizeof(init_in), resp,
                         sizeof(resp));
     assert(n == sizeof(struct fuse_out_header) + sizeof(struct fuse_init_out));
     struct fuse_out_header out_hdr;
     memcpy(&out_hdr, resp, sizeof(out_hdr));
     assert(out_hdr.error == 0 && out_hdr.unique == 1);
+    struct fuse_init_out init_out;
+    memcpy(&init_out, resp + sizeof(out_hdr), sizeof(init_out));
+    assert(init_out.flags == (FUSE_MAX_PAGES | FUSE_BIG_WRITES));
 
     /* 2. Paginated FUSE_READDIR on "/" returns ".", "..", "vol0", "esp0". */
     struct fuse_read_in rd = {0};
@@ -492,6 +496,16 @@ int main(void) {
     memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
     uint64_t home_ino = ent.nodeid;
     assert((ent.attr.mode & 0777u) == 0755u);
+
+    /* The guest keeps the answer for a missing name in a home. It asks again for a missing grant. */
+    n = send_msg(&rw, FUSE_LOOKUP, 201, home_ino, "none", 5, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    assert(out_hdr.error == 0 && n == sizeof(out_hdr) + sizeof(ent));
+    assert(ent.nodeid == 0 && ent.entry_valid == 1);
+    send_msg(&rw, FUSE_LOOKUP, 202, FUSE_ROOT_ID, "grants", 7, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == -ENOENT);
 
     uint8_t cbody[sizeof(struct fuse_create_in) + 16];
     struct fuse_create_in cr;

@@ -112,6 +112,7 @@ int main(void) {
         file("tools/x11", broken[i]);
         assert(run() == 0);
         assert(is("mnt/x11", "old x11") && is("mnt/etc/cran-x11-v2", NULL) && is("mnt/launch.sh", "new launch"));
+        assert(is("tools/kept", "CranOS keeps x11 of this image. The new one does not start.\n"));
         fresh();
     }
 

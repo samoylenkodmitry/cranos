@@ -66,10 +66,9 @@ The new image has the programs of each entry that used the old one. The entries 
 
 The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. CranOS reads the list and sends it with the job. A `pkgbuilder.img` without `/cran-install-list-v1` can only build new containers. An image from an older installer has no list. Install its own package again first. The choice of the container counts for one install. The next install starts with a new container again. A package from the AUR always starts with a new container. The page asks once more, with the names of the programs, before it joins a container.
 
-- The new application gets the settings of the container. It starts in a separate guest with its own home folder.
-- In a container with a share group and a home folder, the applications use one home. See [one home for a group](#one-home-for-a-group).
-- In a container with a share group and no home, a running group host starts the application in its guest. Without a host the application starts in a separate guest.
-- A container with a share group takes no other application when it has a legacy home volume, or a mount without a home folder.
+- The new application gets the settings of the container. Adding an application to a container with a folder home promotes an unshared container to a shared group so both applications share one session and one home. See [one home for a group](#one-home-for-a-group).
+- Adding an application to a temporary container without mounts shares its container profile and session without a saved home; a running group host starts the application in its guest, and without a host it starts in a separate guest.
+- A container with a legacy home volume, or with a mounted folder and no folder home, cannot take another application until its home is switched to a folder in System Settings.
 - The installer refuses an image from a host build, an image in use and an unknown container before it starts the builder.
 - A package without an application, such as a dictionary, adds no entry to the launcher.
 
@@ -119,7 +118,7 @@ CranOS runs a few programs of its own in each Linux guest: the start scripts, th
 The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
 
 - A guest gets a tool only when its image has the same tool. An image without the folder service stays without it.
-- The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities.
+- The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.

@@ -566,6 +566,10 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
     fi
     kill -0 "$network"
 fi
+# The tools of this CranOS that did not start in this image (guest_tools.c).
+if [[ -s /tools/kept ]]; then
+    printf '%s\n' "$(< /tools/kept)" >&2
+fi
 if [[ ${1:-} == zygote ]]; then
     exec /mnt/cranos_zygote
 fi

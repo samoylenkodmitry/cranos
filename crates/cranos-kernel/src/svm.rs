@@ -5727,7 +5727,8 @@ pub async fn run_installed_with_handoff_mode(
     // Mount grants, group membership, and ephemeral Temporary overrides of persistent-home apps
     // skip app close-snapshots so they always start fresh and never clobber Saved state.
     let allow_app_snap = !is_zygote && !ephemeral && target.mounts.is_empty();
-    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
+    let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
+    crate::vm_snapshot_host::make_room(&keep_snap, guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {

@@ -942,11 +942,9 @@ pub fn trigger_screenshot(shared: &Rc<RefCell<UiShared>>) {
         shared.borrow_mut().notify();
         return;
     }
-    let msg = match crate::cranpose_services_host::capture_desktop_png_now() {
-        Ok(note) => note,
-        Err(err) => format!("Screenshot failed: {err}"),
-    };
-    let mut s = shared.borrow_mut();
-    s.desktop.show_toast(msg, crate::cpu::now_nanos());
-    s.notify();
+    if let Err(err) = crate::cranpose_services_host::capture_desktop_png_now() {
+        let mut s = shared.borrow_mut();
+        s.desktop.show_toast(format!("Screenshot failed: {err}"), crate::cpu::now_nanos());
+        s.notify();
+    }
 }

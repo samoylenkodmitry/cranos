@@ -217,7 +217,10 @@ static void renew_random(const uint64_t seed[4]) {
         uint8_t data[32];
     } add;
     int fd = open("/dev/urandom", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) {
+        log_serial_line("[snap-wake] no /dev/urandom, so this copy keeps the random numbers of the saved memory\n");
+        return;
+    }
     add.head.entropy_count = 256;
     add.head.buf_size = sizeof(add.data);
     memcpy(add.data, seed, sizeof(add.data));
@@ -1246,6 +1249,9 @@ int main(int argc, char **argv) {
 
     struct kept_program without_tz = {-1, -1}, with_tz = {-1, -1};
     if (test_init) {
+        /* A container has its devices before the save. This guest starts without any. */
+        (void)mkdir("/dev", 0755);
+        (void)mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
         /* A fork makes the pages of the parent read-only, so it comes before the cookie. */
         without_tz = keep_program(NULL);
         with_tz = keep_program("OLD+3");

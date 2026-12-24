@@ -135,6 +135,8 @@ mod program_icons;
 mod worker;
 mod dev_loop;
 mod disk_look;
+mod tools_look;
+mod triage_look;
 mod driver_host;
 mod driver_service;
 mod toolchain;
@@ -1269,11 +1271,28 @@ fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::Ui
     let _ = raise_builtin_window(ui, desktop::AppId::Guest);
 }
 
+fn start_triage_llm_diagnosis(
+    shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+    session: &mut Option<LlmSession>,
+    report: &str,
+) {
+    if session.as_ref().is_some_and(LlmSession::is_busy) || session.is_none() {
+        return;
+    }
+    let excerpt: String = report.chars().take(2400).collect();
+    let prompt = format!(
+        "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
+        excerpt
+    );
+    let max_tok = shared.borrow().max_gen_tokens;
+    start_prompt(shared, session, prompt, true, false, max_tok);
+}
+
 fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
     if id == desktop::AppId::Triage {
         let tab = shared.borrow().system_tab;
         if tab == system_ui::SystemTab::Triage && shared.borrow().triage_report.is_empty() {
-            shared.borrow_mut().triage_report = forensics::triage_report();
+            triage_look::start_if_idle();
         }
         disk_look::start();
         let (outputs, vdisps) = if tab == system_ui::SystemTab::Displays {
@@ -1341,8 +1360,8 @@ impl BootAutostart {
                     }) {
                         let image = primary.image();
                         if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::warm_base_container(image) {
-                                Ok(msg) => kprintln!("[base-pool] {msg}"),
+                            match tools::make_template(image, None) {
+                                Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
                                 Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
                             }
                         }
@@ -2705,11 +2724,7 @@ fn kernel_main(
 
         if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
             defer_zims = false;
-            let list = zim::discover(false);
-            let mut s = shared.borrow_mut();
-            s.kiwix.status = format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
-            s.kiwix.catalog = list;
-            s.notify();
+            tools_look::kiwix_discover(&shared, false);
         }
 
         // Reap completions before every client gets its turn. In particular,
@@ -2735,9 +2750,15 @@ fn kernel_main(
         } else {
             false
         };
+        let (triage_busy, triage_for_llm) = triage_look::poll(&shared);
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
+            | triage_busy
+            | tools_look::poll(&shared)
             | app_installer::poll(&shared);
+        if let Some(report) = triage_for_llm {
+            start_triage_llm_diagnosis(&shared, &mut session, &report);
+        }
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -2774,23 +2795,10 @@ fn kernel_main(
             watchdog_activity_ns = cpu::now_nanos();
             match http_act {
                 net::PendingHttpAction::Triage { conn_idx } => {
-                    let report = forensics::triage_report();
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "text/plain; charset=utf-8",
-                        report.as_bytes(),
-                    );
+                    triage_look::start_http_triage(conn_idx);
                 }
                 net::PendingHttpAction::Bundle { conn_idx } => {
-                    let bundle = forensics::bundle_json();
-                    net::finish_http_response_extra(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        "Content-Disposition: attachment; filename=\"cranos-bundle.json\"\r\n",
-                        bundle.as_bytes(),
-                    );
+                    triage_look::start_http_bundle(conn_idx);
                 }
                 net::PendingHttpAction::Pcap { conn_idx, duration_ms } => match net::capture_pcap(duration_ms) {
                     Ok((pcap, count)) => {
@@ -3145,19 +3153,10 @@ fn kernel_main(
                     max_files,
                     max_mb,
                 } => {
-                    let (status, body) = match search_index::build_index(&path, max_files, max_mb) {
-                        Ok(st) => ("200 OK", search_index::format_stats_json(&st)),
-                        Err(e) => (
-                            "400 Bad Request",
-                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
-                        ),
-                    };
-                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                    tools_look::http_search_index(conn_idx, path, max_files, max_mb);
                 }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
-                    let list = zim::discover(rescan);
-                    let body = zim::format_catalog_json(&list);
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                    tools_look::http_zim_list(conn_idx, rescan);
                 }
                 net::PendingHttpAction::ZimSearch {
                     conn_idx,
@@ -3166,22 +3165,7 @@ fn kernel_main(
                     mode,
                     limit,
                 } => {
-                    let mode_s = mode.as_deref().unwrap_or("auto");
-                    let (status, body) =
-                        match zim::search(&query, archive.as_deref(), mode.as_deref(), limit) {
-                            Ok((hits, arch_used, us)) => (
-                                "200 OK",
-                                zim::format_hits_json(&query, &arch_used, mode_s, us, &hits),
-                            ),
-                            Err(e) => (
-                                "400 Bad Request",
-                                format!(
-                                    "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                    openai::json_escape_strict(&e)
-                                ),
-                            ),
-                        };
-                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                    tools_look::http_zim_search(conn_idx, query, archive, mode, limit);
                 }
                 net::PendingHttpAction::ZimRead {
                     conn_idx,
@@ -3190,33 +3174,9 @@ fn kernel_main(
                     max_chars,
                     offset,
                     raw,
-                } => match zim::read_article(&archive, &path, max_chars, offset, raw) {
-                    Ok((art, us)) if raw => {
-                        net::finish_http_response(conn_idx, "200 OK", &art.mime, &art.raw_bytes);
-                        let _ = us;
-                    }
-                    Ok((art, us)) => {
-                        let body = zim::format_article_json(&art, us);
-                        net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            body.as_bytes(),
-                        );
-                    }
-                    Err(e) => {
-                        let body = format!(
-                            "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                            openai::json_escape_strict(&e)
-                        );
-                        net::finish_http_response(
-                            conn_idx,
-                            "404 Not Found",
-                            "application/json",
-                            body.as_bytes(),
-                        );
-                    }
-                },
+                } => {
+                    tools_look::http_zim_read(conn_idx, archive, path, max_chars, offset, raw);
+                }
                 net::PendingHttpAction::Desktop { conn_idx, payload } => {
                     if !payload.trim().is_empty() {
                         let act = tools::extract_json_str(&payload, "action")
@@ -5426,11 +5386,13 @@ fn kernel_main(
                 UiAction::ToggleTriage => {
                     let opening = !shared.borrow().desktop.is_visible(desktop::AppId::Triage);
                     if opening {
-                        let rep = forensics::triage_report();
+                        let on_triage = shared.borrow().system_tab == system_ui::SystemTab::Triage;
                         disk_look::start();
+                        if on_triage {
+                            triage_look::start_if_idle();
+                        }
                         {
                             let mut s = shared.borrow_mut();
-                            s.triage_report = rep;
                             s.desktop.open_or_focus(desktop::AppId::Triage);
                             s.scroll_app_to_top(desktop::AppId::Triage);
                             s.notify();
@@ -5443,11 +5405,8 @@ fn kernel_main(
                     }
                 }
                 UiAction::RefreshTriage => {
-                    let rep = forensics::triage_report();
-                    let mut s = shared.borrow_mut();
-                    s.triage_report = rep;
-                    s.scroll_app_to_top(desktop::AppId::Triage);
-                    s.notify();
+                    triage_look::start();
+                    shared.borrow_mut().notify();
                 }
                 UiAction::CheckMemory => {
                     memory_check::again();
@@ -5841,19 +5800,17 @@ fn kernel_main(
                             s.desktop.open_or_focus(desktop::AppId::Chat);
                             s.notify();
                             if s.triage_report.is_empty() {
-                                forensics::triage_report()
+                                None
                             } else {
-                                s.triage_report.clone()
+                                Some(s.triage_report.clone())
                             }
                         };
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
-                        let excerpt: String = report.chars().take(2400).collect();
-                        let prompt = format!(
-                            "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
-                            excerpt
-                        );
-                        let max_tok = shared.borrow().max_gen_tokens;
-                        start_prompt(&shared, &mut session, prompt, true, false, max_tok);
+                        if let Some(report) = report {
+                            start_triage_llm_diagnosis(&shared, &mut session, &report);
+                        } else {
+                            triage_look::start_for_llm();
+                        }
                     }
                 }
                 UiAction::OpenApplication(handle) => {
@@ -6033,34 +5990,13 @@ fn kernel_main(
                 }
                 UiAction::KiwixHistoryBack => {
                     let prev = shared.borrow_mut().kiwix.history.pop();
-                    if let Some((arch, path, _)) = prev
-                        && let Ok((art, us)) = zim::read_article(&arch, &path, 6000, 0, false)
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.kiwix.selected_archive = art.archive.clone();
-                        s.kiwix.article_title = art.title;
-                        s.kiwix.article_archive = art.archive;
-                        s.kiwix.article_path = art.path;
-                        s.kiwix.article_text = art.content;
-                        s.kiwix.article_offset = art.offset;
-                        s.kiwix.article_total = art.total_chars;
-                        s.kiwix.status = format!(
-                            "Back in {}.{} ms ({} chars)",
-                            us / 1000,
-                            (us % 1000) / 100,
-                            art.total_chars
-                        );
-                        s.scroll_app_to_top(desktop::AppId::Kiwix);
-                        s.notify();
+                    if let Some((arch, path, _)) = prev {
+                        tools_look::kiwix_open(&shared, arch, path, 0, true);
                     }
                 }
                 UiAction::KiwixRescan => {
                     defer_zims = false;
-                    let list = zim::discover(true);
-                    let mut s = shared.borrow_mut();
-                    s.kiwix.status = format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
-                    s.kiwix.catalog = list;
-                    s.notify();
+                    tools_look::kiwix_discover(&shared, true);
                 }
                 UiAction::KiwixSearch => {
                     let (q, arch, mode) = {
@@ -6072,71 +6008,16 @@ fn kernel_main(
                         )
                     };
                     if !q.trim().is_empty() {
-                        match zim::search(&q, Some(&arch), Some(&mode), 15) {
-                            Ok((hits, used, us)) => {
-                                let mut s = shared.borrow_mut();
-                                s.kiwix.status = format!(
-                                    "{} in {}.{} ms ({})",
-                                    ui_kit::counted(hits.len(), "match", "matches"),
-                                    us / 1000,
-                                    (us % 1000) / 100,
-                                    used
-                                );
-                                s.kiwix.hits = hits;
-                                s.kiwix.article_text.clear();
-                                s.scroll_app_to_top(desktop::AppId::Kiwix);
-                                s.notify();
-                            }
-                            Err(e) => {
-                                let mut s = shared.borrow_mut();
-                                s.kiwix.status = format!("Error: {}", e);
-                                s.notify();
-                            }
-                        }
+                        tools_look::kiwix_search(&shared, q, arch, mode);
                     }
                 }
                 UiAction::KiwixOpen {
                     archive,
                     path,
                     offset,
-                } => match zim::read_article(&archive, &path, 6000, offset, false) {
-                    Ok((art, us)) => {
-                        let mut s = shared.borrow_mut();
-                        if offset == 0
-                            && !s.kiwix.article_path.is_empty()
-                            && (s.kiwix.article_path != art.path
-                                || s.kiwix.article_archive != art.archive)
-                        {
-                            let pa = s.kiwix.article_archive.clone();
-                            let pp = s.kiwix.article_path.clone();
-                            let pt = s.kiwix.article_title.clone();
-                            if s.kiwix.history.len() >= 24 {
-                                s.kiwix.history.remove(0);
-                            }
-                            s.kiwix.history.push((pa, pp, pt));
-                        }
-                        s.kiwix.selected_archive = art.archive.clone();
-                        s.kiwix.article_title = art.title;
-                        s.kiwix.article_archive = art.archive;
-                        s.kiwix.article_path = art.path;
-                        s.kiwix.article_text = art.content;
-                        s.kiwix.article_offset = art.offset;
-                        s.kiwix.article_total = art.total_chars;
-                        s.kiwix.status = format!(
-                            "Loaded in {}.{} ms ({} chars)",
-                            us / 1000,
-                            (us % 1000) / 100,
-                            art.total_chars
-                        );
-                        s.scroll_app_to_top(desktop::AppId::Kiwix);
-                        s.notify();
-                    }
-                    Err(e) => {
-                        let mut s = shared.borrow_mut();
-                        s.kiwix.status = format!("Read error: {}", e);
-                        s.notify();
-                    }
-                },
+                } => {
+                    tools_look::kiwix_open(&shared, archive, path, offset, false);
+                }
                 UiAction::FilesNavigate(path) => files_ui::navigate(&shared, path),
                 UiAction::FilesToggleHidden => {
                     let mut s = shared.borrow_mut();
@@ -6210,19 +6091,9 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::FilesBuildIndex(path) => match search_index::build_index(&path, 4000, 64) {
-                    Ok(st) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.status =
-                            format!("Indexed {} files of {} in {} ms", st.docs, st.root, st.elapsed_ms);
-                        s.notify();
-                    }
-                    Err(e) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.status = format!("Index error: {}", e);
-                        s.notify();
-                    }
-                },
+                UiAction::FilesBuildIndex(path) => {
+                    tools_look::start_search_index(&shared, path);
+                }
                 UiAction::FilesQuery => {
                     let (q, m) = {
                         let s = shared.borrow();
@@ -6231,6 +6102,11 @@ fn kernel_main(
                     if q.trim().is_empty() {
                         let mut s = shared.borrow_mut();
                         s.files.search = None;
+                        s.notify();
+                    } else if tools_look::is_search_indexing() {
+                        tools_look::queue_search_query();
+                        let mut s = shared.borrow_mut();
+                        s.files.reading = true;
                         s.notify();
                     } else if search_index::stats().is_none() {
                         let mut s = shared.borrow_mut();
@@ -6257,7 +6133,7 @@ fn kernel_main(
                 UiAction::EditorNew => {
                     let mut s = shared.borrow_mut();
                     let is_asm = s.editor.is_asm;
-                    s.editor.load_source(
+                    s.open_in_editor(
                         if is_asm { "untitled.asm" } else { "untitled.cs" },
                         if is_asm { "mov rax, 42\nret" } else { "return 42;" },
                         is_asm,
@@ -6273,7 +6149,7 @@ fn kernel_main(
                         let is_asm = path.ends_with(".asm") || path.ends_with(".s");
                         {
                             let mut s = shared.borrow_mut();
-                            s.editor.load_source(&path, &src, is_asm);
+                            s.open_in_editor(&path, &src, is_asm);
                             s.editor.dirty = false;
                             s.editor.ram_files = cranscript::ram_list();
                             s.desktop.open_or_focus(desktop::AppId::Editor);
@@ -6419,7 +6295,7 @@ fn kernel_main(
                 UiAction::OpenSnippetInEditor { name, code, is_asm } => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.editor.load_source(&name, &code, is_asm);
+                        s.open_in_editor(&name, &code, is_asm);
                         s.editor.ram_files = cranscript::ram_list();
                         s.desktop.open_or_focus(desktop::AppId::Editor);
                         s.desktop.show_toast(
@@ -6433,7 +6309,7 @@ fn kernel_main(
                 UiAction::RunCodeSnippet { code, is_asm } => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.editor.load_source(
+                        s.open_in_editor(
                             if is_asm { "snippet.asm" } else { "snippet.cs" },
                             &code,
                             is_asm,
@@ -6483,20 +6359,31 @@ fn kernel_main(
                             let mut s = shared.borrow_mut();
                             s.terminal.push(1, format!("> {}", trimmed));
                         }
-                        let (kind, out, drew, inter) = match tools::terminal_command(trimmed, &mut terminal_build) {
-                            Some((kind, out)) => (kind, out, false, false),
-                            None => desktop::exec_terminal(trimmed),
-                        };
-                        if drew {
-                            need_full_repaint = true;
-                            hold_static_canvas = !inter;
+                        if let Some((kind, out)) = tools::terminal_command(trimmed, &mut terminal_build) {
+                            let mut s = shared.borrow_mut();
+                            if !out.is_empty() {
+                                s.terminal.push(kind, out);
+                            }
+                            s.scroll_app_to_end(desktop::AppId::Terminal);
+                            s.notify();
+                        } else if desktop::is_async_terminal_command(trimmed) {
+                            tools_look::terminal_exec(String::from(trimmed));
+                            let mut s = shared.borrow_mut();
+                            s.scroll_app_to_end(desktop::AppId::Terminal);
+                            s.notify();
+                        } else {
+                            let (kind, out, drew, inter) = desktop::exec_terminal(trimmed);
+                            if drew {
+                                need_full_repaint = true;
+                                hold_static_canvas = !inter;
+                            }
+                            let mut s = shared.borrow_mut();
+                            if !out.is_empty() {
+                                s.terminal.push(kind, out);
+                            }
+                            s.scroll_app_to_end(desktop::AppId::Terminal);
+                            s.notify();
                         }
-                        let mut s = shared.borrow_mut();
-                        if !out.is_empty() {
-                            s.terminal.push(kind, out);
-                        }
-                        s.scroll_app_to_end(desktop::AppId::Terminal);
-                        s.notify();
                     }
                 }
                 UiAction::AskAiAbout { title, excerpt } => {
@@ -7242,11 +7129,9 @@ fn kernel_main(
                 trace.mark("gpu");
                 continue;
             }
-            let archives = if defer_zims {
-                None
-            } else {
-                Some(desktop::KiwixUiState::new(zim::discover(true)))
-            };
+            if !defer_zims {
+                tools_look::kiwix_discover_silent(true);
+            }
             trace.mark("archives");
             {
                 let mut s = shared.borrow_mut();
@@ -7261,12 +7146,6 @@ fn kernel_main(
                 if startup.models_scanned {
                     s.discovered_models = core::mem::take(&mut startup.models);
                     s.models_scanned = true;
-                }
-                if let Some(archives) = archives {
-                    if s.kiwix.catalog.is_empty() {
-                        s.kiwix.selected_archive = archives.selected_archive;
-                    }
-                    s.kiwix.catalog = archives.catalog;
                 }
                 startup::Startup::load_root(&mut s);
                 local_time::find_zone();

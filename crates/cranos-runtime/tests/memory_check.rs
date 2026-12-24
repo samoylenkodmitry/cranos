@@ -199,17 +199,17 @@ fn the_report_names_the_numbers_and_the_addresses() {
     let mut bad = BadPages::new(0);
     let report = Report::new(&round, true, &bad, 0);
     assert_eq!(report.line(), "Memory: checked 0.0 of 62.0 GiB, no bad page");
-    assert_eq!(report.detail(), "CranOS checks the free memory once after each start.");
+    assert_eq!(report.detail(), "CranOS checks the free memory once after each start. CranOS does not check memory in use.");
     for _ in 0..100 {
         round.done(round.next());
     }
     bad.add(0x3_1234_5748);
     let report = Report::new(&round, true, &bad, 0);
     assert_eq!(report.line(), "Memory: checked 0.1 of 62.0 GiB, 1 bad page");
-    assert_eq!(report.detail(), "CranOS does not use the bad memory. Test the memory modules. Address 0x312345000");
+    assert_eq!(report.detail(), "CranOS does not use the bad memory. Test the memory modules. Address 0x312345000. CranOS does not check memory in use.");
     // The firmware can hold a page of the list. Then the text must not say that nobody uses it.
     let held = Report::new(&round, true, &bad, 1);
-    assert_eq!(held.detail(), "The firmware or CranOS still uses this page. Test the memory modules. Address 0x312345000");
+    assert!(held.detail().starts_with("The firmware or CranOS still uses this page. Test the memory modules. "));
     assert_eq!(
         report.json(),
         r#"{"state":"runs","checked_mib":200,"total_mib":63488,"bad_pages":1,"in_use":0,"bad":["0x312345000"]}"#
@@ -219,7 +219,30 @@ fn the_report_names_the_numbers_and_the_addresses() {
     }
     let report = Report::new(&round, false, &bad, 3);
     assert_eq!((report.bad_pages, report.bad.len()), (11, 8));
-    assert!(report.line().ends_with("11 bad pages") && report.detail().ends_with(" and more"));
+    assert!(report.line().ends_with("11 bad pages") && report.detail().contains(" and more. "));
     assert!(report.detail().starts_with("The firmware or CranOS still uses 3 of these pages. "));
     assert!(report.json().starts_with(r#"{"state":"done""#));
+}
+
+#[test]
+fn a_notice_comes_only_with_a_change() {
+    let [a, b, c] = [5, 9, 11].map(|page| page * PAGE);
+    let mut notices = Notices::new(BadPages::new(7));
+    // A round finds two pages that are free. One notice is enough.
+    assert_eq!(notices.next(true, &[]), Some(NOTICE));
+    assert_eq!(notices.next(true, &[]), None);
+    // A page in use is another thing.
+    assert_eq!(notices.next(true, &[a]), Some(NOTICE_IN_USE));
+    assert_eq!(notices.next(true, &[a, b]), None);
+    assert_eq!(notices.next(true, &[a, b]), None);
+    // The next start reads the pages from the file.
+    let mut notices = Notices::new(notices.in_use);
+    assert_eq!(notices.next(false, &[a, b]), None);
+    assert_eq!(notices.next(false, &[b]), None);
+    assert_eq!(notices.next(false, &[a, c]), Some(NOTICE_IN_USE));
+    // A new round tells about a new page again.
+    assert_eq!(notices.next(true, &[a, c]), None);
+    notices.next_round();
+    assert_eq!(notices.next(false, &[a, c]), None);
+    assert_eq!(notices.next(true, &[a, c]), Some(NOTICE));
 }

@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -731,6 +732,34 @@ def add_files(disk, files, folders):
         assert f"Size: {Path(source).stat().st_size}" in found, (path, found)
 
 
+def clean(disk):
+    """Replay the journal of the first partition. The end of an emulator is a power cut for its disks."""
+    with open(disk, "rb") as file:
+        file.seek(2 * 512 + 32)  # The first entry of the GPT holds the first and the last sector.
+        first, last = struct.unpack("<QQ", file.read(16))
+    part, whole = disk.with_name("part.img"), disk.with_name("whole.img")
+
+    def copy(source, target, skip, seek, count):
+        subprocess.run(["dd", f"if={source}", f"of={target}", "bs=1M", "conv=sparse,notrunc", "status=none",
+                        "iflag=skip_bytes,count_bytes,fullblock", "oflag=seek_bytes",
+                        f"skip={skip}", f"seek={seek}", f"count={count}"], check=True)
+
+    start, end = first * 512, (last + 1) * 512
+    size = disk.stat().st_size
+    copy(disk, part, start, 0, end - start)
+    with open(part, "r+b") as file:
+        file.truncate(end - start)
+    done = subprocess.run(["e2fsck", "-fy", part], capture_output=True, text=True)
+    assert done.returncode in (0, 1), done.stdout[-600:]
+    copy(disk, whole, 0, 0, start)
+    copy(part, whole, 0, start, end - start)
+    copy(disk, whole, end, end, size - end)
+    with open(whole, "r+b") as file:
+        file.truncate(size)
+    whole.rename(disk)
+    part.unlink()
+
+
 def fill(disk, room):
     """Reserve blocks of the first partition until `room` MiB stay free."""
     def ask(command, *options):
@@ -802,6 +831,7 @@ def boot(case, args):
             kept = json.loads((args.keep / "kept.json").read_text())
             catalog = kept["catalog"]
             subprocess.run(["cp", "--sparse=always", args.keep / disk.name, disk], check=True)
+            clean(disk)
             add_files(disk, {"/docs/work-day.html": HERE / "work_day_page.html"}, [])
         if case == "full":
             fill(disk, 700)

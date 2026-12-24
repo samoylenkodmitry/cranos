@@ -151,7 +151,6 @@ def unplugged_keyboard(d):
     wait(lambda: len(query()) > 2, query)
     qmp_exec(d.monitor, "device_del", {"id": "keys"})
     wait(lambda: (text := query(), time.sleep(1))[0] == query(), "the key of a keyboard that is gone repeats")
-    d.key("a", False)
     qmp_exec(d.monitor, "device_add", {"driver": "usb-kbd", "id": "keys", "bus": "usb.0"})
     wait(lambda: d.tap("ctrl", "a") or d.tap("backspace") or not query(), "the new keyboard does not work", 60)
     d.tap("esc")

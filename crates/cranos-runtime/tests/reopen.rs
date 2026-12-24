@@ -22,7 +22,7 @@ fn the_list_comes_back_as_it_was() {
     editor.temporary = true;
     editor.places = vec![
         place("a, b = c", -20.0),
-        Place { maximized: true, minimized: true, ..place("", 3.0) },
+        Place { maximized: true, minimized: true, workspace: 1, common: true, ..place("", 3.0) },
     ];
     let files = Item { app: BootApp::Builtin(BuiltinBootApp::Files), ..item("Files", Memory::Usual) };
     let list = vec![files, editor, item("calc", Memory::New)];
@@ -82,6 +82,16 @@ fn a_copy_works_only_when_nobody_used_the_program() {
 }
 
 #[test]
+fn a_disk_that_does_not_open_becomes_a_question() {
+    let mut queue = Queue::new();
+    queue.add(item("editor", Memory::Copy(7)));
+    let mut state = now(1, Store::Opens);
+    assert_eq!(queue.poll(state), None);
+    state.ns += DISK_NS;
+    assert_eq!(queue.poll(state), Some(Step::Ask(item("editor", Memory::Copy(7)))));
+}
+
+#[test]
 fn a_program_that_still_ends_comes_back_after_its_end() {
     let mut queue = Queue::new();
     queue.add(item("editor", Memory::Usual));
@@ -130,4 +140,85 @@ fn each_window_gets_its_own_place_once() {
 fn a_place_fits_into_a_smaller_display() {
     let place = Place { w: 1900.0, ..place("one", 1200.0) }.into_area((1280.0, 700.0));
     assert_eq!((place.x, place.y, place.w, place.h), (0.0, 40.0, 1280.0, 480.0));
+}
+
+/// An editor that keeps its memory and a player that must start new.
+fn plan() -> Plan {
+    let open = |guest, name: &str, before| {
+        Open { guest: Some(guest), key: name.into(), item: item(name, Memory::New), before, saves: false }
+    };
+    let files = Item { app: BootApp::Builtin(BuiltinBootApp::Files), ..item("Files", Memory::Usual) };
+    let desk = Open { guest: None, key: String::new(), item: files, before: None, saves: false };
+    let mut plan = Plan::new(vec![desk, open(1, "editor", Some(3)), open(2, "player", None)]);
+    assert!(plan.has(1) && plan.has(2) && !plan.has(3));
+    plan.ends(1, true);
+    assert_eq!(plan.keys(), ["editor"]);
+    plan
+}
+
+fn memories(gate: Gate) -> Vec<Memory> {
+    let Gate::Write(items) = gate else { panic!("{gate:?}") };
+    items.into_iter().map(|item| item.memory).collect()
+}
+
+#[test]
+fn the_list_names_each_copy() {
+    let mut plan = plan();
+    assert_eq!(memories(plan.gate(|_| Some(9))), [Memory::Usual, Memory::Copy(9), Memory::New]);
+    assert!(!plan.has_written());
+    plan.written(true);
+    assert_eq!(plan.gate(|_| Some(9)), Gate::Open);
+    assert!(plan.has_written());
+}
+
+#[test]
+fn an_older_copy_is_no_copy_of_this_end() {
+    let mut plan = plan();
+    for copy in [None, Some(3)] {
+        assert_eq!(plan.gate(|_| copy), Gate::Lost(vec!["editor".into()]), "{copy:?}");
+    }
+    plan.go_without();
+    assert_eq!(memories(plan.gate(|_| Some(3))), [Memory::Usual, Memory::New, Memory::New]);
+}
+
+#[test]
+fn a_program_that_ends_by_force_starts_new() {
+    let mut plan = plan();
+    plan.ends(1, false);
+    assert_eq!(memories(plan.gate(|_| Some(9))), [Memory::Usual, Memory::New, Memory::New]);
+}
+
+#[test]
+fn a_list_without_a_disk_waits_for_the_person() {
+    let mut plan = plan();
+    plan.written(false);
+    assert_eq!(plan.gate(|_| Some(9)), Gate::Unlisted);
+    assert!(plan.has_written(), "the disk can have a part of it");
+    plan.go_without();
+    assert_eq!(plan.gate(|_| Some(9)), Gate::Open);
+}
+
+#[test]
+fn a_cancelled_end_brings_back_what_closed_without_a_question() {
+    let back: Vec<Item> = plan().back().collect();
+    assert_eq!(back, [item("editor", Memory::Usual)]);
+}
+
+#[test]
+fn the_question_names_the_programs_that_must_save_first() {
+    let told = |programs: &[(&str, Fate)]| {
+        promise(&programs.iter().map(|(name, fate)| (name.to_string(), *fate)).collect::<Vec<_>>())
+    };
+    assert_eq!(told(&[("A", Fate::Returns)]), ["Open programs come back at the next start."]);
+    assert_eq!(
+        told(&[("A", Fate::New), ("B", Fate::Returns), ("C", Fate::Ends)])[1..],
+        [
+            "A cannot keep its memory. It asks you to save first and starts new.",
+            "C asks you to save first. It does not come back.",
+        ]
+    );
+    assert_eq!(
+        told(&[("A", Fate::New), ("B", Fate::New), ("C", Fate::New)])[1..],
+        ["A, B and C cannot keep their memory. They ask you to save first and start new."]
+    );
 }

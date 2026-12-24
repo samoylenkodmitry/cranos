@@ -732,3 +732,18 @@ fn a_list_that_is_not_saved_waits_for_the_person() {
     desk.end.anyway(desk.now);
     assert_eq!(desk.pass(), [Step::GoWithout]);
 }
+
+#[test]
+fn a_program_without_an_answer_to_the_person_hangs() {
+    let mut inputs = Unanswered::default();
+    assert!(!inputs.hangs(0, 100 * S), "nobody used it");
+    for at in 0..3 {
+        assert!(!inputs.hangs(7, 100 * S));
+        inputs.input(7, at * S);
+    }
+    assert!(!inputs.hangs(7, 9 * S), "it can still answer");
+    assert!(inputs.hangs(7, 10 * S));
+    assert!(!inputs.hangs(8, 10 * S), "a new picture");
+    inputs.input(8, 20 * S);
+    assert!(!inputs.hangs(8, 100 * S), "one click on an empty place");
+}

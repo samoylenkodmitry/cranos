@@ -169,6 +169,32 @@ enum Stage {
     Stopped,
 }
 
+/// The keys and clicks of the person since the last picture of a program. A program that hangs still
+/// has a guest that answers, so this is the only sign.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unanswered {
+    picture: u64,
+    since: u64,
+    count: u32,
+}
+
+impl Unanswered {
+    /// One click can meet an empty place of a window. Three without a picture are no accident.
+    const INPUTS: u32 = 3;
+
+    /// `picture`: a number that changes with each new picture.
+    pub fn input(&mut self, picture: u64, now: u64) {
+        if self.count == 0 || self.picture != picture {
+            *self = Self { picture, since: now, count: 0 };
+        }
+        self.count += 1;
+    }
+
+    pub fn hangs(&self, picture: u64, now: u64) -> bool {
+        self.picture == picture && self.count >= Self::INPUTS && now.saturating_sub(self.since) >= SILENT_NS
+    }
+}
+
 const KEPT: Way = Way::Snapshot { kept: true };
 
 #[derive(Clone, Debug)]

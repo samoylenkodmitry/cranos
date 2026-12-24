@@ -21,6 +21,8 @@ use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
+use cranos_runtime::reopen::Place;
+use cranos_runtime::session_end::Unanswered;
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
@@ -612,6 +614,7 @@ struct Window {
     ignores_end: bool,
     /// The number of new pictures of its own windows.
     pictures: u64,
+    unanswered: Unanswered,
 }
 
 /// The way of a close request to the windows of a guest.
@@ -708,6 +711,16 @@ impl V2HostWindow {
         let least = self.least();
         self.rect.w = (picture.0 as f32).max(least.0).min(work_w);
         self.rect.h = (picture.1 as f32 + self.bar()).max(least.1).min(work_h);
+    }
+
+    /// The place for the next start. A large window keeps the size that it had before.
+    fn kept_place(&self) -> Place {
+        let (rect, maximized) = match self.pre_fullscreen_rect {
+            Some(rect) if self.fullscreen => (rect, self.pre_fullscreen_maximized),
+            _ => (self.rect, self.maximized),
+        };
+        let WinRect { x, y, w, h } = self.saved_rect.filter(|_| maximized).unwrap_or(rect);
+        Place { title: self.title.clone(), x, y, w, h, maximized, minimized: self.minimized, ..Place::default() }
     }
 
     /// Size of the picture that fills the window.
@@ -2799,6 +2812,11 @@ impl Window {
             .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
     }
 
+    /// A number that changes with each new picture.
+    fn picture(&self) -> u64 {
+        self.channel.frames + self.pictures
+    }
+
     fn has_shown(&self) -> bool {
         self.channel.frames > 0 || self.asked_windows().next().is_some()
     }
@@ -2817,6 +2835,10 @@ impl Window {
 pub struct Running {
     pub id: Binding,
     pub name: String,
+    /// The number of its entry in the catalog. The host of a shared container has none.
+    pub entry: Option<usize>,
+    /// It uses its saved home.
+    pub saved: bool,
     /// An installed program. Otherwise the output of a build.
     pub app: bool,
     /// See [`ask_to_close`].
@@ -2827,6 +2849,8 @@ pub struct Running {
     pub alive_ns: u64,
     /// A number that changes with each new picture.
     pub picture: u64,
+    /// See [`Unanswered`].
+    pub hangs: bool,
 }
 
 /// Lists the guests that run programs. The Windows guest and a remote desktop are no part of it.
@@ -2839,6 +2863,8 @@ pub fn running() -> Vec<Running> {
         .map(|w| Running {
             id: w.channel.id,
             name: w.label(&cat),
+            entry: w.app,
+            saved: w.saved,
             app: w.is_app_window(),
             asks_windows: w.asks != Asks::Nothing,
             open: match w.asks {
@@ -2848,7 +2874,8 @@ pub fn running() -> Vec<Running> {
             },
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
-            picture: w.channel.frames + w.pictures,
+            picture: w.picture(),
+            hangs: w.unanswered.hangs(w.picture(), cpu::now_nanos()),
         })
         .collect()
 }
@@ -2871,6 +2898,61 @@ pub fn program_picture(id: Binding, launch: u32) -> u64 {
 pub fn front_window(id: Binding, launch: Option<u32>) -> Option<HostWindowId> {
     let st = V2_HOST_WINDOWS.lock();
     windows_of(&st, id, launch).max_by_key(|w| w.kind == WindowKind::Dialog).map(|w| w.host_id)
+}
+
+/// A window of a program that is no dialog and has a picture.
+pub struct Placed {
+    pub id: HostWindowId,
+    pub guest: Binding,
+    pub launch: u32,
+    pub resizable: bool,
+    pub place: Place,
+}
+
+/// The places of the windows, the last used one last.
+pub fn placed_windows() -> Vec<Placed> {
+    let st = V2_HOST_WINDOWS.lock();
+    let own = st.windows.iter().filter(|w| w.kind == WindowKind::Normal && w.parent_host_id.is_none());
+    own.filter(|w| w.bitmap.is_some())
+        .map(|w| Placed {
+            id: w.host_id,
+            guest: w.binding,
+            launch: w.launch_id,
+            resizable: w.resizable,
+            place: w.kept_place(),
+        })
+        .collect()
+}
+
+/// Moves a window to a place in the work area of this size.
+pub fn give_place(id: HostWindowId, place: Place, area: (f32, f32)) {
+    let resize = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let focused = st.focused == Some(id);
+        let Some(w) = st.windows.iter_mut().find(|w| w.host_id == id) else { return };
+        if w.fullscreen || w.maximized {
+            return;
+        }
+        let least = w.least();
+        let (w_now, h_now) = (w.rect.w, w.rect.h);
+        let (pw, ph) = if w.resizable { (place.w.max(least.0), place.h.max(least.1)) } else { (w_now, h_now) };
+        let to = Place { w: pw, h: ph, ..place.clone() }.into_area(area);
+        w.rect = WinRect { x: to.x, y: to.y, w: to.w, h: to.h };
+        let body = w.body();
+        let resize = (w.last_sent_resize != body).then(|| (body, v2_state_flags(w, focused)));
+        w.last_sent_resize = body;
+        st.layout_rev = st.layout_rev.wrapping_add(1);
+        resize
+    };
+    if let Some(((w, h), flags)) = resize {
+        let _ = push_v2_event_by_host_id(id, RESIZE, w, h, flags);
+    }
+    if place.maximized {
+        toggle_v2_window_maximize(id, area.0, area.1);
+    }
+    if place.minimized {
+        minimize_v2_windows(Some(id));
+    }
 }
 
 /// The place of a window with its title bar on the screen: left, top, width and height.
@@ -2936,7 +3018,9 @@ impl Window {
     /// Remembers a click or a key of the person. `window` is the host window that got it.
     fn note_person(&mut self, window: Option<HostWindowId>) {
         let launch_id = window.and_then(|w| self.v2.by_host_id(w)).map_or(0, |w| w.launch_id);
-        self.person_input = Some(PersonInput { at_ns: cpu::now_nanos(), launch_id });
+        let now = cpu::now_nanos();
+        self.person_input = Some(PersonInput { at_ns: now, launch_id });
+        self.unanswered.input(self.picture(), now);
     }
 
     fn focus(&mut self, focused: bool, now: u64) {
@@ -3438,6 +3522,7 @@ impl Lease {
             bridge_closes: false,
             ignores_end: false,
             pictures: 0,
+            unanswered: Unanswered::default(),
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);

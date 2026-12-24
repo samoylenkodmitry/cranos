@@ -26,6 +26,8 @@ pub const TURN_NS: u64 = 5 * SECOND;
 pub const PLACE_NS: u64 = 60 * SECOND;
 /// The time for the old run of a program to end after a cancelled shutdown.
 pub const END_NS: u64 = 40 * SECOND;
+/// The time for the disk with the saved memory to come.
+pub const DISK_NS: u64 = 60 * SECOND;
 
 /// The place of a window on the desktop.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,6 +39,10 @@ pub struct Place {
     pub h: f32,
     pub maximized: bool,
     pub minimized: bool,
+    /// Only a window of the desktop has another one than the first.
+    pub workspace: u8,
+    /// The place of the common window of the guests, for a program without own windows.
+    pub common: bool,
 }
 
 /// The memory with which a program starts.
@@ -84,7 +90,7 @@ pub fn encode(items: &[Item]) -> Vec<u8> {
         out += &format!("temporary={}\nmemory={memory}\n", u8::from(item.temporary));
         for place in item.places.iter().take(MAX_PLACES) {
             let Place { x, y, w, h, .. } = *place;
-            let state = [(place.maximized, 'm'), (place.minimized, 'd')];
+            let state = [(place.maximized, 'm'), (place.minimized, 'd'), (place.workspace == 1, '2'), (place.common, 'c')];
             let state: String = state.iter().filter(|(is, _)| *is).map(|(_, letter)| *letter).collect();
             out += &format!(
                 "window={},{},{},{},{state},{}\n",
@@ -139,7 +145,158 @@ fn place(text: &str) -> Option<Place> {
     let (x, y, w, h) = (number()?, number()?, number()?, number()?);
     let state = parts.next()?;
     let title = parts.next()?.into();
-    Some(Place { title, x, y, w, h, maximized: state.contains('m'), minimized: state.contains('d') })
+    let has = |letter| state.contains(letter);
+    let (maximized, minimized, workspace, common) = (has('m'), has('d'), u8::from(has('2')), has('c'));
+    Some(Place { title, x, y, w, h, maximized, minimized, workspace, common })
+}
+
+/// One program of a session that ends.
+#[derive(Clone, Debug)]
+pub struct Open {
+    /// The number of its guest. `None`: it has no memory of its own.
+    pub guest: Option<u64>,
+    /// The name of its memory in the store.
+    pub key: String,
+    pub item: Item,
+    /// The number of its newest copy at the start of the end. A crash can leave this one behind.
+    pub before: Option<u64>,
+    /// It got the order to save its memory.
+    pub saves: bool,
+}
+
+/// What still stands between the closed programs and the last eject.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gate {
+    /// The memory of these programs is not on the disk.
+    Lost(Vec<String>),
+    /// The caller writes this list and calls [`Plan::written`].
+    Write(Vec<Item>),
+    Unlisted,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Written {
+    #[default]
+    NotYet,
+    Yes,
+    Failed,
+    /// The person goes on without the list.
+    Without,
+}
+
+/// The programs that come back at the next start.
+#[derive(Debug, Default)]
+pub struct Plan {
+    programs: Vec<Open>,
+    accepts_loss: bool,
+    written: Written,
+}
+
+impl Plan {
+    pub fn new(programs: Vec<Open>) -> Self {
+        Self { programs, ..Self::default() }
+    }
+
+    pub fn has(&self, guest: u64) -> bool {
+        self.programs.iter().any(|program| program.guest == Some(guest))
+    }
+
+    /// The guest got an order. Only a program that saves its memory comes back with it.
+    pub fn ends(&mut self, guest: u64, saves: bool) {
+        self.programs.iter_mut().filter(|p| p.guest == Some(guest)).for_each(|p| p.saves = saves);
+    }
+
+    /// The names of the copies in the store that no other copy may remove.
+    pub fn keys(&self) -> Vec<String> {
+        self.programs.iter().filter(|program| program.saves).map(|program| program.key.clone()).collect()
+    }
+
+    /// `copy`: the number of the newest copy that is on the disk.
+    pub fn gate(&self, copy: impl Fn(&str) -> Option<u64>) -> Gate {
+        let number = |program: &Open| copy(&program.key).filter(|number| Some(*number) != program.before);
+        let lost: Vec<String> = self
+            .programs
+            .iter()
+            .filter(|program| program.saves && number(program).is_none())
+            .map(|program| program.item.label.clone())
+            .collect();
+        match self.written {
+            _ if !lost.is_empty() && !self.accepts_loss => Gate::Lost(lost),
+            Written::NotYet => Gate::Write(
+                self.programs
+                    .iter()
+                    .map(|program| match number(program).filter(|_| program.saves) {
+                        Some(number) => Item { memory: Memory::Copy(number), ..program.item.clone() },
+                        None => program.item.clone(),
+                    })
+                    .collect(),
+            ),
+            Written::Failed => Gate::Unlisted,
+            Written::Yes | Written::Without => Gate::Open,
+        }
+    }
+
+    pub fn written(&mut self, ok: bool) {
+        self.written = if ok { Written::Yes } else { Written::Failed };
+    }
+
+    /// The disk can have the list of this plan.
+    pub fn has_written(&self) -> bool {
+        self.written != Written::NotYet
+    }
+
+    /// The person accepts the loss on the panel.
+    pub fn go_without(&mut self) {
+        match self.written {
+            Written::Failed => self.written = Written::Without,
+            _ => self.accepts_loss = true,
+        }
+    }
+
+    /// The programs that a cancelled shutdown closed without a question.
+    pub fn back(self) -> impl Iterator<Item = Item> {
+        let closed = self.programs.into_iter().filter(|program| program.saves);
+        closed.map(|program| Item { memory: Memory::Usual, ..program.item })
+    }
+}
+
+/// What happens to a program when the computer saves and turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Returns,
+    /// CranOS cannot keep its memory.
+    New,
+    /// CranOS cannot start it again.
+    Ends,
+}
+
+/// The names in one sentence.
+fn names(list: &[&str]) -> String {
+    match list {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// The lines below the question. The first one is always true.
+pub fn promise(programs: &[(String, Fate)]) -> Vec<String> {
+    let of = |fate| programs.iter().filter(|p| p.1 == fate).map(|p| p.0.as_str()).collect::<Vec<_>>();
+    let mut lines = alloc::vec!["Open programs come back at the next start.".to_string()];
+    let (new, ends) = (of(Fate::New), of(Fate::Ends));
+    if !new.is_empty() {
+        let (their, they) = match new.len() {
+            1 => ("its", "It asks you to save first and starts new."),
+            _ => ("their", "They ask you to save first and start new."),
+        };
+        lines.push(format!("{} cannot keep {their} memory. {they}", names(&new)));
+    }
+    if !ends.is_empty() {
+        let (ask, come) = if ends.len() == 1 { ("asks", "It does") } else { ("ask", "They do") };
+        lines.push(format!("{} {ask} you to save first. {come} not come back.", names(&ends)));
+    }
+    lines
 }
 
 /// What the store says about the memory of a program.
@@ -179,7 +336,7 @@ pub struct Now {
 pub struct Queue {
     items: VecDeque<Item>,
     opened_ns: Option<u64>,
-    /// The time from which the next program waits for the end of its old run.
+    /// The time from which the next program waits for its disk or for the end of its old run.
     since_ns: Option<u64>,
 }
 
@@ -206,17 +363,12 @@ impl Queue {
     pub fn poll(&mut self, now: Now) -> Option<Step> {
         let turn = self.opened_ns.is_none_or(|at| now.settled || now.ns.saturating_sub(at) >= TURN_NS);
         let item = self.items.front().filter(|_| turn)?;
-        if now.runs {
-            let since = *self.since_ns.get_or_insert(now.ns);
-            if now.ns.saturating_sub(since) >= END_NS {
-                self.since_ns = None;
-                return self.items.pop_front().map(Step::Leave);
-            }
-            return None;
-        }
+        let waited = now.ns.saturating_sub(*self.since_ns.get_or_insert(now.ns));
         let step = match (item.memory, now.store) {
-            (Memory::Copy(_), Store::Opens) => return None,
-            (Memory::Copy(_), Store::Missing) => Step::Ask,
+            _ if now.runs && waited < END_NS => return None,
+            _ if now.runs => Step::Leave,
+            (Memory::Copy(_), Store::Opens) if waited < DISK_NS => return None,
+            (Memory::Copy(_), Store::Opens | Store::Missing) => Step::Ask,
             (Memory::Copy(own), Store::Open(number)) if number != Some(own) => Step::Leave,
             _ => Step::Open,
         };

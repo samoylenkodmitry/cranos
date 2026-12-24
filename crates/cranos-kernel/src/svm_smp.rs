@@ -4031,9 +4031,8 @@ unsafe fn perform_pooled_snapshot_capture(
     }
 
     // The file requests of the guest have ended, so the mark covers all of its own changes.
-    let home = saved_home.or_else(|| {
-        crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire), exit_after)
-    });
+    let home = saved_home
+        .or_else(|| crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire)));
     let home_write_seq = home.unwrap_or(0);
 
     let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };

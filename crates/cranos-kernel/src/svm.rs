@@ -3294,13 +3294,10 @@ impl VmExecState<'_> {
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
                             let capture_tsc =
                                 unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
-                            let exit_after = flags
-                                & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
-                                != 0;
                             let home = match self.window {
                                 Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
                                 Some(Window::Application(id, _, None)) => {
-                                    crate::home_mark::keep(id.surface, exit_after)
+                                    crate::home_mark::keep(id.surface)
                                 }
                                 _ => None,
                             };
@@ -5549,7 +5546,7 @@ pub async fn run_installed_with_handoff(
             let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await;
         }
     }
-    let container_key = cranos_runtime::system_config::container_key(target);
+    let app_key = crate::session_end::memory_name(target);
     let mut home_folder = None;
     let mut home_number = None;
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
@@ -5565,8 +5562,7 @@ pub async fn run_installed_with_handoff(
         };
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
-        let slot = cranos_runtime::vm_snapshot::app_slot(&container_key, Some(&folder.path));
-        home_number = Some(crate::home_mark::start(&slot, &folder, &target.label).await);
+        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5575,7 +5571,7 @@ pub async fn run_installed_with_handoff(
     };
     let _home_mark = home_folder
         .as_ref()
-        .map(|folder| crate::home_mark::Lease::open(id, folder.clone(), &target.label));
+        .map(|folder| crate::home_mark::Lease::open(id, folder.clone()));
     let (_vfs_ro, initial_grant_path) = if target.vfs_ro
         || target.allow_grants
         || dir_home_target.is_some()
@@ -5681,10 +5677,7 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
-    let app_key = cranos_runtime::vm_snapshot::app_slot(
-        &container_key,
-        home_folder.as_ref().map(|folder| folder.path.as_str()),
-    );
+    let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
     let mut opened_blk_ro = if direct_gpu_hw.is_none() {
         crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
     } else {

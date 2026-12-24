@@ -12,7 +12,7 @@
 //!    BSP from dispatching a `parallel_run` or spawning a new AP task before the
 //!    AP is safely observing the epoch counter again.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, fence};
 
 /// Lock-free single-slot state machine for proxying AP `virtio-blk` reads to BSP.
 pub struct ApBlkMailbox {
@@ -171,6 +171,13 @@ impl ReplyWait {
             take();
         }
     }
+}
+
+/// Tells whether CPU 0 of a guest looks at its devices now. `other` names the reasons that come without
+/// a hint. The look takes the hint back, also when there is another reason. A hint that stays set keeps a
+/// halted CPU awake. Without `can_inject` the hint waits for the next turn.
+pub fn look_at_devices(hint: &AtomicBool, can_inject: bool, other: impl FnOnce() -> bool) -> bool {
+    can_inject && (hint.swap(false, Ordering::AcqRel) | other())
 }
 
 /// Two-phase atomic handoff/handback gate for reserving one physical AP core

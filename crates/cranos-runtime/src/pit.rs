@@ -102,6 +102,11 @@ impl Timer {
         }
     }
 
+    /// Tells whether an interrupt will come. Linux stops this timer when it has a better one.
+    pub fn runs(&self) -> bool {
+        self.deadline.is_some()
+    }
+
     pub fn due(&self, now: u64) -> bool {
         self.deadline
             .is_some_and(|d| now.wrapping_sub(d) as i64 >= 0)

@@ -121,9 +121,9 @@ const QUEUE_CAP: usize = 256 + 2 * MAX_TEXT_CHARS;
 /// queue, so a key after a change of the layout has a character of the new layout.
 #[derive(Clone, Copy)]
 enum Entry {
-    Event(InputEvent),
+    Event { event: InputEvent, stop_consumed: bool },
     Modifiers(Modifiers),
-    Key { usage: u8, down: bool },
+    Key { usage: u8, down: bool, stop_consumed: bool },
     /// A keyboard lost reports. One of them can be the release of a key.
     Lost,
 }
@@ -138,11 +138,15 @@ pub struct KeyedEvent {
     pub repeat: bool,
     /// Latin letter or digit of the key while the active layout has other letters.
     latin: Option<char>,
+    /// True when this Escape/Ctrl+C already cancelled an in-flight LLM turn via live cancel,
+    /// so draining it from the queue preserves normal UI handling (e.g. closing popovers)
+    /// without firing a duplicate `StopGeneration` on a subsequent turn.
+    pub stop_consumed: bool,
 }
 
 impl KeyedEvent {
     fn new(event: InputEvent, usage: u8) -> Self {
-        Self { event, usage, repeat: false, latin: None }
+        Self { event, usage, repeat: false, latin: None, stop_consumed: false }
     }
 
     /// The key as a shortcut with one letter knows it. `key` is the one of the event.
@@ -200,17 +204,20 @@ impl RingQueue {
             && self.head != self.tail
         {
             let prev = (self.tail + QUEUE_CAP - 1) % QUEUE_CAP;
-            if let Some(Entry::Event(InputEvent::MouseMove {
-                dx: ref mut pdx,
-                dy: ref mut pdy,
-            })) = self.buf[prev]
+            if let Some(Entry::Event {
+                event: InputEvent::MouseMove {
+                    dx: ref mut pdx,
+                    dy: ref mut pdy,
+                },
+                ..
+            }) = self.buf[prev]
             {
                 *pdx = pdx.saturating_add(dx);
                 *pdy = pdy.saturating_add(dy);
                 return;
             }
         }
-        self.push_entry(Entry::Event(ev));
+        self.push_entry(Entry::Event { event: ev, stop_consumed: false });
     }
 
     fn push_entry(&mut self, entry: Entry) {
@@ -232,7 +239,7 @@ impl RingQueue {
         while self.ready.iter().all(Option::is_none) {
             self.ready = if self.head == self.tail {
                 let usage = self.repeat.due(polled_ns)?;
-                self.press(usage, true)
+                self.press(usage, true, false)
             } else {
                 let entry = self.buf[self.head].take();
                 self.head = (self.head + 1) % QUEUE_CAP;
@@ -243,28 +250,32 @@ impl RingQueue {
     }
 
     fn events(&mut self, entry: Entry) -> [Option<KeyedEvent>; 3] {
-        let one = |event| [Some(KeyedEvent::new(event, 0)), None, None];
+        let one = |event, stop_consumed| {
+            [Some(KeyedEvent { stop_consumed, ..KeyedEvent::new(event, 0) }), None, None]
+        };
         match entry {
-            Entry::Event(event) => {
+            Entry::Event { event, stop_consumed } => {
                 if let InputEvent::ModifiersChanged { shift, ctrl, alt, meta } = event {
                     self.remote_modifiers = Modifiers::new(shift, ctrl, alt, meta);
                 }
-                one(event)
+                one(event, stop_consumed)
             }
             Entry::Modifiers(modifiers) => {
                 self.repeat.change_modifiers(self.modifiers, modifiers);
                 self.modifiers = modifiers;
                 let (shift, ctrl, meta) = (modifiers.shift(), modifiers.ctrl(), modifiers.meta());
-                one(InputEvent::ModifiersChanged { shift, ctrl, alt: self.alt(), meta })
+                one(InputEvent::ModifiersChanged { shift, ctrl, alt: self.alt(), meta }, false)
             }
-            Entry::Key { usage, down: false } => {
+            Entry::Key { usage, down: false, .. } => {
                 self.repeat.release(usage);
                 let released = self.keyboard.release(usage).map(KeyCode::Char);
                 let key = named_key(usage).or(released).or_else(|| other_key(usage));
                 [key.map(|key| self.keyed(InputEvent::KeyUp { key }, usage)), None, None]
             }
-            Entry::Key { usage, down: true } if self.repeat.press(usage, crate::cpu::now_nanos()) => {
-                self.press(usage, false)
+            Entry::Key { usage, down: true, stop_consumed }
+                if self.repeat.press(usage, crate::cpu::now_nanos()) =>
+            {
+                self.press(usage, false, stop_consumed)
             }
             Entry::Key { .. } => [None; 3],
             Entry::Lost => {
@@ -274,7 +285,47 @@ impl RingQueue {
         }
     }
 
-    fn press(&mut self, usage: u8, repeat: bool) -> [Option<KeyedEvent>; 3] {
+    fn is_cancel_event(event: InputEvent) -> bool {
+        matches!(
+            event,
+            InputEvent::KeyDown { key: KeyCode::Escape, .. }
+                | InputEvent::KeyDown { key: KeyCode::Char('c' | 'C'), ctrl: true, .. }
+        )
+    }
+
+    fn mark_pending_cancels_consumed(&mut self) {
+        for slot in &mut self.ready {
+            if let Some(ke) = slot
+                && Self::is_cancel_event(ke.event)
+            {
+                ke.stop_consumed = true;
+            }
+        }
+        let mut idx = self.head;
+        let mut mods = self.modifiers;
+        while idx != self.tail {
+            if let Some(entry) = self.buf[idx].as_mut() {
+                match entry {
+                    Entry::Event { event, stop_consumed } if Self::is_cancel_event(*event) => {
+                        *stop_consumed = true;
+                    }
+                    Entry::Modifiers(m) => {
+                        mods = *m;
+                    }
+                    Entry::Key { usage, down: true, stop_consumed }
+                        if named_key(*usage) == Some(KeyCode::Escape)
+                            || (mods.ctrl() && self.keyboard.shortcut(*usage, false) == Some('c')) =>
+                    {
+                        *stop_consumed = true;
+                    }
+                    _ => {}
+                }
+            }
+            idx = (idx + 1) % QUEUE_CAP;
+        }
+    }
+
+    fn press(&mut self, usage: u8, repeat: bool, stop_consumed: bool) -> [Option<KeyedEvent>; 3] {
         let typed = self.keyboard.press(usage, self.modifiers);
         let (shift, ctrl, alt) = (self.modifiers.shift(), self.modifiers.ctrl(), self.alt());
         let press = |key| InputEvent::KeyDown { key, shift, ctrl, alt };
@@ -283,7 +334,7 @@ impl RingQueue {
         [
             before.map(|key| KeyedEvent::new(press(key), LEFT_DEAD_KEY)),
             before.map(|key| KeyedEvent::new(InputEvent::KeyUp { key }, LEFT_DEAD_KEY)),
-            key.map(|key| KeyedEvent { repeat, ..self.keyed(press(key), usage) }),
+            key.map(|key| KeyedEvent { repeat, stop_consumed, ..self.keyed(press(key), usage) }),
         ]
     }
 
@@ -332,6 +383,7 @@ fn unlock() {
 }
 
 pub fn push(ev: InputEvent) {
+    let mut cancel = false;
     match ev {
         InputEvent::MouseMove { dx, dy } => {
             LIVE_DX.fetch_add(dx, Ordering::Relaxed);
@@ -352,19 +404,22 @@ pub fn push(ev: InputEvent) {
         InputEvent::KeyDown {
             key: KeyCode::Escape,
             ..
-        } => {
-            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
         }
-        InputEvent::KeyDown {
+        | InputEvent::KeyDown {
             key: KeyCode::Char('c' | 'C'),
             ctrl: true,
             ..
         } => {
-            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+            cancel = true;
         }
         _ => {}
     }
-    with_queue(|queue| queue.push(ev));
+    with_queue(|queue| {
+        queue.push(ev);
+        if cancel {
+            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+        }
+    });
 }
 
 fn with_queue<R>(change: impl FnOnce(&mut RingQueue) -> R) -> R {
@@ -397,14 +452,15 @@ pub fn push_modifiers(modifiers: u8) {
 
 /// Takes a key of a real keyboard by its USB usage number.
 pub fn push_key(usage: u8, down: bool) {
-    let cancel = with_queue(|queue| {
-        queue.push_entry(Entry::Key { usage, down });
-        named_key(usage) == Some(KeyCode::Escape)
-            || queue.reported.ctrl() && queue.keyboard.shortcut(usage, false) == Some('c')
+    with_queue(|queue| {
+        queue.push_entry(Entry::Key { usage, down, stop_consumed: false });
+        if down
+            && (named_key(usage) == Some(KeyCode::Escape)
+                || queue.reported.ctrl() && queue.keyboard.shortcut(usage, false) == Some('c'))
+        {
+            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+        }
     });
-    if cancel && down {
-        LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
-    }
 }
 
 /// Ends the repeat of a key, because its release can be lost.
@@ -509,11 +565,11 @@ pub fn push_text(
         return Err("input queue full");
     }
     for &(key, shift) in &keys {
+        queue.push(InputEvent::KeyDown { key, shift, ctrl: false, alt: false });
+        queue.push(InputEvent::KeyUp { key });
         if key == KeyCode::Escape {
             LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
         }
-        queue.push(InputEvent::KeyDown { key, shift, ctrl: false, alt: false });
-        queue.push(InputEvent::KeyUp { key });
     }
     PENDING_EVENTS.store(queue.pending(), Ordering::Release);
     unlock();
@@ -577,7 +633,21 @@ pub fn live_cancel_requested() -> bool {
 }
 
 pub fn take_live_cancel() -> bool {
-    LIVE_CANCEL_REQUESTED.swap(false, Ordering::AcqRel)
+    if !LIVE_CANCEL_REQUESTED.load(Ordering::Acquire) {
+        return false;
+    }
+    with_queue(|queue| {
+        if LIVE_CANCEL_REQUESTED.swap(false, Ordering::AcqRel) {
+            queue.mark_pending_cancels_consumed();
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn acknowledge_live_cancel() {
+    let _ = take_live_cancel();
 }
 
 pub fn clear_live_cancel() {

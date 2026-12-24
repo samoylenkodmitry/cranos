@@ -188,16 +188,78 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                 f"desktop core stalled during CPU LLM ({max_pause_ms:.1f}ms)"
             )
 
-            # 2) Exercise Escape cancel during a Chat UI prompt and verify recovery on next turn.
+            # 2) Popover Escape preservation + back-to-back Escape cancel during a Chat UI prompt
+            #    followed immediately (0 sleep) by POST /v1/chat/completions.
+            def find_ctrl(tag: str):
+                ctrls = request("/desktop/controls", timeout=5.0)["controls"]
+                return next((c for c in ctrls if c.get("tag") == tag), None)
+
+            sys_btn = find_ctrl("bar:system")
+            assert sys_btn is not None, "bar:system control missing"
+            request(
+                "/input",
+                {
+                    "type": "mouse",
+                    "action": "click",
+                    "x": round(sys_btn["x"] + sys_btn["w"] / 2),
+                    "y": round(sys_btn["y"] + sys_btn["h"] / 2),
+                },
+            )
+            assert find_ctrl("menu:about") is not None, "system menu popover did not open"
+            request("/input", {"type": "key", "code": "Escape"})
+            assert find_ctrl("menu:about") is None, "Escape did not close system menu popover"
+
             request("/desktop", {"action": "open", "app": "chat"})
-            request("/input", {"type": "text", "text": ("cancel " * 30) + "\n"})
+            for round_idx in range(2):
+                request("/input", {"type": "text", "text": (f"cancel{round_idx} " * 30) + "\n"})
+                time.sleep(0.10)
+                request("/input", {"type": "key", "code": "Escape"})
+                follow = request(
+                    "/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": f"after cancel {round_idx}"}],
+                        "max_tokens": 1,
+                        "temperature": 0.0,
+                        "enable_thinking": False,
+                        "clear": True,
+                    },
+                    timeout=30.0,
+                )
+                assert follow["choices"][0]["message"]["content"] == "READY", follow
+
+            # 3) Clicking Stop (or fresh Escape) while a live API completion is running must
+            #    deliver a clean terminal HTTP response instead of stranding the client.
+            stop_box: dict[str, object] = {}
+
+            def run_stopped_api() -> None:
+                try:
+                    stop_box["resp"] = request(
+                        "/v1/chat/completions",
+                        {
+                            "messages": [{"role": "user", "content": "stoppable " * 30}],
+                            "max_tokens": 4,
+                            "temperature": 0.0,
+                            "enable_thinking": False,
+                            "clear": True,
+                        },
+                        timeout=30.0,
+                    )
+                except Exception as exc:
+                    stop_box["err"] = exc
+
+            st = threading.Thread(target=run_stopped_api, daemon=True)
+            st.start()
             time.sleep(0.15)
             request("/input", {"type": "key", "code": "Escape"})
-            # Next API turn must still succeed cleanly after cancelling mid-flight.
-            follow = request(
+            st.join(timeout=15.0)
+            assert not st.is_alive(), "live API request hung after StopGeneration"
+            assert "err" not in stop_box, stop_box
+            assert "choices" in stop_box["resp"], stop_box
+            # A subsequent completion must still succeed cleanly after stopping the live API turn.
+            after_stop = request(
                 "/v1/chat/completions",
                 {
-                    "messages": [{"role": "user", "content": "after cancel"}],
+                    "messages": [{"role": "user", "content": "after api stop"}],
                     "max_tokens": 1,
                     "temperature": 0.0,
                     "enable_thinking": False,
@@ -205,8 +267,11 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                 },
                 timeout=30.0,
             )
-            assert follow["choices"][0]["message"]["content"] == "READY", follow
-            print(f"PASS cpus={cpus}: Escape cancel recovered cleanly for follow-up turn", flush=True)
+            assert after_stop["choices"][0]["message"]["content"] == "READY", after_stop
+            print(
+                f"PASS cpus={cpus}: back-to-back Escape cancels + live API stop recovered cleanly",
+                flush=True,
+            )
 
         probe(tmp, esp, model_disk=model_disk, exercise=exercise, cpus=cpus, memory_mib=4096)
 

@@ -1962,7 +1962,7 @@ impl LlmSession {
         res: Result<(), &'static str>,
     ) -> StepResult {
         if res == Err(CANCELLED_ERR) {
-            crate::input::clear_live_cancel();
+            crate::input::acknowledge_live_cancel();
             self.stop();
             return StepResult {
                 piece: None,
@@ -2058,7 +2058,7 @@ impl LlmSession {
         res: Result<(), &'static str>,
     ) -> StepResult {
         if res == Err(CANCELLED_ERR) {
-            crate::input::clear_live_cancel();
+            crate::input::acknowledge_live_cancel();
             self.stop();
             return StepResult {
                 piece: if piece.is_empty() { None } else { Some(piece) },
@@ -2104,7 +2104,7 @@ impl LlmSession {
         res: Result<(), &'static str>,
     ) -> StepResult {
         if res == Err(CANCELLED_ERR) {
-            crate::input::clear_live_cancel();
+            crate::input::acknowledge_live_cancel();
             self.stop();
             return StepResult {
                 piece: if piece.is_empty() { None } else { Some(piece) },

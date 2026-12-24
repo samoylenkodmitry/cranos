@@ -91,7 +91,7 @@ The boot test uses QEMU, OVMF and `mkfs.ext4` on Linux. It creates disposable di
 
 ### Live compiler test
 
-The live test needs an idle CranOS test machine with AMD SVM. The default builder uses `vol0:/boot/vmlinuz-linux-lts` with the matching virtio module in `/EFI/cranos/CRANOSBL.CPO`. The read-only disk at `vol0:/cranos/slotb_builder.img` supplies Rust and the sandbox linker script. The client reads `CRANOS_TOKEN` when the node requires authentication.
+The live test needs an idle CranOS test machine with AMD SVM. The default builder uses the [Linux kernel in the EFI](guest-kernel.md) and the first program in `/EFI/cranos/CRANOSBL.CPO`. The read-only disk at `vol0:/cranos/slotb_builder.img` supplies Rust and the sandbox linker script. The client reads `CRANOS_TOKEN` when the node requires authentication.
 
 ```sh
 python3 scripts/test_live_builder.py HOST --port 8080

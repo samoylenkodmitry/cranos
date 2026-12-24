@@ -1,5 +1,5 @@
 use cranos_runtime::guest_tools::GuestTools;
-use cranos_runtime::vm_snapshot::SnapshotImage;
+use cranos_runtime::vm_snapshot::{GuestSystem, SnapshotImage};
 
 const NONE: GuestTools = GuestTools::new(b"");
 const OLD: GuestTools = GuestTools::new(b"old tools");
@@ -19,18 +19,22 @@ fn the_tools_follow_the_start_disk_at_a_multiple_of_four() {
 }
 
 #[test]
-fn a_template_belongs_to_one_image_and_one_set_of_tools() {
+fn a_template_belongs_to_one_image_and_to_the_parts_of_one_cranos() {
     let image = SnapshotImage { size: 4096, superblock_sha256: [3; 32] };
     let other = SnapshotImage { size: 4096, superblock_sha256: [4; 32] };
-    let template = image.with_tools(&NEW);
-    assert_eq!(template, image.with_tools(&NEW));
-    assert_ne!(template, image.with_tools(&OLD));
-    assert_ne!(template, other.with_tools(&NEW));
+    let system = |tools, kernel| GuestSystem { tools, kernel };
+    let template = image.with_system(&system(&NEW, "one"));
+    assert_eq!(template, image.with_system(&system(&NEW, "one")));
+    assert_ne!(template, image.with_system(&system(&OLD, "one")));
+    assert_ne!(template, image.with_system(&system(&NEW, "two")));
+    assert_ne!(template, other.with_system(&system(&NEW, "one")));
     // The kept memory of a program has the identity of the image alone.
     assert_ne!(template, image);
     assert_eq!(template.size, image.size);
-    // A kernel without tools finds the templates of an older kernel.
-    assert_eq!(image.with_tools(&NONE), image);
-    // An image without an identity gets none from the tools.
-    assert!(!SnapshotImage::default().with_tools(&NEW).has_identity());
+    // A template from before the own Linux kernel fits only to a CranOS without one.
+    assert_ne!(template, image.with_system(&system(&NEW, "")));
+    assert_ne!(image.with_system(&system(&NONE, "one")), image);
+    assert_eq!(image.with_system(&system(&NONE, "")), image);
+    // An image without an identity gets none from the parts.
+    assert!(!SnapshotImage::default().with_system(&system(&NEW, "one")).has_identity());
 }

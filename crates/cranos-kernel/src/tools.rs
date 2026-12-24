@@ -2728,7 +2728,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             };
             let kernel = extract_json_str(json_payload, "kernel")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
             let initrd = extract_json_str(json_payload, "initrd")
                 .or_else(|| def_initrd.map(String::from));
             let blk = extract_json_str(json_payload, "blk").or_else(|| def_blk.map(String::from));

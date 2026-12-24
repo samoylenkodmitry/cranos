@@ -127,6 +127,8 @@ The local EFI and user app builds default to `nightly`. CI pins both builds to t
 
 On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon and Vulkan. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.
 
+The EFI also holds the [Linux kernel of the guests](docs/guest-kernel.md). The build makes it on x86-64 Linux. On another system set `CRANOS_GUEST_KERNEL` to the `bzImage` from the CI artifact `guest-kernel`.
+
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)
 bash scripts/build.sh

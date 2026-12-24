@@ -2439,7 +2439,7 @@ fn kernel_main(
         let (pcie_s, _) = forensics::pcie_audit_report();
         let smbios_s = forensics::smbios_report();
         let acpi_s = acpi::audit_tables_report();
-        let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
+        let grep_ok = ext4::grep_dir("/home", "utf8-test", 5)
             .map(|r| r.contains("utf8-test"))
             .unwrap_or(false);
         if smart_s.contains("SMART:")

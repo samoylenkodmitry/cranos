@@ -384,15 +384,15 @@ pub fn has_base_snapshot(image: &str) -> bool {
     get_snapshot(&key).is_some() || crate::vm_snapshot_store::has_slot(&key)
 }
 
-/// A base template predates the app and its home volume. It belongs to one image and to the guest
-/// tools of this kernel.
+/// A base template predates the app and its home volume. It belongs to one image, to the
+/// guest tools and to the Linux kernel of this CranOS.
 pub async fn load_or_get_base_snapshot_checked(
     image: &str,
     expected_image: SnapshotImage,
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
+    let expected = expected_image.with_system(&crate::svm::GUEST_SYSTEM);
     let slot = format!("base:{image}");
     let old = AtomicBool::new(false);
     let found = load_checked(&slot, expected, None, mem_mib, vcpus, &old).await;
@@ -403,9 +403,9 @@ pub async fn load_or_get_base_snapshot_checked(
     found
 }
 
-/// Returns true when the RAM has the template of this image for the guest tools of this kernel.
+/// Returns true when the RAM has the template of this image for this CranOS.
 pub fn base_in_ram(image: &str, expected_image: SnapshotImage, mem_mib: usize, vcpus: u8) -> bool {
-    let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
+    let expected = expected_image.with_system(&crate::svm::GUEST_SYSTEM);
     let slot = format!("base:{image}");
     in_ram(&slot, |manifest| manifest.matches_guest(&slot, expected, None, mem_mib, vcpus)).is_some()
 }

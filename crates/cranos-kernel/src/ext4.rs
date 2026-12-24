@@ -1696,6 +1696,18 @@ pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Opti
     String::from_utf8(bytes).map(Some).map_err(|_| broken())
 }
 
+/// The names in the folder `folder` of a container image.
+pub fn container_folder(disk_path: &str, folder: &str) -> Option<Vec<String>> {
+    let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path).ok()?;
+    let sb = nested_parse_super(&mut file)?;
+    let mut entries = nested_list_dir(&mut file, &sb, ROOT_INO)?;
+    for part in folder.split('/') {
+        let (_, ino) = entries.into_iter().find(|(name, _)| name == part)?;
+        entries = nested_list_dir(&mut file, &sb, ino)?;
+    }
+    Some(entries.into_iter().map(|(name, _)| name).collect())
+}
+
 /// Returns true when the root directory of a container image has an entry called `file_name`.
 pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     let Ok(mut file) = crate::svm_mmio::GuestDiskFile::look(disk_path) else {

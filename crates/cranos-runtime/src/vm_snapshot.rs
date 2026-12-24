@@ -305,22 +305,29 @@ pub struct SnapshotImage {
     pub superblock_sha256: [u8; 32],
 }
 
+/// The parts of CranOS in the memory of a Linux guest.
+pub struct GuestSystem<'a> {
+    pub tools: &'a GuestTools,
+    /// A name for the content of the Linux kernel, empty when this CranOS has none.
+    pub kernel: &'a str,
+}
+
 impl SnapshotImage {
     pub fn has_identity(self) -> bool {
         self.size != 0 && self.superblock_sha256 != [0; 32]
     }
 
-    /// The identity of a template. It has the guest tools of the kernel in its memory, so other
-    /// tools make another template. The kept memory of a program does not use this identity: it can
-    /// hold work that the person did not save, and it runs on with its own tools.
-    pub fn with_tools(self, tools: &GuestTools) -> Self {
-        if !self.has_identity() || tools.is_empty() {
+    /// The identity of a template. It has a Linux kernel and the guest tools in its memory, so a
+    /// CranOS with others makes another template. The kept memory of a program does not use this
+    /// identity: it can hold work that the person did not save, and it runs on with its own parts.
+    pub fn with_system(self, system: &GuestSystem) -> Self {
+        if !self.has_identity() || system.tools.is_empty() && system.kernel.is_empty() {
             return self;
         }
-        let mut both = [0; 64];
-        both[..32].copy_from_slice(&self.superblock_sha256);
-        both[32..].copy_from_slice(&tools.digest());
-        Self { superblock_sha256: sha256_chunk(&both), ..self }
+        let mut all = self.superblock_sha256.to_vec();
+        all.extend(system.tools.digest());
+        all.extend(system.kernel.bytes());
+        Self { superblock_sha256: sha256_chunk(&all), ..self }
     }
 
     /// The disk is reopened after loading the boot assets. A normal app can

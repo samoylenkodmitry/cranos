@@ -55,6 +55,7 @@ pub mod vr_presentation;
 pub mod guest;
 pub mod guest_acpi;
 pub mod guest_eth;
+pub mod guest_kernel;
 pub mod guest_keyboard;
 pub mod guest_mem;
 pub mod guest_memory;

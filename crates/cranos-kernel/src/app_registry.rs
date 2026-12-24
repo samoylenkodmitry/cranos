@@ -656,7 +656,8 @@ pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
 
 /// Lists sorted real app program names installed inside container image `image` (excluding demos/combos),
 /// used by the in-container app icon bar (`#14`) so users can relaunch closed apps or launch sibling apps.
-pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
+pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
+    let installed = crate::read_later::read_later(|| ext4::inspect_installed_image(image)).await;
     let (profiles, apps, _) = snapshot();
     let mut progs: Vec<String> = Vec::new();
     for app in &apps {
@@ -674,7 +675,7 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
             progs.push(app.command.clone());
         }
     }
-    if let Ok(Some(img)) = ext4::inspect_installed_image(image) {
+    if let Ok(Some(img)) = installed {
         for prog in img.programs {
             if !is_internal_container_program(&prog) && !progs.iter().any(|p| p == &prog) {
                 progs.push(prog);

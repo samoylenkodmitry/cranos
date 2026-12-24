@@ -620,6 +620,13 @@ pub fn sparse_guest_ram_bytes() -> usize {
     guest_ram().as_ref().map_or(0, FramePool::sparse_bytes)
 }
 
+/// Closing a guest can transfer its frames to a snapshot between two requests.
+pub fn guest_memory_usage() -> (usize, usize, usize) {
+    guest_ram().as_ref().map_or((0, 0, 0), |pool| {
+        (pool.used_bytes(), pool.sparse_bytes(), pool.snapshot_bytes())
+    })
+}
+
 /// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).
 pub fn model_arena_cap_range() -> (u64, usize) {
     (

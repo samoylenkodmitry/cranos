@@ -205,7 +205,9 @@ pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
 /// [`tools::start_guest`].
 pub fn start_fresh(app: usize) -> String {
     if let Some(entry) = live_window::catalog().get(app) {
-        forget_memory(&memory_name(entry));
+        let name = memory_name(entry);
+        crate::prepare::start_fresh(&name);
+        delete_memory(&name);
     }
     tools::start_guest(Some(app), false)
 }
@@ -219,6 +221,15 @@ pub fn memory_name(entry: &Entry) -> String {
 }
 
 fn forget_memory(name: &str) {
+    crate::prepare::look_again();
+    // A program without a home starts from its prepared copy again.
+    if crate::vm_snapshot_host::is_prepared(name) {
+        return;
+    }
+    delete_memory(name);
+}
+
+pub fn delete_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }

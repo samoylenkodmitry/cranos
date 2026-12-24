@@ -1993,22 +1993,6 @@ impl GpuIsolationGuard {
         Self::attach_with_quarantine(info, guest_hpa, guest_bytes, |_, _, _| {})
     }
 
-    /// See [`IsolationSession::open_read_window`]. The end of the guard is the end of the window.
-    pub fn open_read_window(&mut self, info: &IommuInfo, window: ReadWindow) -> Result<(), String> {
-        // The guest sees the memory ranges of the card at their real addresses.
-        let taken = READ_WINDOW_GPA..READ_WINDOW_GPA + ((MAX_READ_WINDOW_PD_PAGES as u64) << 30);
-        for func in &info.gpu_funcs {
-            for bar in (0x10..0x24).step_by(4) {
-                let low = pci_read32(func.bus, func.dev, func.func, bar);
-                let high = pci_read32(func.bus, func.dev, func.func, bar + 4);
-                if low & 7 == 4 && taken.contains(&((u64::from(high) << 32) | u64::from(low & !0xF))) {
-                    return Err(String::from("the graphics card itself has the addresses of the window"));
-                }
-            }
-        }
-        self.session.open_read_window(window)
-    }
-
     /// Quiesces DMA across all slot functions, runs `reset` while AMD-Vi still isolates the slot,
     /// restores passthrough DTEs on success (or quarantines the domain and RAM on failure), and
     /// returns telemetry.
@@ -2792,20 +2776,21 @@ impl WindowProbe {
         self.idle && self.read_ok && self.write_refused && self.closed && self.read_after_close_refused
     }
 
-    /// Shows the page of 2 MiB around `page` to the device. The device copies 64 bytes from there to `target_iova`
-    /// through its own buffer. Then it tries to write there, and to read again without the window.
-    fn run(
-        guard: &mut DriverPciIsolationGuard,
-        bar0: u64,
-        page: u64,
-        target_iova: u64,
-        target: u64,
-    ) -> Result<Self, String> {
+    /// Shows a page of 2 MiB to the device. The device tries to write there. Then it copies 64 bytes from there to
+    /// `target_iova` through its own buffer. After the end of the window it tries to read again.
+    fn run(guard: &mut DriverPciIsolationGuard, bar0: u64, target_iova: u64, target: u64) -> Result<Self, String> {
         const BYTES: usize = 64;
         const EDU_BUF: u64 = EDU_DMA_BUF_OFFSET + 1024;
-        let base = page & !(PAGE_SIZE_2M as u64 - 1);
-        let window = ReadWindow::new(base, PAGE_SIZE_2M as u64).ok_or_else(|| String::from("no window"))?;
-        let seen = READ_WINDOW_GPA + (page - base);
+        // QEMU before 11.1 finds only the first 4 KiB of a 2 MiB entry, so the bytes lie there.
+        static PAGE: AtomicU64 = AtomicU64::new(0);
+        if PAGE.load(Ordering::Acquire) == 0 {
+            let page = mem::alloc_dma_zeroed(PAGE_SIZE_4K, PAGE_SIZE_2M).ok_or_else(|| String::from("no memory"))?;
+            PAGE.store(page, Ordering::Release);
+        }
+        let page = PAGE.load(Ordering::Acquire);
+        unsafe { core::ptr::write_bytes(page as *mut u8, 0x5A, PAGE_SIZE_4K) };
+        let window = ReadWindow::new(page, PAGE_SIZE_2M as u64).ok_or_else(|| String::from("no window"))?;
+        let seen = READ_WINDOW_GPA;
         let copy = |from: u64, to: u64, direction: u64| {
             unsafe {
                 mmio_wr64(bar0, EDU_REG_DMA_SRC, from);
@@ -2822,16 +2807,21 @@ impl WindowProbe {
             Self { idle: false, read_ok: false, write_refused: false, closed: false, read_after_close_refused: false };
         let events = guard.read_event_log().count;
         guard.open_read_window(window)?;
-        if !copy(seen, EDU_BUF, 0) || !copy(EDU_BUF, target_iova, EDU_DMA_CMD_FROM_DEV) {
-            return Ok(result);
-        }
-        result.read_ok = bytes(target) == before && guard.read_event_log().count == events;
-        // The buffer at the start of the device holds other bytes, so a write would show.
+        // The buffer at the start of the device holds other bytes, so a write would show. The write comes before the
+        // read: QEMU keeps the entry of a read and then refuses the write without an event.
         if !copy(EDU_DMA_BUF_OFFSET, seen, EDU_DMA_CMD_FROM_DEV) {
             return Ok(result);
         }
         let after_write = guard.read_event_log().count;
+        if !copy(seen, EDU_BUF, 0) || !copy(EDU_BUF, target_iova, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
+        result.read_ok = bytes(target) == before && guard.read_event_log().count == after_write;
+        if !copy(EDU_DMA_BUF_OFFSET, seen, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
         result.write_refused = bytes(page) == before && after_write > events;
+        let after_write = guard.read_event_log().count;
         result.closed = guard.close_read_window();
         if !copy(seen, EDU_BUF, 0) {
             return Ok(result);
@@ -2862,8 +2852,8 @@ fn wait_edu_dma_idle(bar0: u64, timeout_ms: u64) -> bool {
 /// 3. Proves positive Bus-Master DMA roundtrip through 4 KiB IOVA translation (`evt_count == 0`).
 /// 4. Proves negative out-of-bounds Bus-Master DMA to an unmapped canary page is hardware-blocked
 ///    (`canary` intact and AMD-Vi logs `evt_count >= 1`).
-/// 5. Opens a [`ReadWindow`] (AMD-Vi only): a read through it works, a write is refused, and after the end of
-///    the window a read is refused too.
+/// 5. Opens a [`ReadWindow`] (AMD-Vi only): a write is refused, a read works. After the end of the window a
+///    read is refused too.
 /// 6. Releases the domain cleanly, leaving the faulted device silenced (`cmd_restored == false`).
 pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result<String, String> {
     if is_quarantined() {
@@ -2987,7 +2977,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
     }
 
     let window = if oob_dma_idle && matches!(guard.session, DriverIsolationSession::AmdVi(_)) {
-        Some(WindowProbe::run(&mut guard, bar0, canary_pa, iova + 1024, mapped_pa + 1024))
+        Some(WindowProbe::run(&mut guard, bar0, iova + 1024, mapped_pa + 1024))
     } else {
         None
     };

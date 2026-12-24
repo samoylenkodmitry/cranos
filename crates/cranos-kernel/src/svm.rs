@@ -2093,12 +2093,6 @@ enum PciPassthroughMode<'a> {
     Synthetic(Vec<cranos_runtime::pci_passthrough::PassthroughFuncSpec>),
 }
 
-struct CardIsolation<'a> {
-    info: &'a crate::iommu::IommuInfo,
-    /// Its memory must outlive the guest. After an error at the end of the guest it must stay reserved.
-    read_window: Option<crate::iommu::ReadWindow>,
-}
-
 struct GuestLaunch<'a> {
     mem_mib: usize,
     load_gpa: u64,
@@ -2114,7 +2108,7 @@ struct GuestLaunch<'a> {
     console_rx: &'a [u8],
     max_exits: u32,
     deadline_ns: Option<u64>,
-    gpu_iommu: Option<CardIsolation<'a>>,
+    gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
     pci_passthrough: Option<PciPassthroughMode<'a>>,
     gpu_service_ctrl: bool,
     direct_gpu: bool,
@@ -2857,7 +2851,7 @@ impl VmExecState<'_> {
                             }
                             if hc == HC_AUDIO_RECV {
                                 let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
-                                return Some(crate::audio::read_mic_pcm(dst) as u64);
+                                return Some(crate::audio::read_mic_pcm(id.surface, dst) as u64);
                             }
                             let page = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
                             crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)
@@ -3391,6 +3385,7 @@ impl VmExecState<'_> {
                                     key: cfg.app_key.clone(),
                                     image_size: cfg.image.size,
                                     home_write_seq,
+                                    prepared: false,
                                 });
                             } else {
                                 crate::vm_snapshot_host::insert_snapshot(snap);
@@ -4111,20 +4106,16 @@ async unsafe fn run_guest_sliced_ex(
     let mut display_outer_guard =
         bare_metal_func0.and_then(DisplayBar1OuterGuard::acquire_if_overlapping);
     let iommu_guard = match gpu_iommu {
-        Some(CardIsolation { info, read_window }) => {
+        Some(info) => {
             let (phys_base, lease) = ram
                 .contiguous_lease()
                 .ok_or_else(|| String::from("IOMMU passthrough requires contiguous guest RAM"))?;
-            let mut guard = crate::iommu::GpuIsolationGuard::attach_with_quarantine(
+            Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
                 info,
                 phys_base,
                 ram_size,
                 move |_, _, _| mem::quarantine_vm_arena(lease),
-            )?;
-            if let Some(window) = read_window {
-                guard.open_read_window(info, window)?;
-            }
-            Some(guard)
+            )?)
         }
         None => None,
     };
@@ -5246,8 +5237,7 @@ pub enum TestCard {
     None,
     Given,
     /// The guest can reset the card, for the test of a driver that must survive the loss of its card.
-    /// With a window the card can read this memory of CranOS and not write there.
-    WithReset(Option<crate::iommu::ReadWindow>),
+    WithReset,
 }
 
 /// Direct-boots a Linux x86-64 `bzImage` (with optional initramfs `initrd_path`) read-only
@@ -5264,16 +5254,12 @@ pub fn boot_linux_bzimage_from_ext4(
     max_seconds: Option<u64>,
 ) -> Result<String, String> {
     let gpu_passthrough = card != TestCard::None;
-    let (resets, read_window) = match card {
-        TestCard::WithReset(window) => (true, window),
-        TestCard::None | TestCard::Given => (false, None),
-    };
     let baseline = mem::vm_arena_used_bytes();
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
     let iommu_info = if gpu_passthrough {
         // The test of the card comes after the end of all programs. Their copies are still in memory.
-        let is_idle = resets || mem::vm_arena_used_bytes() == 0;
+        let is_idle = card == TestCard::WithReset || mem::vm_arena_used_bytes() == 0;
         if crate::iommu::is_quarantined() || !is_idle {
             return Err("GPU handoff requires an available domain and idle guests".into());
         }
@@ -5331,8 +5317,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let payload = &bzimage[payload_off..];
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
-    // The test with the resets has a limit in seconds.
-    let max_exits = max_exits.clamp(64, if resets { 40_000_000 } else { 4_000_000 });
+    let max_exits = max_exits.clamp(64, 4_000_000);
     let given = cmdline.unwrap_or(if gpu_passthrough { GPU_SERVICE_LINUX_CMDLINE } else { DEFAULT_LINUX_CMDLINE });
     let command_line = guest_kernel::command_line(path, given)?;
     let cmd = command_line.as_bytes();
@@ -5366,10 +5351,10 @@ pub fn boot_linux_bzimage_from_ext4(
                 console_rx: &[],
                 max_exits,
                 deadline_ns: max_seconds.map(|s| crate::cpu::now_nanos() + s.min(3600) * 1_000_000_000),
-                gpu_iommu: iommu_info.as_ref().map(|info| CardIsolation { info, read_window }),
+                gpu_iommu: iommu_info.as_ref(),
                 pci_passthrough: passthrough_funcs
                     .as_deref()
-                    .map(if resets {
+                    .map(if card == TestCard::WithReset {
                         PciPassthroughMode::BareMetalWithReset
                     } else {
                         PciPassthroughMode::BareMetal
@@ -5562,6 +5547,15 @@ pub async fn run_installed_with_handoff(
     id: cranos_runtime::surface::Binding,
     handoff: Option<&OpenHandoff>,
 ) -> Result<(), String> {
+    run_installed_with_handoff_mode(target, id, handoff, false).await
+}
+
+pub async fn run_installed_with_handoff_mode(
+    target: &cranos_runtime::linux_app::Entry,
+    id: cranos_runtime::surface::Binding,
+    handoff: Option<&OpenHandoff>,
+    ephemeral: bool,
+) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
@@ -5605,6 +5599,9 @@ pub async fn run_installed_with_handoff(
         }
     }
     let app_key = crate::session_end::memory_name(target);
+    if !crate::live_window::is_hidden(id.surface) {
+        crate::prepare::make_way(target, &app_key).await;
+    }
     let mut home_folder = None;
     let mut home_number = None;
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
@@ -5621,7 +5618,11 @@ pub async fn run_installed_with_handoff(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
+        // A program that keeps no memory has no old one to miss.
+        home_number = Some(match target.keep_memory {
+            true => crate::home_mark::start(&app_key, &folder, &target.label).await,
+            false => 0,
+        });
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5741,7 +5742,9 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
-    let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
+    // An ephemeral Temporary session of a persistent-home app must never delete or overwrite
+    // the Saved session's kept memory on Quit or close.
+    let _kept_memory = (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
     let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
@@ -5759,9 +5762,12 @@ pub async fn run_installed_with_handoff(
         home_number
     };
     let is_zygote = target.program() == "zygote";
-    // Mount grants and group membership can change between launches.
-    let allow_app_snap = !is_zygote && target.mounts.is_empty();
-    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
+    // Mount grants and group membership can change between launches. A Temporary start of a program with a
+    // saved home always starts new and never replaces the saved state. The memory of a program with the
+    // switch off never becomes a copy.
+    let allow_app_snap = !is_zygote && !ephemeral && target.mounts.is_empty() && target.keep_memory;
+    let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
+    crate::vm_snapshot_host::make_room(&keep_snap, guest_mem_mib.min(2048) << 20).await;
     // A kept program continues with the size that it has, unless the person chose another one.
     let kept = |(mem_mib, vcpus)| (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib), vcpus);
     let (size, before) = (kept((guest_mem_mib, requested_vcpus)), kept(prior));
@@ -5789,6 +5795,8 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
+    // From here on this start uses up the copy of the program, so a refusal comes before.
+    crate::vm_snapshot_host::has_room_for_linux(guest_mem_mib)?;
     // The program changes its home without a trace in the proof. After a loss of power the same
     // copy must not continue again. The mark does this work for a home folder.
     let stays = app_snap_candidate.is_some()
@@ -5802,7 +5810,7 @@ pub async fn run_installed_with_handoff(
     if let (Some(snap), Some(image)) = (app_snap_candidate, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
-        if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
+        if !ephemeral && (target.has_persistent_home() || (!allow_app_snap && !is_zygote)) {
             let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
             let _ = crate::vm_snapshot_store::forget(&app_key).await;
         }
@@ -5947,7 +5955,7 @@ pub async fn run_installed_with_handoff(
             }
         }
     }
-    if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
+    if !ephemeral && (target.has_persistent_home() || (!allow_app_snap && !is_zygote)) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }
@@ -6317,7 +6325,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 deadline_ns: None,
-                gpu_iommu: card.as_ref().map(|info| CardIsolation { info, read_window: None }),
+                gpu_iommu: card.as_ref(),
                 pci_passthrough: passthrough_funcs.as_ref().map(|funcs| PciPassthroughMode::BareMetal(funcs)),
                 gpu_service_ctrl: true,
                 direct_gpu: false,
@@ -6496,6 +6504,7 @@ async fn workspace_job_ex(
     } else {
         None
     };
+    crate::vm_snapshot_host::has_room_for_linux(mem_mib)?;
     // A build job has no programs. It keeps the files of its image.
     if linux_restore.is_none() && (window.is_some() || diskless) && !GUEST_TOOLS.is_empty() {
         initrd = alloc::sync::Arc::new(GUEST_TOOLS.append_to(&initrd));
@@ -6724,7 +6733,7 @@ async fn workspace_job_ex(
                 console_rx: &[],
                 max_exits,
                 deadline_ns: None,
-                gpu_iommu: direct_gpu_hw.as_ref().map(|(info, _)| CardIsolation { info, read_window: None }),
+                gpu_iommu: direct_gpu_hw.as_ref().map(|(info, _)| info),
                 pci_passthrough: direct_gpu_hw
                     .as_ref()
                     .map(|(_, funcs)| PciPassthroughMode::BareMetal(funcs.as_slice())),

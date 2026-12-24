@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the test of `gpu_service/build_card_test.py` in CranOS, in the emulator and without a card.
+"""Run the test of `gpu_service/build_suspend_test.py` in CranOS, in the emulator and without a card.
 
 A request without an image ends no program and starts no test, also not with the next restart. Then CranOS
 closes the session, runs the guest and restarts the computer. The text of the guest is on the boot disk after
@@ -65,7 +65,6 @@ def main():
     for name in ("efi", "kernel", "initrd", "image"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--work", type=Path, help="folder for the disks of the test")
-    parser.add_argument("--share", action="store_true", help="the image has the share test. It finds no card here")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.work) as directory:
         tmp = Path(directory)
@@ -81,11 +80,7 @@ def main():
             restarted(log, 1)
             text = client.get("/esp/list?path=/EFI/cranos")[0].decode()
             assert "CRANOSBL.CPO" in text and "CARDTEST" not in text, text
-            full = run(client, log, "seconds=300&window=64", 2)
-            if args.share:
-                assert "share-test: answer: [the model has no queue]" in " ".join(full.split()), full
-                assert "Window of CranOS: 0 MiB" in full and "No window of 64 MiB" in full, full
-                return
+            full = run(client, log, "seconds=300", 2)
             assert "suspend-test: answer: [suspend, reset=no: ok]" in full and '"exit_code"' in full, full
             assert full.count("programs go on: yes") >= 4, full
             began, ended = (float(re.search(rf"\[ *([0-9.]+)\] suspend-test: {word}", full)[1])

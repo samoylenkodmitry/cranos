@@ -243,7 +243,7 @@ fn unmount(generation: u64) {
     LEASES.lock().begin_unmount(generation);
     RPC.abort(generation);
     RPC_BROKER.lock().abort_generation(generation);
-    LEASES.lock().release_service_generation(generation);
+    LEASES.lock().release_service_generation(generation, 1);
 }
 
 /// The answer to a request on the volume: nothing for a closed one, else true for a writable one.

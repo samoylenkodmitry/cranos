@@ -125,6 +125,11 @@ pub fn catalog() -> Arc<[linux_app::Entry]> {
         .unwrap_or_else(|| Arc::from(Vec::new()))
 }
 
+/// Like [`catalog`]. `None`: CranOS found no file or cannot read it.
+pub fn saved_catalog() -> Option<Arc<[linux_app::Entry]>> {
+    CATALOG.lock().clone()
+}
+
 /// Saves a validated Linux container catalog to `/esp/EFI/cranos/LINUX.CFG` in the background
 /// and updates the live in-memory catalog immediately without requiring a reboot.
 pub fn save_catalog_edit(
@@ -145,7 +150,8 @@ pub fn save_catalog_edit(
     *CATALOG.lock() = Some(Arc::clone(&next));
     if let Some(rm) = removed_index {
         let mut slots = windows();
-        for w in &mut slots.items {
+        let slots = &mut *slots;
+        for w in slots.items.iter_mut().chain(&mut slots.hidden) {
             if let Some(app_idx) = w.app
                 && app_idx > rm
             {
@@ -157,6 +163,7 @@ pub fn save_catalog_edit(
     // installed, edited, or removed catalog entries appear immediately in `/apps` and Apps UI.
     crate::app_registry::refresh();
     crate::program_icons::look_again();
+    crate::prepare::look_again();
     Ok(next)
 }
 
@@ -189,13 +196,29 @@ pub fn running_binding_for_app(index: usize) -> Option<Binding> {
         .map(|w| w.channel.id)
 }
 
-pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Option<Binding> {
+/// Returns the foreground-most active [`Binding`] for catalog entry `index` running in the
+/// requested persistence mode (`saved == true` for Saved, `false` for Temporary).
+pub fn running_binding_for_app_mode(index: usize, saved: bool) -> Option<Binding> {
+    windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| w.app == Some(index) && w.saved == saved)
+        .map(|w| w.channel.id)
+}
+
+pub fn running_binding_for_app_and_profile(
+    index: usize,
+    profile_id: &str,
+    saved: bool,
+) -> Option<Binding> {
     windows()
         .items
         .iter()
         .rev()
         .find(|w| {
             w.app == Some(index)
+                && w.saved == saved
                 && w.profile_id
                     .as_deref()
                     .is_none_or(|pid| pid == profile_id)
@@ -206,22 +229,39 @@ pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Op
 /// A person starts a program again while its last run still ends after a Quit. The kept memory goes with
 /// this run, so the new run starts after it. Returns false when the program is not in this state, and for
 /// a temporary session beside the saved home of the program.
-pub fn open_after_quit(app: usize, temporary: bool) -> bool {
-    if temporary && catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home) {
+pub fn open_after_quit(app: usize, temporary: bool, profile_id: Option<&str>) -> bool {
+    let has_home = catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home);
+    if temporary && has_home {
         return false;
     }
-    let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.is_open()));
+    let want_saved = !temporary && has_home;
+    let last = windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| {
+            w.app == Some(app)
+                && w.saved == want_saved
+                && profile_id.is_none_or(|pid| w.profile_id.as_deref().is_none_or(|p| p == pid))
+        })
+        .map(|w| (w.channel.id, w.is_open()));
     matches!(last, Some((id, false)) if crate::session_end::start_after_quit(id.surface, app))
 }
 
-/// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
-pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
+/// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run in
+/// the requested persistence mode.
+pub fn running_binding_for_profile(
+    profile_id: &str,
+    program: &str,
+    saved: bool,
+) -> Option<Binding> {
     windows()
         .items
         .iter()
         .rev()
         .find(|w| {
-            w.profile_id.as_deref() == Some(profile_id)
+            w.saved == saved
+                && w.profile_id.as_deref() == Some(profile_id)
                 && w.profile_program.as_deref() == Some(program)
         })
         .map(|w| w.channel.id)
@@ -540,6 +580,9 @@ struct Windows {
     /// windows of its own. The other channels keep only their last displayed image and the newest
     /// pending frame.
     items: Vec<Window>,
+    /// Guests that CranOS started without a person. Only the guest itself and [`crate::prepare`] know
+    /// them. A click brings such a guest into `items`.
+    hidden: Vec<Window>,
     /// The common window shows the page with all containers in place of a guest.
     menu: bool,
     /// The guest in the common window at the last [`sync`].
@@ -548,8 +591,21 @@ struct Windows {
     last_tick: u64,
 }
 
+/// The surfaces of the hidden guests. Zero is no surface. The sound and the network of a guest look here.
+static HIDDEN: [AtomicU64; crate::tools::APP_SLOTS] = [const { AtomicU64::new(0) }; crate::tools::APP_SLOTS];
+
+/// No person has seen this guest yet.
+pub fn is_hidden(surface: u64) -> bool {
+    surface != 0 && HIDDEN.iter().any(|hidden| hidden.load(Ordering::Acquire) == surface)
+}
+
+pub fn is_hidden_instance(instance: u64) -> bool {
+    windows().hidden.iter().any(|w| w.channel.id.instance == instance)
+}
+
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     items: Vec::new(),
+    hidden: Vec::new(),
     menu: false,
     shown: None,
     closed: None,
@@ -1348,9 +1404,7 @@ pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
     Some((resolve_v2_window_app_label(binding, launch_id, &app_id), binding))
 }
 
-/// Guest windows with the catalog entry of their program, the highest window last. In a shared
-/// guest the launch names the program.
-pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
+fn v2_program_windows_with_mode() -> Vec<(HostWindowId, usize, bool)> {
     let mapped: Vec<_> = {
         let st = V2_HOST_WINDOWS.lock();
         let entries = v2_window_entries_locked(&st);
@@ -1363,24 +1417,76 @@ pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
             .collect()
     };
     let sessions: Vec<_> =
-        windows().items.iter().filter_map(|w| Some((w.channel.id, w.app?))).collect();
+        windows().items.iter().map(|w| (w.channel.id, w.app, w.saved)).collect();
     let catalog = catalog();
     mapped
         .into_iter()
         .filter_map(|(host_id, binding, launch_id)| {
+            let session = sessions.iter().find(|(id, _, _)| *id == binding);
             let index = crate::zygote_bridge::entry_of_launch(&catalog, binding, launch_id)
-                .or_else(|| Some(sessions.iter().find(|(id, _)| *id == binding)?.1))?;
-            Some((host_id, index))
+                .or_else(|| session.and_then(|s| s.1))?;
+            let saved = session.is_some_and(|s| s.2);
+            Some((host_id, index, saved))
         })
         .collect()
 }
 
-/// Window that a person means with a running program: its highest one on the desktop, or the
-/// highest one in the dock when all of them are there.
-pub fn window_of_program(index: usize) -> Option<HostWindowId> {
+/// Guest windows with the catalog entry of their program, the highest window last. In a shared
+/// guest the launch names the program.
+pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
+    v2_program_windows_with_mode()
+        .into_iter()
+        .map(|(host_id, index, _)| (host_id, index))
+        .collect()
+}
+
+/// Window that a person means with a running program in the requested persistence mode: its highest
+/// one on the desktop, or the highest one in the dock when all of them are there.
+pub fn window_of_program_mode(index: usize, saved: bool) -> Option<HostWindowId> {
     let minimized = v2_minimized();
-    let mut own: Vec<HostWindowId> =
-        v2_program_windows().into_iter().filter(|w| w.1 == index).map(|w| w.0).collect();
+    let mut own: Vec<HostWindowId> = v2_program_windows_with_mode()
+        .into_iter()
+        .filter(|w| w.1 == index && w.2 == saved)
+        .map(|w| w.0)
+        .collect();
+    own.sort_by_key(|host_id| !minimized.contains(host_id));
+    own.pop()
+}
+
+/// Highest top-level guest window belonging to `binding` (on the desktop first, then minimized).
+/// When `index` is `Some`, a shared-guest launch requires a positive catalog match (never raising
+/// a sibling or unknown launch); a single-program binding falls back to its own `w.app` index.
+pub fn window_of_binding(binding: Binding, index: Option<usize>) -> Option<HostWindowId> {
+    let minimized = v2_minimized();
+    let mapped: Vec<(HostWindowId, u32)> = {
+        let st = V2_HOST_WINDOWS.lock();
+        let entries = v2_window_entries_locked(&st);
+        let top_level = entries.iter().map(is_v2_dock_eligible);
+        st.windows
+            .iter()
+            .zip(top_level)
+            .filter(|(w, top_level)| *top_level && w.binding == binding)
+            .map(|(w, _)| (w.host_id, w.launch_id))
+            .collect()
+    };
+    let binding_app = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id == binding)
+        .and_then(|w| w.app);
+    let cat = index.map(|_| catalog());
+    let mut own: Vec<HostWindowId> = mapped
+        .into_iter()
+        .filter(|&(_, launch_id)| {
+            index.is_none_or(|want| {
+                let entries = cat.as_deref().unwrap_or(&[]);
+                crate::zygote_bridge::entry_of_launch(entries, binding, launch_id)
+                    .or(binding_app)
+                    == Some(want)
+            })
+        })
+        .map(|(host_id, _)| host_id)
+        .collect();
     own.sort_by_key(|host_id| !minimized.contains(host_id));
     own.pop()
 }
@@ -2844,10 +2950,17 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
     }
 }
 
+/// The switch "Keep programs after a close" of the container of this guest. A person can change it while
+/// the program runs.
+pub fn keeps_memory(surface: u64) -> bool {
+    let app = windows().items.iter().find(|w| w.channel.id.surface == surface).and_then(|w| w.app);
+    app.and_then(|app| catalog().get(app).map(|entry| entry.keep_memory)).unwrap_or(true)
+}
+
 /// False for a guest whose own windows come back twice from saved memory.
 pub fn comes_back_whole(surface: u64) -> bool {
     let slots = windows();
-    let window = slots.items.iter().find(|w| w.channel.id.surface == surface);
+    let window = slots.items.iter().chain(&slots.hidden).find(|w| w.channel.id.surface == surface);
     window.is_some_and(|w| w.restores || w.asks != Asks::EachWindow)
 }
 
@@ -2893,6 +3006,10 @@ impl Window {
             .clone()
             .or_else(|| self.app.and_then(|idx| catalog.get(idx)).map(|e| e.label.clone()))
             .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
+    }
+
+    fn pictures_drawn(&self) -> u64 {
+        self.channel.frames + self.pictures
     }
 
     fn has_shown(&self) -> bool {
@@ -2959,7 +3076,7 @@ pub fn running() -> Vec<Running> {
             open: w.is_open(),
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
-            picture: w.channel.frames + w.pictures,
+            picture: w.pictures_drawn(),
         })
         .collect()
 }
@@ -3094,8 +3211,14 @@ impl Window {
 }
 
 impl Windows {
+    fn publish_hidden(&self) {
+        for (i, hidden) in HIDDEN.iter().enumerate() {
+            hidden.store(self.hidden.get(i).map_or(0, |w| w.channel.id.surface), Ordering::Release);
+        }
+    }
+
     fn find(&mut self, id: Binding) -> Option<&mut Window> {
-        self.items.iter_mut().find(|w| w.channel.id == id)
+        self.items.iter_mut().chain(&mut self.hidden).find(|w| w.channel.id == id)
     }
 
     /// Gives the keys of the common window to this guest only.
@@ -3353,6 +3476,8 @@ struct OpenSpec {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    /// No person asked for it.
+    hidden: bool,
 }
 
 impl Lease {
@@ -3367,6 +3492,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hidden: false,
         })
     }
 
@@ -3385,6 +3511,7 @@ impl Lease {
             profile_id,
             profile_program: None,
             fixed_mode: false,
+            hidden: false,
         })
     }
 
@@ -3398,6 +3525,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hidden: false,
         })
     }
 
@@ -3413,6 +3541,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: true,
+            hidden: false,
         })
     }
 
@@ -3432,6 +3561,22 @@ impl Lease {
             profile_id: Some(profile_id),
             profile_program: Some(program),
             fixed_mode: false,
+            hidden: false,
+        })
+    }
+
+    /// Opens a guest that no person asked for. See [`reveal`].
+    pub fn hidden(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
+        Self::open(OpenSpec {
+            instance,
+            origin: None,
+            app: Some(index),
+            saved,
+            shared_title: None,
+            profile_id: None,
+            profile_program: None,
+            fixed_mode: false,
+            hidden: true,
         })
     }
 
@@ -3445,11 +3590,12 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hidden,
         } = spec;
         let mut slots = windows();
         let is_multi = app.is_some() || shared_title.is_some();
-        if slots.items.iter().any(|w| !w.is_app_window() || !is_multi)
-            || slots.items.len() >= crate::tools::APP_SLOTS
+        if (!hidden && slots.items.iter().any(|w| !w.is_app_window() || !is_multi))
+            || slots.items.len() + slots.hidden.len() >= crate::tools::APP_SLOTS
         {
             return Err("guest window busy");
         }
@@ -3467,8 +3613,10 @@ impl Lease {
         {
             return Err("Saved session already running. Use Resume or Temporary.");
         }
-        slots.blur();
-        slots.menu = false;
+        if !hidden {
+            slots.blur();
+            slots.menu = false;
+        }
         let id = Binding {
             instance,
             surface: cranos_runtime::lifecycle::allocate_id(),
@@ -3490,7 +3638,7 @@ impl Lease {
         // Windows and other systems with an own start have their own layout setting.
         let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
         let fixed_fit = if slots.common().is_some() { FixedGuestFit::in_place() } else { FixedGuestFit::new() };
-        slots.items.push(Window {
+        let window = Window {
             saved,
             app,
             channel: Channel::new(id),
@@ -3548,7 +3696,13 @@ impl Lease {
             bridge_closes: false,
             ignores_end: false,
             pictures: 0,
-        });
+        };
+        if hidden {
+            slots.hidden.push(window);
+            slots.publish_hidden();
+            return Ok(Self(id, None));
+        }
+        slots.items.push(window);
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
         Ok(Self(id, None))
@@ -3593,6 +3747,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut slots = windows();
+        slots.hidden.retain(|w| w.channel.id != self.0);
+        slots.publish_hidden();
+        crate::prepare::look_again();
         let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else { return };
         slots.items.remove(i);
         slots.closed = Some(self.1.take().unwrap_or_default());
@@ -3600,6 +3757,44 @@ impl Drop for Lease {
         let _ = purge_v2_binding(self.0);
         crate::clipboard::unregister_container(self.0);
     }
+}
+
+/// A person wants a guest that started without one. Returns false when it ended before.
+pub fn reveal(surface: u64) -> bool {
+    let mut slots = windows();
+    let Some(at) = slots.hidden.iter().position(|w| w.channel.id.surface == surface) else { return false };
+    let mut window = slots.hidden.remove(at);
+    slots.publish_hidden();
+    window.alive_ns = cpu::now_nanos();
+    let (id, app) = (window.channel.id, window.app);
+    slots.items.push(window);
+    let last = slots.items.len() - 1;
+    slots.bring_to_front(last);
+    drop(slots);
+    let entry = app.and_then(|app| catalog().get(app).cloned());
+    if let Some(entry) = entry {
+        crate::clipboard::register_container(id, entry.label, entry.clipboard_policy);
+    }
+    true
+}
+
+/// The number of pictures of a guest without a person, 0 without an open window. `None`: it has ended, or
+/// a person has it now.
+pub fn hidden_pictures(surface: u64) -> Option<u64> {
+    let slots = windows();
+    let window = slots.hidden.iter().find(|w| w.channel.id.surface == surface)?;
+    Some(if window.is_open() { window.pictures_drawn() } else { 0 })
+}
+
+/// Tells the program of a hidden guest to end. Returns false when it takes no such request.
+pub fn end_hidden(surface: u64) -> bool {
+    let id = windows().hidden.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+    id.is_some_and(end_display)
+}
+
+/// A program that a person started has no picture yet.
+pub fn is_starting() -> bool {
+    windows().items.iter().any(|w| w.is_app_window() && !w.fixed_mode && !w.leaves && !w.has_shown())
 }
 
 /// The last used guest.
@@ -3899,6 +4094,7 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
         let Some(w) = slots
             .items
             .iter()
+            .chain(&slots.hidden)
             .find(|w| w.channel.id.instance == instance && w.is_app_window() == app)
         else {
             return false;
@@ -4371,9 +4567,10 @@ pub fn status_json() -> String {
             .iter()
             .map(|item| {
                 format!(
-                    r#"{{"surface_id":{},"instance":{},"frames":{},"consumed":{},"focused":{}}}"#,
+                    r#"{{"surface_id":{},"instance":{},"saved":{},"frames":{},"consumed":{},"focused":{}}}"#,
                     item.channel.id.surface,
                     item.channel.id.instance,
+                    item.saved,
                     item.channel.frames,
                     item.channel.consumed,
                     item.focused,

@@ -1576,6 +1576,17 @@ pub fn is_service_ready() -> bool {
     SERVICE_READY_HINT.load(Ordering::Acquire)
 }
 
+/// The number of programs that can still get the graphics card. A service that does not run has no place.
+pub fn free_client_places() -> usize {
+    let guard = lock_state_ro();
+    match &*guard {
+        ServiceState::Active(svc) if is_service_ready() && !svc.stopping => {
+            MAX_VENUS_CLIENTS.saturating_sub(svc.refcount as usize)
+        }
+        _ => 0,
+    }
+}
+
 /// Returns `true` while the GPU-service VM has at least one active Venus or host-VR lease.
 #[inline]
 pub fn has_active_clients() -> bool {

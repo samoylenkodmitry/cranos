@@ -18,7 +18,7 @@ const STEP_100NS: u64 = 2_000_000;
 const RESET_AT: u64 = 80;
 /// A block before the first partition. No file system uses it.
 const BLOCK: u64 = 1000;
-const HPET: *const u64 = 0xFED0_0000 as *const u64;
+const HPET: *mut u64 = 0xFED0_0000 as *mut u64;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
 const BLOCK_IO: [u8; 16] = [
     0x21, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
@@ -196,6 +196,8 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         let (mut timer, mut index) = (null_mut(), 0usize);
         check("event", (boot.create_event)(0x8000_0000, 0, 0, null(), &mut timer));
         check("timer", (boot.set_timer)(timer, 1, STEP_100NS));
+        // The firmware leaves the counter of the HPET stopped.
+        HPET.add(0x10 / 8).write_volatile(1);
 
         // Each step writes another place of this memory and checks all the places before it.
         let mut notes = [0u64; 1024];

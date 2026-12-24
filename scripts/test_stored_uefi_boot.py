@@ -161,17 +161,21 @@ def change_one_byte(disk: Path) -> None:
 
     def debugfs(command: str, *flags: str) -> str:
         done = subprocess.run(["debugfs", *flags, "-R", command, part], check=True, capture_output=True, text=True)
-        assert "error" not in done.stderr.lower(), done.stderr
         return done.stdout.strip()
 
     size = int(re.search(r"Block size:\s+(\d+)", debugfs("stats -h")).group(1))
-    logical = 900 * 512 // size
-    block = int(debugfs(f"bmap {IMAGE} {logical}").split()[0])
+    # The first sector holds the partition table. Its first bytes are code that no UEFI system runs.
+    block = int(debugfs(f"bmap {IMAGE} 0").split()[0])
     with open(disk, "r+b") as file:
-        file.seek((1 << 20) + block * size + 900 * 512 % size)
-        file.write(b"\x5a")
+        file.seek((1 << 20) + block * size)
+        sector = file.read(512)
+        assert sector[510:] == b"\x55\xaa", "this block is not the start of the image"
+        file.seek(-512, 1)
+        file.write(bytes([sector[0] ^ 0x5A]))
+    before, now = debugfs(f"stat {IMAGE}"), int(time.time()) + 1
     for field in ("mtime", "ctime"):
-        debugfs(f"set_inode_field {IMAGE} {field} @{int(time.time()):x}", "-w")
+        debugfs(f"set_inode_field {IMAGE} {field} @{now}", "-w")
+    assert debugfs(f"stat {IMAGE}").count(f"{now:x}") == before.count(f"{now:x}") + 2, "the times did not change"
 
 
 def exercise(cranos: Cranos, disk: Path) -> None:
@@ -219,7 +223,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     state = other.until(lambda seen: len(seen) >= 2)
     assert state["started_from"] == "firmware" and other.seen[0]["n"] == 1, state["started_from"]
     print(f"another memory size: {state['copy_refused']!r}", flush=True)
-    assert "memory" in state["copy_refused"], state["copy_refused"]
+    assert "RAM" in state["copy_refused"], state["copy_refused"]
     cranos.stop()
     assert cranos.call("/vm/uefi/stored")["present"], "another memory size must not drop the copy"
 

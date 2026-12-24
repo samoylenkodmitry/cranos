@@ -135,6 +135,7 @@ mod program_icons;
 mod worker;
 mod dev_loop;
 mod disk_look;
+mod triage_look;
 mod driver_host;
 mod driver_service;
 mod toolchain;
@@ -1269,11 +1270,28 @@ fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::Ui
     let _ = raise_builtin_window(ui, desktop::AppId::Guest);
 }
 
+fn start_triage_llm_diagnosis(
+    shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+    session: &mut Option<LlmSession>,
+    report: &str,
+) {
+    if session.as_ref().is_some_and(LlmSession::is_busy) || session.is_none() {
+        return;
+    }
+    let excerpt: String = report.chars().take(2400).collect();
+    let prompt = format!(
+        "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
+        excerpt
+    );
+    let max_tok = shared.borrow().max_gen_tokens;
+    start_prompt(shared, session, prompt, true, false, max_tok);
+}
+
 fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
     if id == desktop::AppId::Triage {
         let tab = shared.borrow().system_tab;
         if tab == system_ui::SystemTab::Triage && shared.borrow().triage_report.is_empty() {
-            shared.borrow_mut().triage_report = forensics::triage_report();
+            triage_look::start_if_idle();
         }
         disk_look::start();
         let (outputs, vdisps) = if tab == system_ui::SystemTab::Displays {
@@ -2735,10 +2753,15 @@ fn kernel_main(
         } else {
             false
         };
+        let (triage_busy, triage_for_llm) = triage_look::poll(&shared);
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
+            | triage_busy
             | app_installer::poll(&shared)
             | vr_captures::poll();
+        if let Some(report) = triage_for_llm {
+            start_triage_llm_diagnosis(&shared, &mut session, &report);
+        }
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -2775,23 +2798,10 @@ fn kernel_main(
             watchdog_activity_ns = cpu::now_nanos();
             match http_act {
                 net::PendingHttpAction::Triage { conn_idx } => {
-                    let report = forensics::triage_report();
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "text/plain; charset=utf-8",
-                        report.as_bytes(),
-                    );
+                    triage_look::start_http_triage(conn_idx);
                 }
                 net::PendingHttpAction::Bundle { conn_idx } => {
-                    let bundle = forensics::bundle_json();
-                    net::finish_http_response_extra(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        "Content-Disposition: attachment; filename=\"cranos-bundle.json\"\r\n",
-                        bundle.as_bytes(),
-                    );
+                    triage_look::start_http_bundle(conn_idx);
                 }
                 net::PendingHttpAction::Pcap { conn_idx, duration_ms } => match net::capture_pcap(duration_ms) {
                     Ok((pcap, count)) => {
@@ -5432,11 +5442,13 @@ fn kernel_main(
                 UiAction::ToggleTriage => {
                     let opening = !shared.borrow().desktop.is_visible(desktop::AppId::Triage);
                     if opening {
-                        let rep = forensics::triage_report();
+                        let on_triage = shared.borrow().system_tab == system_ui::SystemTab::Triage;
                         disk_look::start();
+                        if on_triage {
+                            triage_look::start_if_idle();
+                        }
                         {
                             let mut s = shared.borrow_mut();
-                            s.triage_report = rep;
                             s.desktop.open_or_focus(desktop::AppId::Triage);
                             s.scroll_app_to_top(desktop::AppId::Triage);
                             s.notify();
@@ -5449,11 +5461,8 @@ fn kernel_main(
                     }
                 }
                 UiAction::RefreshTriage => {
-                    let rep = forensics::triage_report();
-                    let mut s = shared.borrow_mut();
-                    s.triage_report = rep;
-                    s.scroll_app_to_top(desktop::AppId::Triage);
-                    s.notify();
+                    triage_look::start();
+                    shared.borrow_mut().notify();
                 }
                 UiAction::CheckMemory => {
                     memory_check::again();
@@ -5847,19 +5856,17 @@ fn kernel_main(
                             s.desktop.open_or_focus(desktop::AppId::Chat);
                             s.notify();
                             if s.triage_report.is_empty() {
-                                forensics::triage_report()
+                                None
                             } else {
-                                s.triage_report.clone()
+                                Some(s.triage_report.clone())
                             }
                         };
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
-                        let excerpt: String = report.chars().take(2400).collect();
-                        let prompt = format!(
-                            "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
-                            excerpt
-                        );
-                        let max_tok = shared.borrow().max_gen_tokens;
-                        start_prompt(&shared, &mut session, prompt, true, false, max_tok);
+                        if let Some(report) = report {
+                            start_triage_llm_diagnosis(&shared, &mut session, &report);
+                        } else {
+                            triage_look::start_for_llm();
+                        }
                     }
                 }
                 UiAction::OpenApplication(handle) => {

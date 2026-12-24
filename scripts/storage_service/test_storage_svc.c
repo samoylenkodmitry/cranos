@@ -629,6 +629,7 @@ int main(void) {
     /* Links work through the kernel of the guest: it reads the link and sends the real path. */
     assert(guest_with(OP_SYMLINK, HOME "/in", "a") == 0 && guest(OP_READLINK, HOME "/in") == 0);
     assert(reply_is("a") && guest(OP_STAT, HOME "/in") == 0 && rd_u32(buf + 16) == FLAG_IS_SYMLINK);
+    assert(rd_u32(buf + 20) == 0);
     assert(renames(HOME "/in", BASE, HOME "/in2", BASE) == 0 && guest(OP_UNLINK, HOME "/in2") == 0);
 
     /* A link that leaves the folder, once as a folder in the middle and once at the end. */

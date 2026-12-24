@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 
 use crate::guest_eth::{GUEST_MAC, ipv4_checksum, ipv4_transport_checksum};
 use crate::virtual_nvme::NvmeGuestMem;
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 
 /// Default 32-bit MMIO BAR0 base for `00:05.0` Intel 82540EM (inside `PCI0._CRS` 32-bit window,
 /// disjoint from Bochs `0xC100_0000`, NVMe `0xC101_0000`, xHCI `0xC102_0000`, ECAM `0xE000_0000`).
@@ -1524,4 +1525,253 @@ pub fn ethernet_crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+impl VirtualE1000 {
+    /// Serializes Intel 82540EM register, EEPROM, PHY, filter, and RX/TX descriptor-ring state.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(2048);
+        let put_ctx = |w: &mut BinWriter, c: &TxOffloadCtx| {
+            w.put_u32(c.ipcss as u32);
+            w.put_u32(c.ipcso as u32);
+            w.put_u32(c.ipcse as u32);
+            w.put_u32(c.tucss as u32);
+            w.put_u32(c.tucso as u32);
+            w.put_u32(c.tucse as u32);
+            w.put_u32(c.paylen as u32);
+            w.put_u32(c.hdrlen as u32);
+            w.put_u32(c.mss as u32);
+            w.put_bool(c.ip);
+            w.put_bool(c.tcp);
+            w.put_bool(c.tse);
+        };
+        w.put_raw(&self.mac);
+        for &word in &self.eeprom {
+            w.put_u16(word);
+        }
+        w.put_bool(self.link_up);
+        w.put_bool(self.bus_master_enabled);
+        w.put_u32(self.ioaddr);
+        for &reg in &[
+            self.ctrl, self.ctrl_ext, self.eecd, self.eerd, self.mdic, self.fcal, self.fcah,
+            self.fct, self.fcttv, self.vet, self.fcrtl, self.fcrth, self.ledctl, self.pba,
+            self.wuc, self.wufc, self.wus, self.manc, self.swsm, self.icr, self.itr, self.ims,
+            self.rctl, self.rdbal, self.rdbah, self.rdlen, self.rdh, self.rdt, self.rdtr,
+            self.rxdctl, self.radv, self.rsrpd, self.rxcsum, self.tctl, self.tipg, self.tdbal,
+            self.tdbah, self.tdlen, self.tdh, self.tdt, self.tidv, self.txdctl, self.tadv,
+        ] {
+            w.put_u32(reg);
+        }
+        match self.eecd_phase {
+            EecdPhase::Idle => w.put_u8(0),
+            EecdPhase::Cmd { bits, val } => {
+                w.put_u8(1);
+                w.put_u8(bits);
+                w.put_u16(val);
+            }
+            EecdPhase::ReadOut { word, bit_idx } => {
+                w.put_u8(2);
+                w.put_u16(word);
+                w.put_u8(bit_idx);
+            }
+        }
+        w.put_bool(self.eecd_do);
+        for &word in &self.phy {
+            w.put_u16(word);
+        }
+        for &reg in &self.ral {
+            w.put_u32(reg);
+        }
+        for &reg in &self.rah {
+            w.put_u32(reg);
+        }
+        for &reg in &self.mta {
+            w.put_u32(reg);
+        }
+        for &reg in &self.vfta {
+            w.put_u32(reg);
+        }
+        for &reg in &self.stats {
+            w.put_u32(reg);
+        }
+        put_ctx(&mut w, &self.tx.ctx);
+        put_ctx(&mut w, &self.tx.tso_ctx);
+        w.put_u64(self.total_tx_frames);
+        w.put_u64(self.total_rx_frames);
+        w.into_vec()
+    }
+
+    /// Restores a [`VirtualE1000`] NIC from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let take_ctx = |r: &mut BinReader<'_>| -> Result<TxOffloadCtx, &'static str> {
+            Ok(TxOffloadCtx {
+                ipcss: r.take_u32()? as usize,
+                ipcso: r.take_u32()? as usize,
+                ipcse: r.take_u32()? as usize,
+                tucss: r.take_u32()? as usize,
+                tucso: r.take_u32()? as usize,
+                tucse: r.take_u32()? as usize,
+                paylen: r.take_u32()? as usize,
+                hdrlen: r.take_u32()? as usize,
+                mss: r.take_u32()? as usize,
+                ip: r.take_bool()?,
+                tcp: r.take_bool()?,
+                tse: r.take_bool()?,
+            })
+        };
+        let mac = r.take_array::<6>()?;
+        let mut eeprom = [0u16; 64];
+        for w in &mut eeprom {
+            *w = r.take_u16()?;
+        }
+        let link_up = r.take_bool()?;
+        let bus_master_enabled = r.take_bool()?;
+        let ioaddr = r.take_u32()?;
+        let ctrl = r.take_u32()?;
+        let ctrl_ext = r.take_u32()?;
+        let eecd = r.take_u32()?;
+        let eerd = r.take_u32()?;
+        let mdic = r.take_u32()?;
+        let fcal = r.take_u32()?;
+        let fcah = r.take_u32()?;
+        let fct = r.take_u32()?;
+        let fcttv = r.take_u32()?;
+        let vet = r.take_u32()?;
+        let fcrtl = r.take_u32()?;
+        let fcrth = r.take_u32()?;
+        let ledctl = r.take_u32()?;
+        let pba = r.take_u32()?;
+        let wuc = r.take_u32()?;
+        let wufc = r.take_u32()?;
+        let wus = r.take_u32()?;
+        let manc = r.take_u32()?;
+        let swsm = r.take_u32()?;
+        let icr = r.take_u32()?;
+        let itr = r.take_u32()?;
+        let ims = r.take_u32()?;
+        let rctl = r.take_u32()?;
+        let rdbal = r.take_u32()?;
+        let rdbah = r.take_u32()?;
+        let rdlen = r.take_u32()?;
+        let rdh = r.take_u32()?;
+        let rdt = r.take_u32()?;
+        let rdtr = r.take_u32()?;
+        let rxdctl = r.take_u32()?;
+        let radv = r.take_u32()?;
+        let rsrpd = r.take_u32()?;
+        let rxcsum = r.take_u32()?;
+        let tctl = r.take_u32()?;
+        let tipg = r.take_u32()?;
+        let tdbal = r.take_u32()?;
+        let tdbah = r.take_u32()?;
+        let tdlen = r.take_u32()?;
+        let tdh = r.take_u32()?;
+        let tdt = r.take_u32()?;
+        let tidv = r.take_u32()?;
+        let txdctl = r.take_u32()?;
+        let tadv = r.take_u32()?;
+        let eecd_phase = match r.take_u8()? {
+            0 => EecdPhase::Idle,
+            1 => EecdPhase::Cmd { bits: r.take_u8()?, val: r.take_u16()? },
+            2 => EecdPhase::ReadOut { word: r.take_u16()?, bit_idx: r.take_u8()? },
+            _ => return Err("invalid e1000 eecd_phase in snapshot"),
+        };
+        let eecd_do = r.take_bool()?;
+        let mut phy = [0u16; 32];
+        for w in &mut phy {
+            *w = r.take_u16()?;
+        }
+        let mut ral = [0u32; 16];
+        for v in &mut ral {
+            *v = r.take_u32()?;
+        }
+        let mut rah = [0u32; 16];
+        for v in &mut rah {
+            *v = r.take_u32()?;
+        }
+        let mut mta = [0u32; 128];
+        for v in &mut mta {
+            *v = r.take_u32()?;
+        }
+        let mut vfta = [0u32; 128];
+        for v in &mut vfta {
+            *v = r.take_u32()?;
+        }
+        let mut stats = [0u32; 64];
+        for v in &mut stats {
+            *v = r.take_u32()?;
+        }
+        let tx = TxAssembler {
+            ctx: take_ctx(&mut r)?,
+            tso_ctx: take_ctx(&mut r)?,
+            ..TxAssembler::default()
+        };
+        let total_tx_frames = r.take_u64()?;
+        let total_rx_frames = r.take_u64()?;
+        r.finish()?;
+        Ok(Self {
+            mac,
+            eeprom,
+            link_up,
+            bus_master_enabled,
+            ioaddr,
+            ctrl,
+            ctrl_ext,
+            eecd,
+            eecd_phase,
+            eecd_do,
+            eerd,
+            mdic,
+            phy,
+            fcal,
+            fcah,
+            fct,
+            fcttv,
+            vet,
+            fcrtl,
+            fcrth,
+            ledctl,
+            pba,
+            wuc,
+            wufc,
+            wus,
+            manc,
+            swsm,
+            icr,
+            itr,
+            ims,
+            rctl,
+            rdbal,
+            rdbah,
+            rdlen,
+            rdh,
+            rdt,
+            rdtr,
+            rxdctl,
+            radv,
+            rsrpd,
+            rxcsum,
+            tctl,
+            tipg,
+            tdbal,
+            tdbah,
+            tdlen,
+            tdh,
+            tdt,
+            tidv,
+            txdctl,
+            tadv,
+            ral,
+            rah,
+            mta,
+            vfta,
+            stats,
+            tx,
+            loopback_rx: VecDeque::new(),
+            total_tx_frames,
+            total_rx_frames,
+            rx_refilled: false,
+        })
+    }
 }

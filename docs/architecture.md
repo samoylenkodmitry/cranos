@@ -156,7 +156,7 @@ flowchart TD
 | State | Lifetime | Linux implementation |
 | --- | --- | --- |
 | Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
-| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | Target. The code has one [`base:<image>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) for each image today. |
+| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | The managed Linux guest uses [`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs). Windows restore remains open. |
 | Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
 
 These rules define the target for every change.
@@ -193,14 +193,24 @@ A hardware test starts with the machine off and no guest in RAM. The test measur
 
 Each guest system needs its own results. The [Linux template test](../scripts/test_base_template_boot.py) exercises separate groups from one template. The [Windows boot test](../scripts/test_uefi_vm_boot.py) exercises the guest platform.
 
-### Implementation gaps
+#### How CranOS shares Linux
+
+The desktop prepares one [Linux guest](../crates/cranos-kernel/src/svm/linux_base.rs) when the app catalog becomes available. The [first process](../scripts/linux_app/cranos_snap_wait.c) stops before the guest sees an app disk or a writable workspace. CranOS saves the used memory pages and the state of the virtual processors and devices in `/cranos/snapshots.img`. A full store keeps the user's saved programs. CranOS can still use the new checkpoint in RAM for that boot.
+
+The next power-on loads the same slot. CranOS checks the [boot files and layout](../crates/cranos-runtime/src/linux_base.rs). A change to the kernel, initial RAM disk or guest tools requires a new capture. A new program or a change to its disk leaves the system copy valid. The desktop can evict an unused copy from RAM after a successful save. An early launch waits for preparation. A failed restore reports the problem to the caller. The launcher must never start another kernel to hide the failure.
+
+Each new VM maps the saved pages read-only. A write gives the VM a private page. Each clone reseeds Linux before it probes its own devices. The launch supplies a read-only app image and a private workspace. The container profile controls access to a home and files. The same process handles Wine and a new shared group. A compatible live group can accept another app without a VM fork. A compatible saved program can resume directly.
+
+The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app after the first machine stops. It checks the same NVMe generation across launches. It also checks the window of the second program after the first one closes. The test records the time to visible app pixels separately from the fork time.
+
+## Implementation gaps
 
 [Issue 415](https://github.com/samoylenkodmitry/cranos/issues/415) tracks the remaining work against these rules.
 
 | Gap | Rule | Point |
 | --- | --- | --- |
-| Each image needs a template of its own, because the guest mounts the image before the copy. The startup task makes only the template of the first eligible image. Apps from other images boot Linux at the click. The template cannot serve a request for different RAM or CPU counts. | 3, 4 | 112 |
-| The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101, 112 |
+| The common Linux checkpoint removes the kernel boot. Each fork still has to attach devices and prepare the display. The disk read can delay an early click. The store needs free space to survive power-off. | 3, 4 | 112 |
+| Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
 | Windows 11 boots at each launch. A start on hardware took about seven minutes. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
 | Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot preserve the proof of unchanged files across a restart. | 3 | 84, 87 |
 | The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |

@@ -134,6 +134,13 @@ fi
 if [[ $1 == base ]]; then
     exec /mnt/cranos_snap_wait --base-template
 fi
+# The fork has now attached its own image. The native helper can finish the
+# session or return to this script without repeating the root setup.
+if [[ ${CRANOS_LINUX_FORK:-0} == 1 && ${CRANOS_SKIP_BASE_INIT:-0} != 1 &&
+      -x /mnt/cranos_init && -f /mnt/etc/cran-init-v1 ]]; then
+    export CRANOS_SKIP_BASE_INIT=1
+    exec /mnt/cranos_init "$1"
+fi
 if [[ ${CRANOS_HOME:-0} == 1 ]]; then
     # The volume grant has its own VirtIO serial. Linux may reorder disks.
     home_device=

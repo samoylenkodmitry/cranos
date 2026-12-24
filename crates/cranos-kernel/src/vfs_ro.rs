@@ -15,6 +15,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
@@ -456,6 +457,8 @@ enum StorageReplyKind {
 pub struct PendingStorageReply {
     op: u16,
     kind: StorageReplyKind,
+    guest: Binding,
+    vol: String,
     after: Option<AfterStep>,
 }
 
@@ -509,6 +512,10 @@ impl PendingStorageReply {
     pub fn finish(&mut self, res: Result<VfsMessage, i16>) -> VfsReply {
         if let Some(after) = self.after.take() {
             after.run(self.op, &res);
+        }
+        let status = res.as_ref().map_or_else(|&status| status, |reply| reply.status);
+        if is_full(status) {
+            crate::disk_space::failed(self.guest, &self.vol);
         }
         match self.kind {
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
@@ -588,9 +595,9 @@ impl StorageVfsForward {
             aux1: self.aux1,
             payload: self.payload,
         };
-        let reply = PendingStorageReply { op: self.op, kind: self.kind, after: self.after };
         let sent =
             crate::storage_bridge::submit_while(&self.vol, self.require_rw, self.op, request, go_on)?;
+        let reply = PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol: self.vol, after: self.after };
         Some(sent.map(|ticket| (ticket, reply)))
     }
 

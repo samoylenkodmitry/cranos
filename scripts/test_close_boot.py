@@ -128,7 +128,7 @@ def exercise(client, log_path, capture):
     # 3. CranOS does not keep a program that hangs, because it would hang again at each start. "Wait" changes
     # nothing. "End" ends it, and the next start is fresh.
     session = start_entry(d, KEEPS)
-    [window] = wait_windows(d, "one window", lambda ws: len(ws) == 1)
+    [window] = wait_windows(d, "one window", lambda ws: len(ws) == 1 and ws)
     fresh = titles()
     key("a")
     wait("a key", lambda: titles() != fresh)

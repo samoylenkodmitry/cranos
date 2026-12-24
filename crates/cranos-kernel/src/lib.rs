@@ -7294,6 +7294,7 @@ fn kernel_main(
             && !vr_host::is_busy()
             && !svm_uefi::is_running()
             && !saving
+            && !xhci::keeps_awake()
             && !nvme::background::ready_before_idle()
         {
             memory_check::turn();

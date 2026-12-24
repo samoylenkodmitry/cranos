@@ -35,7 +35,8 @@ NET_CFG = "ntp=off"
 """CranOS asks no time server."""
 OWN_PORTS = {(17, 68), (17, 9999), (6, 8080)}
 """CranOS asks for its address, tells its log and answers at its control port."""
-ROUTER_OF_QEMU = b"\x52\x55"
+ROUTER_OF_QEMU = (b"\x52\x55", b"\x52\x56")
+"""QEMU answers with the first one. Its router for IPv6 calls with the second one every few minutes."""
 HEAD = 38
 """The addresses and the ports of a packet, without its content."""
 
@@ -51,7 +52,7 @@ def packets_of_guest(path: Path) -> list[bytes]:
         kept = struct.unpack_from("<I", data, at + 8)[0]
         frame = data[at + 16:at + 16 + kept]
         at += 16 + kept
-        if frame[6:8] == ROUTER_OF_QEMU or frame[12:14] == b"\x08\x06":
+        if frame[6:8] in ROUTER_OF_QEMU or frame[12:14] == b"\x08\x06":
             continue
         own = frame[12:14] == b"\x08\x00" and (frame[23], int.from_bytes(frame[34:36], "big")) in OWN_PORTS
         if not own:

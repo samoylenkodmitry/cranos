@@ -197,6 +197,10 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     finally:
         guest.call("/vm/uefi/stop", {})
         say(f"{len(packets_of_guest(heads)) - others} packets of the guest left CranOS")
+        if args.network == "none":
+            # This guest has no card, so the packets come from CranOS. Their kind shows the part that sends.
+            for head in packets_of_guest(heads)[others:]:
+                say(f"packet kind={head[12:14].hex()} protocol={head[23]} ports={head[34:38].hex()}")
     assert len(packets_of_guest(heads)) == others, "a packet of the guest left CranOS"
 
 

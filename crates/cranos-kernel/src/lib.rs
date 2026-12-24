@@ -439,6 +439,7 @@ fn sync_cover(
         }
         while input::pop().is_some() {}
     }
+    input::stop_repeat();
     keyboard::apply();
     *cover = shown.then(|| lock_screen::Cover::new((fb.width, fb.height), ui_scale, fonts, dark));
     ui.set_hidden(shown);
@@ -4333,16 +4334,17 @@ fn kernel_main(
             // The first key or click only turns the display on.
             let presses = matches!(ev, InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. });
             if idle.used(cpu::now_nanos()) && presses {
+                input::stop_repeat();
                 continue;
             }
             if let Some(cover) = &mut cover {
-                if cover.takes(ev) {
+                if cover.takes(&keyed) {
                     input_triggered_render = true;
                     continue;
                 }
                 if let RoutedInput::Consumed(true) | RoutedInput::WheelConsumed(true) = route_host_input(
                     cover.host(),
-                    ev,
+                    &keyed,
                     boot_info.fb.width,
                     boot_info.fb.height,
                     ui_scale,

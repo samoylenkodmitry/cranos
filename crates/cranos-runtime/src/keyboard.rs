@@ -440,6 +440,11 @@ impl Repeat {
         }
     }
 
+    /// The held key gives no event until its next press.
+    pub fn stop(&mut self) {
+        self.key = None;
+    }
+
     /// Ctrl, Alt or Super turn a letter into a shortcut and back, so their change ends the repeat.
     /// With Shift an arrow key goes on and selects.
     pub fn change_modifiers(&mut self, old: Modifiers, new: Modifiers) {

@@ -412,6 +412,11 @@ pub fn keys_lost() {
     with_queue(|queue| queue.push_entry(Entry::Lost));
 }
 
+/// Ends the repeat of a held key. What the person sees next did not get its press.
+pub fn stop_repeat() {
+    with_queue(|queue| queue.repeat.stop());
+}
+
 pub fn start_layouts(layouts: Vec<Layout>, found: bool) {
     with_queue(|queue| queue.keyboard.start(layouts, found));
 }

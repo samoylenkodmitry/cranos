@@ -298,6 +298,11 @@ fn a_shortcut_ends_with_its_modifier() {
     repeat.press(usage('t'), 0);
     repeat.change_modifiers(CTRL, NONE);
     assert_eq!(repeat.due(u64::MAX), None);
+    // The lock screen gets nothing from a key that the desktop took.
+    repeat.release(usage('t'));
+    repeat.press(usage('t'), 0);
+    repeat.stop();
+    assert_eq!(repeat.due(u64::MAX), None);
     // Shift makes a selection from the next steps of an arrow key.
     repeat.press(0x4F, 0);
     repeat.change_modifiers(NONE, SHIFT);

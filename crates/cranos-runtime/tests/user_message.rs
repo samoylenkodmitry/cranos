@@ -102,6 +102,12 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
             "Close another program",
         ),
         (
+            "Firefox",
+            "GPU client limit (4) reached",
+            "Firefox",
+            "Close one",
+        ),
+        (
             "Galculator",
             "error: The computer restarts or shuts down. Cancel this first.",
             "Galculator",

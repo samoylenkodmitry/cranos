@@ -60,6 +60,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} could not open its saved files. Check storage in Settings or start temporarily.")
     } else if is_slots_busy(&lower) {
         format!("{name} cannot start: too many programs are open. Close another program and retry.")
+    } else if lower.contains("client limit") {
+        format!("{name} cannot start: too many programs use the graphics card. Close one and try again.")
     } else if lower.contains("startup budget") || lower.contains("without a frame") {
         format!("{name} took too long to open and was stopped. Try opening it again.")
     } else if exit_code == Some(14) || lower.contains("before a frame") {

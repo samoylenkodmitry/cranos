@@ -905,7 +905,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
         files = [("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))]
         if settings:
             (tmp / "CRANCFG.DAT").write_bytes(settings)
-            files.append(("CRANCFG.DAT", str(tmp / "CRANCFG.DAT")))
+            files.append(("/CRANCFG.DAT", str(tmp / "CRANCFG.DAT")))
         build_image(str(args.efi), str(esp), None, extra_esp_files=files)
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         probe(tmp, esp, model_disk=disk, **machine,

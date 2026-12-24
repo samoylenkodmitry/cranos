@@ -253,13 +253,13 @@ def main():
         good = key_file(PASSWORD)
         broken = bytearray(good)
         broken[20] ^= 1
-        boot(tmp, image_with(tmp, "open", None, ("EFI/cranos/LOCK.KEY", good)), None, without_token)
-        boot(tmp, image_with(tmp, "copy", token, ("EFI/cranos/LOCK.KEY", bytes(broken)),
-                             ("EFI/cranos/LOCK.BAK", good)), token, lambda d: (d.type(PASSWORD + "\n"), d.opened()))
+        boot(tmp, image_with(tmp, "open", None, ("LOCK.KEY", good)), None, without_token)
+        boot(tmp, image_with(tmp, "copy", token, ("LOCK.KEY", bytes(broken)),
+                             ("LOCK.BAK", good)), token, lambda d: (d.type(PASSWORD + "\n"), d.opened()))
         print("PASS the copy opens a computer with a damaged password file", flush=True)
-        boot(tmp, image_with(tmp, "unused", token, ("EFI/cranos/LOCK.KEY", good),
-                             ("CRANCFG.DAT", settings("idle.display_min=1\n"))), token, unused)
-        boot(tmp, image_with(tmp, "broken", token, ("EFI/cranos/LOCK.KEY", bytes(broken))), token, damaged)
+        boot(tmp, image_with(tmp, "unused", token, ("LOCK.KEY", good),
+                             ("/CRANCFG.DAT", settings("idle.display_min=1\n"))), token, unused)
+        boot(tmp, image_with(tmp, "broken", token, ("LOCK.KEY", bytes(broken))), token, damaged)
 
 
 if __name__ == "__main__":

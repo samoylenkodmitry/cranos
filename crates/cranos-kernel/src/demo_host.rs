@@ -242,11 +242,11 @@ impl DemoSession {
         }
     }
 
-    pub fn key_event(&mut self, key: crate::input::KeyCode, event_type: KeyEventType) -> bool {
+    pub fn key_event(&mut self, key: crate::input::KeyCode, shortcut: crate::input::KeyCode, event_type: KeyEventType) -> bool {
         match self {
-            Self::Cpu(host) => host.key_event(key, event_type),
+            Self::Cpu(host) => host.key_event(key, shortcut, event_type),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(host) => host.key_event(key, event_type),
+            Self::Gpu(host) => host.key_event(key, shortcut, event_type),
         }
     }
 }

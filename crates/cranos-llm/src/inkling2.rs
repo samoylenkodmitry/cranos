@@ -927,6 +927,9 @@ impl<'a> Inkling2Model<'a> {
 
         if !self.config.is_loop {
             for il in 0..n_phys {
+                if runner.is_cancelled() {
+                    return Err(crate::model::CANCELLED_ERR);
+                }
                 self.run_layer(
                     il,
                     il,
@@ -960,6 +963,9 @@ impl<'a> Inkling2Model<'a> {
 
         // 2a. Prelude (layers 0..core_start)
         for il in 0..core_start {
+            if runner.is_cancelled() {
+                return Err(crate::model::CANCELLED_ERR);
+            }
             self.run_layer(
                 il,
                 il,
@@ -1007,6 +1013,9 @@ impl<'a> Inkling2Model<'a> {
             }
 
             for ip in core_start..core_end {
+                if runner.is_cancelled() {
+                    return Err(crate::model::CANCELLED_ERR);
+                }
                 let il = if pass == 0 {
                     ip
                 } else {
@@ -1086,6 +1095,9 @@ impl<'a> Inkling2Model<'a> {
 
         // 2d. Epilogue / Coda (layers core_end..n_phys)
         for il in core_end..n_phys {
+            if runner.is_cancelled() {
+                return Err(crate::model::CANCELLED_ERR);
+            }
             self.run_layer(
                 il,
                 il,
@@ -1117,6 +1129,9 @@ impl<'a> Inkling2Model<'a> {
                 state.blocks[bi][..active_len].copy_from_slice(&state.ref_blocks[bi][..active_len]);
             }
             for ip in core_end..n_phys {
+                if runner.is_cancelled() {
+                    return Err(crate::model::CANCELLED_ERR);
+                }
                 let il_aux = self.config.loopcd_aux_base + (ip - core_end);
                 self.run_layer(
                     il_aux,

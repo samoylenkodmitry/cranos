@@ -3,7 +3,7 @@ use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
     SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
     VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
-    encode_manifest, sha256_chunk, verify_disk_chunk,
+    encode_manifest, newest_store_index, sha256_chunk, verify_disk_chunk,
 };
 
 #[test]
@@ -712,4 +712,28 @@ fn a_copy_that_begins_during_a_wipe_needs_another_wipe_later() {
     index.wiping = false;
     assert!(!index.needs_wipe(&on));
     assert!(index.needs_wipe(&off));
+}
+
+/// A boot test stores such memory. CranOS must read it like its own.
+#[test]
+fn the_memory_of_the_boot_test_has_the_right_format() {
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
+    let file = std::env::temp_dir().join(format!("cranos-saved-memory-{}", std::process::id()));
+    let run = "import pathlib, saved_memory, sys; saved_memory.write_store(pathlib.Path(sys.argv[1]), {'base:one': 2, 'two': 6}, 2)";
+    let status = std::process::Command::new("python3").args(["-B", "-c", run]).arg(&file).env("PYTHONPATH", scripts).status();
+    assert!(status.unwrap().success());
+    let data = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let index = newest_store_index(&[0, 4096].map(|at| data[at..at + 4096].try_into().unwrap()));
+    assert_eq!(index.slots.iter().map(|slot| slot.app_key.as_str()).collect::<Vec<_>>(), ["base:one", "two"]);
+    for slot in &index.slots {
+        let data = &data[slot.offset as usize..][..slot.byte_len as usize];
+        let header = decode_disk_header(data).unwrap();
+        let platform = header.manifest.platform.as_ref().unwrap();
+        assert!(platform.app_key == slot.app_key && platform.image.has_identity());
+        assert_eq!((header.manifest.mem_mib, header.chunk_offsets.len() as u32), (slot.mem_mib, slot.chunk_count));
+        for (desc, at) in header.manifest.chunks.iter().zip(&header.chunk_offsets) {
+            assert!(verify_disk_chunk(desc, &data[*at as usize..][..desc.byte_len as usize]).is_ok());
+        }
+    }
 }

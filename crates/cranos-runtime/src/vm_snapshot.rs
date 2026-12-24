@@ -15,6 +15,8 @@ pub const SNAPSHOT_VERSION_V2: u32 = 2;
 pub const SNAPSHOT_VERSION_V3: u32 = 3;
 pub const SNAPSHOT_VERSION_V4: u32 = 4;
 pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
+/// The chunks are packed, see [`crate::packed_chunk`]. The hash of a chunk is the hash of its packed form.
+pub const PACKED_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK3";
 pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
 pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
 pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
@@ -1332,32 +1334,47 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     })
 }
 
-/// Decoded header of a `CRANDSK2` persistent NVMe/disk VM snapshot container.
+/// Decoded header of a `CRANDSK2` or `CRANDSK3` persistent NVMe/disk VM snapshot container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskSnapshotHeader {
     pub header_bytes: usize,
     pub manifest: SnapshotManifest,
     pub chunk_offsets: Vec<u64>,
+    /// The length of each chunk on the disk.
+    pub stored: Vec<u32>,
 }
 
 /// Encodes the 4 KiB-aligned `CRANDSK2` disk snapshot header (magic, lengths, SHA-256-verified
 /// `CRANSNP1` manifest, per-chunk 4 KiB-aligned file offsets, and header SHA-256) and returns
 /// `(header_bytes, chunk_offsets)` so the caller can stream raw 2 MiB chunks sequentially to disk.
 pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
+    encode_header(m, None)
+}
+
+/// The header of an entry with packed chunks. `stored` has the length of each chunk on the disk.
+pub fn encode_packed_header(m: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
+    if stored.len() != m.chunks.len() {
+        return Err("disk snapshot payload count mismatch");
+    }
+    encode_header(m, Some(stored))
+}
+
+fn encode_header(m: &SnapshotManifest, stored: Option<&[u32]>) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
     let manifest_bytes = encode_manifest(m)?;
     let chunk_count = m.chunks.len();
     // Fixed prefix (24 B) + manifest + offset table (chunk_count * 8) + trailing SHA-256 (32 B).
     let raw_len = 24usize
         .checked_add(manifest_bytes.len())
         .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
+        .and_then(|v| v.checked_add(stored.map_or(0, |stored| stored.len() * 4)))
         .and_then(|v| v.checked_add(32))
         .ok_or("disk snapshot header overflow")?;
     let aligned_header_len = raw_len.div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
     let mut offsets = Vec::with_capacity(chunk_count);
     let mut cur_off = aligned_header_len as u64;
-    for c in &m.chunks {
+    for (i, c) in m.chunks.iter().enumerate() {
         offsets.push(cur_off);
-        let padded = (c.byte_len as u64)
+        let padded = (stored.map_or(c.byte_len, |stored| stored[i]) as u64)
             .div_ceil(DISK_SNAPSHOT_ALIGN as u64)
             .checked_mul(DISK_SNAPSHOT_ALIGN as u64)
             .ok_or("disk snapshot chunk offset overflow")?;
@@ -1367,7 +1384,7 @@ pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &
     }
 
     let mut out = Vec::with_capacity(aligned_header_len);
-    out.extend_from_slice(DISK_SNAPSHOT_MAGIC);
+    out.extend_from_slice(if stored.is_some() { PACKED_SNAPSHOT_MAGIC } else { DISK_SNAPSHOT_MAGIC });
     push_u32(&mut out, aligned_header_len as u32);
     push_u32(&mut out, manifest_bytes.len() as u32);
     push_u32(&mut out, chunk_count as u32);
@@ -1376,20 +1393,29 @@ pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &
     for &off in &offsets {
         push_u64(&mut out, off);
     }
+    for &len in stored.unwrap_or_default() {
+        push_u32(&mut out, len);
+    }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);
     out.resize(aligned_header_len, 0);
     Ok((out, offsets))
 }
 
-/// Validates and decodes the `CRANDSK2` header prefix of a persistent disk snapshot image.
+/// The start of an entry in the store. The length of the header stands behind it.
+pub fn has_disk_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(DISK_SNAPSHOT_MAGIC) || bytes.starts_with(PACKED_SNAPSHOT_MAGIC)
+}
+
+/// Validates and decodes the `CRANDSK2` or `CRANDSK3` header prefix of a persistent disk snapshot image.
 pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static str> {
     if bytes.len() < 24 + 32 {
         return Err("disk snapshot header too short");
     }
-    if &bytes[0..8] != DISK_SNAPSHOT_MAGIC {
+    if !has_disk_magic(bytes) {
         return Err("bad disk snapshot magic");
     }
+    let packed = bytes.starts_with(PACKED_SNAPSHOT_MAGIC);
     let mut pos = 8usize;
     let header_len = rd_u32(bytes, &mut pos)? as usize;
     let manifest_len = rd_u32(bytes, &mut pos)? as usize;
@@ -1403,7 +1429,7 @@ pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static s
     }
     let hash_pos = 24usize
         .checked_add(manifest_len)
-        .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
+        .and_then(|v| v.checked_add(chunk_count.checked_mul(if packed { 12 } else { 8 })?))
         .ok_or("disk snapshot length overflow")?;
     if header_len < hash_pos + 32 || !header_len.is_multiple_of(DISK_SNAPSHOT_ALIGN) {
         return Err("invalid disk snapshot header alignment");
@@ -1432,10 +1458,19 @@ pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static s
         let _ = c;
         chunk_offsets.push(off);
     }
+    let mut stored = Vec::with_capacity(chunk_count);
+    for c in &manifest.chunks {
+        let len = if packed { rd_u32(bytes, &mut pos)? } else { c.byte_len };
+        if len == 0 || len > c.byte_len || !(len as usize).is_multiple_of(DISK_SNAPSHOT_ALIGN) {
+            return Err("invalid length of a disk snapshot chunk");
+        }
+        stored.push(len);
+    }
     Ok(DiskSnapshotHeader {
         header_bytes: header_len,
         manifest,
         chunk_offsets,
+        stored,
     })
 }
 

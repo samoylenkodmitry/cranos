@@ -989,10 +989,6 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             XDestroyImage(x);
         }
         XFlush(d);
-        if (!started && !dirty && !XEventsQueued(d, QueuedAlready)) {
-            struct pollfd pfd = {.fd = ConnectionNumber(d), .events = POLLIN};
-            (void)poll(&pfd, 1, 5);
-        }
         unsigned pending_rw = 0, pending_rh = 0;
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
@@ -1009,7 +1005,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     pending_rh = 0;
                     break;
                 }
-                x11_rest(d, started && !dirty ? probe_clock() / 1000000 - busy_ms : 0);
+                x11_rest(d, dirty ? 0 : probe_clock() / 1000000 - busy_ms);
                 break;
             }
             busy_ms = probe_clock() / 1000000;

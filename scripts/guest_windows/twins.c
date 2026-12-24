@@ -18,7 +18,8 @@
  * A click looks like [click] or [ctrl+shift+click] and a turn of the wheel like [ctrl+wheel].
  *
  * With the argument "keep" this window stays open after a close request, like a program that asks
- * about unsaved work. Only the key Q ends it. After the key H it hangs. */
+ * about unsaved work. Only the key Q ends it. After the key H it hangs. The key C crashes the
+ * program. The key W kills the display process of its session. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -284,6 +285,10 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
     if (keep && code == KEY_H)
         for (;;)
             pause();
+    if (keep && code == KEY_C)
+        abort();
+    if (keep && code == KEY_W)
+        exit(system("kill -9 $(cat /tmp/cranos-x11.pid 2>/dev/null || cat /tmp/cranos-wl.pid)"));
     if (own_bar && code == KEY_D && !twins[1].surface) {
         twins[1].color = 0xff2e9e6bu;
         open_window(&twins[1], keyboard_twin);

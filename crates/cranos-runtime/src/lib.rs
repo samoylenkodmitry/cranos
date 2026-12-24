@@ -21,6 +21,7 @@ pub mod driver_sdk;
 pub mod driver_service;
 pub mod elf;
 pub mod elf_link;
+pub mod file_ops;
 pub mod files;
 pub mod focus_contract;
 pub mod window_protocol_v2;
@@ -76,6 +77,7 @@ pub mod linux_app;
     feature = "math-shims"
 ))]
 mod math;
+pub mod memory_check;
 pub mod mp_table;
 pub mod net_iface;
 pub mod net_tasks;
@@ -94,6 +96,7 @@ pub mod serial_fifo;
 pub mod service;
 pub mod session_end;
 pub mod sleeping_linux;
+pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
 pub mod storage_rpc;

@@ -2,6 +2,7 @@
 
 use cranpose::prelude::*;
 
+use crate::picture::Picture;
 use crate::theme::{self, palette};
 
 const WHITE: Color = Color::from_rgb_u8(255, 255, 255);
@@ -341,6 +342,8 @@ pub enum AppIcon {
     Monitor,
     /// Any other application: the first letter of its name on a color from the name.
     Letter(String),
+    /// Program with its own picture. It has no tile.
+    Picture(Picture),
 }
 
 const TILE: f32 = 6.0;
@@ -380,6 +383,7 @@ impl AppIcon {
                 let hash = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
                 TILES[hash as usize % TILES.len()]
             }
+            Self::Picture(_) => [Color::TRANSPARENT; 2],
         }
     }
 
@@ -388,6 +392,10 @@ impl AppIcon {
         let k = side / 100.0;
         let rect = |l: f32, t: f32, w: f32, h: f32| Rect { x: x + l * k, y: y + t * k, width: w * k, height: h * k };
         let tile = rect(TILE, TILE, TILE_SIDE, TILE_SIDE);
+        if let Self::Picture(picture) = self {
+            picture.draw(scope, tile);
+            return;
+        }
         let corners = CornerRadii::uniform(TILE_RADIUS * k);
         // A dark copy one unit lower separates the tile from a bright wallpaper.
         scope.draw_round_rect_at(
@@ -504,6 +512,8 @@ impl AppIcon {
                 ink(scope, &[Line("M 20 58 L 32 58 L 39 34 L 50 72 L 58 46 L 64 58 L 80 58")], 4.6,
                     Color::from_rgb_u8(94, 232, 132));
             }
+            // It is drawn above.
+            Self::Picture(_) => {}
             Self::Letter(name) => {
                 let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
                 let mut drawn = DrawTextStyle { font_size: 50.0 * k, ..DrawTextStyle::default() };

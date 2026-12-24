@@ -40,6 +40,8 @@ GTK programs and Chrome draw their own title bar. The GNOME default shows only t
 
 Both builders write the picture of each program to `apps/<program>.icon` in the image. The picture comes from the `Icon=` line of the `.desktop` file. The builder prefers a PNG of 128 pixels, then a larger PNG, then an SVG, then a smaller PNG. The file holds the text `CRANICO1`, the width and the height as two 32-bit little-endian numbers, then 128 rows of 128 pixels with four bytes for red, green, blue and alpha. A picture with another shape keeps its shape and gets clear borders. A small picture keeps its size. `rsvg-convert` from the librsvg package draws the picture. It gets the file through its input, so the file cannot name other files. It has a limit of 10 seconds and 1 GiB. A missing tool or a bad picture gives an image without this file. The build goes on.
 
+The dock, the launcher and the page Containers show the picture. The kernel checks the length of the file, the text and both sizes before it takes a pixel. A program without a correct file shows the first letter of its name. An image from an older builder has no picture until the next install.
+
 The builder needs `update-mime-database` from the shared-mime-info package when an image contains MIME definitions. pacman creates `mime.cache` in a hook, so no package contains the file. GTK applications cannot load images without it. The build stops when the tool is missing or fails.
 
 The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with a tmpfs root before it starts the application. The new root mounts `/usr` from the image. `/bin` and `/lib64` are relative links into `/usr`. The bwrap sandbox needs this layout. GTK starts bwrap for each image.

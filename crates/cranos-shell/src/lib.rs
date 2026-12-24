@@ -15,6 +15,7 @@ pub mod launcher;
 pub mod link;
 pub mod menu;
 pub mod notices;
+pub mod picture;
 pub mod shell;
 pub mod theme;
 pub mod wallpaper;

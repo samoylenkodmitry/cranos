@@ -2,12 +2,14 @@
 //!
 //! The kernel reads the disks. This module only draws what it gets.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
+use cranos_runtime::file_ops::select::Pick;
 use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, ContentBar, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
+use crate::controls::{Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
     SidebarRow, TextField, Toolbar};
 use crate::icons::{FileKind, FileIconView, Symbol, SymbolView};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
@@ -21,6 +23,8 @@ pub struct Item {
     pub kind_name: &'static str,
     pub bytes: Option<u64>,
     pub selected: bool,
+    /// The person types a new name.
+    pub edit: Option<(String, Option<TextEdit>)>,
 }
 
 /// Disk or folder in the sidebar.
@@ -66,6 +70,16 @@ pub enum Search {
     NoIndex(Action),
 }
 
+/// Bar above the list: a question, the state of a job or an error.
+#[derive(Clone, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    /// Name of the item in work.
+    pub detail: String,
+    /// Test tag, label, kind and effect of each button.
+    pub buttons: Vec<(&'static str, String, ButtonKind, Action)>,
+}
+
 /// Everything that the window shows.
 #[derive(Clone, PartialEq)]
 pub struct Browser {
@@ -80,8 +94,10 @@ pub struct Browser {
     /// Menu with the actions of the folder.
     pub more: Action,
     pub items: Rc<[Item]>,
-    /// Click on a row.
-    pub pick: Pick,
+    pub on_row: OnRow,
+    /// Right click beside the rows.
+    pub on_space: Action,
+    pub notice: Option<Notice>,
     pub preview: Option<Preview>,
     /// The preview takes the place of the list.
     pub reading: bool,
@@ -94,20 +110,54 @@ pub struct Browser {
     pub status: String,
 }
 
-/// Callback with the number of the row.
-#[derive(Clone)]
-pub struct Pick(Rc<dyn Fn(usize)>);
+/// What a person does with a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// Click. Ctrl and Shift change its meaning.
+    Pick(Pick),
+    /// Right click.
+    Menu,
+}
 
-impl Pick {
-    pub fn new(run: impl Fn(usize) + 'static) -> Self {
+/// Callback with the name of the row. The list can change between the last frame and the press, so
+/// the number of the row would not be safe.
+#[derive(Clone)]
+pub struct OnRow(Rc<dyn Fn(&str, Press)>);
+
+impl OnRow {
+    pub fn new(run: impl Fn(&str, Press) + 'static) -> Self {
         Self(Rc::new(run))
     }
 }
 
-impl PartialEq for Pick {
+impl PartialEq for OnRow {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+}
+
+/// Calls `on_menu` for a right click that no element inside took. Other presses go to `on_press`
+/// with the state of Ctrl and Shift.
+async fn presses(scope: PointerInputScope, on_menu: impl Fn(), on_press: impl Fn(Pick)) {
+    scope
+        .await_pointer_event_scope(|events| async move {
+            loop {
+                let event = events.await_pointer_event().await;
+                match event.kind {
+                    _ if event.is_consumed() => {}
+                    PointerEventKind::ButtonDown(PointerButton::Secondary) => {
+                        event.consume();
+                        on_menu();
+                    }
+                    PointerEventKind::Down => {
+                        let held = event.modifiers.unwrap_or_default();
+                        on_press(Pick::of(held.ctrl, held.shift));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
 }
 
 const ROW_H: f32 = 24.0;
@@ -166,8 +216,12 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
         let state = state.clone();
         Column(Modifier::empty().weight(1.0).fill_max_height(), ColumnSpec::default(), move || {
             let bar = state.clone();
+            let notice = state.notice.clone();
             let query_w = if width < WIDE { 150.0 } else { 200.0 };
             Toolbar(move || Tools(bar.clone(), query_w));
+            if let Some(notice) = notice {
+                NoticeBar(notice);
+            }
             let body = state.clone();
             Row(Modifier::empty().fill_max_width().weight(1.0), RowSpec::default(), move || {
                 let list = Modifier::empty().weight(1.0).fill_max_height().background(palette().content);
@@ -182,7 +236,12 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
                         let preview = preview.filter(|_| width >= WIDE);
                         let taken = metric::SIDEBAR_W + if preview.is_some() { PREVIEW_W } else { 0.0 };
                         let kinds = width - taken >= KIND_FROM;
-                        ItemList(Rc::clone(&body.items), kinds, body.pick.clone(), list, list_scroll);
+                        let on_space = body.on_space.clone();
+                        let list = list.pointer_input(body.title.clone(), move |scope| {
+                            let on_space = on_space.clone();
+                            presses(scope, move || on_space.run(), |_| {})
+                        });
+                        ItemList(Rc::clone(&body.items), kinds, body.on_row.clone(), list, list_scroll);
                         if let Some(preview) = preview {
                             PreviewPane(preview, preview_scroll);
                         }
@@ -193,6 +252,35 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
             PathBar(state.path.clone(), state.status.clone());
         });
     });
+}
+
+#[composable]
+fn NoticeBar(notice: Notice) {
+    let p = palette();
+    Row(
+        Modifier::empty()
+            .test_tag("files:notice")
+            .content_description(notice.text.clone())
+            .fill_max_width()
+            .background(p.group)
+            .padding_symmetric(space::M, space::S),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            let (message, detail) = (notice.text.clone(), notice.detail.clone());
+            Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || {
+                Text(message.clone(), Modifier::empty(), text(p.label, size::BODY));
+                if !detail.is_empty() {
+                    Label(detail.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty());
+                }
+            });
+            for (tag, label, kind, run) in notice.buttons.clone() {
+                PushButton(tag.into(), label, kind, true, move || run.run());
+            }
+        },
+    );
+    Separator(0.0);
 }
 
 /// Controls in the toolbar. They stand in the row of the caller.
@@ -247,7 +335,7 @@ fn ListHeader(kinds: bool) {
 }
 
 #[composable]
-fn ItemList(items: Rc<[Item]>, kinds: bool, pick: Pick, modifier: Modifier, scroll: LazyListState) {
+fn ItemList(items: Rc<[Item]>, kinds: bool, on_row: OnRow, modifier: Modifier, scroll: LazyListState) {
     Column(modifier, ColumnSpec::default(), move || {
         ListHeader(kinds);
         Separator(space::M);
@@ -255,7 +343,7 @@ fn ItemList(items: Rc<[Item]>, kinds: bool, pick: Pick, modifier: Modifier, scro
             Empty("This folder shows no items.");
             return;
         }
-        let (items, pick) = (Rc::clone(&items), pick.clone());
+        let (items, on_row) = (Rc::clone(&items), on_row.clone());
         LazyColumn(
             Modifier::empty().fill_max_width().weight(1.0).padding_symmetric(space::S, space::XS),
             scroll,
@@ -263,9 +351,8 @@ fn ItemList(items: Rc<[Item]>, kinds: bool, pick: Pick, modifier: Modifier, scro
             move |list| {
                 let rows = Rc::clone(&items);
                 list.items(LazyItems::new(items.len()), move |index| {
-                    let pick = pick.clone();
                     if let Some(item) = rows.get(index) {
-                        ItemRow(item.clone(), kinds, index % 2 == 1, move || (pick.0)(index));
+                        ItemRow(item.clone(), kinds, index % 2 == 1, on_row.clone());
                     }
                 });
             },
@@ -274,8 +361,11 @@ fn ItemList(items: Rc<[Item]>, kinds: bool, pick: Pick, modifier: Modifier, scro
 }
 
 #[composable]
-fn ItemRow(item: Item, kinds: bool, odd: bool, on_click: impl Fn() + 'static) {
+fn ItemRow(item: Item, kinds: bool, odd: bool, on_row: OnRow) {
     let p = palette();
+    let held = remember(|| Rc::new(Cell::new(Pick::One))).with(Rc::clone);
+    let (name, click) = (item.name.clone(), on_row.clone());
+    let (menu_name, last) = (item.name.clone(), Rc::clone(&held));
     let fill = match (item.selected, odd) {
         (true, _) => p.accent,
         (false, true) => p.group,
@@ -291,9 +381,14 @@ fn ItemRow(item: Item, kinds: bool, odd: bool, on_click: impl Fn() + 'static) {
             .height(ROW_H)
             .background(fill)
             .rounded_corners(radius::CONTROL)
+            .pointer_input(item.name.clone(), move |scope| {
+                let (on_row, name, last) = (on_row.clone(), menu_name.clone(), Rc::clone(&last));
+                presses(scope, move || (on_row.0)(&name, Press::Menu), move |how| last.set(how))
+            })
             .padding_symmetric(space::M, 0.0),
         ButtonSpec::default(),
-        move || on_click(),
+        // The keyboard presses a row without Ctrl and Shift.
+        move || (click.0)(&name, Press::Pick(held.take())),
         move || {
             let item = item.clone();
             Row(
@@ -301,11 +396,12 @@ fn ItemRow(item: Item, kinds: bool, odd: bool, on_click: impl Fn() + 'static) {
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     FileIconView(item.kind, 17.0);
-                    Label(
-                        item.name.clone(),
-                        text(ink, size::BODY),
-                        Modifier::empty().weight(1.0).padding_each(space::S, 0.0, space::S, 0.0),
-                    );
+                    let place = Modifier::empty().weight(1.0).padding_each(space::S, 0.0, space::S, 0.0);
+                    if let Some((value, cursor)) = item.edit.clone() {
+                        NameField(value, cursor, place);
+                    } else {
+                        Label(item.name.clone(), text(ink, size::BODY), place);
+                    }
                     let bytes = item.bytes.map_or_else(|| "--".into(), bytes_text);
                     Label(bytes, text(faint, size::CAPTION), Modifier::empty().width(SIZE_W));
                     if kinds {
@@ -313,6 +409,31 @@ fn ItemRow(item: Item, kinds: bool, odd: bool, on_click: impl Fn() + 'static) {
                     }
                 },
             );
+        },
+    );
+}
+
+/// Name of a row while the person types it.
+#[composable]
+fn NameField(value: String, cursor: Option<TextEdit>, modifier: Modifier) {
+    let p = palette();
+    Row(
+        modifier
+            .test_tag("files:name")
+            .content_description(value.clone())
+            .height(ROW_H - 4.0)
+            .background(p.content)
+            .rounded_corners(radius::CONTROL)
+            .border(1.0, p.accent, RoundedCornerShape::uniform(radius::CONTROL))
+            .clip_to_bounds()
+            .padding_symmetric(space::XS, 0.0),
+        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+        move || match cursor {
+            Some(cursor) if !value.is_empty() => FieldText(value.clone(), cursor, size::BODY),
+            Some(_) => {
+                Box(Modifier::empty().size_points(1.5, 15.0).background(p.accent), BoxSpec::default(), || {});
+            }
+            None => Label(value.clone(), text(p.label, size::BODY), Modifier::empty()),
         },
     );
 }
@@ -456,6 +577,20 @@ fn PreviewPane(preview: Preview, scroll: ScrollState) {
     );
 }
 
+/// Text at the bottom of the window. It counts what the window shows: the matches of a search, or the rows.
+pub fn footer(rows: usize, hidden: usize, selected: usize, matches: Option<usize>) -> String {
+    let counted = |number: usize, one: &str, many: &str| format!("{number} {}", if number == 1 { one } else { many });
+    if let Some(matches) = matches {
+        return counted(matches, "match", "matches");
+    }
+    let rows = counted(rows, "item", "items");
+    match (selected, hidden) {
+        (2.., _) => format!("{selected} of {rows} selected"),
+        (_, 0) => rows,
+        _ => format!("{rows}, {hidden} hidden"),
+    }
+}
+
 /// Folders of the path at the bottom of the window, and the number of items.
 #[composable]
 fn PathBar(path: Vec<(String, Action)>, status: String) {
@@ -496,7 +631,7 @@ fn PathBar(path: Vec<(String, Action)>, status: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes_text, crumbs};
+    use super::{bytes_text, crumbs, footer};
 
     #[test]
     fn a_path_splits_into_folders_that_open() {
@@ -506,6 +641,21 @@ mod tests {
         assert_eq!(of("/ntfs1/Users/", "/ntfs1/"), ["/ntfs1/", "/ntfs1/Users"]);
         assert_eq!(of("/ram", "/ram"), ["/ram"]);
         assert_eq!(crumbs("/data0/apps", "/data0/")[1].0, "apps");
+    }
+
+    #[test]
+    fn the_footer_counts_what_the_window_shows() {
+        for (rows, hidden, selected, matches, shown) in [
+            (6, 0, 0, None, "6 items"),
+            (1, 0, 1, None, "1 item"),
+            (6, 2, 1, None, "6 items, 2 hidden"),
+            (6, 2, 2, None, "2 of 6 items selected"),
+            (0, 0, 0, None, "0 items"),
+            (6, 2, 3, Some(4), "4 matches"),
+            (6, 0, 0, Some(1), "1 match"),
+        ] {
+            assert_eq!(footer(rows, hidden, selected, matches), shown);
+        }
     }
 
     #[test]

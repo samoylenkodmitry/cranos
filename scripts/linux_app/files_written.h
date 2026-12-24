@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 // A test sets its own paths.
 #ifndef CRANOS_DISKSTATS_PATH
@@ -55,6 +56,14 @@ static inline int count_writes(uint64_t *count) {
         fclose(file);
     }
     return busy;
+}
+
+// Waits after the last work of the programs until the disks and the desktop have each write. vfs_ro can
+// still have changes that it collected.
+static inline void wait_for_writes(int limit_ms) {
+    uint64_t count = 0;
+    struct timespec ts = {0, 2000000}; /* 2 ms */
+    for (int waited = 0; waited < limit_ms && count_writes(&count); waited += 2) nanosleep(&ts, NULL);
 }
 
 // The time since the last write. The first call for an empty watch starts the time.

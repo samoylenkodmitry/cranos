@@ -1049,6 +1049,7 @@ static void kill_all_session_procs(
     if (end_groups(groups, n, SIGTERM, PROGRAM_QUIET_MS) > 0) {
         (void)end_groups(groups, n, SIGKILL, 500);
     }
+    wait_for_writes(PROGRAM_QUIET_MS);
     const pid_t display[] = {bridge, xwl_pid, primary};
     for (size_t i = 0; i < 3; i++) {
         if (display[i] > 1 && kill(display[i], 0) == 0) terminate_and_reap_child(display[i], 250);

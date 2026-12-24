@@ -902,6 +902,7 @@ static void shutdown_all(uint8_t *buf) {
         nanosleep(&ts, NULL);
     }
     sync();
+    wait_for_writes(APP_QUIET_MS);
     if (g_wm_pid > 0) kill(g_wm_pid, SIGTERM);
     if (g_xwayland_pid > 0) kill(g_xwayland_pid, SIGTERM);
     if (g_wl_pid > 0) kill(g_wl_pid, SIGTERM);

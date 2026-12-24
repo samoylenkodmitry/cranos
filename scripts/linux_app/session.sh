@@ -82,6 +82,7 @@ cleanup() {
                 sleep .05
             done
         done
+        for ((last=0; last<100; last++)); do count_writes || break; sleep .05; done
     fi
     kill ${bridge:-} ${xwl_pid:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
 }

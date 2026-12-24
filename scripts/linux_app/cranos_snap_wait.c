@@ -43,6 +43,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "files_written.h"
+
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
@@ -657,8 +659,10 @@ static void run_live_snapshot_cycle(
         return;
     }
 
-    /* 5. Flush dirty filesystem buffers so saved home volume superblock matches RAM state. */
+    /* 5. Flush dirty filesystem buffers so saved home volume superblock matches RAM state. The programs
+     *    stand still, so the file bridge has nothing more to send after this. */
     sync();
+    wait_for_writes(5000);
 
     /* 6. Refresh cookie header and trigger atomic multi-vCPU capture in the AMD SVM host. */
     memset(cookie, 0, 4096);

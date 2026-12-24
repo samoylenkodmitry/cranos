@@ -32,7 +32,7 @@
 #define CRANOS_BUS_DAEMON "/usr/bin/dbus-daemon"
 #endif
 #ifndef CRANOS_BUS_CONFIG
-#define CRANOS_BUS_CONFIG "/usr/share/cranos/bus.conf"
+#define CRANOS_BUS_CONFIG "/mnt/cranos/bus.conf"
 #endif
 #define NAME "org.freedesktop.Notifications"
 #define OBJECT "/org/freedesktop/Notifications"
@@ -395,6 +395,8 @@ static int tell_opened(const char *text) {
 }
 
 int main(int argc, char **argv) {
+    /* A guest asks a new copy of this program if it starts with the libraries of its image. */
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
     if (argc == 3 && !strcmp(argv[1], "--start-bus")) return start_bus(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--opened")) return tell_opened(argv[2]);
     return argc == 1 ? serve() : 64;

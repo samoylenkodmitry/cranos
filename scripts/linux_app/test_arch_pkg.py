@@ -712,7 +712,7 @@ def test_a_click_on_a_link_goes_to_the_desktop():
 def test_messages_go_to_the_desktop():
     import build as linux_build
 
-    service = "usr/share/cranos/bus/org.freedesktop.Notifications.service"
+    service = "cranos/bus/org.freedesktop.Notifications.service"
     with tempfile.TemporaryDirectory() as tmp:
         tree, prebuilt = Path(tmp) / "tree", Path(tmp) / "prebuilt"
         tree.mkdir()
@@ -732,9 +732,9 @@ def test_messages_go_to_the_desktop():
             img.messages(Path(tmp))
         assert copied == ["/usr/bin/dbus-daemon", "cranos_notify"]
         assert "Exec=/mnt/cranos_notify\n" in (tree / service).read_text()
-        conf = (tree / "usr/share/cranos/bus.conf").read_text()
+        conf = (tree / "cranos/bus.conf").read_text()
         # A package with its own message service must not take the messages.
-        assert conf.index("<servicedir>/usr/share/cranos/bus<") < conf.index("<standard_session_servicedirs/>")
+        assert conf.index("<servicedir>/mnt/cranos/bus<") < conf.index("<standard_session_servicedirs/>")
 
 
 def test_image_base_installs_executable_cranos_zygote_from_prebuilt():

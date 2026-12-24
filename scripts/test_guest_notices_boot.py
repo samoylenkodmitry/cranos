@@ -8,9 +8,11 @@ false name. Its keys choose the messages:
 - 2 sends twelve messages at once.
 - 3 sends a message with marks, hidden letters and a long text.
 
-One image has the guest files of this source tree. The other one keeps the old bundle and stands for
-an image from an older builder. With --old-desktop the test expects a desktop that knows no messages
-of programs. It runs on Linux with KVM, a C compiler, dbus-daemon, libdbus and debugfs."""
+One image has dbus-daemon and no service for messages, like an installed program from an older builder.
+The service comes with the guest tools of the EFI, so the EFI must come from Linux. The other image has
+no bus. With --old-desktop the test expects a desktop that knows no messages of programs. Its image has
+the service of this source tree. It runs on Linux with KVM, a C compiler, dbus-daemon, libdbus and
+debugfs."""
 import argparse
 from pathlib import Path
 import re
@@ -27,7 +29,7 @@ from test_guest_links_boot import GUEST, WINDOWS, Links
 from test_guest_windows_boot import add_files, build_client, libraries, windows
 from test_task_boot import probe
 
-from build import build_compositor, build_notify  # noqa: E402
+from build import MESSAGE_SERVICE, build_compositor, build_notify  # noqa: E402
 
 TALK = r"""#include <dbus/dbus.h>
 #include <stdio.h>
@@ -94,7 +96,7 @@ OTHER = WINDOWS + "\n/mnt/twins own\nfinish\n"
 CATALOG = "desktop talker Talker\ndesktop other Other\nolder talker Older talker\n"
 
 
-def images(tmp, bundle):
+def images(tmp, bundle, *, own_service):
     server, client = build_compositor(tmp), build_client(tmp)
     flags = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
     bus_flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1"], text=True).split()
@@ -122,15 +124,17 @@ def images(tmp, bundle):
     new, old = tmp / "desktop.img", tmp / "older.img"
     for image in (new, old):
         shutil.copyfile(bundle / "desktop.img", image)
-    subprocess.run(["debugfs", "-w", "-R", "mkdir /usr/share/cranos", new], check=True, capture_output=True)
-    subprocess.run(["debugfs", "-w", "-R", "mkdir /usr/share/cranos/bus", new], check=True, capture_output=True)
-    service = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n"
     add_files(new, {
-        **programs, "/x11": bridge, "/cranos_notify": helper, "/usr/bin/dbus-daemon": daemon,
-        "/usr/share/cranos/bus.conf": GUEST / "bus.conf",
-        "/usr/share/cranos/bus/org.freedesktop.Notifications.service": file("service", service),
+        **programs, "/x11": bridge, "/usr/bin/dbus-daemon": daemon,
         **{f"/{name}": GUEST / name for name in ("launch.sh", "session.sh")},
     })
+    if own_service:
+        for folder in ("/cranos", "/cranos/bus"):
+            subprocess.run(["debugfs", "-w", "-R", f"mkdir {folder}", new], check=True, capture_output=True)
+        add_files(new, {
+            "/cranos_notify": helper, "/cranos/bus.conf": GUEST / "bus.conf",
+            "/cranos/bus/org.freedesktop.Notifications.service": file("service", MESSAGE_SERVICE),
+        })
     # This image keeps the start scripts and the X11 bridge of the bundle.
     add_files(old, programs)
     return new, old
@@ -289,7 +293,7 @@ def main():
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-notices-") as directory:
         tmp = Path(directory)
-        new, old = images(tmp, args.bundle)
+        new, old = images(tmp, args.bundle, own_service=args.old_desktop)
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text(CATALOG)
         build_image(str(args.efi), str(esp), None,

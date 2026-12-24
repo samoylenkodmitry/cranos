@@ -51,6 +51,10 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
     return cand
 
 
+# The bus starts this program for the first message.
+MESSAGE_SERVICE = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n"
+
+
 def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     wl_dir = build / "wl"
     wl_dir.mkdir(exist_ok=True)
@@ -77,11 +81,10 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     return wl_bin
 
 
-def build_notify(build):
+def build_notify(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     exe = build / "cranos_notify"
-    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_notify.c", *flags, "-o", exe],
-                   check=True)
+    libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
+    subprocess.run(["cc", *flags, HERE / "cranos_notify.c", *libraries, "-o", exe], check=True)
     return exe
 
 
@@ -357,9 +360,8 @@ class Image:
             helper = build_notify(build)
         self.binary(daemon)
         self.binary(helper, "cranos_notify")
-        self.put(HERE / "bus.conf", "usr/share/cranos/bus.conf")
-        self.write("usr/share/cranos/bus/org.freedesktop.Notifications.service",
-                   "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n")
+        self.put(HERE / "bus.conf", "cranos/bus.conf")
+        self.write("cranos/bus/org.freedesktop.Notifications.service", MESSAGE_SERVICE)
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects

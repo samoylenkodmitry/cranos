@@ -35,6 +35,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod disk_space;
 mod dock_ui;
 mod elf_loader;
 mod elf_store;
@@ -2311,6 +2312,7 @@ fn kernel_main(
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
+    local_time::follow_hardware_clock();
     trace.mark("smp_init");
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
@@ -4222,15 +4224,7 @@ fn kernel_main(
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
                 let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
-                let rtc = power::rtc_utc();
-                let created = openai::rtc_to_unix_secs(
-                    rtc.year,
-                    rtc.month,
-                    rtc.day,
-                    rtc.hour,
-                    rtc.minute,
-                    rtc.second,
-                );
+                let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
                 let stream_ok = if req.stream {
@@ -5990,10 +5984,9 @@ fn kernel_main(
                         open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
-                    let result = tools::start_guest(entry, temporary);
-                    if result.starts_with("error:") {
+                    if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
                         let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(result, cpu::now_nanos());
+                        s.desktop.show_toast(text, cpu::now_nanos());
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
@@ -6016,10 +6009,10 @@ fn kernel_main(
                         let temporary = catalog
                             .get(idx)
                             .is_some_and(system_config::default_temporary);
-                        let result = tools::start_guest(Some(idx), temporary);
-                        if result.starts_with("error:") {
+                        let answer = tools::start_guest(Some(idx), temporary);
+                        if let Some(text) = tools::start_error(Some(idx), &answer) {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(result, cpu::now_nanos());
+                            s.desktop.show_toast(text, cpu::now_nanos());
                             s.notify();
                         } else {
                             open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
@@ -6894,6 +6887,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
+        force_render |= disk_space::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

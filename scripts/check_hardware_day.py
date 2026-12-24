@@ -5,11 +5,12 @@ prepare        The machine runs Linux. The script looks for foreign work, copies
                folder and writes stage.sh and restore.sh there. A person runs stage.sh with sudo. It saves
                each old file before it replaces it.
 check          A person started CranOS. The script installs its test programs, uses them and measures.
-after-restart  A person restarted CranOS. The script starts the programs again.
+after-restart  A person restarted CranOS, or turned the computer off and on. The script starts the programs
+               again and names the source of each container.
 restore        The machine runs Linux again. The script adds the created containers to restore.sh. A person
                runs it. It puts the old files back and moves the test containers into the backup folder.
 
-The script creates only containers that did not exist. It opens a program of the owner only when
+The script creates only containers that did not exist. It opens a program of the owner only when an
 --installed names it, and types nothing into it. All pictures, numbers and names go into --folder.
 Keep this folder out of the repository. The token comes from the variable CRANOS_TOKEN.
 """
@@ -26,7 +27,7 @@ import time
 
 from cranos_ctl import CranosClient
 from day_steps import NO_ANSWER, NotRun, Picture, wait_for
-from test_work_day_boot import Person
+from test_work_day_boot import Person, container_source
 
 HERE = Path(__file__).resolve().parent
 FRESH = 12 * 3600
@@ -39,6 +40,10 @@ PIECES = [("4K", 65536), ("32K", 8192), ("1M", 256)]
 SAVES = ("cd; export LC_ALL=C; rm -f speed.txt; " + " ".join(
     f"dd if=/dev/zero of=large bs={size} count={count} 2>>speed.txt;" for size, count in PIECES)
     + " rm large; echo end >>speed.txt")
+# The title of the window repeats the text, so the script can read it after a new start.
+FIELD = ("data:text/html,<title>empty</title><textarea autofocus style=width:90%25;height:90%25 "
+         "oninput=\"document.title=this.value\">")
+WORDS = "text that nobody saved"
 BY_HAND = [
     "Sound in the speakers, in the headset and in both. Change the output during a sound.",
     "A gap or a click in the sound of two programs while a file is saved.",
@@ -388,6 +393,32 @@ class Machine(Person):
         self.key("Enter")
         time.sleep(3)
 
+    def log_after(self, mark):
+        """Return the log after `mark`, the end of an earlier log. The kernel forgets its first lines."""
+        return self.steps.log_text().rpartition(mark)[2]
+
+    def close_container(self, surface):
+        """Close the container from the menu bar. Return the log of the close."""
+        mark = self.steps.log_text()[-300:]
+        self.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
+        self.d.press(tag="bar:app")
+        self.d.press(tag="menu:close-container")
+        try:
+            wait_for("end of the program", lambda: surface not in self.sessions(), 30)
+            self.mine.discard(surface)
+            time.sleep(5)  # The line about the memory comes after the end of the window.
+        except AssertionError:
+            self.steps.note("the program is still open 30 s after Close Container")
+        text = self.log_after(mark)
+        for line in text.splitlines():
+            if "[snap-abort]" in line:
+                self.steps.note(line)
+        return text
+
+    def kept(self, entry):
+        name = f"app:{entry['image']}/{entry['program']}"
+        return any(s["name"].partition("~")[0] == name for s in self.d.get("/vm/snapshots")["snapshots"])
+
     def entry(self, image, program):
         return next(e for e in self.catalog() if (e["image"], e["program"]) == (image, program))
 
@@ -512,6 +543,67 @@ def programs(m, args):
     use_programs(m, args)
 
 
+def first_starts(m, args):
+    """Start each program once after a start of the computer. A click must never wait for the start of Linux."""
+    steps, sources, keeps = m.steps, {}, {}
+    made = [m.entry(item["image"], program) for item in m.state["created"] for program in item["programs"]]
+    named = [next((e for e in m.catalog() if e["label"] == label), label) for label in args.installed]
+    for entry in made + named:
+        label = entry if isinstance(entry, str) else entry["label"]
+        with steps(f"first start of {label} after the start of the computer"):
+            assert entry != label, f"there is no {label}"
+            mark = steps.log_text()[-300:]
+            surface, _ = m.open(entry)
+            source = container_source(m.log_after(mark), entry["image"])
+            sources[label] = f"{source}, {steps.numbers[f'start of {label}']} s"
+            m.close_container(surface)
+            keeps[label] = m.kept(entry)
+            steps.note(f"{label}: {sources[label]}, kept after the close: {keeps[label]}")
+            assert source, "the log does not name the source of the container"
+            assert source != "cold", "Linux started for this click"
+    steps.numbers["source of each first start"], steps.numbers["kept after the close"] = sources, keeps
+
+
+def text_stays(m, args):
+    """Type into a program and close its container. The program must be kept, or it must ask."""
+    steps = m.steps
+    for name in (args.aur, args.gtk4):
+        with steps(f"text that nobody saved in {name} stays after Close Container"):
+            made = next((item for item in m.state["created"] if item["image"] == f"pkg_{name}"), None)
+            if not made:
+                if any(e["image"] == f"pkg_{name}" for e in m.catalog()):
+                    raise NotRun(f"the owner has the container pkg_{name}. Name another package with --gtk4")
+                entry = m.install(name)
+                made = {"image": entry["image"], "homes": [entry["home_dir"]], "label": entry["label"],
+                        "programs": [entry["program"]]}
+                # The last one in the list is the container with two programs.
+                m.state.save(created=[made, *m.state["created"]])
+            entry = m.entry(made["image"], made["programs"][0])
+            surface, host = m.open(entry)
+            assert host, "the program has no window of its own"
+            browser = name == args.aur
+            if browser:
+                m.address(host, FIELD)
+                view = m.view(host)
+                m.d.click((round(view["x"] + view["w"] / 2), round(view["y"] + view["h"] * 0.6)))
+            m.text(WORDS)
+            time.sleep(2)
+            steps.picture("before the close")
+            m.close_container(surface)
+            if surface in m.sessions():
+                steps.picture("the program asks")
+                assert not browser or any(WORDS in w["title"] for w in m.windows().values()), "the text is gone"
+                steps.note("the program is still open. The picture must show its question")
+                m.finish(surface)
+                continue
+            assert m.kept(entry), "the program ended without a question, and CranOS did not keep it"
+            surface, _ = m.open(entry)
+            steps.picture("after the new start")
+            titles = [w["title"] for w in m.windows().values()]
+            assert not browser or any(WORDS in title for title in titles), f"the text is gone: {titles}"
+            m.finish(surface)
+
+
 def use_programs(m, args):
     """Start the test programs. The phase after the restart runs the same steps."""
     steps, d = m.steps, m.d
@@ -553,13 +645,7 @@ def use_programs(m, args):
         if not first:
             raise NotRun("needs both installs")
         saves(m)
-    with steps("start a program that was installed before"):
-        if not args.installed:
-            raise NotRun("name a program of the owner with --installed")
-        entry = next((e for e in m.catalog() if e["label"] == args.installed), None)
-        assert entry, f"there is no {args.installed}"
-        surface, _ = m.open(entry)
-        m.finish(surface)
+    text_stays(m, args)
 
 
 def buttons(m, host):
@@ -713,6 +799,7 @@ def on_machine(args, state, phase):
         sys.exit(f"CranOS does not answer: {error}")
     try:
         start_of_day(m)
+        first_starts(m, args)
         if phase == "check":
             programs(m, args)
             later(m, args)
@@ -721,7 +808,8 @@ def on_machine(args, state, phase):
     finally:
         clear(m)
     if phase == "check":
-        print("\nNow a person restarts CranOS from its menu. Then: check_hardware_day.py after-restart")
+        print("\nNow a person turns the computer off from the menu of CranOS and on again. When the desktop is "
+              "quiet: check_hardware_day.py after-restart")
     return m.steps.failed()
 
 
@@ -748,7 +836,9 @@ def main():
     desk.add_argument("--port", type=int, default=8080)
     desk.add_argument("--aur", default="google-chrome", help="browser from the AUR")
     desk.add_argument("--package", default="keepassxc", help="package from Arch")
-    desk.add_argument("--installed", help="label of a program that the owner has. The script only starts and ends it")
+    desk.add_argument("--installed", action="append", default=[], metavar="LABEL",
+                      help="a program that the owner has. The script only starts and closes it. Repeat it for each one")
+    desk.add_argument("--gtk4", default="gnome-text-editor", help="package of an editor with GTK 4")
     desk.add_argument("--sound", type=int, default=75, help="seconds of sound")
     desk.add_argument("--volume-percent", dest="volume", type=int, default=15)
     desk.add_argument("--timeout", type=int, default=1500, help="seconds for one install")

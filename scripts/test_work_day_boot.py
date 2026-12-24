@@ -839,6 +839,14 @@ def quiet(p, seconds=100, limit=1500):
     p.steps.note(f"quiet after {changed - began:.0f} s")
 
 
+def container_source(log, image):
+    """Read in the log of one start where its container came from. The value is None without a mark."""
+    forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", log)
+    kinds = {"base": "stored container", "app": "kept program"}
+    return next((kinds[kind] for kind, name in forks if name == image),
+                "cold" if "[guest-boot-ms] role=app" in log else None)
+
+
 def before_power_off(p):
     """Open and close one of the installed programs. Nobody opens the others."""
     steps, d = p.steps, p.d
@@ -870,9 +878,7 @@ def after_power_on(p):
             at = len(p.log.read_text(errors="replace"))
             p.start(entry)
             text = p.log.read_text(errors="replace")[at:]
-            forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", text)
-            source = next(({"base": "stored container", "app": "kept program"}[kind] for kind, image in forks
-                           if image == entry["image"]), "cold" if "[guest-boot-ms] role=app" in text else None)
+            source = container_source(text, entry["image"])
             seconds = steps.numbers[f"start of {entry['label']}"]
             steps.note(f"{entry['label']}: {source}, {seconds} s to the first window")
             p.end_all()

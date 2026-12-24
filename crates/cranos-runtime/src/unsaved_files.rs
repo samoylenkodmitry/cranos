@@ -161,7 +161,7 @@ impl UnsavedFiles {
     }
 
     /// Takes the changes that can be gone. `crash` gives the time of the last crash for a volume. Each
-    /// program is in the answer once.
+    /// program is in the answer once, also when it ran two times.
     pub fn take_lost(&mut self, crash: impl Fn(&str) -> Option<Time>) -> Vec<Loss> {
         let mut losses: Vec<Loss> = Vec::new();
         let mut last: Vec<Time> = Vec::new();
@@ -172,7 +172,8 @@ impl UnsavedFiles {
             let changed = file.content.max(file.name);
             let (guest, program) = (file.guest, file.program.clone());
             let loss = Loss { guest, program, vol: file.vol.clone(), path: file.path.clone(), more_files: false };
-            match losses.iter().position(|l| l.guest == guest) {
+            let same = |l: &Loss| l.guest == guest || (l.program.is_some() && l.program == loss.program);
+            match losses.iter().position(same) {
                 Some(at) if changed > last[at] => (losses[at], last[at]) = (Loss { more_files: true, ..loss }, changed),
                 Some(at) => losses[at].more_files = true,
                 None => {

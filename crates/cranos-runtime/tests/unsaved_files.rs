@@ -78,6 +78,16 @@ fn each_program_gives_one_message_with_its_last_file() {
 }
 
 #[test]
+fn a_program_that_ran_two_times_is_in_the_answer_once() {
+    let mut files = UnsavedFiles::new();
+    for (guest, path) in [(EDITOR, "/docs/old"), (BROWSER, "/docs/new")] {
+        files.changed(guest, "vol0", path, 30 + guest.instance as Time);
+        files.name(guest, "Editor");
+    }
+    assert_eq!(names(&lost(&mut files, 40)), [(BROWSER, "/docs/new", true)]);
+}
+
+#[test]
 fn a_program_with_many_files_keeps_the_list_short() {
     let mut files = UnsavedFiles::new();
     files.changed(EDITOR, "vol0", "/page", 1);

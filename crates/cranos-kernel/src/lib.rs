@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod chunk_reader;
 mod clipboard;
 mod launcher;
 mod live_window;
@@ -114,6 +115,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod smp_selftest;
+mod spare_work;
 mod sticks;
 mod storage_bridge;
 mod vm_snapshot_host;
@@ -5984,6 +5986,9 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                        continue;
+                    }
                     if !temporary
                         && let Some(idx) = entry
                         && let Some(binding) = live_window::running_binding_for_app(idx)
@@ -6008,6 +6013,8 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         s.actions.push(UiAction::FocusV2Window(window));
                         s.notify();
+                    } else if live_window::open_after_quit(idx, false) {
+                        continue;
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
@@ -7276,6 +7283,7 @@ fn kernel_main(
             && !svm_uefi::is_running()
             && !saving
             && !xhci::keeps_awake()
+            && !spare_work::is_busy()
             && !nvme::background::ready_before_idle()
         {
             if !offbsp_llm_inflight {

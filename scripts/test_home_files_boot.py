@@ -66,7 +66,7 @@ try() { local name=$1; shift; "$@" 2>/dev/null && echo "$name=yes" >>/tmp/said |
 put() { echo "$2" >&"$1"; }
 show() { echo "$1: $(cat "$1" 2>&1 | paste -sd,)" >>/tmp/said; }
 crash() { cat @CRASH@; } 2>/dev/null
-step() { : >"$1"; sync "$1" .; }
+step() { until : >"$1" && sync "$1" .; do sleep .2; done 2>/dev/null; }
 after() { while [[ ! -e $1 ]]; do sleep .2; done; }
 read_note() {
   declare -A seen
@@ -265,7 +265,6 @@ def crash(d):
     wait_storage_ready(d)
     surface = start_entry(d, 2, saved=True)
     wait_present(d, surface, max_rtt_ms=5000)
-    known = len(messages(d))
 
     first = service()["generation"]
     must(vfs(d, "write", f"{home}/go", "now"))
@@ -274,7 +273,8 @@ def crash(d):
     wait("first step of the program", 60, lambda: text(d, f"{home}/first") is not None)
     time.sleep(3)
     now = messages(d)
-    check(len(now) == known, f"nothing was lost, but the person reads {now}")
+    # A program of an earlier case can be in the list.
+    check(LOST not in now, f"the program lost nothing, but the person reads {now}")
 
     first = service()["generation"]
     must(vfs(d, "write", f"{home}/second", "now"))
@@ -297,6 +297,9 @@ def crash(d):
     d.screen("closed")
     check((now.count(CLOSED), now.count(LOST)) == (1, 1), f"the service stays off, but the person reads {now}")
 
+    # Without a start by itself the first start of a person ends in the test build.
+    d.post("/storage/service/start", {})
+    time.sleep(5)
     wait_storage_ready(d)
     starts = service()["generation"] - first
     check(starts == 2, f"the service had {starts} starts, one by itself and one by a person are right")

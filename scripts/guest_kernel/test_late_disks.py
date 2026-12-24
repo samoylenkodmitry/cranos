@@ -61,11 +61,14 @@ class Machine:
         self.vm.kill()
         self.vm.wait()
 
-    def until(self, mark, seconds=90):
+    def until(self, mark, say=b"", seconds=90):
+        """Waits for a line of the guest. It repeats `say`, because QEMU loses input while it loads a guest."""
         end = time.monotonic() + seconds
         with selectors.DefaultSelector() as selector:
             selector.register(self.vm.stdout, selectors.EVENT_READ)
             while time.monotonic() < end and "LATE-FAIL" not in self.log:
+                self.vm.stdin.write(say)
+                self.vm.stdin.flush()
                 if selector.select(timeout=.25):
                     data = self.vm.stdout.read1(4096)
                     if not data:
@@ -83,10 +86,6 @@ class Machine:
             while line.recv(4096):
                 pass
         self.vm.wait(timeout=60)
-
-    def wake(self):
-        self.vm.stdin.write(b"w\n")
-        self.vm.stdin.flush()
 
 
 def main():
@@ -109,8 +108,7 @@ def main():
                          "-device", "virtio-blk-device,drive=image,bus=virtio-mmio-bus.0",
                          "-drive", f"file={work},id=work,if=none,format=raw",
                          "-device", "virtio-blk-device,drive=work,bus=virtio-mmio-bus.1") as machine:
-                machine.wake()
-                took = int(machine.until(r"LATE-DONE (\d+)")[1])
+                took = int(machine.until(r"LATE-DONE (\d+)", b"w\n")[1])
             copy = subprocess.run(["debugfs", "-R", "cat /copy", work], capture_output=True, text=True, check=True).stdout
             assert copy == name, (copy, name)
             print(f"PASS the {name} copy read its own image and wrote its own disk, {took / 1000:.1f} ms for both disks")

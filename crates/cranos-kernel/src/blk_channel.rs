@@ -174,16 +174,26 @@ impl ApBlkChannel {
             let Some(read) = image.as_mut() else {
                 return Some(Err(()));
             };
-            // The driver also waits for the recovery, so the time counts from its start.
-            let result = read.work.poll();
-            if file.is_recovering() {
-                let now = crate::cpu::now_nanos();
-                let limit = *read.limit.get_or_insert(now + RECOVERY_WAIT);
-                if now < limit && result.as_ref().is_some_and(Result::is_err) {
-                    read.work = file.read_later(read.offset, read.len);
+            let result = loop {
+                let result = read.work.poll();
+                if file.is_recovering() && !matches!(result, Some(Ok(_))) {
+                    // The driver also waits for the recovery, so the time counts from its start.
+                    let now = crate::cpu::now_nanos();
+                    if now >= *read.limit.get_or_insert(now + RECOVERY_WAIT) {
+                        break Some(Err("the disk does not answer"));
+                    }
+                    if result.is_some() {
+                        read.work = file.read_later(read.offset, read.len);
+                    }
                     return None;
                 }
-            }
+                // The recovery ended after this error.
+                if matches!(result, Some(Err(_))) && read.limit.take().is_some() {
+                    read.work = file.read_later(read.offset, read.len);
+                    continue;
+                }
+                break result;
+            };
             let result = result?;
             // The image can end before the last byte of the request.
             let reply = result.ok().filter(|data| data.len() == read.len).ok_or(());

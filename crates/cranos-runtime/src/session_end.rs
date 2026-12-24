@@ -99,6 +99,9 @@ pub struct Program {
     pub alive_ns: u64,
     /// A window is open. The guest can run on after the last one.
     pub open: bool,
+    /// The display program of the guest goes on after [`Step::End`]. The one of an older Linux image does
+    /// not know this order, so the guest would run on without a window.
+    pub ignores_end: bool,
     /// A number that changes with each new picture of its windows. `None`: the desktop has no window
     /// that it can show.
     pub picture: Option<u64>,
@@ -183,6 +186,11 @@ impl Member {
         self.program = program;
     }
 
+    /// The program has closed, and nothing in its guest ends the guest.
+    fn is_left_over(&self) -> bool {
+        self.program.ignores_end && !self.program.open
+    }
+
     /// The desktop can show this program to the person, who decides about it.
     fn can_show(&self) -> bool {
         self.is_undecided() && self.program.open && self.program.picture.is_some()
@@ -203,6 +211,14 @@ impl Member {
         let closed = self.stage == Stage::Asked && self.closed_ns >= CLOSED_NS;
         let (stage, step) = match (self.stage, self.program.way) {
             (Stage::Stopped, _) => return None,
+            (Stage::Ending { .. }, _) if self.is_left_over() => {
+                (Stage::Saving { since: now }, Step::Write(id))
+            }
+            (Stage::Saving { since }, _)
+                if self.is_left_over() && now.saturating_sub(since) >= SILENT_STOP_NS =>
+            {
+                (Stage::Stopped, Step::Stop(id))
+            }
             // The display of such a guest can end before its files are on the disk, so its silence says
             // nothing.
             (Stage::Ending { .. }, _) if consent => (Stage::Saving { since: now }, Step::Write(id)),

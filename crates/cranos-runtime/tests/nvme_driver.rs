@@ -143,6 +143,9 @@ mod read_later {
     pub fn read<'a>(_: usize, _: u64, _: impl FnOnce() -> &'a mut [u8]) -> Option<Result<(), &'static str>> {
         None
     }
+    pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
+        reader()
+    }
 }
 mod storage_bridge {
     pub async fn ensure_service_ready() -> Result<(), String> {

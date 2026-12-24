@@ -6,13 +6,14 @@
 //! 3. The new entry goes into the index. Flush.
 //!
 //! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
-//! A cancelled job can leave one command in the drive. The driver ends it before the next command, so an
+//! A cancelled job can leave commands in the drive. The driver starts no new write before their end, so an
 //! old write never lands on a newer copy.
 
 use super::{
-    NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
+    NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
     ensure_store_open, run, write_index,
 };
+use crate::chunk_writer::ChunkWriter;
 use crate::cpu::now_nanos;
 use crate::nvme;
 use crate::sync::SpinMutex;
@@ -29,10 +30,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
 use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_disk_header};
-use sha2::{Digest, Sha256};
 
-/// One step hashes this many bytes and gives them to the disk. This takes less than a millisecond.
-const PIECE: usize = 512 * 1024;
 /// A flush of some GiB can take longer than the limit of a flush. A flush after so many blocks of 2 MiB
 /// stays short.
 const FLUSH_CHUNKS: usize = 128;
@@ -176,6 +174,10 @@ pub fn abandon() {
     super::create::abandon();
 }
 
+fn failed(error: &'static str) -> String {
+    format!("write CRANDSK2: {error}")
+}
+
 fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {
     encode_disk_header(manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))
 }
@@ -210,21 +212,32 @@ async fn write(copy: Copy) -> Result<(), String> {
         place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
     removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
 
-    let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
-    for (i, ((chunk, &(_, frame)), &offset)) in chunks.enumerate() {
-        // The snapshot keeps the frame until the end of this job, and nobody writes into it.
-        let data = unsafe { core::slice::from_raw_parts(frame as *const u8, chunk.byte_len as usize) };
-        let mut hash = Sha256::new();
-        for (i, piece) in data.chunks(PIECE).enumerate() {
-            hash.update(piece);
-            out.write(place + offset + (i * PIECE) as u64, piece).await?;
+    let frames = snap.chunk_frames.iter().map(|&(_, frame)| frame).collect();
+    let places = manifest.chunks.iter().zip(&offsets).map(|(chunk, offset)| {
+        let places = out.store(|store| store.translate_slices(place + offset, chunk.byte_len as usize))?;
+        places.ok_or_else(|| "snapshot store write out of extent bounds".to_string())
+    });
+    let places = places.collect::<Result<_, String>>()?;
+    let mut chunks = ChunkWriter::new(out.disk, snap, frames, places).map_err(failed)?;
+    let mut end = 0;
+    while chunks.left() > 0 {
+        end += FLUSH_CHUNKS;
+        while !chunks.step(end, now_nanos() + STEP_NS).map_err(failed)? {
+            out.next_turn(&chunks).await?;
         }
-        chunk.sha256 = hash.finalize().into();
-        DONE_MIB.fetch_add(data.len() as u64 >> 20, Ordering::Relaxed);
-        if (i + 1).is_multiple_of(FLUSH_CHUNKS) {
-            out.flush().await?;
-        }
+        chunks.flush().await.map_err(failed)?;
     }
+    let hashes = loop {
+        if let Some(hashes) = chunks.hashes() {
+            break hashes;
+        }
+        chunks.step(end, now_nanos() + STEP_NS).map_err(failed)?;
+        out.next_turn(&chunks).await?;
+    };
+    for (chunk, hash) in manifest.chunks.iter_mut().zip(hashes) {
+        chunk.sha256 = hash;
+    }
+    let most = chunks.most();
     out.write(place, &header(&manifest)?.0).await?;
     out.flush().await?;
 
@@ -246,7 +259,7 @@ async fn write(copy: Copy) -> Result<(), String> {
     }
     named?;
     crate::kprintln!(
-        "[vm-snapshot-store] persisted '{key}' ({} MiB, {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us",
+        "[vm-snapshot-store] persisted '{key}' ({} MiB, {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us, {most} requests at one time",
         byte_len >> 20,
         manifest.chunks.len(),
         manifest.vcpus.len(),
@@ -321,6 +334,13 @@ impl Output {
         self.disk = disk;
         // The drive takes one command at a time. In this pass the running programs can use it.
         checkpoint().await;
-        result.map(drop).map_err(|error| format!("write CRANDSK2: {error}"))
+        result.map(drop).map_err(failed)
+    }
+
+    /// Lets the desktop go on. Fails when the store opened again.
+    async fn next_turn<T: Send + Sync>(&self, chunks: &ChunkWriter<T>) -> Result<(), String> {
+        DONE_MIB.store(chunks.written() as u64 >> 20, Ordering::Relaxed);
+        checkpoint().await;
+        self.store(|_| ())
     }
 }

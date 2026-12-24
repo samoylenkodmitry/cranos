@@ -13,12 +13,12 @@ use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::ChunkCheck;
 
 use crate::mem;
-use crate::nvme::{Answer, OpenDisk, Stream, Ticket};
+use crate::nvme::{OpenDisk, Piece, Stream, Ticket};
 use crate::spare_work::{self, Work};
 
 pub const CHUNK: usize = PAGE_2M as usize;
 /// A processor checks so many bytes in one piece of work.
-const CHECKED: usize = 256 * 1024;
+pub const CHECKED: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -62,7 +62,7 @@ impl Memory {
     }
 
     /// Copies an answer into its chunk. The last one of a chunk starts the check.
-    fn copy(self: Arc<Self>, chunk: usize, at: usize, answer: Answer) -> Option<Work> {
+    fn copy(self: Arc<Self>, chunk: usize, at: usize, answer: Piece) -> Option<Work> {
         if self.is_useless() {
             return None;
         }

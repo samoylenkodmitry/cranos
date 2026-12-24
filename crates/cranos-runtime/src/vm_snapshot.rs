@@ -76,8 +76,12 @@ impl ChunkCheck {
         self.0.update(bytes);
     }
 
+    pub fn end(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+
     pub fn ends_with(self, hash: &[u8; 32]) -> bool {
-        self.0.finalize().as_slice() == hash
+        self.end() == *hash
     }
 }
 

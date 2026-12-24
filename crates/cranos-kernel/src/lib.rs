@@ -19,6 +19,7 @@ mod startup;
 mod build_job;
 mod build_service;
 mod chunk_reader;
+mod chunk_writer;
 mod clipboard;
 mod launcher;
 mod live_window;

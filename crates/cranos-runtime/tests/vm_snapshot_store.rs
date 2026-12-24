@@ -20,6 +20,8 @@ pub(crate) use kprintln;
 
 #[path = "../../cranos-kernel/src/chunk_reader.rs"]
 mod chunk_reader;
+#[path = "../../cranos-kernel/src/chunk_writer.rs"]
+mod chunk_writer;
 #[path = "../../cranos-kernel/src/spare_work.rs"]
 mod spare_work;
 #[path = "../../cranos-kernel/src/sync.rs"]
@@ -45,6 +47,8 @@ struct Disk {
     /// The one command that the drive has now. It ends before the next command, also when nobody waits
     /// for its answer.
     in_flight: Option<Command>,
+    /// The writes of the second queue without an answer.
+    sent: Vec<Sent>,
     /// This write and all later ones fail.
     failing_write: usize,
     flushes_fail: bool,
@@ -100,6 +104,15 @@ struct Disk {
     notices: Vec<String>,
 }
 
+struct Sent {
+    number: usize,
+    at: u64,
+    data: Vec<u8>,
+    ready: u64,
+    /// Nobody waits for the answer.
+    lost: bool,
+}
+
 /// The parts of a write. A flush has none.
 type Command = Option<Vec<(u64, Vec<u8>)>>;
 
@@ -108,6 +121,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     unflushed: Vec::new(),
     flushed: Vec::new(),
     in_flight: None,
+    sent: Vec::new(),
     failing_write: usize::MAX,
     flushes_fail: false,
     resets: 0,
@@ -516,12 +530,22 @@ mod nvme {
         disk: OpenDisk,
         range: (u64, usize),
         ready: u64,
+        /// The number of a write. `Err`: the drive refuses it.
+        write: Option<Result<usize>>,
     }
-    pub struct Answer(Vec<u8>);
+    pub struct Piece(Vec<u8>);
+    pub struct Blank;
 
-    impl Answer {
+    impl Piece {
         pub fn bytes(&self) -> &[u8] {
             &self.0
+        }
+    }
+
+    impl Blank {
+        pub fn fill(self, from: &[u8]) -> Piece {
+            assert!(from.len() <= super::MIB / 2);
+            Piece(from.to_vec())
         }
     }
 
@@ -536,34 +560,83 @@ mod nvme {
             disk().most
         }
         pub fn read(&mut self, at: u64, len: usize, urgent: bool) -> Result<Option<Ticket>> {
+            self.start(at, len, urgent, None)
+        }
+        pub fn write(&mut self, at: u64, piece: &Piece, urgent: bool) -> Result<Option<Ticket>> {
+            self.start(at, piece.0.len(), urgent, Some(piece))
+        }
+        pub fn blank(&mut self) -> Result<Option<Blank>> {
+            self.0.check().map(|()| Some(Blank))
+        }
+        pub async fn flush(&mut self) -> Result<()> {
+            let mut job = Job::flush(self.0).without_wait();
+            loop {
+                if let Some((_, answer)) = job.poll() {
+                    return answer.map(drop);
+                }
+                cranos_runtime::checkpoint().await;
+            }
+        }
+        fn start(&self, at: u64, len: usize, urgent: bool, piece: Option<&Piece>) -> Result<Option<Ticket>> {
             self.0.check()?;
             let mut disk = disk();
-            if disk.on_their_way == if urgent { 16 } else { 4 } {
+            // The driver starts no write before the end of a lost one.
+            if disk.on_their_way == if urgent { 16 } else { 4 }
+                || piece.is_some() && disk.sent.iter().any(|sent| sent.lost)
+            {
                 return Ok(None);
             }
             disk.on_their_way += 1;
             disk.most = disk.most.max(disk.on_their_way);
             disk.drive_free = disk.drive_free.max(disk.now) + disk.read_ns * len as u64 / (2 * super::MIB as u64);
-            Ok(Some(Ticket { disk: self.0, range: (at, len), ready: disk.drive_free }))
+            let ready = disk.drive_free;
+            let write = piece.map(|piece| {
+                disk.writes += 1;
+                if disk.writes > disk.failing_write {
+                    return Err("the NVMe command failed");
+                }
+                let number = disk.writes;
+                disk.sent.push(super::Sent { number, at, data: piece.0.clone(), ready, lost: false });
+                Ok(number)
+            });
+            Ok(Some(Ticket { disk: self.0, range: (at, len), ready, write }))
         }
     }
 
     impl Ticket {
-        pub fn poll(&mut self) -> Option<Result<Answer>> {
+        pub fn poll(&mut self) -> Option<Result<Piece>> {
             if disk().silent || disk().now < self.ready {
                 return None;
             }
-            Some(self.disk.read(&[self.range]).map(Answer))
+            let Some(write) = self.write else { return Some(self.disk.read(&[self.range]).map(Piece)) };
+            Some(self.disk.check().and(write).map(|number| {
+                disk().end_writes(|sent| sent.number == number);
+                Piece(Vec::new())
+            }))
         }
     }
 
     impl Drop for Ticket {
         fn drop(&mut self) {
-            disk().on_their_way -= 1;
+            let mut disk = disk();
+            disk.on_their_way -= 1;
+            if let Some(Ok(number)) = self.write {
+                disk.sent.iter_mut().filter(|sent| sent.number == number).for_each(|sent| sent.lost = true);
+            }
         }
     }
 
     impl super::Disk {
+        /// The drive has written this data into its cache.
+        pub fn end_writes(&mut self, ends: impl Fn(&super::Sent) -> bool) {
+            let (ended, sent) = core::mem::take(&mut self.sent).into_iter().partition(ends);
+            self.sent = sent;
+            for super::Sent { at, data, .. } in ended {
+                self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
+                self.unflushed.push((at, data));
+            }
+        }
+
         pub fn end_command(&mut self) {
             match self.in_flight.take() {
                 None => {}
@@ -584,7 +657,12 @@ mod nvme {
     pub mod background {
         /// The driver takes the answer of the drive.
         pub fn poll() -> bool {
-            crate::disk().end_command();
+            let mut disk = crate::disk();
+            disk.end_command();
+            if !disk.silent {
+                let now = disk.now;
+                disk.end_writes(|sent| sent.lost && sent.ready <= now);
+            }
             true
         }
     }
@@ -812,7 +890,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
     disk.flushed = disk.data.clone();
-    (disk.unflushed, disk.in_flight) = (Vec::new(), None);
+    (disk.unflushed, disk.in_flight, disk.sent) = (Vec::new(), None, Vec::new());
     (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
@@ -925,6 +1003,7 @@ fn power_cut(kept: impl Fn(usize, usize) -> bool) {
     // A write can still reach the disk. A flush without an answer means nothing.
     disk.in_flight.take_if(|command| command.is_none());
     disk.end_command();
+    disk.end_writes(|_| true);
     disk.data = disk.flushed.clone();
     let writes = std::mem::take(&mut disk.unflushed);
     for (i, (at, data)) in writes.iter().enumerate() {
@@ -1022,8 +1101,9 @@ fn a_disk_fault_at_any_step_leaves_no_half_copy() {
                     "write" => disk.failing_write = disk.writes,
                     "flush" => disk.flushes_fail = true,
                     "reset" => {
-                        // The drive forgets its command.
+                        // The drive forgets its commands.
                         disk.in_flight = None;
+                        disk.sent.clear();
                         disk.resets += 1;
                     }
                     _ => {}
@@ -1478,6 +1558,55 @@ fn a_start_reads_its_memory_with_many_requests_at_a_time() {
     let took = disk().now - began;
     assert!(took < 14_000_000, "{took} ns");
     assert_eq!((disk().most, disk().read_bytes), (16, 40 * MIB));
+}
+
+#[test]
+fn a_save_writes_its_memory_with_some_requests_at_a_time() {
+    let _lock = boot();
+    disk().read_ns = 500_000;
+    let began = disk().now;
+    save_large("one", 1, 20).unwrap();
+    // The drive needs 10 ms for the chunks. The desktop makes a pass each millisecond. One request in each
+    // pass would need 80 ms.
+    let took = disk().now - began;
+    assert!(took < 40_000_000, "{took} ns");
+    assert_eq!(disk().most, 4);
+    assert_eq!(load("one"), Some(1));
+}
+
+#[test]
+fn a_free_core_copies_and_hashes_the_memory_of_a_save() {
+    let _lock = boot();
+    smp::FREE_CORE.store(true, Ordering::Relaxed);
+    start_large("one", 1, 3);
+    (0..50).for_each(|_| drop(pass()));
+    assert!(disk().sent.is_empty() && disk().on_their_way == 0, "the desktop core copied the memory");
+    let mut turns = 0;
+    while pass() {
+        spare_work::run(|| true);
+        turns += 1;
+        assert!(turns < 100, "the save does not end");
+    }
+    assert!(save::is_saved("one"));
+    smp::FREE_CORE.store(false, Ordering::Relaxed);
+    assert_eq!(load("one"), Some(1));
+}
+
+#[test]
+fn a_late_core_of_an_ended_save_writes_nothing() {
+    let _lock = boot();
+    smp::FREE_CORE.store(true, Ordering::Relaxed);
+    start_large("one", 9, 3);
+    while !spare_work::is_busy() {
+        pass();
+    }
+    let writes = disk().writes;
+    save::cancel("one");
+    core_works();
+    assert_eq!(disk().writes, writes);
+    smp::FREE_CORE.store(false, Ordering::Relaxed);
+    save("one", 3).unwrap();
+    assert_eq!(load("one"), Some(3));
 }
 
 #[test]

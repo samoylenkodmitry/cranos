@@ -1,6 +1,6 @@
 # Windows applications under CranOS
 
-The [container model](architecture.md#the-container-model) holds for Windows programs too. Today Windows 11 and a Windows program that Wine starts from its own file still start cold. The model lists these gaps.
+The [container model](architecture.md#the-container-model) holds for Windows programs too. CranOS prepares Windows 11 again after each power-on. A Windows program that Wine starts from its own file still starts cold. The model lists these gaps.
 
 The [Linux launcher](linux-window.md) starts an AMD SVM guest, the container of the program. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md) keeps the upper layer on the application's private volume. Each boot creates a clean overlay work directory. The base Wine example uses Mesa software rendering. A [Venus guest](venus-guest.md) can use the host GPU through the CranOS GPU service.
 
@@ -17,19 +17,34 @@ The builder creates an empty prefix in a private mount namespace with no network
 
 ## The stored Windows
 
-Windows takes minutes to start and to sign in. The target is one Windows that CranOS prepares in the background and stores in this state. Each container is a clone of it. A click on a program never makes the copy. CranOS tells when it still prepares Windows. [Point 102](https://github.com/samoylenkodmitry/cranos/issues/415) lists the steps. The first step is done: [the store](../crates/cranos-kernel/src/svm_uefi/stored.rs) holds one halted UEFI guest in the RAM, and a call of the HTTP interface makes the copy. The background work and the message do not exist yet. A guest with the agent of CranOS cannot be stored yet, so a Windows program still starts Windows today.
+Windows takes minutes to start and to sign in. So CranOS prepares one Windows in the background and stores it in this state. Each container is a clone of it. A click on a program makes a clone and never starts Windows. The program waits while CranOS still prepares Windows, and the desktop says so. The copy lies in the RAM, so CranOS prepares it again after each power-on. [Point 102](https://github.com/samoylenkodmitry/cranos/issues/415) lists the open steps.
 
-- **Content.** The copy has the memory, the processor, the clocks, the state of each emulated device, the picture and the changed blocks of the disk. CranOS makes it at a halt, when no request of a device is open. The stored guest ends there. Its memory and its disk layer become the copy, so the store needs no second place in the RAM.
-- **Clone.** A container reads the memory and the blocks of the copy. It gets a private piece before its first write to it. A piece of memory has 2 MiB. Writes of CranOS into the memory of the guest follow the same rule. The clocks of the guest go on where they stopped. The clock on the wall shows the current time, and the guest has to read it again.
+- **Preparation.** [CranOS](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) begins 20 seconds after its own start, when the catalog has a Windows program that uses the shared Windows. It stores Windows after the sign-in, when Windows does no more work for five seconds. A Windows that always works is stored three minutes after the sign-in. A Windows that needs a password for the sign-in cannot be prepared today. A preparation needs free memory for the whole Windows and for one container. Without it CranOS waits and tries again.
+- **Settings.** The installed Windows stays as it is. CranOS writes [some settings](../crates/cranos-runtime/src/windows_container.rs) into the changed blocks above its disk, before Windows starts. Windows opens the agent of CranOS after the sign-in and not its desktop, so no task bar appears and no program starts with it. The agent lies on a small disk of its own, and Windows cannot write to it. A service corrects the clock. Windows installs no updates on its own in a container. CranOS changes only bytes inside the files `SOFTWARE` and `SYSTEM`. These files keep their place and their size.
+- **A Windows that is not shut down.** CranOS refuses a disk of a sleeping Windows, a volume that Windows did not close and a settings file with open changes. The message says what to do.
+- **Content of the copy.** The copy has the memory, the processor, the clocks, the state of each emulated device, the picture and the changed blocks of the disk. CranOS makes it between two instructions, when no request of a device is open. The stored guest ends there. Its memory and its disk layer become the copy, so the store needs no second place in the RAM.
+- **Clone.** A container reads the memory and the blocks of the copy. It gets a private piece before its first write to it. A piece of memory has 2 MiB. Writes of CranOS into the memory of the guest follow the same rule.
+- **Clock.** The clocks for the measurement of time go on where they stopped. The clock on the wall would show the time of the copy. [The service](../tools/cranos-win-agent/src/clock.rs) of the agent reads the time of CranOS once in a second from a CPUID page and corrects a difference of half a second. The agent waits for this correction before it opens a program.
 - **Restart inside a clone.** The firmware starts and the disk layer of the container stays.
-- **Validity.** The memory of a system holds parts of its file system, so a copy fits only an unchanged disk. CranOS compares the disk image, the firmware and the size of the memory before each start. A disk image must have the same volume, file number, size, change time and modification time. After a change of the disk CranOS drops the copy and starts the firmware. The status of the guest names the reason. The times come from the disk. They can be late while another system has the same volume mounted for writing.
+- **End.** The container ends one minute after the last window of its programs closed. Its changes are gone then.
+- **Dropped blocks.** Windows tells its disk which blocks it needs no more. The container gives their memory back.
+- **Validity.** The memory of a system holds parts of its file system, so a copy fits only an unchanged disk. CranOS compares the disk, the firmware and the size of the memory before each start. A disk image must have the same volume, file number, size, change time and modification time. A whole disk must have the same table of partitions and the same first pages in the log of each NTFS volume. After a change of the disk CranOS drops the copy and prepares Windows again. The status of the guest names the reason. The times of an image come from the disk. They can be late while another system has the same volume mounted for writing.
 - **Privacy.** A signed-in Windows holds logins. The copy stays in the RAM until the store on the disk has encryption.
-- **Network.** Each guest has a network of its own behind CranOS, so clones with the same name and address never meet there. A service on the internet sees the same computer two times.
+- **Network.** Windows has no network while CranOS prepares it, only the connection to its agent. So the copy holds no open connection to another computer. A container has the full network. Each guest has a network of its own behind CranOS, so clones with the same name and address never meet there. A service on the internet sees the same computer two times.
 
-The [boot test](../scripts/test_stored_uefi_boot.py) uses a [small UEFI guest](../scripts/uefi_stored_probe.rs) that counts, waits for a timer and writes a block. It needs KVM with nested AMD SVM.
+The [boot test](../scripts/test_stored_uefi_boot.py) of the store uses a [small UEFI guest](../scripts/uefi_stored_probe.rs) that counts, waits for a timer and writes a block. The [settings test](../scripts/test_windows_settings_boot.py) makes a small disk with settings files of its own. The [network test](../scripts/test_uefi_network_boot.py) counts the packets that leave CranOS. All need KVM with nested AMD SVM.
 
 ```sh
 python3 scripts/test_stored_uefi_boot.py --efi dist/cranos.efi --ovmf /path/to/OVMF.fd
+python3 scripts/test_windows_settings_boot.py --efi dist/cranos.efi --ovmf /path/to/OVMF.fd
+python3 scripts/test_uefi_network_boot.py --efi dist/cranos.efi --ovmf /path/to/OVMF.fd
+```
+
+The [Windows test](../scripts/test_windows_start_boot.py) opens a program of an installed Windows three times, as a person does. It opens the disk image only for reading and prints only numbers. The changes stay in the RAM, and no packet of Windows leaves the computer.
+
+```sh
+python3 scripts/test_windows_start_boot.py --efi dist/cranos.efi --ovmf /path/to/OVMF.fd \
+    --disk /path/to/windows.img --programs
 ```
 
 ## Remote access

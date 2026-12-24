@@ -566,6 +566,12 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
     fi
     kill -0 "$network"
 fi
+# The session bus of the programs. Its daemon starts with the first program that connects.
+if [[ -x /mnt/cranos_notify ]] &&
+    setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/cranos_notify --start-bus "$XDG_RUNTIME_DIR/bus"; then
+    # Nothing in the guest reads the names of buttons aloud.
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" NO_AT_BRIDGE=1 GTK_A11Y=none
+fi
 # The tools of this CranOS that did not start in this image (guest_tools.c).
 if [[ -s /tools/kept ]]; then
     printf '%s\n' "$(< /tools/kept)" >&2

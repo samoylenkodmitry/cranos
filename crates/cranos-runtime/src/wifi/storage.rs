@@ -101,9 +101,8 @@ fn normalize_esp_components(path: &str) -> Vec<&str> {
 }
 
 /// Returns `true` if `path` refers to a private Wi-Fi credential store file (`WIFI.KEY`,
-/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`), or to another secret of a
-/// boot volume: the HTTP token (`EFI/cranos/token`) and the secret for the addresses of opened files
-/// (`document::SECRET_FILE_NAME`), each with its backup.
+/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`), or to one of the
+/// [`BOOT_VOLUME_SECRETS`].
 ///
 /// Used on reads, directory listings, and writes across all public file surfaces.
 pub fn is_restricted_secret_path(path: &str) -> bool {

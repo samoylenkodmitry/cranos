@@ -1354,6 +1354,7 @@ impl BootAutostart {
         // Check again after installation when the catalog was empty at startup.
         if self.prepare_linux {
             svm::linux_base::poll();
+            svm_uefi::windows_base::poll();
         }
         if self.pending.is_empty() {
             return false;
@@ -3857,6 +3858,7 @@ fn kernel_main(
                         .unwrap_or(false);
                     let container =
                         parsed.as_ref().and_then(|v| v.get("container")?.as_bool()).unwrap_or(false);
+                    let role = if container { svm_uefi::Role::Container } else { svm_uefi::Role::Desktop };
                     let network = parsed
                         .as_ref()
                         .and_then(|v| v.get("network")?.as_str())
@@ -3878,7 +3880,7 @@ fn kernel_main(
                         open_window,
                         title,
                         agent_mode: agent_mode || container,
-                        container,
+                        role,
                         network,
                         backing_override: None,
                         container_label: None,

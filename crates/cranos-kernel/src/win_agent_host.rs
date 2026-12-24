@@ -43,6 +43,10 @@ struct WinAgentCommandQueue {
     recovery_desktop_req: Option<bool>,
     recovery_ui_rev: u64,
     launches: WindowsLaunchInbox,
+    /// The running guest opens the programs of `launches`. Without such a guest they wait for the next one.
+    serves: bool,
+    /// The programs of the person that did not open, with the reason.
+    not_opened: Option<String>,
 }
 
 static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQueue {
@@ -51,6 +55,8 @@ static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQu
     recovery_desktop_req: None,
     recovery_ui_rev: 0,
     launches: WindowsLaunchInbox::new(),
+    serves: false,
+    not_opened: None,
 });
 
 /// Snapshot of Windows multi-window agent runtime health exposed via `GET /vm/uefi/status`.
@@ -136,7 +142,27 @@ pub fn cancel_launch(run: RunId) -> bool {
 }
 
 pub fn take_launch_failure_notice() -> Option<String> {
-    QUEUE.lock().launches.take_failure_notice()
+    let mut q = QUEUE.lock();
+    q.not_opened.take().or_else(|| q.launches.take_failure_notice())
+}
+
+/// No guest comes for the waiting programs. The desktop names the first one and the reason.
+pub fn drop_waiting(why: &str) {
+    let mut q = QUEUE.lock();
+    let first = q.launches.pending().next().map(|(_, label)| String::from(label));
+    if let Some(label) = first {
+        q.not_opened = Some(cranos_runtime::user_message::app_launch_failure(&label, why));
+    }
+    q.launches.clear();
+}
+
+/// A program waits or has a window in the running guest.
+pub fn has_work() -> bool {
+    let (binding, waits) = {
+        let q = QUEUE.lock();
+        (q.active_binding, q.launches.is_busy() || q.recovery_desktop_active)
+    };
+    waits || binding.is_some_and(live_window::has_v2_windows)
 }
 
 /// Requests opening (`open = true`) or leaving (`open = false`) the explicit Recovery Desktop
@@ -230,7 +256,9 @@ pub fn clear_global_state_for_binding(binding: Option<Binding>) {
     if was_recovery {
         q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
     }
-    q.launches.clear();
+    if core::mem::take(&mut q.serves) {
+        q.launches.clear();
+    }
 }
 
 /// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
@@ -242,6 +270,8 @@ pub fn clear_global_state() {
 /// [`WindowsEnvController`], and CranOS's shared `live_window` Wire ABI v2 table.
 pub struct WinAgentHost {
     enabled: bool,
+    /// The guest opens the programs that a person starts.
+    serves: bool,
     binding: Option<Binding>,
     tcp: LocalTcpServer,
     decoder: AgentStreamDecoder,
@@ -269,8 +299,9 @@ pub struct WinAgentHost {
 }
 
 impl WinAgentHost {
-    pub fn new(session_id: u64, binding: Option<Binding>, enabled: bool) -> Self {
+    pub fn new(session_id: u64, binding: Option<Binding>, enabled: bool, serves: bool) -> Self {
         let mut q = QUEUE.lock();
+        q.serves = serves;
         let was_recovery = q.recovery_desktop_active;
         q.active_binding = binding;
         q.recovery_desktop_active = false;
@@ -281,6 +312,7 @@ impl WinAgentHost {
         drop(q);
         Self {
             enabled,
+            serves,
             binding,
             tcp: LocalTcpServer::new(WIN_AGENT_TCP_PORT),
             decoder: AgentStreamDecoder::new_host(),
@@ -345,6 +377,16 @@ impl WinAgentHost {
         self.ctrl.on_vm_stopped();
         clear_global_state_for_binding(b);
         crate::smp::wake_bsp();
+    }
+
+    /// The person is signed in and a program can open.
+    pub fn is_ready(&self) -> bool {
+        self.tcp.is_connected() && matches!(self.ctrl.phase(), EnvPhase::Ready { .. })
+    }
+
+    /// The person looks at the whole screen of Windows for a repair.
+    pub fn shows_desktop(&self) -> bool {
+        self.ctrl.input_owner() == InputOwner::RecoveryDesktop
     }
 
     pub const fn is_enabled(&self) -> bool {
@@ -447,7 +489,9 @@ impl WinAgentHost {
             if q.active_binding.is_none() {
                 q.active_binding = binding;
             }
-            q.launches.sync(&mut self.ctrl);
+            if self.serves {
+                q.launches.sync(&mut self.ctrl);
+            }
             q.recovery_desktop_req.take()
         };
         if let Some(open) = recovery_req {

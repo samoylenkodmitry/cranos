@@ -27,6 +27,65 @@ fn put(to: &mut [u8], at: usize, bytes: &[u8]) {
     to[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
+/// Finds the moment to store a started Windows. After the sign-in Windows still reads its disk and starts
+/// services. A copy from this time would repeat the rest of this work in each container.
+pub struct Preparation {
+    begin_ns: u64,
+    ready_ns: Option<u64>,
+    /// The time, the requests to the disks and the halts at the last look.
+    last: (u64, u64, u64),
+    quiet_looks: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Wait,
+    Store,
+    /// The agent does not come. The sign-in can wait for a password.
+    GiveUp,
+}
+
+impl Preparation {
+    const LOOK_NS: u64 = 1_000_000_000;
+    const QUIET_LOOKS: u32 = 5;
+    /// In one second.
+    const FEW_REQUESTS: u64 = 50;
+    /// Windows wakes for each tick of its clock, so a processor without work halts often.
+    const MANY_HALTS: u64 = 20;
+    /// Some computers always work. Then CranOS stores Windows this long after the sign-in.
+    pub const LONGEST_WORK_NS: u64 = 180_000_000_000;
+    pub const LONGEST_START_NS: u64 = 1_200_000_000_000;
+
+    pub fn new(now_ns: u64) -> Self {
+        Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), quiet_looks: 0 }
+    }
+
+    /// `ready`: a program could open now.
+    pub fn look(&mut self, now_ns: u64, ready: bool, requests: u64, halts: u64) -> Next {
+        let (then_ns, old_requests, old_halts) = self.last;
+        if now_ns.saturating_sub(then_ns) < Self::LOOK_NS {
+            return Next::Wait;
+        }
+        self.last = (now_ns, requests, halts);
+        if !ready {
+            self.ready_ns = None;
+            self.quiet_looks = 0;
+            let too_long = now_ns - self.begin_ns > Self::LONGEST_START_NS;
+            return if too_long { Next::GiveUp } else { Next::Wait };
+        }
+        // The time between two looks can be longer than a second when the desktop has work.
+        let in_a_second = |count: u64| count.saturating_mul(Self::LOOK_NS) / (now_ns - then_ns);
+        let quiet = in_a_second(requests.saturating_sub(old_requests)) < Self::FEW_REQUESTS
+            && in_a_second(halts.saturating_sub(old_halts)) > Self::MANY_HALTS;
+        self.quiet_looks = if quiet { self.quiet_looks + 1 } else { 0 };
+        let worked_ns = now_ns - *self.ready_ns.get_or_insert(now_ns);
+        if self.quiet_looks >= Self::QUIET_LOOKS || worked_ns > Self::LONGEST_WORK_NS {
+            return Next::Store;
+        }
+        Next::Wait
+    }
+}
+
 /// A disk with one FAT16 partition and the agent in it.
 pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
     let file_sectors = agent.len().div_ceil(SECTOR);
@@ -189,5 +248,44 @@ mod tests {
             found.truncate(u32::from_le_bytes(entry[28..32].try_into().unwrap()) as usize);
             assert!(found == agent, "the file of {len} bytes is wrong");
         }
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// The answers of each half second. `work`: is the agent there, the requests and the halts in a second.
+    fn answers(work: &[(u64, bool, u64, u64)]) -> (Next, u64) {
+        let mut preparation = Preparation::new(0);
+        let (mut now, mut requests, mut halts) = (0, 0, 0);
+        for &(seconds, ready, new_requests, new_halts) in work {
+            for _ in 0..2 * seconds {
+                (now, requests, halts) = (now + SECOND / 2, requests + new_requests / 2, halts + new_halts / 2);
+                let next = preparation.look(now, ready, requests, halts);
+                if next != Next::Wait {
+                    return (next, now / SECOND);
+                }
+            }
+        }
+        (Next::Wait, now / SECOND)
+    }
+
+    #[test]
+    fn a_started_windows_is_stored_when_its_work_ends() {
+        // It halts and reads nothing before the sign-in, but no program can open there.
+        assert_eq!(answers(&[(60, false, 0, 64), (30, true, 900, 0), (20, true, 10, 64)]), (Next::Store, 95));
+        // Work on the processor without the disk, and work on the disk between halts.
+        assert_eq!(answers(&[(50, true, 0, 0), (50, true, 500, 64)]).0, Next::Wait);
+        // The agent goes away for a moment, so the count of the quiet looks starts again.
+        let gap = [(4, true, 0, 64), (1, false, 0, 64), (4, true, 0, 64)];
+        assert_eq!(answers(&gap).0, Next::Wait);
+    }
+
+    #[test]
+    fn a_windows_that_never_rests_or_never_signs_in_has_a_limit() {
+        let (next, at) = answers(&[(10, false, 0, 0), (1000, true, 900, 0)]);
+        assert_eq!(next, Next::Store);
+        assert!((190..=195).contains(&at), "{at}");
+        let (next, at) = answers(&[(5000, false, 0, 64)]);
+        assert_eq!(next, Next::GiveUp);
+        assert!((1200..=1202).contains(&at), "{at}");
     }
 }

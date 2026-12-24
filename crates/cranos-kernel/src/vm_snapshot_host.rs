@@ -544,7 +544,8 @@ fn take_memory(patience_ns: u64) -> bool {
     match memory_of_closed_programs(&left, patience_ns) {
         MemoryNeed::Take(index) => give_up(&copies[index]),
         MemoryNeed::Wait => {}
-        MemoryNeed::Nothing => return false,
+        // CranOS prepares Windows again later. No program loses its work.
+        MemoryNeed::Nothing => return crate::svm_uefi::stored::forget_unused(),
     }
     true
 }

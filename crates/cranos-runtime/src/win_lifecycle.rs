@@ -487,6 +487,11 @@ impl WindowsLaunchInbox {
         self.waiting.iter().map(|app| (app.run, app.label.as_str()))
     }
 
+    /// A program waits, or Windows did not answer yet whether it opened.
+    pub fn is_busy(&self) -> bool {
+        !self.waiting.is_empty() || self.recent.iter().any(|app| matches!(app.status, LaunchStatus::AwaitingResult(_)))
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

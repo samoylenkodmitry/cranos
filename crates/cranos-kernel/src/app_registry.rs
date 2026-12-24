@@ -701,6 +701,52 @@ fn launch_error(label: &str, stage: &str, raw: &str) -> String {
     cranos_runtime::user_message::app_launch_failure(label, raw)
 }
 
+/// The container of a Windows program. All programs with the same place share it.
+fn windows_container(
+    app: &AppRecord,
+    profiles: &[ContainerProfile],
+) -> Result<crate::svm_uefi::UefiVmLaunchConfig, String> {
+    let placement = resolve_windows_placement(app, profiles)?;
+    let backing = crate::svm_uefi::resolve_managed_image_backing(
+        &placement.profile_id,
+        &placement.image_path,
+        &placement.overlay_id,
+        placement.shared,
+        true,
+    )
+    .map_err(|e| launch_error(&app.label, "backing failed", &e))?;
+    let label = if placement.shared {
+        profiles
+            .iter()
+            .find(|p| p.id == placement.profile_id)
+            .map(|p| p.label.clone())
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| String::from("Shared Windows"))
+    } else {
+        format!("Dedicated {}", cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows"))
+    };
+    Ok(crate::svm_uefi::UefiVmLaunchConfig {
+        firmware_path: None,
+        disk_spec: Some(placement.image_path),
+        mem_mib: 4096,
+        max_ms: 0,
+        open_window: true,
+        title: Some(String::from("Windows")),
+        agent_mode: true,
+        role: crate::svm_uefi::Role::Programs,
+        network: crate::svm_uefi::GuestNetwork::Full,
+        backing_override: Some(backing),
+        container_label: Some(label),
+    })
+}
+
+/// The Windows that CranOS prepares before the first click. The catalog has a program for it.
+pub fn first_windows_container() -> Option<crate::svm_uefi::UefiVmLaunchConfig> {
+    let (profiles, apps, available) = snapshot();
+    let mut windows = apps.iter().filter(|app| available && app.backend == AppBackend::Windows11Vm);
+    windows.find_map(|app| windows_container(app, &profiles).ok())
+}
+
 /// Launches any registered/discovered app (Native, LinuxContainer, LinuxWine, or Windows11Vm).
 pub fn launch_app(
     app_id: &str,
@@ -736,80 +782,28 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            let placement = resolve_windows_placement(&app, &profiles)?;
-            let requested_backing = crate::svm_uefi::resolve_managed_image_backing(
-                &placement.profile_id,
-                &placement.image_path,
-                &placement.overlay_id,
-                placement.shared,
-                true,
-            )
-            .map_err(|e| launch_error(&app.label, "backing failed", &e))?;
-            let active_backing = crate::svm_uefi::active_backing_mode();
-            match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
-                Ok(WindowsReuseDecision::ReuseActive) => {
-                    crate::win_agent_host::enqueue_app_launch(
-                        app.label.clone(),
-                        placement.exe_path,
-                        Vec::new(),
-                        String::new(),
-                        false,
-                    )
-                    .map_err(|e| launch_error(&app.label, "enqueue failed", &e))?;
-                    let mut s = shared.borrow_mut();
-                    s.desktop.open_or_focus(AppId::Guest);
-                    s.notify();
-                    return Ok(format!("Launching {} in active Windows 11 environment", app.label));
+            let container = windows_container(&app, &profiles)?;
+            // The Windows of a preparation takes no program. Its copy does.
+            let active = (!crate::svm_uefi::is_preparing()).then(crate::svm_uefi::active_backing_mode).flatten();
+            let requested = container.backing_override.as_ref().ok_or("the program has no Windows")?;
+            let exe_path = String::from(app.command.trim());
+            let running = check_running_windows_reuse(active.as_ref(), requested)?;
+            if running == WindowsReuseDecision::ColdStart {
+                if !detect_win11_vm_available() {
+                    return Err(launch_error(&app.label, "blocked", "OVMF.fd not found in /cranos/OVMF.fd"));
                 }
-                Err(reason) => return Err(String::from(reason)),
-                Ok(WindowsReuseDecision::ColdStart) => {}
+                crate::svm_uefi::windows_base::open(container)?;
             }
-            if !detect_win11_vm_available() {
-                return Err(launch_error(
-                    &app.label,
-                    "blocked",
-                    "OVMF.fd not found in /cranos/OVMF.fd",
-                ));
-            }
-            let container_label = if placement.shared {
-                profiles
-                    .iter()
-                    .find(|p| p.id == placement.profile_id)
-                    .map(|p| p.label.clone())
-                    .filter(|lbl| !lbl.trim().is_empty())
-                    .unwrap_or_else(|| String::from("Shared Windows"))
-            } else {
-                format!(
-                    "Dedicated {}",
-                    cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows")
-                )
-            };
-            crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
-                firmware_path: None,
-                disk_spec: Some(placement.image_path),
-                mem_mib: 4096,
-                max_ms: 0,
-                open_window: true,
-                title: Some(format!("Windows 11 — {}", app.label)),
-                agent_mode: true,
-                container: false,
-                network: crate::svm_uefi::GuestNetwork::Full,
-                backing_override: Some(requested_backing),
-                container_label: Some(container_label),
-            })
-            .map_err(|e| launch_error(&app.label, "VM start failed", &e))?;
             crate::win_agent_host::enqueue_app_launch(
                 app.label.clone(),
-                placement.exe_path,
+                exe_path,
                 Vec::new(),
                 String::new(),
-                true,
+                running == WindowsReuseDecision::ColdStart,
             )
             .map_err(|e| launch_error(&app.label, "enqueue failed", &e))?;
-            let mut s = shared.borrow_mut();
-            s.desktop.open_or_focus(AppId::Guest);
-            s.notify();
-            Ok(format!("Starting Windows 11 VM for {}", app.label))
+            shared.borrow_mut().notify();
+            Ok(format!("Opening {}", app.label))
         }
         AppBackend::LinuxWine => {
             // If this is a discovered Steam VR game, prefer direct OpenXR launch.

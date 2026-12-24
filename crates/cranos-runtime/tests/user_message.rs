@@ -460,3 +460,17 @@ fn a_click_that_starts_nothing_names_the_program_and_the_reason() {
     assert_clean_toast(&long);
     assert!(did_not_start("", "It ended.").starts_with("The program did not start"));
 }
+
+#[test]
+fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
+    for (reason, words) in [
+        ("the sign-in of Windows did not end", "waits for its sign-in"),
+        ("Windows ended before it was ready: TRIPLE FAULT", "ended during its start"),
+        ("other programs use the memory", "other programs use the memory"),
+    ] {
+        let text = app_launch_failure(&"Long name of a program ".repeat(3), reason);
+        assert_clean_toast(&text);
+        assert!(text.contains(words), "{text:?}");
+        assert!(text.ends_with('.'), "the text is too long: {text:?}");
+    }
+}

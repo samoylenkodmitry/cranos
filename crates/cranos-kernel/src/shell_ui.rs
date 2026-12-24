@@ -33,6 +33,7 @@ use crate::desktop::{
     AppId, BarMenu, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone, TOP_BAR_H,
 };
 use crate::llm_session::SessionPhase;
+use crate::svm_uefi::windows_base::State;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiHandle, UiShared};
 
@@ -795,11 +796,10 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
         let relaunch = act(shared, relaunch);
         items.push(Command::new("Relaunch App", relaunch).tag("menu:relaunch").into());
     }
-    if crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled() {
-        let open = crate::win_agent_host::recovery_desktop_active();
-        let label = if open { "Return to App Windows" } else { "Open Recovery Desktop" };
-        let run = act(shared, UiAction::SetWinRecoveryDesktop(!open));
-        items.push(Command::new(label, run).tag("menu:recovery").into());
+    // The settings of the container open this view.
+    if crate::win_agent_host::recovery_desktop_active() {
+        let back = act(shared, UiAction::SetWinRecoveryDesktop(false));
+        items.push(Command::new("Return to App Windows", back).tag("menu:recovery").into());
     }
     let all = act(shared, UiAction::ShowContainers { dock: false });
     items.push(Command::new("All Containers…", all).tag("menu:containers").into());
@@ -1673,7 +1673,11 @@ fn WaitingApps(shared: &Shared, waiting: Vec<(cranos_runtime::win_lifecycle::Run
         ColumnSpec::default(),
         move || {
             let p = palette();
-            Label("Waiting for Windows".into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
+            let title = match crate::svm_uefi::windows_base::state() {
+                State::Ready => "Opening",
+                _ => "CranOS prepares Windows",
+            };
+            Label(title.into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
             for (run, label) in &waiting {
                 let cancel = Rc::new(act(&shared, UiAction::CancelWindowsLaunch(*run)));
                 let label = label.clone();

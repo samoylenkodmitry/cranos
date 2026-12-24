@@ -392,6 +392,22 @@ unsafe fn save_area<'a>(vmcb: u64) -> &'a mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((vmcb as usize + SAVE_ES) as *mut u8, WIN_VMCB_SAVE_BYTES) }
 }
 
+pub fn is_there() -> bool {
+    STORED.lock().is_some()
+}
+
+pub(super) fn current() -> Option<Arc<StoredGuest>> {
+    STORED.lock().clone()
+}
+
+/// Gives the memory of the copy to another program, but not while a container runs from it.
+pub fn forget_unused() -> bool {
+    let mut stored = STORED.lock();
+    let unused = stored.take_if(|copy| Arc::strong_count(copy) == 1);
+    drop(stored);
+    unused.is_some()
+}
+
 /// Drops the copy. A container that runs from it keeps its memory until its end.
 pub fn forget() -> bool {
     let old = STORED.lock().take();

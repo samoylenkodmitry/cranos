@@ -55,6 +55,7 @@ use cranos_runtime::win_lifecycle::{
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
 use cranos_runtime::win_snapshot::{BinReader, BinWriter};
+use cranos_runtime::windows_container::{Next, Preparation};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
@@ -87,6 +88,7 @@ use crate::{cpu, kprintln, live_window, mem};
 
 mod settings;
 pub mod stored;
+pub mod windows_base;
 
 const MAX_OVMF_BYTES: usize = 8 << 20;
 const LAPIC_BASE: u64 = 0xFEE0_0000;
@@ -127,6 +129,7 @@ static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_STORE_REQ: AtomicBool = AtomicBool::new(false);
+static UEFI_ROLE: SpinMutex<Role> = SpinMutex::new(Role::Desktop);
 static UEFI_ACPI_POWER_BUTTON_READY: AtomicBool = AtomicBool::new(false);
 static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> = SpinMutex::new(None);
 static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
@@ -185,6 +188,11 @@ pub fn last_error() -> String {
 /// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
 pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
+}
+
+/// CranOS starts a Windows for its copy. It shows nothing and takes no program.
+pub fn is_preparing() -> bool {
+    is_running() && *UEFI_ROLE.lock() == Role::Preparation
 }
 
 /// Returns `true` while the running (or spawning) UEFI / Windows 11 VM has the VM-private
@@ -264,6 +272,22 @@ impl GuestNetwork {
     }
 }
 
+/// What a UEFI guest does for CranOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A system with its own desktop.
+    Desktop,
+    /// An installed Windows that opens the agent and not its desktop. It starts from the copy when one fits.
+    Container,
+    /// The same Windows without a program. CranOS stores it when it is ready, see [`windows_base`].
+    Preparation,
+    /// The same Windows for the programs of a person. It starts only from the copy.
+    Programs,
+}
+
+/// Why a guest for programs did not start: the reason follows.
+const NO_COPY: &str = "no stored Windows fits: ";
+
 /// Launch parameters for a bare-metal AMD SVM UEFI / Windows 11 guest VM.
 #[derive(Clone, Debug)]
 pub struct UefiVmLaunchConfig {
@@ -277,8 +301,7 @@ pub struct UefiVmLaunchConfig {
     /// e1000 local link UP offline. Desktop-only VMs leave this `false` to preserve `#327`
     /// host-link-loss semantics unchanged.
     pub agent_mode: bool,
-    /// The disk holds an installed Windows that opens the agent and not its desktop.
-    pub container: bool,
+    pub role: Role,
     pub network: GuestNetwork,
     /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
     /// checked by `check_running_windows_reuse`.
@@ -304,16 +327,22 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         .unwrap_or_else(|| classify_uefi_disk_spec_with_mode(cfg.disk_spec.as_deref(), cfg.agent_mode));
     *UEFI_ACTIVE_BACKING.lock() = Some(backing);
     UEFI_AGENT_MODE.store(cfg.agent_mode, Ordering::Release);
+    *UEFI_ROLE.lock() = cfg.role;
     let fut = Box::pin(async move {
         let min_overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.load(Ordering::Relaxed));
-        if let Err(err) = boot_uefi_vm_http(cfg).await {
+        let role = cfg.role;
+        let result = boot_uefi_vm_http(cfg).await;
+        // The desktop names the programs that wait for this guest.
+        let speaks = !matches!(role, Role::Preparation | Role::Programs);
+        windows_base::ended(role, result.clone().map(|_| ()));
+        if let Err(err) = result {
             *UEFI_ACTIVE_BACKING.lock() = None;
             UEFI_AGENT_MODE.store(false, Ordering::Release);
             let mut st = UEFI_STATUS.lock();
             st.running = false;
             st.last_error = err.clone();
             drop(st);
-            if !TEMP_DISK_TRACKER.lock().had_fatal_since(min_overlay_id) {
+            if speaks && !TEMP_DISK_TRACKER.lock().had_fatal_since(min_overlay_id) {
                 let mut toast = UEFI_PENDING_TOAST_ERR.lock();
                 if toast.is_none() {
                     *toast = Some(cranos_runtime::user_message::windows_vm_failure(&err));
@@ -2242,7 +2271,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         ));
     }
     let mut disk = UefiDiskSet::open(disk_spec)?;
-    if cfg.container {
+    if cfg.role != Role::Desktop {
         disk.add_agent_disk()?;
     }
     let active_backing = cfg
@@ -2258,17 +2287,31 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         &active_backing,
         cfg.container_label.as_deref(),
     );
-    TEMP_DISK_TRACKER
-        .lock()
-        .begin_overlay(overlay_container, disk.cow_cap_pages());
+    if cfg.role != Role::Preparation {
+        TEMP_DISK_TRACKER
+            .lock()
+            .begin_overlay(overlay_container, disk.cow_cap_pages());
+    }
     let _overlay_guard = TempDiskOverlayGuard(overlay_id);
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
     // The guest can use all its memory later. Then it would stand still in the middle of its work.
     let firmware = fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize;
-    let need = ram_bytes + firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
-    crate::vm_snapshot_host::make_room("", need).await;
+    let own = firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
+    // A container shares the memory of the copy until it writes there.
+    let one_container = ram_bytes / 4 + own;
+    let need = match cfg.role {
+        Role::Desktop | Role::Container => ram_bytes + own,
+        Role::Preparation => ram_bytes + own + one_container,
+        Role::Programs => one_container,
+    };
+    // The copy for this guest does not leave the RAM.
+    let _copy = (cfg.role != Role::Desktop).then(stored::current).flatten();
+    // Nobody waits for a preparation in the background, so other programs keep their copies.
+    if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
+        crate::vm_snapshot_host::make_room("", need).await;
+    }
     crate::vm_snapshot_host::has_room(need)?;
     let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, &cfg) {
         Ok(copy) => (copy, String::new()),
@@ -2277,6 +2320,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             (None, why)
         }
     };
+    if cfg.role == Role::Programs && copy.is_none() {
+        return Err(format!("{NO_COPY}{copy_refused}"));
+    }
     let started_from = if copy.is_some() { "copy" } else { "firmware" };
     if let Some(copy) = &copy {
         disk.begin_with(copy.disks());
@@ -2322,7 +2368,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             .unwrap_or("UEFI / Windows 11"),
     );
     let mut window_sess = if open_window {
-        live_window::Lease::fixed_mode_group(session_id, win_title.clone()).ok()
+        live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs).ok()
     } else {
         None
     };
@@ -2331,7 +2377,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         surface: 0,
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
-    let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode);
+    let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
+    let mut preparation = Preparation::new(start_ns);
     if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
         agent_host.start_from_copy(tcp);
     }
@@ -2791,7 +2838,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
             cow_budget_configured = true;
             // The disk of a stored container has these settings already.
-            if cfg.container && copy.is_none() {
+            if cfg.role != Role::Desktop && copy.is_none() {
                 disk.write_settings()?;
             }
         }
@@ -3012,6 +3059,17 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
         // queued launches, and Wire ABI v2 window events).
         agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
+        if cfg.role == Role::Preparation {
+            let (reads, writes) = disk.stats();
+            match preparation.look(now_ns, agent_host.is_ready(), reads + writes, hlt_ctrl.hlt_count()) {
+                Next::Wait => {}
+                Next::Store => UEFI_STORE_REQ.store(true, Ordering::Release),
+                Next::GiveUp => {
+                    shutdown_reason = String::from("the sign-in of Windows did not end");
+                    break;
+                }
+            }
+        }
         for rel_key in agent_host.take_desktop_key_releases() {
             exec.legacy.ps2.push_evdev_key(rel_key, false);
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
@@ -3108,7 +3166,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             if agent_host.take_recovery_opened() {
                 fb_buf.invalidate();
             }
-            if (exec.vbe.enable & 1) == 0 {
+            // A person sees only the windows of the programs, and the whole screen for a repair.
+            let shows_screen = cfg.role != Role::Programs || agent_host.shows_desktop();
+            if (exec.vbe.enable & 1) == 0 || !shows_screen {
                 fb_buf.invalidate();
             } else if now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS {
                 match blit_bochs_fb_to_window(
@@ -3393,6 +3453,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // before this step, so it loses nothing. The step runs again when another program gave memory back.
         let takes_memory = matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO);
         if takes_memory && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES && npt.can_grow() {
+            if cfg.role == Role::Preparation {
+                return Err(String::from("other programs use the memory"));
+            }
             if memory_question.is_none() {
                 kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
                 memory_question = Some(MemoryQuestion::new(net_binding, &win_title));
@@ -4965,6 +5028,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         let end_ns = cpu::now_nanos();
         if let Some(ref sess) = window_sess
             && (exec.vbe.enable & 1) != 0
+            && cfg.role != Role::Programs
             && blit_bochs_fb_to_window(
                 sess.0,
                 &exec.vbe,

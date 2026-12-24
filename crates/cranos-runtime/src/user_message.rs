@@ -36,6 +36,12 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
     } else if lower.contains("windows was not shut down") {
         format!("{name} cannot start: Windows was not shut down. Start it without CranOS and shut it down.")
+    } else if lower.contains("sign-in of windows did not end") {
+        format!("{name} cannot start: Windows waits for its sign-in. CranOS can use only a Windows that signs in by itself.")
+    } else if lower.contains("windows ended before it was ready") {
+        format!("{name} cannot start: Windows ended during its start. CranOS tries it again after the next click.")
+    } else if lower.contains("other programs use the memory") {
+        format!("{name} cannot start: other programs use the memory. Close another program.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {

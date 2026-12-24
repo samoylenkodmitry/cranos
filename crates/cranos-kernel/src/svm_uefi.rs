@@ -117,6 +117,7 @@ static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
+static UEFI_ACPI_POWER_BUTTON_READY: AtomicBool = AtomicBool::new(false);
 static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> = SpinMutex::new(None);
 static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
     SpinMutex::new(None);
@@ -480,6 +481,11 @@ pub fn request_stop() -> bool {
     }
 }
 
+/// Returns true when the running UEFI / Windows guest has enabled ACPI power-button SCI.
+pub fn accepts_graceful_shutdown() -> bool {
+    UEFI_RUNNING.load(Ordering::Acquire) && UEFI_ACPI_POWER_BUTTON_READY.load(Ordering::Acquire)
+}
+
 /// Signals an ACPI power-button event (`PWRBTN_STS` + SCI IRQ 9) so Windows shuts down
 /// gracefully without discarding unsaved buffers.
 pub fn request_graceful_shutdown() -> bool {
@@ -679,6 +685,8 @@ impl Drop for RunningFlagGuard {
         UEFI_RUNNING.store(false, Ordering::Release);
         UEFI_AGENT_MODE.store(false, Ordering::Release);
         UEFI_STOP_REQ.store(false, Ordering::Release);
+        UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
+        UEFI_ACPI_POWER_BUTTON_READY.store(false, Ordering::Release);
         *UEFI_ACTIVE_BACKING.lock() = None;
         crate::win_agent_host::clear_global_state();
         UEFI_STATUS.lock().running = false;
@@ -2732,6 +2740,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             uart: Uart16550::default(),
             fw_cfg: fw_cfg_init,
         });
+        UEFI_ACPI_POWER_BUTTON_READY.store(false, Ordering::Release);
         if !((&exec.host_xs as *const XsaveState) as usize).is_multiple_of(64)
             || !((&exec.guest_xs as *const XsaveState) as usize).is_multiple_of(64)
         {
@@ -5089,6 +5098,7 @@ fn uefi_io_write(
         } =>
         {
             acpi_pm.write_offset(port - pci.pmbase(), val);
+            UEFI_ACPI_POWER_BUTTON_READY.store(acpi_pm.power_button_enabled(), Ordering::Release);
         }
         0x0020..=0x0021
         | 0x0040..=0x0043

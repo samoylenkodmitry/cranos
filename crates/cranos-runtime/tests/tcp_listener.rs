@@ -1,11 +1,13 @@
 //! Feed an in-memory connection through the kernel listener. No NIC, hardware
 //! timer or guest instance is needed to reproduce retransmission orderings.
 extern crate alloc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 #[allow(dead_code)]
 #[path = "../../cranos-kernel/src/net/listener.rs"]
 mod listener;
+#[path = "../../cranos-kernel/src/net/transmit.rs"]
+mod transmit;
 use cranos_runtime::net_iface::IfaceId;
 use listener::{ApiConn, ApiConnState, TcpTuple};
 
@@ -17,13 +19,14 @@ const TCP_MSS: usize = 1460;
 const TCP_SYN: u8 = 2;
 const TCP_ACK: u8 = 16;
 const TCP_RST: u8 = 4;
+const TCP_PSH: u8 = 8;
 const TCP_FIN: u8 = 1;
 
 mod cpu {
-    use super::*;
-    static NOW: AtomicU64 = AtomicU64::new(0);
+    use std::cell::Cell;
+    thread_local!(static NOW: Cell<u64> = const { Cell::new(0) });
     pub fn now_nanos() -> u64 {
-        NOW.fetch_add(1_000_001, Ordering::Relaxed)
+        NOW.with(|t| t.replace(t.get() + 1_000_001))
     }
 }
 mod tools {
@@ -52,6 +55,7 @@ struct Reply {
     ack: u32,
     flags: u8,
     options: Vec<u8>,
+    data: Vec<u8>,
 }
 
 struct NetStack {
@@ -61,6 +65,8 @@ struct NetStack {
     listeners_enabled: bool,
     requests: Vec<Vec<u8>>,
     replies: Vec<Reply>,
+    tx_busy: bool,
+    window: u16,
     vr_accepted: u32,
     vr_rx: Vec<Vec<u8>>,
     vr_closed: u32,
@@ -75,12 +81,16 @@ impl NetStack {
             listeners_enabled: true,
             requests: vec![],
             replies: vec![],
+            tx_busy: false,
+            window: u16::MAX,
             vr_accepted: 0,
             vr_rx: vec![],
             vr_closed: 0,
         }
     }
-    fn pump_tx(&mut self, _: usize) {}
+    fn pump_tx(&mut self, idx: usize) {
+        self.send_queued(idx, cpu::now_nanos());
+    }
     fn vnc_port(&self) -> u16 {
         VNC_PORT
     }
@@ -113,7 +123,7 @@ impl NetStack {
         ack: u32,
         flags: u8,
         opts: &[u8],
-        _: &[u8],
+        data: &[u8],
     ) {
         self.replies.push(Reply {
             iface: tuple.iface,
@@ -122,10 +132,15 @@ impl NetStack {
             ack,
             flags,
             options: opts.to_vec(),
+            data: data.to_vec(),
         });
     }
-    fn send_tcp_on(&mut self, tuple: TcpTuple, seq: u32, ack: u32, flags: u8, data: &[u8]) {
+    fn send_tcp_on(&mut self, tuple: TcpTuple, seq: u32, ack: u32, flags: u8, data: &[u8]) -> bool {
+        if self.tx_busy {
+            return false;
+        }
         self.send_tcp_opts_on(tuple, seq, ack, flags, &[], data);
+        true
     }
     fn handle_api_http_request(&mut self, idx: usize) {
         self.requests
@@ -148,6 +163,7 @@ impl NetStack {
         h[8..12].copy_from_slice(&ack.to_be_bytes());
         h[12] = 80;
         h[13] = flags;
+        h[14..16].copy_from_slice(&self.window.to_be_bytes());
         h.extend_from_slice(data);
         self.handle_api_tcp(iface, local_ip, [1; 6], [192, 0, 2, 1], &h);
     }
@@ -365,4 +381,142 @@ fn packets_without_a_connection_get_no_other_answer() {
         n.packet(flags, 700, 900, &[]);
         assert!(n.replies.is_empty(), "flags {flags}");
     }
+}
+
+const SEGMENT: usize = 600;
+
+fn download() -> (NetStack, u32) {
+    let mut n = NetStack::new(API_PORT);
+    let ack = n.open(100);
+    n.packet(TCP_ACK, 101, ack, &[]);
+    n.replies.clear();
+    let c = &mut n.api_conns[0];
+    c.peer_mss = SEGMENT;
+    c.tx_buf = (1..=6).flat_map(|i| [i; SEGMENT]).collect();
+    n.pump_tx(0);
+    assert_eq!(n.replies.len(), 6);
+    let second = n.replies[1].seq;
+    n.replies.clear();
+    // The receiver got the first segment. The second one was lost.
+    n.packet(TCP_ACK, 101, second, &[]);
+    (n, second)
+}
+
+#[test]
+fn a_gap_repeats_one_segment_and_preserves_the_cumulative_ack() {
+    let (mut n, second) = download();
+    let end = n.api_conns[0].our_nxt();
+    let start = n.api_conns[0].last_tx_ns;
+    for _ in 0..2 {
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    assert!(n.replies.is_empty());
+    n.packet(TCP_ACK, 101, second, &[]);
+    assert_eq!(n.replies.len(), 1);
+    let reply = &n.replies[0];
+    assert_eq!((reply.seq, reply.ack), (second, 101));
+    assert_eq!(reply.data, [2; SEGMENT]);
+    assert!(n.api_conns[0].last_tx_ns - start < 150_000_000);
+    for _ in 0..6 {
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!(n.api_conns[0].our_nxt(), end);
+    n.packet(TCP_ACK, 101, end, &[]);
+    assert!(n.api_conns[0].tx_buf.is_empty());
+}
+
+#[test]
+fn a_busy_nic_retries_the_gap_without_waiting_for_another_ack() {
+    let (mut n, second) = download();
+    let before = n.api_conns[0].last_tx_ns;
+    n.tx_busy = true;
+    for _ in 0..3 {
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    assert_eq!(n.api_conns[0].last_tx_ns, before);
+    n.tx_busy = false;
+    n.pump_tx(0);
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!(n.replies[0].seq, second);
+    assert_eq!(n.replies[0].data, [2; SEGMENT]);
+}
+
+#[test]
+fn window_changes_and_stale_acks_do_not_report_a_gap() {
+    let (mut n, second) = download();
+    for window in [8000, 7000, 6000, 0, 0, 0, 0, 6000] {
+        n.window = window;
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    for _ in 0..3 {
+        n.packet(TCP_ACK, 101, second - 1, &[]);
+        n.packet(TCP_ACK, 101, n.api_conns[0].our_nxt() + 1, &[]);
+    }
+    assert!(n.replies.is_empty());
+    for _ in 0..2 {
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    let third = second + SEGMENT as u32;
+    n.packet(TCP_ACK, 101, third, &[]);
+    n.packet(TCP_ACK, 101, third, &[]);
+    assert!(n.replies.is_empty());
+    for _ in 0..2 {
+        n.packet(TCP_ACK, 101, third, &[]);
+    }
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!(n.replies[0].data, [3; SEGMENT]);
+}
+
+#[test]
+fn loss_without_duplicate_acks_still_has_a_timeout() {
+    let (mut n, second) = download();
+    let start = n.api_conns[0].last_tx_ns;
+    n.send_queued(0, start + 149_999_999);
+    assert!(n.replies.is_empty());
+    n.send_queued(0, start + 150_000_000);
+    assert_eq!(n.replies[0].seq, second);
+    assert_eq!(n.replies[0].data, [2; SEGMENT]);
+}
+
+#[test]
+fn data_and_a_closed_window_do_not_trigger_a_retry() {
+    let (mut n, second) = download();
+    for seq in 101..105 {
+        n.packet(TCP_ACK, seq, second, b"x");
+    }
+    assert!(n.replies.iter().all(|r| r.data.is_empty()));
+    n.replies.clear();
+    n.window = 0;
+    for _ in 0..4 {
+        n.packet(TCP_ACK, 105, second, &[]);
+    }
+    assert!(n.replies.is_empty());
+    let due = n.api_conns[0].last_tx_ns + 150_000_000;
+    n.tx_busy = true;
+    n.send_queued(0, due);
+    assert_eq!(n.api_conns[0].our_nxt(), second);
+    n.tx_busy = false;
+    n.send_queued(0, due + 1);
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!(
+        (n.replies[0].seq, &n.replies[0].data[..]),
+        (second, &[2][..])
+    );
+}
+
+#[test]
+fn a_lost_retry_falls_back_to_the_timer() {
+    let (mut n, second) = download();
+    for _ in 0..3 {
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    assert_eq!(n.replies.len(), 1);
+    n.replies.clear();
+    let due = n.api_conns[0].last_tx_ns + 150_000_000;
+    n.send_queued(0, due - 1);
+    assert!(n.replies.is_empty());
+    n.send_queued(0, due);
+    assert_eq!(n.replies[0].seq, second);
+    assert_eq!(n.replies[0].data, [2; SEGMENT]);
 }

@@ -6,7 +6,7 @@ extern crate alloc;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
@@ -190,7 +190,17 @@ mod svm_mmio {
 
         /// The driver uses at most this number of descriptors.
         pub fn with_queue(backing: BlkBacking<'a>, queue: u16) -> Self {
-            let mut ram: Box<[u64]> = vec![0; 16 * MIB / 8].into();
+            Self::with_ram(backing, queue, 16 * MIB)
+        }
+
+        /// Each event order gets fresh RAM. The data region only needs to hold the small test disk.
+        pub fn for_wait(channel: &'a ApBlkChannel) -> Self {
+            let len = WAIT_IMAGE.len();
+            Self::with_ram(proxy(channel, len), u16::MAX, DATA as usize + len)
+        }
+
+        fn with_ram(backing: BlkBacking<'a>, queue: u16, bytes: usize) -> Self {
+            let mut ram: Box<[u64]> = vec![0; bytes.div_ceil(8)].into();
             let mut guest = Self {
                 device: BlkDevice::new(backing, "disk"),
                 counters: Counters::default(),
@@ -777,6 +787,7 @@ fn a_read_gives_only_its_own_bytes() {
 const US: u64 = 1000;
 /// The limit of a wait comes after 10 points.
 const POINT: u64 = SHORT_WAIT / 10;
+static WAIT_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| (0..16384).map(|i| (i / 7) as u8).collect());
 
 /// A guest CPU waits for a read of the image. Each callback of the wait is one point in time and
 /// takes one [`POINT`]. The desktop core and the guest do their steps at given points. This runs each order
@@ -800,12 +811,11 @@ struct Meeting<'a> {
 
 impl<'a> Meeting<'a> {
     fn new(channel: &'a ApBlkChannel, desktop: [usize; 3], event: (usize, &'a dyn Fn(&Meeting))) -> Self {
-        let image: Vec<u8> = (0..16384).map(|i| (i / 7) as u8).collect();
         Self {
             channel,
             waits: ReplyWait::new(),
-            guest: RefCell::new(Guest::new(proxy(channel, image.len()))),
-            file: RefCell::new(GuestDiskFile(image, false)),
+            guest: RefCell::new(Guest::for_wait(channel)),
+            file: RefCell::new(GuestDiskFile(WAIT_IMAGE.clone(), false)),
             desktop,
             taken: Cell::new(false),
             event,
@@ -1029,7 +1039,7 @@ fn a_snapshot_ends_the_wait_and_loses_no_request() {
             let (state, ram, sent) = meeting.guest.borrow().snapshot();
             assert!(!channel.has_pending() && !channel.has_reply());
             let other = ApBlkChannel::new();
-            let mut copy = Guest::new(proxy(&other, 16384));
+            let mut copy = Guest::for_wait(&other);
             copy.restore(&state, &ram, sent);
             for (channel, guest) in [(&channel, &mut *meeting.guest.borrow_mut()), (&other, &mut copy)] {
                 guest.pump(true);

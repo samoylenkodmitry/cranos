@@ -284,12 +284,18 @@ impl AcpiPm {
         }
     }
 
+    /// Returns whether the guest OS has enabled ACPI SCI and the fixed power-button event.
+    pub fn power_button_enabled(&self) -> bool {
+        const PWRBTN_BIT: u16 = 1 << 8;
+        (self.pm1_en & PWRBTN_BIT) != 0 && (self.pm1_cnt & 1) != 0
+    }
+
     /// Asserts ACPI `PWRBTN_STS` (bit 8) to request a graceful OS shutdown via SCI without
     /// forcibly terminating the VM or discarding unsaved guest RAM buffers.
     pub fn press_power_button(&mut self) -> bool {
         const PWRBTN_BIT: u16 = 1 << 8;
         self.pm1_sts |= PWRBTN_BIT;
-        (self.pm1_en & PWRBTN_BIT) != 0 && (self.pm1_cnt & 1) != 0
+        self.power_button_enabled()
     }
 
     pub fn read(&self, port: u16, now_ns: u64) -> u32 {
@@ -2168,8 +2174,10 @@ mod tests {
 
         let mut pm = AcpiPm::new(0);
         assert_eq!(pm.read(ACPI_PM_TMR_PORT, 1_000_000_000), 3_579_545);
+        assert!(!pm.power_button_enabled());
         assert!(!pm.press_power_button()); // PWRBTN_EN not enabled yet
         pm.write_offset(0x02, 1 << 8); // enable PWRBTN_EN
+        assert!(pm.power_button_enabled());
         assert!(pm.press_power_button());
         assert_ne!(pm.read_offset(0x00, 0) & (1 << 8), 0);
         pm.write_offset(0x00, 1 << 8); // clear PWRBTN_STS

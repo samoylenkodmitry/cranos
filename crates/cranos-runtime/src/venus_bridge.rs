@@ -548,6 +548,22 @@ impl VenusBridge {
         self.displays.as_ref()
     }
 
+    /// Returns `true` when a `HELLO` display-inventory refresh query is currently in flight.
+    pub const fn has_pending_display_query(&self) -> bool {
+        self.display_query.is_some()
+    }
+
+    /// Enqueues a live `HELLO` display-inventory refresh query once the service is ready.
+    pub fn request_display_refresh(&mut self) -> Result<bool, String> {
+        if self.hello.is_none() || self.display_query.is_some() {
+            return Ok(false);
+        }
+        let seq = self.alloc_seq();
+        self.display_query = Some(seq);
+        self.enqueue_frame(&Frame::new_request(Opcode::Hello, 0, seq, displays::QUERY.to_vec())?)?;
+        Ok(true)
+    }
+
     /// Requests a persistent DRM/KMS mode change on a physical connector owned by the GPU service.
     pub fn request_display_set_mode(
         &mut self,

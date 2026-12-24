@@ -21,6 +21,7 @@ layout: another CranOS has another GUEST_LAYOUT. It must run no copy. Give it wi
 older: the copies come from a CranOS without this number. The next one starts the closed programs new and
   says so. The home stays as it was. Give the old one with --older.
 newer: another CranOS with the same number goes on with the copies. Give it with --newer.
+early: the person closes a program again while it returns. Its memory must stay.
 
 It needs the same tools as test_guest_windows_boot.py."""
 import argparse
@@ -583,7 +584,41 @@ def newer(pc):
     print("PASS a copy goes on under another CranOS with the same number", flush=True)
 
 
-CASES = {case.__name__: case for case in (normal, power, stale, full, room, image, missing, layout, older, newer)}
+def early(pc):
+    disk = pc.fault_disk(pc.disk)
+
+    def ends(d):
+        d.wait("the end of the program", lambda: not d.get("/vm/window").get("sessions"), 60)
+        d.saves(1)
+
+    def case(d):
+        d.open("notes")
+        d.shows(NEW)
+        d.type(NEW, "abc")
+        d.close("notes")
+        ends(d)
+        disk.hold["write"] = None
+        d.open("notes")
+        d.wait("the removal of the copy", lambda: "write" not in disk.hold and not d.copies(), 60)
+        d.close("notes")
+        disk.release.set()
+        ends(d)
+        print("PASS a close while the copy leaves the store gives the memory back", flush=True)
+        for wait in (0, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6):
+            d.open("notes")
+            time.sleep(wait)
+            d.close("notes")
+            ends(d)
+        by_hand(d, "notes", "Typed abc")
+        assert d.new_starts() == 1
+        print("PASS a close at each moment of the return keeps the memory", flush=True)
+
+    pc.start("early", case, disk=disk.uri)
+    disk.close()
+
+
+CASES = {case.__name__: case
+         for case in (normal, power, stale, full, room, image, missing, layout, older, newer, early)}
 
 
 def main():

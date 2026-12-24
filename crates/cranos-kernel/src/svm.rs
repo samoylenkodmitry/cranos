@@ -5508,6 +5508,18 @@ pub enum OpenHandoff {
     Link(String),
 }
 
+/// The memory of a program whose copy leaves the store before the program runs. A start that ends in
+/// this time gives the memory back.
+struct KeptUntilRun(Option<crate::vm_snapshot_store::save::Copy>);
+
+impl Drop for KeptUntilRun {
+    fn drop(&mut self) {
+        if let Some(copy) = self.0.take() {
+            crate::vm_snapshot_host::keep(copy);
+        }
+    }
+}
+
 pub async fn run_installed(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
@@ -5783,11 +5795,24 @@ pub async fn run_installed_with_handoff(
     // copy must not continue again. The mark does this work for a home folder. The copy of a program
     // on the list of the last session also works once.
     let once = app_snap_candidate.is_some() && (target.home.is_some() || crate::reopen::works_once(&app_key));
+    let leaves = once || target.has_persistent_home();
+    let mut kept = KeptUntilRun(app_snap_candidate.as_ref().filter(|_| leaves).map(|snap| {
+        let platform = snap.manifest.platform.as_ref();
+        crate::vm_snapshot_store::save::Copy {
+            snap: alloc::sync::Arc::clone(snap),
+            key: app_key.clone(),
+            image_size: platform.map_or(0, |p| p.image.size),
+            home_write_seq: platform.map_or(0, |p| p.home_write_seq),
+        }
+    }));
     // This start changes the home. An older CranOS must not continue from a refused copy after it.
     let refused = app_snap_candidate.is_none() && target.has_persistent_home();
     let stays = (once || refused) && !crate::vm_snapshot_store::forget(&app_key).await;
     if once && stays {
         crate::vm_snapshot_host::tell_loss(&app_key, Loss::Stuck);
+    }
+    if stays {
+        kept.0 = None;
     }
     let app_snap_candidate = app_snap_candidate.filter(|_| !stays);
     // The template is large too. A program with its own memory does not need it.
@@ -5819,16 +5844,16 @@ pub async fn run_installed_with_handoff(
             (_, Some(s)) if s.manifest.platform.is_some() => Some((s, true)),
             _ => None,
         };
-    // This start deletes the saved copy.
-    if let (Some(folder), Some(number)) = (&home_folder, home_number) {
-        crate::home_mark::forget(number, folder);
-    }
     if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
         if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
             let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
             let _ = crate::vm_snapshot_store::forget(&app_key).await;
+        }
+        // The program can change the folder now.
+        if let (Some(folder), Some(number)) = (&home_folder, home_number) {
+            crate::home_mark::forget(number, folder);
         }
         let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
             && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
@@ -5894,6 +5919,7 @@ pub async fn run_installed_with_handoff(
             if !is_base_template {
                 crate::live_window::goes_on(id);
             }
+            kept.0 = None;
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {
                 run_guest_sliced_ex(
@@ -6013,6 +6039,10 @@ pub async fn run_installed_with_handoff(
     if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
+    }
+    kept.0 = None;
+    if let (Some(folder), Some(number)) = (&home_folder, home_number) {
+        crate::home_mark::forget(number, folder);
     }
     let guest_kernel = if direct_gpu_hw.is_none()
         && has_trimmed_kernel().await

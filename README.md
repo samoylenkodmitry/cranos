@@ -135,6 +135,8 @@ On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#g
 
 The EFI also holds the [Linux kernel of the guests](docs/guest-kernel.md). The build makes it on x86-64 Linux. On another system set `CRANOS_GUEST_KERNEL` to the `bzImage` from the CI artifact `guest-kernel`.
 
+The EFI also holds the agent that shows the windows of a Windows guest. The build compiles it when MinGW-w64 (`x86_64-w64-mingw32-gcc`) and the Rust target `x86_64-pc-windows-gnu` are present. Without them the EFI has no agent. `CRANOS_WINDOWS_AGENT` can name `cranos-win-agent.exe` from the same CI artifact.
+
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)
 bash scripts/build.sh

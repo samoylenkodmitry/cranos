@@ -135,6 +135,7 @@ mod ended_programs;
 mod session_end;
 mod process;
 mod program_icons;
+mod work_state;
 mod worker;
 mod dev_loop;
 mod disk_look;
@@ -6316,6 +6317,7 @@ fn kernel_main(
                         if is_asm { "mov rax, 42\nret" } else { "return 42;" },
                         is_asm,
                     );
+                    work_state::editor_open_unsaved();
                     s.editor.ram_files = cranscript::ram_list();
                     s.desktop.open_or_focus(desktop::AppId::Editor);
                     s.notify();
@@ -6329,6 +6331,8 @@ fn kernel_main(
                             let mut s = shared.borrow_mut();
                             s.open_in_editor(&path, &src, is_asm);
                             s.editor.dirty = false;
+                            // `/ram` files are volatile RAM-only copies lost on restart.
+                            work_state::editor_open_ram();
                             s.editor.ram_files = cranscript::ram_list();
                             s.desktop.open_or_focus(desktop::AppId::Editor);
                             s.notify();
@@ -6341,6 +6345,7 @@ fn kernel_main(
                         let s = shared.borrow();
                         (s.editor.filename.clone(), s.editor.source.clone())
                     };
+                    let save_token = work_state::editor_begin_save();
                     let clean = raw_name.trim().trim_start_matches("/ram/");
                     let target = if clean.is_empty() {
                         String::from("/ram/scratch.cs")
@@ -6349,6 +6354,10 @@ fn kernel_main(
                     };
                     match cranscript::ram_hot_reload(&target, &src) {
                         Ok(n) => {
+                            work_state::editor_finish_save(
+                                save_token,
+                                cranos_runtime::work_state::SaveOutcome::Volatile,
+                            );
                             let mut s = shared.borrow_mut();
                             s.editor.dirty = false;
                             s.editor.ram_files = cranscript::ram_list();
@@ -6362,6 +6371,10 @@ fn kernel_main(
                             s.notify();
                         }
                         Err(e) => {
+                            work_state::editor_finish_save(
+                                save_token,
+                                cranos_runtime::work_state::SaveOutcome::Failed,
+                            );
                             let mut s = shared.borrow_mut();
                             s.editor.output = format!(
                                 "Atomic reload rejected (prior /ram file kept):\n{}",
@@ -6473,7 +6486,15 @@ fn kernel_main(
                 UiAction::OpenSnippetInEditor { name, code, is_asm } => {
                     {
                         let mut s = shared.borrow_mut();
+                        let is_template = desktop::EDITOR_TEMPLATES
+                            .iter()
+                            .any(|&(tname, tasm, tsrc)| tname == name && tasm == is_asm && tsrc == code);
                         s.open_in_editor(&name, &code, is_asm);
+                        if is_template {
+                            work_state::editor_open_clean();
+                        } else {
+                            work_state::editor_open_unsaved();
+                        }
                         s.editor.ram_files = cranscript::ram_list();
                         s.desktop.open_or_focus(desktop::AppId::Editor);
                         s.desktop.show_toast(
@@ -6492,6 +6513,7 @@ fn kernel_main(
                             &code,
                             is_asm,
                         );
+                        work_state::editor_open_unsaved();
                         s.editor.ram_files = cranscript::ram_list();
                         s.desktop.open_or_focus(desktop::AppId::Editor);
                         s.actions.push(UiAction::EditorRun);

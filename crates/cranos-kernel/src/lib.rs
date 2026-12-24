@@ -31,6 +31,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod dock_ui;
 mod elf_loader;
 mod elf_store;
 pub mod embedded_apps;
@@ -44,6 +45,7 @@ mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
+mod guest_clock;
 mod vr_games;
 mod gpu_hal;
 mod gpu_status;
@@ -2096,6 +2098,7 @@ fn kernel_main(
     );
 
     acpi::register_rsdp(boot_info.acpi_rsdp_addr);
+    cpu::begin_rate(acpi::timer_port());
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
@@ -2595,6 +2598,7 @@ fn kernel_main(
         // Reap completions before every client gets its turn. In particular,
         // a later client must not consume the wakeup for an earlier one just
         // before idle. ready_before_idle checks any new transfers below.
+        cpu::poll_rate();
         nvme::background::poll();
         guest_volume::poll_closing();
         toolchain::poll();
@@ -3118,10 +3122,11 @@ fn kernel_main(
                             "close" => {
                                 if let Some(id) = app_opt {
                                     let mut s = shared.borrow_mut();
-                                    if id == desktop::AppId::Guest {
-                                        live_window::close(live_window::surface());
+                                    if id != desktop::AppId::Guest
+                                        || !live_window::close_and_show_next(live_window::surface())
+                                    {
+                                        s.desktop.close(id);
                                     }
-                                    s.desktop.close(id);
                                     s.notify();
                                 }
                             }
@@ -5483,6 +5488,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::UpdateConfig(change) => {
+                    shared.borrow_mut().desktop.dock_pull = None;
                     match system_config::apply_change(change) {
                         Ok(_) => {
                             let _ = app_registry::refresh();
@@ -5740,7 +5746,11 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenOrResumeContainer(idx) => {
-                    if let Some(binding) = live_window::running_binding_for_app(idx)
+                    if let Some(window) = live_window::window_of_program(idx) {
+                        let mut s = shared.borrow_mut();
+                        s.actions.push(UiAction::FocusV2Window(window));
+                        s.notify();
+                    } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
                         {
@@ -5777,12 +5787,28 @@ fn kernel_main(
                     }
                 }
                 UiAction::CloseGuest(surface) => {
-                    if surface == live_window::surface() {
-                        live_window::close(surface);
-                        let mut s = shared.borrow_mut();
+                    let front = surface == live_window::surface();
+                    let stays = live_window::close_and_show_next(surface);
+                    let mut s = shared.borrow_mut();
+                    if front && !stays {
                         s.desktop.close(desktop::AppId::Guest);
-                        s.notify();
                     }
+                    s.notify();
+                }
+                UiAction::ShowGuest { binding, dock } => {
+                    let shown = live_window::common_guests()
+                        .iter()
+                        .any(|guest| guest.binding == binding && guest.shown);
+                    let next = if dock && shown {
+                        UiAction::WinDockClick(desktop::AppId::Guest)
+                    } else if live_window::focus_live_surface(binding) {
+                        UiAction::WinOpen(desktop::AppId::Guest)
+                    } else {
+                        continue;
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.actions.push(next);
+                    s.notify();
                 }
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
@@ -6880,7 +6906,8 @@ fn kernel_main(
             }
         }
         let apps_changed = interactive::poll() | native::poll();
-        if tasks::poll() || apps_changed || compose_rt::take_needs_recompose() {
+        let guests_changed = zygote_bridge::take_change();
+        if tasks::poll() || apps_changed || guests_changed || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;
         } else if compose_rt::has_active_animations() {

@@ -100,7 +100,7 @@ Measured on bare-metal reference hardware: AMD Ryzen 9 3950X (`16c`, `64 GiB` DD
 
 The local EFI and user app builds default to `nightly`. CI pins both builds to the same dated nightly in [cranos.yml](.github/workflows/cranos.yml). You can reproduce that compiler selection locally by exporting `CRANOS_BUILD_TOOLCHAIN` with the workflow value. The toolchain needs `rust-src` and the `x86_64-unknown-uefi` target.
 
-On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon and Vulkan. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.
+On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon, Vulkan and ALSA. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.
 
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)

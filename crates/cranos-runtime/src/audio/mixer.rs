@@ -18,6 +18,9 @@ const RESERVE_NS: u64 = 60_000_000;
 /// Wait for a late source until the device has less than this many frames left.
 pub const LOW: usize = RATE / 50;
 pub const GUARD: usize = RATE / 200;
+/// A source that is silent for this many frames leaves the mix until its next sound. An idle program can
+/// then stop its packets, and this is no underrun. The device can stop too.
+const QUIET: usize = RATE;
 /// The mixer adds the sources in blocks of this many frames.
 const BLOCK: usize = 64;
 
@@ -47,6 +50,8 @@ struct Queue {
     owner: Source,
     samples: VecDeque<u8>,
     started: bool,
+    /// The silent frames in the mix since the last sound.
+    quiet: usize,
     waits_since: Option<u64>,
     /// The time of the last packet.
     packet_ns: Option<u64>,
@@ -66,7 +71,8 @@ impl Queue {
         self.samples.len() / FRAME_BYTES
     }
 
-    /// Adds the next samples to `sums`. A queue that ends before the last frame leaves the mix.
+    /// Adds the next samples to `sums`. A queue that ends before the last frame leaves the mix. A source
+    /// that is silent for long leaves it too.
     fn add_to(&mut self, sums: &mut [[i32; 2]]) {
         let mut bytes = [0; BLOCK * FRAME_BYTES];
         let count = self.frames().min(sums.len());
@@ -78,6 +84,8 @@ impl Queue {
         let rest = bytes.len() - first;
         bytes[first..].copy_from_slice(&back[..rest]);
         self.samples.drain(..bytes.len());
+        self.quiet = if silent(bytes) == bytes.len() { self.quiet + count } else { 0 };
+        self.started &= self.quiet < QUIET;
         let gain = factor(self.gain_pct, self.muted);
         // One loop over both channels. The compiler adds several samples at once.
         for (sum, sample) in sums.as_flattened_mut().iter_mut().zip(bytes.chunks_exact(2)) {
@@ -157,6 +165,7 @@ impl Mixer {
             owner,
             samples: VecDeque::with_capacity(CAPACITY),
             started: false,
+            quiet: 0,
             waits_since: None,
             packet_ns: None,
             filled_ns: 0,

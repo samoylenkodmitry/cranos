@@ -1,6 +1,6 @@
 //! A disk request of a guest. The desktop core polls it between its other work.
 use super::background::{self, Request, command};
-use super::cpu;
+use super::{cpu, pass_time};
 use super::disk::{OpenDisk, locate};
 use core::future::Future;
 use core::pin::Pin;
@@ -49,11 +49,8 @@ impl Job {
 
     pub fn flush(mut disk: OpenDisk) -> Self {
         Self::new(async move {
-            let result = command(&mut disk, Request::Flush).await;
-            if result.is_ok() {
-                disk.flushed();
-            }
-            (disk, result)
+            let result = disk.flush_later().await;
+            (disk, result.map(|_| Vec::new()))
         })
     }
 
@@ -65,19 +62,46 @@ impl Job {
 
     /// Returns the disk for the next request and the data of a read.
     pub fn poll(&mut self) -> Option<(OpenDisk, Result<Vec<u8>>)> {
-        let start = cpu::now_nanos();
-        loop {
-            let mut context = Context::from_waker(Waker::noop());
-            if let Poll::Ready(done) = self.work.as_mut().poll(&mut context) {
-                return Some(done);
-            }
-            if cpu::now_nanos() - start >= self.wait {
+        match poll_for(&mut self.work, self.wait) {
+            Poll::Ready(done) => Some(done),
+            Poll::Pending => {
                 self.wait = self.later;
-                return None;
+                None
             }
-            core::hint::spin_loop();
-            background::poll();
         }
+    }
+}
+
+/// Polls work with disk requests until it ends, or for this time. The answers of the disks come in here.
+pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send>>, wait: u64) -> Poll<T> {
+    let _wait = pass_time::disk_wait();
+    let start = cpu::now_nanos();
+    loop {
+        let result = work.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        if result.is_ready() || cpu::now_nanos() - start >= wait {
+            return result;
+        }
+        core::hint::spin_loop();
+        background::poll();
+    }
+}
+
+/// These requests do not stop the desktop core. The caller is a future that this core polls.
+impl OpenDisk {
+    pub async fn read_later(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
+        data.copy_from_slice(&read(self, &[(offset, data.len())]).await?);
+        Ok(())
+    }
+
+    /// See [`Self::write`].
+    pub async fn write_later(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        write(self, &[(offset, data.len())], data).await
+    }
+
+    pub async fn flush_later(&mut self) -> Result<()> {
+        command(self, Request::Flush).await?;
+        self.flushed();
+        Ok(())
     }
 }
 

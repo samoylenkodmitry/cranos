@@ -194,8 +194,8 @@ impl Progress {
         (self.unsaved, self.saved) = (false, now);
         let mut raw = [0; MAX_BYTES];
         let len = self.list.encode(&mut raw);
-        match fat32::write_file_safe(&path(), &raw[..len]) {
-            Ok(_) => kprintln!("[memory] saved {} bad pages for the next start", self.list.pages()),
+        match fat32::save(&path(), &raw[..len]) {
+            Ok(()) => kprintln!("[memory] saves {} bad pages for the next start", self.list.pages()),
             Err(error) => kprintln!("[memory] cannot save the bad pages: {}", error),
         }
     }

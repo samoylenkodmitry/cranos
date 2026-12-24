@@ -18,9 +18,7 @@ impl WifiStoreIo for Fat32StoreIo {
     }
 
     fn write_safe(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        fat32::write_file_safe(path, data)
-            .map(|_| ())
-            .map_err(String::from)
+        fat32::save(path, data).map_err(String::from)
     }
 }
 
@@ -41,14 +39,14 @@ pub fn restore_profiles() -> WifiProfileStore {
     store
 }
 
-/// Stages an upsert and commits `store` only after durable ESP persistence succeeds.
+/// Stages an upsert and commits `store`. The file goes to the ESP in the background.
 pub fn stage_upsert(store: &mut WifiProfileStore, profile: WifiProfile) -> Result<(), String> {
     let mut io = Fat32StoreIo;
     storage::stage_upsert(store, &mut io, profile)
 }
 
 /// Stages a removal, scrubs the canonical backup so forgotten profiles cannot resurrect on
-/// fallback, and commits `store` only after durable ESP persistence succeeds.
+/// fallback, and commits `store`. The files go to the ESP in the background.
 pub fn stage_forget(store: &mut WifiProfileStore, ssid: &str) -> Result<bool, String> {
     let mut io = Fat32StoreIo;
     storage::stage_forget(store, &mut io, ssid)

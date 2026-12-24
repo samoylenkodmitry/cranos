@@ -1135,9 +1135,10 @@ impl WindowRouter {
         &mut self,
         shell: &mut AppShell<R>,
         key: KeyCode,
+        shortcut: KeyCode,
         event_type: KeyEventType,
     ) -> bool {
-        let Some(ev) = build_key_event(key, self.modifiers, event_type) else {
+        let Some(ev) = build_key_event(key, shortcut, self.modifiers, event_type) else {
             return false;
         };
         let target = self.active_root();
@@ -1612,8 +1613,9 @@ impl CranposeHost {
             .pointer_wheel(&mut self.shell, dx, dy, uptime_ms)
     }
 
-    pub fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        self.router.key_event(&mut self.shell, key, event_type)
+    /// `shortcut` is the same key with its Latin letter, see `KeyedEvent::shortcut`.
+    pub fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        self.router.key_event(&mut self.shell, key, shortcut, event_type)
     }
 
     pub fn raise_window_matching(
@@ -2542,13 +2544,15 @@ pub fn keycode_to_cranpose_key(key: KeyCode) -> Option<Key> {
     })
 }
 
+/// A program types the character of `key` and compares `shortcut` with its shortcuts.
 fn build_key_event(
     key: KeyCode,
+    shortcut: KeyCode,
     mods: Modifiers,
     event_type: KeyEventType,
 ) -> Option<KeyEvent> {
     let suppress_text = event_type == KeyEventType::KeyUp || mods.ctrl || mods.alt || mods.meta;
-    let ckey = keycode_to_cranpose_key(key)?;
+    let ckey = keycode_to_cranpose_key(shortcut)?;
     let text = match key {
         KeyCode::Char(c) if !suppress_text => {
             let mut s = String::new();

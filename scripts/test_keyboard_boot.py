@@ -6,8 +6,11 @@ about a layout.
 """
 import argparse
 from pathlib import Path
+import socket
+import struct
 import subprocess
 import tempfile
+import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -21,6 +24,39 @@ KEYS = {"`": "grave_accent", "-": "minus", "=": "equal", "[": "bracket_left", "]
 SWITCH = ("meta_l", "spc")
 
 
+class Lights:
+    """The lights of the keyboard. The emulator tells them to a viewer of its screen."""
+    LED_STATE, CAPS_LOCK = -261, 4
+
+    def __init__(self, path):
+        self.viewer = socket.socket(socket.AF_UNIX)
+        self.viewer.settimeout(20)
+        self.viewer.connect(str(path))
+        self.viewer.sendall(self.read(12))
+        self.read(self.read(1)[0])
+        self.viewer.sendall(b"\x01")
+        assert self.read(4) == bytes(4), "the emulator refuses the viewer"
+        self.viewer.sendall(b"\x01")
+        self.read(struct.unpack(">20xI", self.read(24))[0])
+        self.viewer.sendall(struct.pack(">BxHi", 2, 1, self.LED_STATE))
+
+    def read(self, size):
+        data = b""
+        while len(data) < size:
+            part = self.viewer.recv(size - len(data))
+            assert part, "the emulator closed the connection"
+            data += part
+        return data
+
+    def caps_lock(self, on):
+        """Wait for the light. The emulator sends each change."""
+        while True:
+            head = struct.unpack(">BxH8xi", self.read(16))
+            assert head == (0, 1, self.LED_STATE), head
+            if bool(self.read(1)[0] & self.CAPS_LOCK) == on:
+                return
+
+
 class Keyboard(Desktop):
     def __init__(self, port, capture, monitor):
         super().__init__(CranosClient("127.0.0.1", port), capture)
@@ -30,6 +66,10 @@ class Keyboard(Desktop):
         """Press the keys together, then release them."""
         keys = [{"type": "qcode", "data": key} for key in keys]
         qmp_exec(self.monitor, "send-key", {"keys": keys, "hold-time": 40})
+
+    def key(self, name, down):
+        event = {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}
+        qmp_exec(self.monitor, "input-send-event", {"events": [event]})
 
     def type(self, text):
         """Press the US key of each character. A capital letter holds Shift."""
@@ -60,6 +100,95 @@ class Keyboard(Desktop):
 
     def config(self):
         return self.get("/config")["keyboard"]
+
+
+def held_keys(d):
+    def query():
+        return d.get("/desktop")["launcher_query"]
+
+    def rests():
+        """The text that stays the same."""
+        time.sleep(0.5)
+        text = query()
+        time.sleep(1)
+        assert query() == text, (text, query())
+        return text
+
+    d.layouts("us")
+    d.tap("alt", "spc")
+    d.state(launcher=True)
+    d.type("x")
+    d.key("a", True)
+    wait(lambda: len(query()) > 4, query)
+    d.key("a", False)
+    text = rests()
+    assert text == "x" + "a" * (len(text) - 1), text
+    d.key("backspace", True)
+    wait(lambda: not query(), query)
+    d.key("backspace", False)
+    # The key that a person pressed last repeats.
+    d.key("a", True)
+    d.key("b", True)
+    wait(lambda: len(query()) > 4, query)
+    d.key("a", False)
+    count = len(query())
+    wait(lambda: len(query()) > count, query)
+    d.key("b", False)
+    text = rests()
+    assert text == "a" + "b" * (len(text) - 1), text
+    d.tap("esc")
+    d.tap("esc")
+    d.state(launcher=False)
+    print("PASS A held key repeats until its release", flush=True)
+
+
+def unplugged_keyboard(d):
+    query = lambda: d.get("/desktop")["launcher_query"]
+    d.tap("alt", "spc")
+    d.state(launcher=True)
+    d.key("a", True)
+    wait(lambda: len(query()) > 2, query)
+    qmp_exec(d.monitor, "device_del", {"id": "keys"})
+    wait(lambda: (text := query(), time.sleep(1))[0] == query(), "the key of a keyboard that is gone repeats")
+    d.key("a", False)
+    qmp_exec(d.monitor, "device_add", {"driver": "usb-kbd", "id": "keys", "bus": "usb.0"})
+    wait(lambda: d.tap("ctrl", "a") or d.tap("backspace") or not query(), "the new keyboard does not work", 60)
+    d.tap("esc")
+    d.state(launcher=False)
+    print("PASS A keyboard goes away with a held key, and the next one works", flush=True)
+
+
+def shortcuts_with_one_letter(d):
+    """R reads the state of the computer again and shows the top of the page."""
+    d.layouts("us,ru")
+    d.post("/desktop", {"action": "system_tab", "tab": "keyboard"})
+    place = lambda: d.controls(tag="keyboard:add")[0]["y"]
+    top = place()
+    for layout in ("us", "ru"):
+        d.state(keyboard_layout=layout)
+        d.tap("end")
+        wait(lambda: place() < top, "the page does not move")
+        d.tap("r")
+        wait(lambda: place() == top, f"R does nothing with the layout {layout}")
+        d.tap(*SWITCH)
+    d.state(keyboard_layout="us")
+    d.post("/desktop", {"action": "close", "app": "system"})
+    print("PASS A shortcut with one letter works with each layout", flush=True)
+
+
+def light_of_caps_lock(d):
+    lights = Lights(d.monitor.with_name("screen"))
+    lights.caps_lock(False)
+    for on in (True, False, True, False):
+        d.tap("caps_lock")
+        lights.caps_lock(on)
+        d.state(caps_lock=on)
+    # The keyboard answers the light and reports a key at the same time.
+    for on in (True, False):
+        d.tap("caps_lock")
+        d.field("ab", "AB" if on else "ab")
+        lights.caps_lock(on)
+    print("PASS The keyboard shows the light of Caps Lock", flush=True)
 
 
 def types_with_each_layout(d):
@@ -186,7 +315,8 @@ def main():
             disk.truncate(64 << 20)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root, linux], check=True)
         build_image(str(args.efi), str(esp), None, net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        qmp = ("-qmp", f"unix:{monitor},server=on,wait=off")
+        qmp = ("-qmp", f"unix:{monitor},server=on,wait=off", "-vnc", f"unix:{tmp / 'screen'}")
+        daily = held_keys, shortcuts_with_one_letter, light_of_caps_lock
 
         def step(name, *checks):
             capture = args.capture and args.capture / name
@@ -205,10 +335,11 @@ def main():
             assert d.config() == {"chosen": "de,us", "layouts": "de,us", "found": False}, d.config()
             print("PASS The list stays after a restart and starts with its first layout", flush=True)
 
-        usb = (*machine_without_ps2(), "-device", "qemu-xhci,id=usb", "-device", "usb-kbd,bus=usb.0")
+        usb = (*machine_without_ps2(), "-device", "qemu-xhci,id=usb", "-device", "usb-kbd,id=keys,bus=usb.0")
         probe(tmp, esp, volumes=(linux,), extra_devices=(*usb, *qmp),
-              exercise=step("usb", the_page_of_the_settings, types_with_each_layout, lambda d: d.layouts("de,us")))
-        probe(tmp, esp, extra_devices=qmp, exercise=step("ps2", kept, types_with_each_layout))
+              exercise=step("usb", the_page_of_the_settings, types_with_each_layout, *daily, unplugged_keyboard,
+                            lambda d: d.layouts("de,us")))
+        probe(tmp, esp, extra_devices=qmp, exercise=step("ps2", kept, types_with_each_layout, *daily))
 
 
 if __name__ == "__main__":

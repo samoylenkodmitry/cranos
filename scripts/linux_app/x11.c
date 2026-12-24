@@ -35,10 +35,6 @@ static int is_app_window(const XWindowAttributes *attr) {
 // This program takes event 9. The number of windows is exact, also zero.
 #define SURFACE_META_ASKS 8ULL
 static volatile sig_atomic_t g_force_present = 0;
-static void on_x11_sighup(int sig) {
-    (void)sig;
-    g_force_present = 1;
-}
 #ifndef CRANOS_X11_CALL_TEST
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
@@ -619,7 +615,6 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     int last_meta_csd = -1;
     unsigned last_meta_wins = 0;
     unsigned meta_ticks = 0;
-    signal(SIGHUP, on_x11_sighup);
 #endif
     for (;;) {
         int forced = 0;
@@ -801,7 +796,17 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 }
 
 #if !defined(CRANOS_X11_TEST) && !defined(CRANOS_X11_CALL_TEST)
-int main(void) {
+static void on_x11_sighup(int sig) {
+    (void)sig;
+    g_force_present = 1;
+}
+
+int main(int argc, char **argv) {
+    /* A guest asks a new copy of this program if it starts with the libraries of its image. */
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
+    /* A Wayland program can show its window before this bridge has a display. A copy of the memory
+     * from that moment sends SIGHUP at its start. Without a handler the signal ends the session. */
+    signal(SIGHUP, on_x11_sighup);
     const char *ctl_fifo = "/tmp/cranos-ctl.fifo";
     unlink(ctl_fifo);
     (void)mkfifo(ctl_fifo, 0600);

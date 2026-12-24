@@ -8,10 +8,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -584,6 +587,30 @@ sys.exit(4)
                 display.bind(str(path))
                 check("$$", 0, 0)
                 check("9999999", 1, 0)
+
+
+class X11BridgeSignalTests(unittest.TestCase):
+    def test_a_memory_copy_from_before_the_display_keeps_the_bridge(self):
+        with tempfile.TemporaryDirectory(prefix="cranos-x11-") as directory:
+            td = Path(directory)
+            source = td / "x11.c"
+            source.write_text((HERE / "x11.c").read_text(encoding="utf-8").replace("/tmp/", f"{td}/"), encoding="utf-8")
+            built = subprocess.run(["cc", f"-I{HERE}", source, "-lX11", "-lXtst", "-lXdamage", "-o", td / "x11"],
+                                   capture_output=True, text=True)
+            if built.returncode:
+                self.skipTest("needs the X11 libraries of Linux")
+            bridge = subprocess.Popen([td / "x11"], env={"DISPLAY": f"unix:{td}/no-display"},
+                                      stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 5
+                while not (td / "cranos-ctl.fifo").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                bridge.send_signal(signal.SIGHUP)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    bridge.wait(0.5)
+            finally:
+                bridge.kill()
+                bridge.wait()
 
 
 class LaunchNvencDiscoveryTests(unittest.TestCase):
@@ -1743,6 +1770,32 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         self.assertIn("if [[ ! -c /dev/snd/pcmC0D1c && -r /proc/modules ]]; then", launch_src)
         render_src = (HERE / "render.sh").read_text(encoding="utf-8")
         self.assertIn("if [[ ! -c /dev/dri/renderD128 ]]; then", render_src)
+
+
+    def test_an_older_image_gets_the_font_rules(self) -> None:
+        launch = (HERE / "launch.sh").read_text(encoding="utf-8")
+        start = launch.index("mkdir -p /etc\n")
+        part = launch[start:launch.index("read -r uuid", start)]
+        line = "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>"
+        rules = (HERE / "fonts.conf").read_text(encoding="utf-8")
+        for text, tools, want in ((line, True, rules), (line, False, line), ("own settings", True, "own settings"),
+                                  (None, True, None)):
+            with self.subTest(text=text, tools=tools), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "mnt/etc/fonts/conf.d").mkdir(parents=True)
+                (root / "mnt/etc/hosts").write_text("hosts", encoding="utf-8")
+                if text:
+                    (root / "mnt/etc/fonts/fonts.conf").write_text(text, encoding="utf-8")
+                if tools:
+                    (root / "mnt/cranos").mkdir()
+                    shutil.copy(HERE / "fonts.conf", root / "mnt/cranos/fonts.conf")
+                script = re.sub(r"(?<![\w$.}])/(mnt|etc)(?=[/\s;]|$)", rf"{root}/\1", part, flags=re.M)
+                subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, env={"PATH": os.environ["PATH"]})
+                fonts = root / "etc/fonts"
+                self.assertEqual(fonts.is_symlink(), want != rules)
+                self.assertTrue((fonts / "conf.d").is_dir() and (root / "etc/hosts").read_text() == "hosts")
+                found = (fonts / "fonts.conf").read_text(encoding="utf-8") if (fonts / "fonts.conf").exists() else None
+                self.assertEqual(found, want)
 
     def test_live_grant_passthrough_and_rust_vr_launcher_delegation(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")

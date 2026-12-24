@@ -8,6 +8,7 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod blk_channel;
 mod block;
 mod boot_slots;
 mod boot_trace;
@@ -65,6 +66,7 @@ mod iso9660;
 mod kvm;
 mod llm_session;
 mod mem;
+mod memory_check;
 mod net;
 mod net_tasks;
 mod npt;
@@ -1249,6 +1251,9 @@ impl BootAutostart {
         ui: &mut CranposeHost,
     ) -> bool {
         if self.pending.is_empty() {
+            if !live_window::has_apps() {
+                tools::renew_old_template();
+            }
             if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
                 self.warmed_base_pool = true;
                 if !live_window::has_apps() {
@@ -5309,6 +5314,10 @@ fn kernel_main(
                     s.scroll_app_to_top(desktop::AppId::Triage);
                     s.notify();
                 }
+                UiAction::CheckMemory => {
+                    memory_check::again();
+                    shared.borrow_mut().notify();
+                }
                 UiAction::RefreshStorage => {
                     let storage = system_config::discover_storage_snapshot();
                     let mut s = shared.borrow_mut();
@@ -7140,6 +7149,8 @@ fn kernel_main(
             && !saving
             && !nvme::background::ready_before_idle()
         {
+            memory_check::turn();
+            memory_check::tell(&shared);
             smp::idle_wait_tick();
         }
     }

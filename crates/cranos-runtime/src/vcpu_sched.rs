@@ -320,6 +320,12 @@ impl PoolScheduler {
         self.runq.len()
     }
 
+    /// A vCPU runs or waits for a worker.
+    pub fn has_work(&self) -> bool {
+        !self.runq.is_empty()
+            || self.vcpus.iter().flatten().any(|vcpu| matches!(vcpu.state, VcpuRunState::Running { .. }))
+    }
+
     /// The time at which a busy worker must return for a halted vCPU. Only [`Self::pick_next`] looks
     /// at the timers. An idle worker sets its own alarm for them, so the busy ones can go on.
     pub fn next_deadline(&self) -> Option<u64> {

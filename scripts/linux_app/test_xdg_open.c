@@ -1,8 +1,11 @@
 /* Checks what xdg-open sends. The test prints one frame for the Rust test of the desktop. */
 #include <assert.h>
 #include <stdint.h>
+#include <sys/wait.h>
 #define CRANOS_REQUEST_TEST 1
-#define CRANOS_PACKAGE_OPEN "/bin/echo"
+#define CRANOS_PACKAGE_OPEN image_open[0]
+#define CRANOS_IMAGE_OPEN image_open[1]
+static const char *image_open[2] = {"/no/xdg-open.package", "/proc/self/exe"};
 #define main xdg_open_main
 #include "xdg_open.c"
 #undef main
@@ -63,6 +66,19 @@ int main(int argc, char **argv) {
     char *none[] = {"xdg-open", NULL}, *flag[] = {"xdg-open", "--bad", NULL};
     frames = 0;
     assert(xdg_open_main(1, none) == 1 && xdg_open_main(2, flag) == 1 && frames == 0);
+
+    /* A file goes to the script of the package. This program never starts itself for it. */
+    assert(run("/tmp/note.txt") == 3 && frames == 0);
+    static const char *const place[][2] = {{"/bin/true", "/bin/false"}, {"/no/xdg-open.package", "/bin/true"}};
+    for (size_t i = 0; i < 2; i++) {
+        int status;
+        pid_t child = fork();
+        if (child == 0) {
+            memcpy(image_open, place[i], sizeof(image_open));
+            _exit(run("/tmp/note.txt"));
+        }
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
     puts("test_xdg_open: all assertions passed");
     return 0;
 }

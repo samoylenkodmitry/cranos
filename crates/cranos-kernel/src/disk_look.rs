@@ -26,6 +26,10 @@ pub fn start() {
     });
 }
 
+pub fn is_running() -> bool {
+    LOOK.lock().is_running()
+}
+
 /// Looks for programs because the person asked for it.
 pub fn find_programs() {
     TELL.store(true, Ordering::Relaxed);

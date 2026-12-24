@@ -50,7 +50,7 @@ use cranvr_proto::fec::ParityController;
 use cranvr_proto::identity::{Identity, KEY_LEN, fingerprint, format_code, to_hex};
 use cranvr_proto::media::{DEFAULT_SHARD_LEN, FrameMeta};
 use cranvr_proto::message::{
-    AudioFormat, CaptureKind, CaptureOrigin, ClientCaps, ClientCaptureCommand, ClientDatagram,
+    AudioFormat, CaptureKind, ClientCaps, ClientCaptureCommand, ClientDatagram,
     ClientMsg, Cursor, CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo,
     DisplayList, Focus, HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow,
     Pong, Recording, RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget,
@@ -65,13 +65,15 @@ use crate::net::{self, CRANVR_MEDIA_PORT, CRANVR_PORT, IfaceId, LinkKind, UdpSub
 use crate::vr_bench::{self, BENCH_CHANNEL, BenchOutcome, RecommendBench};
 use crate::vr_captures::{
     self, ActiveMp4Recording, BareMetalClientCaptureReceiver, ClientCaptureNotice, ParameterSets,
-    RecordingTarget, cut_desktop_polygon, encode_desktop_screenshot_png, inspect_annex_b,
+    RecordingTarget, Then, cut_desktop_polygon, encode_desktop_screenshot_png, inspect_annex_b,
     save_capture,
 };
 use crate::vr_menu::{self, SessionMenuView};
 use crate::{cpu, fb, kprintln, vr_runtime};
 
 const HOST_DISPLAY_NAME: &str = "CranOS";
+const SAVES_SCREENSHOT: &str = "Saving the screenshot...";
+const SAVES_RECORDING: &str = "Saving the recording...";
 const MAX_LIFTED_SLOTS: usize = 3; // Channels 1, 2, 3 (ch 3 yields to crop recorder when active)
 const CROP_RECORDER_CHANNEL: usize = 3;
 const CROP_RECORDER_STREAM: u8 = 255;
@@ -743,11 +745,10 @@ impl VrHostState {
                 sess.frames_sent()
             );
             if let Some(rec) = sess.active_recording.take() {
-                match rec.finish_and_store() {
-                    Ok((saved, summary)) => {
+                match rec.finish_and_store(Then::Nothing) {
+                    Ok(summary) => {
                         kprintln!(
-                            "[vr] finalized MP4 on disconnect: {} ({} frames, {} ms)",
-                            saved.user_note("Saved"),
+                            "[vr] finalized MP4 on disconnect ({} frames, {} ms)",
                             summary.video_frames,
                             summary.duration_ms
                         );
@@ -1909,13 +1910,10 @@ impl VrHostState {
                                 "image/png",
                                 "cutout",
                                 out.png.clone(),
+                                Then::Nothing,
                             )
                             .ok()
-                            .map(|saved| {
-                                saved
-                                    .persisted_path
-                                    .unwrap_or_else(|| format!("/vr/captures/{}", saved.name))
-                            });
+                            .map(|name| format!("/vr/captures/{name}"));
                             CutoutImage {
                                 id: req.id,
                                 size_px: out.size_px,
@@ -2219,8 +2217,9 @@ impl VrHostState {
                             .and_then(|s| s.screenshot_state.note.clone())
                             .or_else(|| Some(String::from("Screenshot requested.")));
                     } else {
-                        notice = Some(match vr_captures::capture_desktop_screenshot_now() {
-                            Ok(saved) => saved.user_note("Saved"),
+                        let then = Then::Toast("Saved");
+                        notice = Some(match vr_captures::capture_desktop_screenshot("cranvr-screenshot", then) {
+                            Ok(_) => String::from(SAVES_SCREENSHOT),
                             Err(err) => err,
                         });
                     }
@@ -2553,18 +2552,16 @@ impl VrHostState {
         }
         if let Some(rec) = sess.active_recording.take() {
             let was_crop = matches!(rec.target, RecordingTarget::CropChannel { .. });
-            match rec.finish_and_store() {
-                Ok((saved, summary)) => {
-                    let note = saved.user_note("Saved");
+            match rec.finish_and_store(Then::Headset(CaptureKind::Video, "Saved")) {
+                Ok(summary) => {
                     kprintln!(
-                        "[vr] recording finished: {} ({}x{}, {} frames, {} ms)",
-                        note,
+                        "[vr] recording finished ({}x{}, {} frames, {} ms)",
                         summary.width,
                         summary.height,
                         summary.video_frames,
                         summary.duration_ms
                     );
-                    sess.set_recording_note(false, Some(note));
+                    sess.set_recording_note(false, Some(String::from(SAVES_RECORDING)));
                 }
                 Err(err) => {
                     sess.set_recording_note(false, Some(err));
@@ -2691,7 +2688,7 @@ impl VrHostState {
         self.begin_channel_close(CROP_RECORDER_CHANNEL);
         if let Some(sess) = self.session.as_mut() {
             if let Some(prev) = sess.active_recording.take() {
-                let _ = prev.finish_and_store();
+                let _ = prev.finish_and_store(Then::Nothing);
             }
             let codec = sess.preferred_video_codec();
             match ActiveMp4Recording::start(
@@ -2747,33 +2744,24 @@ impl VrHostState {
             );
             return;
         };
-        let note = match self.snapshot_display_into_scratch(grant, 0) {
-            Ok(meta) => {
-                let pixels = &self.capture_scratch[..meta.byte_len];
-                match encode_desktop_screenshot_png(
-                    meta.width,
-                    meta.height,
-                    meta.stride_bytes as usize,
-                    meta.pixel_format,
-                    pixels,
-                ) {
-                    Ok(png) => match save_capture(
-                        "cranvr-screenshot",
-                        "png",
-                        "image/png",
-                        "screenshot",
-                        png,
-                    ) {
-                        Ok(saved) => saved.user_note("Saved"),
-                        Err(err) => err,
-                    },
-                    Err(err) => err,
-                }
-            }
-            Err(status) => format!("Screenshot failed ({status:?})."),
+        let saves = match self.snapshot_display_into_scratch(grant, 0) {
+            Ok(meta) => encode_desktop_screenshot_png(
+                meta.width,
+                meta.height,
+                meta.stride_bytes as usize,
+                meta.pixel_format,
+                &self.capture_scratch[..meta.byte_len],
+            )
+            .and_then(|png| {
+                let then = Then::Headset(CaptureKind::Screenshot, "Saved");
+                save_capture("cranvr-screenshot", "png", "image/png", "screenshot", png, then)
+            }),
+            Err(status) => Err(format!("Screenshot failed ({status:?}).")),
         };
         if let Some(sess) = self.session.as_mut() {
-            sess.set_screenshot_note(false, Some(note));
+            let failure = saves.err();
+            let text = failure.clone().unwrap_or_else(|| String::from(SAVES_SCREENSHOT));
+            sess.set_screenshot_note(failure.is_none(), Some(text));
             let _ = sess.core.send_control(
                 &HostMsg::Screenshot(sess.screenshot_state.clone()),
                 out_tcp,
@@ -2843,34 +2831,47 @@ impl VrHostState {
                     );
                 }
             },
-            ClientCaptureNotice::Saved { kind, origin, saved } => {
-                let label = match origin {
-                    CaptureOrigin::ScreenShare => saved.user_note("Saved"),
-                    CaptureOrigin::LibrarySync => saved.user_note("Synced"),
-                };
-                kprintln!("[vr] headset capture stored: {} (/vr/captures/{})", label, saved.name);
-                match kind {
-                    CaptureKind::Screenshot => {
-                        sess.screen_share_capturing = false;
-                        sess.set_screenshot_note(false, Some(label));
-                        let _ = sess.core.send_control(
-                            &HostMsg::Screenshot(sess.screenshot_state.clone()),
-                            &mut out_tcp,
-                        );
-                    }
-                    CaptureKind::Video => {
-                        sess.screen_share_recording = false;
-                        sess.set_recording_note(sess.active_recording.is_some(), Some(label));
-                        let _ = sess.core.send_control(
-                            &HostMsg::Recording(sess.recording_state.clone()),
-                            &mut out_tcp,
-                        );
-                    }
-                }
+            ClientCaptureNotice::Received(CaptureKind::Screenshot) => {
+                sess.screen_share_capturing = false;
+                sess.set_screenshot_note(true, Some(String::from(SAVES_SCREENSHOT)));
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::Screenshot(sess.screenshot_state.clone()), &mut out_tcp);
+            }
+            ClientCaptureNotice::Received(CaptureKind::Video) => {
+                sess.screen_share_recording = false;
+                sess.set_recording_note(sess.active_recording.is_some(), Some(String::from(SAVES_RECORDING)));
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
             }
         }
         let transport = sess.transport;
         self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+    }
+
+    /// Tells the headset that a capture is on the disk, or why not.
+    fn send_capture_notes(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        while let Some((kind, note)) = vr_captures::take_headset_note() {
+            self.local_notice = Some(note.clone());
+            let Some(sess) = self.session.as_mut() else { continue };
+            sess.menu_notice = Some(note.clone());
+            let state = match kind {
+                CaptureKind::Screenshot => {
+                    sess.set_screenshot_note(sess.screen_share_capturing, Some(note));
+                    HostMsg::Screenshot(sess.screenshot_state.clone())
+                }
+                CaptureKind::Video => {
+                    let running = sess.screen_share_recording || sess.active_recording.is_some();
+                    sess.set_recording_note(running, Some(note));
+                    HostMsg::Recording(sess.recording_state.clone())
+                }
+            };
+            let mut out_tcp = Vec::new();
+            let _ = sess.core.send_control(&state, &mut out_tcp);
+            let transport = sess.transport;
+            self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        }
     }
 
     fn snapshot_display_into_scratch(
@@ -4187,6 +4188,7 @@ pub fn poll() {
         st.poll_nvenc_events(now_ns, &mut outbox);
         st.poll_recommend_bench(now_ns, &mut outbox);
         st.pump_nvenc_channels(now_ns);
+        st.send_capture_notes(now_ns, &mut outbox);
         st.poll_cursor_and_session_updates(now_ns, &mut outbox);
 
         // Flush any USB frames queued during session/NVENC work.

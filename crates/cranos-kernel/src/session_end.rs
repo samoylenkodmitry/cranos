@@ -355,8 +355,8 @@ pub fn poll() -> Option<Goal> {
     let programs = programs();
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
         match storage_bridge::poll_last_eject() {
-            // The last changes of the settings go to the boot partition.
-            Disks::Clean if crate::fat32::is_saving() => Disks::Saving,
+            // The last pictures and changes of the settings go to the FAT volumes.
+            Disks::Clean if crate::vr_captures::is_saving() || crate::fat32::is_saving() => Disks::Saving,
             disks => disks,
         }
     } else {

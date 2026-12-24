@@ -1,4 +1,5 @@
-//! Programs that ended without a wish of the person. The desktop shows a panel for each of them.
+//! Programs that ended without a wish of the person, and programs whose home is closed. The desktop
+//! shows a panel for each of them.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -46,6 +47,8 @@ pub struct Panel<P> {
     pub name: String,
     /// The way to start the program again. `None` for a program without an entry in the catalog.
     pub program: Option<P>,
+    /// The program did not start, because nobody can write to its home. This text says why.
+    pub closed_home: Option<String>,
 }
 
 /// The panels in the order of the ends. A panel stays until the person closes it.
@@ -61,13 +64,13 @@ impl<P: PartialEq> Panels<P> {
     }
 
     /// A second end of the same program takes the place of the first one.
-    pub fn add(&mut self, name: String, program: Option<P>) {
+    pub fn add(&mut self, name: String, program: Option<P>, closed_home: Option<String>) {
         self.panels.retain(|panel| panel.name != name || panel.program != program);
         if self.panels.len() == MAX_PANELS {
             self.panels.remove(0);
         }
         self.last_id += 1;
-        self.panels.push(Panel { id: self.last_id, name, program });
+        self.panels.push(Panel { id: self.last_id, name, program, closed_home });
     }
 
     pub fn take(&mut self, id: u64) -> Option<Panel<P>> {

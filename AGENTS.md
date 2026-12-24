@@ -2,7 +2,11 @@
 
 Read [the architecture](docs/architecture.md) and [the active roadmap](https://github.com/samoylenkodmitry/cranos/issues/1) before planning a feature. Work in dependency order. Update the issue with merged evidence and the next unverified step.
 
-Keep the [container model](docs/architecture.md#the-container-model) in each change. Our own software comes first. Each Linux or Windows program runs in its own container or in a shared one. A start forks a stored, prewarmed container or a kept program, also after a cold power on. Never replace this with a cold boot, a `chroot` or a mount of an installed Linux system. The partition of an installed Linux system is plain storage for the folder `cranos` and nothing else. An installed Windows can be a container and storage. As a container it only reads the real disks. Each program behaves in the same way. Never add code for the name of one program. Name a gap in issue 415 before you work around it.
+Read the [container model](docs/architecture.md#the-container-model) before changing app launch or storage. Native apps come first. Every legacy Linux or Windows app runs in a dedicated or shared container. A launch reuses a compatible running group or starts from a stored, prewarmed container, even after a cold power-on. The app then starts or resumes. Closing one app must preserve the others in its group.
+
+CranOS owns the window frame and controls. Keep window actions consistent across native and legacy apps. Use declared capabilities and container settings. Never select behavior by app name, executable name or window title.
+
+An installed Windows system can supply a prewarmed container and storage. The guest keeps changes to the system image in a separate layer. A Linux partition can hold CranOS files under `cranos`. Never use the installed Arch Linux system as the runtime. Never mount its system root for an app or enter it with `chroot`. Record gaps in [issue 415](https://github.com/samoylenkodmitry/cranos/issues/415).
 
 CranOS remains the bare-metal host. A Linux or macOS result can establish a comparison. A compatibility milestone needs a run under CranOS. Keep personal applications and machine-specific logs outside the public tree.
 

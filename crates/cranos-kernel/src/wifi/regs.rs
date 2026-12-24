@@ -103,15 +103,32 @@ pub const SCAN_PRIORITY_EXT_6: u32 = 6;
 pub const SESSION_PROTECT_CONF_ASSOC: u32 = 0;
 pub const FW_CTXT_INVALID: u32 = 0xFFFF_FFFF;
 pub const STA_TYPE_LINK: u8 = 0;
+pub const STA_FLG_MAX_AGG_SIZE_SHIFT: u32 = 19;
+pub const STA_FLG_MAX_AGG_SIZE_MSK: u32 = 0x0F << STA_FLG_MAX_AGG_SIZE_SHIFT;
+pub const STA_FLG_AGG_MPDU_DENS_SHIFT: u32 = 23;
+pub const STA_FLG_AGG_MPDU_DENS_MSK: u32 = 0x07 << STA_FLG_AGG_MPDU_DENS_SHIFT;
+pub const STA_FLG_FAT_EN_20MHZ: u32 = 0 << 26;
+pub const STA_FLG_FAT_EN_40MHZ: u32 = 1 << 26;
+pub const STA_FLG_FAT_EN_80MHZ: u32 = 2 << 26;
 pub const STA_FLG_FAT_EN_MSK: u32 = 3 << 26;
+pub const STA_FLG_MIMO_EN_SISO: u32 = 0 << 28;
+pub const STA_FLG_MIMO_EN_MIMO2: u32 = 1 << 28;
 pub const STA_FLG_MIMO_EN_MSK: u32 = 3 << 28;
 pub const MAC_FLG_SHORT_SLOT: u32 = 1 << 4;
+pub const MAC_QOS_FLG_UPDATE_EDCA: u32 = 1 << 0;
+pub const MAC_QOS_FLG_TGN: u32 = 1 << 1;
 pub const MAC_FILTER_ACCEPT_GRP: u32 = 1 << 2;
 pub const MAC_FILTER_IN_BEACON: u32 = 1 << 6;
 pub const SCD_QUEUE_ADD: u32 = 0;
 pub const SCD_QUEUE_REMOVE: u32 = 1;
 pub const TX_QUEUE_CFG_ENABLE_QUEUE: u16 = 1 << 0;
 pub const TFD_QUEUE_CB_SIZE_256: u8 = 5;
+
+pub const PHY_CHANNEL_MODE20: u8 = 0;
+pub const PHY_CHANNEL_MODE40: u8 = 1;
+pub const PHY_CHANNEL_MODE80: u8 = 2;
+pub const PHY_VHT_CTRL_POS_1_BELOW: u8 = 0x0;
+pub const PHY_VHT_CTRL_POS_1_ABOVE: u8 = 0x4;
 
 pub const SF_FULL_ON: u32 = 1;
 pub const SF_INIT_OFF: u32 = 3;
@@ -120,8 +137,16 @@ pub const SF_W_MARK_SCAN: u32 = 4096;
 pub const SF_LONG_DELAY_AGING_TIMER: u32 = 1_000_000;
 
 pub const TLC_MNG_CH_WIDTH_20MHZ: u8 = 0;
+pub const TLC_MNG_CH_WIDTH_40MHZ: u8 = 1;
+pub const TLC_MNG_CH_WIDTH_80MHZ: u8 = 2;
 pub const TLC_MNG_MODE_NON_HT: u8 = 0;
+pub const TLC_MNG_MODE_HT: u8 = 1;
+pub const TLC_MNG_MODE_VHT: u8 = 2;
 pub const TLC_MNG_CHAIN_A_MSK: u8 = 1 << 0;
+pub const TLC_MNG_CHAIN_B_MSK: u8 = 1 << 1;
+pub const TLC_MNG_CFG_FLAGS_STBC_MSK: u16 = 1 << 0;
+pub const TLC_MNG_CFG_FLAGS_LDPC_MSK: u16 = 1 << 1;
+pub const TLC_NOTIF_FLAG_RATE: u32 = 1 << 0;
 
 pub const TX_STATUS_MSK: u16 = 0x00FF;
 pub const TX_STATUS_SUCCESS: u16 = 0x01;
@@ -232,6 +257,7 @@ pub const DP_RLC_CONFIG: u8 = 0x08;
 pub const DP_TLC_MNG_CONFIG: u8 = 0x0F;
 pub const DP_SCD_QUEUE_CONFIG: u8 = 0x17;
 pub const DP_SEC_KEY: u8 = 0x18;
+pub const DP_TLC_MNG_UPDATE_NOTIF: u8 = 0xF7;
 
 // SEC_KEY_CMD flags (DATA_PATH_GROUP / DP_SEC_KEY)
 pub const SEC_KEY_FLAG_CIPHER_CCMP: u32 = 0x02;
@@ -269,6 +295,7 @@ pub const TX_FLAGS_CMD_RATE: u32 = 1 << 0;
 pub const TX_FLAGS_ENCRYPT_DIS: u32 = 1 << 1;
 pub const TX_FLAGS_HIGH_PRI: u32 = 1 << 2;
 pub const TX_CMD_OFFLD_MH_MASK: u16 = 0x1F;
+pub const TX_CMD_OFFLD_PAD: u16 = 1 << 13;
 
 pub const fn tx_cmd_offld_mh_size(hdr_words: u16) -> u16 {
     (hdr_words & TX_CMD_OFFLD_MH_MASK) << 8
@@ -746,6 +773,24 @@ pub struct SfCfgCmd {
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
+pub struct TlcConfigCmdV3 {
+    pub sta_id: u8,
+    pub reserved1: [u8; 3],
+    pub max_ch_width: u8,
+    pub mode: u8,
+    pub chains: u8,
+    pub amsdu: u8,
+    pub flags: u16,
+    pub non_ht_rates: u16,
+    pub ht_rates: [[u16; 2]; 2],
+    pub max_mpdu_len: u16,
+    pub sgi_ch_width_supp: u8,
+    pub reserved2: u8,
+    pub max_tx_op: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
 pub struct TlcConfigCmdV4 {
     pub sta_id: u8,
     pub reserved1: [u8; 3],
@@ -758,6 +803,17 @@ pub struct TlcConfigCmdV4 {
     pub ht_rates: [[u16; 3]; 2],
     pub max_mpdu_len: u16,
     pub max_tx_op: u16,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct TlcUpdateNotif {
+    pub sta_id: u8,
+    pub reserved: [u8; 3],
+    pub flags: u32,
+    pub rate: u32,
+    pub amsdu_size: u32,
+    pub amsdu_enabled: u32,
 }
 
 #[repr(C, packed)]
@@ -894,7 +950,9 @@ const _: () = assert!(size_of::<TxQueueCfgRsp>() == 8);
 const _: () = assert!(size_of::<SessionProtCmd>() == 24);
 const _: () = assert!(size_of::<McastFilterCmd>() == 12);
 const _: () = assert!(size_of::<SfCfgCmd>() == 92);
+const _: () = assert!(size_of::<TlcConfigCmdV3>() == 28);
 const _: () = assert!(size_of::<TlcConfigCmdV4>() == 28);
+const _: () = assert!(size_of::<TlcUpdateNotif>() == 20);
 const _: () = assert!(size_of::<LtrConfigCmd>() == 32);
 const _: () = assert!(size_of::<MccUpdateCmd>() == 28);
 const _: () = assert!(size_of::<BeaconFilterCmd>() == 60);

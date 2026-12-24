@@ -77,6 +77,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod llm_worker;
 pub mod lock;
 #[cfg(all(
     any(
@@ -136,10 +137,12 @@ pub mod wifi;
 pub mod win_agent_proto;
 pub mod win_lifecycle;
 pub mod win_platform;
+pub mod windows_disk;
 pub mod worker;
 pub mod write_queue;
 pub mod xhci_init;
 pub mod xhci_quirks;
+pub mod zone_search;
 pub mod zygote;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

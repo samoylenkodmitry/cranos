@@ -108,6 +108,11 @@ pub fn app_ended(app_label: &str) -> String {
     format!("{name} ended without a warning")
 }
 
+/// The title of the panel for a program that did not start, because nobody can write to its home.
+pub fn home_closed(app_label: &str) -> String {
+    format!("{} cannot open its saved files", sanitize_short(app_label, MAX_LABEL_CHARS, "The program"))
+}
+
 /// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
 pub fn windows_vm_failure(raw_reason: &str) -> String {
     app_launch_failure("Windows 11", raw_reason)

@@ -219,8 +219,10 @@ def unused(d):
     picture = d.client.get("/screen.bmp?scale=1", timeout=45)[0]
     start = struct.unpack_from("<I", picture, 10)[0]
     assert not any(picture[start:]), "the display is not black"
-    # The person does not see the screen, so the first key goes nowhere.
-    d.type("x")
+    # The person does not see the screen, so the first key goes nowhere. This one stays down for a while.
+    for down in True, False:
+        qmp_send_events(d.qmp, [{"type": "key", "data": {"key": {"type": "qcode", "data": "x"}, "down": down}}])
+        time.sleep(3 if down else 1)
     d.control(tag="lock:password")
     assert not any("•" in c["label"] for c in d.controls()), d.controls()
     d.type(PASSWORD + "\n")

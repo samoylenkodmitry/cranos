@@ -435,6 +435,8 @@ fn lock_page(shared: &Shared) {
 
 /// The tag of the choice of the city.
 pub const TIME_ZONE: &str = "time:zone";
+/// Tag of the page that installs programs.
+pub const INSTALLER: &str = "settings:installer";
 /// Tag of the page that shows the state of the computer.
 pub const DIAGNOSTICS: &str = "settings:triage";
 
@@ -442,6 +444,7 @@ pub const DIAGNOSTICS: &str = "settings:triage";
 pub fn show_setting(s: &mut UiShared, tag: &'static str) {
     let page = match tag {
         TIME_ZONE => SystemTab::General,
+        INSTALLER => SystemTab::Installer,
         DIAGNOSTICS => SystemTab::Triage,
         _ => return,
     };
@@ -1204,6 +1207,14 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         }));
         rows.switch("container:shared", "Share the session with other apps", "", dr.share_group.is_some(), toggle(|d| {
             d.share_group = if d.share_group.is_some() { None } else { Some("desktop".into()) };
+        }));
+        let why = if dr.share_group.is_some() || !dr.mounts.is_empty() {
+            "CranOS cannot keep the programs of a shared session or with a folder yet."
+        } else {
+            "Off: CranOS never saves the memory of the program. Each start is new and takes longer."
+        };
+        rows.switch("container:keep-memory", "Keep programs after a close", why, dr.keep_memory, toggle(|d| {
+            d.keep_memory = !d.keep_memory;
         }));
         if dr.render == Some(Backend::Venus) {
             rows.switch("container:nvenc", "Video encoder", "NVENC of the graphics card", dr.nvenc, toggle(|d| {

@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+use crate::kept_memory::Rules;
 use crate::program_note::{self, ProgramNote};
 use crate::time_zone::Zone;
 use crate::venus_bridge::CardToken;
@@ -18,6 +19,9 @@ pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
 pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
 pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
 pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
+const CLEAN_MAGIC: &[u8; 8] = b"CRANCLN1";
+/// The catalog has at most so many programs.
+const MAX_CLEAN_MARKS: usize = crate::linux_app::MAX_ENTRIES;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
 pub const SNAPSHOT_COOKIE_VERSION_V2: u32 = 2;
@@ -1510,6 +1514,11 @@ pub struct SnapshotStoreSlot {
 pub struct SnapshotStoreIndex {
     pub seq: u64,
     pub slots: Vec<SnapshotStoreSlot>,
+    /// The programs without copies, see [`crate::kept_memory::mark`]. No block of the store has old
+    /// memory of such a program after the end of the wipe. A new copy takes the mark away.
+    pub clean: Vec<u64>,
+    /// A wipe began and did not end. It overwrites all free blocks.
+    pub wiping: bool,
     pub notes: Vec<ProgramNote>,
 }
 
@@ -1611,7 +1620,7 @@ impl SnapshotStoreIndex {
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
         let mut next = self.clone();
-        next.remove(key);
+        next.replace(key);
         // The old per-image bases hold no user work. Retire them on upgrade only
         // when the new system actually fits. A failed attempt leaves the index intact.
         if key == crate::linux_base::KEY {
@@ -1653,7 +1662,7 @@ impl SnapshotStoreIndex {
         }
         let used = self.note(key).map_or(0, |note| note.used);
         let mut next = self.clone();
-        next.remove(key);
+        next.replace(key);
         let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
             index.is_prepared(&slot.app_key) && index.note(&slot.app_key).is_some_and(|note| note.used < used)
         })?;
@@ -1724,6 +1733,14 @@ impl SnapshotStoreIndex {
         self.slots.len() < before
     }
 
+    /// Like [`Self::remove`] before a new copy of `key`. The chunks of a copy reach the disk before its
+    /// entry. A copy that never ends leaves them there, so the program is not clean from now on.
+    fn replace(&mut self, key: &str) {
+        self.remove(key);
+        let mark = crate::kept_memory::mark(key);
+        self.clean.retain(|clean| *clean != mark);
+    }
+
     /// Adds the entry of a finished copy as the newest one.
     pub fn add(&mut self, slot: SnapshotStoreSlot) {
         self.add_copy(slot, 0, false);
@@ -1745,6 +1762,48 @@ impl SnapshotStoreIndex {
     pub fn has_version(&self, key: &str, version: u64) -> bool {
         self.slots.iter().any(|slot| slot.app_key == key)
             && self.note(key).is_none_or(|note| note.version == version || note.version == 0)
+    }
+
+    /// Returns true when the disk can have old memory of a program without copies.
+    pub fn needs_wipe(&self, rules: &Rules) -> bool {
+        self.wiping
+            || rules.off().iter().any(|mark| !self.clean.contains(mark))
+            || self.slots.iter().any(|slot| !rules.allows(&slot.app_key))
+    }
+
+    /// Removes the entries of the programs without copies. All free blocks can have old memory of these
+    /// programs, because a removed or replaced copy leaves its blocks as they are. Returns the names of
+    /// the removed entries, `None` when a wipe with these rules runs already.
+    pub fn begin_wipe(&mut self, rules: &Rules) -> Option<Vec<String>> {
+        let refused = |slot: &SnapshotStoreSlot| !rules.allows(&slot.app_key);
+        let names: Vec<String> =
+            self.slots.iter().filter(|slot| refused(slot)).map(|slot| slot.app_key.clone()).collect();
+        let mut off = rules.off();
+        off.truncate(MAX_CLEAN_MARKS);
+        if self.wiping && names.is_empty() && off.iter().all(|mark| self.clean.contains(mark)) {
+            return None;
+        }
+        names.iter().for_each(|name| {
+            self.remove(name);
+        });
+        self.clean = off;
+        self.wiping = true;
+        Some(names)
+    }
+
+    /// Returns the place and the length of the next free blocks at `from` or behind it.
+    pub fn next_free(&self, capacity_bytes: u64, from: u64, most: u64) -> Option<(u64, u64)> {
+        const BLOCK: u64 = DISK_SNAPSHOT_ALIGN as u64;
+        let end = |slot: &SnapshotStoreSlot| {
+            slot.offset.saturating_add(slot.byte_len).div_ceil(BLOCK).saturating_mul(BLOCK)
+        };
+        let mut at = from.max(Self::DATA_BASE_OFFSET);
+        while let Some(slot) = self.slots.iter().find(|slot| slot.offset <= at && at < end(slot)) {
+            at = end(slot);
+        }
+        let next = self.slots.iter().map(|slot| slot.offset).filter(|&offset| offset > at).min();
+        let len = next.unwrap_or(capacity_bytes).min(capacity_bytes).saturating_sub(at).min(most);
+        (len > 0).then_some((at, len))
     }
 }
 
@@ -1796,6 +1855,14 @@ pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STOR
         push_u32(&mut out, s.mem_mib);
         push_u32(&mut out, s.chunk_count);
         out.push(s.vcpu_count);
+    }
+    // An older CranOS ignores the bytes behind the entries and does not write them again. The wipe then
+    // begins anew.
+    if idx.wiping || !idx.clean.is_empty() {
+        out.extend_from_slice(CLEAN_MAGIC);
+        out.push(idx.wiping as u8);
+        out.push(idx.clean.len().min(MAX_CLEAN_MARKS) as u8);
+        idx.clean.iter().take(MAX_CLEAN_MARKS).for_each(|mark| push_u64(&mut out, *mark));
     }
     if out.len() + 32 > SNAPSHOT_STORE_INDEX_BYTES {
         return Err("snapshot store index exceeds 4 KiB");
@@ -1865,8 +1932,17 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
             vcpu_count,
         });
     }
-    let notes = program_note::decode(&page[pos..SNAPSHOT_STORE_INDEX_BYTES - 32]);
-    Ok(SnapshotStoreIndex { seq, slots, notes })
+    let rest = &page[pos..SNAPSHOT_STORE_INDEX_BYTES - 32];
+    let (wiping, clean, rest) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
+    Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(rest) })
+}
+
+/// Reads the marks at the start of `rest` and returns the bytes behind them.
+fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>, &[u8])> {
+    let (head, rest) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
+    let (marks, rest) = rest.split_at_checked(head[1] as usize * 8)?;
+    let marks = marks.chunks_exact(8).map(|b| b.iter().rev().fold(0, |n, b| n << 8 | *b as u64)).collect();
+    Some((head[0] != 0, marks, rest))
 }
 
 /// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must

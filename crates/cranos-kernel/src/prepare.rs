@@ -326,9 +326,11 @@ fn leaves_home(entry: &Entry) -> bool {
     entry.has_persistent_home() && crate::system_config::default_temporary(entry)
 }
 
-/// CranOS can start this program alone, without a headset and without a folder of the person.
+/// CranOS can start this program alone, without a headset and without a folder of the person. A preparation
+/// saves memory of the program, so the switch "Keep programs after a close" is for it too.
 fn can_prepare(entry: &Entry) -> bool {
-    entry.mounts.is_empty()
+    entry.keep_memory
+        && entry.mounts.is_empty()
         && !leaves_home(entry)
         && entry.program() != "zygote"
         && !entry.vrbus

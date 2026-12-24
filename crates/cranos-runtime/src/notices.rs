@@ -319,8 +319,10 @@ impl NoticeList {
     }
 
     /// The setting has a value now, so the question for it goes.
-    pub fn answered(&mut self, setting: &str) {
+    pub fn answered(&mut self, setting: &str) -> bool {
+        let before = self.kept.len();
         self.kept.retain(|n| n.setting != Some(setting));
+        self.kept.len() < before
     }
 
     /// Keeps a message of a program. `name` comes from the desktop. A `quiet` program gets no banner.

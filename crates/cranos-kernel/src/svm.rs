@@ -5632,7 +5632,11 @@ pub async fn run_installed_with_handoff_mode(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
+        // A program that keeps no memory has no old one to miss.
+        home_number = Some(match target.keep_memory {
+            true => crate::home_mark::start(&app_key, &folder, &target.label).await,
+            false => 0,
+        });
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5773,9 +5777,10 @@ pub async fn run_installed_with_handoff_mode(
         home_number
     };
     let is_zygote = target.program() == "zygote";
-    // Mount grants, group membership, and ephemeral Temporary overrides of persistent-home apps
-    // skip app close-snapshots so they always start fresh and never clobber Saved state.
-    let allow_app_snap = !is_zygote && !ephemeral && target.mounts.is_empty();
+    // Mount grants and group membership can change between launches. A Temporary start of a program with a
+    // saved home always starts new and never replaces the saved state. The memory of a program with the
+    // switch off never becomes a copy.
+    let allow_app_snap = !is_zygote && !ephemeral && target.mounts.is_empty() && target.keep_memory;
     let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
     crate::vm_snapshot_host::make_room(&keep_snap, guest_mem_mib.min(2048) << 20).await;
     // A kept program continues with the size that it has, unless the person chose another one.

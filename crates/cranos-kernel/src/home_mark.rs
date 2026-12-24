@@ -76,8 +76,10 @@ pub fn can_keep(surface: u64) -> bool {
 
 /// The reason against a copy of the memory, for the log.
 pub fn why_not(surface: u64) -> Option<&'static str> {
-    if !save_order(surface).is_some_and(|order| order.copies()) {
-        Some("it has a folder of the computer, shares its container or holds the graphics card")
+    if !crate::live_window::keeps_memory(surface) {
+        Some("its switch \"Keep programs after a close\" is off")
+    } else if !save_order(surface).is_some_and(|order| order.copies()) {
+        Some("it has a folder of the computer, shares its container, holds the graphics card or started with the switch off")
     } else if !crate::live_window::comes_back_whole(surface) {
         Some("its image has an older display program")
     } else if !HOMES.lock().can_watch(surface) {

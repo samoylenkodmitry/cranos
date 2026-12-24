@@ -207,6 +207,54 @@ def in_container(guest: Guest, disk: int, seconds: int, quiet: int) -> None:
         wait_ended(guest, 30)
 
 
+def click(guest: Guest, disk: int, seconds: int) -> dict:
+    """Opens the editor like a click on its entry and waits for its first picture. The first click finds no
+    stored Windows, so CranOS prepares one and the program waits."""
+    guest.begin = time.monotonic()
+    reply = guest.call("/vm/uefi/launch_app", {
+        "exe": PROGRAM, "label": "Editor", "disk": f"disk:{disk}", "network": "agent"})
+    assert reply.get("ok"), reply
+    stored, told = 0.0, 0.0
+    while True:
+        state = guest.call("/vm/uefi/status")
+        agent, now = state["win_agent"], time.monotonic() - guest.begin
+        if state["windows"] == "ready":
+            stored = stored or now
+        else:
+            assert state["windows"] in ("nothing", "prepares"), state["windows"]
+        if state["started_from"] == "copy" and agent["mapped_windows"] and agent["frames_decoded"]:
+            break
+        assert not agent["launches_failed"], f"Windows did not start the program: {agent['last_launch_error']!r}"
+        assert now < seconds, f"no window: windows={state['windows']!r} phase={agent['phase']}"
+        if now - told > 20:
+            told = now
+            say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halts={state['hlt_count']} "
+                f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB")
+        time.sleep(0.02)
+    windows = [one["app"] for one in guest.call("/desktop")["windows"] if one.get("open", True)]
+    assert "guest" not in windows, "the desktop shows the screen of Windows"
+    say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied")
+    return state
+
+
+def with_programs(guest: Guest, disk: int, seconds: int) -> None:
+    """A person opens a program three times. Windows starts only once and nobody sees its screen."""
+    for _ in range(3):
+        click(guest, disk, seconds)
+        time.sleep(5)
+        guest.call("/input", {"type": "key", "code": "F4", "alt": True})
+        end = time.monotonic() + 30
+        while (state := guest.call("/vm/uefi/status"))["win_agent"]["mapped_windows"]:
+            assert time.monotonic() < end, "the program did not close"
+            time.sleep(0.2)
+        begin = time.monotonic()
+        state = wait_ended(guest, 120)
+        say(f"the container ended {time.monotonic() - begin:.0f} s after its last window: {state['shutdown_reason']!r}, "
+            f"windows={state['windows']}")
+        assert state["windows"] == "ready", state["windows"]
+
+
 def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
     def found(state: dict) -> bool:
         if state["nvme_reads"] < 2000:
@@ -228,7 +276,9 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     disk = max(guest.call("/config")["disks"], key=lambda one: one["size_mib"])["disk"]
     others = len(packets_of_guest(heads))
     try:
-        if args.container:
+        if args.programs:
+            with_programs(guest, disk, args.seconds)
+        elif args.container:
             in_container(guest, disk, args.seconds, args.quiet)
         else:
             with_desktop(guest, disk, args.network, args.seconds)
@@ -270,6 +320,7 @@ def main() -> None:
     args.add_argument("--disk", required=True, type=Path, help="a disk image with an installed Windows")
     args.add_argument("--network", choices=("none", "agent"), default="none")
     args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
+    args.add_argument("--programs", action="store_true", help="open a program like a person does")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")

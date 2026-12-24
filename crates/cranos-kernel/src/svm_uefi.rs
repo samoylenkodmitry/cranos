@@ -310,6 +310,25 @@ pub struct UefiVmLaunchConfig {
     pub container_label: Option<String>,
 }
 
+impl UefiVmLaunchConfig {
+    /// The container for the programs of a person.
+    pub fn programs(disk: String, backing: Option<ActiveWindowsBacking>, label: Option<String>) -> Self {
+        Self {
+            firmware_path: None,
+            disk_spec: Some(disk),
+            mem_mib: 4096,
+            max_ms: 0,
+            open_window: true,
+            title: Some(String::from("Windows")),
+            agent_mode: true,
+            role: Role::Programs,
+            network: GuestNetwork::Full,
+            backing_override: backing,
+            container_label: label,
+        }
+    }
+}
+
 /// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
 /// presents its Bochs VBE GOP window (and any v2 Windows agent app windows) live at 60 Hz while
 /// staying responsive to HTTP and input.
@@ -657,6 +676,7 @@ pub fn status_json() -> String {
     });
     if let Some(obj) = out.as_object_mut() {
         obj.insert(String::from("started_from"), serde_json::json!(st.started_from));
+        obj.insert(String::from("windows"), serde_json::json!(windows_base::state().name()));
         obj.insert(String::from("copy_refused"), serde_json::json!(st.copy_refused));
         obj.insert(String::from("store_error"), serde_json::json!(st.store_error));
         obj.insert(String::from("waits_for_memory"), serde_json::json!(st.waits_for_memory));

@@ -26,6 +26,8 @@ use cranos_runtime::win_snapshot::{
     WinClockAnchor, WinSnapshotError, WinSnapshotManifest, WinSourceFingerprint, WinVcpuState, sha256_bytes,
 };
 
+use cranos_runtime::windows_container::partitions;
+
 use super::*;
 use crate::svm::SAVE_ES;
 
@@ -82,19 +84,23 @@ pub(super) fn source_of(
     ram_bytes: usize,
 ) -> Result<WinSourceFingerprint, String> {
     // A disk that CranOS makes itself can stand behind the disk image.
-    let [GuestDisk { source: DiskSource::File { path, file }, total_sectors, .. }, own @ ..] = disk.namespaces.as_slice()
-    else {
-        return Err(String::from("only a guest with one disk image can be stored"));
+    let [GuestDisk { source, total_sectors, .. }, own @ ..] = disk.namespaces.as_slice() else {
+        return Err(String::from("the guest has no disk"));
+    };
+    let (path, stamp) = match source {
+        DiskSource::File { path, file } => (path.as_str(), file.stamp().map_err(String::from)),
+        DiskSource::Raw { disk_idx, hw_identity } => (hw_identity.as_str(), disk_stamp(*disk_idx)),
+        DiskSource::Memory { .. } => return Err(String::from("the guest has only disks of CranOS")),
     };
     let mut own_disks = String::new();
     for disk in own {
         let DiskSource::Memory { name, bytes } = &disk.source else {
-            return Err(String::from("only a guest with one disk image can be stored"));
+            return Err(String::from("only a guest with one own disk can be stored"));
         };
         let sum = sha256_bytes(bytes);
         own_disks += &format!("{name} {:016x} ", u64::from_be_bytes(core::array::from_fn(|i| sum[i])));
     }
-    let stamp = file.stamp().map_err(|err| format!("the disk image {path} has no stamp: {err}"))?;
+    let stamp = stamp.map_err(|err| format!("the disk {path} has no stamp: {err}"))?;
     Ok(WinSourceFingerprint {
         firmware_sha256: sha256_bytes(firmware),
         disk_rev_tag: format!("{own_disks}{path} {stamp}"),
@@ -104,6 +110,26 @@ pub(super) fn source_of(
         // Nobody can prove that a started Windows holds nothing private.
         origin: TemplateOrigin::OwnerPersonalWindows,
     })
+}
+
+/// Names the content of a whole disk with Windows. Windows changes it when it works with one of its volumes.
+/// CranOS must give the disk no other writer, because the drivers of other systems do not use these pages.
+fn disk_stamp(disk: usize) -> Result<String, String> {
+    let mut table = [0; 512];
+    let mut first = |sector: u64, to: &mut [u8; 512]| {
+        let read = crate::nvme::read_bytes(disk, sector * 512, to).is_ok();
+        if sector == 1 {
+            table = *to;
+        }
+        read
+    };
+    let starts = partitions(&mut first)?;
+    let mut sums = table.to_vec();
+    for start in starts {
+        sums.extend(crate::ntfs::restart_pages(disk, start).unwrap_or_default());
+    }
+    let sum = sha256_bytes(&sums);
+    Ok(format!("{:032x}", u128::from_be_bytes(core::array::from_fn(|i| sum[i]))))
 }
 
 /// Returns the copy when it fits the wanted guest, or the reason why it does not fit.

@@ -148,6 +148,15 @@ def exercise(cranos: Cranos) -> None:
         assert why in state["last_error"] and "SETTINGS_PROBE" not in state["serial_tail"], (case, state["last_error"])
         print(f"PASS {case}: {state['last_error']}", flush=True)
         cranos.ended()
+    # A click on a program finds the same reason. No program waits for ever.
+    reply = cranos.call("/vm/uefi/launch_app", {"exe": "tool.exe", "label": "Tool", "disk": "vol0:/cranos/asleep.img"})
+    assert reply.get("ok"), reply
+    end = time.monotonic() + 30
+    while CASES["asleep"] not in (state := cranos.status())["windows"]:
+        assert time.monotonic() < end and state["windows"] in ("nothing", "prepares"), state["windows"]
+        time.sleep(0.2)
+    cranos.ended()
+    print(f"PASS a click on a program: {state['windows']}", flush=True)
     state = start(cranos, "closed")
     found = [tuple(map(int, line)) for line in LINE.findall(state["serial_tail"])]
     print(f"closed: {found}", flush=True)

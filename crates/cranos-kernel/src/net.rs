@@ -4700,19 +4700,31 @@ impl NetStack {
                         .collect()
                 })
                 .unwrap_or_default();
-            let body = if !crate::svm_uefi::is_running() {
-                String::from("{\"ok\":false,\"error\":\"no running Windows 11 VM\"}\n")
-            } else {
-                match crate::win_agent_host::enqueue_app_launch(
-                    String::from(label),
-                    String::from(exe),
-                    args,
-                    String::from(cwd),
-                    false,
-                ) {
-                    Ok(run_id) => format!("{{\"ok\":true,\"run_id\":{run_id}}}\n"),
-                    Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                }
+            // With a disk the call does the same as a click on a program of this Windows.
+            let disk = parsed.as_ref().and_then(|v| v.get("disk")?.as_str()).map(String::from);
+            let waits = disk.filter(|_| !crate::svm_uefi::is_running() || crate::svm_uefi::is_preparing());
+            let opens = waits.is_some();
+            let network = parsed.as_ref().and_then(|v| crate::svm_uefi::GuestNetwork::parse(v.get("network")?.as_str()?));
+            let container = waits.map(|disk| {
+                let mut container = crate::svm_uefi::UefiVmLaunchConfig::programs(disk, None, None);
+                container.network = network.unwrap_or(container.network);
+                container
+            });
+            let sent = container
+                .map_or(Ok(()), crate::svm_uefi::windows_base::open)
+                .map_err(String::from)
+                .and_then(|()| {
+                    crate::win_agent_host::enqueue_app_launch(
+                        String::from(label),
+                        String::from(exe),
+                        args,
+                        String::from(cwd),
+                        opens,
+                    )
+                });
+            let body = match sent {
+                Ok(run_id) => format!("{{\"ok\":true,\"run_id\":{run_id}}}\n"),
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/uefi/recovery_desktop" {

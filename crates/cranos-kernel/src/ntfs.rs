@@ -689,6 +689,13 @@ pub fn windows_disk<D: Disk>(disk_idx: D, part_num: usize, byte_start: u64) -> W
     WindowsDisk::new(flags, log.as_deref(), &vol.hiberfile())
 }
 
+/// The two pages that Windows writes again at each start and at each end of its work with a volume. They
+/// have a number that only grows.
+pub fn restart_pages<D: Disk>(disk: D, part_byte_start: u64) -> Option<Vec<u8>> {
+    let volume = try_mount_ntfs(disk, 0, part_byte_start)?;
+    volume.read_file_range_mft(LOG_MFT_REC, 0, windows_disk::LOG_BYTES).ok().map(|(bytes, _)| bytes)
+}
+
 pub fn volume_count() -> usize {
     unsafe { (*(&raw const NTFS_VOLUMES)).len() }
 }

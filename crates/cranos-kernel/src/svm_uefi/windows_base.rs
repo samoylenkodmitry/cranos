@@ -46,6 +46,17 @@ pub enum State {
     Failed(String),
 }
 
+impl State {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Nothing => "nothing",
+            Self::Prepares => "prepares",
+            Self::Ready => "ready",
+            Self::Failed(why) => why,
+        }
+    }
+}
+
 pub fn state() -> State {
     if is_preparing() {
         return State::Prepares;

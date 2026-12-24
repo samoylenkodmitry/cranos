@@ -725,19 +725,7 @@ fn windows_container(
     } else {
         format!("Dedicated {}", cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows"))
     };
-    Ok(crate::svm_uefi::UefiVmLaunchConfig {
-        firmware_path: None,
-        disk_spec: Some(placement.image_path),
-        mem_mib: 4096,
-        max_ms: 0,
-        open_window: true,
-        title: Some(String::from("Windows")),
-        agent_mode: true,
-        role: crate::svm_uefi::Role::Programs,
-        network: crate::svm_uefi::GuestNetwork::Full,
-        backing_override: Some(backing),
-        container_label: Some(label),
-    })
+    Ok(crate::svm_uefi::UefiVmLaunchConfig::programs(placement.image_path, Some(backing), Some(label)))
 }
 
 /// The Windows that CranOS prepares before the first click. The catalog has a program for it.

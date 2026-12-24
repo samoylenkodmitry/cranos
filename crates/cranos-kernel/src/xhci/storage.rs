@@ -367,7 +367,8 @@ impl XhciController {
 
     /// Advances the work on each stick. No call waits for a stick.
     pub(super) fn step_sticks(&mut self) {
-        if self.sticks.is_empty() {
+        // The work of a stick stays on the desktop core.
+        if self.sticks.is_empty() || !crate::core_tls::is_bsp() {
             return;
         }
         let now = cpu::now_nanos();
@@ -598,7 +599,8 @@ pub fn keeps_awake() -> bool {
 
 fn submit(number: usize, offset: u64, len: usize, first: bool) -> Reply {
     let (answer, reply) = Answer::new();
-    if let Some(stick) = sticks().find(|stick| stick.number == number && stick.shape().is_some()) {
+    let stick = sticks().find(|stick| stick.number == number && stick.shape().is_some());
+    if let Some(stick) = stick.filter(|_| crate::core_tls::is_bsp()) {
         let request = Request { offset, len, answer };
         if first {
             stick.queue.push_front(request);
@@ -638,6 +640,9 @@ pub fn read_bytes(number: usize, offset: u64, target: &mut [u8]) -> Result<(), &
             poll_transfers_only();
             core::hint::spin_loop();
         };
+        if data.len() != part.len() {
+            return Err(Fault::Broken.text());
+        }
         part.copy_from_slice(&data);
         at += part.len() as u64;
     }

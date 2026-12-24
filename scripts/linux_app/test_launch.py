@@ -2221,6 +2221,13 @@ class CranosInitParityTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._td.cleanup()
 
+    def test_session_child_signals(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            (Path(td) / "apps").mkdir()
+            (Path(td) / "apps/probe.sh").touch()
+            result = subprocess.run([str(self._bin), "--test-child-signals", td], timeout=5)
+            self.assertEqual(result.returncode, 0, (Path(td) / "output").read_text())
+
     def test_self_tests_and_linux_fortify_production_build(self) -> None:
         res = subprocess.run([str(self._bin), "--self-test"], check=True, text=True, capture_output=True)
         self.assertIn("TEST_CRANOS_INIT_SELF_OK", res.stdout)

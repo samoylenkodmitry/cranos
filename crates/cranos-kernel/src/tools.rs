@@ -3215,6 +3215,7 @@ fn start_entry(
     profile_id: Option<String>,
     builder: Option<crate::app_installer::BuilderRun>,
 ) -> String {
+    let ephemeral = cranos_runtime::app_model::is_ephemeral_session(&target, temporary);
     if temporary {
         target.home = None;
         target.home_dir = None;
@@ -3273,7 +3274,12 @@ fn start_entry(
     let result = slot.start(|| {
         (id, async move {
             let mut builder = builder;
-            let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
+            let run = crate::svm::run_installed_with_handoff_mode(
+                &target,
+                lease.0,
+                handoff.as_ref(),
+                ephemeral,
+            );
             if let Err(reason) = run.await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
                 if builder.is_some() {
@@ -3409,7 +3415,7 @@ fn start_guest_inner(
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
-    let whole = !temporary || !target.has_persistent_home();
+    let ephemeral = cranos_runtime::app_model::is_ephemeral_session(&target, temporary);
     if temporary {
         target.home = None;
         target.home_dir = None;
@@ -3427,7 +3433,7 @@ fn start_guest_inner(
             target.mounts.push(mount);
         }
     }
-    if whole
+    if !ephemeral
         && handoff.is_none()
         && profile_id.is_none()
         && catalog_target
@@ -3490,7 +3496,12 @@ fn start_guest_inner(
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
-        let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
+        let run = crate::svm::run_installed_with_handoff_mode(
+            &target,
+            lease.0,
+            handoff.as_ref(),
+            ephemeral,
+        );
         if let Err(reason) = run.await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);

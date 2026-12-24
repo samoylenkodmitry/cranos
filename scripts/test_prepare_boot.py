@@ -101,11 +101,11 @@ class Session:
             print(self.d.get("/vm/snapshots"), "\n", self.text()[-6000:])
             raise
 
-    def click(self, name):
+    def click(self, name, temporary=False):
         """Open a program. Return its surface, its time to the first picture and the log lines."""
         at = self.log.stat().st_size
         began = time.monotonic()
-        surface = start_entry(self.d, [*COLORS, WINE].index(name), saved=name == HOME)
+        surface = start_entry(self.d, [*COLORS, WINE].index(name), saved=name == HOME and not temporary)
         if name == WINE:
             wait_present(self.d, surface, max_rtt_ms=3000, timeout_s=60)
             ms = (time.monotonic() - began) * 1000
@@ -121,6 +121,21 @@ class Session:
         assert ms < limit, f"{name}: {ms:.0f} ms"
         print(f"PASS {name} continues after {ms:.0f} ms", flush=True)
         return surface
+
+    def slots(self):
+        state = self.d.get("/vm/snapshots")
+        assert not state["saving"], state["saving"]
+        return {slot["app_key"]: slot.get("prepared", False) for slot in state["store"]["slots"]}
+
+    def leaves_copies(self, how):
+        """A Temporary start of the program with a home uses no copy of it and leaves all of them."""
+        before = self.slots()
+        surface, ms, lines = self.click(HOME, temporary=True)
+        assert "forked 'base:" in lines and "forked 'app:" not in lines, lines[-3000:]
+        self.end(surface, how)
+        time.sleep(3)
+        assert self.slots() == before, (before, self.slots())
+        return ms
 
     def end(self, surface, how):
         # The desktop closes only the window in front.
@@ -222,6 +237,24 @@ def second_boot(s, record, names, limit):
     usual("saved")
     s.prepared([HOME], 120)
     print("PASS a preparation ends when the program starts Temporary by default", flush=True)
+
+    # A Temporary start beside the saved home.
+    for how in ("quit", "close"):
+        ms = s.leaves_copies(how)
+        print(f"PASS a Temporary start leaves the prepared copy, {how}, picture after {ms:.0f} ms", flush=True)
+    s.end(s.instant(HOME, limit), "close")
+    wait_for("kept program", lambda: s.copies().get(HOME) is False, 60)
+    ms = s.leaves_copies("quit")
+    print(f"PASS a Temporary start leaves the copy of a closed program, picture after {ms:.0f} ms", flush=True)
+    s.end(s.instant(HOME, limit), "quit")
+    wait_for("preparation", lambda: (preparation() or {}).get("step") == "starts", 90)
+    hidden = preparation()["surface"]
+    surface, ms, lines = s.click(HOME, temporary=True)
+    assert surface != hidden and "a person opened" not in lines, (hidden, surface, lines[-2000:])
+    s.end(surface, "quit")
+    s.prepared([HOME], 120)
+    s.instant(HOME, limit)
+    print(f"PASS a Temporary start does not take over a preparation, picture after {ms:.0f} ms", flush=True)
 
 
 def main():

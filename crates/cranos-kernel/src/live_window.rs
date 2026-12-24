@@ -191,13 +191,29 @@ pub fn running_binding_for_app(index: usize) -> Option<Binding> {
         .map(|w| w.channel.id)
 }
 
-pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Option<Binding> {
+/// Returns the foreground-most active [`Binding`] for catalog entry `index` running in the
+/// requested persistence mode (`saved == true` for Saved, `false` for Temporary).
+pub fn running_binding_for_app_mode(index: usize, saved: bool) -> Option<Binding> {
+    windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| w.app == Some(index) && w.saved == saved)
+        .map(|w| w.channel.id)
+}
+
+pub fn running_binding_for_app_and_profile(
+    index: usize,
+    profile_id: &str,
+    saved: bool,
+) -> Option<Binding> {
     windows()
         .items
         .iter()
         .rev()
         .find(|w| {
             w.app == Some(index)
+                && w.saved == saved
                 && w.profile_id
                     .as_deref()
                     .is_none_or(|pid| pid == profile_id)
@@ -208,22 +224,39 @@ pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Op
 /// A person starts a program again while its last run still ends after a Quit. The kept memory goes with
 /// this run, so the new run starts after it. Returns false when the program is not in this state, and for
 /// a temporary session beside the saved home of the program.
-pub fn open_after_quit(app: usize, temporary: bool) -> bool {
-    if temporary && catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home) {
+pub fn open_after_quit(app: usize, temporary: bool, profile_id: Option<&str>) -> bool {
+    let has_home = catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home);
+    if temporary && has_home {
         return false;
     }
-    let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.is_open()));
+    let want_saved = !temporary && has_home;
+    let last = windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| {
+            w.app == Some(app)
+                && w.saved == want_saved
+                && profile_id.is_none_or(|pid| w.profile_id.as_deref().is_none_or(|p| p == pid))
+        })
+        .map(|w| (w.channel.id, w.is_open()));
     matches!(last, Some((id, false)) if crate::session_end::start_after_quit(id.surface, app))
 }
 
-/// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
-pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
+/// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run in
+/// the requested persistence mode.
+pub fn running_binding_for_profile(
+    profile_id: &str,
+    program: &str,
+    saved: bool,
+) -> Option<Binding> {
     windows()
         .items
         .iter()
         .rev()
         .find(|w| {
-            w.profile_id.as_deref() == Some(profile_id)
+            w.saved == saved
+                && w.profile_id.as_deref() == Some(profile_id)
                 && w.profile_program.as_deref() == Some(program)
         })
         .map(|w| w.channel.id)
@@ -1366,9 +1399,7 @@ pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
     Some((resolve_v2_window_app_label(binding, launch_id, &app_id), binding))
 }
 
-/// Guest windows with the catalog entry of their program, the highest window last. In a shared
-/// guest the launch names the program.
-pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
+fn v2_program_windows_with_mode() -> Vec<(HostWindowId, usize, bool)> {
     let mapped: Vec<_> = {
         let st = V2_HOST_WINDOWS.lock();
         let entries = v2_window_entries_locked(&st);
@@ -1381,24 +1412,76 @@ pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
             .collect()
     };
     let sessions: Vec<_> =
-        windows().items.iter().filter_map(|w| Some((w.channel.id, w.app?))).collect();
+        windows().items.iter().map(|w| (w.channel.id, w.app, w.saved)).collect();
     let catalog = catalog();
     mapped
         .into_iter()
         .filter_map(|(host_id, binding, launch_id)| {
+            let session = sessions.iter().find(|(id, _, _)| *id == binding);
             let index = crate::zygote_bridge::entry_of_launch(&catalog, binding, launch_id)
-                .or_else(|| Some(sessions.iter().find(|(id, _)| *id == binding)?.1))?;
-            Some((host_id, index))
+                .or_else(|| session.and_then(|s| s.1))?;
+            let saved = session.is_some_and(|s| s.2);
+            Some((host_id, index, saved))
         })
         .collect()
 }
 
-/// Window that a person means with a running program: its highest one on the desktop, or the
-/// highest one in the dock when all of them are there.
-pub fn window_of_program(index: usize) -> Option<HostWindowId> {
+/// Guest windows with the catalog entry of their program, the highest window last. In a shared
+/// guest the launch names the program.
+pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
+    v2_program_windows_with_mode()
+        .into_iter()
+        .map(|(host_id, index, _)| (host_id, index))
+        .collect()
+}
+
+/// Window that a person means with a running program in the requested persistence mode: its highest
+/// one on the desktop, or the highest one in the dock when all of them are there.
+pub fn window_of_program_mode(index: usize, saved: bool) -> Option<HostWindowId> {
     let minimized = v2_minimized();
-    let mut own: Vec<HostWindowId> =
-        v2_program_windows().into_iter().filter(|w| w.1 == index).map(|w| w.0).collect();
+    let mut own: Vec<HostWindowId> = v2_program_windows_with_mode()
+        .into_iter()
+        .filter(|w| w.1 == index && w.2 == saved)
+        .map(|w| w.0)
+        .collect();
+    own.sort_by_key(|host_id| !minimized.contains(host_id));
+    own.pop()
+}
+
+/// Highest top-level guest window belonging to `binding` (on the desktop first, then minimized).
+/// When `index` is `Some`, a shared-guest launch requires a positive catalog match (never raising
+/// a sibling or unknown launch); a single-program binding falls back to its own `w.app` index.
+pub fn window_of_binding(binding: Binding, index: Option<usize>) -> Option<HostWindowId> {
+    let minimized = v2_minimized();
+    let mapped: Vec<(HostWindowId, u32)> = {
+        let st = V2_HOST_WINDOWS.lock();
+        let entries = v2_window_entries_locked(&st);
+        let top_level = entries.iter().map(is_v2_dock_eligible);
+        st.windows
+            .iter()
+            .zip(top_level)
+            .filter(|(w, top_level)| *top_level && w.binding == binding)
+            .map(|(w, _)| (w.host_id, w.launch_id))
+            .collect()
+    };
+    let binding_app = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id == binding)
+        .and_then(|w| w.app);
+    let cat = index.map(|_| catalog());
+    let mut own: Vec<HostWindowId> = mapped
+        .into_iter()
+        .filter(|&(_, launch_id)| {
+            index.is_none_or(|want| {
+                let entries = cat.as_deref().unwrap_or(&[]);
+                crate::zygote_bridge::entry_of_launch(entries, binding, launch_id)
+                    .or(binding_app)
+                    == Some(want)
+            })
+        })
+        .map(|(host_id, _)| host_id)
+        .collect();
     own.sort_by_key(|host_id| !minimized.contains(host_id));
     own.pop()
 }
@@ -4472,9 +4555,10 @@ pub fn status_json() -> String {
             .iter()
             .map(|item| {
                 format!(
-                    r#"{{"surface_id":{},"instance":{},"frames":{},"consumed":{},"focused":{}}}"#,
+                    r#"{{"surface_id":{},"instance":{},"saved":{},"frames":{},"consumed":{},"focused":{}}}"#,
                     item.channel.id.surface,
                     item.channel.id.instance,
+                    item.saved,
                     item.channel.frames,
                     item.channel.consumed,
                     item.focused,

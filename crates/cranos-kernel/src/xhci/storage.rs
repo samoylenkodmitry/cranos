@@ -212,8 +212,8 @@ pub(super) struct Stick {
 }
 
 impl Stick {
-    pub fn is_at(&self, port: u8) -> bool {
-        self.port == port
+    pub fn position(&self) -> Position {
+        Position { root_port: self.port, route: self.route }
     }
 
     pub fn slot(&self) -> u8 {

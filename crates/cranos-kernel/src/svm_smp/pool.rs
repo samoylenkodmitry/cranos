@@ -124,7 +124,6 @@ pub fn shared_pool_capacity_aps() -> usize {
     avail.saturating_add(pool_total)
 }
 
-/// Returns JSON telemetry for `/vm/status`.
 /// Time that all processors of the pool spent in guests, and time that they were awake without one.
 static GUEST_TICKS: AtomicU64 = AtomicU64::new(0);
 static LOOK_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -138,6 +137,7 @@ fn count_ticks(total: &AtomicU64, since: u64) -> u64 {
     now
 }
 
+/// Returns JSON telemetry for `/vm/status`.
 pub(crate) fn vcpu_pool_stats_json() -> String {
     let stats = {
         let guard = POOL.lock();

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Save the memory of programs and open them again. Each window must come back once.
 
-One program has three windows. Another one has a window with a dialog. The test runs on Linux with
-KVM, a C compiler, wayland-scanner and debugfs. It needs an unpacked bundle of build_desktop.py. The
-emulator has no GPU for the guest."""
+One program has three windows. Another one has a window with a dialog. A third program computes all the
+time and must stay open. The test runs on Linux with KVM, a C compiler, wayland-scanner and debugfs. It
+needs an unpacked bundle of build_desktop.py. The emulator has no GPU for the guest."""
 import argparse
 from collections import Counter
 from pathlib import Path
@@ -74,6 +74,20 @@ def comes_back(d, entry, count, prepare=None):
     wait_released(d)
 
 
+def stays_open(d, entry):
+    """CranOS ends a guest after 34 s of running time when it shows no picture. A window of a program is
+    a picture too. This guest has one processor and runs all the time."""
+    session = start_entry(d, entry)
+    [host] = wait_windows(d, "the window", lambda ws: len(ws) == 1 and ws)
+    end = time.monotonic() + 100
+    while time.monotonic() < end:
+        assert list(windows(d)) == [host], ("the program ended", d.get("/vm/window"))
+        time.sleep(1)
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_windows(d, "the end", lambda ws: not ws)
+    wait_released(d)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "initrd", "bundle"):
@@ -92,13 +106,16 @@ def main():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(START.replace("{arguments}", arguments).replace(
                 SERVER, SERVER + "echo $! >/tmp/cranos-wl.pid\n"))
+        starts["/apps/busy.sh"] = script = tmp / "busy.sh"
+        script.write_text(START.replace("{arguments}", "own").replace(
+            "WAYLAND_DISPLAY=", "(while :; do :; done) &\nWAYLAND_DISPLAY="))
         image, esp, disk, cfg = (tmp / name for name in ("desktop.img", "esp.img", "disk.img", "LINUX.CFG"))
         shutil.copyfile(args.bundle / "desktop.img", image)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server, "/twins": client,
             **starts, **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
-        cfg.write_text("desktop three Three windows\ndesktop dialog Dialog\n")
+        cfg.write_text("desktop three Three windows\ndesktop dialog Dialog\ndesktop busy Busy\n")
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
@@ -109,6 +126,8 @@ def main():
             print("PASS three windows stay three after a copy and two restores", flush=True)
             comes_back(d, 1, 2, "d")
             print("PASS a window and its dialog come back once", flush=True)
+            stays_open(d, 2)
+            print("PASS a program that computes stays open", flush=True)
 
         probe(tmp, esp, model_disk=disk, exercise=run)
 

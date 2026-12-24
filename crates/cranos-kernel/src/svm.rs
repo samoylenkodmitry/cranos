@@ -3175,6 +3175,9 @@ impl VmExecState<'_> {
                         } else {
                             u64::MAX
                         };
+                        if val == 0 {
+                            self.window_presents = self.window_presents.saturating_add(1);
+                        }
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);

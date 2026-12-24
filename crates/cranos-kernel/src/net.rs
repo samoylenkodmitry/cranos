@@ -1046,6 +1046,9 @@ pub enum PendingHttpAction {
     SaveCaptures {
         conn_idx: usize,
     },
+    StopStorageService {
+        conn_idx: usize,
+    },
     ZimList {
         conn_idx: usize,
         rescan: bool,
@@ -4289,13 +4292,8 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/service/stop" {
-            let result = crate::storage_bridge::sync_and_unmount_all();
-            let service = crate::storage_bridge::status_json();
-            let body = match result {
-                Ok(()) => format!("{{\"ok\":true,\"storage_service\":{service}}}\n"),
-                Err(why) => format!("{{\"ok\":false,\"error\":{why:?},\"storage_service\":{service}}}\n"),
-            };
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::StopStorageService { conn_idx });
         } else if method == "POST" && path_base == "/storage/vfs" {
             let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
                 Ok(v) => {

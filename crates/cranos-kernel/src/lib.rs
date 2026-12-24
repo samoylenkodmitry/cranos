@@ -2831,6 +2831,16 @@ fn kernel_main(
             s.notify();
         }
         guest_volume::poll_closing();
+        let storage_ui_changed = storage_bridge::take_ui_changed();
+        if let Some(done) = storage_bridge::poll_user_eject() {
+            let mut s = shared.borrow_mut();
+            if done.notify_ui {
+                s.desktop.show_toast(storage_bridge::eject_toast(done.result), cpu::now_nanos());
+            }
+            s.notify();
+        } else if storage_ui_changed && shared.borrow().desktop.is_visible(desktop::AppId::Triage) {
+            shared.borrow_mut().notify();
+        }
         toolchain::poll();
 
         // Poll once per pass. Guest state lives in the job, independently of
@@ -3292,6 +3302,12 @@ fn kernel_main(
                     if let Some(client) = net::HttpClient::new(conn_idx) {
                         vr_captures::retry_unsaved(client);
                     }
+                }
+                net::PendingHttpAction::StopStorageService { conn_idx } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        storage_bridge::start_http_eject(client);
+                    }
+                    shared.borrow_mut().notify();
                 }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     tools_look::http_zim_list(conn_idx, rescan);
@@ -5842,12 +5858,10 @@ fn kernel_main(
                     }
                 },
                 UiAction::StopStorageService => {
-                    let text = match storage_bridge::sync_and_unmount_all() {
-                        Ok(()) => String::from("All disks of the storage service are ejected"),
-                        Err(why) => why,
-                    };
                     let mut s = shared.borrow_mut();
-                    s.desktop.show_toast(text, cpu::now_nanos());
+                    if let Some(result) = storage_bridge::start_ui_eject() {
+                        s.desktop.show_toast(storage_bridge::eject_toast(result), cpu::now_nanos());
+                    }
                     s.notify();
                 }
                 UiAction::OpenContainerEditor(idx_opt) => {

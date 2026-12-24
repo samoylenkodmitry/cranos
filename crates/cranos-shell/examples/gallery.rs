@@ -42,13 +42,13 @@ fn place(x: f32, y: f32, content: impl Fn() + 'static) {
 #[composable]
 fn Icons() {
     let icons = [
-        AppIcon::Launcher, AppIcon::Files, AppIcon::Chat, AppIcon::Models, AppIcon::Settings, AppIcon::Terminal,
+        AppIcon::Launcher, AppIcon::More, AppIcon::Files, AppIcon::Chat, AppIcon::Models, AppIcon::Settings, AppIcon::Terminal,
         AppIcon::Editor, AppIcon::Web, AppIcon::Library, AppIcon::Scripts, AppIcon::Containers, AppIcon::Headset,
         AppIcon::Program, AppIcon::Monitor, AppIcon::Letter("Google Chrome".into()), AppIcon::Letter("Calculator".into()),
     ];
     for (i, icon) in icons.into_iter().enumerate() {
-        let (col, row) = ((i % 8) as f32, (i / 8) as f32);
-        place(30.0 + col * 150.0, 40.0 + row * 150.0, move || AppIconView(icon.clone(), 128.0, String::new()));
+        let (col, row) = ((i % 9) as f32, (i / 9) as f32);
+        place(20.0 + col * 138.0, 40.0 + row * 150.0, move || AppIconView(icon.clone(), 128.0, String::new()));
     }
     let symbols = [
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Ethernet, Symbol::EthernetOff, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,

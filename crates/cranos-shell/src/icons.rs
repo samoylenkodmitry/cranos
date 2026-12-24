@@ -319,6 +319,8 @@ pub fn SymbolView(symbol: Symbol, side: f32, color: Color) {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AppIcon {
     Launcher,
+    /// Place for the programs without room in the dock.
+    More,
     Files,
     Chat,
     Models,
@@ -350,7 +352,7 @@ impl AppIcon {
     fn tile(&self) -> [Color; 2] {
         let rgb = Color::from_rgb_u8;
         match self {
-            Self::Launcher => [rgb(98, 100, 116), rgb(56, 57, 70)],
+            Self::Launcher | Self::More => [rgb(98, 100, 116), rgb(56, 57, 70)],
             Self::Files => [rgb(112, 196, 255), rgb(24, 118, 236)],
             Self::Chat => [rgb(176, 122, 255), rgb(98, 58, 224)],
             Self::Models => [rgb(255, 168, 92), rgb(232, 80, 84)],
@@ -418,6 +420,8 @@ impl AppIcon {
                     );
                 }
             }
+            // The badge with the number lies over the lower right part.
+            Self::More => ink(scope, &[Dot(30.0, 44.0, 6.0), Dot(50.0, 44.0, 6.0), Dot(70.0, 44.0, 6.0)], 1.0, WHITE),
             Self::Files => {
                 ink(scope, &[Fill("M 20 35 C 20 30.6 22.6 28 27 28 H 41 L 48 35 H 73 C 77.4 35 80 37.6 80 42 V 50 H 20 Z")], 1.0,
                     WHITE.with_alpha(0.62));

@@ -453,7 +453,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         last.push(DockItem {
             tag: "dock:more".into(),
             name: format!("{hidden} more"),
-            icon: AppIcon::Launcher,
+            icon: AppIcon::More,
             badge: format!("+{hidden}"),
             running: false,
             open: d.dock_overflow_open,

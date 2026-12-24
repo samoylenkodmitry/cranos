@@ -155,10 +155,10 @@ impl<H: Host> Wire for Link<H> {
         self.pause(AFTER_RESET).await;
         let mut cleared = Ok(());
         for endpoint in both {
-            cleared = cleared.and(self.clear_halt(endpoint).await);
-        }
-        if cleared == Err(Broken::Gone) {
-            return cleared;
+            match self.clear_halt(endpoint).await {
+                Err(Broken::Gone) => return Err(Broken::Gone),
+                result => cleared = cleared.and(result),
+            }
         }
         match self.host.ask(Order::Renew, COMMAND).await {
             Ok(_) => told.and(cleared),

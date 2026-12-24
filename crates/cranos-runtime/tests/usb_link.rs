@@ -79,7 +79,8 @@ impl Bus {
         for (place, ends) in &self.0.borrow().ends {
             assert!(!ends.holds, "the endpoint {place} holds an old transfer");
             assert!(ends.state != State::Halted && !ends.stick_halted, "the endpoint {place} is halted");
-            assert_eq!(ends.counts[0], ends.counts[1], "the packet counts of the endpoint {place}");
+            // A control request starts its own count.
+            assert!(*place == 1 || ends.counts[0] == ends.counts[1], "the packet counts of the endpoint {place}");
         }
     }
 }

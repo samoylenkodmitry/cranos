@@ -65,6 +65,8 @@ struct Job {
 
 /// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
+/// The jobs of these copies failed. The disk can still have an older copy of the same program.
+static FAILED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 
@@ -89,6 +91,7 @@ pub fn step() -> bool {
         Poll::Ready(Ok(())) => {}
         Poll::Ready(Err(error)) => {
             crate::kprintln!("[vm-snapshot-store] persist '{}' skipped: {error}", job.key);
+            FAILED.lock().push(job.key);
         }
     }
     true
@@ -132,11 +135,12 @@ pub fn time_left_ns(key: &str) -> Option<u64> {
 
 /// Returns true when the newest copy of `key` is on the disk.
 pub fn is_saved(key: &str) -> bool {
-    time_left_ns(key).is_none() && super::has_slot(key)
+    time_left_ns(key).is_none() && !FAILED.lock().iter().any(|failed| failed == key) && super::has_slot(key)
 }
 
 /// Ends the job of `key`. The caller deletes the copy or has a newer one.
 pub fn cancel(key: &str) {
+    FAILED.lock().retain(|failed| failed != key);
     let mut jobs = JOBS.lock();
     if jobs.front().is_some_and(|job| job.key == key) {
         DONE_MIB.store(0, Ordering::Relaxed);
@@ -182,11 +186,17 @@ async fn write(copy: Copy) -> Result<(), String> {
     }
 
     let mut out = Output::open().await?;
+    // The new copy can need the place of another one. A program that starts now may still read it.
+    // Such a start ends before the last eject.
+    while super::LOADS.load(Ordering::Acquire) > 0 {
+        checkpoint().await;
+    }
     let place =
         out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key))?;
     out.flush().await?;
-    let place =
+    let (place, removed) =
         place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+    removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
 
     let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
     for (i, ((chunk, &(_, frame)), &offset)) in chunks.enumerate() {

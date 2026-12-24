@@ -72,6 +72,37 @@ def comes_back(d, entry, count, prepare=None):
     wait_released(d)
 
 
+def red_button(d, entry):
+    """The red button of the last window keeps the program. Quit ends it."""
+    start_entry(d, entry, saved=True)
+    wait_windows(d, "all windows", lambda ws: len(ws) == 3)
+    for left in (2, 1):
+        d.press(window_id=min(windows(d)), tag="window:close")
+        wait_windows(d, f"{left} windows", lambda ws: len(ws) == left)
+    time.sleep(1)
+    fresh = titles(d)
+    press(d, "a")
+    wait_windows(d, "a key", lambda ws: titles(d) != fresh)
+    time.sleep(1)
+    before = titles(d)
+    # The person starts the program again at once. The program still saves then.
+    d.press(window_id=min(windows(d)), tag="window:close")
+    wait_windows(d, "the close", lambda ws: not ws)
+    start_entry(d, entry, saved=True)
+    wait_windows(d, "the window from the kept memory", lambda ws: len(ws) >= 1)
+    time.sleep(3)
+    assert titles(d) == before, ("the red button", before, titles(d))
+    d.press(tag="bar:app")
+    d.press(tag="menu:quit")
+    wait_windows(d, "the end after Quit", lambda ws: not ws)
+    start_entry(d, entry, saved=True)
+    wait_windows(d, "all windows of a new start", lambda ws: len(ws) == 3)
+    d.press(tag="bar:app")
+    d.press(tag="menu:quit")
+    wait_windows(d, "the end", lambda ws: not ws)
+    wait_released(d)
+
+
 def stays_open(d, entry):
     """CranOS ends a guest after 34 s of running time when it shows no picture. A window of a program is
     a picture too. This guest has one processor and runs all the time."""
@@ -124,6 +155,8 @@ def main():
             print("PASS three windows stay three after a copy and two restores", flush=True)
             comes_back(d, 1, 2, "d")
             print("PASS a window and its dialog come back once", flush=True)
+            red_button(d, 0)
+            print("PASS the red button of the last window keeps the program, and Quit ends it", flush=True)
             stays_open(d, 2)
             print("PASS a program that computes stays open", flush=True)
 

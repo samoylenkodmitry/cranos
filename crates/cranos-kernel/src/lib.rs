@@ -6047,6 +6047,9 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
+                    if !temporary && entry.is_some_and(live_window::open_after_close) {
+                        continue;
+                    }
                     if !temporary
                         && let Some(idx) = entry
                         && let Some(binding) = live_window::running_binding_for_app(idx)
@@ -6071,6 +6074,10 @@ fn kernel_main(
                     if let Some(window) = live_window::window_of_program(idx) {
                         let mut s = shared.borrow_mut();
                         s.actions.push(UiAction::FocusV2Window(window));
+                        s.notify();
+                    } else if live_window::open_after_close(idx) {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.close_popovers();
                         s.notify();
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
@@ -6118,6 +6125,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
+                UiAction::CloseV2Window(window) => live_window::close_v2_window(window),
                 UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();

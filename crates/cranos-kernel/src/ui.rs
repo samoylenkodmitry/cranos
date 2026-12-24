@@ -155,6 +155,8 @@ pub enum UiAction {
     QuitGuest(u64),
     /// Quits the program of this window. See [`crate::live_window::quit_programs`].
     QuitProgram(cranos_runtime::focus_contract::HostWindowId),
+    /// See [`crate::live_window::close_v2_window`].
+    CloseV2Window(cranos_runtime::focus_contract::HostWindowId),
     /// Quits a guest and starts this entry of the catalog fresh.
     RelaunchGuest(u64, usize),
     SelectGuest(u64, u64),

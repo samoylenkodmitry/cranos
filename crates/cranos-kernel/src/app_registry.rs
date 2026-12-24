@@ -881,6 +881,9 @@ pub fn launch_app(
                     profile_id,
                     ..
                 } => {
+                    if open_file.is_none() && live_window::open_after_close(catalog_index) {
+                        return Ok(format!("Launching {}", app.label));
+                    }
                     if open_file.is_none()
                         && let Some(binding) =
                             live_window::running_binding_for_app_and_profile(catalog_index, &profile_id)

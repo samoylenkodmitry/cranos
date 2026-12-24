@@ -52,7 +52,8 @@ pub fn enable_listeners() {
     LISTENERS_ENABLED.store(true, Ordering::Release);
 }
 const TCP_MSS: usize = 1460;
-const MAX_TCP_CONNS: usize = 8;
+const MAX_TCP_CONNS: usize = 24;
+const TX_DOORBELL_BATCH: usize = 16;
 const MAX_VR_EVENTS: usize = 1024;
 const MAX_UDP_SUB_QUEUE: usize = 512;
 const VR_TCP_MAX_TX_BUF: usize = 4 * 1024 * 1024;
@@ -182,6 +183,12 @@ pub(crate) trait NetDevice: Send {
     }
     fn set_promisc(&self, enable: bool);
     fn send_frame(&mut self, frame: &[u8]) -> bool;
+    /// Enqueues a frame for batched DMA submission; caller finishes with [`Self::flush_tx`].
+    fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
+        self.send_frame(frame)
+    }
+    /// Rings the hardware TX doorbell for any frames queued via [`Self::send_frame_queued`].
+    fn flush_tx(&mut self) {}
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize>;
     fn counters(&self) -> (u64, u64);
     fn shutdown_dma(&self);
@@ -207,6 +214,7 @@ struct NicHw {
     rx_buf_stride: usize,
     rx_cur: usize,
     tx_cur: usize,
+    tx_pending: usize,
     tx_packets: u64,
     rx_packets: u64,
 }
@@ -266,7 +274,19 @@ impl NicHw {
         }
     }
 
-    fn send_frame(&mut self, frame: &[u8]) -> bool {
+    fn flush_tx(&mut self) {
+        if self.tx_pending == 0 {
+            return;
+        }
+        fence(Ordering::SeqCst);
+        match self.kind {
+            NicKind::Rtl8168 => w8(self.mmio, 0x38, 0x40), // NPQ TX doorbell
+            NicKind::E1000 => w32(self.mmio, 0x3818, self.tx_cur as u32), // TDT
+        }
+        self.tx_pending = 0;
+    }
+
+    fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
         if frame.len() < 14 || frame.len() > 1518 {
             return false;
         }
@@ -274,12 +294,11 @@ impl NicHw {
         match self.kind {
             NicKind::Rtl8168 => {
                 let desc = unsafe { (self.tx_ring as *mut RtlDesc).add(self.tx_cur) };
-                let deadline = cpu::now_nanos() + 1_000_000;
-                while (unsafe { core::ptr::read_volatile(&(*desc).opts1) } & (1u32 << 31)) != 0 {
-                    if cpu::now_nanos() >= deadline {
-                        return false;
-                    }
-                    core::hint::spin_loop();
+                if (unsafe { core::ptr::read_volatile(&(*desc).opts1) } & (1u32 << 31)) != 0 {
+                    // Never spin-wait on Core 0 when the TX ring is full; flush pending frames
+                    // and let `send_queued` resume on the next poll without stalling the desktop.
+                    self.flush_tx();
+                    return false;
                 }
                 let buf = (self.tx_bufs as usize + self.tx_cur * BUF_SIZE) as *mut u8;
                 unsafe {
@@ -290,21 +309,32 @@ impl NicHw {
                     let eor = if self.tx_cur + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
                     core::ptr::write_volatile(&mut (*desc).opts2, 0);
                     core::ptr::write_volatile(&mut (*desc).addr, buf as u64);
-                    fence(Ordering::SeqCst);
+                    fence(Ordering::Release);
                     // OWN (31) | EOR (30) | FS (29) | LS (28) | len
                     core::ptr::write_volatile(
                         &mut (*desc).opts1,
                         (1u32 << 31) | eor | (1u32 << 29) | (1u32 << 28) | (send_len as u32),
                     );
                 }
-                fence(Ordering::SeqCst);
-                w8(self.mmio, 0x38, 0x40); // NPQ TX doorbell
                 self.tx_cur = (self.tx_cur + 1) % RING_SIZE;
                 self.tx_packets += 1;
+                self.tx_pending += 1;
+                if self.tx_pending >= TX_DOORBELL_BATCH {
+                    self.flush_tx();
+                }
                 true
             }
             NicKind::E1000 => {
+                let next_cur = (self.tx_cur + 1) % RING_SIZE;
                 let desc = unsafe { (self.tx_ring as *mut E1000TxDesc).add(self.tx_cur) };
+                let next_desc = unsafe { (self.tx_ring as *mut E1000TxDesc).add(next_cur) };
+                // Leave one sentinel descriptor free so TDT never wraps onto TDH.
+                if (unsafe { core::ptr::read_volatile(&(*desc).status) } & 0x01) == 0
+                    || (unsafe { core::ptr::read_volatile(&(*next_desc).status) } & 0x01) == 0
+                {
+                    self.flush_tx();
+                    return false;
+                }
                 let buf = (self.tx_bufs as usize + self.tx_cur * BUF_SIZE) as *mut u8;
                 unsafe {
                     core::ptr::copy_nonoverlapping(frame.as_ptr(), buf, frame.len());
@@ -321,27 +351,38 @@ impl NicHw {
                         special: 0,
                     });
                 }
-                fence(Ordering::SeqCst);
-                self.tx_cur = (self.tx_cur + 1) % RING_SIZE;
-                w32(self.mmio, 0x3818, self.tx_cur as u32); // TDT
+                self.tx_cur = next_cur;
                 self.tx_packets += 1;
+                self.tx_pending += 1;
+                if self.tx_pending >= TX_DOORBELL_BATCH {
+                    self.flush_tx();
+                }
                 true
             }
         }
     }
 
+    fn send_frame(&mut self, frame: &[u8]) -> bool {
+        if !self.send_frame_queued(frame) {
+            return false;
+        }
+        self.flush_tx();
+        true
+    }
+
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
         match self.kind {
             NicKind::Rtl8168 => {
-                // Clear latched ISR bits
-                let isr = r16(self.mmio, 0x3E);
-                if isr != 0 {
-                    w16(self.mmio, 0x3E, isr);
-                }
+                // Check descriptor ownership in host RAM first to avoid non-posted PCIe MMIO reads
+                // on every idle RX poll.
                 let desc = unsafe { (self.rx_ring as *mut RtlDesc).add(self.rx_cur) };
                 let opts1 = unsafe { core::ptr::read_volatile(&(*desc).opts1) };
                 if (opts1 & (1u32 << 31)) != 0 {
                     return None; // Still owned by NIC
+                }
+                let isr = r16(self.mmio, 0x3E);
+                if isr != 0 {
+                    w16(self.mmio, 0x3E, isr);
                 }
                 let has_err = (opts1 & (1u32 << 21)) != 0;
                 let raw_len = (opts1 & 0x3FFF) as usize;
@@ -449,6 +490,14 @@ impl NetDevice for NicHw {
 
     fn send_frame(&mut self, frame: &[u8]) -> bool {
         NicHw::send_frame(self, frame)
+    }
+
+    fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
+        NicHw::send_frame_queued(self, frame)
+    }
+
+    fn flush_tx(&mut self) {
+        NicHw::flush_tx(self);
     }
 
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
@@ -817,6 +866,7 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         rx_buf_stride: RTL_RX_BUF_STRIDE,
         rx_cur: 0,
         tx_cur: 0,
+        tx_pending: 0,
         tx_packets: 0,
         rx_packets: 0,
     })
@@ -947,6 +997,7 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         rx_buf_stride: BUF_SIZE,
         rx_cur: 0,
         tx_cur: 0,
+        tx_pending: 0,
         tx_packets: 0,
         rx_packets: 0,
     })
@@ -1452,42 +1503,44 @@ fn extract_json_object_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
-fn inet_checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0usize;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
+#[inline]
+fn fold_checksum(mut sum: u64) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     !(sum as u16)
 }
 
-fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
-    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
-    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
-    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
-    sum += proto as u32;
-    sum += payload.len() as u32;
+#[inline]
+fn accumulate_ones_complement(data: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
+    }
+    let rem = chunks.remainder();
     let mut i = 0usize;
-    while i + 1 < payload.len() {
-        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
+    while i + 1 < rem.len() {
+        sum += u16::from_be_bytes([rem[i], rem[i + 1]]) as u64;
         i += 2;
     }
-    if i < payload.len() {
-        sum += (payload[i] as u32) << 8;
+    if i < rem.len() {
+        sum += (rem[i] as u64) << 8;
     }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
+    sum
+}
+
+fn inet_checksum(data: &[u8]) -> u16 {
+    fold_checksum(accumulate_ones_complement(data))
+}
+
+fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
+    let mut sum = u32::from_be_bytes(src) as u64
+        + u32::from_be_bytes(dst) as u64
+        + proto as u64
+        + payload.len() as u64;
+    sum += accumulate_ones_complement(payload);
+    fold_checksum(sum)
 }
 
 impl NetStack {
@@ -1685,6 +1738,12 @@ impl NetStack {
         self.send_ipv4_raw_on(iface, dst_mac, src_ip, dst_ip, IP_PROTO_UDP, &udp[..udp_len])
     }
 
+    fn flush_tx_on(&mut self, iface: IfaceId) {
+        if let Some(idx) = self.iface_idx(iface) {
+            self.ifaces[idx].hw.flush_tx();
+        }
+    }
+
     fn send_tcp_on(
         &mut self,
         tuple: TcpTuple,
@@ -1693,7 +1752,18 @@ impl NetStack {
         flags: u8,
         data: &[u8],
     ) -> bool {
-        self.send_tcp_opts_on(tuple, seq, ack, flags, &[], data)
+        self.send_tcp_frame_on(tuple, seq, ack, flags, &[], data, false)
+    }
+
+    fn send_tcp_queued_on(
+        &mut self,
+        tuple: TcpTuple,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        data: &[u8],
+    ) -> bool {
+        self.send_tcp_frame_on(tuple, seq, ack, flags, &[], data, true)
     }
 
     fn send_tcp_opts_on(
@@ -1705,35 +1775,80 @@ impl NetStack {
         opts: &[u8],
         data: &[u8],
     ) -> bool {
-        let hdr_len = 20 + opts.len();
-        let tcp_len = hdr_len + data.len();
-        if opts.len() % 4 != 0 || hdr_len > 60 || tcp_len > 1480 {
+        self.send_tcp_frame_on(tuple, seq, ack, flags, opts, data, false)
+    }
+
+    /// Assembles Ethernet + IPv4 + TCP + payload in one contiguous frame buffer (avoiding three
+    /// intermediate L4/L3/L2 copies) and submits directly to the target NIC.
+    #[allow(clippy::too_many_arguments)]
+    fn send_tcp_frame_on(
+        &mut self,
+        tuple: TcpTuple,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        opts: &[u8],
+        data: &[u8],
+        queued: bool,
+    ) -> bool {
+        let tcp_hdr_len = 20 + opts.len();
+        let tcp_len = tcp_hdr_len + data.len();
+        let ip_len = 20 + tcp_len;
+        let frame_len = 14 + ip_len;
+        if opts.len() % 4 != 0 || tcp_hdr_len > 60 || ip_len > 1500 || frame_len > 1518 {
             return false;
         }
-        let mut tcp = [0u8; 1480];
-        tcp[0..2].copy_from_slice(&tuple.local_port.to_be_bytes());
-        tcp[2..4].copy_from_slice(&tuple.peer_port.to_be_bytes());
-        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12] = ((hdr_len / 4) as u8) << 4;
-        tcp[13] = flags;
-        tcp[14..16].copy_from_slice(&32768u16.to_be_bytes()); // window (x4 = 128 KiB when WScale=2)
+        let Some(idx) = self.iface_idx(tuple.iface) else {
+            return false;
+        };
+        let src_mac = self.ifaces[idx].hw.mac();
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let ip_id = self.ip_id;
+
+        let mut frame = [0u8; 1518];
+        // Ethernet II header (0..14)
+        frame[0..6].copy_from_slice(&tuple.peer_mac);
+        frame[6..12].copy_from_slice(&src_mac);
+        frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        // IPv4 header (14..34)
+        frame[14] = 0x45;
+        frame[15] = 0;
+        frame[16..18].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        frame[18..20].copy_from_slice(&ip_id.to_be_bytes());
+        frame[20..22].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+        frame[22] = 64;
+        frame[23] = IP_PROTO_TCP;
+        frame[26..30].copy_from_slice(&tuple.local_ip);
+        frame[30..34].copy_from_slice(&tuple.peer_ip);
+        let ip_csum = inet_checksum(&frame[14..34]);
+        frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+        // TCP header (34..34+tcp_hdr_len) + payload
+        let tcp_start = 34;
+        frame[tcp_start..tcp_start + 2].copy_from_slice(&tuple.local_port.to_be_bytes());
+        frame[tcp_start + 2..tcp_start + 4].copy_from_slice(&tuple.peer_port.to_be_bytes());
+        frame[tcp_start + 4..tcp_start + 8].copy_from_slice(&seq.to_be_bytes());
+        frame[tcp_start + 8..tcp_start + 12].copy_from_slice(&ack.to_be_bytes());
+        frame[tcp_start + 12] = ((tcp_hdr_len / 4) as u8) << 4;
+        frame[tcp_start + 13] = flags;
+        frame[tcp_start + 14..tcp_start + 16].copy_from_slice(&32768u16.to_be_bytes());
         if !opts.is_empty() {
-            tcp[20..hdr_len].copy_from_slice(opts);
+            frame[tcp_start + 20..tcp_start + tcp_hdr_len].copy_from_slice(opts);
         }
         if !data.is_empty() {
-            tcp[hdr_len..tcp_len].copy_from_slice(data);
+            frame[tcp_start + tcp_hdr_len..frame_len].copy_from_slice(data);
         }
-        let csum = l4_checksum(tuple.local_ip, tuple.peer_ip, IP_PROTO_TCP, &tcp[..tcp_len]);
-        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-        self.send_ipv4_raw_on(
-            tuple.iface,
-            tuple.peer_mac,
+        let tcp_csum = l4_checksum(
             tuple.local_ip,
             tuple.peer_ip,
             IP_PROTO_TCP,
-            &tcp[..tcp_len],
-        )
+            &frame[tcp_start..frame_len],
+        );
+        frame[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+        if queued {
+            self.ifaces[idx].hw.send_frame_queued(&frame[..frame_len])
+        } else {
+            self.ifaces[idx].hw.send_frame(&frame[..frame_len])
+        }
     }
 
     fn recv_frame_any(&mut self, out: &mut [u8]) -> Option<(IfaceId, usize)> {
@@ -1846,6 +1961,7 @@ impl NetStack {
 
     /// The desktop knows the programs, so it writes the answer.
     fn end_session(&mut self, conn_idx: usize, request: RemoteEnd) {
+        self.api_conns[conn_idx].keep_alive = false;
         self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
         self.pending_http_actions.push(PendingHttpAction::EndSession { conn_idx, request });
     }
@@ -1858,6 +1974,13 @@ impl NetStack {
         self.send_api_http_bytes_extra(conn_idx, status, content_type, "", body);
     }
 
+    fn http_response_keep_alive(conn: &ApiConn, status: &str) -> bool {
+        conn.keep_alive
+            && !conn.peer_fin_recvd
+            && !status.starts_with("400")
+            && !status.starts_with("401")
+    }
+
     fn send_api_http_bytes_extra(
         &mut self,
         conn_idx: usize,
@@ -1866,20 +1989,25 @@ impl NetStack {
         extra_hdrs: &str,
         body: &[u8],
     ) {
+        let keep_alive = Self::http_response_keep_alive(&self.api_conns[conn_idx], status);
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
         let hdr = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n{}Connection: {}\r\n\r\n",
             status,
             content_type,
             body.len(),
-            extra_hdrs
+            extra_hdrs,
+            conn_hdr
         );
         let c = &mut self.api_conns[conn_idx];
         c.state = ApiConnState::Established;
         c.tx_buf.reserve(hdr.len() + body.len());
         c.tx_buf.extend_from_slice(hdr.as_bytes());
         c.tx_buf.extend_from_slice(body);
-        c.close_after_tx = true;
-        c.rx_buf.clear();
+        c.close_after_tx = !keep_alive;
+        if !keep_alive {
+            c.rx_buf.clear();
+        }
         let newest = crate::fat32::number();
         c.waits_for_change = (newest > c.changes_before).then_some(newest);
         self.api_requests_served += 1;
@@ -2031,14 +2159,25 @@ impl NetStack {
     }
 
     fn handle_api_http_request(&mut self, conn_idx: usize) {
-        let req = match core::str::from_utf8(&self.api_conns[conn_idx].rx_buf) {
-            Ok(s) => String::from(s),
+        let Some(req_len) = self.api_conns[conn_idx].complete_http_request_len() else {
+            return;
+        };
+        let req = match core::str::from_utf8(&self.api_conns[conn_idx].rx_buf[..req_len]) {
+            Ok(s) => {
+                let owned = String::from(s);
+                self.api_conns[conn_idx].rx_buf.drain(..req_len);
+                owned
+            }
             Err(_) => {
+                self.api_conns[conn_idx].keep_alive = false;
+                self.api_conns[conn_idx].rx_buf.clear();
                 self.send_api_http_response(conn_idx, "400 Bad Request", "text/plain", "invalid utf8");
                 return;
             }
         };
         let (hdr_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((req.as_str(), ""));
+        self.api_conns[conn_idx].keep_alive = !self.api_conns[conn_idx].peer_fin_recvd
+            && listener::http_request_wants_keep_alive(hdr_part);
         let first_line = hdr_part.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -2651,11 +2790,32 @@ impl NetStack {
                 .unwrap_or(2)
                 .clamp(1, 8);
             let total = mb * 1024 * 1024;
-            let mut payload = vec![0u8; total];
-            for (i, b) in payload.iter_mut().enumerate() {
+            let keep_alive = Self::http_response_keep_alive(&self.api_conns[conn_idx], "200 OK");
+            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n",
+                total, conn_hdr
+            );
+            let mut pattern = [0u8; 256];
+            for (i, b) in pattern.iter_mut().enumerate() {
                 *b = ((i as u32).wrapping_mul(31) ^ 0xA5) as u8;
             }
-            self.send_api_http_bytes(conn_idx, "200 OK", "application/octet-stream", &payload);
+            let c = &mut self.api_conns[conn_idx];
+            c.state = ApiConnState::Established;
+            c.tx_buf.reserve(hdr.len() + total);
+            c.tx_buf.extend_from_slice(hdr.as_bytes());
+            let body_start = c.tx_buf.len();
+            c.tx_buf.resize(body_start + total, 0);
+            for chunk in c.tx_buf[body_start..].chunks_exact_mut(256) {
+                chunk.copy_from_slice(&pattern);
+            }
+            c.close_after_tx = !keep_alive;
+            if !keep_alive {
+                c.rx_buf.clear();
+            }
+            c.waits_for_change = None;
+            self.api_requests_served += 1;
+            self.pump_tx(conn_idx);
         } else if method == "POST" && path_base == "/input" {
             match crate::kvm::handle_input_json(body_part) {
                 Ok(want_reboot) => {
@@ -5660,7 +5820,7 @@ pub fn poll_nonblocking_progress() -> bool {
         st.handle_background_frame(iface, &buf[..n]);
         progressed = true;
     }
-    for _ in 0..64 {
+    for _ in 0..128 {
         let Some((iface, n)) = st.recv_frame_any(&mut buf) else {
             break;
         };
@@ -5701,7 +5861,7 @@ pub fn poll() {
         while let Some((iface, n)) = st.deferred_host_rx.pop_into(&mut buf) {
             st.handle_background_frame(iface, &buf[..n]);
         }
-        for _ in 0..128 {
+        for _ in 0..256 {
             let Some((iface, n)) = st.recv_frame_any(&mut buf) else {
                 break;
             };
@@ -5724,6 +5884,14 @@ pub fn poll() {
                 ApiConnState::Free => false,
             };
             if expired {
+                if st.api_conns[i].is_idle_keep_alive_http() {
+                    let (t, s, a) = (
+                        st.api_conns[i].tuple,
+                        st.api_conns[i].our_una,
+                        st.api_conns[i].peer_seq,
+                    );
+                    st.send_tcp_on(t, s, a, TCP_ACK | TCP_FIN, &[]);
+                }
                 st.on_vr_close(i);
                 st.api_conns[i].reset();
             } else if matches!(state, ApiConnState::Established | ApiConnState::Streaming) {
@@ -6127,6 +6295,7 @@ pub fn begin_api_sse(conn_idx: usize) -> bool {
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
     let c = &mut st.api_conns[conn_idx];
     c.state = ApiConnState::Streaming;
+    c.keep_alive = false;
     c.tx_buf.clear();
     c.tx_acked = 0;
     c.tx_sent = 0;

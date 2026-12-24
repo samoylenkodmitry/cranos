@@ -37,11 +37,14 @@ pub(super) enum ApiConnState {
 }
 
 /// The receiver has reported the same missing byte since the last advancing ACK.
+///
+/// Tracks `recover_seq` (RFC 6582 NewReno) so multiple drops in a large burst recover immediately
+/// on each partial ACK without waiting for three more duplicate ACKs or the 150 ms RTO.
 #[derive(Clone, Copy)]
 pub(super) enum Recovery {
     Counting(u8),
-    Pending,
-    Sent,
+    Pending { recover_seq: u32 },
+    Sent { recover_seq: u32 },
 }
 
 pub(super) struct ApiConn {
@@ -60,6 +63,8 @@ pub(super) struct ApiConn {
     pub(super) peer_mss: usize,
     pub(super) rx_buf: Vec<u8>,
     pub(super) tx_buf: Vec<u8>,
+    pub(super) keep_alive: bool,
+    pub(super) peer_fin_recvd: bool,
     pub(super) close_after_tx: bool,
     /// The number of the newest change of a file before this request.
     pub(super) changes_before: u64,
@@ -94,6 +99,8 @@ impl ApiConn {
             peer_mss: TCP_MSS,
             rx_buf: Vec::new(),
             tx_buf: Vec::new(),
+            keep_alive: false,
+            peer_fin_recvd: false,
             close_after_tx: false,
             changes_before: 0,
             waits_for_change: None,
@@ -115,6 +122,8 @@ impl ApiConn {
         self.tx_acked = 0;
         self.tx_sent = 0;
         self.recovery = Recovery::Counting(0);
+        self.keep_alive = false;
+        self.peer_fin_recvd = false;
         self.close_after_tx = false;
         self.waits_for_change = None;
         self.without_disk = None;
@@ -122,20 +131,31 @@ impl ApiConn {
         self.vr_conn_id = 0;
     }
 
-    fn request_complete(&self) -> bool {
-        let Some(end) = self.rx_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
+    /// Returns the exact byte length of the first complete HTTP request in `rx_buf`, if present.
+    pub(super) fn complete_http_request_len(&self) -> Option<usize> {
+        let end = self.rx_buf.windows(4).position(|w| w == b"\r\n\r\n")?;
         let headers = core::str::from_utf8(&self.rx_buf[..end]).unwrap_or("");
-        let mut len = 0;
-        for line in headers.lines() {
+        let mut len = 0usize;
+        for line in headers.lines().skip(1) {
             if let Some((key, value)) = line.split_once(':')
                 && key.trim().eq_ignore_ascii_case("content-length")
             {
                 len = value.trim().parse::<usize>().unwrap_or(0);
             }
         }
-        self.rx_buf.len() - (end + 4) >= len
+        let total = end.checked_add(4)?.checked_add(len)?;
+        (self.rx_buf.len() >= total).then_some(total)
+    }
+
+    #[inline]
+    pub(super) fn is_idle_keep_alive_http(&self) -> bool {
+        self.kind == ConnKind::Http
+            && self.state == ApiConnState::Established
+            && !self.close_after_tx
+            && !self.peer_fin_recvd
+            && self.rx_buf.is_empty()
+            && self.tx_buf.is_empty()
+            && self.waits_for_change.is_none()
     }
 
     #[inline]
@@ -147,6 +167,47 @@ impl ApiConn {
     #[inline]
     pub(super) fn has_unsent_or_inflight(&self) -> bool {
         self.state != ApiConnState::Free && self.tx_acked < self.tx_buf.len()
+    }
+}
+
+/// Determines whether an HTTP request header block requests a persistent connection (RFC 9112 §9.3).
+///
+/// HTTP/1.1 defaults to keep-alive unless `Connection` contains `close`; HTTP/1.0 defaults to close
+/// unless `Connection` contains `keep-alive`. Any `Transfer-Encoding` forces close.
+pub(super) fn http_request_wants_keep_alive(headers: &str) -> bool {
+    let first_line = headers.lines().next().unwrap_or("");
+    let version = first_line.split_whitespace().nth(2).unwrap_or("");
+    let is_http11 = version.eq_ignore_ascii_case("HTTP/1.1");
+    let is_http10 = version.eq_ignore_ascii_case("HTTP/1.0");
+    if !is_http11 && !is_http10 {
+        return false;
+    }
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    for line in headers.lines().skip(1) {
+        if let Some((key, value)) = line.split_once(':') {
+            let k = key.trim();
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                return false;
+            }
+            if k.eq_ignore_ascii_case("connection") {
+                for tok in value.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        saw_keep_alive = true;
+                    }
+                }
+            }
+        }
+    }
+    if saw_close {
+        false
+    } else if is_http11 {
+        true
+    } else {
+        saw_keep_alive
     }
 }
 
@@ -183,11 +244,16 @@ impl NetStack {
         self.send_tcp_on(c.tuple, c.our_nxt(), c.peer_seq, TCP_ACK, &[]);
     }
 
-    fn dispatch_received(&mut self, idx: usize) {
+    pub(super) fn dispatch_received(&mut self, idx: usize) {
         let c = &mut self.api_conns[idx];
         match c.kind {
             ConnKind::Http => {
-                if c.request_complete() {
+                if c.state == ApiConnState::Established
+                    && !c.close_after_tx
+                    && c.waits_for_change.is_none()
+                    && c.tx_buf.is_empty()
+                    && c.complete_http_request_len().is_some()
+                {
                     self.handle_api_http_request(idx);
                 }
             }
@@ -294,8 +360,24 @@ impl NetStack {
                 {
                     Some(i) => i,
                     None => {
-                        self.receive.full += 1;
-                        return;
+                        // Evict the oldest idle HTTP keep-alive socket gracefully so persistent
+                        // clients can never starve new incoming connections.
+                        let victim = self
+                            .api_conns
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.is_idle_keep_alive_http())
+                            .min_by_key(|(_, c)| c.last_ns)
+                            .map(|(i, _)| i);
+                        let Some(i) = victim else {
+                            self.receive.full += 1;
+                            return;
+                        };
+                        let old = &self.api_conns[i];
+                        let (old_tuple, old_seq, old_ack) = (old.tuple, old.our_una, old.peer_seq);
+                        self.send_tcp_on(old_tuple, old_seq, old_ack, TCP_ACK | TCP_FIN, &[]);
+                        self.api_conns[i].reset();
+                        i
                     }
                 },
             };
@@ -354,6 +436,8 @@ impl NetStack {
                 peer_mss,
                 rx_buf: Vec::new(),
                 tx_buf: Vec::new(),
+                keep_alive: false,
+                peer_fin_recvd: false,
                 close_after_tx: false,
                 changes_before: 0,
                 waits_for_change: None,
@@ -377,6 +461,14 @@ impl NetStack {
             if flags & (TCP_SYN | TCP_FIN | TCP_ACK | TCP_RST) == TCP_FIN | TCP_ACK {
                 let end = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
                 self.send_tcp_on(tuple, ack_num, end, TCP_ACK, &[]);
+            } else if (flags & TCP_ACK) != 0
+                && (flags & (TCP_SYN | TCP_RST)) == 0
+                && !payload.is_empty()
+            {
+                // RFC 9293 §3.5.2: a peer sending new data on a stale keep-alive socket (after
+                // idle expiry or link bounce) needs an immediate RST so it reconnects in <1 ms
+                // instead of stalling until client timeout.
+                self.send_tcp_on(tuple, ack_num, 0, TCP_RST, &[]);
             }
             return;
         };
@@ -425,16 +517,32 @@ impl NetStack {
                 }
             } else {
                 let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
+                let mut dispatch_pipelined = false;
                 if delta > 0 && delta <= in_flight {
-                    c.recovery = Recovery::Counting(0);
                     c.tx_acked += delta;
                     c.our_una = ack_num;
                     c.last_tx_ns = now;
+                    // RFC 6582 NewReno: a partial ACK within an active recovery window immediately
+                    // schedules the next missing segment instead of waiting for 3 more dupacks/RTO.
+                    c.recovery = match c.recovery {
+                        Recovery::Pending { recover_seq } | Recovery::Sent { recover_seq }
+                            if (ack_num.wrapping_sub(recover_seq) as i32) < 0
+                                && c.tx_acked < c.tx_sent =>
+                        {
+                            Recovery::Pending { recover_seq }
+                        }
+                        _ => Recovery::Counting(0),
+                    };
                     // O(1) compaction: clear immediately when drained, or amortize once >256 KiB acked
                     if c.tx_acked == c.tx_buf.len() {
                         c.tx_buf.clear();
                         c.tx_acked = 0;
                         c.tx_sent = 0;
+                        dispatch_pipelined = c.kind == ConnKind::Http
+                            && c.state == ApiConnState::Established
+                            && !c.close_after_tx
+                            && c.waits_for_change.is_none()
+                            && !c.rx_buf.is_empty();
                     } else if c.tx_acked >= 262_144 && c.tx_acked * 2 >= c.tx_buf.len() {
                         c.tx_buf.drain(..c.tx_acked);
                         c.tx_sent -= c.tx_acked;
@@ -450,11 +558,15 @@ impl NetStack {
                     && let Recovery::Counting(count) = c.recovery
                 {
                     // RFC 5681 sections 2 and 3.2. Window updates do not report loss.
+                    let recover_seq = c.our_nxt();
                     c.recovery = if count == 2 {
-                        Recovery::Pending
+                        Recovery::Pending { recover_seq }
                     } else {
                         Recovery::Counting(count + 1)
                     };
+                }
+                if dispatch_pipelined {
+                    self.dispatch_received(idx);
                 }
             }
         }
@@ -522,6 +634,7 @@ impl NetStack {
                 let our_seq = self.api_conns[idx].our_nxt();
                 self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK, &[]);
                 self.on_vr_close(idx);
+                self.api_conns[idx].peer_fin_recvd = true;
                 self.api_conns[idx].close_after_tx = true;
             }
             return;

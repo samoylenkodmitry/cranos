@@ -66,6 +66,7 @@ struct NetStack {
     requests: Vec<Vec<u8>>,
     replies: Vec<Reply>,
     tx_busy: bool,
+    tx_flushes: usize,
     window: u16,
     vr_accepted: u32,
     vr_rx: Vec<Vec<u8>>,
@@ -82,6 +83,7 @@ impl NetStack {
             requests: vec![],
             replies: vec![],
             tx_busy: false,
+            tx_flushes: 0,
             window: u16::MAX,
             vr_accepted: 0,
             vr_rx: vec![],
@@ -142,10 +144,33 @@ impl NetStack {
         self.send_tcp_opts_on(tuple, seq, ack, flags, &[], data);
         true
     }
+    fn send_tcp_queued_on(
+        &mut self,
+        tuple: TcpTuple,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        data: &[u8],
+    ) -> bool {
+        self.send_tcp_on(tuple, seq, ack, flags, data)
+    }
+    fn flush_tx_on(&mut self, _iface: IfaceId) {
+        self.tx_flushes += 1;
+    }
     fn handle_api_http_request(&mut self, idx: usize) {
-        self.requests
-            .push(std::mem::take(&mut self.api_conns[idx].rx_buf));
-        self.api_conns[idx].close_after_tx = true;
+        let Some(len) = self.api_conns[idx].complete_http_request_len() else {
+            return;
+        };
+        let req = self.api_conns[idx].rx_buf.drain(..len).collect::<Vec<u8>>();
+        let hdrs = core::str::from_utf8(&req)
+            .ok()
+            .and_then(|s| s.split_once("\r\n\r\n").map(|(h, _)| h))
+            .unwrap_or("");
+        let keep_alive =
+            !self.api_conns[idx].peer_fin_recvd && listener::http_request_wants_keep_alive(hdrs);
+        self.api_conns[idx].keep_alive = keep_alive;
+        self.api_conns[idx].close_after_tx = !keep_alive;
+        self.requests.push(req);
     }
     fn packet_on(
         &mut self,
@@ -519,4 +544,185 @@ fn a_lost_retry_falls_back_to_the_timer() {
     n.send_queued(0, due);
     assert_eq!(n.replies[0].seq, second);
     assert_eq!(n.replies[0].data, [2; SEGMENT]);
+}
+
+#[test]
+fn multiple_losses_in_one_burst_recover_on_partial_ack_without_rto() {
+    let (mut n, second) = download();
+    let end = n.api_conns[0].our_nxt();
+    let third = second.wrapping_add(SEGMENT as u32);
+    let start = n.api_conns[0].last_tx_ns;
+
+    // Segments 2 AND 4 were lost in the same burst. Three dupacks for segment 2 trigger fast
+    // retransmit of segment 2 while remembering recover_seq = end.
+    for _ in 0..3 {
+        n.packet(TCP_ACK, 101, second, &[]);
+    }
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!((n.replies[0].seq, &n.replies[0].data[..]), (second, &[2; SEGMENT][..]));
+    n.replies.clear();
+
+    // Receiver gets segment 2 and sends a PARTIAL ACK covering segments 2 and 3, stopping at
+    // missing segment 4. NewReno must retransmit segment 4 immediately without 3 more dupacks
+    // or waiting 150 ms RTO!
+    let fourth = third.wrapping_add(SEGMENT as u32);
+    n.packet(TCP_ACK, 101, fourth, &[]);
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!((n.replies[0].seq, &n.replies[0].data[..]), (fourth, &[4; SEGMENT][..]));
+    assert!(n.api_conns[0].last_tx_ns - start < 150_000_000);
+    n.replies.clear();
+
+    // Full ACK covering recover_seq exits recovery cleanly and drains tx_buf.
+    n.packet(TCP_ACK, 101, end, &[]);
+    assert!(n.api_conns[0].tx_buf.is_empty());
+    assert!(n.replies.is_empty());
+}
+
+#[test]
+fn large_burst_exceeds_93_kib_uses_512_kib_window_and_batches_tx_flushes() {
+    let mut n = NetStack::new(API_PORT);
+    // Negotiate WScale=4 so peer window u16::MAX << 4 = ~1 MiB (exceeds 512 KiB cap).
+    let mut syn = [0u8; 24];
+    syn[..2].copy_from_slice(&50001u16.to_be_bytes());
+    syn[2..4].copy_from_slice(&API_PORT.to_be_bytes());
+    syn[4..8].copy_from_slice(&100u32.to_be_bytes());
+    syn[12] = 6 << 4;
+    syn[13] = TCP_SYN;
+    syn[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+    syn[20..].copy_from_slice(&[3, 3, 4, 1]);
+    n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &syn);
+    let our_ack = n.replies[0].seq.wrapping_add(1);
+    n.packet(TCP_ACK, 101, our_ack, &[]);
+    n.replies.clear();
+    n.tx_flushes = 0;
+
+    // Queue 1 MiB payload and run ONE send_queued pass.
+    n.api_conns[0].tx_buf = vec![0x5Au8; 1024 * 1024];
+    n.pump_tx(0);
+    // Must exceed the old 64-segment (93 KiB) cap and batch into a single flush_tx_on call.
+    assert_eq!(n.replies.len(), 256);
+    assert_eq!(n.tx_flushes, 1);
+    let first_pass_bytes: usize = n.replies.iter().map(|r| r.data.len()).sum();
+    assert_eq!(first_pass_bytes, 256 * TCP_MSS);
+
+    // A second pass without any ACK yet continues filling up to the 512 KiB in-flight cap.
+    n.replies.clear();
+    n.pump_tx(0);
+    let second_pass_bytes: usize = n.replies.iter().map(|r| r.data.len()).sum();
+    assert_eq!(first_pass_bytes + second_pass_bytes, 512 * 1024);
+    assert_eq!(n.tx_flushes, 2);
+}
+
+#[test]
+fn http_keep_alive_handles_sequential_and_pipelined_requests_and_respects_close() {
+    assert!(listener::http_request_wants_keep_alive(
+        "GET /health HTTP/1.1\r\nHost: x"
+    ));
+    assert!(!listener::http_request_wants_keep_alive(
+        "GET /health HTTP/1.1\r\nConnection: close"
+    ));
+    assert!(!listener::http_request_wants_keep_alive(
+        "GET /health HTTP/1.0\r\nHost: x"
+    ));
+    assert!(listener::http_request_wants_keep_alive(
+        "GET /health HTTP/1.0\r\nConnection: keep-alive"
+    ));
+    assert!(!listener::http_request_wants_keep_alive(
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked"
+    ));
+
+    let mut n = NetStack::new(API_PORT);
+    let ack = n.open(100);
+    let req1 = b"GET /health HTTP/1.1\r\nHost: a\r\n\r\n";
+    let req2 = b"POST /input HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi";
+    let req3 = b"GET /done HTTP/1.1\r\nConnection: close\r\n\r\n";
+
+    // Send req1 and req2 pipelined in one TCP segment. Only req1 runs while response 1 is queued.
+    let mut both = Vec::new();
+    both.extend_from_slice(req1);
+    both.extend_from_slice(req2);
+    // Prime response 1 manually after req1 dispatches, simulating live TX in flight.
+    n.packet(TCP_ACK, 101, ack, req1);
+    assert_eq!(n.requests, vec![req1.to_vec()]);
+    assert!(!n.api_conns[0].close_after_tx);
+    assert!(n.api_conns[0].keep_alive);
+    n.api_conns[0].tx_buf = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+    n.pump_tx(0);
+    let after_resp1 = n.api_conns[0].our_nxt();
+
+    // Send req2 + req3 pipelined while resp1 is still unacked -> held in rx_buf until resp1 ACKs.
+    let mut pipe = Vec::new();
+    pipe.extend_from_slice(req2);
+    pipe.extend_from_slice(req3);
+    n.packet(TCP_ACK, 101 + req1.len() as u32, ack, &pipe);
+    assert_eq!(n.requests.len(), 1); // still waiting for resp1 to drain
+
+    // ACK resp1 -> drains tx_buf and immediately dispatches req2!
+    n.packet(TCP_ACK, 101 + (req1.len() + pipe.len()) as u32, after_resp1, &[]);
+    assert_eq!(n.requests.len(), 2);
+    assert_eq!(n.requests[1], req2);
+    assert!(!n.api_conns[0].close_after_tx);
+
+    // Queue & ACK resp2 -> immediately dispatches req3 which requests Connection: close!
+    n.api_conns[0].tx_buf = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+    n.pump_tx(0);
+    let after_resp2 = n.api_conns[0].our_nxt();
+    n.packet(TCP_ACK, 101 + (req1.len() + pipe.len()) as u32, after_resp2, &[]);
+    assert_eq!(n.requests.len(), 3);
+    assert_eq!(n.requests[2], req3);
+    assert!(n.api_conns[0].close_after_tx);
+}
+
+#[test]
+fn idle_keep_alive_slot_evicts_gracefully_when_connection_table_is_full() {
+    let mut n = NetStack::new(API_PORT);
+    // Fill both slots of our 2-slot mock NetStack with idle HTTP keep-alive connections.
+    let open_port = |n: &mut NetStack, sport: u16, isn: u32| -> u32 {
+        let mut h = vec![0; 20];
+        h[..2].copy_from_slice(&sport.to_be_bytes());
+        h[2..4].copy_from_slice(&API_PORT.to_be_bytes());
+        h[4..8].copy_from_slice(&isn.to_be_bytes());
+        h[12] = 5 << 4;
+        h[13] = TCP_SYN;
+        h[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &h);
+        let reply = n.replies.last().unwrap();
+        let our_seq = reply.seq.wrapping_add(1);
+        h[4..8].copy_from_slice(&isn.wrapping_add(1).to_be_bytes());
+        h[8..12].copy_from_slice(&our_seq.to_be_bytes());
+        h[13] = TCP_ACK;
+        n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &h);
+        our_seq
+    };
+    let _s1 = open_port(&mut n, 51001, 100);
+    let _s2 = open_port(&mut n, 51002, 200);
+    assert_eq!(n.receive.full, 0);
+    n.replies.clear();
+
+    // Third client arrives: oldest idle keep-alive slot (51001) gets graceful FIN|ACK and is reused.
+    let mut syn3 = vec![0; 20];
+    syn3[..2].copy_from_slice(&51003u16.to_be_bytes());
+    syn3[2..4].copy_from_slice(&API_PORT.to_be_bytes());
+    syn3[4..8].copy_from_slice(&300u32.to_be_bytes());
+    syn3[12] = 5 << 4;
+    syn3[13] = TCP_SYN;
+    syn3[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+    n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &syn3);
+
+    assert_eq!(n.receive.full, 0);
+    assert_eq!(n.replies.len(), 2);
+    assert_eq!(n.replies[0].flags, TCP_ACK | TCP_FIN);
+    assert_eq!(n.replies[1].flags, TCP_SYN | TCP_ACK);
+    assert_eq!(n.api_conns[0].tuple.peer_port, 51003);
+    assert_eq!(n.api_conns[1].tuple.peer_port, 51002);
+}
+
+#[test]
+fn stale_keep_alive_data_after_server_reset_receives_immediate_rst() {
+    let mut n = NetStack::new(API_PORT);
+    // Simulate a client sending an HTTP request on a pooled socket whose server state was reset
+    // (e.g. after link DOWN/UP or idle expiry): server replies with RST(seq = ack_num).
+    n.packet(TCP_ACK | TCP_PSH, 500, 9999, b"GET /health HTTP/1.1\r\n\r\n");
+    assert_eq!(n.replies.len(), 1);
+    assert_eq!((n.replies[0].flags, n.replies[0].seq), (TCP_RST, 9999));
 }

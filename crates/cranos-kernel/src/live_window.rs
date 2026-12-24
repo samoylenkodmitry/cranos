@@ -2871,15 +2871,6 @@ impl Window {
             .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
     }
 
-    /// A window of a program is open.
-    fn is_open(&self) -> bool {
-        match self.asks {
-            Asks::Nothing => self.channel.frames > 0,
-            Asks::EachWindow => self.asked_windows().next().is_some(),
-            Asks::AllAtOnce { windows } => windows > 0,
-        }
-    }
-
     fn pictures_drawn(&self) -> u64 {
         self.channel.frames + self.pictures
     }

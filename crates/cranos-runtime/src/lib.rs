@@ -127,6 +127,7 @@ pub mod toolchain;
 pub mod touchpad;
 pub mod usb_adb;
 pub mod usb_generic;
+pub mod usb_hub;
 pub mod usb_ipv6;
 pub mod usb_ncm;
 pub mod usb_storage;

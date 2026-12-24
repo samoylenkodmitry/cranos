@@ -6149,6 +6149,11 @@ fn kernel_main(
                     live_window::minimize_v2_windows(Some(host_id));
                     shared.borrow_mut().notify();
                 }
+                UiAction::ZoomV2Window(host_id) => {
+                    let mut s = shared.borrow_mut();
+                    live_window::toggle_v2_window_maximize(host_id, s.desktop.workspace_w(), s.desktop.workspace_h());
+                    s.notify();
+                }
                 UiAction::WinMinimizeAll => {
                     live_window::minimize_v2_windows(None);
                     let mut s = shared.borrow_mut();

@@ -399,3 +399,30 @@ fn delayed_completion_for_old_generation_leaves_new_service_untouched() {
     assert!(!still_saving.stop_service);
     assert!(last_for_gen2.fault.is_none());
 }
+
+#[test]
+fn begin_last_eject_after_guest_exit_before_manual_reap_preserves_failure() {
+    // Manual eject is pending for generation 1, then the guest exits (`live_generation == 0`)
+    // before `begin_last_eject()` runs later in the same tick.
+    let stopped = ServiceView { generation: 0, ready: false, stopping: false, eject_received: false };
+    let tracked = eject::last_eject_generation(stopped.generation, 1);
+    assert_eq!(tracked, 1);
+    let mut last = LastEject { generation: tracked, ticket: None, fault: None };
+
+    assert_eq!(
+        eject::step_last_eject(&mut last, stopped, true, false),
+        LastStep::Status(Disks::Saving)
+    );
+    let done = eject::finish_eject(1, stopped, Err(STATUS_EIO), Some(&mut last));
+    assert!(done.result.is_err());
+    assert_eq!(
+        eject::step_last_eject(&mut last, stopped, false, false),
+        LastStep::Status(Disks::Failed(String::from(
+            "The storage service did not confirm that every change is saved."
+        )))
+    );
+
+    // If a new generation (2) is already live while an old manual eject (1) awaits reap,
+    // `begin_last_eject` still tracks the live generation so stale gen-1 failures do not poison gen 2.
+    assert_eq!(eject::last_eject_generation(2, 1), 2);
+}

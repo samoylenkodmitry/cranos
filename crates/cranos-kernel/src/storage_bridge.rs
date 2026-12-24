@@ -1116,7 +1116,9 @@ pub fn forget_last_eject() {
 
 impl Service {
     fn begin_last_eject(&self) {
-        *self.last_eject.lock() = Some(LastEject { generation: self.generation(), ticket: None, fault: None });
+        let pending_gen = self.user_eject.lock().as_ref().map_or(0, |eject| eject.generation);
+        let generation = eject::last_eject_generation(self.generation(), pending_gen);
+        *self.last_eject.lock() = Some(LastEject { generation, ticket: None, fault: None });
     }
 
     fn poll_last_eject(&self) -> Disks {

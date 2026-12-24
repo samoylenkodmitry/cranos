@@ -39,6 +39,12 @@ pub struct LastEject {
     pub fault: Option<String>,
 }
 
+/// Generation that a newly started [`LastEject`] tracks: the live generation when running,
+/// or the unreaped manual eject's generation when the guest exited earlier in the same pass.
+pub const fn last_eject_generation(live_generation: u64, pending_user_eject_gen: u64) -> u64 {
+    if live_generation != 0 { live_generation } else { pending_user_eject_gen }
+}
+
 /// Checks whether a new eject RPC may be submitted for `view`.
 pub fn may_eject(view: ServiceView, user_eject_gen: u64) -> Result<(), String> {
     if view.stopping {

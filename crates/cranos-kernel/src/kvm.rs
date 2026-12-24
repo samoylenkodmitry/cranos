@@ -352,20 +352,17 @@ impl VncSession {
         if crate::lock_screen::is_shown() {
             return;
         }
-        match keysym {
-            0xFFE1 | 0xFFE2 => {
-                self.shift_down = down;
-                return;
-            }
-            0xFFE3 | 0xFFE4 => {
-                self.ctrl_down = down;
-                return;
-            }
-            0xFFE9 | 0xFFEA => {
-                self.alt_down = down;
-                return;
-            }
-            _ => {}
+        let held = match keysym {
+            0xFFE1 | 0xFFE2 => Some(&mut self.shift_down),
+            0xFFE3 | 0xFFE4 => Some(&mut self.ctrl_down),
+            0xFFE9 | 0xFFEA => Some(&mut self.alt_down),
+            _ => None,
+        };
+        if let Some(held) = held {
+            *held = down;
+            let (shift, ctrl, alt) = (self.shift_down, self.ctrl_down, self.alt_down);
+            input::push(InputEvent::ModifiersChanged { shift, ctrl, alt, meta: false });
+            return;
         }
         let key = match keysym {
             0x0020..=0x007E => KeyCode::Char((keysym as u8) as char),
@@ -612,6 +609,10 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
                 _ => {
                     input::push(InputEvent::KeyDown { key, shift, ctrl, alt });
                     input::push(InputEvent::KeyUp { key });
+                    // A click after this key must not see a held Ctrl.
+                    if shift || ctrl || alt {
+                        input::push(InputEvent::ModifiersChanged { shift: false, ctrl: false, alt: false, meta: false });
+                    }
                 }
             }
             Ok(false)
@@ -672,7 +673,7 @@ pub fn kvm_html_page() -> &'static str {
 </head>
 <body>
 <div id="bar">
-  <strong>CranOS v0.22 KVM</strong>
+  <strong>CranOS KVM</strong>
   <span id="stat" class="pill">connecting...</span>
   <button onclick="toggleScale()">Scale: <span id="sc">2x</span></button>
   <button onclick="sendKey('F2')">F2 Bench</button>

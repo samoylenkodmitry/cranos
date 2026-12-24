@@ -1,6 +1,8 @@
 //! The wait for a program after a person closed its window. CranOS keeps a copy of its memory. A
 //! program without a copy ends by the rules of [`crate::session_end`].
 
+use alloc::format;
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const NONE: u32 = 0;
@@ -70,6 +72,18 @@ impl SaveOrder {
         let mark = |order| (order != NONE).then_some(order | TAKEN);
         let order = self.order.try_update(Ordering::AcqRel, Ordering::Acquire, mark);
         u64::from((order.unwrap_or(NONE) & !TAKEN).min(SAVE_AND_END))
+    }
+
+    /// The guest cannot save. Returns true when its programs go on. CranOS makes no copy of this guest any
+    /// more, so its next close is a question. The order [`Order::WriteAndEnd`] ends the guest all the same.
+    pub fn refuse(&self) -> bool {
+        let goes_on = |order: u32| (order & !TAKEN != WRITE_AND_END).then_some(NONE);
+        if goes_on(self.order.load(Ordering::Acquire)).is_none() {
+            return false;
+        }
+        // [`CloseWait::update`] reads the order first.
+        self.copies.store(false, Ordering::Release);
+        self.order.try_update(Ordering::AcqRel, Ordering::Acquire, goes_on).is_ok()
     }
 
     /// Returns true when CranOS copies the memory of the guest that has written its files.
@@ -144,6 +158,10 @@ impl CloseWait {
 
     /// The caller drops this value after [`Step::Quit`] or when the guest is gone.
     pub fn update(&mut self, now_ns: u64, order: Option<&SaveOrder>) -> Step {
+        // Only a guest with copies gets the order, see [`SaveOrder::refuse`].
+        if order.is_some_and(|order| !order.copies()) {
+            return Step::Quit;
+        }
         let late = now_ns >= self.until_ns;
         let gone = order.is_none_or(|order| order.progress() == Progress::Done);
         match self.phase {
@@ -162,4 +180,13 @@ impl CloseWait {
             _ => Step::Wait,
         }
     }
+}
+
+/// The reason in the log for a person. `process` is the register of the guest with the first letters of
+/// the process that is in the way.
+pub fn cannot_save_text(label: &str, process: u64) -> String {
+    let letters = process.to_le_bytes();
+    let name: String = letters.iter().take_while(|b| b.is_ascii_graphic()).map(|&b| char::from(b)).collect();
+    let who = if name.is_empty() { String::from("a program") } else { format!("the program '{name}'") };
+    format!("{label}: CranOS cannot keep the memory, because {who} in the container holds the graphics card")
 }

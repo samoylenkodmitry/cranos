@@ -1,13 +1,17 @@
 #pragma once
 // Read-only /sys/class/drm display inventory reader with EDID 1.4 + CTA-861 timing decode.
 // Never opens /dev/dri/card* so nvidia-drm (fbdev=0) never runs nv_drm_lastclose().
+// Writing "detect\n" to /sys/class/drm/<conn>/status triggers drm_sysfs status_store() ->
+// fill_modes()/get_modes() to populate EDID and modes without taking DRM master ownership.
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "display_inventory.h"
 
 struct sysfs_conn_map {
@@ -232,8 +236,53 @@ static int sysfs_cmp_names(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
-static int inventory_sysfs_at(const char *sysfs_drm_dir, const char *card_name,
-                              struct display_inventory *report) {
+typedef void (*sysfs_probe_fn)(const char *status_path, void *ctx);
+
+static inline void sysfs_trigger_detect(const char *status_path, void *ctx) {
+    (void)ctx;
+    int fd = open(status_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    ssize_t wr = write(fd, "detect\n", 7);
+    (void)wr;
+    close(fd);
+}
+
+static uint32_t sysfs_read_status(const char *status_path) {
+    FILE *sf = fopen(status_path, "r");
+    if (!sf)
+        return 3; // DRM_MODE_UNKNOWNCONNECTION
+    uint32_t conn = 3;
+    char st[32] = {0};
+    if (fgets(st, sizeof(st), sf)) {
+        if (!strncmp(st, "connected", 9))
+            conn = 1; // DRM_MODE_CONNECTED
+        else if (!strncmp(st, "disconnected", 12))
+            conn = 2; // DRM_MODE_DISCONNECTED
+    }
+    fclose(sf);
+    return conn;
+}
+
+static void sysfs_populate_modes(const char *sysfs_drm_dir, const char *conn_name,
+                                 struct display_output *d) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s/edid", sysfs_drm_dir, conn_name);
+    FILE *ef = fopen(path, "rb");
+    if (ef) {
+        uint8_t edid[512];
+        size_t got = fread(edid, 1, sizeof(edid), ef);
+        fclose(ef);
+        if (got >= 128)
+            sysfs_parse_edid(edid, got, d);
+    }
+    snprintf(path, sizeof(path), "%s/%s/modes", sysfs_drm_dir, conn_name);
+    sysfs_parse_modes_file(path, d);
+}
+
+static int inventory_sysfs_at_with_probe(const char *sysfs_drm_dir, const char *card_name,
+                                         struct display_inventory *report, int force_detect,
+                                         sysfs_probe_fn probe, void *probe_ctx) {
     DIR *dir = opendir(sysfs_drm_dir);
     if (!dir)
         return -1;
@@ -264,34 +313,26 @@ static int inventory_sysfs_at(const char *sysfs_drm_dir, const char *card_name,
         struct display_output *d = &report->items[i];
         d->connector = (uint32_t)(i + 1);
         (void)sysfs_parse_connector_name(names[i] + prefix_len + 1, &d->type, &d->index);
-        d->connection = 3; // DRM_MODE_UNKNOWNCONNECTION
 
         char path[512];
         snprintf(path, sizeof(path), "%s/%s/status", sysfs_drm_dir, names[i]);
-        FILE *sf = fopen(path, "r");
-        if (sf) {
-            char st[32] = {0};
-            if (fgets(st, sizeof(st), sf)) {
-                if (!strncmp(st, "connected", 9))
-                    d->connection = 1; // DRM_MODE_CONNECTED
-                else if (!strncmp(st, "disconnected", 12))
-                    d->connection = 2; // DRM_MODE_DISCONNECTED
-            }
-            fclose(sf);
+        if (force_detect && probe) {
+            probe(path, probe_ctx);
         }
+        d->connection = sysfs_read_status(path);
 
         if (d->connection == 1) {
-            snprintf(path, sizeof(path), "%s/%s/edid", sysfs_drm_dir, names[i]);
-            FILE *ef = fopen(path, "rb");
-            if (ef) {
-                uint8_t edid[512];
-                size_t got = fread(edid, 1, sizeof(edid), ef);
-                fclose(ef);
-                if (got >= 128)
-                    sysfs_parse_edid(edid, got, d);
+            sysfs_populate_modes(sysfs_drm_dir, names[i], d);
+        }
+        if (!force_detect && probe &&
+            (d->connection == 3 || (d->connection == 1 && d->modes == 0))) {
+            probe(path, probe_ctx);
+            d->connection = sysfs_read_status(path);
+            if (d->connection == 1) {
+                d->modes = 0;
+                memset(d->advertised, 0, sizeof(d->advertised));
+                sysfs_populate_modes(sysfs_drm_dir, names[i], d);
             }
-            snprintf(path, sizeof(path), "%s/%s/modes", sysfs_drm_dir, names[i]);
-            sysfs_parse_modes_file(path, d);
         }
     }
 
@@ -300,6 +341,17 @@ static int inventory_sysfs_at(const char *sysfs_drm_dir, const char *card_name,
     return 0;
 }
 
+static inline int inventory_sysfs_at(const char *sysfs_drm_dir, const char *card_name,
+                                     struct display_inventory *report) {
+    return inventory_sysfs_at_with_probe(sysfs_drm_dir, card_name, report, 0, NULL, NULL);
+}
+
 static inline int inventory_sysfs(const char *card_name, struct display_inventory *report) {
-    return inventory_sysfs_at("/sys/class/drm", card_name, report);
+    return inventory_sysfs_at_with_probe("/sys/class/drm", card_name, report, 0,
+                                         sysfs_trigger_detect, NULL);
+}
+
+static inline int inventory_sysfs_refresh(const char *card_name, struct display_inventory *report) {
+    return inventory_sysfs_at_with_probe("/sys/class/drm", card_name, report, 1,
+                                         sysfs_trigger_detect, NULL);
 }

@@ -1,6 +1,8 @@
 # Linux applications on the CranOS desktop
 
-The launcher opens the window **Containers**. It lists the installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
+The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork a stored template or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
+
+CranOS manages the windows. Minimizing a window keeps the app running. Closing one app leaves the other apps in its group running. A temporary container discards its temporary files when it ends. An app can use a saved home without keeping its memory. A language model is optional.
 
 ## Installed Linux applications
 
@@ -51,8 +53,10 @@ The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with 
 The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and builds the new image. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
 
 ```sh
-python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts
+python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts --venus "$VENUS"
 ```
+
+Set `VENUS` to a folder with the extracted Arch package vulkan-virtio. Without `--venus` the new programs get no graphics card.
 
 pacman requires a valid Arch signature on every downloaded package. Arch does not sign its package databases. The builder makes a new GnuPG home from the public Arch keyring and copies only its public files into the image. It does not read `/etc/pacman.d/gnupg`. The installer rejects a package after any signature failure. It then writes no image. The receipt and the App Installer show the error from pacman.
 
@@ -325,7 +329,7 @@ The host handles window controls. Closing the foreground surface cancels Linux e
 
 A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
 
-The first picture of a program gives its window the size. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
+The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 

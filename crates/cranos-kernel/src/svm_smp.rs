@@ -3197,15 +3197,12 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                         }
                         HC_SNAPSHOT_POLL => {
-                            if let Some(Window::Application(id, ..)) = shared.window {
-                                crate::live_window::note_snapshot_poll(id);
-                            }
-                            let val = match shared.pooled_slot {
-                                Some(slot_idx) if slot_idx < MAX_SMP_APP_SLOTS => {
-                                    SMP_APP_SAVE_ORDER[slot_idx].take()
-                                }
-                                _ => 0,
+                            let id = match shared.window {
+                                Some(Window::Application(id, ..)) => Some(id),
+                                _ => None,
                             };
+                            let order = shared.pooled_slot.and_then(|slot| SMP_APP_SAVE_ORDER.get(slot));
+                            let val = crate::home_mark::guest_asks(id, order, regs.rbx, regs.rcx);
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }

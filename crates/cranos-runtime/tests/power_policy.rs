@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use core::sync::atomic::{AtomicU8, Ordering};
 use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_CMD_SET_FAN, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
@@ -6,6 +8,31 @@ use cranos_runtime::power_policy::{
     evaluate_cpu_temp_sample, evaluate_workload, is_within_hold, select_fan_curves,
     select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate,
 };
+
+#[path = "../../cranos-kernel/src/forensics/thermal.rs"]
+mod thermal;
+
+#[test]
+fn diagnostics_follows_the_limit_until_the_processor_cools() {
+    let hot = advance_thermal_tier(0, 93);
+    let cooling = advance_thermal_tier(hot, 91);
+    assert_eq!(
+        thermal::cpu_line(91, cooling, 2200, Some(80)),
+        "[WARN] CPU thermal: 91 C @ 2200 MHz, thermal tier 3/3, fan setting 31%"
+    );
+    let cooler = advance_thermal_tier(cooling, 88);
+    assert_eq!(thermal::cpu_line(88, cooler, 0, None), "[OK] CPU thermal: 88 C, thermal tier 2/3");
+}
+
+#[test]
+fn diagnostics_keeps_the_temperature_warning_with_a_lower_limit() {
+    let tier = cranos_runtime::power_policy::advance_thermal_tier_for_workload(0, 95, true);
+    assert_eq!(
+        thermal::cpu_line(95, tier, 3500, Some(255)),
+        "[WARN] CPU thermal: 95 C @ 3500 MHz, thermal tier 2/3, fan setting 100%"
+    );
+    assert_eq!(thermal::cpu_line(68, 0, 3500, None), "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3");
+}
 
 #[test]
 fn idle_boot_never_treats_zero_timestamp_as_active() {

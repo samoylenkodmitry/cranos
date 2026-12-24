@@ -78,6 +78,11 @@ def run(efi, mode):
                 # Drop link on first NIC; second NIC must keep its IP and serve HTTP + ICMP.
                 monitor.call("set_link", name="first", up=False)
                 wait(f"Interface {eth_a_name} link DOWN", timeout=10)
+                # Cross the send window and compact the queue during one reply.
+                data, _ = client_b.get("/bench.bin?mb=1", timeout=15)
+                block = bytes((i * 31 ^ 0xA5) & 255 for i in range(256))
+                assert data == block * 4096, f"wrong download on {eth_b_name} ({len(data)} bytes)"
+                print("PASS 1 MiB download matches every byte on the remaining interface", flush=True)
                 hb2 = json.loads(client_b.get("/health")[0].decode())
                 by_name = {i["name"]: i for i in hb2["interfaces"]}
                 assert not by_name[eth_a_name]["link_up"] and by_name[eth_a_name]["ip"] == "0.0.0.0", by_name

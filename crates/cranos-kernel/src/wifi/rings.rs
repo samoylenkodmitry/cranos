@@ -415,6 +415,11 @@ impl<const N: usize> TxRingState<N> {
     }
 }
 
+/// Slot index for non-QoS Data frames in [`CcmpReplayState`], separate from QoS TIDs `0..=15`
+/// per IEEE 802.11-2020 Table 12-5.
+pub const NON_QOS_TID: u8 = 16;
+pub const CCMP_REPLAY_SLOTS: usize = 17;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CcmpReplayError {
     UninstalledKey,
@@ -425,20 +430,23 @@ pub enum CcmpReplayError {
 struct AmsduContinuation {
     is_mcast: bool,
     key_id: u8,
-    tid: u8,
+    tid_slot: u8,
     seq_num: u16,
     pn: u64,
     last_subframe: u8,
 }
 
 /// Tracks installed CCMP-128 key identities (PTK key 0 + GTK keys 0..3) and per-key, per-TID
-/// 48-bit receive replay counters, initialized from authenticated EAPOL Key RSCs, plus strict
-/// continuation verification for deaggregated A-MSDU subframes sharing a PN.
+/// 48-bit receive replay counters (16 QoS TIDs + 1 non-QoS slot per IEEE 802.11-2020 Table 12-5),
+/// initialized from authenticated EAPOL Key RSCs, plus strict continuation verification for
+/// deaggregated A-MSDU subframes sharing a PN.
 pub struct CcmpReplayState {
     ptk_installed: bool,
-    ptk_pn: [u64; 16],
+    ptk_pn: [u64; CCMP_REPLAY_SLOTS],
+    ptk_last_seq: [u16; CCMP_REPLAY_SLOTS],
     gtk_installed: [bool; 4],
-    gtk_pn: [[u64; 16]; 4],
+    gtk_pn: [[u64; CCMP_REPLAY_SLOTS]; 4],
+    gtk_last_seq: [[u16; CCMP_REPLAY_SLOTS]; 4],
     last_amsdu: Option<AmsduContinuation>,
 }
 
@@ -446,10 +454,20 @@ impl CcmpReplayState {
     pub const fn new() -> Self {
         Self {
             ptk_installed: false,
-            ptk_pn: [0; 16],
+            ptk_pn: [0; CCMP_REPLAY_SLOTS],
+            ptk_last_seq: [u16::MAX; CCMP_REPLAY_SLOTS],
             gtk_installed: [false; 4],
-            gtk_pn: [[0; 16]; 4],
+            gtk_pn: [[0; CCMP_REPLAY_SLOTS]; 4],
+            gtk_last_seq: [[u16::MAX; CCMP_REPLAY_SLOTS]; 4],
             last_amsdu: None,
+        }
+    }
+
+    const fn tid_slot(tid: u8) -> usize {
+        if tid < 16 {
+            tid as usize
+        } else {
+            NON_QOS_TID as usize
         }
     }
 
@@ -467,30 +485,51 @@ impl CcmpReplayState {
 
     pub fn install_ptk(&mut self) {
         self.ptk_installed = true;
-        self.ptk_pn = [0; 16];
+        self.ptk_pn = [0; CCMP_REPLAY_SLOTS];
+        self.ptk_last_seq = [u16::MAX; CCMP_REPLAY_SLOTS];
         self.last_amsdu = None;
     }
 
-    /// Installs a GTK for `key_id` (0..3) and seeds all 16 per-TID receive replay counters from
-    /// the authenticated 48-bit little-endian Key RSC delivered in EAPOL M3 / Group Key M1.
+    /// Installs a GTK for `key_id` (0..3) and seeds all 17 per-TID/non-QoS receive replay counters
+    /// from the authenticated 48-bit little-endian Key RSC delivered in EAPOL M3 / Group Key M1.
     pub fn install_gtk(&mut self, key_id: u8, rsc: [u8; 6]) {
         let kid = (key_id & 3) as usize;
         let init_pn = u64::from_le_bytes([rsc[0], rsc[1], rsc[2], rsc[3], rsc[4], rsc[5], 0, 0]);
         self.gtk_installed[kid] = true;
-        self.gtk_pn[kid] = [init_pn; 16];
+        self.gtk_pn[kid] = [init_pn; CCMP_REPLAY_SLOTS];
+        self.gtk_last_seq[kid] = [u16::MAX; CCMP_REPLAY_SLOTS];
         self.last_amsdu = None;
     }
 
     pub fn clear(&mut self) {
         self.ptk_installed = false;
-        self.ptk_pn = [0; 16];
+        self.ptk_pn = [0; CCMP_REPLAY_SLOTS];
+        self.ptk_last_seq = [u16::MAX; CCMP_REPLAY_SLOTS];
         self.gtk_installed = [false; 4];
-        self.gtk_pn = [[0; 16]; 4];
+        self.gtk_pn = [[0; CCMP_REPLAY_SLOTS]; 4];
+        self.gtk_last_seq = [[u16::MAX; CCMP_REPLAY_SLOTS]; 4];
         self.last_amsdu = None;
     }
 
     pub fn break_amsdu_chain(&mut self) {
         self.last_amsdu = None;
+    }
+
+    /// Returns the last accepted `(pn, seq_num)` for diagnostic classification of rejected replays.
+    pub fn last_accepted(&self, is_mcast: bool, key_id: u8, tid: u8) -> Option<(u64, u16)> {
+        let kid = (key_id & 3) as usize;
+        let slot = Self::tid_slot(tid);
+        if is_mcast {
+            if !self.gtk_installed[kid] {
+                return None;
+            }
+            Some((self.gtk_pn[kid][slot], self.gtk_last_seq[kid][slot]))
+        } else {
+            if !self.ptk_installed || kid != 0 {
+                return None;
+            }
+            Some((self.ptk_pn[slot], self.ptk_last_seq[slot]))
+        }
     }
 
     pub fn check_and_advance(
@@ -503,7 +542,7 @@ impl CcmpReplayState {
         amsdu_subframe: Option<u8>,
     ) -> Result<(), CcmpReplayError> {
         let kid = key_id & 3;
-        let tid_idx = (tid & 0x0F) as usize;
+        let tid_idx = Self::tid_slot(tid);
 
         if is_mcast {
             if !self.gtk_installed[kid as usize] {
@@ -515,18 +554,22 @@ impl CcmpReplayState {
             return Err(CcmpReplayError::UninstalledKey);
         }
 
-        let slot = if is_mcast {
-            &mut self.gtk_pn[kid as usize][tid_idx]
+        let (slot, last_seq) = if is_mcast {
+            (
+                &mut self.gtk_pn[kid as usize][tid_idx],
+                &mut self.gtk_last_seq[kid as usize][tid_idx],
+            )
         } else {
-            &mut self.ptk_pn[tid_idx]
+            (&mut self.ptk_pn[tid_idx], &mut self.ptk_last_seq[tid_idx])
         };
 
         if pn > *slot {
             *slot = pn;
+            *last_seq = seq_num;
             self.last_amsdu = amsdu_subframe.map(|sub| AmsduContinuation {
                 is_mcast,
                 key_id: kid,
-                tid: tid & 0x0F,
+                tid_slot: tid_idx as u8,
                 seq_num,
                 pn,
                 last_subframe: sub,
@@ -540,7 +583,7 @@ impl CcmpReplayState {
             && let Some(prev) = self.last_amsdu.as_mut()
             && prev.is_mcast == is_mcast
             && prev.key_id == kid
-            && prev.tid == (tid & 0x0F)
+            && prev.tid_slot == tid_idx as u8
             && prev.seq_num == seq_num
             && prev.pn == pn
             && sub > prev.last_subframe
@@ -551,6 +594,127 @@ impl CcmpReplayState {
 
         self.last_amsdu = None;
         Err(CcmpReplayError::Replay)
+    }
+}
+
+/// Computes the Intel Gen2 PHY control-channel position (`PHY_VHT_CTRL_POS_*`) relative to the
+/// 80 MHz / 160 MHz center channel index (matching OpenBSD `iwx_get_vht_ctrl_pos`).
+pub const fn vht_ctrl_pos_for_center(primary_chan: u8, center_chan: u8) -> u8 {
+    match (primary_chan as i16) - (center_chan as i16) {
+        -14 => 0x3, // 4_BELOW
+        -10 => 0x2, // 3_BELOW
+        -6 => 0x1,  // 2_BELOW
+        -2 => 0x0,  // 1_BELOW
+        2 => 0x4,   // 1_ABOVE
+        6 => 0x5,   // 2_ABOVE
+        10 => 0x6,  // 3_ABOVE
+        14 => 0x7,  // 4_ABOVE
+        _ => 0x0,   // default 1_BELOW
+    }
+}
+
+/// Converts a 2-bit IEEE 802.11ac VHT MCS map entry for spatial stream `nss` (`1` or `2`) into
+/// the `TlcConfigCmd` `ht_rates` bitmask, clearing MCS 9 on 20 MHz per IEEE 802.11ac.
+pub const fn vht_mcs_mask_for_nss(vht_rx_mcs_map: u16, nss: u8, is_20mhz: bool) -> u16 {
+    if nss == 0 || nss > 2 {
+        return 0;
+    }
+    let code = (vht_rx_mcs_map >> (2 * (nss - 1))) & 0x3;
+    let mut mask: u16 = match code {
+        0 => 0x00FF, // MCS 0..7
+        1 => 0x01FF, // MCS 0..8
+        2 => 0x03FF, // MCS 0..9
+        _ => 0,      // Not supported
+    };
+    if is_20mhz {
+        mask &= !(1u16 << 9);
+    }
+    mask
+}
+
+/// Decodes an Intel AX200 `rate_n_flags` word (v1 or v2 format) from `TLC_MNG_UPDATE_NOTIF` into
+/// a physical link rate in Mbps.
+pub fn decode_iwl_rate_mbps(rate_n_flags: u32, is_v2: bool) -> Option<u32> {
+    const MCS_20_LGI: [u32; 10] = [7, 13, 20, 26, 39, 52, 59, 65, 78, 87];
+    const MCS_20_SGI: [u32; 10] = [7, 14, 22, 29, 43, 58, 65, 72, 87, 96];
+    const MCS_40_LGI: [u32; 10] = [14, 27, 41, 54, 81, 108, 122, 135, 162, 180];
+    const MCS_40_SGI: [u32; 10] = [15, 30, 45, 60, 90, 120, 135, 150, 180, 200];
+    const MCS_80_LGI: [u32; 10] = [29, 59, 88, 117, 176, 234, 263, 293, 351, 390];
+    const MCS_80_SGI: [u32; 10] = [33, 65, 98, 130, 195, 260, 293, 325, 390, 433];
+    const MCS_160_LGI: [u32; 10] = [59, 117, 176, 234, 351, 468, 527, 585, 702, 780];
+    const MCS_160_SGI: [u32; 10] = [65, 130, 195, 260, 390, 520, 585, 650, 780, 867];
+    const OFDM_MBPS: [u32; 8] = [6, 9, 12, 18, 24, 36, 48, 54];
+    const CCK_MBPS: [u32; 4] = [1, 2, 6, 11];
+
+    let lookup_mcs = |mcs: usize, nss: u32, bw: u32, sgi: bool| -> Option<u32> {
+        if mcs >= 10 || nss == 0 {
+            return None;
+        }
+        let base = match (bw, sgi) {
+            (0, false) => MCS_20_LGI[mcs],
+            (0, true) => MCS_20_SGI[mcs],
+            (1, false) => MCS_40_LGI[mcs],
+            (1, true) => MCS_40_SGI[mcs],
+            (2, false) => MCS_80_LGI[mcs],
+            (2, true) => MCS_80_SGI[mcs],
+            (3, false) => MCS_160_LGI[mcs],
+            (3, true) => MCS_160_SGI[mcs],
+            _ => return None,
+        };
+        Some(base * nss)
+    };
+
+    if is_v2 {
+        let mod_type = (rate_n_flags >> 8) & 0x7;
+        let bw = (rate_n_flags >> 11) & 0x7;
+        let sgi = (rate_n_flags & (1 << 20)) != 0;
+        match mod_type {
+            0 => CCK_MBPS.get((rate_n_flags & 0x3) as usize).copied(),
+            1 => OFDM_MBPS.get((rate_n_flags & 0x7) as usize).copied(),
+            2 => {
+                let mcs = (rate_n_flags & 0x7) as usize;
+                let nss = ((rate_n_flags >> 4) & 0x1) + 1;
+                lookup_mcs(mcs, nss, bw, sgi)
+            }
+            3 => {
+                let mcs = (rate_n_flags & 0xF) as usize;
+                let nss = ((rate_n_flags >> 4) & 0x1) + 1;
+                lookup_mcs(mcs, nss, bw, sgi)
+            }
+            _ => None,
+        }
+    } else {
+        let bw = (rate_n_flags >> 11) & 0x3;
+        let sgi = (rate_n_flags & (1 << 13)) != 0;
+        if (rate_n_flags & (1 << 26)) != 0 {
+            let mcs = (rate_n_flags & 0xF) as usize;
+            let nss = ((rate_n_flags >> 4) & 0x3) + 1;
+            lookup_mcs(mcs, nss, bw, sgi)
+        } else if (rate_n_flags & (1 << 8)) != 0 {
+            let mcs = (rate_n_flags & 0x7) as usize;
+            let nss = ((rate_n_flags >> 3) & 0x3) + 1;
+            lookup_mcs(mcs, nss, bw, sgi)
+        } else if (rate_n_flags & (1 << 10)) != 0 {
+            match rate_n_flags & 0xFF {
+                10 => Some(1),
+                20 => Some(2),
+                55 => Some(6),
+                110 => Some(11),
+                _ => None,
+            }
+        } else {
+            match rate_n_flags & 0xFF {
+                0x0D => Some(6),
+                0x0F => Some(9),
+                0x05 => Some(12),
+                0x07 => Some(18),
+                0x09 => Some(24),
+                0x0B => Some(36),
+                0x01 => Some(48),
+                0x03 => Some(54),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -888,5 +1052,57 @@ mod tests {
         // QoS control offset helper: 3-addr vs 4-addr
         assert_eq!(qos_control_offset(FC_FROM_DS), 24);
         assert_eq!(qos_control_offset(FC_TO_DS | FC_FROM_DS), 30);
+
+        // IEEE 802.11-2020 Table 12-5: non-QoS Data (NON_QOS_TID = 16) uses its own replay counter
+        // separate from QoS TID 0 on both PTK and GTK, while keeping strict monotonic enforcement.
+        assert_eq!(st.check_and_advance(false, 0, 0, 500, 100, None), Ok(()));
+        assert_eq!(st.check_and_advance(false, 0, NON_QOS_TID, 1, 200, None), Ok(()));
+        assert_eq!(st.last_accepted(false, 0, 0), Some((500, 100)));
+        assert_eq!(st.last_accepted(false, 0, NON_QOS_TID), Some((1, 200)));
+        // Exact duplicate on either counter is still rejected.
+        assert_eq!(
+            st.check_and_advance(false, 0, NON_QOS_TID, 1, 200, None),
+            Err(CcmpReplayError::Replay)
+        );
+        assert_eq!(
+            st.check_and_advance(false, 0, 0, 499, 99, None),
+            Err(CcmpReplayError::Replay)
+        );
+        // GTK RSC floor applies to NON_QOS_TID too, independent of QoS TID 0 advancement.
+        assert_eq!(
+            st.check_and_advance(true, 2, NON_QOS_TID, 100, 1, None),
+            Err(CcmpReplayError::Replay)
+        );
+        assert_eq!(st.check_and_advance(true, 2, NON_QOS_TID, 101, 2, None), Ok(()));
+    }
+
+    #[test]
+    fn vht_ctrl_pos_mcs_masks_and_rate_decoding() {
+        // 5 GHz 80 MHz channel 100..112 (center 106)
+        assert_eq!(vht_ctrl_pos_for_center(100, 106), 0x1); // 2_BELOW
+        assert_eq!(vht_ctrl_pos_for_center(104, 106), 0x0); // 1_BELOW
+        assert_eq!(vht_ctrl_pos_for_center(108, 106), 0x4); // 1_ABOVE
+        assert_eq!(vht_ctrl_pos_for_center(112, 106), 0x5); // 2_ABOVE
+
+        // VHT MCS mask: 2x2 MCS 0..9 (0xFFFA) on 80 MHz keeps MCS 9; 20 MHz strips MCS 9.
+        assert_eq!(vht_mcs_mask_for_nss(0xFFFA, 1, false), 0x03FF);
+        assert_eq!(vht_mcs_mask_for_nss(0xFFFA, 2, false), 0x03FF);
+        assert_eq!(vht_mcs_mask_for_nss(0xFFFA, 1, true), 0x01FF);
+        assert_eq!(vht_mcs_mask_for_nss(0xFFFE, 2, false), 0);
+
+        // v2 rate_n_flags decoding
+        let v2_vht_80_2ss_mcs9_sgi = (3u32 << 8) | (2u32 << 11) | (1u32 << 20) | (1u32 << 4) | 9;
+        assert_eq!(decode_iwl_rate_mbps(v2_vht_80_2ss_mcs9_sgi, true), Some(866));
+        let v2_ht_40_2ss_mcs7_sgi = (2u32 << 8) | (1u32 << 11) | (1u32 << 20) | (1u32 << 4) | 7;
+        assert_eq!(decode_iwl_rate_mbps(v2_ht_40_2ss_mcs7_sgi, true), Some(300));
+        let v2_ofdm_54 = (1u32 << 8) | 7;
+        assert_eq!(decode_iwl_rate_mbps(v2_ofdm_54, true), Some(54));
+
+        // v1 rate_n_flags decoding
+        let v1_vht_80_2ss_mcs9_sgi = (1u32 << 26) | (2u32 << 11) | (1u32 << 13) | (1u32 << 4) | 9;
+        assert_eq!(decode_iwl_rate_mbps(v1_vht_80_2ss_mcs9_sgi, false), Some(866));
+        let v1_ht_20_2ss_mcs7_sgi = (1u32 << 8) | (1u32 << 13) | (1u32 << 3) | 7;
+        assert_eq!(decode_iwl_rate_mbps(v1_ht_20_2ss_mcs7_sgi, false), Some(144));
+        assert_eq!(decode_iwl_rate_mbps(0x03, false), Some(54));
     }
 }

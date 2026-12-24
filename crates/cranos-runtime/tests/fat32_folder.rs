@@ -630,7 +630,9 @@ fn a_save_changes_only_its_own_folder() {
     write_folder("EFI", &data);
     let folder = folder_bytes("EFI");
     fat32::ensure_dir("/esp/EFI/SUB").unwrap();
-    fat32::write_file_verified("/esp/EFI/SUB/a new file with a long name.txt", b"new", 1 << 20, 0).unwrap();
+    let number = fat32::save_new("/esp/EFI/SUB/a new file with a long name.txt", b"new".to_vec().into(), 0).unwrap();
+    assert!(fat32::finish(u64::MAX / 2));
+    assert_eq!(fat32::result(number), Some(Ok(())));
     fat32::ensure_dir("/esp/OTHER").unwrap();
     save("/esp/OTHER/a new file with a long name.txt", b"new").unwrap();
     assert!(read("/esp/OTHER/a new file with a long name.txt").is_some());

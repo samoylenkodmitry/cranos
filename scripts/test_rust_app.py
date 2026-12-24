@@ -71,11 +71,51 @@ class Desktop:
     def center(control):
         return round(control["x"] + control["w"] / 2), round(control["y"] + control["h"] / 2)
 
+    def banner(self, text):
+        """The tags of the banners with this text. A click on one leads to its program or setting."""
+        shown = {c["window"] for c in self.controls() if c["window"].startswith("__notice_") and text in c["label"]}
+        return [c["tag"] for c in self.controls(clickable=True)
+                if c["window"] in shown and c["tag"].startswith("notice:banner:")]
+
     def press(self, timeout=15, **want):
         """Click a named control with the real pointer. Return its screen position."""
         point = self.center(self.control(timeout, clickable=True, **want))
         self.click(point)
         return point
+
+    def read_settings(self):
+        """Every text of a page of System Settings. The list of the controls has only those on the screen.
+
+        The page stands at its start again after the call. A click on a page that still
+        moves can miss."""
+        row = self.control(tag="settings:general")
+        left, top = row["x"] + row["w"], row["y"]
+        at = dict(type="mouse", action="wheel", x=round(left + 100), y=round(top + 200))
+
+        def page():
+            found = [c for c in self.controls(owner="desktop:system") if c["x"] >= left and c["y"] >= top]
+            return [(c["label"], round(c["y"])) for c in found]
+
+        def turn(delta):
+            self.post("/input", dict(at, delta=delta))
+            time.sleep(0.3)
+            return page()
+
+        seen = page()
+        start, last, same = seen[0], seen, 0
+        while same < 2:
+            now = turn(-3)
+            same = same + 1 if now == last else 0
+            last = now
+            seen += now
+        end = time.monotonic() + 15
+        while (now := page())[:1] != [start]:
+            assert time.monotonic() < end, ("the page does not return to its start", start, now)
+            # A page goes some points past its start and returns by itself.
+            if start[0] not in [label for label, y in now if y >= start[1]]:
+                turn(12)
+            time.sleep(0.1)
+        return list(dict.fromkeys(label for label, _ in seen))
 
     def view(self, surface):
         """Return the screen rectangle of the content of a native app window."""

@@ -13,6 +13,7 @@ use cranos_runtime::usb_generic::{
     run_ep0_control, run_quiesce_ep, run_reset_ep,
 };
 use cranos_runtime::keyboard::usb_lights;
+use cranos_runtime::usb_hub::{self, Port, Position, Started, Step};
 use cranos_runtime::worker::{EACCES, EIO, EINVAL, ENOENT};
 use cranos_runtime::xhci_init::{
     ControllerFailReason, ControllerStart, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, ParallelXhciInit,
@@ -167,6 +168,10 @@ impl UsbRoute {
             tt_port,
         }
     }
+
+    const fn position(self) -> Position {
+        Position { root_port: self.root_port, route: self.route_string }
+    }
 }
 
 struct HubTarget {
@@ -177,6 +182,57 @@ struct HubTarget {
     in_ctx: u64,
     desc_buf: u64,
     intr_ep: Option<(u8, u16, u8)>,
+}
+
+/// Place of the bitmap with the changes in the page of a hub.
+const HUB_CHANGES_AT: u64 = 1024;
+
+/// The endpoint over which a hub reports the ports with a change.
+struct HubChanges {
+    dci: u8,
+    len: u32,
+    ring: TrbRing,
+    listens: bool,
+}
+
+/// A hub that the driver watches. `cranos_runtime::usb_hub` has the rules for its ports.
+struct Hub {
+    route: UsbRoute,
+    speed: u32,
+    slot_id: u8,
+    /// The driver takes it for the time of a look.
+    ep0_ring: Option<TrbRing>,
+    /// One page for the answers of the hub.
+    buf: u64,
+    changes: Option<HubChanges>,
+    ports: Vec<Port>,
+    /// The hub reported a change of itself.
+    has_news: bool,
+    next_look: u64,
+    /// The looks without an answer in a row.
+    faults: u8,
+}
+
+impl Hub {
+    /// Takes the end of a report. Returns false when the event is not for this hub.
+    fn hear(&mut self, slot_id: u8, dci: u8, code: u32, rest: usize) -> bool {
+        if self.slot_id != slot_id || self.changes.as_ref().is_none_or(|changes| changes.dci != dci) {
+            return false;
+        }
+        if !matches!(code, 1 | 13) {
+            // The driver looks at the ports from time to time now.
+            self.changes = None;
+            return true;
+        }
+        let Some(changes) = &mut self.changes else { return true };
+        changes.listens = false;
+        let len = (changes.len as usize).saturating_sub(rest);
+        let bits = unsafe { core::slice::from_raw_parts((self.buf + HUB_CHANGES_AT) as *const u8, len) };
+        let has = |number: usize| bits.get(number / 8).is_some_and(|byte| byte & 1 << (number % 8) != 0);
+        self.has_news |= has(0);
+        self.ports.iter_mut().enumerate().filter(|(index, _)| has(index + 1)).for_each(|(_, port)| port.has_news());
+        true
+    }
 }
 
 /// Formats a root hub port and optional xHCI 20-bit downstream hub route (for example `"1.2"`).
@@ -781,7 +837,9 @@ struct XhciController {
     generic_dma_pool: GenericDmaPool,
     usb_devices: Vec<UsbDeviceInfo>,
     port_bound_slot: [u8; MAX_PORTS_TRACKED],
-    port_child_slots: Vec<(u8, u8)>,
+    /// The slots of the devices behind hubs.
+    port_child_slots: Vec<(Position, u8)>,
+    hubs: Vec<Hub>,
     port_probe_attempts: [u8; MAX_PORTS_TRACKED],
     port_next_retry_ns: [u64; MAX_PORTS_TRACKED],
     last_port_scan_ns: u64,
@@ -912,6 +970,9 @@ impl XhciController {
                 }
                 _ => lights.refused |= !matches!(cc, 1 | 13 | 26..=28),
             }
+            return;
+        }
+        if self.hubs.iter_mut().any(|hub| hub.hear(slot_id, dci, cc, residual)) {
             return;
         }
         let mut requeue: Option<(u8, u8)> = None;
@@ -2284,7 +2345,7 @@ impl XhciController {
             self.port_probe_attempts[idx] = 0;
             self.port_next_retry_ns[idx] = 0;
         } else {
-            self.port_child_slots.push((route.root_port, slot_id));
+            self.port_child_slots.push((route.position(), slot_id));
         }
     }
 
@@ -2324,64 +2385,54 @@ impl XhciController {
     }
 
     fn detach_port(&mut self, port: u8) {
-        let idx = (port as usize).min(MAX_PORTS_TRACKED - 1);
+        self.detach(Position { root_port: port, route: 0 });
+    }
+
+    /// Forgets the device at this position and all devices behind it.
+    fn detach(&mut self, gone: Position) {
+        let holds = |root_port: u8, route: u32| gone.holds(Position { root_port, route });
+        let name = format_port(gone.root_port, gone.route);
         let prev_count = self.hid_devices.len();
-        self.hid_devices.iter().filter(|d| d.port == port).for_each(HidDevice::release_keys);
-        self.hid_devices.retain(|d| d.port != port);
-        let gone_sticks: Vec<Stick> = self.sticks.extract_if(.., |stick| stick.is_at(port)).collect();
-        if self.ncm_device.as_ref().is_some_and(|d| d.port == port) {
-            let route = self.ncm_device.as_ref().map_or(0, |d| d.route);
-            self.ncm_device = None;
+        self.hid_devices.iter().filter(|d| holds(d.port, d.route)).for_each(HidDevice::release_keys);
+        self.hid_devices.retain(|d| !holds(d.port, d.route));
+        self.hubs.retain(|hub| !gone.holds(hub.route.position()));
+        let gone_sticks: Vec<Stick> = self.sticks.extract_if(.., |stick| gone.holds(stick.position())).collect();
+        if let Some(ncm) = self.ncm_device.take_if(|d| holds(d.port, d.route)) {
             crate::net::usb::detach_device();
-            kprintln!(
-                "[xhci] Unplugged USB CDC-NCM device on port {}",
-                format_port(port, route)
-            );
+            kprintln!("[xhci] Unplugged USB CDC-NCM device on port {}", format_port(ncm.port, ncm.route));
         }
-        if self.adb_device.as_ref().is_some_and(|d| d.port == port) {
-            let route = self.adb_device.as_ref().map_or(0, |d| d.route);
-            self.adb_device = None;
+        if let Some(adb) = self.adb_device.take_if(|d| holds(d.port, d.route)) {
             crate::adb::on_usb_detached();
-            kprintln!(
-                "[xhci] Unplugged USB ADB device on port {}",
-                format_port(port, route)
-            );
+            kprintln!("[xhci] Unplugged USB ADB device on port {}", format_port(adb.port, adb.route));
         }
         let mut detached_generic: Vec<GenericUsbDevice> = Vec::new();
         for slot_opt in &mut self.generic_usb_devices {
-            if slot_opt.as_ref().is_some_and(|d| d.port == port)
-                && let Some(dev) = slot_opt.take()
-            {
+            if let Some(dev) = slot_opt.take_if(|d| holds(d.port, d.route)) {
                 kprintln!(
                     "[xhci] Unplugged mediated USB {:04x}:{:04x} (instance={}) on port {}",
                     dev.vendor_id,
                     dev.product_id,
                     dev.instance_id,
-                    format_port(port, dev.route)
+                    format_port(dev.port, dev.route)
                 );
                 detached_generic.push(dev);
             }
         }
-        self.usb_devices.retain(|d| d.port != port);
-        let mut child_slots = Vec::new();
-        self.port_child_slots.retain(|&(rp, s)| {
-            if rp == port {
-                child_slots.push(s);
-                false
-            } else {
-                true
-            }
-        });
+        self.usb_devices.retain(|d| !holds(d.port, d.route));
+        let child_slots: Vec<u8> =
+            self.port_child_slots.extract_if(.., |(position, _)| gone.holds(*position)).map(|(_, slot)| slot).collect();
         let mut disabled_slots: Vec<(u8, bool)> = Vec::new();
         for child_slot in child_slots.into_iter().rev() {
             let stopped = self.disable_slot_confirmed(child_slot);
             disabled_slots.push((child_slot, stopped));
         }
-        let slot = self.port_bound_slot[idx];
-        if slot != 0 {
-            let stopped = self.disable_slot_confirmed(slot);
-            disabled_slots.push((slot, stopped));
-            self.port_bound_slot[idx] = 0;
+        if gone.route == 0 {
+            let idx = (gone.root_port as usize).min(MAX_PORTS_TRACKED - 1);
+            let slot = core::mem::take(&mut self.port_bound_slot[idx]);
+            if slot != 0 {
+                let stopped = self.disable_slot_confirmed(slot);
+                disabled_slots.push((slot, stopped));
+            }
         }
         for dev in detached_generic {
             let hw_stopped = match disabled_slots.iter().find(|&&(s, _)| s == dev.slot_id) {
@@ -2391,14 +2442,14 @@ impl XhciController {
             self.generic_dma_pool.release(&dev.dma_pages(), hw_stopped);
         }
         for stick in gone_sticks {
-            kprintln!("[xhci] Unplugged USB Mass Storage on port {}", port);
+            kprintln!("[xhci] Unplugged USB Mass Storage on port {name}");
             // The controller can still write into the memory of a slot that did not stop.
             if disabled_slots.contains(&(stick.slot(), true)) {
                 self.stick_memory.push(stick.into_memory());
             }
         }
         if self.hid_devices.len() != prev_count {
-            kprintln!("[xhci] Unplugged USB HID device(s) on port {}", port);
+            kprintln!("[xhci] Unplugged USB HID device(s) on port {name}");
         }
     }
 
@@ -2529,26 +2580,7 @@ impl XhciController {
         );
     }
 
-    fn hub_port_status(
-        &mut self,
-        slot_id: u8,
-        ep0_ring: &mut TrbRing,
-        buf: u64,
-        hub_port: u8,
-    ) -> Option<(u16, u16)> {
-        if !self.control_transfer(
-            slot_id,
-            ep0_ring,
-            make_setup(0xA3, 0, 0, hub_port as u16, 4),
-            Some((buf, 4, true)),
-        ) {
-            return None;
-        }
-        let b = unsafe { core::slice::from_raw_parts(buf as *const u8, 4) };
-        Some((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
-    }
-
-    fn bind_and_probe_hub(&mut self, hub: HubTarget, mut ep0_ring: TrbRing) -> ProbeOutcome {
+    fn bind_hub(&mut self, hub: HubTarget, mut ep0_ring: TrbRing) -> ProbeOutcome {
         let HubTarget {
             route,
             speed,
@@ -2653,10 +2685,8 @@ impl XhciController {
                 None,
             );
         }
-        self.wait_us_draining(pwr_on_us + 50_000);
-
         kprintln!(
-            "[xhci] Enumerating USB hub on {:02x}:{:02x}.{} port={} (slot={} speed={} ports={})",
+            "[xhci] Watching USB hub on {:02x}:{:02x}.{} port={} (slot={} speed={} ports={})",
             self.pci_loc.0,
             self.pci_loc.1,
             self.pci_loc.2,
@@ -2665,102 +2695,127 @@ impl XhciController {
             speed,
             num_ports,
         );
+        let powered = cpu::now_nanos().saturating_add((pwr_on_us + 50_000) * 1000);
+        self.hubs.push(Hub {
+            route,
+            speed,
+            slot_id,
+            ep0_ring: Some(ep0_ring),
+            buf: desc_buf,
+            changes: intr_cfg.map(|(dci, mps, _, ring)| HubChanges { dci: dci as u8, len: mps.min(64), ring, listens: false }),
+            ports: (0..num_ports).map(|_| Port::new(powered)).collect(),
+            has_news: false,
+            next_look: powered,
+            faults: 0,
+        });
+        self.record_bound_slot(route, slot_id);
+        ProbeOutcome::Bound(slot_id)
+    }
 
-        let mut bound_children = 0usize;
-        for hp in 1..=num_ports {
-            let Some((st, _)) = self.hub_port_status(slot_id, &mut ep0_ring, desc_buf, hp) else {
-                continue;
-            };
-            if (st & 0x0001) == 0 {
+    /// Asks a hub for something. A hub that does not answer must not stop the desktop for long.
+    fn ask_hub(&mut self, slot_id: u8, ring: &mut TrbRing, setup: u64, data: Option<(u64, u16, bool)>) -> bool {
+        self.control_transfer_len_timeout(slot_id, ring, setup, data, 50, 50, None, &mut |_| false).is_some()
+    }
+
+    /// Does the next step at the ports of the hubs. It takes one port in each pass, so the desktop
+    /// goes on while a device starts.
+    fn step_hubs(&mut self, now: u64) {
+        for index in 0..self.hubs.len() {
+            let hub = &mut self.hubs[index];
+            if hub.faults > 0 && now < hub.next_look {
                 continue;
             }
-            for attempt in 0..2 {
-                let _ = self.control_transfer(
-                    slot_id,
-                    &mut ep0_ring,
-                    make_setup(0x23, 1, 16, hp as u16, 0),
-                    None,
-                );
-                if !self.control_transfer(
-                    slot_id,
-                    &mut ep0_ring,
-                    make_setup(0x23, 3, 4, hp as u16, 0),
-                    None,
-                ) {
-                    break;
-                }
-                let deadline = cpu::now_nanos() + 200_000_000;
-                while cpu::now_nanos() < deadline {
-                    self.wait_us_draining(5_000);
-                    let Some((cur_st, cur_chg)) =
-                        self.hub_port_status(slot_id, &mut ep0_ring, desc_buf, hp)
-                    else {
-                        break;
-                    };
-                    if (cur_st & 0x0010) == 0 && ((cur_chg & 0x0010) != 0 || (cur_st & 0x0002) != 0)
-                    {
-                        break;
-                    }
-                }
-                for feat in [20u16, 17u16] {
-                    let _ = self.control_transfer(
-                        slot_id,
-                        &mut ep0_ring,
-                        make_setup(0x23, 1, feat, hp as u16, 0),
-                        None,
-                    );
-                }
-                self.wait_us_draining(25_000);
-                let Some((post_st, _)) =
-                    self.hub_port_status(slot_id, &mut ep0_ring, desc_buf, hp)
-                else {
-                    break;
-                };
-                if (post_st & 0x0003) != 0x0003 {
-                    continue;
-                }
-                // USB 2.0 Table 11-21: bit 9 = Low-Speed, bit 10 = High-Speed.
-                let child_speed = if speed >= 4 {
-                    speed
-                } else if (post_st & 0x0400) != 0 {
-                    3
-                } else if (post_st & 0x0200) != 0 {
-                    2
-                } else {
-                    1
-                };
-                let (Some(c_dev), Some(c_in), Some(c_ep0_phys)) = (
-                    mem::alloc_dma_zeroed(32 * self.ctx_size, 4096),
-                    mem::alloc_dma_zeroed(33 * self.ctx_size, 4096),
-                    mem::alloc_dma_zeroed(RING_LEN * 16, 4096),
-                ) else {
-                    break;
-                };
-                let child_route = route.child(hp, slot_id, speed, child_speed);
-                let Ok((c_slot, c_ep0)) =
-                    self.address_slot(child_route, child_speed, c_dev, c_in, c_ep0_phys)
-                else {
-                    self.wait_us_draining(30_000);
-                    continue;
-                };
-                match self.probe_addressed(child_route, child_speed, c_dev, c_in, c_slot, c_ep0) {
-                    ProbeOutcome::Bound(_) => {
-                        bound_children += 1;
-                        break;
-                    }
-                    ProbeOutcome::Retryable if attempt == 0 => {
-                        self.wait_us_draining(30_000);
-                    }
-                    _ => break,
-                }
+            // A hub that cannot report its changes needs a look at each port.
+            if hub.changes.is_none() && now >= hub.next_look {
+                hub.next_look = now.saturating_add(1_000_000_000);
+                hub.ports.iter_mut().for_each(Port::has_news);
+            }
+            let due = hub.ports.iter().position(|port| port.is_due(now));
+            if due.is_some() || hub.has_news {
+                self.look_at_hub(index, due, now);
+                return;
+            }
+            if let Some(changes) = hub.changes.as_mut().filter(|changes| !changes.listens) {
+                changes.listens = true;
+                changes.ring.push(hub.buf + HUB_CHANGES_AT, changes.len, (TRB_TYPE_NORMAL << 10) | (1 << 5));
+                let (slot, dci) = (hub.slot_id, changes.dci);
+                self.ring_doorbell(slot, u32::from(dci));
             }
         }
-        if bound_children > 0 {
-            self.record_bound_slot(route, slot_id);
-            ProbeOutcome::Bound(slot_id)
-        } else {
-            self.disable_slot(slot_id);
-            ProbeOutcome::NonHid
+    }
+
+    fn look_at_hub(&mut self, index: usize, due: Option<usize>, now: u64) {
+        let hub = &mut self.hubs[index];
+        let Some(mut ring) = hub.ep0_ring.take() else { return };
+        let (slot, buf, speed, route) = (hub.slot_id, hub.buf, hub.speed, hub.route);
+        let mut works = true;
+        if core::mem::take(&mut hub.has_news) {
+            // The power of the hub changed. The hub reports it until the driver clears it.
+            for feature in [0, 1] {
+                works &= self.ask_hub(slot, &mut ring, make_setup(0x20, 1, feature, 0, 0), None);
+            }
+        }
+        if let Some(port) = due {
+            works = self.look_at_hub_port(index, port, &mut ring, (slot, buf, speed, route), now);
+        }
+        // Only a hub behind this one can be gone now, and it stands later in the list.
+        let hub = &mut self.hubs[index];
+        hub.ep0_ring = Some(ring);
+        if works {
+            hub.faults = 0;
+            return;
+        }
+        hub.faults = hub.faults.saturating_add(1);
+        hub.next_look = if hub.faults < 5 { now.saturating_add(500_000_000) } else { u64::MAX };
+        if hub.faults == 5 {
+            kprintln!("[xhci] The USB hub on port {} does not answer", format_port(route.root_port, route.route_string));
+        }
+    }
+
+    /// Returns false when the hub does not answer.
+    fn look_at_hub_port(
+        &mut self,
+        index: usize,
+        port: usize,
+        ring: &mut TrbRing,
+        (slot, buf, speed, route): (u8, u64, u32, UsbRoute),
+        now: u64,
+    ) -> bool {
+        let number = port as u8 + 1;
+        if !self.ask_hub(slot, ring, make_setup(0xA3, 0, 0, u16::from(number), 4), Some((buf, 4, true))) {
+            return false;
+        }
+        let status = usb_hub::Status::from_bytes(unsafe { (buf as *const [u8; 4]).read_volatile() });
+        for feature in status.features() {
+            let _ = self.ask_hub(slot, ring, make_setup(0x23, 1, feature, u16::from(number), 0), None);
+        }
+        match self.hubs[index].ports[port].look(status, speed, now) {
+            Step::Nothing => {}
+            Step::Reset => return self.ask_hub(slot, ring, make_setup(0x23, 3, 4, u16::from(number), 0), None),
+            Step::Forget => self.detach(route.child(number, slot, speed, speed).position()),
+            Step::Start(child_speed) => {
+                let result = match self.probe_behind_hub(route.child(number, slot, speed, child_speed), child_speed) {
+                    ProbeOutcome::Bound(_) => Started::Yes,
+                    ProbeOutcome::NonHid => Started::Never,
+                    ProbeOutcome::Retryable | ProbeOutcome::Empty => Started::NotYet,
+                };
+                self.hubs[index].ports[port].started(result, cpu::now_nanos());
+            }
+        }
+        true
+    }
+
+    fn probe_behind_hub(&mut self, route: UsbRoute, speed: u32) -> ProbeOutcome {
+        let (Some(dev_ctx), Some(in_ctx), Some(ep0_phys)) = (
+            mem::alloc_dma_zeroed(32 * self.ctx_size, 4096),
+            mem::alloc_dma_zeroed(33 * self.ctx_size, 4096),
+            mem::alloc_dma_zeroed(RING_LEN * 16, 4096),
+        ) else {
+            return ProbeOutcome::Retryable;
+        };
+        match self.address_slot(route, speed, dev_ctx, in_ctx, ep0_phys) {
+            Ok((slot_id, ep0_ring)) => self.probe_addressed(route, speed, dev_ctx, in_ctx, slot_id, ep0_ring),
+            Err(_) => ProbeOutcome::Retryable,
         }
     }
 
@@ -3143,7 +3198,7 @@ impl XhciController {
         }
 
         if probe_hub {
-            return self.bind_and_probe_hub(
+            return self.bind_hub(
                 HubTarget {
                     route,
                     speed,
@@ -3503,6 +3558,7 @@ impl XhciController {
             self.recover_halted_ncm();
             let hotplug_ports = core::mem::take(&mut self.pending_hotplug);
             self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
+            self.step_hubs(cpu::now_nanos());
         }
     }
 
@@ -3980,6 +4036,7 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
             usb_devices: Vec::new(),
             port_bound_slot: [0; MAX_PORTS_TRACKED],
             port_child_slots: Vec::new(),
+            hubs: Vec::new(),
             port_probe_attempts: [0; MAX_PORTS_TRACKED],
             port_next_retry_ns: [0; MAX_PORTS_TRACKED],
             last_port_scan_ns: cpu::now_nanos(),

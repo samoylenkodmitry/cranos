@@ -255,7 +255,13 @@ fn model_activity(s: &UiShared) -> Option<String> {
         SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
             Some(format!("Tool {done}/{total}"))
         }
+        SessionPhase::Prefilling { done, total, .. } if s.llm_waiting_busy_cores => {
+            Some(format!("Reading {done}/{total} (busy cores, Esc to cancel)"))
+        }
         SessionPhase::Prefilling { done, total, .. } => Some(format!("Reading {done}/{total}")),
+        SessionPhase::Generating if s.llm_waiting_busy_cores => {
+            Some(String::from("Writing (busy cores, Esc to cancel)"))
+        }
         SessionPhase::Generating if s.perf.last_tok_per_sec_x10 > 0 => {
             Some(format!("Writing, {} tok/s", tenths(s.perf.last_tok_per_sec_x10)))
         }
@@ -620,15 +626,7 @@ pub fn shortcut(action: &HotkeyAction) -> String {
     crate::system_config::effective_hotkeys()
         .into_iter()
         .find(|h| h.action == *action)
-        .and_then(|h| h.chord.encode().ok())
-        .map(|chord| {
-            let keys = chord.split('+').map(|key| {
-                let mut letters = key.chars();
-                let first = letters.next().map(|c| c.to_ascii_uppercase());
-                first.into_iter().chain(letters).collect::<String>()
-            });
-            keys.collect::<Vec<_>>().join("+")
-        })
+        .map(|h| h.chord.display_label())
         .unwrap_or_default()
 }
 
@@ -709,6 +707,10 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
         items.extend([
             Command::new("Minimize", act(shared, UiAction::MinimizeV2Window(host)))
                 .tag("menu:minimize")
+                .into(),
+            Command::new("Zoom", act(shared, UiAction::ZoomV2Window(host)))
+                .tag("menu:zoom")
+                .enabled(crate::live_window::can_zoom(host))
                 .into(),
             MenuItem::Separator,
         ]);
@@ -814,7 +816,7 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
     let other = 1 - d.active_ws;
     vec![
         Command::new("Applications…", change(shared, DesktopState::open_launcher)).into(),
-        Command::new("Models & GPU", act(shared, UiAction::WinOpen(AppId::Models))).into(),
+        Command::new(AppId::Models.name(), act(shared, UiAction::WinOpen(AppId::Models))).into(),
         Command::new("System Settings…", act(shared, UiAction::WinOpen(AppId::Triage))).into(),
         MenuItem::Separator,
         tile_command(shared, d),
@@ -1233,10 +1235,21 @@ fn end_symbol(goal: Goal) -> Symbol {
 fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
     let mut about = String::from("Open programs can save their work first.");
     let (width, mut height) = (300.0, 172.0);
-    let lost = crate::vm_snapshot_host::only_in_ram();
-    if !lost.is_empty() {
-        let names = lost.join(", ");
-        let line = format!("{names} will start new, because no disk has a place for the memory.");
+    let mut lost = Vec::new();
+    let programs = crate::vm_snapshot_host::only_in_ram();
+    if !programs.is_empty() {
+        let names = programs.join(", ");
+        lost.push(format!("{names} will start new, because no disk has a place for the memory."));
+    }
+    let files = shared.borrow().editor.files_in_memory();
+    if let Some((first, more)) = files.split_first() {
+        let names = match more.len() {
+            0..=2 => files.join(", "),
+            count => format!("{first} and {count} more files"),
+        };
+        lost.push(format!("{} keeps files only until the restart. You will lose {names}.", AppId::Editor.name()));
+    }
+    for line in lost {
         height += 16.0 * (1.0 + libm::floorf(parts::text_width(&line, size::CAPTION) / (width - 3.0 * space::L)));
         about = format!("{about}\n{line}");
     }
@@ -1479,12 +1492,12 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
-    for (panel, title, opens) in crate::ended_programs::panels() {
-        let rect = place(64.0 + 17.0 * banner_rows(ENDED_TEXT) as f32 + 34.0);
+    for panel in crate::ended_programs::panels() {
+        let rect = place(64.0 + 17.0 * banner_rows(&panel.text) as f32 + 34.0);
         let shared = Rc::clone(shared);
-        cranpose::key(("ended", panel), move || {
-            let (shared, title) = (Rc::clone(&shared), title.clone());
-            Banner(format!("__ended:{panel}"), rect, move || EndedPanel(&shared, panel, title.clone(), opens));
+        cranpose::key(("ended", panel.id), move || {
+            let (shared, panel) = (Rc::clone(&shared), panel.clone());
+            Banner(format!("__ended:{}", panel.id), rect, move || EndedPanel(&shared, panel.clone()));
         });
     }
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
@@ -1605,16 +1618,16 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
     });
 }
 
-const ENDED_TEXT: &str = "Changes that it did not save are lost.";
-
-/// A program that ended without a wish of the person. The panel stays until a click.
+/// A program that ended without a wish of the person, or that has a closed home. The panel stays until
+/// a click.
 #[composable(no_skip)]
-fn EndedPanel(shared: &Shared, panel: u64, title: String, opens: bool) {
+fn EndedPanel(shared: &Shared, shown: crate::ended_programs::Shown) {
     let shared = Rc::clone(shared);
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        let title = title.clone();
+        let (panel, button) = (shown.id, shown.button);
+        let (title, body) = (shown.title.clone(), shown.text.clone());
         Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
-            Message(Symbol::Info, title.clone(), ENDED_TEXT.into());
+            Message(Symbol::Info, title.clone(), body.clone());
         });
         let shared = Rc::clone(&shared);
         Row(
@@ -1624,9 +1637,9 @@ fn EndedPanel(shared: &Shared, panel: u64, title: String, opens: bool) {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
                 let close = act(&shared, UiAction::CloseEnded(panel));
                 PushButton(format!("ended:close:{panel}"), "Close".into(), ButtonKind::Normal, true, close);
-                if opens {
+                if let Some(button) = button {
                     let open = act(&shared, UiAction::OpenAgain(panel));
-                    PushButton(format!("ended:open:{panel}"), "Open Again".into(), ButtonKind::Primary, true, open);
+                    PushButton(format!("ended:open:{panel}"), button.into(), ButtonKind::Primary, true, open);
                 }
             },
         );

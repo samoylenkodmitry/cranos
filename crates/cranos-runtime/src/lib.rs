@@ -31,6 +31,7 @@ pub mod file_ops;
 pub mod files;
 pub mod focus_contract;
 pub mod window_protocol_v2;
+pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
 pub mod gpu_protocol;
@@ -63,6 +64,7 @@ pub mod guest_request;
 pub mod guest_tcp;
 pub mod guest_tools;
 pub mod guest_user;
+pub mod health;
 pub mod hid_mouse;
 pub mod home_mark;
 pub mod hotkeys;
@@ -77,6 +79,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod llm_worker;
 pub mod lock;
 #[cfg(all(
     any(
@@ -124,6 +127,7 @@ pub mod toolchain;
 pub mod touchpad;
 pub mod usb_adb;
 pub mod usb_generic;
+pub mod usb_hub;
 pub mod usb_ipv6;
 pub mod usb_ncm;
 pub mod usb_storage;
@@ -136,10 +140,12 @@ pub mod wifi;
 pub mod win_agent_proto;
 pub mod win_lifecycle;
 pub mod win_platform;
+pub mod windows_disk;
 pub mod worker;
 pub mod write_queue;
 pub mod xhci_init;
 pub mod xhci_quirks;
+pub mod zone_search;
 pub mod zygote;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

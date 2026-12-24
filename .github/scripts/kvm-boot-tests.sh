@@ -46,6 +46,7 @@ devices() {
   timed network "${efi[@]}"
   timed nonblocking_fetch "${efi[@]}"
   timed sntp "${efi[@]}"
+  timed usb_stick "${efi[@]}" --capture "$tmp/usb-stick"
   timed io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
   timed worker "${efi[@]}" --worker dist/worker.elf
   timed driver "${driver[@]}"
@@ -66,6 +67,7 @@ storage() {
 updates() {
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group updates
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group compatibility
+  boot update_slow_disk "${efi[@]}" --kernel "$kernel"
   boot files "${efi[@]}" --capture "$tmp/files"
   boot files_slow_disk "${efi[@]}"
   boot tools_slow_disk "${efi[@]}"
@@ -106,6 +108,7 @@ programs() {
 workers() {
   boot system_config "${efi[@]}"
   boot intents "${efi[@]}"
+  boot llm_offbsp "${efi[@]}"
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"
   boot audio_loss "${efi[@]}" --app dist/stream.elf --capture "$tmp/loss"

@@ -219,11 +219,11 @@ def case_fresh_and_existing(tmp: Path, esp: Path, app_img: Path, args) -> None:
     print("=== Case 1: Fresh disk auto-create, zero holes, cold reboot restore, existing untouched ===", flush=True)
     disk = make_data_disk(tmp, "fresh", app_img, args, extra_free_mib=768)
 
-    # Boot 1: no store on boot, auto-created on first close.
+    # Boot 1 can start the store for Linux before the first app closes.
     run = BootRun(tmp, esp, disk, "fresh-boot1", args.capture)
     try:
         initial = run.snapshots()["store"]
-        assert not initial["mounted"] and initial.get("state") == "idle", initial
+        assert all(slot["app_key"] == "base:@linux" for slot in initial.get("slots", [])), initial
         run.longest_ms()
         surface, continued = run.start_app(0)
         assert not continued, "first run should be fresh"
@@ -231,7 +231,7 @@ def case_fresh_and_existing(tmp: Path, esp: Path, app_img: Path, args) -> None:
 
         wait_for(
             "auto-created store mounted and snapshot persisted",
-            lambda: (s := run.snapshots())["store"]["mounted"] and len(s["store"]["slots"]) >= 1 and not s["saving"],
+            lambda: (s := run.snapshots())["store"]["mounted"] and any(slot["app_key"].startswith("pvfs/") for slot in s["store"]["slots"]) and not s["saving"],
             120,
             0.2,
         )
@@ -310,7 +310,7 @@ def case_power_cut_mid_create(tmp: Path, esp: Path, app_img: Path, args) -> None
         run2.close_app(surface)
         wait_for(
             "recovered store mounted and saved",
-            lambda: (s := run2.snapshots())["store"]["mounted"] and len(s["store"]["slots"]) >= 1 and not s["saving"],
+            lambda: (s := run2.snapshots())["store"]["mounted"] and any(slot["app_key"].startswith("pvfs/") for slot in s["store"]["slots"]) and not s["saving"],
             120,
             0.2,
         )
@@ -409,7 +409,8 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
             args.capture.mkdir(parents=True, exist_ok=True)
             (args.capture / "diagnostics_creating.bmp").write_bytes(run.d.client.get("/screen.bmp", timeout=30)[0])
 
-        # Start a second program mid-creation; creation must pause immediately during startup.
+        # Creation must pause during startup. The RAM copy must stay usable during that pause.
+        at = len(run.text())
         surface1 = start_entry(run.d, 1, saved=False)
         paused_state = wait_for(
             "creation paused while program starts",
@@ -424,6 +425,12 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
             0.05,
         )
         mib_at_pause = paused_state.get("done_mib", 0)
+        wait_for(
+            "Linux fork from RAM before the 15 s store timeout",
+            lambda: "forked 'base:@linux'" in run.text()[at:],
+            10,
+            0.05,
+        )
         print(
             f"  startup deferral engaged at {mib_at_pause}/{paused_state.get('total_mib')} MiB "
             f"(activity={paused_state.get('activity')})",
@@ -481,7 +488,7 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
         run.close_app(surface1)
         wait_for(
             "store finished after program closed",
-            lambda: (s := run.snapshots())["store"]["mounted"] and len(s["store"]["slots"]) >= 1 and not s["saving"],
+            lambda: (s := run.snapshots())["store"]["mounted"] and any(slot["app_key"].startswith("pvfs/") for slot in s["store"]["slots"]) and not s["saving"],
             120,
             0.2,
         )

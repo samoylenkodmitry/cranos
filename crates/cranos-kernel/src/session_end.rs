@@ -251,9 +251,8 @@ pub fn poll_quits() {
         end_one_of(guest, launch, step);
     }
     for app in starts {
-        let answer = start_fresh(app);
-        if let Some(why) = answer.strip_prefix("error:") {
-            zygote_bridge::set_notice(why.trim().into());
+        if let Some(text) = tools::start_error(Some(app), &start_fresh(app)) {
+            zygote_bridge::set_notice(text);
         }
     }
 }

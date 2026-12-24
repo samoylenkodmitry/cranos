@@ -15,6 +15,7 @@ use crate::guest_acpi::{
 };
 use crate::guest_memory::GuestRamLayout;
 use crate::time_zone::{DateTime, Zone};
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 
 // ============================================================================
 // HPET (0xFED0_0000, 10 MHz counter => 100 ns per tick = 100_000_000 fs)
@@ -238,6 +239,7 @@ pub struct AcpiPm {
     pm1_en: u16,
     pm1_cnt: u16,
     start_ns: u64,
+    elapsed_bias_ns: u64,
     pub shutdown_requested: bool,
 }
 
@@ -248,8 +250,14 @@ impl AcpiPm {
             pm1_en: 0,
             pm1_cnt: 1, // SCI_EN=1
             start_ns,
+            elapsed_bias_ns: 0,
             shutdown_requested: false,
         }
+    }
+
+    /// Monotonic guest elapsed nanoseconds since VM boot, preserved across cold-boot restores.
+    pub const fn elapsed_ns(&self, now_ns: u64) -> u64 {
+        self.elapsed_bias_ns.saturating_add(now_ns.saturating_sub(self.start_ns))
     }
 
     pub fn read_offset(&self, offset: u16, now_ns: u64) -> u32 {
@@ -259,7 +267,7 @@ impl AcpiPm {
             0x04 => u32::from(self.pm1_cnt),
             0x08 => {
                 // 3.579545 MHz 24-bit monotonic ACPI PM timer.
-                let elapsed = u128::from(now_ns.saturating_sub(self.start_ns));
+                let elapsed = u128::from(self.elapsed_ns(now_ns));
                 let ticks = (elapsed * 3_579_545) / 1_000_000_000;
                 (ticks as u32) & 0x00FF_FFFF
             }
@@ -390,8 +398,8 @@ impl VirtualRtc {
 
     /// The answer for a guest without other registers behind these ports. `unix` is the time of CranOS
     /// in seconds. All registers are zero while CranOS does not know the time.
-    pub fn answer(&self, unix: Option<u64>) -> u8 {
-        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now as i64))).unwrap_or(0)
+    pub fn answer(&self, unix: Option<i64>) -> u8 {
+        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now))).unwrap_or(0)
     }
 }
 
@@ -633,6 +641,7 @@ pub struct HyperVState {
     pub reference_tsc_msr: u64,
     pub vp_assist_page_msr: u64,
     pub start_ns: u64,
+    pub elapsed_bias_ns: u64,
     pub tsc_hz: u64,
 }
 
@@ -644,8 +653,14 @@ impl HyperVState {
             reference_tsc_msr: 0,
             vp_assist_page_msr: 0,
             start_ns,
+            elapsed_bias_ns: 0,
             tsc_hz,
         }
+    }
+
+    /// Monotonic guest elapsed nanoseconds since VM boot, preserved across cold-boot restores.
+    pub const fn elapsed_ns(&self, now_ns: u64) -> u64 {
+        self.elapsed_bias_ns.saturating_add(now_ns.saturating_sub(self.start_ns))
     }
 
     /// Evaluates Hyper-V CPUID leaves `0x4000_0000..=0x4000_0006`.
@@ -681,7 +696,7 @@ impl HyperVState {
             HV_X64_MSR_HYPERCALL => Some(self.hypercall_msr),
             HV_X64_MSR_VP_INDEX => Some(u64::from(vcpu_id)),
             // 100-nanosecond ticks since VM boot.
-            HV_X64_MSR_TIME_REF_COUNT => Some(now_ns.saturating_sub(self.start_ns) / 100),
+            HV_X64_MSR_TIME_REF_COUNT => Some(self.elapsed_ns(now_ns) / 100),
             HV_X64_MSR_REFERENCE_TSC => Some(self.reference_tsc_msr),
             HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_hz),
             HV_X64_MSR_APIC_FREQUENCY => Some(crate::vlapic::VLAPIC_BUS_HZ),
@@ -2155,6 +2170,258 @@ pub fn ovmf_varstore_len(fw: &[u8]) -> usize {
         len
     } else {
         0
+    }
+}
+
+// ============================================================================
+// Windows Base-Snapshot Device Serialization & Monotonic Clock Rebasing
+// ============================================================================
+
+impl VirtualHpet {
+    /// Captures HPET state at `now_ns`, freezing the monotonic main counter for smooth restore.
+    pub fn encode_snapshot(&self, now_ns: u64) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(128);
+        w.put_u64(self.config);
+        w.put_u64(self.isr);
+        w.put_u64(self.main_counter(now_ns));
+        for i in 0..3 {
+            w.put_u64(self.timer_cfg[i]);
+            w.put_u64(self.timer_cmp[i]);
+            w.put_u64(self.timer_next_match[i]);
+            w.put_u64(self.timer_period[i]);
+            w.put_bool(self.timer_armed[i]);
+        }
+        w.into_vec()
+    }
+
+    /// Restores HPET state anchored cleanly to `restore_now_ns` with zero backward jump.
+    pub fn decode_snapshot(bytes: &[u8], restore_now_ns: u64) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let config = r.take_u64()?;
+        let isr = r.take_u64()?;
+        let frozen_counter = r.take_u64()?;
+        let mut timer_cfg = [0u64; 3];
+        let mut timer_cmp = [0u64; 3];
+        let mut timer_next_match = [0u64; 3];
+        let mut timer_period = [0u64; 3];
+        let mut timer_armed = [false; 3];
+        for i in 0..3 {
+            timer_cfg[i] = r.take_u64()?;
+            timer_cmp[i] = r.take_u64()?;
+            timer_next_match[i] = r.take_u64()?;
+            timer_period[i] = r.take_u64()?;
+            timer_armed[i] = r.take_bool()?;
+        }
+        r.finish()?;
+        Ok(Self {
+            config,
+            isr,
+            base_ns: restore_now_ns,
+            frozen_counter,
+            timer_cfg,
+            timer_cmp,
+            timer_next_match,
+            timer_period,
+            timer_armed,
+        })
+    }
+}
+
+impl AcpiPm {
+    /// Captures ACPI PM1a registers and monotonic elapsed nanoseconds at `now_ns`.
+    pub fn encode_snapshot(&self, now_ns: u64) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(24);
+        w.put_u16(self.pm1_sts);
+        w.put_u16(self.pm1_en);
+        w.put_u16(self.pm1_cnt);
+        w.put_u64(self.elapsed_ns(now_ns));
+        w.put_bool(self.shutdown_requested);
+        w.into_vec()
+    }
+
+    /// Restores ACPI PM1a registers rebased to `restore_now_ns` (works even when
+    /// `restore_now_ns < captured_elapsed_ns`, e.g. immediately after cold power-on).
+    pub fn decode_snapshot(bytes: &[u8], restore_now_ns: u64) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let pm1_sts = r.take_u16()?;
+        let pm1_en = r.take_u16()?;
+        let pm1_cnt = r.take_u16()?;
+        let elapsed_bias_ns = r.take_u64()?;
+        let shutdown_requested = r.take_bool()?;
+        r.finish()?;
+        Ok(Self {
+            pm1_sts,
+            pm1_en,
+            pm1_cnt,
+            start_ns: restore_now_ns,
+            elapsed_bias_ns,
+            shutdown_requested,
+        })
+    }
+}
+
+impl VirtualCmos {
+    /// Captures CMOS register selector, binary mode, RAM layout, and vCPU count (wall clock stays live).
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(24);
+        w.put_u8(self.rtc.index);
+        w.put_bool(self.rtc.binary);
+        w.put_u64(self.ram.total_bytes());
+        w.put_u8(self.vcpu_count);
+        w.into_vec()
+    }
+
+    /// Restores CMOS selector and layout metadata (live wall clock is supplied dynamically on read).
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let index = r.take_u8()?;
+        let binary = r.take_bool()?;
+        let total_bytes = r.take_u64()? as usize;
+        let vcpu_count = r.take_u8()?;
+        r.finish()?;
+        if total_bytes == 0 || vcpu_count == 0 {
+            return Err("invalid CMOS RAM/vCPU layout");
+        }
+        Ok(Self {
+            rtc: VirtualRtc { index, binary },
+            ram: GuestRamLayout::new(total_bytes),
+            vcpu_count,
+        })
+    }
+}
+
+impl HyperVState {
+    /// Captures Hyper-V MSRs and monotonic elapsed nanoseconds at `now_ns`.
+    pub fn encode_snapshot(&self, now_ns: u64) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(48);
+        w.put_u64(self.guest_os_id);
+        w.put_u64(self.hypercall_msr);
+        w.put_u64(self.reference_tsc_msr);
+        w.put_u64(self.vp_assist_page_msr);
+        w.put_u64(self.elapsed_ns(now_ns));
+        w.put_u64(self.tsc_hz);
+        w.into_vec()
+    }
+
+    /// Restores Hyper-V MSRs anchored to `restore_now_ns` with monotonic `TIME_REF_COUNT`.
+    pub fn decode_snapshot(
+        bytes: &[u8],
+        restore_now_ns: u64,
+        restore_tsc_hz: u64,
+    ) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let guest_os_id = r.take_u64()?;
+        let hypercall_msr = r.take_u64()?;
+        let reference_tsc_msr = r.take_u64()?;
+        let vp_assist_page_msr = r.take_u64()?;
+        let elapsed_bias_ns = r.take_u64()?;
+        let _captured_tsc_hz = r.take_u64()?;
+        r.finish()?;
+        Ok(Self {
+            guest_os_id,
+            hypercall_msr,
+            reference_tsc_msr,
+            vp_assist_page_msr,
+            start_ns: restore_now_ns,
+            elapsed_bias_ns,
+            tsc_hz: restore_tsc_hz,
+        })
+    }
+}
+
+impl BochsVbe {
+    /// Serializes Bochs VBE DISPI mode and viewport registers.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(32);
+        w.put_u16(self.index);
+        w.put_u16(self.xres);
+        w.put_u16(self.yres);
+        w.put_u16(self.bpp);
+        w.put_u16(self.enable);
+        w.put_u16(self.virt_width);
+        w.put_u16(self.virt_height);
+        w.put_u16(self.x_offset);
+        w.put_u16(self.y_offset);
+        w.put_u64(self.enable_gen);
+        w.into_vec()
+    }
+
+    /// Restores a [`BochsVbe`] register state from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let out = Self {
+            index: r.take_u16()?,
+            xres: r.take_u16()?,
+            yres: r.take_u16()?,
+            bpp: r.take_u16()?,
+            enable: r.take_u16()?,
+            virt_width: r.take_u16()?,
+            virt_height: r.take_u16()?,
+            x_offset: r.take_u16()?,
+            y_offset: r.take_u16()?,
+            enable_gen: r.take_u64()?,
+        };
+        r.finish()?;
+        Ok(out)
+    }
+}
+
+impl Ps2Controller {
+    /// Serializes i8042 configuration registers while clearing transient key/mouse queues so a
+    /// restored clone never inherits stuck keys or buttons.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(32);
+        w.put_u8(self.last_data);
+        w.put_u8(self.pending_ctrl_cmd);
+        w.put_u8(self.cfg);
+        w.put_bool(self.kbd_scanning);
+        w.put_u8(self.scancode_set);
+        w.put_bool(self.mouse_reporting);
+        w.put_bool(self.mouse_scaling_2_1);
+        w.put_u8(self.mouse_resolution);
+        w.put_u8(self.mouse_sample_rate);
+        w.put_raw(&self.mouse_rate_hist);
+        w.put_u8(self.mouse_id);
+        w.into_vec()
+    }
+
+    /// Restores a [`Ps2Controller`] from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let mut ps2 = Self::new();
+        ps2.last_data = r.take_u8()?;
+        ps2.pending_ctrl_cmd = r.take_u8()?;
+        ps2.cfg = r.take_u8()?;
+        ps2.kbd_scanning = r.take_bool()?;
+        ps2.scancode_set = r.take_u8()?;
+        ps2.mouse_reporting = r.take_bool()?;
+        ps2.mouse_scaling_2_1 = r.take_bool()?;
+        ps2.mouse_resolution = r.take_u8()?;
+        ps2.mouse_sample_rate = r.take_u8()?;
+        ps2.mouse_rate_hist = r.take_array::<3>()?;
+        ps2.mouse_id = r.take_u8()?;
+        r.finish()?;
+        Ok(ps2)
+    }
+}
+
+impl FwCfg {
+    /// Serializes `fw_cfg` selector, cursor offset, and DMA high address.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(16);
+        w.put_u16(self.selector);
+        w.put_u32(self.offset as u32);
+        w.put_u32(self.dma_addr_hi);
+        w.into_vec()
+    }
+
+    /// Restores `fw_cfg` selector/offset/DMA state onto an initialized [`FwCfg`].
+    pub fn apply_snapshot(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let mut r = BinReader::new(bytes);
+        self.selector = r.take_u16()?;
+        self.offset = r.take_u32()? as usize;
+        self.dma_addr_hi = r.take_u32()?;
+        r.finish()
     }
 }
 

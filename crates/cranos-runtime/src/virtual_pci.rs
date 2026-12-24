@@ -10,7 +10,10 @@
 //!   32-bit BAR0 = 128 KiB MMIO, BAR1 = Flash/empty, BAR2 = 8-byte I/O, legacy INTA -> GSI 16)
 //! - `00:1F.0`: ICH9 LPC Bridge (`8086:2918`, `PMBASE = 0x0601`, `ACPI_CNTL = 0x80`).
 
+use alloc::vec::Vec;
+
 use crate::guest_acpi::{ACPI_ECAM_BASE, ACPI_PM1A_EVT_PORT};
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 use crate::virtual_e1000::{
     E1000_DEVICE_ID, E1000_REVISION_ID, E1000_SUBSYS_DEVICE_ID, E1000_SUBSYS_VENDOR_ID,
     E1000_VENDOR_ID, VIRTUAL_E1000_BAR0_GPA, VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI,
@@ -902,6 +905,110 @@ impl VirtualPciBus {
         let u0 = self.nvme_mmio_write32(nvme, off, val as u32, mem, backend);
         let u1 = self.nvme_mmio_write32(nvme, off + 4, (val >> 32) as u32, mem, backend);
         [u0, u1]
+    }
+
+    /// Serializes PCI Bus-0 config space, BAR state, and MSI/INTx latches for Windows snapshots.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(2048);
+        w.put_u32(self.cf8);
+        for dev in &self.devices {
+            w.put_u8(dev.dev);
+            w.put_u8(dev.func);
+            w.put_bool(dev.has_msi);
+            w.put_bool(dev.has_sbrn);
+            w.put_raw(&dev.cfg);
+            for bar in &dev.bars {
+                match *bar {
+                    BarKind::Empty => w.put_u8(0),
+                    BarKind::Io { addr, size, sizing } => {
+                        w.put_u8(1);
+                        w.put_u32(addr);
+                        w.put_u32(size);
+                        w.put_bool(sizing);
+                    }
+                    BarKind::Mem32 { addr, size, flags, sizing } => {
+                        w.put_u8(2);
+                        w.put_u32(addr);
+                        w.put_u32(size);
+                        w.put_u32(flags);
+                        w.put_bool(sizing);
+                    }
+                    BarKind::Mem64Lo { addr_lo, size, flags, sizing } => {
+                        w.put_u8(3);
+                        w.put_u32(addr_lo);
+                        w.put_u64(size);
+                        w.put_u32(flags);
+                        w.put_bool(sizing);
+                    }
+                    BarKind::Mem64Hi { addr_hi, size, sizing } => {
+                        w.put_u8(4);
+                        w.put_u32(addr_hi);
+                        w.put_u64(size);
+                        w.put_bool(sizing);
+                    }
+                }
+            }
+        }
+        for latch in [self.nvme_irq, self.xhci_irq] {
+            w.put_bool(latch.msi_pending);
+            w.put_bool(latch.last_msi_enabled);
+            w.put_bool(latch.last_logical_asserted);
+        }
+        w.into_vec()
+    }
+
+    /// Restores a [`VirtualPciBus`] from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let cf8 = r.take_u32()?;
+        let mut bus = Self::new();
+        bus.cf8 = cf8;
+        for dev in &mut bus.devices {
+            dev.dev = r.take_u8()?;
+            dev.func = r.take_u8()?;
+            dev.has_msi = r.take_bool()?;
+            dev.has_sbrn = r.take_bool()?;
+            dev.cfg = r.take_array::<256>()?;
+            for bar in &mut dev.bars {
+                *bar = match r.take_u8()? {
+                    0 => BarKind::Empty,
+                    1 => BarKind::Io {
+                        addr: r.take_u32()?,
+                        size: r.take_u32()?,
+                        sizing: r.take_bool()?,
+                    },
+                    2 => BarKind::Mem32 {
+                        addr: r.take_u32()?,
+                        size: r.take_u32()?,
+                        flags: r.take_u32()?,
+                        sizing: r.take_bool()?,
+                    },
+                    3 => BarKind::Mem64Lo {
+                        addr_lo: r.take_u32()?,
+                        size: r.take_u64()?,
+                        flags: r.take_u32()?,
+                        sizing: r.take_bool()?,
+                    },
+                    4 => BarKind::Mem64Hi {
+                        addr_hi: r.take_u32()?,
+                        size: r.take_u64()?,
+                        sizing: r.take_bool()?,
+                    },
+                    _ => return Err("invalid PCI BAR kind in snapshot"),
+                };
+            }
+        }
+        let take_latch = |r: &mut BinReader<'_>| -> Result<PciIrqLatch, &'static str> {
+            Ok(PciIrqLatch {
+                msi_pending: r.take_bool()?,
+                last_msi_enabled: r.take_bool()?,
+                last_logical_asserted: r.take_bool()?,
+            })
+        };
+        bus.nvme_irq = take_latch(&mut r)?;
+        bus.xhci_irq = take_latch(&mut r)?;
+        r.finish()?;
+        Ok(bus)
     }
 }
 

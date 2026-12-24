@@ -127,7 +127,7 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
 pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
     is_active()
         || QUITS.lock().iter().any(|quit| match quit.one_of {
-            Some((of, number)) => of == guest && launch.is_none_or(|launch| launch == number),
+            Some(one) => Some(one) == launch.map(|launch| (guest, launch)),
             None => quit.id == guest.surface,
         })
 }

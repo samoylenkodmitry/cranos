@@ -126,8 +126,20 @@ def lock_and_open(d):
             except HTTPError:
                 continue
             assert b"CRN" not in text, (path, text)
+    # A message of the desktop stays behind the lock screen. It can hold private text.
+    message = dict(action="snap", app="system", zone="left")
+    d.post("/desktop", message)
+    end = time.monotonic() + 3
+    while not d.controls(window="__toast", label="System Settings: Left Half"):
+        assert time.monotonic() < end, "the desktop shows no message"
+        time.sleep(0.1)
     d.chord("meta_l", "l")
     d.control(tag="lock:password")
+    d.post("/desktop", message)
+    time.sleep(1)
+    found = d.shows_only_the_lock()
+    assert not any("System Settings" in c["label"] for c in found), found
+    d.screen("locked-message")
     print("PASS the desktop locks and opens with all its windows", flush=True)
 
 

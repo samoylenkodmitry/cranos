@@ -70,13 +70,13 @@ pub fn cause(status: i16) -> String {
     const EFBIG: i16 = -27;
     const ENAMETOOLONG: i16 = -36;
     const ELOOP: i16 = -40;
-    const EDQUOT: i16 = -122;
     let text = match status {
         STATUS_ENOENT => "it is not there any more",
         STATUS_EEXIST => "an item with this name exists",
-        STATUS_ENOSPC | EDQUOT => "the disk is full",
+        STATUS_ENOSPC | STATUS_EDQUOT => "the disk is full",
         STATUS_EROFS => "the disk is read-only now",
         STATUS_EACCES | STATUS_EPERM => "the disk refuses the change",
+        STATUS_ESTALE => "it changed in the meantime",
         STATUS_EIO => "the disk reports an error",
         STATUS_EINVAL => "the disk does not accept this change",
         STATUS_ENOTEMPTY => "the folder is not empty",

@@ -12,7 +12,7 @@ The design borrows the idea of Android's Zygote. CranOS should keep one booted L
 
 The design allows an installed Windows system to supply storage and serve as a prewarmed Windows container. CranOS must never mount the user's installed Arch Linux system as the runtime or enter it with `chroot`. The partition can still store CranOS files in its `cranos` folder. A disk supplies files. A container runs the app.
 
-The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). Windows 11 still boots cold today. An app from an image without a stored container still boots Linux.
+The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). CranOS prepares one Linux snapshot on NVMe for managed apps. The snapshot contains no app disk. A newly installed app can use it on its first launch. The host can release the cached pages under memory pressure. A fast fork still leaves work before the first window appears. Windows 11 still boots cold today.
 
 ```mermaid
 flowchart TB
@@ -144,6 +144,7 @@ python3 scripts/make_usb_image.py dist/cranos.efi dist/cranos-usb.img /path/to/m
 python3 scripts/audit_sass.py
 ```
 
+- **Guest tests**: A [workflow by hand](docs/linux-window.md#guest-tests-on-github) starts Linux programs in CranOS on a GitHub runner.
 - **Remote Control**: HTTP API & browser KVM (`:8080/kvm`), OpenAI-compatible SSE (`POST /v1/chat/completions`), VNC (`:5900`, optional `/EFI/cranos/no_vnc`), optional Bearer auth (`/EFI/cranos/token`), CLI (`scripts/cranos_ctl.py`), and MCP server (`scripts/cranos_mcp.py`).
   CranOS handles F10 and Shift+F10 as ordinary keys. The fullscreen desktop demo uses Shift+F10 to return to the shell. The browser KVM asks for confirmation when you click Reboot.
 - **Key Endpoints**: `GET /health`, `GET/POST /desktop`, `GET /desktop/controls`, `GET /screen.bmp`, `GET /triage`, `GET /models`, `POST /models/{load,unload}`, `GET /vm/{status,window,snapshots}`, `POST /vm/snapshot/app`, `DELETE /vm/snapshots`, `GET/POST /config/{system,containers}`, `GET/POST /wifi/{status,scan,connect}`, `GET /zim/{list,search,read}`, `POST /v1/chat/completions`, `GET/POST /reboot`, `POST /poweroff`.

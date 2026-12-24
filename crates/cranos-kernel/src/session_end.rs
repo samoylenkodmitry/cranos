@@ -166,6 +166,13 @@ pub fn relaunch(surface: u64, app: usize) {
     end_program(surface, None, Some(app));
 }
 
+/// Starts a program after the end of a run that a person has quit. Returns false for a run without a Quit.
+pub fn start_after_quit(surface: u64, app: usize) -> bool {
+    let mut quits = QUITS.lock();
+    let quit = quits.iter_mut().find(|quit| quit.id == surface);
+    quit.map(|quit| quit.relaunch = Some(app)).is_some()
+}
+
 fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>) {
     // The end of the session already asks each program.
     if is_active() {
@@ -251,9 +258,8 @@ pub fn poll_quits() {
         end_one_of(guest, launch, step);
     }
     for app in starts {
-        let answer = start_fresh(app);
-        if let Some(why) = answer.strip_prefix("error:") {
-            zygote_bridge::set_notice(why.trim().into());
+        if let Some(text) = tools::start_error(Some(app), &start_fresh(app)) {
+            zygote_bridge::set_notice(text);
         }
     }
 }
@@ -507,7 +513,7 @@ fn program(guest: Running) -> Program {
         // have the table of its programs, so CranOS makes none.
         Way::Signal
     } else {
-        let keeps = crate::home_mark::can_keep(guest.id.surface);
+        let keeps = crate::home_mark::can_keep_over_restart(guest.id.surface);
         Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
     };
     // The window of a build belongs to the compiler.

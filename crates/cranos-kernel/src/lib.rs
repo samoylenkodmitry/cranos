@@ -35,6 +35,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod disk_space;
 mod dock_ui;
 mod elf_loader;
 mod elf_store;
@@ -1324,8 +1325,7 @@ struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
-    warmed_base_pool: bool,
-    base_pool_after_ns: u64,
+    prepare_linux: bool,
 }
 
 impl BootAutostart {
@@ -1338,8 +1338,7 @@ impl BootAutostart {
             },
             net_deadline_ns: None,
             prewarmed_gpu: false,
-            warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
-            base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
+            prepare_linux: enabled,
         }
     }
 
@@ -1348,30 +1347,12 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
+        // The first launch of any app can use the same guest, even after a power-off.
+        // Check again after installation when the catalog was empty at startup.
+        if self.prepare_linux {
+            svm::linux_base::poll();
+        }
         if self.pending.is_empty() {
-            if !live_window::has_apps() {
-                tools::renew_old_template();
-            }
-            if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
-                self.warmed_base_pool = true;
-                if !live_window::has_apps() {
-                    let catalog = live_window::catalog();
-                    if let Some(primary) = catalog.iter().find(|e| {
-                        e.vr_grant.is_none()
-                            && !e.vrbus
-                            && e.render != Some(cranos_runtime::render::Backend::DirectGpu)
-                            && !cranos_runtime::app_model::is_demo_or_combo_entry(e)
-                    }) {
-                        let image = primary.image();
-                        if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::make_template(image, None) {
-                                Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
-                                Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
-                            }
-                        }
-                    }
-                }
-            }
             return false;
         }
         let now = cpu::now_nanos();
@@ -2331,6 +2312,7 @@ fn kernel_main(
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
+    local_time::follow_hardware_clock();
     trace.mark("smp_init");
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
@@ -4029,64 +4011,14 @@ fn kernel_main(
                     net_tasks.spawn_http_app_search(conn_idx, query);
                 }
                 net::PendingHttpAction::AppInstall { conn_idx, payload } => {
-                    let res: Result<String, String> = (|| {
-                        let val: serde_json::Value = serde_json::from_str(&payload)
-                            .map_err(|_| String::from("invalid JSON"))?;
-                        let package = val
-                            .get("package")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| String::from("missing package name"))?;
-                        let source = val
-                            .get("source")
-                            .and_then(|v| v.as_str())
-                            .and_then(app_installer::PackageSource::parse)
-                            .unwrap_or(app_installer::PackageSource::Official);
-                        let opts = app_installer::InstallOptions {
-                            package: String::from(package),
-                            source,
-                            target_container: val
-                                .get("target_container")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(String::from),
-                            web: val.get("web").and_then(|v| v.as_bool()).unwrap_or(true),
-                            gpu: val.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true),
-                            audio: val.get("audio").and_then(|v| v.as_bool()).unwrap_or(true),
-                            persistent_home: val
-                                .get("persistent_home")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true),
-                            auto_clipboard: val
-                                .get("auto_clipboard")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
-                        };
-                        let msg = app_installer::start_install(opts)?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"message\":\"{}\"}}\n",
-                            tools::json_escape(&msg)
-                        ))
-                    })();
-                    shared.borrow_mut().notify();
-                    match res {
-                        Ok(b) => net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            b.as_bytes(),
-                        ),
-                        Err(e) => {
-                            let b = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&e)
-                            );
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                b.as_bytes(),
-                            );
-                        }
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        app_installer::http_install(client, &payload);
+                        shared.borrow_mut().notify();
+                    }
+                }
+                net::PendingHttpAction::AppInstallStatus { conn_idx } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        app_installer::answer_status(client);
                     }
                 }
                 net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
@@ -4292,15 +4224,7 @@ fn kernel_main(
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
                 let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
-                let rtc = power::rtc_utc();
-                let created = openai::rtc_to_unix_secs(
-                    rtc.year,
-                    rtc.month,
-                    rtc.day,
-                    rtc.hour,
-                    rtc.minute,
-                    rtc.second,
-                );
+                let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
                 let stream_ok = if req.stream {
@@ -6055,6 +5979,9 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                        continue;
+                    }
                     if !temporary
                         && let Some(idx) = entry
                         && let Some(binding) = live_window::running_binding_for_app(idx)
@@ -6063,10 +5990,9 @@ fn kernel_main(
                         open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
-                    let result = tools::start_guest(entry, temporary);
-                    if result.starts_with("error:") {
+                    if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
                         let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(result, cpu::now_nanos());
+                        s.desktop.show_toast(text, cpu::now_nanos());
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
@@ -6080,6 +6006,8 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         s.actions.push(UiAction::FocusV2Window(window));
                         s.notify();
+                    } else if live_window::open_after_quit(idx, false) {
+                        continue;
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
@@ -6089,10 +6017,10 @@ fn kernel_main(
                         let temporary = catalog
                             .get(idx)
                             .is_some_and(system_config::default_temporary);
-                        let result = tools::start_guest(Some(idx), temporary);
-                        if result.starts_with("error:") {
+                        let answer = tools::start_guest(Some(idx), temporary);
+                        if let Some(text) = tools::start_error(Some(idx), &answer) {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(result, cpu::now_nanos());
+                            s.desktop.show_toast(text, cpu::now_nanos());
                             s.notify();
                         } else {
                             open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
@@ -6967,6 +6895,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
+        force_render |= disk_space::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

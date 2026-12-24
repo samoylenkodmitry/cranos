@@ -57,6 +57,27 @@ int main(void) {
     assert(watch_folder(&m, 0, HOME, 0, 4) < 0 && watch_folder(&m, 0, HOME, 1, 0) < 0);
     assert(watch_folder(&m, 0, HOME "/a\nb", 1, 4) < 0 && m.count == 0);
 
+    /* On NTFS the numbers of the folders tell the place: 5 is the root, 50 the homes and 51 this home. */
+    for (int kept = 0; kept < 2; kept++) {
+        const struct { struct way way; int renamed, loses; } changes[] = {
+            {{4, {0, 51, 50, 5}}, 0, 1}, {{5, {9, 60, 51, 50, 5}}, 0, 1}, {{3, {51, 50, 5}}, 0, 1},
+            {{3, {52, 50, 5}}, 1, 0}, {{2, {50, 5}}, 0, 0}, {{2, {50, 5}}, 1, 1}, {{3, {0, 50, 5}}, 1, 0},
+        };
+        for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+            for (uint16_t origin = 0; origin < 5; origin++) {
+                m.count = 0;
+                assert(watch_folder(&m, 0, HOME, 7, 3) == 0);
+                m.list[0].way = (struct way){3, {51, 50, 5}};
+                m.list[0].kept = kept;
+                (void)drop_on_way(&m, 1, &changes[i].way, changes[i].renamed, origin);
+                assert(m.count == 1);
+                (void)drop_on_way(&m, 0, &changes[i].way, changes[i].renamed, origin);
+                assert(m.count == !(changes[i].loses && (kept || origin != 3)));
+            }
+        }
+    }
+    m.count = 0;
+
     /* A full list loses the oldest mark, and the disk has to know it. */
     for (int i = 1; i <= MAX_MARKS; i++) keep((uint64_t)i, HOME, 3);
     assert(watch_folder(&m, 0, HOME, 100, 3) == 1);

@@ -24,6 +24,16 @@
 /* An ext4 file system with blocks of 4 KiB takes less than 4 KiB for the attributes of a folder. */
 #define MARKS_TEXT 3072
 
+/* A home below more folders than this gets no mark on NTFS. A change below more folders removes all
+ * marks of its volume. */
+#define MAX_WAY 64
+
+/* The numbers of an entry and of the folders around it, up to the root of the volume. */
+struct way {
+    int count;
+    uint64_t number[MAX_WAY];
+};
+
 /* Changes with each mount for writing and with each check of the file system. */
 struct mount_stamp {
     uint64_t mounted;
@@ -38,6 +48,8 @@ struct mark {
     /* The guest of the program. 0 is the desktop, which never owns a watch. */
     uint16_t owner;
     char folder[MARK_PATH];
+    /* Only for a mark on NTFS, see `drop_on_way`. */
+    struct way way;
 };
 
 /* The oldest mark is the first one. */
@@ -67,6 +79,29 @@ static inline unsigned drop_changed(struct marks *m, const char *path, int renam
     for (int i = m->count - 1; i >= 0; i--) {
         const struct mark *mark = &m->list[i];
         if (!is_within(path, mark->folder) && !(renamed && is_within(mark->folder, path))) continue;
+        if (!mark->kept && origin != 0 && mark->owner == origin) continue;
+        parts |= remove_mark(m, i);
+    }
+    return parts;
+}
+
+static inline int is_on_way(const struct way *way, uint64_t number) {
+    for (int i = 0; i < way->count; i++)
+        if (way->number[i] == number) return 1;
+    return 0;
+}
+
+/* NTFS finds a folder under other spellings too, so a path can miss a mark there. The number of a folder
+ * is always the same. `changed` starts with the changed entry, or with 0 for a new one. The rest is the
+ * same as in `drop_changed`. */
+static inline unsigned drop_on_way(struct marks *m, int part, const struct way *changed, int renamed,
+                                   uint16_t origin) {
+    unsigned parts = 0;
+    for (int i = m->count - 1; i >= 0; i--) {
+        const struct mark *mark = &m->list[i];
+        if (mark->part != part) continue;
+        if (!is_on_way(changed, mark->way.number[0]) && !(renamed && is_on_way(&mark->way, changed->number[0])))
+            continue;
         if (!mark->kept && origin != 0 && mark->owner == origin) continue;
         parts |= remove_mark(m, i);
     }

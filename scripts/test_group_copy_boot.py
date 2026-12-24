@@ -7,6 +7,8 @@
    the second one beside it.
 3. The container comes back after a restart of the computer.
 4. Quit keeps nothing. The next start is new.
+5. CranOS then prepares the last used program. The next start continues it. Another program of the container
+   starts there too, and the prepared one ends.
 """
 import argparse
 from pathlib import Path
@@ -122,10 +124,20 @@ def second_boot(s, limit, before):
     print(f"PASS the container continues after a restart, {ms:.0f} ms", flush=True)
     s.end(surface, "quit")
     assert not s.copies(), s.copies()
-    _, ms, lines = s.start("beta")
+    surface, ms, lines = s.start("beta")
     s.runs("beta")
     assert "forked 'app:" not in lines and list(s.programs()) == ["beta"], (lines[-3000:], s.programs())
     print(f"PASS Quit keeps nothing, new start {ms:.0f} ms", flush=True)
+
+    for name in ("beta", "alpha"):
+        s.end(surface, "quit")
+        wait_for("prepared program", s.copies, 180, 1)
+        wait_for("end of the preparation", lambda: s.d.get("/vm/snapshots")["prepare"]["now"] is None, 60, 1)
+        surface, ms, lines = s.start(name)
+        assert "forked 'app:pkg_alpha/zygote" in lines and "launching" not in lines, lines[-3000:]
+        wait_for("only one program", lambda: list(s.programs()) == [name], 20)
+        assert ms < limit, f"{ms:.0f} ms"
+        print(f"PASS {name} starts from the program that CranOS prepared, {ms:.0f} ms", flush=True)
 
 
 def main():

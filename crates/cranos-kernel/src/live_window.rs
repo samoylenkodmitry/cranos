@@ -563,6 +563,8 @@ struct Window {
     restores: bool,
     /// The display program ends at its next poll.
     ending: bool,
+    /// The number of new pictures of its own windows.
+    pictures: u64,
 }
 
 /// The way of a close request to the windows of a guest.
@@ -887,6 +889,7 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
     match w.v2.present(desc, pixels) {
         PresentResultV2::Accepted { .. } => {
             w.meta_dirty = true;
+            w.pictures += 1;
             drop(slot);
             crate::smp::wake_bsp();
             0
@@ -2755,6 +2758,8 @@ pub struct Running {
     pub asks_windows: bool,
     pub open: bool,
     pub alive_ns: u64,
+    /// A number that changes with each new picture.
+    pub picture: u64,
 }
 
 /// Lists the guests that run programs. The Windows guest and a remote desktop are no part of it.
@@ -2775,8 +2780,37 @@ pub fn running() -> Vec<Running> {
                 Asks::AllAtOnce { windows } => windows > 0,
             },
             alive_ns: w.alive_ns,
+            picture: w.channel.frames + w.pictures,
         })
         .collect()
+}
+
+/// The windows of a guest or of one of its programs that take a request, the last used one last.
+fn windows_of(st: &V2HostWindowsState, id: Binding, launch: Option<u32>) -> impl Iterator<Item = &V2HostWindow> {
+    st.windows
+        .iter()
+        .filter(move |w| w.binding == id && launch.is_none_or(|launch| w.launch_id == launch))
+        .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+}
+
+/// A number that changes with each new window and each new picture of one program.
+pub fn program_picture(id: Binding, launch: u32) -> u64 {
+    windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id.0 + w.bitmap_seq).sum()
+}
+
+/// The window with the question of a program: its last dialog, otherwise its last used window.
+/// `None`: the program uses the common window.
+pub fn front_window(id: Binding, launch: Option<u32>) -> Option<HostWindowId> {
+    let st = V2_HOST_WINDOWS.lock();
+    windows_of(&st, id, launch).max_by_key(|w| w.kind == WindowKind::Dialog).map(|w| w.host_id)
+}
+
+/// The place of a window with its title bar on the screen: left, top, width and height.
+pub fn window_place(id: HostWindowId) -> Option<[f32; 4]> {
+    let st = V2_HOST_WINDOWS.lock();
+    let window = st.windows.iter().find(|w| w.host_id == id)?;
+    let (x, y) = window.screen_pos();
+    Some([x, y, window.rect.w, window.rect.h])
 }
 
 /// Asks each window of a guest to close. The program can show a question and stay.
@@ -3290,6 +3324,7 @@ impl Lease {
             asks: Asks::Nothing,
             restores: false,
             ending: false,
+            pictures: 0,
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -3431,14 +3466,8 @@ pub fn quit_programs(hosts: &[HostWindowId]) {
 
 /// Asks the windows of one program to close. The program can show a question and stay.
 pub fn ask_program_to_close(id: Binding, launch: u32) {
-    let own: Vec<HostWindowId> = V2_HOST_WINDOWS
-        .lock()
-        .windows
-        .iter()
-        .filter(|w| w.binding == id && w.launch_id == launch)
-        .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
-        .map(|w| w.host_id)
-        .collect();
+    let own: Vec<HostWindowId> =
+        windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id).collect();
     for window in own {
         request_v2_window_close(window);
     }

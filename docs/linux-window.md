@@ -121,13 +121,14 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 
 - A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
+- The start scripts can call a command that an image from an early builder lacks, for example `chroot`. The archive has [these commands](../scripts/linux_app/cranos_commands.c), and `launch.sh` looks for a command in the image first. A [host test](../scripts/linux_app/test_script_commands.py) reads the scripts. It fails for a command that neither the first images nor the archive have. A new command for a script goes into the archive.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
 
-The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start.
+The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start. Its image has none of the commands from the archive.
 
 ## Speaker output
 
@@ -200,6 +201,19 @@ A program opens an `http`, `https` or `mailto` address with `xdg-open` or its ow
 A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
+
+## Documents that a program can change
+
+**Open With** gives a program one file. The program can change a text, a document or a picture until its session ends. It can only read programs, disk images, sound and video. The message after the open says which case holds and why. **Settings**, **Applications**, **Open Files** lists each open file with its program. **Make Read-Only** takes the right back at once.
+
+- The program sees a folder with this file and with the files that it makes there. It sees no other file of the real folder. Its new files have hidden names with the start `.cran-save-` in the real folder.
+- A program can write into the file, or make a new file and rename it over the old one. It can also keep a backup file. The [rules](../crates/cranos-runtime/src/document.rs) hold the document under its real name at every moment. The storage service replaces it in one step after the new content is on the disk. The new file gets the owner and the mode of the old one.
+- The first program with a file can change it. Another container can only read it until the first session ends. The message names the first program.
+- An older `STORAGE.CPO`, a volume that is read-only and a document that is a link give a file for reading only.
+- The file bridge in the guest says with each request that it can save a document. A program from kept memory can still have an older bridge. The desktop then takes the right back and tells the person to quit the program and to open the file again.
+- A power cut can leave hidden files. The next open of the same document deletes them when the document is there and no other session uses them.
+
+The [boot test](../scripts/test_guest_documents_boot.py) covers a full volume, a power cut in the middle of a save, two programs with one file and a volume that is read-only.
 
 ## Messages of programs
 

@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::storage_service::{FsKind, detect_fs_from_probe};
+use cranos_runtime::storage_service::FsProbe;
 
 use crate::ahci;
 use crate::nvme;
@@ -88,40 +88,17 @@ pub fn is_writable(disk_idx: usize) -> bool {
     disk_idx < nvme::disk_count()
 }
 
-/// Probes standard superblock offsets (`0`, `1 KiB`, `32 KiB`, `64 KiB`) inside a partition
-/// to classify `ext4`, `ntfs`, `btrfs`, `xfs`, `exfat`, `vfat`, `f2fs`, or `iso9660`.
-pub fn probe_partition_fs(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsKind {
-    let mut off_0 = [0u8; 512];
-    let mut off_1024 = [0u8; 128];
-    let mut off_32768 = [0u8; 16];
-    let mut off_65536 = [0u8; 128];
-    let s0 = if byte_len >= 512 && read_bytes(disk_idx, byte_start, &mut off_0).is_ok() {
-        &off_0[..]
-    } else {
-        &[]
-    };
-    let s1k = if byte_len >= 1024 + 128
-        && read_bytes(disk_idx, byte_start + 1024, &mut off_1024).is_ok()
-    {
-        &off_1024[..]
-    } else {
-        &[]
-    };
-    let s32k = if byte_len >= 32768 + 16
-        && read_bytes(disk_idx, byte_start + 32768, &mut off_32768).is_ok()
-    {
-        &off_32768[..]
-    } else {
-        &[]
-    };
-    let s64k = if byte_len >= 65536 + 128
-        && read_bytes(disk_idx, byte_start + 65536, &mut off_65536).is_ok()
-    {
-        &off_65536[..]
-    } else {
-        &[]
-    };
-    detect_fs_from_probe(s0, s1k, s32k, s64k)
+/// Reads the places of a partition where file systems keep their names. A place that cannot be read
+/// stays empty.
+pub fn probe_partition(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsProbe {
+    let mut probe = FsProbe::EMPTY;
+    let FsProbe { off_0, off_1024, off_32768, off_65536 } = &mut probe;
+    for (at, bytes) in [(0, &mut off_0[..]), (1024, off_1024), (32768, off_32768), (65536, off_65536)] {
+        if byte_len < at + bytes.len() as u64 || read_bytes(disk_idx, byte_start + at, bytes).is_err() {
+            bytes.fill(0);
+        }
+    }
+    probe
 }
 
 pub fn read_bytes_phys(

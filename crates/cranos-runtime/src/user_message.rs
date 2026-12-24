@@ -35,11 +35,11 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
         format!("{name} cannot start: Windows 11 is not set up yet. Import Windows in Settings.")
     } else if lower.contains("desktop-only") || lower.contains("agent mode is disabled") {
-        format!("{name} cannot open in desktop-only Windows mode. Restart Windows in Apps.")
+        format!("{name} cannot open in desktop-only Windows mode. Restart Windows.")
     } else if lower.contains("no windows 11 vm is currently running") {
         format!("{name} could not open: Windows 11 is not running. Start it again.")
     } else if lower.contains("exe_path must not be empty") {
-        format!("{name} has no program path configured. Check its settings in Apps.")
+        format!("{name} has no program path. Check its container in Settings.")
     } else if is_missing_windows_disk(&lower) {
         format!("{name} cannot start: no Windows drive or image was found. Check Storage in Settings.")
     } else if is_invalid_windows_firmware(&lower) {
@@ -94,7 +94,7 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         || lower.contains("unknown native app")
         || lower.contains("not installed")
     {
-        format!("{name} is not installed. Install it in App Installer or refresh Apps.")
+        format!("{name} is not installed. Install it in App Installer.")
     } else {
         format!("{name} could not start. Check its files and settings, or try opening it again.")
     };
@@ -171,6 +171,75 @@ impl NetFailure {
     }
 }
 
+/// An install that failed, in words of a person. The raw reason belongs behind "Details".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallFailure {
+    pub text: &'static str,
+    pub help: &'static str,
+}
+
+impl InstallFailure {
+    pub fn new(raw_reason: &str) -> Self {
+        let lower = raw_reason.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        let say = |text, help| Self { text, help };
+        // The own words of the installer come first. The words of a package manager follow.
+        if has(&["no venus driver"]) {
+            say("App Installer has no graphics driver for this container.", "It needs a newer file on the disk.")
+        } else if has(&["pkgbuilder.img", "storage.cpo", "lists pkgbuilder"]) {
+            say("A file of App Installer is too old or is not there.", "It needs a newer one on the disk.")
+        } else if has(&["add the package on a host"]) {
+            say("App Installer did not make this container, so it cannot change it.", "Choose \"New container\".")
+        } else if has(&["already installing", "still stopping"]) {
+            say("Another install still runs.", "Try again when it has ended.")
+        } else if has(&["no space left", "disk full", "not enough free disk space"]) {
+            say("The disk or the memory is full.", "Delete files or close programs. Then try again.")
+        } else if has(&["resolve host", "name resolution", "failed retrieving file", "failed to synchronize", "operation too slow", "timed out", "timeout"]) {
+            say("The packages did not arrive from the internet.", "Look at the internet connection. Then try again.")
+        } else if has(&["target not found"]) {
+            say("The package is not in the list any more.", "Search for it again.")
+        } else if has(&["signature", "keyring", "corrupted"]) {
+            say("The package has no valid signature, so CranOS did not install it.", "Try again later.")
+        } else if has(&["storage service", "storage-service"]) {
+            say("The service that writes to the disk did not start.", "Try again.")
+        } else {
+            say("The install did not work.", "Try again. Details has the reason.")
+        }
+    }
+}
+
+/// A message of App Installer as a toast. A message without a technical word stays as it is.
+pub fn install_notice(raw: &str) -> String {
+    let own = |text: &str| cap_single_line(text, MAX_TOAST_CHARS);
+    if let Some(rest) = raw.strip_prefix("Installed '") {
+        let ends = ["' from the AUR package ", "' without the GPU", "' — ready"];
+        let label = ends.iter().find_map(|end| rest.split_once(end)).map_or("The program", |(label, _)| label);
+        let label = sanitize_short(label, MAX_LABEL_CHARS, "The program");
+        return if raw.contains("without the GPU") {
+            own(&format!("{label} is installed. It cannot use the graphics card, so videos and games can be slow."))
+        } else {
+            own(&format!("{label} is installed. The launcher has it."))
+        };
+    }
+    // These name the file of the image or the storage service.
+    for (start, end, text) in [
+        ("Installing '", "' (", "Installing"),
+        ("Starting the storage service for the install of '", "'.", "Installing"),
+        ("Added '", "' to ", "This package has no window of its own, but it is installed:"),
+    ] {
+        if let Some((name, _)) = raw.strip_prefix(start).and_then(|rest| rest.split_once(end)) {
+            return own(&format!("{text} {}", sanitize_short(name, MAX_LABEL_CHARS, "the package")));
+        }
+    }
+    let failed = raw.strip_prefix("Install failed: ");
+    let technical = ["pkgbuilder", "STORAGE.CPO", "LINUX.CFG", ".img", "storage service did not start", "storage service is not ready"];
+    if failed.is_some() || technical.iter().any(|word| raw.contains(word)) {
+        let failure = InstallFailure::new(failed.unwrap_or(raw));
+        return own(&format!("{} {}", failure.text, failure.help));
+    }
+    own(raw)
+}
+
 /// The boot disk did not take a file with settings. They work until the next start.
 pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -179,6 +248,7 @@ pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
         "LINUX.CFG" => String::from("The list of programs"),
         "CRANVR.JSN" => String::from("The settings of CranVR"),
         "WIFI.KEY" | "WIFI.BAK" => String::from("The Wi-Fi networks"),
+        crate::document::SECRET_FILE_NAME => String::from("The addresses of opened files"),
         _ => format!("The file {}", sanitize_short(file, MAX_FILE_CHARS, "of a program")),
     };
     let why = if raw_reason.contains("free cluster") || raw_reason.contains("full") {

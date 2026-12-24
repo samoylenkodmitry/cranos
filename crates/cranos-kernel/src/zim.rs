@@ -998,14 +998,7 @@ fn scan_ntfs_dir_for_zim(dir: &str, out: &mut Vec<ZimArchiveInfo>) {
     }
 }
 
-/// Discovers all `.zim` Kiwix archives across mounted `ext4` (NVMe + SATA AHCI) and `ntfs` volumes.
-pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
-    unsafe {
-        if *(&raw const ZIM_SCANNED) && !force {
-            return (*(&raw const ZIM_CATALOG)).clone();
-        }
-    }
-    let t0 = cpu::now_nanos();
+fn scan_catalog() -> Vec<ZimArchiveInfo> {
     let mut found = Vec::new();
     let n_ext4 = ext4::volume_count();
     for vi in 0..n_ext4 {
@@ -1047,6 +1040,10 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
         }
     }
     found.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    found
+}
+
+fn commit_catalog(found: Vec<ZimArchiveInfo>, force: bool, t0: u64) -> Vec<ZimArchiveInfo> {
     let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
     if !found.is_empty() || force {
         let total_gib: u64 = found.iter().map(|z| z.size_bytes).sum::<u64>() / (1024 * 1024 * 1024);
@@ -1067,12 +1064,35 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
     found
 }
 
+/// Discovers all `.zim` Kiwix archives across mounted `ext4` (NVMe + SATA AHCI) and `ntfs` volumes.
+pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
+    unsafe {
+        if *(&raw const ZIM_SCANNED) && !force {
+            return (*(&raw const ZIM_CATALOG)).clone();
+        }
+    }
+    let t0 = cpu::now_nanos();
+    let found = scan_catalog();
+    commit_catalog(found, force, t0)
+}
+
+/// Cooperative variant of [`discover`] that keeps the desktop responsive on slow NVMe disks.
+pub async fn discover_later(force: bool) -> Vec<ZimArchiveInfo> {
+    unsafe {
+        if *(&raw const ZIM_SCANNED) && !force {
+            return (*(&raw const ZIM_CATALOG)).clone();
+        }
+    }
+    let t0 = cpu::now_nanos();
+    let found = crate::read_later::read_later(scan_catalog).await;
+    commit_catalog(found, force, t0)
+}
+
 pub fn archive_count() -> usize {
     unsafe { (*(&raw const ZIM_CATALOG)).len() }
 }
 
-fn resolve_archive(selector: &str) -> Result<ZimArchiveInfo, String> {
-    let cat = discover(false);
+fn resolve_in_catalog(cat: &[ZimArchiveInfo], selector: &str) -> Result<ZimArchiveInfo, String> {
     if cat.is_empty() {
         return Err(String::from("no .zim Kiwix archives discovered"));
     }
@@ -1116,6 +1136,11 @@ fn with_open_zim<T>(
     info: &ZimArchiveInfo,
     f: impl FnOnce(&mut OpenZim) -> Result<T, String>,
 ) -> Result<T, String> {
+    // Never mutate the shared ZIM cache during speculative `read_later` passes.
+    if crate::read_later::is_reading() {
+        let mut oz = OpenZim::open(&info.path, &info.filename)?;
+        return f(&mut oz);
+    }
     unsafe {
         let pool = &mut *(&raw mut ZIM_ACTIVE);
         if let Some(pos) = pool.iter().position(|z| z.path == info.path) {
@@ -1136,11 +1161,13 @@ fn with_open_zim<T>(
     }
 }
 
-pub fn search(
+fn search_in_catalog(
+    cat: &[ZimArchiveInfo],
     query: &str,
     archive: Option<&str>,
     mode: Option<&str>,
     limit: usize,
+    t0: u64,
 ) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
     let q = query.trim();
     if q.is_empty() {
@@ -1148,18 +1175,16 @@ pub fn search(
     }
     let m = mode.unwrap_or("auto").trim().to_ascii_lowercase();
     let lim = limit.clamp(1, 25);
-    let t0 = cpu::now_nanos();
 
     let sel = archive.unwrap_or("").trim();
     if sel.eq_ignore_ascii_case("all") {
-        let cat = discover(false);
         if cat.is_empty() {
             return Err(String::from("no .zim Kiwix archives discovered"));
         }
         // Deduplicate by archive stem before `_YYYY-MM` so we search the newest copy of top 5 archives.
         let mut picked: Vec<ZimArchiveInfo> = Vec::new();
         let mut stems: Vec<String> = Vec::new();
-        let mut sorted = cat;
+        let mut sorted = cat.to_vec();
         sorted.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.size_bytes.cmp(&a.size_bytes)));
         for z in sorted {
             let stem = z
@@ -1193,10 +1218,51 @@ pub fn search(
         return Ok((all_hits, String::from("all"), us));
     }
 
-    let target = resolve_archive(sel)?;
+    let target = resolve_in_catalog(cat, sel)?;
     let hits = with_open_zim(&target, |oz| Ok(oz.search(q, &m, lim)))?;
     let us = cpu::now_nanos().saturating_sub(t0) / 1000;
     Ok((hits, target.filename, us))
+}
+
+pub fn search(
+    query: &str,
+    archive: Option<&str>,
+    mode: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
+    let t0 = cpu::now_nanos();
+    let cat = discover(false);
+    search_in_catalog(&cat, query, archive, mode, limit, t0)
+}
+
+/// Cooperative variant of [`search`] that keeps the desktop responsive while reading ZIM indices.
+pub async fn search_later(
+    query: String,
+    archive: Option<String>,
+    mode: Option<String>,
+    limit: usize,
+) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
+    let cat = discover_later(false).await;
+    let t0 = cpu::now_nanos();
+    crate::read_later::read_later(|| {
+        search_in_catalog(&cat, &query, archive.as_deref(), mode.as_deref(), limit, t0)
+    })
+    .await
+}
+
+fn read_article_in_catalog(
+    cat: &[ZimArchiveInfo],
+    archive: &str,
+    path: &str,
+    max_chars: usize,
+    offset: usize,
+    raw: bool,
+    t0: u64,
+) -> Result<(ZimArticle, u64), String> {
+    let target = resolve_in_catalog(cat, archive)?;
+    let art = with_open_zim(&target, |oz| oz.read_article(path, max_chars, offset, raw))?;
+    let us = cpu::now_nanos().saturating_sub(t0) / 1000;
+    Ok((art, us))
 }
 
 pub fn read_article(
@@ -1207,10 +1273,24 @@ pub fn read_article(
     raw: bool,
 ) -> Result<(ZimArticle, u64), String> {
     let t0 = cpu::now_nanos();
-    let target = resolve_archive(archive)?;
-    let art = with_open_zim(&target, |oz| oz.read_article(path, max_chars, offset, raw))?;
-    let us = cpu::now_nanos().saturating_sub(t0) / 1000;
-    Ok((art, us))
+    let cat = discover(false);
+    read_article_in_catalog(&cat, archive, path, max_chars, offset, raw, t0)
+}
+
+/// Cooperative variant of [`read_article`] that keeps the desktop responsive while reading ZIM clusters.
+pub async fn read_article_later(
+    archive: String,
+    path: String,
+    max_chars: usize,
+    offset: usize,
+    raw: bool,
+) -> Result<(ZimArticle, u64), String> {
+    let cat = discover_later(false).await;
+    let t0 = cpu::now_nanos();
+    crate::read_later::read_later(|| {
+        read_article_in_catalog(&cat, &archive, &path, max_chars, offset, raw, t0)
+    })
+    .await
 }
 
 pub fn format_catalog_json(list: &[ZimArchiveInfo]) -> String {

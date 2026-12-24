@@ -70,7 +70,7 @@ pub fn TextPage(
         let edit = edit.map(|edit| edit.within(&source));
         let lines = Rc::new(line_ranges(&source));
         sizes.borrow_mut().resize_with(lines.len(), Rc::default);
-        if mouse.take_press() {
+        if mouse.has_put(edit, seen.get().edit) {
             seen.set(Seen { edit, tries: 0 });
         } else {
             follow(&lines, &sizes, scroll, place.max_height().0, &seen, edit);

@@ -9,7 +9,7 @@ use cranpose::prelude::*;
 use cranpose_ui::PointerUptime;
 use cranpose_ui::text::PreparedTextLayout;
 use cranpose_ui::text_selection::{
-    MULTI_TAP_SLOP_PX, MULTI_TAP_TIMEOUT_MS, SelectionAnchor, SelectionGranularity, tap_selection_granularity,
+    MULTI_TAP_TIMEOUT_MS, SelectionAnchor, SelectionGranularity, tap_selection_granularity,
 };
 
 /// Callback for a text field. The field gets the keyboard. A press or a drag of the mouse also brings the
@@ -57,6 +57,9 @@ impl Spot {
     }
 }
 
+/// Way of the pointer between two clicks that still belong together. A finger needs more, a mouse does not.
+const CLICK_SLOP: f32 = 5.0;
+
 /// Presses of the mouse on one text.
 #[derive(Default)]
 pub struct Presses {
@@ -71,7 +74,7 @@ impl Presses {
     pub fn press(&mut self, text: &str, spot: Spot, at: Point, when: PointerUptime, from: Option<TextEdit>) -> TextEdit {
         let near = self.last.is_some_and(|(time, place)| {
             when.millis_since(time).is_some_and(|ms| (0..=MULTI_TAP_TIMEOUT_MS).contains(&ms))
-                && (at - place).distance() <= MULTI_TAP_SLOP_PX
+                && (at - place).distance() <= CLICK_SLOP
         });
         self.clicks = if near && from.is_none() { self.clicks.saturating_add(1) } else { 1 };
         self.last = Some((when, at));
@@ -125,8 +128,8 @@ pub struct Shown {
 pub struct TextMouse {
     shown: RefCell<Option<Shown>>,
     presses: RefCell<Presses>,
-    /// A press put the cursor, and nobody asked since then.
-    pressed: Cell<bool>,
+    /// Cursor from the last press, until the cursor moves on.
+    pressed: Cell<Option<TextEdit>>,
 }
 
 impl TextMouse {
@@ -134,9 +137,14 @@ impl TextMouse {
         self.shown.replace(Some(shown));
     }
 
-    /// Tells one time that a press put the cursor. The text must not move under the next click.
-    pub fn take_press(&self) -> bool {
-        self.pressed.take()
+    /// Tells if a press put this cursor. The text must not move under the next click. `before` is the
+    /// cursor of the last picture.
+    pub fn has_put(&self, edit: Option<TextEdit>, before: Option<TextEdit>) -> bool {
+        let pressed = self.pressed.get();
+        if pressed.is_some() && before == pressed && edit != before {
+            self.pressed.set(None);
+        }
+        pressed.is_some() && edit == pressed
     }
 
     /// Ends the press of the mouse for an element inside the text that got the click. Returns false for a
@@ -175,9 +183,11 @@ impl TextMouse {
             let spot = || (shown.spot)(event.position);
             let edit = match event.kind {
                 PointerEventKind::Down => {
-                    self.pressed.set(true);
                     let shift = event.modifiers.is_some_and(|held| held.shift);
-                    Some(presses.press(&shown.text, spot(), event.position, event.uptime(), shown.edit.filter(|_| shift)))
+                    let from = shown.edit.filter(|_| shift);
+                    let edit = presses.press(&shown.text, spot(), event.position, event.uptime(), from);
+                    self.pressed.set(Some(edit));
+                    Some(edit)
                 }
                 PointerEventKind::Move => presses.drag(&shown.text, spot()),
                 PointerEventKind::Up | PointerEventKind::Cancel => return presses.release(),

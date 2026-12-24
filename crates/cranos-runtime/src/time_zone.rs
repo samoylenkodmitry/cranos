@@ -86,32 +86,28 @@ impl Zone {
     /// the file only after the last change. An earlier rule has its changes of ten years before
     /// it. Version 3 of the format allows a rule with a negative hour, as in Greenland.
     pub fn file(self) -> Vec<u8> {
-        let (end, old) = self.until.unwrap_or((0, self.rule));
-        // The first kind of time holds before the first change.
-        let mut kinds = time_kinds(old);
-        let mut changes: Vec<(i64, u8)> = Vec::new();
-        if let Some(rule) = self.until.and_then(|(_, rule)| Rule::parse(rule)) {
+        // The C library of macOS repeats the times of 400 years for a date before the first change.
+        // The first change is therefore in 1970.
+        let mut changes = vec![(0, 0)];
+        let mut kinds = time_kinds(self.until.map_or(self.rule, |(_, rule)| rule));
+        if let Some((end, rule)) = self.until {
             let last = DateTime::from_unix(end).year;
-            changes = (last - 9..=last).filter_map(|year| rule.changes(year)).flat_map(|(on, off)| [(on, 1), (off, 0)]).collect();
+            let past = Rule::parse(rule).into_iter().flat_map(|rule| (last - 9..=last).filter_map(move |year| rule.changes(year)));
+            changes.extend(past.flat_map(|(on, off)| [(on, 1), (off, 0)]).filter(|(at, _)| *at < end));
             changes.sort_unstable();
-            changes.retain(|(at, _)| *at < end);
+            let now = time_kinds(self.rule);
+            changes.push((end, kinds.len() as u8));
+            kinds.push(now[usize::from(self.offset(end) != now[0].0)]);
         }
-        let now = time_kinds(self.rule);
-        let now = now[usize::from(self.offset(end) != now[0].0)];
-        let place = kinds.iter().position(|kind| *kind == now).unwrap_or(kinds.len());
-        if place == kinds.len() {
-            kinds.push(now);
-        }
-        changes.push((end, place as u8));
         let names: String = kinds.iter().flat_map(|kind| [kind.1, "\0"]).collect();
         let mut file = Vec::new();
-        for changes in [&[][..], &changes] {
+        for changes in [&[][..], &changes[..]] {
             file.extend_from_slice(b"TZif3");
             file.extend_from_slice(&[0; 15]);
             for count in [0, 0, 0, changes.len(), kinds.len(), names.len()] {
                 file.extend_from_slice(&(count as u32).to_be_bytes());
             }
-            changes.iter().for_each(|(at, _)| file.extend_from_slice(&at.to_be_bytes()));
+            changes.iter().for_each(|(at, _): &(i64, u8)| file.extend_from_slice(&at.to_be_bytes()));
             file.extend(changes.iter().map(|(_, kind)| kind));
             let mut name_at = 0;
             for (offset, name, summer) in &kinds {

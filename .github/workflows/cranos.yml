@@ -452,6 +452,7 @@ jobs:
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          python3 -m py_compile scripts/test_ntfs_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py

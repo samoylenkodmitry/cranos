@@ -42,6 +42,7 @@ const DECOR_TITLE_H: f32 = 26.0;
 const DECOR_BORDER: f32 = 1.0;
 const DECOR_RESIZE_EDGE: f32 = 6.0;
 const DECOR_CLOSE_W: f32 = 24.0;
+/// Least width and height of a window that a person can resize.
 const MIN_SURFACE_DIM: f32 = 32.0;
 /// Width of the line at the edge of a window. The window content draws it.
 const EDGE_LINE: u32 = 1;
@@ -77,6 +78,8 @@ pub struct ScreenControl {
     pub enabled: bool,
     pub selected: Option<bool>,
     pub toggled: Option<bool>,
+    /// The element has the focus of the keyboard.
+    pub focused: bool,
     /// A click at the center of the visible part reaches this element. Nothing covers it.
     pub reachable: bool,
 }
@@ -160,6 +163,7 @@ fn collect_controls(
                 enabled: node.enabled,
                 selected: node.selected,
                 toggled: node.toggled.map(|t| t == cranpose_ui::ToggleableState::On),
+                focused: node.focused,
                 reachable: false,
             },
         ));
@@ -314,23 +318,23 @@ impl ManagedWindow {
     }
 
     fn clamp_content_size(&self, w: f32, h: f32) -> (f32, f32) {
-        let min_w = self.min_w.max(MIN_SURFACE_DIM);
-        let min_h = self.min_h.max(MIN_SURFACE_DIM);
-        let max_w = self.max_w.max(min_w);
-        let max_h = self.max_h.max(min_h);
-        (w.clamp(min_w, max_w), h.clamp(min_h, max_h))
+        let max_w = self.max_w.max(self.min_w);
+        let max_h = self.max_h.max(self.min_h);
+        (w.clamp(self.min_w, max_w), h.clamp(self.min_h, max_h))
     }
 
     fn sync_bounds_from_host_window(&mut self, hw: &HostWindow) {
-        self.min_w = hw
-            .min_size()
-            .map_or(MIN_SURFACE_DIM, |s| s.width.max(MIN_SURFACE_DIM));
-        self.min_h = hw
-            .min_size()
-            .map_or(MIN_SURFACE_DIM, |s| s.height.max(MIN_SURFACE_DIM));
+        let least = least_dim(hw);
+        self.min_w = hw.min_size().map_or(least, |s| s.width.max(least));
+        self.min_h = hw.min_size().map_or(least, |s| s.height.max(least));
         self.max_w = hw.max_size().map_or(f32::INFINITY, |s| s.width);
         self.max_h = hw.max_size().map_or(f32::INFINITY, |s| s.height);
     }
+}
+
+/// Least width and height of `window`. A window with a fixed size, such as a label, keeps its size.
+fn least_dim(window: &HostWindow) -> f32 {
+    if window.resizable() { MIN_SURFACE_DIM } else { 1.0 }
 }
 
 fn level_rank(level: WindowLevel) -> u8 {
@@ -1302,6 +1306,7 @@ impl WindowRouter {
                     )
                 }
             };
+            let least = least_dim(&req);
             let mut managed = ManagedWindow {
                 id,
                 native_host_id: cranos_runtime::focus_contract::HostWindowId(
@@ -1317,14 +1322,14 @@ impl WindowRouter {
                 visible: req.visible(),
                 level: req.level(),
                 focus: req.focus(),
-                min_w: MIN_SURFACE_DIM,
-                min_h: MIN_SURFACE_DIM,
+                min_w: least,
+                min_h: least,
                 max_w: f32::INFINITY,
                 max_h: f32::INFINITY,
                 outer_x: ox,
                 outer_y: oy,
-                content_w: req_size.width.max(MIN_SURFACE_DIM),
-                content_h: req_size.height.max(MIN_SURFACE_DIM),
+                content_w: req_size.width.max(least),
+                content_h: req_size.height.max(least),
                 last_req_pos: req_pos.or(Some(Point::new(ox, oy))),
                 last_req_size: req_size,
                 host_position: Some((ox, oy)),
@@ -1821,6 +1826,16 @@ impl CranposeHost {
 
     pub fn debug_summary(&self) -> String {
         self.router.debug_summary()
+    }
+
+    /// Hides the ring of the keyboard focus, as a press of the left button does.
+    pub fn hide_ring(&mut self) {
+        let context = self.shell.app_context().clone();
+        let _scope = context.enter_scope();
+        if cranpose_ui::set_keyboard_focus_visible(false) {
+            cranpose_ui::request_render_invalidation();
+            self.shell.mark_dirty();
+        }
     }
 
     /// Lists the labelled controls of the desktop and of each visible window, front to back.

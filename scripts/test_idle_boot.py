@@ -71,4 +71,4 @@ def exercise(client, log_path, capture):
 
 
 if __name__ == "__main__":
-    run(__doc__, [("twins", "Three"), ("own-bar", "Film")], exercise, settings=settings("idle.display_min=1\n"))
+    run(__doc__, [("twins", "Three"), ("own", "Film")], exercise, settings=settings("idle.display_min=1\n"))

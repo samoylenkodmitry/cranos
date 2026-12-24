@@ -1081,8 +1081,9 @@ fn ensure_gpu_compute_for_llm(
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = false;
                 s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
+                kprintln!("[llm] keeping the graphics service: {}", reason);
                 s.desktop.show_toast(
-                    format!("The model runs on the processor. A Linux app uses the graphics card: {reason}"),
+                    cranos_runtime::user_message::gpu_busy_notice(),
                     cpu::now_nanos(),
                 );
                 s.notify();
@@ -2470,7 +2471,7 @@ fn kernel_main(
         2048
     };
 
-    // The session decides GPU attachment at construction time.
+    // The session can rebuild its cache when compute moves between devices.
     let mut session: Option<LlmSession> = None;
 
     let simd_label = if feats.avx_vnni {

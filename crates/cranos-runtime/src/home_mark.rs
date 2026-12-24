@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use crate::storage_rpc::RpcTicket;
 use crate::surface::Binding;
-use crate::vfs_bridge::{STATUS_ENOENT, STATUS_OK};
+use crate::vfs_bridge::{STATUS_ENOENT, STATUS_ESTALE, STATUS_OK};
 
 pub const STEP_ASK: u32 = 0;
 pub const STEP_WATCH: u32 = 1;
@@ -70,6 +70,7 @@ enum State {
 struct Home {
     id: Binding,
     folder: Folder,
+    lasts: bool,
     state: State,
 }
 
@@ -97,10 +98,17 @@ pub enum Kept {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Watched {
     pub save: Save,
-    /// The service watches the folder, so a copy has a use.
-    pub ok: bool,
+    /// The answer of the service. `None` came too late.
+    pub status: Option<i16>,
     /// Nobody waits for the reply of this ticket any more.
     pub left: Option<RpcTicket>,
+}
+
+impl Watched {
+    /// The service watches the folder, so a copy has a use.
+    pub fn ok(&self) -> bool {
+        self.status == Some(STATUS_OK)
+    }
 }
 
 /// The running programs with a home folder.
@@ -112,8 +120,15 @@ impl Homes {
         Self(Vec::new())
     }
 
-    pub fn open(&mut self, id: Binding, folder: Folder) {
-        self.0.push(Home { id, folder, state: State::None });
+    /// `lasts`: the volume of the folder still knows the numbers after a restart of the computer.
+    pub fn open(&mut self, id: Binding, folder: Folder, lasts: bool) {
+        self.0.push(Home { id, folder, lasts, state: State::None });
+    }
+
+    /// False when a copy of this program is worthless after a restart. True for a program without a home
+    /// folder.
+    pub fn lasts(&self, surface: u64) -> bool {
+        self.0.iter().all(|h| h.id.surface != surface || h.lasts)
     }
 
     /// The program ended. The service forgets a watch that led to no copy. Nobody waits for the reply
@@ -184,9 +199,9 @@ impl Homes {
             if status.is_none() && now_ns < until_ns {
                 continue;
             }
-            let ok = status == Some(STATUS_OK);
-            home.state = if ok { State::Watched(number) } else { State::Refused };
-            ends.push(Watched { save, ok, left: status.is_none().then_some(ticket) });
+            let end = Watched { save, status, left: status.is_none().then_some(ticket) };
+            home.state = if end.ok() { State::Watched(number) } else { State::Refused };
+            ends.push(end);
         }
         ends
     }
@@ -219,6 +234,8 @@ pub enum Start {
     New,
     /// Somebody changed the folder after the copy.
     Changed,
+    /// The same, or the computer restarted. The volume cannot tell which one.
+    Stale,
     /// The storage service did not answer or it is too old.
     Unknown,
 }
@@ -231,6 +248,7 @@ impl Start {
             (None | Some(0), _) => Self::New,
             (Some(number), Some(STATUS_OK)) => Self::Continue(number),
             (_, Some(STATUS_ENOENT)) => Self::Changed,
+            (_, Some(STATUS_ESTALE)) => Self::Stale,
             _ => Self::Unknown,
         }
     }
@@ -240,6 +258,9 @@ impl Start {
         match self {
             Self::Continue(_) | Self::New => None,
             Self::Changed => Some(alloc::format!("{label} started fresh, because its files changed.")),
+            Self::Stale => {
+                Some(alloc::format!("{label} started fresh, because its files changed or the computer restarted."))
+            }
             Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
         }
     }

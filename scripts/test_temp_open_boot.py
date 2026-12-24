@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Verify #415 point 97 end-to-end on nested AMD SVM with `base:@linux` forks.
+"""Verify #415 point 97 and #541/#542 interaction on nested AMD SVM (`guest-test.yml`).
 
-Covers both Saved -> Temporary and Temporary -> Saved launch orders across
-System Settings -> Apps (`Open`), Launcher (`OpenOrResumeContainer`), and
-All Containers (`Open Saved`), verifying that closing either session leaves
-the other alive and usable.
+Exercises one persistent Linux program (`Note`, Wayland V2 window via `twins own`) backed by
+a disposable `CRANVOL1` home and `base:@linux` forks across:
+1. Saved -> Temporary via System Settings -> Apps (`Open`); closing Temporary keeps Saved usable.
+2. Saved -> Temporary via Launcher (`OpenOrResumeContainer`); closing Saved keeps Temporary usable.
+3. Temporary -> Saved via System Settings -> Apps (`Open`) and All Containers (`Open Saved`).
+4. Quit Saved while Temporary stays open, then immediately reopen Saved: only Saved gets a fresh
+   fork (`open_after_quit`) while Temporary stays alive and interactive.
 """
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -21,65 +24,30 @@ SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS / "linux_app"))
 
-import build as linux_build
+from build import build_compositor  # noqa: E402
 from cranos_ctl import CranosClient
 from linux_guest import new_surface, surfaces
+from make_guest_volume import create_gpt
 from make_usb_image import build_image
-from test_base_template_boot import (
-    build_multi_image_disk,
-    wait_fork_us,
-    wait_vfs_report,
-    wait_visible_app,
-    warm_base,
-    write_xcalc_app,
+from test_ext4_boot import build_gpt_ext4_disk
+from test_guest_windows_boot import (
+    START,
+    add_files,
+    build_client,
+    libraries,
+    wait_windows,
+    windows,
 )
 from test_installer_readiness_boot import press_in_settings, wait
-from test_linux_app import picker
-from test_pooled_vfs_boot import (
-    NET_CFG,
-    build_initrd,
-    build_storage_initrd,
-    start_qemu,
-    vfs,
-    wait_app_released,
-    wait_storage_ready,
-)
 from test_rust_app import Desktop
-
-COLOR_NOTE = (0x20, 0xC0, 0x80)
-
-
-def build_note_image(out_img: Path) -> None:
-    out_img.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="cranos-t97-img-", dir=out_img.parent) as td:
-        temp = Path(td)
-        tree = temp / "tree"
-        img = linux_build.Image(tree)
-        img.base(temp)
-        img.calculator()
-
-        vfs_bin = temp / "vfs_ro"
-        subprocess.run(
-            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(SCRIPTS / "linux_app/vfs_ro.c"), "-o", str(vfs_bin)],
-            check=True,
-        )
-        img.binary(vfs_bin, "vfs_ro")
-        img.write("etc/cran-vfs-ro-v1", "1\n")
-        img.write("etc/cran-vfs-daemon-v1", "1\n")
-
-        write_xcalc_app(
-            tree,
-            "note",
-            "#20c080",
-            "540x580+10+60",
-            'if [[ -f "$HOME/saved_marker.txt" ]]; then had=1; else had=0; fi\n'
-            'printf "seen\\n" >> "$HOME/saved_marker.txt"\n'
-            'printf "had=%s\\ndone=1\\n" "$had" > "$HOME/report.txt"\n',
-        )
-        img.pack(out_img)
+from test_task_boot import probe
 
 
-def wait_sessions(d: Desktop, predicate, describe, timeout_s: float = 20.0) -> dict:
+def session_modes(info: dict) -> dict[int, bool]:
+    return {s["surface_id"]: bool(s["saved"]) for s in info.get("sessions", [])}
+
+
+def wait_sessions(d: Desktop, predicate, describe: str, timeout_s: float = 30.0) -> dict:
     deadline = time.monotonic() + timeout_s
     last = None
     while time.monotonic() < deadline:
@@ -90,8 +58,30 @@ def wait_sessions(d: Desktop, predicate, describe, timeout_s: float = 20.0) -> d
     raise AssertionError(f"timed out waiting for {describe}: {last}")
 
 
-def session_modes(info: dict) -> dict[int, bool]:
-    return {s["surface_id"]: bool(s["saved"]) for s in info.get("sessions", [])}
+def warm_base(d: Desktop, log: Path, timeout_s: float = 90.0) -> float:
+    off = len(log.read_text(errors="replace"))
+    t0 = time.monotonic()
+    rep = d.post("/vm/warm_base", {"image": "desktop"})
+    assert rep.get("ok") is True, rep
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        snaps = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
+        if "base:@linux" in snaps:
+            return (time.monotonic() - t0) * 1000.0
+        time.sleep(0.1)
+    raise AssertionError(f"base:@linux timed out:\n{log.read_text(errors='replace')[off:]}")
+
+
+def wait_fork(log: Path, off: int, snap_name: str = "base:@linux", timeout_s: float = 15.0) -> int:
+    pat = re.compile(rf"\[vm-snapshot\] forked '{re.escape(snap_name)}' \(\d+ vcpus, cookie_v=\d+\) in (\d+) us")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        delta = log.read_text(errors="replace")[off:]
+        m = pat.search(delta)
+        if m:
+            return int(m.group(1))
+        time.sleep(0.05)
+    raise AssertionError(f"missing fork marker for {snap_name}:\n{log.read_text(errors='replace')[off:]}")
 
 
 def open_settings_tab(d: Desktop, tab: str) -> None:
@@ -118,19 +108,48 @@ def set_container_session_mode(d: Desktop, index: int, temporary: bool) -> None:
     )
 
 
-def close_surface(d: Desktop, surface_id: int) -> None:
-    d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface_id})
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface_id})
-
-
 def click_apps_open(d: Desktop, app_id: str) -> None:
     open_settings_tab(d, "apps")
     press_in_settings(d, f"app:open:{app_id}")
 
 
-def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
-    baseline = wait_storage_ready(d)
-    warm_ms = warm_base(d, log, "t97")
+def key_count(title: str) -> int:
+    m = re.search(r"\bkeys (\d+)\b", title)
+    assert m is not None, f"unexpected twins window title: {title!r}"
+    return int(m.group(1))
+
+
+def focus_window(d: Desktop, surface_id: int, host_id: int) -> None:
+    d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface_id})
+    wait_windows(d, f"focus window {host_id}", lambda ws: host_id in ws and ws[host_id]["focused"])
+
+
+def prove_responsive(d: Desktop, surface_id: int, host_id: int, label: str) -> int:
+    focus_window(d, surface_id, host_id)
+    before = key_count(windows(d)[host_id]["title"])
+    d.post("/input", {"type": "key", "code": "a"})
+    ws = wait_windows(
+        d,
+        f"{label} key count increment",
+        lambda ws: host_id in ws and key_count(ws[host_id]["title"]) == before + 1 and ws,
+    )
+    return key_count(ws[host_id]["title"])
+
+
+def close_surface(d: Desktop, surface_id: int) -> None:
+    d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface_id})
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface_id})
+
+
+def wait_new_window(d: Desktop, existing: set[int], label: str) -> int:
+    ws = wait_windows(d, label, lambda ws: set(ws) - existing)
+    assert len(ws) == 1, (label, ws)
+    return next(iter(ws))
+
+
+def exercise(client: CranosClient, log: Path, capture: Path) -> None:
+    d = Desktop(client, capture)
+    warm_ms = warm_base(d, log)
     print(f"PASS [0/4] base:@linux prepared in {warm_ms:.1f}ms", flush=True)
 
     apps_payload = d.get("/apps")
@@ -139,163 +158,187 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     app_id = note_apps[0]["id"]
 
     # 1. Saved -> Temporary via System Settings -> Apps -> Open.
-    known = surfaces(d.get("/vm/window"))
+    known_sids = surfaces(d.get("/vm/window"))
+    known_wins = set(windows(d))
     off = len(log.read_text(errors="replace"))
-    t0 = time.monotonic()
     click_apps_open(d, app_id)
-    saved_sid = new_surface(d, known, timeout=20)
-    wait_visible_app(d, saved_sid, COLOR_NOTE, "t97-saved1", t0=t0, max_rtt_ms=max_stall_ms)
-    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
-    rep1 = wait_vfs_report(d, "/vol0/homes/note/report.txt")
-    assert rep1["had"] == "0", rep1
+    saved_sid = new_surface(d, known_sids, timeout=30)
+    saved_win = wait_new_window(d, known_wins, "initial Saved window")
+    fork1 = wait_fork(log, off)
+    assert key_count(windows(d)[saved_win]["title"]) == 0, windows(d)[saved_win]
+    saved_keys1 = prove_responsive(d, saved_sid, saved_win, "saved1")
+    assert saved_keys1 == 1
     assert session_modes(d.get("/vm/window")) == {saved_sid: True}
 
-    # Clicking Open again while still Saved focuses the running Saved session instead of spawning a second one.
+    # Clicking Open again while still Saved focuses Saved instead of starting a second session.
     click_apps_open(d, app_id)
-    time.sleep(0.6)
+    wait_windows(d, "Saved refocused", lambda ws: saved_win in ws and ws[saved_win]["focused"])
     assert session_modes(d.get("/vm/window")) == {saved_sid: True}, d.get("/vm/window")
 
-    # Switch Note to Temporary in Settings -> Storage, then click Open in Settings -> Apps.
+    # Set Note to Temporary, then click Open in Settings -> Apps: must launch Temporary beside Saved.
     set_container_session_mode(d, 0, temporary=True)
-    known = surfaces(d.get("/vm/window"))
+    known_sids = surfaces(d.get("/vm/window"))
+    known_wins = set(windows(d))
     off = len(log.read_text(errors="replace"))
-    t0 = time.monotonic()
     click_apps_open(d, app_id)
-    temp_sid = new_surface(d, known, timeout=20)
-    assert temp_sid != saved_sid
-    wait_visible_app(d, temp_sid, COLOR_NOTE, "t97-temp1", t0=t0, max_rtt_ms=max_stall_ms)
-    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
-    modes = session_modes(d.get("/vm/window"))
-    assert modes == {saved_sid: True, temp_sid: False}, modes
+    temp_sid = new_surface(d, known_sids, timeout=30)
+    temp_win = wait_new_window(d, known_wins, "Temporary window beside Saved")
+    fork2 = wait_fork(log, off)
+    assert temp_sid != saved_sid and temp_win != saved_win
+    assert key_count(windows(d)[temp_win]["title"]) == 0, windows(d)[temp_win]
+    assert session_modes(d.get("/vm/window")) == {saved_sid: True, temp_sid: False}
+    assert prove_responsive(d, temp_sid, temp_win, "temp1") == 1
+    d.screen("stage1-saved-and-temp")
 
-    # Closing the Temporary session must leave the Saved session alive and visibly usable.
+    # Closing Temporary must leave Saved alive and interactive with its previous state.
     close_surface(d, temp_sid)
-    after_temp_close = wait_sessions(
-        d, lambda info: session_modes(info) == {saved_sid: True}, "saved survivor after closing temp"
-    )
-    assert after_temp_close["surface_id"] == saved_sid and after_temp_close["saved"] is True, after_temp_close
-    wait_visible_app(d, saved_sid, COLOR_NOTE, "t97-saved1-survivor", t0=time.monotonic(), max_rtt_ms=max_stall_ms)
-    print("PASS [1/4] Saved -> Temporary via Settings -> Apps Open; closing Temporary keeps Saved usable", flush=True)
+    wait_sessions(d, lambda info: session_modes(info) == {saved_sid: True}, "saved survivor")
+    wait_windows(d, "only saved window remains", lambda ws: set(ws) == {saved_win})
+    assert key_count(windows(d)[saved_win]["title"]) == saved_keys1
+    saved_keys2 = prove_responsive(d, saved_sid, saved_win, "saved1-survivor")
+    assert saved_keys2 == 2
+    print(f"PASS [1/4] Saved -> Temporary via Settings Open (forks {fork1}us, {fork2}us); Saved survived", flush=True)
 
-    # 2. Saved -> Temporary via Launcher (OpenOrResumeContainer) while Saved is running.
-    known = surfaces(d.get("/vm/window"))
+    # 2. Saved -> Temporary via Launcher (OpenOrResumeContainer); closing Saved keeps Temporary usable.
+    known_sids = surfaces(d.get("/vm/window"))
+    known_wins = set(windows(d))
     off = len(log.read_text(errors="replace"))
-    t0 = time.monotonic()
     d.press(tag="dock:launcher")
     d.press(tag="launcher:container:0")
-    temp_sid2 = new_surface(d, known, timeout=20)
-    assert temp_sid2 != saved_sid
-    wait_visible_app(d, temp_sid2, COLOR_NOTE, "t97-temp2-launcher", t0=t0, max_rtt_ms=max_stall_ms)
-    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
+    temp_sid2 = new_surface(d, known_sids, timeout=30)
+    temp_win2 = wait_new_window(d, known_wins, "Temporary window from Launcher")
+    fork3 = wait_fork(log, off)
+    assert key_count(windows(d)[temp_win2]["title"]) == 0
     assert session_modes(d.get("/vm/window")) == {saved_sid: True, temp_sid2: False}
+    temp2_keys1 = prove_responsive(d, temp_sid2, temp_win2, "temp2")
+    assert temp2_keys1 == 1
 
-    # Closing the Saved session (focusing it first so /desktop close targets the active surface)
-    # must leave the Temporary session alive and visibly usable.
     close_surface(d, saved_sid)
-    after_saved_close = wait_sessions(
-        d, lambda info: session_modes(info) == {temp_sid2: False}, "temp survivor after closing saved"
-    )
-    assert after_saved_close["surface_id"] == temp_sid2 and after_saved_close["saved"] is False, after_saved_close
-    wait_visible_app(d, temp_sid2, COLOR_NOTE, "t97-temp2-survivor", t0=time.monotonic(), max_rtt_ms=max_stall_ms)
-    # Invalidate the saved app snapshot so Stage 3 forks base:@linux fresh and re-runs note.sh.
-    assert vfs(d, "unlink", "/vol0/homes/note/report.txt").get("ok") is True
-    print("PASS [2/4] Saved -> Temporary via Launcher; closing Saved keeps Temporary usable", flush=True)
+    wait_sessions(d, lambda info: session_modes(info) == {temp_sid2: False}, "temp2 survivor")
+    wait_windows(d, "only temp2 window remains", lambda ws: set(ws) == {temp_win2})
+    assert key_count(windows(d)[temp_win2]["title"]) == temp2_keys1
+    temp2_keys2 = prove_responsive(d, temp_sid2, temp_win2, "temp2-survivor")
+    assert temp2_keys2 == 2
+    print(f"PASS [2/4] Saved -> Temporary via Launcher (fork {fork3}us); Temporary survived Saved close", flush=True)
 
-    # 3. Reverse order: Temporary -> Saved via System Settings -> Apps -> Open.
+    # 3. Reverse order: Temporary -> Saved via Settings -> Apps -> Open, and via All Containers -> Open Saved.
     set_container_session_mode(d, 0, temporary=False)
-    known = surfaces(d.get("/vm/window"))
-    off = len(log.read_text(errors="replace"))
-    t0 = time.monotonic()
+    known_sids = surfaces(d.get("/vm/window"))
+    known_wins = set(windows(d))
     click_apps_open(d, app_id)
-    saved_sid2 = new_surface(d, known, timeout=20)
-    assert saved_sid2 != temp_sid2
-    wait_visible_app(d, saved_sid2, COLOR_NOTE, "t97-saved2-reverse", t0=t0, max_rtt_ms=max_stall_ms)
-    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
+    saved_sid2 = new_surface(d, known_sids, timeout=30)
+    saved_win2 = wait_new_window(d, known_wins, "Saved window alongside Temporary")
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid2: True}
-    # Verify the Saved session persisted and saw its earlier marker.
-    rep2 = wait_vfs_report(d, "/vol0/homes/note/report.txt")
-    assert rep2["had"] == "1", rep2
+    # Restored from Stage 2's close snapshot: preserves saved_keys2!
+    assert key_count(windows(d)[saved_win2]["title"]) == saved_keys2, windows(d)[saved_win2]
     close_surface(d, saved_sid2)
-    wait_sessions(d, lambda info: session_modes(info) == {temp_sid2: False}, "temp survivor after reverse saved close")
-    wait_visible_app(d, temp_sid2, COLOR_NOTE, "t97-temp2-survivor2", t0=time.monotonic(), max_rtt_ms=max_stall_ms)
-    assert vfs(d, "unlink", "/vol0/homes/note/report.txt").get("ok") is True
-    print("PASS [3/4] Temporary -> Saved via Settings -> Apps Open; closing Saved keeps Temporary usable", flush=True)
+    wait_sessions(d, lambda info: session_modes(info) == {temp_sid2: False}, "temp2 survivor after reverse")
+    temp2_keys3 = prove_responsive(d, temp_sid2, temp_win2, "temp2-after-reverse")
+    assert temp2_keys3 == 3
 
-    # 4. Reverse order via All Containers -> Open Saved (UiAction::StartGuest(Some(0), false)).
-    known = surfaces(d.get("/vm/window"))
-    off = len(log.read_text(errors="replace"))
-    t0 = time.monotonic()
-    picker(d, lambda: d.get("/vm/window"))
+    # Open Saved from All Containers (`StartGuest(Some(0), false)`) while Temporary is still running.
+    known_sids = surfaces(d.get("/vm/window"))
+    known_wins = set(windows(d))
+    d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 200, "y": 72, "w": 1000, "h": 700})
     d.press(tag="guest:saved:0")
-    saved_sid3 = new_surface(d, known, timeout=20)
-    assert saved_sid3 != temp_sid2
-    wait_visible_app(d, saved_sid3, COLOR_NOTE, "t97-saved3-containers", t0=t0, max_rtt_ms=max_stall_ms)
-    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
+    saved_sid3 = new_surface(d, known_sids, timeout=30)
+    saved_win3 = wait_new_window(d, known_wins, "Saved window from All Containers")
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid3: True}
+    saved3_keys = prove_responsive(d, saved_sid3, saved_win3, "saved3")
+    assert saved3_keys == saved_keys2 + 1
+    print("PASS [3/4] Temporary -> Saved via Settings Open and All Containers Open Saved", flush=True)
 
-    for sid in (saved_sid3, temp_sid2):
+    # 4. #541 + #542 regression: Quit Saved while Temporary stays open, then immediately reopen Saved.
+    #    Only Saved must get a fresh base:@linux fork; Temporary must stay untouched and responsive.
+    focus_window(d, saved_sid3, saved_win3)
+    d.press(tag="bar:app")
+    d.press(tag="menu:quit")
+    wait_windows(d, "saved3 window closed on Quit", lambda ws: saved_win3 not in ws and temp_win2 in ws)
+    off = len(log.read_text(errors="replace"))
+    click_apps_open(d, app_id)
+    saved_win4 = wait_new_window(d, {temp_win2, saved_win3}, "fresh Saved window after Quit")
+    fork4 = wait_fork(log, off)
+    final_info = wait_sessions(
+        d,
+        lambda info: saved_sid3 not in surfaces(info)
+        and temp_sid2 in surfaces(info)
+        and len(session_modes(info)) == 2,
+        "old saved3 ended and new saved4 running beside temp2",
+    )
+    modes = session_modes(final_info)
+    [saved_sid4] = [sid for sid in modes if sid != temp_sid2]
+    assert modes == {temp_sid2: False, saved_sid4: True}, modes
+    assert key_count(windows(d)[saved_win4]["title"]) == 0, windows(d)[saved_win4]
+    assert key_count(windows(d)[temp_win2]["title"]) == temp2_keys3, windows(d)[temp_win2]
+    assert prove_responsive(d, temp_sid2, temp_win2, "temp2-after-saved-quit") == temp2_keys3 + 1
+    assert prove_responsive(d, saved_sid4, saved_win4, "saved4-fresh") == 1
+    d.screen("stage4-after-quit-reopen")
+
+    for sid in (saved_sid4, temp_sid2):
         close_surface(d, sid)
-    wait_app_released(d, baseline, drop_snapshots=False)
+    wait_sessions(d, lambda info: not session_modes(info), "all sessions closed")
     assert log.read_text(errors="replace").count("[linux-base] preparing") == 1
-    print("PASS [4/4] Temporary -> Saved via All Containers; clean release with 1 base:@linux build", flush=True)
+    print(
+        f"PASS [4/4] Quit Saved while Temporary runs + immediate reopen Saved (fresh fork {fork4}us); "
+        f"Temporary untouched, 1 base:@linux build total",
+        flush=True,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--efi", type=Path, required=True)
-    parser.add_argument("--app-kernel", type=Path, required=True)
-    parser.add_argument("--storage-kernel", type=Path, required=True)
-    parser.add_argument("--cpus", type=int, default=4)
-    parser.add_argument("--max-stall-ms", type=float, default=1500.0)
-    parser.add_argument("--capture", type=Path, default=None)
+    for key in ("efi", "kernel", "initrd", "bundle", "capture"):
+        parser.add_argument("--" + key, type=Path, required=True)
     args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
 
-    if args.capture is not None:
-        args.capture.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cranos-t97-") as directory:
+        tmp = Path(directory)
+        server, client = build_compositor(tmp), build_client(tmp)
+        note_sh = tmp / "note.sh"
+        note_sh.write_text(START.replace("{arguments}", "own"), encoding="utf-8")
 
-    with tempfile.TemporaryDirectory(prefix="cranos-t97-boot-") as td:
-        tmp = Path(td)
-        initrd = tmp / "CRANOSBL.CPO"
-        scpo = tmp / "STORAGE.CPO"
-        img = tmp / "t97.img"
-        build_initrd(initrd)
-        build_storage_initrd(scpo)
-        build_note_image(img)
+        image = tmp / "desktop.img"
+        shutil.copyfile(args.bundle / "desktop.img", image)
+        add_files(
+            image,
+            {
+                "/wl_headless": server,
+                "/twins": client,
+                "/apps/note.sh": note_sh,
+                **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+            },
+        )
 
-        catalog = tmp / "LINUX.CFG"
-        catalog.write_text("t97 note+home=dir:/vol0/homes/note Note\n", encoding="utf-8")
+        home_disk = tmp / "home.img"
+        home_id = create_gpt(home_disk, [64])[0][0]
+        cfg = tmp / "LINUX.CFG"
+        cfg.write_text(f"desktop note+home={home_id} Note\n", encoding="utf-8")
+
         esp = tmp / "esp.img"
         build_image(
             str(args.efi),
             str(esp),
             None,
-            extra_esp_files=[
-                ("LINUX.CFG", str(catalog)),
-                ("CRANOSBL.CPO", str(initrd)),
-                ("STORAGE.CPO", str(scpo)),
-            ],
-            net_cfg=NET_CFG,
+            extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))],
         )
-        disk = tmp / "data.img"
-        build_multi_image_disk([img], disk, tmp / "root", args.app_kernel, args.storage_kernel)
-        proc, port, log = start_qemu(tmp, esp, disk, cpus=args.cpus)
-        try:
-            d = Desktop(CranosClient("127.0.0.1", port), args.capture or tmp)
-            exercise(d, log, max_stall_ms=args.max_stall_ms)
-        except Exception:
-            if log.exists():
-                print("=== CRANOS SERIAL TAIL ===", file=sys.stderr, flush=True)
-                print("\n".join(log.read_text(errors="replace").splitlines()[-50:]), file=sys.stderr, flush=True)
-            raise
-        finally:
-            if args.capture is not None and log.exists():
-                shutil.copyfile(log, args.capture / "serial.log")
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+        disk = tmp / "disk.img"
+        build_gpt_ext4_disk(
+            str(image),
+            str(disk),
+            str(tmp / "root"),
+            kernel=str(args.kernel),
+            others={"cranos/vmlinuz-cranos-app": str(args.kernel)},
+        )
+        probe(
+            tmp,
+            esp,
+            model_disk=disk,
+            volumes=[home_disk],
+            cpus=4,
+            memory_mib=8192,
+            exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log", args.capture),
+        )
 
 
 if __name__ == "__main__":

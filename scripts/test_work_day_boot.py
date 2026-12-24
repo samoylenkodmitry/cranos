@@ -738,7 +738,9 @@ def full_disk(p):
         steps.note(f"free after {count} files: {free()} MiB")
         steps.picture("full")
         p.message()
-        if not any("full" in text.lower() or "space" in text.lower() for text in p.said + p.labels()):
+        # A preview in the Files window can hold these words too.
+        said = [text for text in p.said + p.labels() if len(text) < 200]
+        if not any("full" in text.lower() or "space" in text.lower() for text in said):
             steps.fault("CranOS shows no message about a full disk")
         steps.note(f"messages: {p.said}")
         names = p.folder(downloads)

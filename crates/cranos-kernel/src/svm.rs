@@ -5692,7 +5692,7 @@ pub async fn run_installed_with_handoff(
         8
     };
     let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
-    let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
+    let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
             let image = file.as_mut().and_then(|file| file.snapshot_image());

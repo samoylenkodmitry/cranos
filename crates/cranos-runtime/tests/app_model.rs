@@ -1,9 +1,9 @@
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
-    LinuxIds, apply_saved_app_overrides, can_dispatch_to_warm_zygote, matches_linux_install,
-    resolve_linux_placement, resolve_windows_placement, resolve_wine_app_launch,
-    resolve_wine_placement, sanitize_id, synthesize_from_linux_entries, synthesize_linux_catalog,
-    valid_id,
+    LinuxIds, add_app_to_container, apply_saved_app_overrides, can_dispatch_to_warm_zygote,
+    matches_linux_install, reconcile_promoted_container_config, resolve_linux_placement,
+    resolve_windows_placement, resolve_wine_app_launch, resolve_wine_placement, sanitize_id,
+    shares_home, synthesize_from_linux_entries, synthesize_linux_catalog, valid_id,
 };
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::linux_app::Entry;
@@ -774,4 +774,148 @@ fn linux_ids_keep_short_names_and_distinguish_long_image_boundaries() {
     let first = ids.app_id(&image, &format!("x_{program}"));
     let second = ids.app_id(&format!("{image}_x"), program);
     assert_ne!(first, second);
+}
+
+#[test]
+fn adding_keepassxc_to_unshared_firefox_container_promotes_shared_home_and_reinstall_is_noop() {
+    use cranos_runtime::linux_app::{InstalledEntry, format_catalog, parse};
+    use cranos_runtime::system_config::SystemConfig;
+
+    let mut entries = parse(
+        b"pkg_firefox firefox+web+audio+render=venus+home=dir:/vol0/cranos/homes/pkg_firefox Firefox\n",
+    )
+    .unwrap();
+    let saved = SystemConfig::default();
+    let (profiles, _) = synthesize_from_linux_entries(&entries);
+    assert_eq!(profiles.len(), 1);
+    assert!(!profiles[0].shared);
+    assert_eq!(profiles[0].id, "pkg_firefox_firefox");
+
+    // Reinstalling Firefox into its own unshared container must not promote it.
+    let kept = add_app_to_container(&mut entries, &saved, &profiles[0], "firefox", "Firefox").unwrap();
+    assert_eq!(kept.installed, InstalledEntry::Kept(String::from("Firefox")));
+    assert!(!kept.catalog_changed && !kept.promoted);
+    assert_eq!(entries[0].share_group, None);
+
+    // Installing KeePassXC into Firefox Container promotes both into one shared home.
+    let added =
+        add_app_to_container(&mut entries, &saved, &profiles[0], "keepassxc", "KeePassXC").unwrap();
+    assert_eq!(added.installed, InstalledEntry::Added(String::from("KeePassXC")));
+    assert!(added.catalog_changed && added.promoted);
+    assert_eq!(added.share_group.as_deref(), Some("firefox"));
+    assert_eq!(added.profile_id, "pkg_firefox_firefox");
+
+    let catalog_text = format_catalog(&entries).unwrap();
+    assert!(catalog_text.contains("#group-home\n"), "{catalog_text}");
+    let reparsed = parse(catalog_text.as_bytes()).unwrap();
+    assert_eq!(reparsed, entries);
+    assert_eq!(reparsed[0].home_dir.as_deref(), Some("/vol0/cranos/homes/pkg_firefox"));
+    assert_eq!(reparsed[1].home_dir.as_deref(), Some("/vol0/cranos/homes/pkg_firefox"));
+    assert_eq!(reparsed[0].share_group.as_deref(), Some("firefox"));
+    assert_eq!(reparsed[1].share_group.as_deref(), Some("firefox"));
+
+    let (after_profiles, after_apps) = synthesize_from_linux_entries(&reparsed);
+    assert_eq!(after_profiles.len(), 1);
+    assert_eq!(after_profiles[0].id, "pkg_firefox_firefox");
+    assert!(after_profiles[0].shared);
+    assert_eq!(after_apps.len(), 2);
+    assert_eq!(after_apps[0].container_target, after_apps[1].container_target);
+    assert!(shares_home(&reparsed[0], &after_profiles, &after_apps));
+    assert!(shares_home(&reparsed[1], &after_profiles, &after_apps));
+
+    // A third application joins the already-shared container and keeps the exact same home.
+    let third = add_app_to_container(
+        &mut entries,
+        &saved,
+        &after_profiles[0],
+        "thunderbird",
+        "Thunderbird",
+    )
+    .unwrap();
+    assert_eq!(third.installed, InstalledEntry::Added(String::from("Thunderbird")));
+    assert!(!third.promoted);
+    assert_eq!(third.share_group.as_deref(), Some("firefox"));
+    let (p3, a3) = synthesize_from_linux_entries(&entries);
+    assert_eq!(p3.len(), 1);
+    assert_eq!(a3.len(), 3);
+    for entry in &entries {
+        assert_eq!(entry.home_dir.as_deref(), Some("/vol0/cranos/homes/pkg_firefox"));
+        assert!(shares_home(entry, &p3, &a3));
+    }
+}
+
+#[test]
+fn promotion_avoids_share_group_collisions_and_migrates_saved_config() {
+    use cranos_runtime::linux_app::{format_catalog, parse};
+    use cranos_runtime::system_config::SystemConfig;
+
+    // 1. Existing share group "desktop" and an unrelated container on the same image stay isolated;
+    //    an uppercase/long program name falls back to a free group and migrates saved CRANCFG.DAT apps.
+    let mut entries = parse(
+        b"pkg_suite existing+share=desktop+home=dir:/vol0/homes/existing Existing\n\
+          pkg_suite MyVeryLongUpperCaseProgramName+home=dir:/vol0/homes/custom Custom\n",
+    )
+    .unwrap();
+    let mut saved = SystemConfig::default();
+    let (profiles, apps) = synthesize_linux_catalog(&entries, &mut LinuxIds::new(&saved));
+    assert_eq!(profiles.len(), 2);
+    let old_profile_id = profiles[1].id.clone();
+    saved.upsert_app(apps[1].clone()).unwrap();
+
+    let added =
+        add_app_to_container(&mut entries, &saved, &profiles[1], "helper", "Helper").unwrap();
+    assert!(added.promoted);
+    // "desktop" is already taken on pkg_suite, and the program name is not a valid share group.
+    assert_eq!(added.share_group.as_deref(), Some("group2"));
+    assert_ne!(added.profile_id, old_profile_id);
+    assert_eq!(entries[0].share_group.as_deref(), Some("desktop"));
+    assert_eq!(entries[0].home_dir.as_deref(), Some("/vol0/homes/existing"));
+    assert_eq!(entries[1].share_group.as_deref(), Some("group2"));
+    assert_eq!(entries[2].share_group.as_deref(), Some("group2"));
+    assert_eq!(entries[2].home_dir.as_deref(), Some("/vol0/homes/custom"));
+    assert!(format_catalog(&entries).is_ok());
+
+    assert!(reconcile_promoted_container_config(&mut saved, &old_profile_id, &added));
+    assert!(!reconcile_promoted_container_config(&mut saved, &old_profile_id, &added));
+    let (after_profiles, mut after_apps) =
+        synthesize_linux_catalog(&entries, &mut LinuxIds::new(&saved));
+    apply_saved_app_overrides(&mut after_apps, saved.apps.clone());
+    // Saved override followed the new profile ID so placement resolves cleanly and both share home.
+    assert!(resolve_linux_placement(&after_apps[1], &after_profiles, &entries, &[]).is_ok());
+    assert!(resolve_linux_placement(&after_apps[2], &after_profiles, &entries, &[]).is_ok());
+    assert!(!shares_home(&entries[0], &after_profiles, &after_apps));
+    assert!(shares_home(&entries[1], &after_profiles, &after_apps));
+    assert!(shares_home(&entries[2], &after_profiles, &after_apps));
+
+    // 2. A custom saved unshared CRANCFG.DAT profile is also promoted in-place.
+    let mut custom_entries =
+        parse(b"pkg_box browser+home=dir:/vol0/homes/mybox Browser\n").unwrap();
+    let mut custom_profile = make_profile(
+        "my_custom_box",
+        "pkg_box",
+        false,
+        None,
+        Some("/vol0/homes/mybox"),
+    );
+    custom_profile.persistence = LaunchPersistence::Saved;
+    let mut custom_cfg = SystemConfig::default();
+    custom_cfg.upsert_profile(custom_profile.clone()).unwrap();
+    let custom_added = add_app_to_container(
+        &mut custom_entries,
+        &custom_cfg,
+        &custom_profile,
+        "vault",
+        "Vault",
+    )
+    .unwrap();
+    assert_eq!(custom_added.profile_id, "my_custom_box");
+    assert_eq!(custom_added.share_group.as_deref(), Some("browser"));
+    assert!(format_catalog(&custom_entries).is_ok());
+    assert!(reconcile_promoted_container_config(
+        &mut custom_cfg,
+        "my_custom_box",
+        &custom_added
+    ));
+    assert!(custom_cfg.profiles[0].shared);
+    assert_eq!(custom_cfg.profiles[0].share_group.as_deref(), Some("browser"));
 }

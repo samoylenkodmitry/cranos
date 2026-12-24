@@ -50,7 +50,7 @@ pub struct LiveVmSnapshot {
     pub chunk_frames: Vec<(usize, u64)>,
     pub created_ms: u64,
     /// No person used the program yet. See [`crate::prepare`].
-    prepared: AtomicBool,
+    pub prepared: AtomicBool,
     pub clones_spawned: AtomicU64,
     pub total_cow_faults: AtomicU64,
 }

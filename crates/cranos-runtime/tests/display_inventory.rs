@@ -141,3 +141,40 @@ fn counts_report_truncation_without_requesting_extra_memory() {
         r#"{"total":0,"items":[]}"#
     );
 }
+
+#[test]
+fn display_refresh_replaces_cached_inventory_and_rejects_duplicate_reply() {
+    let (mut bridge, seq1) = query();
+    // Initial reply reports HDMI-A-2 disconnected with 0 modes.
+    bridge.push_service_rx(&reply(seq1, 0, &snapshot())).unwrap();
+    assert!(!bridge.has_pending_display_query());
+    assert_eq!(bridge.displays().unwrap().items[1].connected, Some(false));
+    assert_eq!(bridge.displays().unwrap().items[1].mode_count, 0);
+
+    // Request a live refresh and verify a second HELLO(DSP1) frame is emitted.
+    assert!(bridge.request_display_refresh().unwrap());
+    assert!(bridge.has_pending_display_query());
+    assert!(!bridge.request_display_refresh().unwrap());
+    let mut decoder = FrameDecoder::new();
+    decoder.push_bytes(&bridge.drain_service_tx(4096)).unwrap();
+    let req2 = decoder.next_frame().unwrap().unwrap();
+    assert_eq!(req2.header.opcode, Opcode::Hello);
+    assert_eq!(req2.payload, b"DSP1");
+    assert_ne!(req2.header.seq, seq1);
+
+    // Updated reply reports HDMI-A-2 connected with 3840x2160@60Hz.
+    let mut updated = snapshot();
+    put(&mut updated, 304, &[11, 11, 2, 1, 0, 1, 0, 0, 0, 0, 3840, 2160, 60000, 1]);
+    let msg2 = reply(req2.header.seq, 0, &updated);
+    bridge.push_service_rx(&msg2).unwrap();
+    assert!(!bridge.has_pending_display_query());
+    let hdmi = &bridge.displays().unwrap().items[1];
+    assert_eq!(hdmi.connected, Some(true));
+    assert_eq!(hdmi.mode_count, 1);
+    assert_eq!(hdmi.modes[0].width, 3840);
+    assert_eq!(hdmi.modes[0].height, 2160);
+    assert_eq!(hdmi.modes[0].hz_rounded(), 60);
+
+    // Replaying the consumed refresh reply is still rejected.
+    assert!(bridge.push_service_rx(&msg2).is_err());
+}

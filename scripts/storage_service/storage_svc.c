@@ -1074,11 +1074,6 @@ int main(void) {
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;
 #endif
-#ifdef STORAGE_TEST_EXIT_AT
-        /* The service ends at the eighth request with this text in its path or in its data. */
-        static unsigned found;
-        if (memmem(buf + VFS_HEADER_BYTES, rd_u32(buf + 20), STORAGE_TEST_EXIT_AT, strlen(STORAGE_TEST_EXIT_AT)) && ++found == 8) break;
-#endif
         int should_exit = handle_rpc(buf);
         uint32_t out_pay = rd_u32(buf + 20);
         buffer_call(HC_STORAGE_SVC_SEND, buf, VFS_HEADER_BYTES + out_pay);

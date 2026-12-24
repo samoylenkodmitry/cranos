@@ -17,9 +17,11 @@ import argparse
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces
@@ -296,8 +298,12 @@ def main():
         new, old = images(tmp, args.bundle, own_service=args.old_desktop)
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text(CATALOG)
+        # With a time zone the desktop has no question of its own.
+        choices = b"time.zone=UTC\n"
+        (tmp / "CRANCFG.DAT").write_bytes(b"CRNCFG01" + struct.pack("<I", zlib.crc32(choices)) + choices)
         build_image(str(args.efi), str(esp), None,
-                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
+                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg)),
+                                     ("/CRANCFG.DAT", str(tmp / "CRANCFG.DAT"))])
         build_gpt_ext4_disk(str(new), str(disk), str(tmp / "root"), kernel=str(args.kernel),
                             others={"cranos/older.img": old, "cranos/vmlinuz-cranos-app": args.app_kernel})
         exercise = old_desktop if args.old_desktop else current

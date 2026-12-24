@@ -21,8 +21,28 @@ pub const FC_SUBTYPE_QOS_DATA: u16 = 0x0080;
 
 pub const FC_TO_DS: u16 = 0x0100;
 pub const FC_FROM_DS: u16 = 0x0200;
+pub const FC_RETRY: u16 = 0x0800;
 pub const FC_PROTECTED: u16 = 0x4000;
 pub const FC_ORDER: u16 = 0x8000;
+
+pub const HT_CAP_LDPC: u16 = 1 << 0;
+pub const HT_CAP_SUPP_WIDTH_40: u16 = 1 << 1;
+pub const HT_CAP_SMPS_DISABLED: u16 = 3 << 2;
+pub const HT_CAP_SGI_20: u16 = 1 << 5;
+pub const HT_CAP_SGI_40: u16 = 1 << 6;
+pub const HT_CAP_TX_STBC: u16 = 1 << 7;
+pub const HT_CAP_RX_STBC_1SS: u16 = 1 << 8;
+pub const HT_CAP_RX_STBC_MASK: u16 = 3 << 8;
+
+pub const VHT_CAP_RX_LDPC: u32 = 1 << 4;
+pub const VHT_CAP_SGI_80: u32 = 1 << 5;
+pub const VHT_CAP_TX_STBC: u32 = 1 << 7;
+pub const VHT_CAP_RX_STBC_1SS: u32 = 1 << 8;
+pub const VHT_CAP_RX_STBC_MASK: u32 = 7 << 8;
+pub const VHT_CAP_MAX_AMPDU_SHIFT: u32 = 23;
+pub const VHT_CAP_MAX_AMPDU_MASK: u32 = 7 << VHT_CAP_MAX_AMPDU_SHIFT;
+
+const WMM_OUI_TYPE: [u8; 4] = [0x00, 0x50, 0xF2, 0x02];
 
 const RSN_OUI: [u8; 3] = [0x00, 0x0F, 0xAC];
 pub const CIPHER_TKIP: [u8; 4] = [0x00, 0x0F, 0xAC, 0x02];
@@ -200,6 +220,353 @@ impl RsnInfo {
     }
 }
 
+/// Secondary 20 MHz channel offset from IEEE 802.11 HT Operation IE (ID 61).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondaryChannel {
+    #[default]
+    None,
+    Above,
+    Below,
+}
+
+/// Active Wi-Fi physical layer mode negotiated with the AP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WifiMode {
+    #[default]
+    Legacy,
+    Ht,
+    Vht,
+}
+
+impl WifiMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Ht => "ht",
+            Self::Vht => "vht",
+        }
+    }
+}
+
+/// Active Wi-Fi channel bandwidth negotiated with the AP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelWidth {
+    #[default]
+    Mhz20,
+    Mhz40,
+    Mhz80,
+}
+
+impl ChannelWidth {
+    pub const fn mhz(self) -> u16 {
+        match self {
+            Self::Mhz20 => 20,
+            Self::Mhz40 => 40,
+            Self::Mhz80 => 80,
+        }
+    }
+}
+
+/// Parsed IEEE 802.11n HT Capabilities (IE 45) and HT Operation (IE 61) peer parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HtPeerInfo {
+    pub cap_info: u16,
+    pub ampdu_params: u8,
+    pub rx_mcs_mask: [u8; 2],
+    pub has_op: bool,
+    pub primary_channel: u8,
+    pub secondary_channel: SecondaryChannel,
+    pub sta_chan_width_40: bool,
+}
+
+/// Parsed IEEE 802.11ac VHT Capabilities (IE 191) and VHT Operation (IE 192) peer parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VhtPeerInfo {
+    pub cap_info: u32,
+    pub rx_mcs_map: u16,
+    pub has_op: bool,
+    pub op_chan_width: u8,
+    pub center_freq_seg0: u8,
+}
+
+/// Negotiated per-association radio link configuration passed to the Wi-Fi hardware driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssocLinkConfig {
+    pub qos: bool,
+    pub mode: WifiMode,
+    pub width: ChannelWidth,
+    pub secondary_channel: SecondaryChannel,
+    pub vht_center_chan: u8,
+    pub non_ht_rates: u16,
+    pub ht_rx_mcs: [u8; 2],
+    pub vht_rx_mcs_map: u16,
+    pub sgi_20: bool,
+    pub sgi_40: bool,
+    pub sgi_80: bool,
+    pub rx_stbc: bool,
+    pub rx_ldpc: bool,
+    pub max_ampdu_exp: u8,
+    pub min_mpdu_spacing: u8,
+}
+
+impl Default for AssocLinkConfig {
+    fn default() -> Self {
+        Self {
+            qos: false,
+            mode: WifiMode::Legacy,
+            width: ChannelWidth::Mhz20,
+            secondary_channel: SecondaryChannel::None,
+            vht_center_chan: 0,
+            non_ht_rates: 0x0FF0,
+            ht_rx_mcs: [0; 2],
+            vht_rx_mcs_map: 0xFFFF,
+            sgi_20: false,
+            sgi_40: false,
+            sgi_80: false,
+            rx_stbc: false,
+            rx_ldpc: false,
+            max_ampdu_exp: 0,
+            min_mpdu_spacing: 0,
+        }
+    }
+}
+
+impl AssocLinkConfig {
+    /// Converts 802.11 Supported Rates / Extended Supported Rates bytes into the Intel MVM
+    /// `non_ht_rates` bitmask (bits 0..3 = CCK 1..11 Mbps, bits 4..11 = OFDM 6..54 Mbps).
+    pub fn legacy_rate_mask(supported_rates: &[u8], freq_mhz: u16) -> u16 {
+        let mut mask = 0u16;
+        for &raw in supported_rates {
+            let bit = match raw & 0x7F {
+                2 => Some(0),   // 1 Mbps
+                4 => Some(1),   // 2 Mbps
+                11 => Some(2),  // 5.5 Mbps
+                22 => Some(3),  // 11 Mbps
+                12 => Some(4),  // 6 Mbps
+                18 => Some(5),  // 9 Mbps
+                24 => Some(6),  // 12 Mbps
+                36 => Some(7),  // 18 Mbps
+                48 => Some(8),  // 24 Mbps
+                72 => Some(9),  // 36 Mbps
+                96 => Some(10), // 48 Mbps
+                108 => Some(11),// 54 Mbps
+                _ => None,
+            };
+            if let Some(b) = bit {
+                mask |= 1u16 << b;
+            }
+        }
+        if freq_mhz >= 5000 {
+            mask &= 0x0FF0;
+        }
+        if mask != 0 {
+            mask
+        } else if freq_mhz >= 5000 {
+            0x0FF0
+        } else {
+            0x0FFF
+        }
+    }
+
+    /// Computes the negotiated link mode, bandwidth, MCS masks, and SGI/STBC/LDPC flags by
+    /// intersecting the scanned BSS advertisements with the AP's Association Response IEs.
+    pub fn negotiate(
+        bss: &BssInfo,
+        resp_wmm: bool,
+        resp_ht: Option<HtPeerInfo>,
+        resp_vht: Option<VhtPeerInfo>,
+    ) -> Self {
+        let non_ht_rates = Self::legacy_rate_mask(&bss.supported_rates, bss.freq_mhz);
+        let merged_ht = match (bss.ht, resp_ht) {
+            (Some(b_ht), Some(r_ht)) if r_ht.rx_mcs_mask[0] != 0 => Some(HtPeerInfo {
+                cap_info: r_ht.cap_info,
+                ampdu_params: r_ht.ampdu_params,
+                rx_mcs_mask: r_ht.rx_mcs_mask,
+                has_op: r_ht.has_op || b_ht.has_op,
+                primary_channel: if r_ht.has_op { r_ht.primary_channel } else { b_ht.primary_channel },
+                secondary_channel: if r_ht.has_op {
+                    r_ht.secondary_channel
+                } else {
+                    b_ht.secondary_channel
+                },
+                sta_chan_width_40: if r_ht.has_op {
+                    r_ht.sta_chan_width_40
+                } else {
+                    b_ht.sta_chan_width_40
+                },
+            }),
+            _ => None,
+        };
+        let merged_vht = match (merged_ht, bss.vht, resp_vht) {
+            (Some(_), Some(b_vht), Some(r_vht))
+                if bss.freq_mhz >= 5000 && (r_vht.rx_mcs_map & 0x3) != 3 =>
+            {
+                Some(VhtPeerInfo {
+                    cap_info: r_vht.cap_info,
+                    rx_mcs_map: r_vht.rx_mcs_map,
+                    has_op: r_vht.has_op || b_vht.has_op,
+                    op_chan_width: if r_vht.has_op {
+                        r_vht.op_chan_width
+                    } else {
+                        b_vht.op_chan_width
+                    },
+                    center_freq_seg0: if r_vht.has_op {
+                        r_vht.center_freq_seg0
+                    } else {
+                        b_vht.center_freq_seg0
+                    },
+                })
+            }
+            _ => None,
+        };
+
+        let Some(ht) = merged_ht else {
+            return Self {
+                qos: resp_wmm || bss.wmm,
+                non_ht_rates,
+                ..Self::default()
+            };
+        };
+
+        let can_40 = (ht.cap_info & HT_CAP_SUPP_WIDTH_40) != 0
+            && ht.sta_chan_width_40
+            && ht.secondary_channel != SecondaryChannel::None;
+
+        if let Some(vht) = merged_vht {
+            let valid_80_center = vht.has_op
+                && vht.op_chan_width >= 1
+                && matches!(
+                    (bss.channel as i16) - (vht.center_freq_seg0 as i16),
+                    -6 | -2 | 2 | 6
+                );
+            let width = if valid_80_center {
+                ChannelWidth::Mhz80
+            } else if can_40 {
+                ChannelWidth::Mhz40
+            } else {
+                ChannelWidth::Mhz20
+            };
+            let max_ampdu_exp =
+                ((vht.cap_info & VHT_CAP_MAX_AMPDU_MASK) >> VHT_CAP_MAX_AMPDU_SHIFT) as u8;
+            Self {
+                qos: true,
+                mode: WifiMode::Vht,
+                width,
+                secondary_channel: if width != ChannelWidth::Mhz20 {
+                    ht.secondary_channel
+                } else {
+                    SecondaryChannel::None
+                },
+                vht_center_chan: if width == ChannelWidth::Mhz80 {
+                    vht.center_freq_seg0
+                } else {
+                    0
+                },
+                non_ht_rates,
+                ht_rx_mcs: ht.rx_mcs_mask,
+                vht_rx_mcs_map: vht.rx_mcs_map,
+                sgi_20: (ht.cap_info & HT_CAP_SGI_20) != 0,
+                sgi_40: can_40 && (ht.cap_info & HT_CAP_SGI_40) != 0,
+                sgi_80: width == ChannelWidth::Mhz80 && (vht.cap_info & VHT_CAP_SGI_80) != 0,
+                rx_stbc: (vht.cap_info & VHT_CAP_RX_STBC_MASK) != 0,
+                rx_ldpc: (vht.cap_info & VHT_CAP_RX_LDPC) != 0,
+                max_ampdu_exp,
+                min_mpdu_spacing: (ht.ampdu_params >> 2) & 0x07,
+            }
+        } else {
+            let width = if can_40 {
+                ChannelWidth::Mhz40
+            } else {
+                ChannelWidth::Mhz20
+            };
+            Self {
+                qos: true,
+                mode: WifiMode::Ht,
+                width,
+                secondary_channel: if width == ChannelWidth::Mhz40 {
+                    ht.secondary_channel
+                } else {
+                    SecondaryChannel::None
+                },
+                vht_center_chan: 0,
+                non_ht_rates,
+                ht_rx_mcs: ht.rx_mcs_mask,
+                vht_rx_mcs_map: 0xFFFF,
+                sgi_20: (ht.cap_info & HT_CAP_SGI_20) != 0,
+                sgi_40: width == ChannelWidth::Mhz40 && (ht.cap_info & HT_CAP_SGI_40) != 0,
+                sgi_80: false,
+                rx_stbc: (ht.cap_info & HT_CAP_RX_STBC_MASK) != 0,
+                rx_ldpc: (ht.cap_info & HT_CAP_LDPC) != 0,
+                max_ampdu_exp: ht.ampdu_params & 0x03,
+                min_mpdu_spacing: (ht.ampdu_params >> 2) & 0x07,
+            }
+        }
+    }
+
+    /// Returns whether the AP accepts 2 spatial streams in the negotiated mode.
+    pub const fn peer_supports_mimo2(&self) -> bool {
+        match self.mode {
+            WifiMode::Vht => ((self.vht_rx_mcs_map >> 2) & 0x3) != 3,
+            WifiMode::Ht => self.ht_rx_mcs[1] != 0,
+            WifiMode::Legacy => false,
+        }
+    }
+
+    /// Computes the negotiated peak PHY rate in Mbps for initial link-speed reporting before
+    /// the first firmware `TLC_MNG_UPDATE_NOTIF` arrives.
+    pub const fn max_phy_mbps(&self, local_tx_streams: u8) -> u32 {
+        let streams = if local_tx_streams >= 2 && self.peer_supports_mimo2() {
+            2u32
+        } else {
+            1u32
+        };
+        match self.mode {
+            WifiMode::Legacy => {
+                if (self.non_ht_rates & (1 << 11)) != 0 {
+                    54
+                } else if (self.non_ht_rates & (1 << 10)) != 0 {
+                    48
+                } else if (self.non_ht_rates & (1 << 9)) != 0 {
+                    36
+                } else if (self.non_ht_rates & (1 << 8)) != 0 {
+                    24
+                } else {
+                    11
+                }
+            }
+            WifiMode::Ht => match (self.width, self.sgi_40, self.sgi_20) {
+                (ChannelWidth::Mhz40, true, _) => 150 * streams,
+                (ChannelWidth::Mhz40, false, _) => 135 * streams,
+                (_, _, true) => 72 * streams,
+                (_, _, false) => 65 * streams,
+            },
+            WifiMode::Vht => {
+                let code = if streams == 2 {
+                    (self.vht_rx_mcs_map >> 2) & 0x3
+                } else {
+                    self.vht_rx_mcs_map & 0x3
+                };
+                match (self.width, code, self.sgi_80, self.sgi_40, self.sgi_20) {
+                    (ChannelWidth::Mhz80, 2, true, _, _) => 433 * streams,
+                    (ChannelWidth::Mhz80, 2, false, _, _) => 390 * streams,
+                    (ChannelWidth::Mhz80, 1, true, _, _) => 390 * streams,
+                    (ChannelWidth::Mhz80, 1, false, _, _) => 351 * streams,
+                    (ChannelWidth::Mhz80, _, true, _, _) => 325 * streams,
+                    (ChannelWidth::Mhz80, _, false, _, _) => 293 * streams,
+                    (ChannelWidth::Mhz40, 2, _, true, _) => 200 * streams,
+                    (ChannelWidth::Mhz40, 2, _, false, _) => 180 * streams,
+                    (ChannelWidth::Mhz40, _, _, true, _) => 150 * streams,
+                    (ChannelWidth::Mhz40, _, _, false, _) => 135 * streams,
+                    (ChannelWidth::Mhz20, 1 | 2, _, _, true) => 87 * streams,
+                    (ChannelWidth::Mhz20, 1 | 2, _, _, false) => 78 * streams,
+                    (ChannelWidth::Mhz20, _, _, _, true) => 72 * streams,
+                    (ChannelWidth::Mhz20, _, _, _, false) => 65 * streams,
+                }
+            }
+        }
+    }
+}
+
 /// Discovered 802.11 BSS entry from a Beacon or Probe Response frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BssInfo {
@@ -214,6 +581,9 @@ pub struct BssInfo {
     pub group_cipher: [u8; 4],
     pub rsn_ie: Vec<u8>,
     pub supported_rates: Vec<u8>,
+    pub wmm: bool,
+    pub ht: Option<HtPeerInfo>,
+    pub vht: Option<VhtPeerInfo>,
     pub last_seen_ns: u64,
 }
 
@@ -283,6 +653,105 @@ impl ScanTable {
     }
 }
 
+struct ParsedLinkIes {
+    wmm: bool,
+    ht: Option<HtPeerInfo>,
+    vht: Option<VhtPeerInfo>,
+    ht_channel: Option<u8>,
+}
+
+fn parse_link_ies(ies: &[u8]) -> ParsedLinkIes {
+    let mut wmm = false;
+    let mut ht_cap: Option<(u16, u8, [u8; 2])> = None;
+    let mut ht_op: Option<(u8, SecondaryChannel, bool)> = None;
+    let mut vht_cap: Option<(u32, u16)> = None;
+    let mut vht_op: Option<(u8, u8)> = None;
+    let mut ht_channel: Option<u8> = None;
+
+    let mut off = 0usize;
+    while off + 2 <= ies.len() {
+        let id = ies[off];
+        let len = ies[off + 1] as usize;
+        if off + 2 + len > ies.len() {
+            break;
+        }
+        let body = &ies[off + 2..off + 2 + len];
+        match id {
+            45 if len >= 26 => {
+                let cap_info = u16::from_le_bytes([body[0], body[1]]);
+                let ampdu_params = body[2];
+                let rx_mcs_mask = [body[3], body[4]];
+                ht_cap = Some((cap_info, ampdu_params, rx_mcs_mask));
+            }
+            61 if len >= 1 => {
+                ht_channel = Some(body[0]);
+                if len >= 22 {
+                    let secondary = match body[1] & 0x03 {
+                        1 => SecondaryChannel::Above,
+                        3 => SecondaryChannel::Below,
+                        _ => SecondaryChannel::None,
+                    };
+                    let sta_width_40 = (body[1] & 0x04) != 0;
+                    ht_op = Some((body[0], secondary, sta_width_40));
+                }
+            }
+            191 if len >= 12 => {
+                let cap_info = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let rx_mcs_map = u16::from_le_bytes([body[4], body[5]]);
+                vht_cap = Some((cap_info, rx_mcs_map));
+            }
+            192 if len >= 5 => {
+                vht_op = Some((body[0], body[1]));
+            }
+            221 if len >= 7
+                && body[0..4] == WMM_OUI_TYPE
+                && (body[4] == 0x00 || body[4] == 0x01)
+                && body[5] == 0x01 =>
+            {
+                wmm = true;
+            }
+            _ => {}
+        }
+        off += 2 + len;
+    }
+
+    let ht = ht_cap.map(|(cap_info, ampdu_params, rx_mcs_mask)| {
+        let (has_op, primary_channel, secondary_channel, sta_chan_width_40) = match ht_op {
+            Some((pri, sec, w40)) => (true, pri, sec, w40),
+            None => (false, 0, SecondaryChannel::None, false),
+        };
+        HtPeerInfo {
+            cap_info,
+            ampdu_params,
+            rx_mcs_mask,
+            has_op,
+            primary_channel,
+            secondary_channel,
+            sta_chan_width_40,
+        }
+    });
+    let vht = vht_cap.map(|(cap_info, rx_mcs_map)| {
+        let (has_op, op_chan_width, center_freq_seg0) = match vht_op {
+            Some((w, seg0)) => (true, w, seg0),
+            None => (false, 0, 0),
+        };
+        VhtPeerInfo {
+            cap_info,
+            rx_mcs_map,
+            has_op,
+            op_chan_width,
+            center_freq_seg0,
+        }
+    });
+
+    ParsedLinkIes {
+        wmm,
+        ht,
+        vht,
+        ht_channel,
+    }
+}
+
 /// Parses an 802.11 Beacon or Probe Response management frame (without FCS).
 pub fn parse_beacon_or_probe(
     frame: &[u8],
@@ -309,7 +778,6 @@ pub fn parse_beacon_or_probe(
 
     let mut ssid = String::new();
     let mut ds_channel: Option<u8> = None;
-    let mut ht_channel: Option<u8> = None;
     let mut rsn_raw: Vec<u8> = Vec::new();
     let mut rsn_parsed: Option<RsnInfo> = None;
     let mut supported_rates: Vec<u8> = Vec::new();
@@ -346,17 +814,15 @@ pub fn parse_beacon_or_probe(
                     rsn_parsed = Some(parsed);
                 }
             }
-            61 if len >= 1 => {
-                ht_channel = Some(body[0]);
-            }
             _ => {}
         }
         off += 2 + len;
     }
+    let link_ies = parse_link_ies(&frame[36..]);
 
     let channel = freq_mhz_to_channel(rx_freq_mhz)
         .or(ds_channel)
-        .or(ht_channel)
+        .or(link_ies.ht_channel)
         .unwrap_or(0);
     let freq_mhz = if rx_freq_mhz != 0 {
         rx_freq_mhz
@@ -381,6 +847,9 @@ pub fn parse_beacon_or_probe(
         group_cipher,
         rsn_ie: rsn_raw,
         supported_rates,
+        wmm: link_ies.wmm,
+        ht: link_ies.ht,
+        vht: link_ies.vht,
         last_seen_ns: now_ns,
     })
 }
@@ -462,6 +931,50 @@ pub fn build_assoc_req(
     if let Some(rsn) = sta_rsn_ie {
         frame.extend_from_slice(rsn);
     }
+
+    // Advertise HT Capabilities (IE 45) when the AP advertises 802.11n HT.
+    if bss.ht.is_some() {
+        let mut ht_ie = [0u8; 28];
+        ht_ie[0] = 45; // HT Capabilities Element ID
+        ht_ie[1] = 26; // Fixed body length
+        let ht_cap: u16 = HT_CAP_LDPC
+            | HT_CAP_SUPP_WIDTH_40
+            | HT_CAP_SMPS_DISABLED
+            | HT_CAP_SGI_20
+            | HT_CAP_SGI_40
+            | HT_CAP_TX_STBC
+            | HT_CAP_RX_STBC_1SS;
+        ht_ie[2..4].copy_from_slice(&ht_cap.to_le_bytes());
+        // Max A-MPDU exponent = 3 (64 KiB), min MPDU spacing = 5 (4 us).
+        ht_ie[4] = (5 << 2) | 3;
+        // Supported MCS 0..15 (2 spatial streams).
+        ht_ie[5] = 0xFF;
+        ht_ie[6] = 0xFF;
+        frame.extend_from_slice(&ht_ie);
+    }
+
+    // Advertise VHT Capabilities (IE 191) on 5 GHz when the AP advertises 802.11ac VHT.
+    if bss.freq_mhz >= 5000 && bss.ht.is_some() && bss.vht.is_some() {
+        let mut vht_ie = [0u8; 14];
+        vht_ie[0] = 191; // VHT Capabilities Element ID
+        vht_ie[1] = 12;  // Fixed body length
+        let vht_cap: u32 = VHT_CAP_RX_LDPC
+            | VHT_CAP_SGI_80
+            | VHT_CAP_TX_STBC
+            | VHT_CAP_RX_STBC_1SS
+            | (7 << VHT_CAP_MAX_AMPDU_SHIFT);
+        vht_ie[2..6].copy_from_slice(&vht_cap.to_le_bytes());
+        // RX & TX MCS maps: NSS 1 = MCS 0..9 (2), NSS 2 = MCS 0..9 (2), NSS 3..8 = unsupported (3).
+        vht_ie[6..8].copy_from_slice(&0xFFFAu16.to_le_bytes());
+        vht_ie[10..12].copy_from_slice(&0xFFFAu16.to_le_bytes());
+        frame.extend_from_slice(&vht_ie);
+    }
+
+    // Advertise WMM Information Element (IE 221) whenever the AP supports WMM or HT/VHT.
+    if bss.wmm || bss.ht.is_some() {
+        frame.extend_from_slice(&[221, 7, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00]);
+    }
+
     frame
 }
 
@@ -488,6 +1001,9 @@ pub enum MgmtResponse {
         bssid: [u8; 6],
         status_code: u16,
         aid: u16,
+        wmm: bool,
+        ht: Option<HtPeerInfo>,
+        vht: Option<VhtPeerInfo>,
     },
     Deauth {
         dst_mac: [u8; 6],
@@ -525,12 +1041,18 @@ pub fn parse_mgmt_response(frame: &[u8]) -> Option<MgmtResponse> {
             seq_num: u16::from_le_bytes([frame[26], frame[27]]),
             status_code: u16::from_le_bytes([frame[28], frame[29]]),
         }),
-        FC_SUBTYPE_ASSOC_RESP if frame.len() >= 30 => Some(MgmtResponse::AssocResp {
-            dst_mac,
-            bssid,
-            status_code: u16::from_le_bytes([frame[26], frame[27]]),
-            aid: u16::from_le_bytes([frame[28], frame[29]]) & 0x3FFF,
-        }),
+        FC_SUBTYPE_ASSOC_RESP if frame.len() >= 30 => {
+            let link_ies = parse_link_ies(&frame[30..]);
+            Some(MgmtResponse::AssocResp {
+                dst_mac,
+                bssid,
+                status_code: u16::from_le_bytes([frame[26], frame[27]]),
+                aid: u16::from_le_bytes([frame[28], frame[29]]) & 0x3FFF,
+                wmm: link_ies.wmm,
+                ht: link_ies.ht,
+                vht: link_ies.vht,
+            })
+        }
         FC_SUBTYPE_DEAUTH => Some(MgmtResponse::Deauth {
             dst_mac,
             bssid,
@@ -543,6 +1065,38 @@ pub fn parse_mgmt_response(frame: &[u8]) -> Option<MgmtResponse> {
         }),
         _ => None,
     }
+}
+
+/// Encapsulates a standard Ethernet II frame into an IEEE 802.11 STA->AP QoS Data frame (26-byte
+/// MAC header + LLC/SNAP) required for 802.11n HT and 802.11ac VHT transmission.
+pub fn encap_eth_to_80211_qos_data(
+    bssid: [u8; 6],
+    eth_frame: &[u8],
+    seq: u16,
+    tid: u8,
+    protected: bool,
+) -> Option<Vec<u8>> {
+    if eth_frame.len() < 14 {
+        return None;
+    }
+    let dst_mac = &eth_frame[0..6];
+    let src_mac = &eth_frame[6..12];
+    let eth_type = &eth_frame[12..14];
+    let payload = &eth_frame[14..];
+
+    let mut out = Vec::with_capacity(26 + 8 + payload.len());
+    let fc = FC_TYPE_DATA | FC_SUBTYPE_QOS_DATA | FC_TO_DS | if protected { FC_PROTECTED } else { 0 };
+    out.extend_from_slice(&fc.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&bssid); // Addr1 = RA / BSSID
+    out.extend_from_slice(src_mac); // Addr2 = TA / SA
+    out.extend_from_slice(dst_mac); // Addr3 = DA
+    out.extend_from_slice(&(seq << 4).to_le_bytes());
+    out.extend_from_slice(&((tid & 0x0F) as u16).to_le_bytes()); // QoS Control
+    out.extend_from_slice(&LLC_SNAP_HDR);
+    out.extend_from_slice(eth_type);
+    out.extend_from_slice(payload);
+    Some(out)
 }
 
 /// Encapsulates a standard Ethernet II frame into an IEEE 802.11 STA->AP Data frame with LLC/SNAP.

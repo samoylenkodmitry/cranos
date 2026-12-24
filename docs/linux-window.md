@@ -1,6 +1,8 @@
 # Linux applications on the CranOS desktop
 
-The launcher opens the window **Containers**. It lists the installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
+The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork a stored template or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
+
+CranOS manages the windows. Minimizing a window keeps the app running. Closing one app leaves the other apps in its group running. A temporary container discards its temporary files when it ends. An app can use a saved home without keeping its memory. A language model is optional.
 
 ## Installed Linux applications
 
@@ -121,13 +123,14 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 
 - A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
+- The start scripts can call a command that an image from an early builder lacks, for example `chroot`. The archive has [these commands](../scripts/linux_app/cranos_commands.c), and `launch.sh` looks for a command in the image first. A [host test](../scripts/linux_app/test_script_commands.py) reads the scripts. It fails for a command that neither the first images nor the archive have. A new command for a script goes into the archive.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
 
-The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start.
+The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start. Its image has none of the commands from the archive.
 
 ## Speaker output
 
@@ -323,7 +326,7 @@ The host handles window controls. Closing the foreground surface cancels Linux e
 
 A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
 
-The first picture of a program gives its window the size. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
+The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 

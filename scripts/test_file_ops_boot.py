@@ -456,6 +456,16 @@ def fill_disk(f, small):
     print("PASS A full disk loses no file", flush=True)
 
 
+def leave_ntfs_alone(f, ntfs):
+    f.write(f"/{ntfs}/file.txt", "text")
+    for op, path, more in (("new_folder", "", dict(name="mine")), ("rename", "/file.txt", dict(name="other.txt")), ("trash", "/file.txt", {})):
+        why = f.refused(op, f"/{ntfs}{path}", **more)
+        assert "NTFS" in why, why
+    names = f.names(f"/{ntfs}")
+    assert "file.txt" in names and not {"mine", "other.txt", ".Trash-0"} & set(names), names
+    print("PASS An NTFS disk does not change", flush=True)
+
+
 def put_windows_to_sleep(f, person, ntfs, others):
     for number, (begin, sleeps) in enumerate((("hibr", True), ("HIBR", True), ("wake", False), ("\0\0\0\0", False))):
         vfs(f.client, "unlink", f"/{ntfs}/hiberfil.sys")
@@ -485,7 +495,7 @@ def first_boot(f, disk):
     try_guards(f, ext4["person"], ext4["system"])
     fill_disk(f, ext4["small"])
     if ntfs:
-        use_file_system(f, "ntfs3", ntfs)
+        leave_ntfs_alone(f, ntfs)
         put_windows_to_sleep(f, ext4["person"], ntfs, windows)
 
 
@@ -588,7 +598,7 @@ def copy_volumes(f):
         if part["fs"] == "ext4":
             names = f.names("/" + part["vol"])
             found["person" if "docs" in names else "other" if "other.txt" in names else "small"] = part["vol"]
-        elif part["fs"] in ("ntfs3", "exfat"):
+        elif part["fs"] in ("ntfs", "exfat"):
             found[part["fs"]] = part["vol"]
     assert found["person"] == "vol0", found
     return found
@@ -688,7 +698,9 @@ def copy_items(f, disk):
         assert word in why, why
     assert f.names(f"/{small}") == ["lost+found", "small.txt"], f.names(f"/{small}")
     assert "itself" in f.refused("move", "/vol0/docs/photos", to="/vol0/docs/photos/old")
-    for fs in ("ntfs3", "exfat"):
+    if "ntfs" in vols:
+        assert "NTFS" in f.refused("copy", "/vol0/docs/photos", to=f"/{vols['ntfs']}")
+    for fs in ("exfat",):
         if fs not in vols:
             continue
         top = f"/{vols[fs]}"

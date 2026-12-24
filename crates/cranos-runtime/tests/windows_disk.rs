@@ -1,7 +1,7 @@
 //! CranOS writes to no disk that Windows left open.
 use cranos_runtime::file_ops::rules::{Hiberfile, WINDOWS_SLEEPS};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, StorageLeaseTable};
-use cranos_runtime::windows_disk::{LOG_BYTES, NOT_CLOSED, UNREADABLE, WindowsDisk};
+use cranos_runtime::windows_disk::{CUT_OFF, LOG_BYTES, NOT_CLOSED, UNREADABLE, WindowsDisk};
 
 /// A restart page with this number. `nobody`: the log has no user. `clean`: Windows closed it.
 fn page(number: u64, nobody: bool, clean: bool) -> Vec<u8> {
@@ -20,7 +20,7 @@ fn state(flags: u16, pages: [Vec<u8>; 2]) -> WindowsDisk {
 
 #[test]
 fn the_newest_page_of_the_log_counts() {
-    use WindowsDisk::{Closed, NotClosed, Unknown};
+    use WindowsDisk::{Closed, CutOff, NotClosed, Unknown};
     let empty = || vec![0xff; 4096];
     for (pages, expected) in [
         ([page(5, false, true), page(4, false, false)], Closed),
@@ -31,8 +31,12 @@ fn the_newest_page_of_the_log_counts() {
         ([vec![0; 4096], vec![0; 4096]], Unknown),
     ] {
         assert_eq!(state(0, pages.clone()), expected);
-        // The volume waits for a check.
-        let dirty = if expected == Unknown { Unknown } else { NotClosed };
+        // The volume waits for a check. Only a driver of Linux leaves an empty log.
+        let dirty = match expected {
+            Unknown => Unknown,
+            _ if pages == [empty(), empty()] => CutOff,
+            _ => NotClosed,
+        };
         assert_eq!(state(1, pages), dirty);
     }
     let mut far = page(1, true, true);
@@ -71,14 +75,16 @@ fn the_service_opens_the_disks_of_windows_for_reading() {
             fs_kind,
             is_esp: false,
             writable_backing: true,
+            volume_id: Vec::new(),
         }));
     }
-    use WindowsDisk::{Asleep, Closed, NotClosed, Unknown};
+    use WindowsDisk::{Asleep, Closed, CutOff, NotClosed, Unknown};
     for (states, writable, why) in [
         ([Closed, Closed], &["vol0", "ntfs0", "ntfs1", "exfat0"][..], None),
         ([Closed, Asleep], &["vol0"], Some(WINDOWS_SLEEPS)),
         ([NotClosed, Closed], &["vol0", "ntfs1", "exfat0"], Some(NOT_CLOSED)),
         ([Unknown, Closed], &["vol0", "ntfs1", "exfat0"], Some(UNREADABLE)),
+        ([CutOff, Closed], &["vol0", "ntfs1", "exfat0"], Some(CUT_OFF)),
     ] {
         table.windows = vec![("ntfs0".into(), states[0]), ("ntfs1".into(), states[1])];
         let (generation, slots) = table.claim_partitions_for_service();

@@ -125,7 +125,9 @@ impl VenusBridge {
             return Err(String::from("no parked card has this token"));
         };
         client.place = Place::Attaching { mappings };
-        self.request_mappings(client_idx)?;
+        // A mapping without a request stays missing. The caller sees it in the state and can end
+        // the client with this grant.
+        let _ = self.request_mappings(client_idx);
         Ok(grant)
     }
 

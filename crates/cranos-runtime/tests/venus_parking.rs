@@ -116,6 +116,9 @@ impl Service {
     }
 }
 
+/// A guest address, and the owner of the page behind it.
+type View = Vec<(u64, (u32, u32, u64))>;
+
 struct Guest {
     grant: ClientGrant,
     /// The second page table of the guest: a page of the guest and a page of the service.
@@ -188,7 +191,7 @@ impl Guest {
     }
 
     /// What the guest sees at each of its pages.
-    fn view(&self, service: &Service) -> Vec<(u64, (u32, u32, u64))> {
+    fn view(&self, service: &Service) -> View {
         self.pages.iter().map(|(gpa, page)| (*gpa, service.pages[page])).collect()
     }
 
@@ -400,7 +403,7 @@ fn no_order_of_events_gives_a_page_to_another_program() {
     let mut service = Service::default();
     let mut bridge = service.bridge(4);
     let mut running: Vec<(Guest, u32)> = Vec::new();
-    let mut parked: Vec<(CardToken, Vec<(u64, (u32, u32, u64))>, u32)> = Vec::new();
+    let mut parked: Vec<(CardToken, View, u32)> = Vec::new();
     let mut wakes = 0;
     for copy in 0..20_000u64 {
         match next(5) {

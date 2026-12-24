@@ -12,7 +12,7 @@ use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VENUS_GUEST_FEATURES};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::venus_bridge::{
-    CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, NO_DESCRIPTOR, VenusBridge, VirtioGpuConfig,
+    CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, VenusBridge, VirtioGpuConfig,
 };
 
 use crate::npt::NptTable;
@@ -199,7 +199,8 @@ impl VenusDevice {
                     }
                 }
             }
-            if done.token == NO_DESCRIPTOR {
+            if done.token == u16::MAX {
+                // Control-plane forced unmap after worker crash (no guest descriptor to complete).
                 progressed = true;
                 continue;
             }

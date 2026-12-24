@@ -51,9 +51,9 @@ def exercise(client, _, capture):
         d.click(d.center(d.control(tag="window:title", window_id=host)))
 
     def click_paint():
-        """Click the corner of the X11 display."""
+        """Click beside the place of `colour`. The pointer would cover it."""
         [view] = views()
-        d.click((round(view["x"]) + 8, round(view["y"] + view["h"]) - 8))
+        d.click((round(view["x"]) + 60, round(view["y"] + view["h"]) - 60))
 
     def drag(control, x, y):
         points = d.center(control), (x, y)

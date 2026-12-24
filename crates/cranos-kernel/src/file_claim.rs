@@ -16,6 +16,7 @@ use cranos_runtime::storage_service::{FileMap, PartitionDesc, parts_from_bytes};
 use cranos_runtime::vfs_bridge::{OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK};
 
 use crate::ext4;
+use crate::read_later::read_later;
 use crate::storage_bridge::{self, LEASES};
 
 /// A later try can have another result.
@@ -87,7 +88,7 @@ impl FileClaim {
 
     /// Claims the first `bytes` of a file, like `vol0:/cranos/snapshots.img`.
     pub async fn take(path: &str, bytes: u64) -> Result<Self, &'static str> {
-        let (disk, start, real) = ext4::locate(path)?;
+        let (disk, start, real) = read_later(|| ext4::locate(path)).await?;
         let find = || LEASES.lock().file_map(disk, start);
         let found = find().or_else(|| {
             storage_bridge::refresh_partitions();
@@ -101,16 +102,22 @@ impl FileClaim {
         let mut question = None;
         let extents = match map {
             FileMap::Later => return Err(LATER),
-            FileMap::Host | FileMap::ReadOnly if !ext4::is_settled(disk, start)? => {
-                let asleep = LEASES.lock().linux_is_asleep;
-                return Err(match map {
-                    FileMap::Host => NEEDS_SERVICE,
-                    _ if asleep => ASLEEP,
-                    _ => READ_ONLY,
-                });
+            FileMap::Host | FileMap::ReadOnly => {
+                if !read_later(|| ext4::is_settled(disk, start)).await? {
+                    let asleep = LEASES.lock().linux_is_asleep;
+                    return Err(match map {
+                        FileMap::Host => NEEDS_SERVICE,
+                        _ if asleep => ASLEEP,
+                        _ => READ_ONLY,
+                    });
+                }
+                let found = read_later(|| ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)).await?.2;
+                // The service can start while the disk works.
+                if find().is_none_or(|(_, now)| now != map) {
+                    return Err(LATER);
+                }
+                found
             }
-            // Nobody changes the file system.
-            FileMap::Host | FileMap::ReadOnly => ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)?.2,
             FileMap::Service(generation) => {
                 let asked = question.insert(Question::new(generation, &name)?);
                 let extents = asked.ask(&partition, bytes).await?;

@@ -18,6 +18,15 @@ use crate::nvgpu_exec::ComputeState;
 pub const MAX_LAYERS: usize = 40;
 pub const MAX_EXPERTS: usize = 256;
 pub const INVALID_SLOT: i16 = -1;
+/// Chunk size used in shared-card mode so VRAM pressure can return cold 256 MiB slabs via `CardGive`.
+const SHARED_SLAB_BYTES: u64 = 256 << 20;
+
+#[derive(Clone, Copy)]
+pub struct CacheSlab {
+    pub va: u64,
+    pub card_id: u32,
+    pub slot_start: usize,
+}
 
 #[inline]
 pub fn is_gpu_expert_ty(ty: GgmlType) -> bool {
@@ -57,11 +66,27 @@ pub struct CacheBucket {
     pub d_off: usize,
     pub stride: usize,
     pub base_va: u64,
+    pub slots_per_slab: usize,
+    pub max_slots: usize,
+    pub slabs: Vec<CacheSlab>,
     pub slots: Vec<SlotEntry>,
     /// The slots in use. A limit leaves the slots behind them empty. See [`ExpertVramCache::set_limit`].
     pub in_use: usize,
     pub clock_hand: usize,
     pub layers: Vec<usize>,
+}
+
+impl CacheBucket {
+    #[inline]
+    pub fn slot_va(&self, si: usize) -> u64 {
+        if self.slabs.len() <= 1 {
+            self.base_va + (si as u64) * (self.stride as u64)
+        } else {
+            let slab_idx = si / self.slots_per_slab;
+            let in_slab = si % self.slots_per_slab;
+            self.slabs[slab_idx].va + (in_slab as u64) * (self.stride as u64)
+        }
+    }
 }
 
 pub struct ExpertCacheStats {
@@ -170,6 +195,9 @@ impl ExpertVramCache {
                     d_off,
                     stride,
                     base_va: 0,
+                    slots_per_slab: 0,
+                    max_slots: 0,
+                    slabs: Vec::new(),
                     slots: Vec::new(),
                     in_use: 0,
                     clock_hand: 0,
@@ -180,7 +208,12 @@ impl ExpertVramCache {
         }
 
         let free_mib = st.vram_free_mib();
-        let budget_bytes = free_mib.saturating_sub(headroom_mib) << 20;
+        let eff_headroom = if st.is_shared_card() {
+            headroom_mib.max(512)
+        } else {
+            headroom_mib
+        };
+        let budget_bytes = free_mib.saturating_sub(eff_headroom) << 20;
         let mut total_slots = 0usize;
         let mut total_bytes = 0u64;
 
@@ -190,18 +223,34 @@ impl ExpertVramCache {
                 .map(|b| PartClass { parts: b.layers.len() * model.config.n_experts, part_bytes: b.stride })
                 .collect();
             let slot_counts = divide_parts(budget_bytes, &classes);
-            let used: u64 = slot_counts.iter().zip(&buckets).map(|(&n, b)| n as u64 * b.stride as u64).sum();
-            if used > 0 {
-                let slab_bytes = (used + (2 << 20) - 1) & !((2 << 20) - 1);
-                let actual_alloc = slab_bytes.min(free_mib << 20);
-                let (slab_va, _) = st.alloc_vram_mapped(actual_alloc, 2 << 20)?;
-                st.flush_tlb();
-                let mut cur_va = slab_va;
-                let limit_va = slab_va + actual_alloc;
+            if st.is_shared_card() {
                 for (bi, b) in buckets.iter_mut().enumerate() {
-                    let fit = ((limit_va.saturating_sub(cur_va)) as usize) / b.stride;
-                    let cnt = slot_counts[bi].min(fit);
-                    b.base_va = cur_va;
+                    let want = slot_counts[bi];
+                    if want == 0 {
+                        continue;
+                    }
+                    let per_slab = ((SHARED_SLAB_BYTES as usize) / b.stride).max(1);
+                    b.slots_per_slab = per_slab;
+                    b.max_slots = want;
+                    let mut allocated = 0usize;
+                    while allocated < want {
+                        let chunk_slots = (want - allocated).min(per_slab);
+                        let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
+                        let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                        let Ok((va, card_id)) = st.alloc_vram_slab(slab_bytes, 2 << 20) else {
+                            break;
+                        };
+                        if b.slabs.is_empty() {
+                            b.base_va = va;
+                        }
+                        b.slabs.push(CacheSlab {
+                            va,
+                            card_id,
+                            slot_start: allocated,
+                        });
+                        allocated += chunk_slots;
+                        total_bytes += slab_bytes;
+                    }
                     b.slots = vec![
                         SlotEntry {
                             layer: u8::MAX,
@@ -209,13 +258,48 @@ impl ExpertVramCache {
                             ready_sem: 0,
                             last_step: 0,
                         };
-                        cnt
+                        allocated
                     ];
-                    b.in_use = cnt;
-                    cur_va += (cnt as u64) * (b.stride as u64);
-                    total_slots += cnt;
+                    b.in_use = allocated;
+                    total_slots += allocated;
                 }
-                total_bytes = cur_va - slab_va;
+            } else {
+                let used: u64 = slot_counts.iter().zip(&buckets).map(|(&n, b)| n as u64 * b.stride as u64).sum();
+                if used > 0 {
+                    let slab_bytes = (used + (2 << 20) - 1) & !((2 << 20) - 1);
+                    let actual_alloc = slab_bytes.min(free_mib << 20);
+                    let (slab_va, _) = st.alloc_vram_mapped(actual_alloc, 2 << 20)?;
+                    st.flush_tlb();
+                    let mut cur_va = slab_va;
+                    let limit_va = slab_va + actual_alloc;
+                    for (bi, b) in buckets.iter_mut().enumerate() {
+                        let fit = ((limit_va.saturating_sub(cur_va)) as usize) / b.stride;
+                        let cnt = slot_counts[bi].min(fit);
+                        b.base_va = cur_va;
+                        b.slots_per_slab = cnt.max(1);
+                        b.max_slots = cnt;
+                        if cnt > 0 {
+                            b.slabs.push(CacheSlab {
+                                va: cur_va,
+                                card_id: 0,
+                                slot_start: 0,
+                            });
+                        }
+                        b.slots = vec![
+                            SlotEntry {
+                                layer: u8::MAX,
+                                eid: 0,
+                                ready_sem: 0,
+                                last_step: 0,
+                            };
+                            cnt
+                        ];
+                        b.in_use = cnt;
+                        cur_va += (cnt as u64) * (b.stride as u64);
+                        total_slots += cnt;
+                    }
+                    total_bytes = cur_va - slab_va;
+                }
             }
         }
 
@@ -272,8 +356,6 @@ impl ExpertVramCache {
             if n_slots == 0 || n_lay == 0 {
                 continue;
             }
-            let base_va = cache.buckets[bi].base_va;
-            let stride = cache.buckets[bi].stride;
             let gb = cache.buckets[bi].g_bytes;
             let ub = cache.buckets[bi].u_bytes;
             let db = cache.buckets[bi].d_bytes;
@@ -289,7 +371,7 @@ impl ExpertVramCache {
                         break;
                     }
                     let il = cache.buckets[bi].layers[li];
-                    let dst = base_va + (si as u64) * (stride as u64);
+                    let dst = cache.buckets[bi].slot_va(si);
                     let sg = cache.ram_gate_va[il];
                     let su = cache.ram_up_va[il];
                     let sd = cache.ram_down_va[il];
@@ -298,7 +380,7 @@ impl ExpertVramCache {
                         init_copies.push((dst + u_off as u64, su + (eid as u64) * (ub as u64), ub));
                         init_copies.push((dst + d_off as u64, sd + (eid as u64) * (db as u64), db));
                         if init_copies.len() >= 48 {
-                            let sem = st.dma_copy_batch_async(&init_copies);
+                            let sem = st.dma_copy_batch_async(&init_copies)?;
                             cache.last_ce_sem = sem;
                             init_copies.clear();
                             st.wait_copy_sem(sem, 4000, "q4_cache_warm")?;
@@ -321,7 +403,7 @@ impl ExpertVramCache {
             }
         }
         if !init_copies.is_empty() {
-            let sem = st.dma_copy_batch_async(&init_copies);
+            let sem = st.dma_copy_batch_async(&init_copies)?;
             cache.last_ce_sem = sem;
             st.wait_copy_sem(sem, 4000, "q4_cache_warm_tail")?;
         }
@@ -358,7 +440,7 @@ impl ExpertVramCache {
     #[inline]
     pub fn lookup(
         &mut self,
-        st: &ComputeState,
+        st: &mut ComputeState,
         layer: usize,
         eid: usize,
         hit_weight: u16,
@@ -388,7 +470,7 @@ impl ExpertVramCache {
         }
         ent.last_step = self.step;
         self.stats.hits += 1;
-        let base = b.base_va + (si as u64) * (b.stride as u64);
+        let base = b.slot_va(si as usize);
         Some((base, base + b.u_off as u64, base + b.d_off as u64))
     }
 
@@ -507,7 +589,7 @@ impl ExpertVramCache {
             if old.layer != u8::MAX {
                 self.slot_of[old.layer as usize][old.eid as usize] = INVALID_SLOT;
             }
-            let dst = b.base_va + (vsi as u64) * (b.stride as u64);
+            let dst = b.slot_va(vsi);
             let gb = b.g_bytes;
             let ub = b.u_bytes;
             let db = b.d_bytes;
@@ -516,7 +598,10 @@ impl ExpertVramCache {
                 (dst + b.u_off as u64, su + (eid as u64) * (ub as u64), ub),
                 (dst + b.d_off as u64, sd + (eid as u64) * (db as u64), db),
             ];
-            let sem = st.dma_copy_batch_async(&copies);
+            let Ok(sem) = st.dma_copy_batch_async(&copies) else {
+                b.slots[vsi].layer = u8::MAX;
+                break;
+            };
             self.last_ce_sem = sem;
             if self.inflight_len < self.inflight_sems.len() {
                 self.inflight_sems[self.inflight_len] = sem;
@@ -537,7 +622,7 @@ impl ExpertVramCache {
         }
     }
 
-    pub fn flush_pending(&mut self, st: &ComputeState) {
+    pub fn flush_pending(&mut self, st: &mut ComputeState) {
         if self.last_ce_sem != 0 {
             let _ = st.wait_copy_sem(self.last_ce_sem, 2000, "q4_cache_flush");
             for b in &mut self.buckets {
@@ -552,7 +637,8 @@ impl ExpertVramCache {
 
     /// Uses at most `mib` of the memory of the cache, or all of it with 0. The experts behind the limit leave
     /// the cache and compute on the processor. The model calls it between two steps. A higher limit fills again
-    /// with the experts of the next steps. The memory itself stays with the cache.
+    /// with the experts of the next steps. On shared-card mode, call [`Self::set_limit_reclaim`] to also return
+    /// unused 256 MiB slabs via `CardGive` after copy and compute fences complete.
     pub fn set_limit(&mut self, mib: u64) {
         let classes: Vec<PartClass> =
             self.buckets.iter().map(|b| PartClass { parts: b.slots.len(), part_bytes: b.stride }).collect();
@@ -575,6 +661,103 @@ impl ExpertVramCache {
             }
             b.in_use = count;
         }
+        self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
+        self.stats.total_mib = bytes >> 20;
+    }
+
+    /// Adjusts the expert cache limit and, on a shared card, drains copy & compute fences before
+    /// returning unused trailing slabs via `CardGive` (or re-acquiring slabs when growing back).
+    pub fn set_limit_reclaim(&mut self, st: &mut ComputeState, mib: u64) {
+        if !st.is_shared_card() {
+            self.set_limit(mib);
+            return;
+        }
+        let classes: Vec<PartClass> = self
+            .buckets
+            .iter()
+            .map(|b| PartClass { parts: b.max_slots, part_bytes: b.stride })
+            .collect();
+        let target_counts = match mib {
+            0 => classes.iter().map(|class| class.parts).collect(),
+            mib => divide_parts(mib.saturating_mul(1 << 20), &classes),
+        };
+        // First evict any slots beyond the new target count so no future lookup touches them.
+        let mut need_reclaim = false;
+        for (b, &want) in self.buckets.iter_mut().zip(&target_counts) {
+            let keep = want.min(b.slots.len());
+            for ent in &mut b.slots[keep.min(b.in_use)..] {
+                if ent.layer != u8::MAX {
+                    self.slot_of[ent.layer as usize][ent.eid as usize] = INVALID_SLOT;
+                    ent.layer = u8::MAX;
+                }
+            }
+            if keep < b.in_use {
+                b.clock_hand = 0;
+            }
+            b.in_use = keep;
+            if b.slabs.iter().any(|s| s.slot_start >= keep) {
+                need_reclaim = true;
+            }
+        }
+        if need_reclaim {
+            // Wait for every copy and compute fence BEFORE returning VRAM slabs to the worker!
+            self.flush_pending(st);
+            if let Err(err) = st.drain_idle(2_000) {
+                kprintln!("[q4-cache] drain before reclaim failed ({err}); holding slabs until teardown");
+                let bytes: u64 = self.buckets.iter().map(|b| (b.in_use as u64) * (b.stride as u64)).sum();
+                self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
+                self.stats.total_mib = bytes >> 20;
+                return;
+            }
+            'reclaim: for b in &mut self.buckets {
+                while let Some(last) = b.slabs.last().copied() {
+                    if last.slot_start < b.in_use {
+                        break;
+                    }
+                    if let Err(err) = st.give_vram_slab(last.card_id) {
+                        kprintln!("[q4-cache] CardGive slab {} failed ({err}); holding remaining slabs", last.card_id);
+                        break 'reclaim;
+                    }
+                    b.slabs.pop();
+                    b.slots.truncate(last.slot_start);
+                }
+                if b.slabs.is_empty() {
+                    b.base_va = 0;
+                }
+            }
+        }
+        // Grow back slabs via CardTake if the limit rose above currently allocated slots.
+        for (b, &want) in self.buckets.iter_mut().zip(&target_counts) {
+            let per_slab = b.slots_per_slab.max(1);
+            while b.slots.len() < want {
+                let start = b.slots.len();
+                let chunk_slots = (want - start).min(per_slab);
+                let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
+                let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                let Ok((va, card_id)) = st.alloc_vram_slab(slab_bytes, 2 << 20) else {
+                    break;
+                };
+                if b.slabs.is_empty() {
+                    b.base_va = va;
+                }
+                b.slabs.push(CacheSlab {
+                    va,
+                    card_id,
+                    slot_start: start,
+                });
+                b.slots.resize(
+                    start + chunk_slots,
+                    SlotEntry {
+                        layer: u8::MAX,
+                        eid: 0,
+                        ready_sem: 0,
+                        last_step: 0,
+                    },
+                );
+            }
+            b.in_use = want.min(b.slots.len());
+        }
+        let bytes: u64 = self.buckets.iter().map(|b| (b.in_use as u64) * (b.stride as u64)).sum();
         self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
         self.stats.total_mib = bytes >> 20;
     }

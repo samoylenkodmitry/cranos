@@ -808,11 +808,9 @@ def old_programs(p):
         steps.note(f"windows: {sizes}")
         assert max(h for _, h in sizes) >= height, "a person cannot use a window of this size"
 
-    def memory(entry):
-        """Return how often a program came back from its kept memory. The value is None without this memory."""
+    def has_memory(entry):
         name = f"app:{entry['image']}/{entry['program']}"
-        return next((s["clones_spawned"] for s in d.get("/vm/snapshots")["snapshots"]
-                     if s["name"].partition("~")[0] == name), None)
+        return any(found.partition("~")[0] == name for found in stored(p))
 
     for path, program, _ in p.args.old:
         first = f"start {program} of the image {path.stem}"
@@ -825,9 +823,11 @@ def old_programs(p):
             p.end_all()
         with steps(f"start {program} from its kept memory", needs=[first]):
             steps.ready()
-            wait_for("kept memory", lambda: memory(entry) is not None, 60)
+            wait_for("kept memory", lambda: has_memory(entry), 60)
             start(entry)
-            assert memory(entry), "the program started from the beginning"
+            # The copy is good for one start, so the list can have a new one already.
+            source = container_source(p.start_log, entry["image"])
+            assert source == "kept program", f"the program came from: {source}"
             p.end_all()
         if program == "firefox":
             with steps(f"start {program} with a small saved window", needs=[first]):

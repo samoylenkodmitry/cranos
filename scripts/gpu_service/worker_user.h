@@ -10,7 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* The child that asks the driver for its properties, the workers and the video encoders. */
+/* The compute worker, the child that asks the driver for its properties, the workers and the video encoders. */
+#define COMPUTE_USER 998u
 #define PROBE_USER 999u
 #define WORKER_USER(number) (1000u + (number) % 30000u)
 #define ENCODER_USER(number) (31000u + (number) % 20000u)

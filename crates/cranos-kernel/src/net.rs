@@ -3813,6 +3813,22 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/card_smoke" {
+            match crate::nvgpu_card::run_card_link_smoke() {
+                Ok(msg) => {
+                    let body = format!("{{\"ok\":true,\"smoke\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(msg) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "POST" && path_base == "/vm/card_test" {
             let number = |name| query_param(path, name).and_then(|s| s.parse::<u64>().ok());
             let seconds = number("seconds").unwrap_or(400).min(900);
@@ -4174,13 +4190,15 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/probe" {
             let body = crate::nvgpu::probe_report();
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
-        } else if method == "POST" && path_base == "/gpu/init" {
-            match crate::nvgpu::init_gsp() {
-                Ok(msg) => {
-                    #[cfg(feature = "wgpu-custom")]
-                    crate::wgpu_custom::reset_gr_fault();
-                    let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
-                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/pause" {
+            match crate::nvgpu_exec::pause_compute() {
+                Ok(()) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        "{\"ok\":true,\"paused\":true}\n",
+                    );
                 }
                 Err(msg) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
@@ -4190,6 +4208,51 @@ impl NetStack {
                         "application/json",
                         &body,
                     );
+                }
+            }
+        } else if method == "POST" && path_base == "/gpu/resume" {
+            crate::nvgpu_exec::resume_compute();
+            self.send_api_http_response(
+                conn_idx,
+                "200 OK",
+                "application/json",
+                "{\"ok\":true,\"paused\":false}\n",
+            );
+        } else if method == "POST" && path_base == "/gpu/init" {
+            if crate::gpu_bridge::is_card_service_ready() {
+                crate::nvgpu_card::clear_shared_card_unsupported();
+                if crate::nvgpu_exec::try_attach_shared_compute() {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        "{\"ok\":true,\"mode\":\"shared\",\"status\":\"shared compute ready\"}\n",
+                    );
+                } else {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        "{\"ok\":false,\"mode\":\"shared\",\"error\":\"shared compute attach failed\"}\n",
+                    );
+                }
+            } else {
+                match crate::nvgpu::init_gsp() {
+                    Ok(msg) => {
+                        #[cfg(feature = "wgpu-custom")]
+                        crate::wgpu_custom::reset_gr_fault();
+                        let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(msg) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                        self.send_api_http_response(
+                            conn_idx,
+                            "500 Internal Server Error",
+                            "application/json",
+                            &body,
+                        );
+                    }
                 }
             }
         } else if method == "POST" && path_base == "/gpu/bench" {

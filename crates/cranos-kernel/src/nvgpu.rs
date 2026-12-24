@@ -1944,6 +1944,11 @@ pub(crate) fn gpu_bar0() -> Option<u64> {
     unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref().map(|s| s.bar0) }
 }
 
+/// Returns the physical BAR0 base of the Turing PCIe GPU even when the GPU-service VM owns it.
+pub(crate) fn pci_gpu_bar0() -> Option<u64> {
+    find_tu106m_pci().ok().map(|p| p.bar0)
+}
+
 pub(crate) fn gpu_bar1_phys() -> Option<u64> {
     unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref().map(|s| s.pci.bar1) }
 }

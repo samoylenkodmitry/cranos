@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
@@ -98,10 +98,6 @@ static TRIED: SpinMutex<Vec<(String, u64, bool)>> = SpinMutex::new(Vec::new());
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// The programs that a person started. The index of the store gets them in a quiet moment.
 static USED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
-/// A model of the assistant in the list of uses. No program can have this name.
-const MODEL: &str = "@model";
-/// CranOS decides once after a power on whether the graphics service starts for a prepared program.
-static CARD_DECIDED: AtomicBool = AtomicBool::new(false);
 /// The programs that a person installed. The index gets them like [`USED`].
 static INSTALLED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 
@@ -166,48 +162,13 @@ pub fn click(entry: &Entry) -> Option<u64> {
     Some(job.surface)
 }
 
-/// A model of the assistant uses the graphics card.
-pub fn note_model() {
-    let mut used = USED.lock();
-    used.retain(|other| other != MODEL);
-    used.push(MODEL.into());
-}
-
 /// The person needs the graphics card. Returns true while a prepared program still ends for it. The
 /// graphics service keeps the card when it shows the desktop, so nothing ends then.
 pub fn gives_card() -> bool {
     crate::gpu_bridge::gives_card_back() && {
         NEXT_PASS_NS.store(0, Ordering::Relaxed);
-        poll(0, false);
+        poll(0);
         want(|job| job.entry.render == Some(Backend::Venus))
-    }
-}
-
-/// The start of the graphics service can blank the screen, and the service can keep the card until the next
-/// power on. So CranOS starts it before the first input or not at all. The last user of the card has it
-/// again. This can be a program that CranOS cannot keep, a program with a card of its own or a model.
-fn start_card(untouched: bool) {
-    if CARD_DECIDED.load(Ordering::Relaxed) || (untouched && !store::is_open()) {
-        return;
-    }
-    CARD_DECIDED.store(true, Ordering::Relaxed);
-    if !untouched || crate::vram_arbiter::mode() != crate::vram_arbiter::VramPoolMode::DesktopOnly {
-        return;
-    }
-    let notes = store::notes();
-    let catalog = catalog();
-    let mut users: Vec<_> = catalog
-        .iter()
-        .filter(|entry| matches!(entry.render, Some(Backend::Venus | Backend::DirectGpu)))
-        .map(|entry| (crate::session_end::memory_name(entry), Some(entry)))
-        .collect();
-    users.push((MODEL.into(), None));
-    let names: Vec<_> = users.iter().map(|(key, _)| (key.clone(), 0)).collect();
-    let Some((key, Some(entry))) = last_used(&names, &notes).map(|last| users.swap_remove(last)) else { return };
-    let waits = notes.iter().any(|note| note.key == key && note.refused != 0);
-    if waits && entry.render == Some(Backend::Venus) && can_prepare(entry) {
-        crate::kprintln!("[prepare] '{}' used the graphics card last", entry.label);
-        crate::gpu_bridge::prewarm_service_if_idle();
     }
 }
 
@@ -289,16 +250,14 @@ fn note_used(key: &str) {
     }
 }
 
-/// Runs in the main loop. `rests_ns`: the time since the last input of the person. `untouched`: no input
-/// since the power on.
-pub fn poll(rests_ns: u64, untouched: bool) {
+/// Runs in the main loop. `rests_ns`: the time since the last input of the person.
+pub fn poll(rests_ns: u64) {
     let now = now_nanos();
     if now < NEXT_PASS_NS.load(Ordering::Relaxed) {
         return;
     }
     NEXT_PASS_NS.store(now + PASS_NS, Ordering::Relaxed);
     let computer = look_at_computer(rests_ns.min(now.saturating_sub(REQUEST_NS.load(Ordering::Relaxed))));
-    start_card(untouched && REQUEST_NS.load(Ordering::Relaxed) == 0);
     if !computer.works {
         write_uses();
     }
@@ -414,7 +373,7 @@ fn can_prepare(entry: &Entry) -> bool {
 }
 
 /// A program with the graphics card needs the running graphics service and leaves one place free for the
-/// person. [`start_card`] decides about the start of the service.
+/// person. CranOS does not start this service before a click.
 fn gets_card(entry: &Entry) -> bool {
     entry.render != Some(Backend::Venus) || crate::gpu_bridge::free_client_places() >= START_PLACES
 }

@@ -278,17 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn the_last_user_of_the_card_gets_it_again() {
-        let users: Vec<_> = ["browser", "game", "@model"].map(|key| (String::from(key), 0)).into();
-        let mut notes = Vec::new();
-        assert_eq!(last_used(&users, &notes), None);
-        for (key, last) in [("browser", 0), ("@model", 2), ("game", 1), ("browser", 0)] {
-            crate::program_note::use_now(&mut notes, key);
-            assert_eq!(last_used(&users, &notes), Some(last));
-        }
-    }
-
-    #[test]
     fn the_last_used_program_comes_first() {
         let programs: Vec<_> = ["a", "b", "c", "d"].map(|key| (String::from(key), 7)).into();
         let note = |key: &str, used, refused| ProgramNote {

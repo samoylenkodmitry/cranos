@@ -86,9 +86,26 @@ struct Inode {
     size: u64,
     flags: u32,
     block_data: [u8; 60],
+    /// The generation, the two times of the last change and their finer parts.
+    age: [u32; 5],
 }
 
 impl Inode {
+    /// `raw` holds 256 bytes. A small inode ends earlier, and the rest is zero.
+    fn parse(raw: &[u8; 256]) -> Self {
+        let mode = le16(raw, 0x00);
+        let size_hi = if (mode & 0xF000) == 0x8000 { le32(raw, 0x6C) as u64 } else { 0 };
+        let mut block_data = [0u8; 60];
+        block_data.copy_from_slice(&raw[0x28..0x64]);
+        Self {
+            mode,
+            size: le32(raw, 0x04) as u64 | (size_hi << 32),
+            flags: le32(raw, 0x20),
+            block_data,
+            age: [0x64, 0x0C, 0x84, 0x10, 0x88].map(|at| le32(raw, at)),
+        }
+    }
+
     fn is_dir(&self) -> bool {
         (self.mode & 0xF000) == 0x4000
     }
@@ -179,23 +196,7 @@ impl Ext4Volume {
         let to_read = (self.sb.inode_size as usize).min(256);
         self.read_bytes(inode_off, &mut raw[..to_read])?;
 
-        let mode = le16(&raw, 0x00);
-        let size_lo = le32(&raw, 0x04) as u64;
-        let size_hi = if (mode & 0xF000) == 0x8000 {
-            le32(&raw, 0x6C) as u64
-        } else {
-            0
-        };
-        let flags = le32(&raw, 0x20);
-        let mut block_data = [0u8; 60];
-        block_data.copy_from_slice(&raw[0x28..0x64]);
-
-        Ok(Inode {
-            mode,
-            size: size_lo | (size_hi << 32),
-            flags,
-            block_data,
-        })
+        Ok(Inode::parse(&raw))
     }
 
     fn read_extent_node_range(
@@ -1160,6 +1161,7 @@ pub type Places = (usize, Vec<(Option<u64>, usize)>);
 /// so O(log N) random seeks avoid repeating path/inode/extent-node disk reads.
 pub struct OpenFile {
     vol_idx: usize,
+    number: u32,
     inode: Inode,
     ext_cache: Vec<(u64, Vec<u8>)>,
     last_ext: Option<(u64, u64, u64, bool)>, // (log_start_byte, log_end_byte, phys_byte_start, unwritten)
@@ -1175,6 +1177,7 @@ impl OpenFile {
         }
         Ok(Self {
             vol_idx: vol.vol_idx,
+            number: ino,
             inode,
             ext_cache: Vec::with_capacity(32),
             last_ext: None,
@@ -1183,6 +1186,20 @@ impl OpenFile {
 
     pub fn size(&self) -> u64 {
         self.inode.size
+    }
+
+    /// Names this content of the file: the volume, the number of the file, its size and the times of
+    /// its last change, as they were at `open`. Each system that writes to the file changes a time.
+    pub fn stamp(&self) -> Result<String, &'static str> {
+        let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+        let vol = vols.get(self.vol_idx).ok_or("invalid ext4 volume")?;
+        let mut uuid = [0u8; 16];
+        vol.read_bytes(1024 + 0x68, &mut uuid)?;
+        let [generation, changed, changed_fine, written, written_fine] = self.inode.age;
+        Ok(format!(
+            "{:032x}:{}:{generation}:{}:{changed}.{changed_fine}:{written}.{written_fine}",
+            u128::from_be_bytes(uuid), self.number, self.inode.size,
+        ))
     }
 
     fn load_ext_block<'a>(
@@ -1524,22 +1541,7 @@ fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     if file.read_at(inode_off, &mut raw[..to_read]).ok()? != to_read {
         return None;
     }
-    let mode = le16(&raw, 0x00);
-    let size_lo = le32(&raw, 0x04) as u64;
-    let size_hi = if (mode & 0xF000) == 0x8000 {
-        le32(&raw, 0x6C) as u64
-    } else {
-        0
-    };
-    let flags = le32(&raw, 0x20);
-    let mut block_data = [0u8; 60];
-    block_data.copy_from_slice(&raw[0x28..0x64]);
-    Some(Inode {
-        mode,
-        size: size_lo | (size_hi << 32),
-        flags,
-        block_data,
-    })
+    Some(Inode::parse(&raw))
 }
 
 /// Reads the first 256 KiB of a directory or a file in a container image.

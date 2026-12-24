@@ -936,8 +936,19 @@ static void check_title_bars(void) {
     wl_resource_destroy(bar);
     wl_resource_destroy(manager);
     drain_wire();
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    puts("PASS the desktop draws the title bar of each program");
+}
 
-    // A window can close and open again on the same surface. It then gets a first size again.
+/* GTK 4 can close a window and open it again on the same surface. It then waits for a first size again. */
+static void check_window_comes_back(void) {
+    int prev_v2 = srv.wm_v2;
+    srv.wm_v2 = 1;
+    drain_wire();
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
     surface_commit(client, s->resource);
     (void)configured(s->xdg_toplevel);
     s->target_w = 500;
@@ -952,7 +963,7 @@ static void check_title_bars(void) {
     wl_resource_destroy(s->resource);
     drain_wire();
     srv.wm_v2 = prev_v2;
-    puts("PASS the desktop draws the title bar of each program, also of a window that comes back");
+    puts("PASS a window that comes back gets a first size");
 }
 
 static void check_v2_title_bar_buttons(void) {
@@ -1426,6 +1437,7 @@ int main(void) {
     check_v2_modal_sibling_and_cancelled_close();
     check_title_bars();
     check_v2_title_bar_buttons();
+    check_window_comes_back();
     check_v2_fullscreen();
     check_v2_size_answers();
     check_restored_windows(second);

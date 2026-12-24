@@ -699,7 +699,7 @@ impl HyperVState {
             HV_X64_MSR_TIME_REF_COUNT => Some(self.elapsed_ns(now_ns) / 100),
             HV_X64_MSR_REFERENCE_TSC => Some(self.reference_tsc_msr),
             HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_hz),
-            HV_X64_MSR_APIC_FREQUENCY => Some(crate::vlapic::VLAPIC_BUS_HZ),
+            HV_X64_MSR_APIC_FREQUENCY => Some(crate::vlapic::PC_LAPIC_BUS_HZ),
             HV_X64_MSR_VP_ASSIST_PAGE => Some(self.vp_assist_page_msr),
             _ => None,
         }

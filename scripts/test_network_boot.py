@@ -11,6 +11,7 @@ import urllib.error
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
 from test_boot_timing import record
+from test_cranos_ctl import run_tests as run_cranos_ctl_tests
 from test_disk_faults_boot import Monitor
 from test_task_boot import probe
 
@@ -63,6 +64,7 @@ def run(efi, mode):
 
         def check(port):
             if mode == "multi":
+                run_cranos_ctl_tests()
                 wait("DHCP lease IP=10.0.3.15", timeout=20)
                 wait("DHCP lease IP=10.0.2.15", timeout=20)
                 client_a = CranosClient("127.0.0.1", port_a)
@@ -78,11 +80,43 @@ def run(efi, mode):
                 # Drop link on first NIC; second NIC must keep its IP and serve HTTP + ICMP.
                 monitor.call("set_link", name="first", up=False)
                 wait(f"Interface {eth_a_name} link DOWN", timeout=10)
-                # Cross the send window and compact the queue during one reply.
-                data, _ = client_b.get("/bench.bin?mb=1", timeout=15)
+                # Cross the send window and compact the queue during one reply, then verify
+                # HTTP/1.1 persistent keep-alive reuses the same TCP connection across requests
+                # (including multi-megabyte transfers) and still honors explicit Connection: close.
+                conns_before = client_b.connect_count
+                data, bench_hdrs = client_b.get("/bench.bin?mb=2", timeout=20)
                 block = bytes((i * 31 ^ 0xA5) & 255 for i in range(256))
-                assert data == block * 4096, f"wrong download on {eth_b_name} ({len(data)} bytes)"
-                print("PASS 1 MiB download matches every byte on the remaining interface", flush=True)
+                assert data == block * 8192, f"wrong download on {eth_b_name} ({len(data)} bytes)"
+                assert bench_hdrs.get("Connection", "").lower() == "keep-alive", bench_hdrs
+                for _ in range(4):
+                    _, h_hdrs = client_b.get("/health", timeout=15)
+                    assert h_hdrs.get("Connection", "").lower() == "keep-alive", h_hdrs
+                assert client_b.connect_count == conns_before, (
+                    f"expected persistent keep-alive reuse, connects grew {conns_before} -> {client_b.connect_count}"
+                )
+                _, close_hdrs = client_b.get("/health", timeout=15, headers={"Connection": "close"})
+                assert close_hdrs.get("Connection", "").lower() == "close", close_hdrs
+                print("PASS 2 MiB download + HTTP/1.1 keep-alive reuse + Connection: close on remaining interface", flush=True)
+                # Verify a client that opens all 24 server slots and sends nothing cannot hold
+                # every place or starve a real HTTP client.
+                silent_socks = []
+                try:
+                    for _ in range(26):
+                        silent_socks.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+                    time.sleep(0.25)
+                    probe_client = CranosClient("127.0.0.1", port)
+                    try:
+                        h_probe = json.loads(probe_client.get("/health", timeout=10)[0].decode())
+                        assert h_probe["status"] == "ok", h_probe
+                    finally:
+                        probe_client.close()
+                finally:
+                    for sock_item in silent_socks:
+                        try:
+                            sock_item.close()
+                        except OSError:
+                            pass
+                print("PASS silent 26-socket client cannot starve HTTP server", flush=True)
                 hb2 = json.loads(client_b.get("/health")[0].decode())
                 by_name = {i["name"]: i for i in hb2["interfaces"]}
                 assert not by_name[eth_a_name]["link_up"] and by_name[eth_a_name]["ip"] == "0.0.0.0", by_name

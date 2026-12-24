@@ -876,6 +876,9 @@ pub fn triage_report() -> String {
         findings.push(String::from("[OK] CPU MCA crash banks clean"));
     }
 
+    let (good, clock) = crate::cpu::clock_text();
+    findings.push(format!("[{}] Processor clock: {clock}", if good { "OK" } else { "WARN" }));
+
     let (pcie_txt, pcie_issues) = pcie_audit_report();
     if pcie_issues > 0 {
         findings.push(format!("[WARN] PCIe audit flagged {} link-width or AER error(s)", pcie_issues));

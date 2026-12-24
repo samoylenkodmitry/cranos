@@ -201,7 +201,7 @@ The next power-on loads the same slot. CranOS checks the [boot files and layout]
 
 Each new VM maps the saved pages read-only. A write gives the VM a private page. Each clone reseeds Linux before it probes its own devices. The launch supplies a read-only app image and a private workspace. The container profile controls access to a home and files. The same process handles Wine and a new shared group. A compatible live group can accept another app without a VM fork. A compatible saved program can resume directly.
 
-The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app after the first machine stops. It checks the same NVMe generation across launches. It also checks the window of the second program after the first one closes. The test records the time to visible app pixels separately from the fork time.
+The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app after the first machine stops. It checks the same NVMe generation across launches. It also checks the window of the second program after the first one closes. The test records the time to visible app pixels separately from the fork time. The option `--service` starts a graphics service on two cores before the first program. The stored system keeps its processors, because its size comes from the cores of the computer. The cores that are free at a start do not change it. The [image of this service](../scripts/gpu_service/build_software.py) draws with the processor and works in the emulator.
 
 ## Implementation gaps
 

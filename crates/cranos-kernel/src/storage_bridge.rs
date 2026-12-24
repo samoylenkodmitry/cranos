@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
@@ -32,6 +33,7 @@ use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
 use crate::file_claim::Opening;
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
+use crate::vm_snapshot_store::save;
 
 mod rpc;
 use rpc::RpcMailbox;
@@ -589,6 +591,17 @@ pub fn submit_message(
     op: u16,
     request: VfsMessage,
 ) -> Result<RpcTicket, i16> {
+    let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+    submit_until(vol_name, require_rw, op, request, deadline_ns)
+}
+
+fn submit_until(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    request: VfsMessage,
+    deadline_ns: u64,
+) -> Result<RpcTicket, i16> {
     let generation = if op == OP_SYNC_UNMOUNT {
         if !SERVICE_READY.load(Ordering::Acquire) {
             return Err(STATUS_EIO);
@@ -603,12 +616,10 @@ pub fn submit_message(
         }
         generation
     };
-    let now = crate::cpu::now_nanos();
-    let deadline_ns = now.saturating_add(VFS2_RPC_TIMEOUT_NS);
     let (ticket, need_wake) = {
         let mut broker = RPC_BROKER.lock();
         let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
-        let wake = broker.advance(now, &RPC);
+        let wake = broker.advance(crate::cpu::now_nanos(), &RPC);
         (ticket, wake)
     };
     if need_wake {
@@ -723,6 +734,13 @@ pub fn sync_and_unmount_all() -> Result<(), String> {
     if generation == 0 {
         return Ok(());
     }
+    may_eject()?;
+    let _ = LEASES.lock().begin_unmount(generation);
+    let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
+    end_eject(generation, reply)
+}
+
+fn may_eject() -> Result<(), String> {
     if SERVICE_STOPPING.load(Ordering::Acquire) {
         return Err(String::from("The storage service is stopping already."));
     }
@@ -732,8 +750,10 @@ pub fn sync_and_unmount_all() -> Result<(), String> {
     if EJECT_RECEIVED.load(Ordering::Acquire) {
         return Err(String::from(EJECT_STILL_SAVES));
     }
-    let _ = LEASES.lock().begin_unmount(generation);
-    let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
+    Ok(())
+}
+
+fn end_eject(generation: u64, reply: Result<VfsMessage, i16>) -> Result<(), String> {
     let runs = SERVICE_READY.load(Ordering::Acquire);
     let received = EJECT_RECEIVED.load(Ordering::Acquire);
     let result = match eject_result(reply, runs, received) {
@@ -755,16 +775,84 @@ pub fn sync_and_unmount_all() -> Result<(), String> {
     result
 }
 
+/// The last eject for a restart. The desktop runs on while a slow disk saves.
+struct LastEject {
+    generation: u64,
+    ticket: Option<RpcTicket>,
+    /// Why some changes are not saved.
+    fault: Option<String>,
+}
+
+static LAST_EJECT: SpinMutex<Option<LastEject>> = SpinMutex::new(None);
+
+/// Starts the last eject. [`poll_last_eject`] tells how it goes.
+pub fn begin_last_eject() {
+    *LAST_EJECT.lock() =
+        Some(LastEject { generation: ACTIVE_GEN.load(Ordering::Acquire), ticket: None, fault: None });
+}
+
+/// Returns the state of the disks for [`cranos_runtime::session_end`].
+pub fn poll_last_eject() -> Disks {
+    let generation = ACTIVE_GEN.load(Ordering::Acquire);
+    let saves_home = crate::guest_volume::is_closing();
+    let mut guard = LAST_EJECT.lock();
+    let Some(eject) = guard.as_mut() else {
+        return if generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
+    };
+    // The memory of a closed program can go into a file of a volume, so the eject comes after it.
+    if (eject.ticket.is_none() || generation == 0) && save::holds_eject(generation != 0) {
+        return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
+    }
+    if generation == 0 {
+        if saves_home {
+            return Disks::Saving;
+        }
+        return eject.fault.clone().map_or(Disks::Clean, Disks::Failed);
+    }
+    if eject.generation != generation {
+        // The service that had the eject has ended. This one started later.
+        *eject = LastEject { generation, ticket: None, fault: None };
+    }
+    match eject.ticket {
+        // A service that still starts, or that has an eject from the person, is asked in a later pass.
+        None if may_eject().is_ok() => {
+            let _ = LEASES.lock().begin_unmount(generation);
+            let request =
+                VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+            eject.ticket = submit_until("", false, OP_SYNC_UNMOUNT, request, u64::MAX).ok();
+        }
+        None => pump_rpc_broker(),
+        Some(ticket) => {
+            if let Some(reply) = poll_vfs2_rpc(ticket) {
+                eject.fault = end_eject(generation, reply).err();
+                if !SERVICE_STOPPING.load(Ordering::Acquire) {
+                    eject.ticket = None;
+                }
+            }
+        }
+    }
+    Disks::Saving
+}
+
+/// Forgets the last eject, because the restart is cancelled.
+pub fn forget_last_eject() {
+    if let Some(LastEject { ticket: Some(ticket), .. }) = LAST_EJECT.lock().take() {
+        leave_rpc(ticket);
+    }
+}
+
 /// Ejects all volumes before a restart. A slow disk gets more time than one request, but the
 /// computer restarts in every case.
 pub fn unmount_before_restart() {
-    let deadline = crate::cpu::now_nanos().saturating_add(2 * VFS2_RPC_TIMEOUT_NS);
-    let mut last_power_ns = crate::cpu::now_nanos();
-    while sync_and_unmount_all().is_err()
-        && SERVICE_READY.load(Ordering::Acquire)
-        && !SERVICE_STOPPING.load(Ordering::Acquire)
-        && crate::cpu::now_nanos() < deadline
-    {
+    const START_NS: u64 = 5_000_000_000;
+    let start = crate::cpu::now_nanos();
+    let mut last_power_ns = start;
+    while sync_and_unmount_all().is_err() && !SERVICE_STOPPING.load(Ordering::Acquire) {
+        // A service that still starts can have mounted its volumes already.
+        let limit = if SERVICE_READY.load(Ordering::Acquire) { 2 * VFS2_RPC_TIMEOUT_NS } else { START_NS };
+        if crate::cpu::now_nanos() >= start.saturating_add(limit) {
+            break;
+        }
         pump_rpc_broker();
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();

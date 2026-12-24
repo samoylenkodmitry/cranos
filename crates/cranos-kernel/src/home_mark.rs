@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::home_mark::{
     Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
 };
@@ -62,6 +63,9 @@ impl Drop for Lease {
 /// Tells the program to save its memory. A program with a home folder gets the order after the
 /// service watches the folder. Returns false for a program that cannot save.
 pub fn save(surface: u64, exit_after: bool) -> bool {
+    if exit_after && save_order(surface).is_some_and(|order| !order.copies()) {
+        return write_files(surface);
+    }
     let save = Save { surface, exit_after };
     let number = getrandom::u64().unwrap_or(0);
     let step = HOMES.lock().watch(save, number);
@@ -84,8 +88,20 @@ pub fn wait_ns() -> u64 {
 }
 
 fn order(save: Save) -> bool {
-    crate::svm_smp::request_app_snapshot_by_surface(save.surface, save.exit_after)
-        || crate::svm::request_single_vcpu_snapshot_by_surface(save.surface, save.exit_after)
+    give(save.surface, if save.exit_after { Order::SaveAndEnd } else { Order::Checkpoint })
+}
+
+/// Tells the program to write its files and to end. CranOS keeps no copy of its memory.
+pub fn write_files(surface: u64) -> bool {
+    give(surface, Order::WriteAndEnd)
+}
+
+fn give(surface: u64, order: Order) -> bool {
+    crate::svm_smp::give_order(surface, order) || crate::svm::give_order(surface, order)
+}
+
+pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
+    crate::svm_smp::save_order(surface).or_else(|| crate::svm::save_order(surface))
 }
 
 /// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save.

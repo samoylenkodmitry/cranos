@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod acpi_sleep;
 pub mod ap_service;
 pub mod app_model;
 pub mod application;
@@ -10,6 +11,8 @@ pub mod boot_profile;
 pub mod builder;
 pub mod capture_storage;
 pub mod clipboard;
+pub mod clock_rate;
+pub mod close_wait;
 pub mod compositor;
 pub mod desktop_look;
 pub mod dock;
@@ -88,6 +91,7 @@ pub mod saved_apps;
 pub mod scheduler;
 pub mod serial_fifo;
 pub mod service;
+pub mod session_end;
 pub mod sleeping_linux;
 pub mod sntp;
 pub mod source_store;

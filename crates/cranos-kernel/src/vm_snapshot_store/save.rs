@@ -62,8 +62,6 @@ struct Job {
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
 
-/// A drive without an answer does not hold a restart longer.
-const RESTART_WAIT_NS: u64 = 60_000_000_000;
 
 /// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
@@ -135,15 +133,10 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
-/// Completes all jobs before a restart. The computer restarts also when the drive does not answer.
-pub fn finish() {
-    let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
-    // The storage service stands still now, so a store that waits for it does not open.
-    while step() && now_nanos() < limit && !STORE_COMES.load(Ordering::Acquire) {
-        // The main loop stands still too, and it is the one that takes the answers of the drive.
-        let _ = nvme::background::poll();
-        core::hint::spin_loop();
-    }
+/// Returns true while a copy can still reach the disk. The last eject before a restart waits for it.
+/// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
+pub fn holds_eject(service_runs: bool) -> bool {
+    !JOBS.lock().is_empty() && (service_runs || !STORE_COMES.load(Ordering::Acquire))
 }
 
 /// Ends all jobs. These programs start fresh after a restart.

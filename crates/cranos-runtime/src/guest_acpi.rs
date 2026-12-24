@@ -342,6 +342,8 @@ fn build_fadt() -> Vec<u8> {
     fadt[88] = 4; // PM1_EVT_LEN
     fadt[89] = 2; // PM1_CNT_LEN
     fadt[91] = 4; // PM_TMR_LEN
+    // CENTURY (offset 108): CMOS register 0x32 holds the BCD/binary century.
+    fadt[108] = 0x32;
     // IAPC_BOOT_ARCH (offset 109..111): LEGACY_DEVICES (bit 0) | 8042 (bit 1)
     fadt[109..111].copy_from_slice(&0x0003u16.to_le_bytes());
     // Flags (offset 112): WBINVD (bit 0) | PWR_BUTTON (bit 4) | SLP_BUTTON (bit 5) | RESET_REG_SUP (bit 10)
@@ -617,7 +619,8 @@ mod tests {
         assert_ne!(u64::from_le_bytes(bundle.rsdp[24..32].try_into().unwrap()), 0);
         assert_eq!(&bundle.tables[0..4], b"FACS");
         assert!(bundle.tables.windows(4).any(|w| w == b"DSDT"));
-        assert!(bundle.tables.windows(4).any(|w| w == b"FACP"));
+        let fadt_pos = bundle.tables.windows(4).position(|w| w == b"FACP").unwrap();
+        assert_eq!(bundle.tables[fadt_pos + 108], 0x32);
         assert!(bundle.tables.windows(4).any(|w| w == b"APIC"));
         assert!(bundle.tables.windows(4).any(|w| w == b"MCFG"));
         assert!(bundle.tables.windows(4).any(|w| w == b"HPET"));

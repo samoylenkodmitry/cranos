@@ -31,6 +31,7 @@ from build import build_compositor  # noqa: E402
 START = """#!/bin/bash
 set -euo pipefail
 /mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket twins-0 &
+echo $! >/tmp/cranos-wl.pid
 for ((i = 0; i < 200; i++)); do
     [[ ! -S $XDG_RUNTIME_DIR/twins-0 ]] || break
     sleep .05
@@ -249,6 +250,8 @@ def own_title_bar(d):
         wait(f"{host} shows {numbers}", lambda ws: state(host)[:len(numbers)] == numbers)
 
     def button(host, from_right):
+        # A message covers the buttons of a large window for some seconds.
+        wait("no message", lambda ws: not d.controls(window="__toast"))
         view = d.control(window_id=host, tag="guest:view", reachable=True)
         d.click((round(view["x"] + view["w"]) - 32 * from_right + 16, round(view["y"]) + 16))
 
@@ -573,24 +576,19 @@ def shared_guest(d):
     assert common_window()["open"], common_window()
     print("PASS the common window shows the next program without own windows", flush=True)
 
-    # A person closes both guests of the common window. Backup ignores the request to end, so its
-    # guest needs four seconds. It stays away, also when the other guest has ended.
+    # A person quits both guests of the common window. Backup ignores the request to end, so its
+    # guest needs some seconds. Its window stays as long, because a program can show a question.
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
     for left, name in ((["Alarm"], "Backup"), ([], "Alarm")):
         dock.menu(names()[name])
         dock.choose("item:quit")
-        wait_until(lambda: list(names()) == left, names)
-    seen, end = [], time.monotonic() + 20
-    while sessions := surfaces(d.get("/vm/window")):
-        seen += [sessions] if sessions not in seen else []
-        guest = common_window()
-        assert not guest["open"] and not names(), (sessions, guest, names())
-        assert time.monotonic() < end, sessions
-    assert seen[-1] == {group}, f"the guest of Backup {group} did not end last: {seen}"
+        wait_until(lambda: list(names()) == left, names, timeout=30)
+    wait_until(lambda: not surfaces(d.get("/vm/window")) and not common_window()["open"],
+               lambda: (d.get("/vm/window"), common_window()))
     wait_released(d)
     d.post("/config", {"dock": USUAL})
-    print("PASS two closed guests stay away until their end", flush=True)
+    print("PASS two guests of the common window quit", flush=True)
 
 
 def exercise(client, log_path, capture):
@@ -850,11 +848,14 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
-def run(doc, programs, exercise, scripts={}, **machine):
+def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
+        x11=False, own_tools=True, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
-    `programs` is only in the image."""
+    `programs` is only in the image. A mode with "-old" at the end uses another display server.
+    `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
+    the programs of a shared guest use X11. Without `own_tools` a guest takes the tools of the EFI."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -865,26 +866,38 @@ def run(doc, programs, exercise, scripts={}, **machine):
         server, client = build_compositor(tmp), build_client(tmp)
         # An older bundle ends the session when the last client exits. The current
         # session script keeps it alive through the control FIFO created by x11.
-        bridge = tmp / "x11"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed",
-                        HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
-                       check=True)
+        bridge, source = tmp / "x11", tmp / "x11.c"
+        source.write_text(bridge_source((HERE / "linux_app/x11.c").read_text()))
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", f"-I{HERE / 'linux_app'}",
+                        source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         starts = {}
-        texts = {name.split("+")[0]: START.replace("{arguments}", name) for name, _ in programs}
+        texts = {}
+        for name in (name.split("+")[0] for name, _ in programs):
+            mode, _, old = name.partition("-")
+            text = START.replace("{arguments}", mode)
+            texts[name] = text.replace("/wl_headless", "/wl_old") if old else text
         for name, text in {**texts, **scripts}.items():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(text)
-        for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
+        wrappers = () if x11 else (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER))
+        for name, text in wrappers:
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)
+        servers = {"/wl_headless.bin": server}
+        if text := old_server((HERE / "linux_app/wl_headless.c").read_text()):
+            (tmp / "old").mkdir()
+            (tmp / "old/wl_headless.c").write_text(text)
+            servers["/wl_old"] = build_compositor(tmp / "old", source=tmp / "old/wl_headless.c")
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         group = tmp / "cranos_zygote.bin"
         subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
-            "/wl_headless.bin": server, "/cranos_zygote.bin": group, "/twins": client, **starts,
+            **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+            # With this file the guest keeps the programs of its image and takes none from the EFI.
+            **({"/etc/cran-own-tools": source} if own_tools else {}),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))

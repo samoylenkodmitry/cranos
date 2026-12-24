@@ -51,7 +51,7 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
     return cand
 
 
-def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
+def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source=HERE / "wl_headless.c"):
     wl_dir = build / "wl"
     wl_dir.mkdir(exist_ok=True)
     for name, xml in (
@@ -66,8 +66,8 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
                         wl_dir / f"{name}-protocol.c"], check=True)
     wl_bin = build / "wl_headless"
     subprocess.run([
-        "cc", *flags, f"-I{wl_dir}",
-        HERE / "wl_headless.c",
+        "cc", *flags, f"-I{wl_dir}", f"-I{HERE}",
+        source,
         wl_dir / "xdg-shell-protocol.c",
         wl_dir / "linux-dmabuf-v1-protocol.c",
         wl_dir / "viewporter-protocol.c",
@@ -195,6 +195,8 @@ class Image:
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "x11.c",
                             "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
+        if b"cran-x11-randr-v1" in Path(bridge).read_bytes():
+            self.write("etc/cran-x11-randr-v1", "1\n")
         snap_wait = self._prebuilt("cranos_snap_wait")
         if snap_wait is None:
             snap_wait = build / "cranos_snap_wait"
@@ -225,6 +227,10 @@ class Image:
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
             self.binary("/usr/bin/" + program)
+        for randr_lib in ("/usr/lib/libXrandr.so.2", "/usr/lib/x86_64-linux-gnu/libXrandr.so.2"):
+            if Path(randr_lib).exists():
+                self.binary(randr_lib, "usr/lib/libXrandr.so.2")
+                break
         self._install_xkbcomp(build)
         self.put("/usr/bin/bash", "usr/bin/sh")
         for script in ("launch.sh", "session.sh", "open_again.sh"):

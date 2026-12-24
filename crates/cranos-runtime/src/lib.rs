@@ -1,11 +1,15 @@
 #![no_std]
 extern crate alloc;
+pub mod acpi_events;
+pub mod acpi_fields;
 pub mod acpi_sleep;
 pub mod ap_service;
 pub mod app_model;
 pub mod application;
 pub mod audio;
 pub mod bar1_console;
+pub mod battery;
+pub mod brightness;
 pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
@@ -37,6 +41,7 @@ pub mod venus_bridge;
 pub mod vfs_bridge;
 pub mod video_meter;
 pub mod virtio_balloon;
+pub mod virtio_blk;
 pub mod virtual_e1000;
 pub mod virtual_nvme;
 pub mod virtual_pci;

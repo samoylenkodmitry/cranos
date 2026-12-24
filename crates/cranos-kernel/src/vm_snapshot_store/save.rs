@@ -301,7 +301,7 @@ impl Output {
         let ranges = self
             .store(|store| store.translate_slices(at, data.len()))?
             .ok_or("snapshot store write out of extent bounds")?;
-        self.command(nvme::Job::write(self.disk, ranges, data)).await
+        self.command(nvme::Job::write(self.disk, ranges, data.to_vec())).await
     }
 
     async fn flush(&mut self) -> Result<(), String> {

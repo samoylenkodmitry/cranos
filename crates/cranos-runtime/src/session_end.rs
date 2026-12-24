@@ -1,4 +1,4 @@
-//! The end of a session: restart or power off.
+//! The end of a session: restart or power off. One program ends by the same rules.
 //!
 //! Every program gets a request to end and has time to save. Then the disks save and the computer
 //! restarts or turns off. The kernel calls [`SessionEnd::update`] on each pass with the programs that
@@ -30,6 +30,15 @@ pub const UNATTENDED_NS: u64 = 75 * SECOND;
 pub const WATCHDOG_NS: u64 = 105 * SECOND;
 /// From here on the person can restart without a disk that still saves.
 pub const SLOW_DISK_NS: u64 = 30 * SECOND;
+/// A program that stays open for this time after its request comes to the front. It can show a question.
+pub const SHOW_NS: u64 = 3 * SECOND;
+/// From here on the panel says that a program without a new picture does not answer.
+pub const REACT_NS: u64 = 10 * SECOND;
+/// The panel of one program appears after this time. Most programs close earlier.
+pub const QUIET_NS: u64 = 8 * SECOND;
+/// CranOS forgets the wish to quit a program that stays open for this time. Its question had the
+/// answer "Cancel", or nobody is there.
+pub const QUIT_NS: u64 = 60 * SECOND;
 /// A program without a window for this time has closed. A shorter gap can be a change of windows.
 pub const CLOSED_NS: u64 = SECOND;
 
@@ -38,6 +47,8 @@ pub enum Goal {
     /// The firmware starts `entry` next. A cancelled restart forgets it.
     Restart { entry: Option<u16> },
     PowerOff,
+    /// One program ends and the computer goes on. The caller passes only this program.
+    Quit,
 }
 
 impl Goal {
@@ -45,6 +56,7 @@ impl Goal {
         match self {
             Self::Restart { .. } => "Restart",
             Self::PowerOff => "Shut Down",
+            Self::Quit => "Quit",
         }
     }
 }
@@ -69,6 +81,9 @@ pub enum Way {
     /// It takes no request, but its guest can write its files. `kept`: CranOS also copies its memory
     /// to the disk, so the program comes back at the next start. Otherwise the person decides.
     Snapshot { kept: bool },
+    /// It takes no request and CranOS cannot keep its memory. Its guest passes on the signal to end. The
+    /// person decides about it.
+    Signal,
     /// It takes no request and has no snapshot. It ends by itself or by force.
     Nothing,
 }
@@ -84,6 +99,9 @@ pub struct Program {
     pub alive_ns: u64,
     /// A window is open. The guest can run on after the last one.
     pub open: bool,
+    /// A number that changes with each new picture of its windows. `None`: the desktop has no window
+    /// that it can show.
+    pub picture: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +123,8 @@ pub enum Step {
     Ask(u64),
     /// Take back the request.
     GoOn(u64),
+    /// Bring its window to the front. The person answers its question there.
+    Show(u64),
     /// Let the guest write its files, copy its memory, then end the guest.
     Save(u64),
     /// Let the guest write its files, then end the guest. The program itself saves nothing more.
@@ -126,6 +146,8 @@ enum Stage {
     Asked,
     /// A silent guest has the order to write its files.
     Waking { since: u64 },
+    /// The guest gets a copy of its memory and ends.
+    Keeping { since: u64 },
     Saving { since: u64 },
     Ending { since: u64 },
     Stopped,
@@ -140,11 +162,15 @@ struct Member {
     /// The time without a sign of life, and without a window. See [`PASS_NS`].
     silent_ns: u64,
     closed_ns: u64,
+    /// The time in which only the person can decide, and the picture at its begin.
+    waits_ns: u64,
+    seen: Option<u64>,
 }
 
 impl Member {
     fn new(program: Program) -> Self {
-        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0 }
+        let seen = program.picture;
+        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0, waits_ns: 0, seen }
     }
 
     fn take(&mut self, now: u64, passed: u64, program: Program) {
@@ -153,7 +179,21 @@ impl Member {
         }
         self.silent_ns = (self.silent_ns + passed).min(now.saturating_sub(program.alive_ns));
         self.closed_ns = if program.open { 0 } else { self.closed_ns + passed };
+        self.waits_ns += passed;
         self.program = program;
+    }
+
+    /// The desktop can show this program to the person, who decides about it.
+    fn can_show(&self) -> bool {
+        self.is_undecided() && self.program.open && self.program.picture.is_some()
+    }
+
+    /// A program with a question draws it, also when it is slow.
+    fn does_not_react(&self) -> bool {
+        self.stage == Stage::Asked
+            && self.waits_ns >= REACT_NS
+            && self.program.picture.is_some()
+            && self.program.picture == self.seen
     }
 
     fn advance(&mut self, now: u64) -> Option<Step> {
@@ -166,8 +206,15 @@ impl Member {
             // The display of such a guest can end before its files are on the disk, so its silence says
             // nothing.
             (Stage::Ending { .. }, _) if consent => (Stage::Saving { since: now }, Step::Write(id)),
-            (Stage::Saving { .. }, _) if consent => (Stage::Stopped, Step::Stop(id)),
-            (Stage::Ending { .. } | Stage::Saving { .. }, _) => return None,
+            (Stage::Keeping { .. } | Stage::Saving { .. }, _) if consent => {
+                (Stage::Stopped, Step::Stop(id))
+            }
+            // CranOS cannot keep the memory after all. The program runs on.
+            (Stage::Keeping { .. }, Way::Snapshot { kept: false }) => {
+                self.stage = Stage::New;
+                return None;
+            }
+            (Stage::Ending { .. } | Stage::Keeping { .. } | Stage::Saving { .. }, _) => return None,
             // The guest answers again and writes its files. From here on only a click ends it.
             (Stage::Waking { since }, _) if !consent && self.program.alive_ns > since => {
                 self.stage = Stage::Saving { since };
@@ -184,10 +231,14 @@ impl Member {
                 (Stage::Waking { since: now }, Step::Write(id))
             }
             (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
-            (Stage::New, Way::Request) => (Stage::Asked, Step::Ask(id)),
-            (_, Way::Snapshot { kept }) if kept || consent => {
-                (Stage::Saving { since: now }, if kept { Step::Save(id) } else { Step::Write(id) })
+            (_, Way::Signal) if consent => (Stage::Ending { since: now }, Step::End(id)),
+            (Stage::New, Way::Request) => {
+                self.waits_ns = 0;
+                self.seen = self.program.picture;
+                (Stage::Asked, Step::Ask(id))
             }
+            (_, Way::Snapshot { kept: true }) => (Stage::Keeping { since: now }, Step::Save(id)),
+            (_, Way::Snapshot { .. }) if consent => (Stage::Saving { since: now }, Step::Write(id)),
             _ => return None,
         };
         self.stage = stage;
@@ -199,10 +250,40 @@ impl Member {
     fn takes_consent(&self, now: u64) -> bool {
         match self.stage {
             Stage::New | Stage::Asked => !self.consent,
-            Stage::Waking { since } | Stage::Ending { since } | Stage::Saving { since } => {
+            Stage::Waking { since }
+            | Stage::Ending { since }
+            | Stage::Keeping { since }
+            | Stage::Saving { since } => {
                 !self.consent && now.saturating_sub(since) >= SLOW_SAVE_NS
             }
             Stage::Stopped => false,
+        }
+    }
+
+    /// The person can still keep this program.
+    fn is_undecided(&self) -> bool {
+        !self.consent && matches!(self.stage, Stage::New | Stage::Asked)
+    }
+
+    /// The line about the only program. The title has its name.
+    fn quit_status(&self, now: u64) -> &'static str {
+        match (self.stage, self.program.way) {
+            (Stage::Stopped, _) => "It ends now.",
+            (Stage::Waking { .. }, _) => "It does not answer. It gets time to write its files.",
+            (Stage::Ending { since } | Stage::Keeping { since } | Stage::Saving { since }, _)
+                if now.saturating_sub(since) >= SLOW_SAVE_NS =>
+            {
+                "It still saves its files. Without this its last changes are lost."
+            }
+            (Stage::Ending { .. }, _) => "It saves its work and ends.",
+            (Stage::Keeping { .. } | Stage::Saving { .. }, _) => "It saves its files and ends.",
+            _ if self.silent_ns >= SILENT_NS || self.does_not_react() => "It does not answer.",
+            (_, Way::Request) => {
+                "It has not closed yet. It can wait for your answer in its window."
+            }
+            (_, Way::Snapshot { .. } | Way::Signal | Way::Nothing) => {
+                "CranOS cannot ask it to save its work. Force Quit loses the unsaved work."
+            }
         }
     }
 
@@ -210,19 +291,20 @@ impl Member {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "ends now",
             (Stage::Waking { .. }, _) => "does not answer. It gets time to write its files",
-            (Stage::Ending { since } | Stage::Saving { since }, _)
+            (Stage::Ending { since } | Stage::Keeping { since } | Stage::Saving { since }, _)
                 if now.saturating_sub(since) >= SLOW_SAVE_NS =>
             {
                 "still saves its files. Without this its last changes are lost"
             }
             (Stage::Ending { .. }, _) => "saves its work and ends",
-            (Stage::Saving { .. }, Way::Snapshot { kept: true }) => {
-                "is being saved and comes back at the next start"
-            }
+            (Stage::Keeping { .. }, _) => "is being saved and comes back at the next start",
             (Stage::Saving { .. }, _) => "saves its files and ends",
-            _ if self.silent_ns >= SILENT_NS => "does not answer",
+            _ if self.silent_ns >= SILENT_NS || self.does_not_react() => "does not answer",
             (_, Way::Request) => "has not closed yet",
-            (_, Way::Snapshot { .. } | Way::Nothing) => "still runs. CranOS cannot ask it to end",
+            (_, Way::Snapshot { .. } | Way::Signal) => {
+                "still runs. CranOS cannot ask it to save its work"
+            }
+            (_, Way::Nothing) => "still runs. CranOS cannot ask it to end",
         }
     }
 }
@@ -244,6 +326,8 @@ struct Run {
     seen: u64,
     phase: Phase,
     members: Vec<Member>,
+    /// The program that came to the front last.
+    front: Option<u64>,
     disks: Disks,
 }
 
@@ -261,12 +345,41 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub goal: Goal,
-    pub title: &'static str,
-    /// Each line starts with the name of the program.
+    pub title: String,
+    /// Each line starts with the name of the program, or the title has the name.
     pub lines: Vec<String>,
     pub cancel: bool,
+    /// The name of the next program that the person can bring to the front.
+    pub show: Option<String>,
     /// The label of the button that goes on by force.
     pub anyway: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Area {
+    fn covers(&self, other: &Self) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
+}
+
+/// The corner of `desk` for a panel of this size. The panel leaves `window` free, because the person
+/// answers a question there. The usual corner is the one at the top right, also for a window that
+/// leaves no corner free.
+pub fn panel_corner(desk: Area, (w, h): (f32, f32), window: Option<Area>) -> (f32, f32) {
+    let (right, bottom) = (desk.x + desk.w - w, desk.y + desk.h - h);
+    let corners = [(right, desk.y), (desk.x, desk.y), (right, bottom), (desk.x, bottom)];
+    let is_free = |&(x, y): &(f32, f32)| window.is_none_or(|window| !window.covers(&Area { x, y, w, h }));
+    corners.into_iter().find(is_free).unwrap_or(corners[0])
 }
 
 #[derive(Clone, Debug, Default)]
@@ -302,12 +415,15 @@ impl SessionEnd {
         if let Some(run) = &mut self.run {
             let same = matches!(
                 (run.goal, goal),
-                (Goal::PowerOff, Goal::PowerOff) | (Goal::Restart { .. }, Goal::Restart { .. })
+                (Goal::PowerOff, Goal::PowerOff)
+                    | (Goal::Restart { .. }, Goal::Restart { .. })
+                    | (Goal::Quit, Goal::Quit)
             );
             if !same {
                 return Err(match run.goal {
                     Goal::Restart { .. } => "The computer already restarts. Cancel this first.",
                     Goal::PowerOff => "The computer already shuts down. Cancel this first.",
+                    Goal::Quit => "The program already ends.",
                 });
             }
             if origin == Origin::Person {
@@ -323,6 +439,7 @@ impl SessionEnd {
             seen: now,
             phase: Phase::Programs,
             members: Vec::new(),
+            front: None,
             disks: Disks::InUse,
         });
         Ok(())
@@ -355,6 +472,18 @@ impl SessionEnd {
         run.accept(now);
     }
 
+    /// Returns the next program that waits for the person. The caller brings it to the front.
+    pub fn show_next(&mut self) -> Option<u64> {
+        let run = self.run.as_mut()?;
+        run.front = Some(run.next_to_show()?.program.id);
+        run.front
+    }
+
+    /// The program in front, while the person decides about it.
+    pub fn front(&self) -> Option<u64> {
+        self.run.as_ref()?.front()
+    }
+
     /// Takes the programs that run now and the state of the disks. The caller carries out the steps in
     /// this order.
     pub fn update(&mut self, now: u64, programs: Vec<Program>, disks: Disks) -> Vec<Step> {
@@ -362,6 +491,13 @@ impl SessionEnd {
         run.disks = disks;
         run.take(now, programs);
         let elapsed = now.saturating_sub(run.began);
+        if run.goal == Goal::Quit
+            && elapsed >= QUIT_NS
+            && !run.members.is_empty()
+            && run.members.iter().all(Member::is_undecided)
+        {
+            return self.leave(Outcome::OutOfTime(Vec::new()));
+        }
         match run.origin {
             Origin::Remote if elapsed >= UNATTENDED_NS && run.can_cancel() => {
                 let open = run.open();
@@ -375,8 +511,10 @@ impl SessionEnd {
         run.advance(now, run.origin == Origin::Watchdog && elapsed >= WATCHDOG_NS)
     }
 
+    /// Returns nothing while a program can still close by itself.
     pub fn view(&self, now: u64) -> Option<View> {
-        self.run.as_ref().map(|run| run.view(now))
+        let run = self.run.as_ref()?;
+        if run.goal == Goal::Quit { run.quit_view(now) } else { Some(run.view(now)) }
     }
 }
 
@@ -397,6 +535,28 @@ impl Run {
                 None => self.members.push(Member::new(program)),
             }
         }
+    }
+
+    /// The programs take turns. The last one that came to the front is the last one in the order.
+    fn next_to_show(&self) -> Option<&Member> {
+        let front = self.members.iter().position(|member| Some(member.program.id) == self.front);
+        let (first, rest) = self.members.split_at(front.map_or(0, |at| at + 1));
+        rest.iter().chain(first).find(|member| member.can_show())
+    }
+
+    fn front(&self) -> Option<u64> {
+        self.members.iter().find(|member| Some(member.program.id) == self.front && member.can_show())?;
+        self.front
+    }
+
+    /// One program at a time comes to the front without a click.
+    fn show(&mut self) -> Option<Step> {
+        if self.front().is_some() {
+            return None;
+        }
+        let next = self.members.iter().find(|member| member.can_show() && member.waits_ns >= SHOW_NS)?;
+        self.front = Some(next.program.id);
+        self.front.map(Step::Show)
     }
 
     /// Volumes that are on their way out cannot come back.
@@ -424,6 +584,7 @@ impl Run {
         }
         // Also a program that appears while the disks save has to end first.
         steps.extend(self.members.iter_mut().filter_map(|member| member.advance(now)));
+        steps.extend(self.show());
         if !self.members.is_empty() && !last_moment {
             return steps;
         }
@@ -450,14 +611,32 @@ impl Run {
         steps
     }
 
+    fn quit_view(&self, now: u64) -> Option<View> {
+        let member = self.members.first()?;
+        let asks = member.program.way == Way::Request;
+        let early = now.saturating_sub(self.began) < QUIET_NS;
+        if early && (asks || !member.is_undecided()) {
+            return None;
+        }
+        Some(View {
+            goal: Goal::Quit,
+            title: member.program.name.clone(),
+            lines: alloc::vec![member.quit_status(now).into()],
+            cancel: member.is_undecided(),
+            show: member.can_show().then(|| member.program.name.clone()),
+            anyway: member.takes_consent(now).then_some("Force Quit"),
+        })
+    }
+
     fn view(&self, now: u64) -> View {
         let restart = matches!(self.goal, Goal::Restart { .. });
         let force = if restart { "Restart Anyway" } else { "Shut Down Anyway" };
         let mut view = View {
             goal: self.goal,
-            title: if restart { "The computer restarts" } else { "The computer shuts down" },
+            title: if restart { "The computer restarts" } else { "The computer shuts down" }.into(),
             lines: Vec::new(),
             cancel: self.can_cancel(),
+            show: self.next_to_show().map(|member| member.program.name.clone()),
             anyway: None,
         };
         if !self.members.is_empty() {

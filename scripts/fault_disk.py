@@ -28,11 +28,21 @@ class FaultDisk:
         self.cache = []
         self.newest = {}
         self.fail = set()
-        self.delay = 0  # Seconds before each request.
         # The next request of a kind waits for these seconds. None waits until `release`.
         self.hold = {}
         self.release = threading.Event()
         self.powered = True
+        self.writable = True
+        # Seconds before the answer to each request. The disk counts these requests.
+        self.delay = 0
+        self.delayed = 0
+        # The request that waits for this delay.
+        self.busy = None
+        # No request gets an answer while this event is clear.
+        self.open = threading.Event()
+        self.open.set()
+        # The request that waits for this event.
+        self.held = None
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(str(endpoint))
         self.server.listen(1)
@@ -53,6 +63,17 @@ class FaultDisk:
             self.cache, self.newest = [], {}
         return cached
 
+    def lose_cache(self):
+        """Drop the cache and refuse each write and flush until `writable` is set again.
+
+        Reads continue. An empty cache changes nothing.
+        """
+        with self.lock:
+            lost = len(self.cache)
+            self.writable = not lost
+            self.cache, self.newest = [], {}
+        return lost
+
     def close(self):
         self.server.close()
         self.image.close()
@@ -70,7 +91,7 @@ class FaultDisk:
 
     def _serve(self, kind, offset, length, data):
         with self.lock:
-            if not self.powered:
+            if not self.powered or kind != READ and not self.writable:
                 return errno.EIO, b""
             self.count[NAMES[kind]] += 1
             if NAMES[kind] in self.fail:
@@ -120,9 +141,16 @@ class FaultDisk:
                     return
                 data = take(length) if kind == WRITE else b""
                 if self.delay:
+                    self.busy = NAMES[kind]
                     time.sleep(self.delay)
+                    self.busy = None
+                    self.delayed += 1
                 if NAMES[kind] in self.hold:
                     self.release.wait(self.hold.pop(NAMES[kind]))
+                if not self.open.is_set():
+                    self.held = NAMES[kind]
+                    self.open.wait()
+                    self.held = None
                 error, payload = self._serve(kind, offset, length, data)
                 sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
         except (EOFError, OSError, ValueError):

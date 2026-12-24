@@ -1,4 +1,4 @@
-use cranos_runtime::close_wait::{CloseWait, END_NS, Order, Progress, SAVE_NS, SaveOrder, Step, TAKE_NS};
+use cranos_runtime::close_wait::{CloseWait, Order, Progress, SAVE_NS, SaveOrder, Step, TAKE_NS};
 
 const END: Order = Order::SaveAndEnd;
 
@@ -19,7 +19,7 @@ fn a_guest_reads_its_order_until_it_is_done() {
 fn a_program_that_still_saves_is_not_ended_by_force() {
     let order = SaveOrder::new();
     order.give(END);
-    let mut wait = CloseWait::save(0, 0);
+    let mut wait = CloseWait::new(0, 0);
     assert_eq!(wait.update(TAKE_NS - 1, Some(&order)), Step::Wait);
     order.take();
     assert_eq!(wait.update(TAKE_NS, Some(&order)), Step::TellSlow);
@@ -27,9 +27,7 @@ fn a_program_that_still_saves_is_not_ended_by_force() {
     assert_eq!(wait.update(TAKE_NS + SAVE_NS - 1, Some(&order)), Step::Wait);
     assert_eq!(order.take(), 2, "the order stays");
     let late = TAKE_NS + SAVE_NS;
-    assert_eq!(wait.update(late, Some(&order)), Step::End);
-    assert_eq!(wait.update(late + END_NS - 1, Some(&order)), Step::Wait);
-    assert_eq!(wait.update(late + END_NS, Some(&order)), Step::Force);
+    assert_eq!(wait.update(late, Some(&order)), Step::Quit);
 }
 
 #[test]
@@ -54,12 +52,10 @@ fn a_program_without_a_copy_still_writes_its_files() {
 fn a_program_that_never_asks_for_its_order_ends_in_the_ordinary_way() {
     let order = SaveOrder::new();
     order.give(END);
-    let mut wait = CloseWait::save(0, 5);
+    let mut wait = CloseWait::new(0, 5);
     assert_eq!(wait.update(TAKE_NS + 4, Some(&order)), Step::Wait);
-    assert_eq!(wait.update(TAKE_NS + 5, Some(&order)), Step::End);
-    assert_eq!(order.take(), 0, "a guest that ends must not save its memory");
-    assert_eq!(wait.update(TAKE_NS + 5 + END_NS - 1, Some(&order)), Step::Wait);
-    assert_eq!(wait.update(TAKE_NS + 5 + END_NS, Some(&order)), Step::Force);
+    assert_eq!(wait.update(TAKE_NS + 5, Some(&order)), Step::Quit);
+    assert_eq!(order.take(), 0, "a program that shows a question must not stand still");
 }
 
 #[test]
@@ -67,23 +63,21 @@ fn a_program_that_could_not_save_ends_in_the_ordinary_way() {
     let order = SaveOrder::new();
     order.give(END);
     order.take();
-    let mut quick = CloseWait::save(0, 0);
+    let mut quick = CloseWait::new(0, 0);
     let mut slow = quick;
     assert_eq!(slow.update(TAKE_NS, Some(&order)), Step::TellSlow);
     order.clear();
-    assert_eq!(quick.update(TAKE_NS, Some(&order)), Step::End);
+    assert_eq!(quick.update(TAKE_NS, Some(&order)), Step::Quit);
 
     let failed = 2 * TAKE_NS;
     assert_eq!(slow.update(failed, Some(&order)), Step::Wait);
     assert_eq!(slow.update(failed + TAKE_NS - 1, Some(&order)), Step::Wait);
-    assert_eq!(slow.update(failed + TAKE_NS, Some(&order)), Step::End);
+    assert_eq!(slow.update(failed + TAKE_NS, Some(&order)), Step::Quit);
 }
 
 #[test]
 fn a_program_without_a_way_to_save_does_not_wait() {
-    let mut wait = CloseWait::save(0, 0);
+    let mut wait = CloseWait::new(0, 0);
     wait.cannot_save(7);
-    assert_eq!(wait.update(7, None), Step::End);
-    wait.cannot_save(8);
-    assert_eq!(wait.update(8, None), Step::Wait, "it already ends");
+    assert_eq!(wait.update(7, None), Step::Quit);
 }

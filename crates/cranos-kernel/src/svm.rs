@@ -27,6 +27,7 @@ use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::home_mark::Folder;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
+use cranos_runtime::win_platform::VirtualRtc;
 
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -65,8 +66,9 @@ pub(crate) const HC_SURFACE_META: u64 = 0xC4A0_0021;
 pub(crate) const HC_WINDOW_META_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_META_V2;
 pub(crate) const HC_WINDOW_POLL_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_POLL_V2;
 pub(crate) const HC_WINDOW_PRESENT_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_PRESENT_V2;
-pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
-pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
+pub(crate) use cranos_runtime::surface::{
+    MAX_SURFACE_H as MAX_VM_WINDOW_H, MAX_SURFACE_W as MAX_VM_WINDOW_W,
+};
 
 // VMCB Control Area offsets (AMD APM Vol 2, Table B-1).
 pub(crate) const VMCB_INTERCEPT_EXCEPTIONS: usize = 0x008;
@@ -1988,11 +1990,16 @@ pub(crate) struct Uart16550 {
     mcr: u8,
     scr: u8,
     port61_toggle: u8,
+    rtc: VirtualRtc,
     builder_job_id: u64,
 }
 
 impl Uart16550 {
     pub(crate) fn for_window(window: Option<Window>) -> Self {
+        // The clock registers of the guest use the time that this call finds. Other cores read them too.
+        if crate::power::unix_secs_fast().is_none() {
+            let _ = crate::power::rtc_utc();
+        }
         let builder_job_id = match window {
             Some(Window::Application(binding, _, _)) => {
                 crate::app_installer::builder_job_for_session(binding.instance)
@@ -2022,6 +2029,8 @@ impl Uart16550 {
                 self.port61_toggle ^= 0x30;
                 self.port61_toggle as u64
             }
+            // Linux takes its first time from here.
+            0x071 => u64::from(self.rtc.answer(crate::power::unix_secs_fast())),
             0xCFC..=0xCFF => 0xFFFF_FFFF,
             _ => 0,
         }
@@ -2051,6 +2060,8 @@ impl Uart16550 {
             0x3FB => self.lcr = val,
             0x3FC => self.mcr = val,
             0x3FF => self.scr = val,
+            0x070 => self.rtc.write_index(val),
+            0x071 => self.rtc.write_data(val),
             _ => {}
         }
     }
@@ -3175,6 +3186,9 @@ impl VmExecState<'_> {
                         } else {
                             u64::MAX
                         };
+                        if val == 0 {
+                            self.window_presents = self.window_presents.saturating_add(1);
+                        }
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
@@ -3291,13 +3305,10 @@ impl VmExecState<'_> {
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
                             let capture_tsc =
                                 unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
-                            let exit_after = flags
-                                & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
-                                != 0;
                             let home = match self.window {
                                 Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
                                 Some(Window::Application(id, _, None)) => {
-                                    crate::home_mark::keep(id.surface, exit_after)
+                                    crate::home_mark::keep(id.surface)
                                 }
                                 _ => None,
                             };
@@ -3891,7 +3902,7 @@ unsafe fn run_guest_64_ex(
 
 struct RunGuestExtras {
     demand_premap: Option<(u64, usize)>,
-    storage_service: Option<(u64, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
+    storage_service: Option<Vec<cranos_runtime::storage_service::LeasedPartitionSlot>>,
     snapshot_capture: Option<String>,
     smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     snapshot_restore: Option<(
@@ -4240,8 +4251,8 @@ async unsafe fn run_guest_sliced_ex(
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
     }
-    if let Some((generation, ref slots)) = storage_service {
-        mmio_bus.attach_storage_partitions(generation, slots);
+    if let Some(ref slots) = storage_service {
+        mmio_bus.attach_storage_partitions(slots);
     }
     let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {
@@ -5549,7 +5560,7 @@ pub async fn run_installed_with_handoff(
             let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await;
         }
     }
-    let container_key = cranos_runtime::system_config::container_key(target);
+    let app_key = crate::session_end::memory_name(target);
     let mut home_folder = None;
     let mut home_number = None;
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
@@ -5565,9 +5576,8 @@ pub async fn run_installed_with_handoff(
         };
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
-        let slot = cranos_runtime::vm_snapshot::app_slot(&container_key, Some(&folder.path));
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&slot, &folder, &target.label).await);
+        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5576,7 +5586,7 @@ pub async fn run_installed_with_handoff(
     };
     let _home_mark = home_folder
         .as_ref()
-        .map(|folder| crate::home_mark::Lease::open(id, folder.clone(), &target.label));
+        .map(|folder| crate::home_mark::Lease::open(id, folder.clone()));
     let (_vfs_ro, initial_grant_path) = if target.vfs_ro
         || target.allow_grants
         || dir_home_target.is_some()
@@ -5682,10 +5692,7 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
-    let app_key = cranos_runtime::vm_snapshot::app_slot(
-        &container_key,
-        home_folder.as_ref().map(|folder| folder.path.as_str()),
-    );
+    let _kept_memory = crate::session_end::KeptMemory::new(id.surface, &app_key);
     let mut opened_blk_ro = if direct_gpu_hw.is_none() {
         crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
     } else {
@@ -5808,6 +5815,7 @@ pub async fn run_installed_with_handoff(
                 Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                     len: f.size(),
                     channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
+                    waits: false,
                 },
                 None => crate::svm_mmio::BlkBacking::Slice(&[]),
             };
@@ -6265,6 +6273,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::svm_mmio::BlkBacking::ApProxy {
                 len: blk_ro_file.size(),
                 channel: &AP_GPU_BLK_CHANNEL,
+                waits: false,
             },
             None,
             Some((
@@ -6285,6 +6294,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::svm_mmio::BlkBacking::ApProxy {
                 len: blk_ro_file.size(),
                 channel: &AP_GPU_BLK_CHANNEL,
+                waits: true,
             },
             Some((ap_apic_id, blk_ro_file)),
             None,
@@ -6590,6 +6600,7 @@ async fn workspace_job_ex(
             Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                 len: f.size(),
                 channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
+                waits: false,
             },
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
@@ -6999,7 +7010,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 write_desc(gbase, 0x30000, 0, 0x33000, 16, 1, 1);
                 write_desc(gbase, 0x30000, 1, 0x34000, 512, 3, 2);
                 write_desc(gbase, 0x30000, 2, 0x35000, 1, 2, 0);
-                // Block OUT request for sector 0 (head 3, must return UNSUPP = 3).
+                // Block OUT request for sector 0 (head 3, must return UNSUPP = 2).
                 wr_u32(gbase, 0x33040, 1);
                 wr_u64(gbase, 0x33048, 0);
                 wr_u8(gbase, 0x35001, 0xFF);
@@ -7030,7 +7041,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
         && tx_used == 1
         && blk_used == 2
         && blk_st_in == 0
-        && blk_st_out == 3
+        && blk_st_out == 2
         && r.virtio_blk_reads == 1
         && r.virtio_blk_writes_rejected == 1
         && r.virtio_notifies == 3
@@ -7934,7 +7945,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
             None,
             RunGuestExtras {
                 demand_premap: initrd_premap,
-                storage_service: Some((generation, slots)),
+                storage_service: Some(slots),
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: None,

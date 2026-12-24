@@ -36,13 +36,9 @@ pub fn read_bytes_phys(index: usize, offset: u64, dst_phys: u64, len: usize) -> 
     controller.read_bytes_phys(nsid, sector, offset, dst_phys, len)
 }
 
-/// Writes and then sends an NVM Flush. Partial sectors keep their other bytes.
-pub fn write_bytes(index: usize, offset: u64, src: &[u8]) -> Result<()> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    let (controller, nsid, sector) = locate(index, offset, src.len() as u64)?;
-    controller.write_bytes_bounce(nsid, sector, offset, src)
+/// The controller can still finish a lost command, or it starts again.
+pub fn is_recovering(index: usize) -> bool {
+    locate(index, 0, 0).is_ok_and(|(controller, ..)| controller.is_recovering())
 }
 
 /// A disk in use by a filesystem, a guest or a store that keeps state between its requests.
@@ -89,9 +85,8 @@ impl OpenDisk {
         self.client.needs_flush()
     }
 
-    /// The controller can still finish a lost command, or it starts again.
     pub(crate) fn is_recovering(&self) -> bool {
-        locate(self.index, 0, 0).is_ok_and(|(controller, ..)| controller.is_recovering())
+        is_recovering(self.index)
     }
 
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
@@ -104,7 +99,8 @@ impl OpenDisk {
         read_bytes_phys(self.index, offset, dst_phys, len)
     }
 
-    /// The data can stay in the write cache of the drive until `flush`.
+    /// Partial sectors keep their other bytes. The data can stay in the write cache of the drive
+    /// until `flush`.
     pub fn write(&mut self, offset: u64, src: &[u8]) -> Result<()> {
         self.check()?;
         if src.is_empty() {
@@ -112,7 +108,7 @@ impl OpenDisk {
         }
         self.wrote(epoch(self.index)?);
         let (controller, nsid, sector) = locate(self.index, offset, src.len() as u64)?;
-        controller.write_bytes_bounce_noflush(nsid, sector, offset, src)
+        controller.write_bytes_bounce(nsid, sector, offset, src)
     }
 
     pub fn flush(&mut self) -> Result<()> {

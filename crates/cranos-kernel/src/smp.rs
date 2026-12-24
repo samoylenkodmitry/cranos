@@ -258,6 +258,8 @@ struct WorkDispatch {
     active_workers: AtomicUsize,
     fn_ptr: AtomicUsize,
     ctx_ptr: AtomicPtr<()>,
+    /// A write here wakes the cores that watch `epoch`, because both share a cache line.
+    background: AtomicUsize,
 }
 
 #[repr(align(64))]
@@ -270,6 +272,7 @@ static DISPATCH: WorkDispatch = WorkDispatch {
     active_workers: AtomicUsize::new(1),
     fn_ptr: AtomicUsize::new(0),
     ctx_ptr: AtomicPtr::new(core::ptr::null_mut()),
+    background: AtomicUsize::new(0),
 };
 
 static DONE: DoneCounter = DoneCounter {
@@ -343,6 +346,8 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
+            // A core without work checks memory. It leaves the check with the next epoch.
+            crate::memory_check::run(primary_slot, || DISPATCH.epoch.load(Ordering::Acquire) == last_epoch);
             if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
@@ -350,7 +355,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 // Dekker SeqCst pair with `parallel_run` / `start_dedicated_aps`:
                 // guarantees an IPI wakeup whenever this AP enters hardware CC6.
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
-                if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch {
+                if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
+                    && !crate::memory_check::waits_for(primary_slot)
+                {
                     enter_deep_idle_sti();
                 }
                 AP_IN_CC6[primary_slot].store(false, Ordering::Release);
@@ -365,7 +372,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                         options(nostack, preserves_flags),
                     );
                 }
-                if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch {
+                if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
+                    && !crate::memory_check::waits_for(primary_slot)
+                {
                     unsafe {
                         asm!(
                             "mwait",
@@ -975,6 +984,21 @@ pub fn release_dedicated_ap_handle(handle: ApHandle) {
         while gate.is_reserved() {
             core::hint::spin_loop();
         }
+    }
+}
+
+/// The last core that has no work now. It stays free for guests and for [`parallel_run`].
+pub fn sleeping_core() -> Option<usize> {
+    let cores = physical_cores().min(MAX_WORKERS);
+    (1..cores).rev().find(|&slot| !DEDICATED_SLOTS[slot].gate.is_reserved())
+}
+
+/// Wakes a core for its part of [`crate::memory_check`]. The part must be ready before the call.
+pub fn wake_sleeping_core(slot: usize) {
+    DISPATCH.background.fetch_add(1, Ordering::SeqCst);
+    let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+    if AP_IN_CC6[slot].load(Ordering::SeqCst) && apic_id != u32::MAX {
+        wake_ap(apic_id);
     }
 }
 

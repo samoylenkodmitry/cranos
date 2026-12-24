@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
@@ -465,14 +466,45 @@ pub fn has_base_snapshot(image: &str) -> bool {
     get_snapshot(&key).is_some() || crate::vm_snapshot_store::has_slot(&key)
 }
 
-/// A base template predates the app and its home volume.
+/// A base template predates the app and its home volume. It belongs to one image and to the guest
+/// tools of this kernel.
 pub async fn load_or_get_base_snapshot_checked(
     image: &str,
     expected_image: SnapshotImage,
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(&format!("base:{image}"), None, expected_image, None, mem_mib, vcpus).await
+    let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
+    let slot = format!("base:{image}");
+    let old = Cell::new(false);
+    let found = load_checked(&slot, None, expected, None, mem_mib, vcpus, &old).await;
+    if found.is_none() && old.get() {
+        let _ = crate::vm_snapshot_store::delete_slot(&slot);
+        add_old_template(image);
+    }
+    found
+}
+
+/// Returns true when the RAM has the template of this image for the guest tools of this kernel.
+pub fn base_in_ram(image: &str, expected_image: SnapshotImage, mem_mib: usize, vcpus: u8) -> bool {
+    let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
+    let slot = format!("base:{image}");
+    in_ram(&slot, |manifest| manifest.matches_guest(&slot, expected, None, mem_mib, vcpus)).is_some()
+}
+
+static OLD_TEMPLATES: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+pub fn add_old_template(image: &str) {
+    let mut old = OLD_TEMPLATES.lock();
+    if !old.iter().any(|name| name == image) {
+        old.push(String::from(image));
+    }
+}
+
+/// Returns the next image with an old template. An update of CranOS changes the guest tools, so the
+/// desktop makes these templates again while no program runs.
+pub fn take_old_template() -> Option<String> {
+    OLD_TEMPLATES.lock().pop()
 }
 
 /// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
@@ -491,25 +523,20 @@ pub async fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(app_key, Some(program), image, home, mem_mib, vcpus).await
+    load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &Cell::new(false)).await
 }
 
 /// Returns the memory of a program or template from the RAM. The name alone proves nothing.
-pub fn in_ram(
-    slot: &str,
-    image: SnapshotImage,
-    home: Option<u64>,
-    mem_mib: usize,
-    vcpus: u8,
-) -> Option<Arc<LiveVmSnapshot>> {
+fn in_ram(slot: &str, accept: impl Fn(&SnapshotManifest) -> bool) -> Option<Arc<LiveVmSnapshot>> {
     let snap = get_snapshot(&cache_name(slot))?;
-    if snap.manifest.matches_guest(slot, image, home, mem_mib, vcpus) {
+    if accept(&snap.manifest) {
         return Some(snap);
     }
     let _ = delete_snapshot(&snap.name);
     None
 }
 
+/// Sets `old` when it meets a memory of another image or of other guest tools.
 async fn load_checked(
     slot: &str,
     program: Option<&str>,
@@ -517,11 +544,17 @@ async fn load_checked(
     home: Option<u64>,
     mem_mib: usize,
     vcpus: u8,
+    old: &Cell<bool>,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    if let Some(snap) = in_ram(slot, image, home, mem_mib, vcpus) {
+    let accept = |manifest: &SnapshotManifest| {
+        if manifest.platform.as_ref().is_some_and(|p| p.image != image) {
+            old.set(true);
+        }
+        manifest.matches_guest(slot, image, home, mem_mib, vcpus)
+    };
+    if let Some(snap) = in_ram(slot, accept) {
         return Some(snap);
     }
-    let accept = |manifest: &SnapshotManifest| manifest.matches_guest(slot, image, home, mem_mib, vcpus);
     let expected =
         Expected { image_size: image.size, home_write_seq: home.unwrap_or(0), mem_mib, vcpus };
     let mut snap = match crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await {

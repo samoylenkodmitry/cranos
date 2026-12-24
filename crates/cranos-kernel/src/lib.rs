@@ -65,6 +65,7 @@ mod iso9660;
 mod kvm;
 mod llm_session;
 mod mem;
+mod memory_check;
 mod net;
 mod net_tasks;
 mod npt;
@@ -122,6 +123,7 @@ mod guest_volume;
 mod services;
 mod session_end;
 mod process;
+mod program_icons;
 mod worker;
 mod dev_loop;
 mod driver_host;
@@ -1248,6 +1250,9 @@ impl BootAutostart {
         ui: &mut CranposeHost,
     ) -> bool {
         if self.pending.is_empty() {
+            if !live_window::has_apps() {
+                tools::renew_old_template();
+            }
             if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
                 self.warmed_base_pool = true;
                 if !live_window::has_apps() {
@@ -2608,6 +2613,7 @@ fn kernel_main(
                 s.notify();
             }
             if let Some(msg) = app_installer::poll_install_completion() {
+                program_icons::look_again();
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
@@ -2649,6 +2655,9 @@ fn kernel_main(
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
+            if program_icons::step() {
+                shared.borrow_mut().notify();
+            }
         }
         // The copies of closed programs go to the disk in short steps.
         let saving = vm_snapshot_host::step();
@@ -5304,6 +5313,10 @@ fn kernel_main(
                     s.scroll_app_to_top(desktop::AppId::Triage);
                     s.notify();
                 }
+                UiAction::CheckMemory => {
+                    memory_check::again();
+                    shared.borrow_mut().notify();
+                }
                 UiAction::RefreshStorage => {
                     let storage = system_config::discover_storage_snapshot();
                     let mut s = shared.borrow_mut();
@@ -7090,6 +7103,7 @@ fn kernel_main(
                 }
                 startup::Startup::load_root(&mut s);
                 local_time::find_zone();
+                program_icons::look_again();
                 keyboard::find_layouts();
                 s.notify();
             }
@@ -7138,6 +7152,8 @@ fn kernel_main(
             && !saving
             && !nvme::background::ready_before_idle()
         {
+            memory_check::turn();
+            memory_check::tell(&shared);
             smp::idle_wait_tick();
         }
     }

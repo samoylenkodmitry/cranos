@@ -31,6 +31,10 @@ LONG_S = 0.2
 
 def process_of(path):
     """Return the process that listens at a Unix socket."""
+    end = time.monotonic() + 20
+    while not path.exists():
+        assert time.monotonic() < end, "QEMU does not start"
+        time.sleep(0.05)
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect(str(path))
         return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]

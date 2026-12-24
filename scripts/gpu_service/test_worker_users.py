@@ -45,8 +45,10 @@ class Guest(Program):
 
 
 def become_root(env):
+    # Ubuntu gives a namespace of users without the right to change the user in it.
+    change = ["setpriv", "--reuid=1001", "--regid=1001", "--clear-groups", "true"]
     for way in ROOT:
-        if subprocess.run([*way, "true"], stderr=subprocess.DEVNULL).returncode == 0:
+        if subprocess.run([*way, *change], stderr=subprocess.DEVNULL).returncode == 0:
             kept = [f"{name}={env[name]}" for name in ("LD_LIBRARY_PATH", "RENDER_SERVER_EXEC_PATH") if name in env]
             os.execvp(way[0], [*way, "env", *kept, sys.executable, "-B", *sys.argv])
     raise SystemExit("this test needs a namespace of users or sudo without a password")

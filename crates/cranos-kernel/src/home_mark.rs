@@ -81,9 +81,9 @@ pub fn why_not(surface: u64) -> Option<&'static str> {
     }
 }
 
-/// See [`Homes::lasts`].
-pub fn lasts(surface: u64) -> bool {
-    HOMES.lock().lasts(surface)
+/// The same, and the copy still has a use after a restart of the computer.
+pub fn can_keep_over_restart(surface: u64) -> bool {
+    can_keep(surface) && HOMES.lock().lasts(surface)
 }
 
 /// Tells the program to save its memory. A program with a home folder gets the order after the

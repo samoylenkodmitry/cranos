@@ -8,11 +8,9 @@ it from the common Linux.
 import argparse
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 from cranos_ctl import CranosClient
@@ -26,27 +24,27 @@ from test_rust_app import Desktop
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
 
-# This program talks to the network from its start.
+# This program asks the network from its start.
 TALKS, HOME = "talks", "home"
 COLORS = {TALKS: (255, 0, 135), HOME: (0, 224, 118)}
 ROWS = [f"{TALKS} {TALKS}+web+vcpus=2 Talks", f"{HOME} {HOME}+home=dir:/vol0/homes/{HOME}+vcpus=2 With a home"]
 
 
-class Listener:
-    """A server on the host. The guest reaches it at 10.0.2.2."""
+class Record:
+    """All packets that leave the emulated computer. The program asks for one name each second."""
+    NAME = b"\x0cprepare-test\x07invalid\x00"
 
-    def __init__(self):
-        self.calls = []
-        self.socket = socket.create_server(("127.0.0.1", 0))
-        self.port = self.socket.getsockname()[1]
-        threading.Thread(target=self._serve, daemon=True).start()
+    def __init__(self, folder):
+        self.path = folder / "packets.pcap"
+        self.option = ("-object", f"filter-dump,id=record,netdev=n,file={self.path}")
 
-    def _serve(self):
-        while True:
-            peer, _ = self.socket.accept()
-            with peer:
-                peer.settimeout(5)
-                self.calls.append((time.monotonic(), peer.recv(100)))
+    def count(self):
+        return self.path.read_bytes().count(self.NAME)
+
+    def body(self):
+        """The part of the start script that sends the questions to the name server of the guest."""
+        text = "".join(f"\\x{byte:02x}" for byte in b"\x12\x34\x01\0\0\x01" + bytes(6) + self.NAME + b"\0\x01\0\x01")
+        return f"while sleep 1; do printf '{text}' 2>/dev/null >/dev/udp/10.77.0.1/53 || :; done &"
 
 
 def make_program(tmp, name, body):
@@ -134,22 +132,22 @@ class Session:
         return surfaces(self.d.get("/vm/window"))
 
 
-def first_boot(s, server):
+def first_boot(s, record):
     s.prepared(COLORS, 240)
     ready = [line for line in s.text().splitlines() if "[prepare]" in line]
     print("\n".join(ready), flush=True)
     assert sum("is ready after" in line for line in ready) == len(COLORS), ready
-    assert not server.calls, server.calls
-    print("PASS CranOS prepared the programs. No window, no message, no connection", flush=True)
+    assert not record.count(), record.count()
+    print("PASS CranOS prepared the programs. No window, no message, no packet", flush=True)
 
 
-def second_boot(s, server, limit):
+def second_boot(s, record, limit):
     wait_for("open store", lambda: len(s.copies()) >= len(COLORS), 60)
     # The programs of the last boot come back into the memory first.
     wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(COLORS), 90)
-    assert not server.calls, server.calls
+    assert not record.count(), record.count()
     talks = s.instant(TALKS, limit)
-    wait_for("connection after the click", lambda: server.calls, 30)
+    wait_for("packet after the click", record.count, 10)
     print("PASS the network works after the click", flush=True)
     home = s.instant(HOME, limit)
 
@@ -188,13 +186,12 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
-    server = Listener()
     with tempfile.TemporaryDirectory(prefix="cranos-prepare-") as directory:
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
-        call = f"( until exec 3<>/dev/tcp/10.0.2.2/{server.port}; do sleep 1; done; echo hello >&3 ) 2>/dev/null &"
-        images = [make_program(tmp, TALKS, call), make_program(tmp, HOME, "echo start >> $HOME/starts")]
+        record = Record(tmp)
+        images = [make_program(tmp, TALKS, record.body()), make_program(tmp, HOME, "echo start >> $HOME/starts")]
         (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in ROWS))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
@@ -203,8 +200,9 @@ def main():
             for _ in range(2048):
                 out.write(b"\1" * (1 << 20))
         build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        for number, boot in enumerate([lambda s: first_boot(s, server), lambda s: second_boot(s, server, args.limit)]):
-            proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384, network=True)
+        for number, boot in enumerate([lambda s: first_boot(s, record), lambda s: second_boot(s, record, args.limit)]):
+            proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384, network=True,
+                                         more=record.option)
             try:
                 session = Session(port, log, args.capture)
                 wait_storage_ready(session.d)

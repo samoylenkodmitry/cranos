@@ -58,8 +58,8 @@ static void step(const char *name, int files) {
     need(stat("homes/one/note", &note) == 0 && note.st_size == 3, "note");
     int fd = open("homes/one/note", O_RDWR);
     need(fd >= 0 && read(fd, text, sizeof(text)) == 3, "read of the note");
-    if (strcmp(name, "look") == 0) {
-        /* The mount and the read are all. */
+    if (strcmp(name, "look") == 0 || strcmp(name, "power") == 0) {
+        /* The mount and the read are all. After "power" the ext4 volume gets no unmount. */
     } else if (strcmp(name, "beside") == 0) {
         put("homes/note", "beside the home");
     } else if (strcmp(name, "same-size") == 0) {
@@ -96,7 +96,8 @@ int main(void) {
         need(mount(disks[i], "/v", fs, 0, "") == 0, fs);
         need(chdir("/v") == 0, "/v");
         step(name, files);
-        need(chdir("/") == 0 && umount("/v") == 0, "unmount");
+        need(chdir("/") == 0, "/");
+        if (i > 0 || strcmp(name, "power") != 0) need(umount("/v") == 0, "unmount");
     }
     end("[other-system] done: %s", name);
 }

@@ -11,6 +11,8 @@ beside     Linux writes a file beside the home. The program must continue.
 same-size  Linux changes a file of the home. The file keeps its size and its date. The program must start fresh,
            because its memory does not know the new content. CranOS tells the person.
 replace    Linux gives another file the name of the first one. The program must start fresh.
+power      Linux reads a file and ends without an unmount of the ext4 volume. The change times can be old then,
+           so the program must start fresh. The NTFS volume gets its unmount, so its program continues.
 
 A run without the other system comes first. The home has 2000 files, as many as the profile of a browser, so
 the times of the starts also show the price of the check.
@@ -36,8 +38,10 @@ HERE = Path(__file__).resolve().parent
 # The disk for the tests has a small NTFS volume already, so the one of this test is the second.
 CATALOG = "pvfs calc_persist+home=dir:/vol0/homes/one Keeps\n"
 ON_NTFS = "pvfs calc_persist+home=dir:/ntfs1/homes/one Windows\n"
-# The step of the other system, and if the program must continue after it.
-STEPS = [(None, True), ("look", True), ("beside", True), ("same-size", False), ("replace", False)]
+CHANGED, MAYBE = "because its files changed.", "because its files may have changed."
+# The text for the person when the program starts fresh.
+STEPS = [(None, None), ("look", None), ("beside", None), ("same-size", CHANGED), ("replace", CHANGED),
+         ("power", MAYBE)]
 
 
 class Computer:
@@ -103,7 +107,10 @@ class Computer:
             run.stop()
         check_fs_clean(self.disk)
 
-    def use(self, run, index, label, home, what, continues):
+    def use(self, run, index, label, home, what, text):
+        if text == MAYBE and label == "Windows":
+            text = None
+        continues = text is None
         began, at = time.monotonic(), len(run.text())
         surface, continued = run.start_app(index)
         took = time.monotonic() - began
@@ -115,8 +122,8 @@ class Computer:
         said = [line for line in run.text()[at:].splitlines() if "[home-mark]" in line]
         if what != "first start" and not continued:
             print(f"    {said}", flush=True)
-            if not said:
-                self.faults.append(f"{label}, {what}: CranOS gives no reason for the fresh start")
+            if text and not any(text in line for line in said):
+                self.faults.append(f"{label}, {what}: CranOS does not say {text!r}")
         note = vfs(run.d, "read", f"{home}/note").get("text")
         assert note in ("one", "two"), note
         run.close_app(surface)
@@ -137,12 +144,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cranos-other-system-", dir=args.work) as directory:
         computer = Computer(Path(directory), args)
         computer.other_system("fill")
-        computer.cranos("fill", lambda *program: computer.use(*program, "first start", False))
-        for step, continues in STEPS:
+        computer.cranos("fill", lambda *program: computer.use(*program, "first start", ""))
+        for step, text in STEPS:
             if step:
                 computer.other_system(step)
             what = f"after the step {step} of the other system" if step else "without another system"
-            computer.cranos(step, lambda *program: computer.use(*program, what, continues))
+            computer.cranos(step, lambda *program: computer.use(*program, what, text))
         assert not computer.faults, "\n".join(computer.faults)
     print("PASS a program continues after another system used its disk, and starts fresh after a change")
 

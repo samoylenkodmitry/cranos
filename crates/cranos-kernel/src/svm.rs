@@ -3894,7 +3894,7 @@ unsafe fn run_guest_64_ex(
 
 struct RunGuestExtras {
     demand_premap: Option<(u64, usize)>,
-    storage_service: Option<(u64, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
+    storage_service: Option<Vec<cranos_runtime::storage_service::LeasedPartitionSlot>>,
     snapshot_capture: Option<String>,
     smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     snapshot_restore: Option<(
@@ -4243,8 +4243,8 @@ async unsafe fn run_guest_sliced_ex(
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
     }
-    if let Some((generation, ref slots)) = storage_service {
-        mmio_bus.attach_storage_partitions(generation, slots);
+    if let Some(ref slots) = storage_service {
+        mmio_bus.attach_storage_partitions(slots);
     }
     let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {
@@ -5806,6 +5806,7 @@ pub async fn run_installed_with_handoff(
                 Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                     len: f.size(),
                     channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
+                    waits: false,
                 },
                 None => crate::svm_mmio::BlkBacking::Slice(&[]),
             };
@@ -6263,6 +6264,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::svm_mmio::BlkBacking::ApProxy {
                 len: blk_ro_file.size(),
                 channel: &AP_GPU_BLK_CHANNEL,
+                waits: false,
             },
             None,
             Some((
@@ -6283,6 +6285,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::svm_mmio::BlkBacking::ApProxy {
                 len: blk_ro_file.size(),
                 channel: &AP_GPU_BLK_CHANNEL,
+                waits: true,
             },
             Some((ap_apic_id, blk_ro_file)),
             None,
@@ -6588,6 +6591,7 @@ async fn workspace_job_ex(
             Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                 len: f.size(),
                 channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
+                waits: false,
             },
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
@@ -6997,7 +7001,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 write_desc(gbase, 0x30000, 0, 0x33000, 16, 1, 1);
                 write_desc(gbase, 0x30000, 1, 0x34000, 512, 3, 2);
                 write_desc(gbase, 0x30000, 2, 0x35000, 1, 2, 0);
-                // Block OUT request for sector 0 (head 3, must return UNSUPP = 3).
+                // Block OUT request for sector 0 (head 3, must return UNSUPP = 2).
                 wr_u32(gbase, 0x33040, 1);
                 wr_u64(gbase, 0x33048, 0);
                 wr_u8(gbase, 0x35001, 0xFF);
@@ -7028,7 +7032,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
         && tx_used == 1
         && blk_used == 2
         && blk_st_in == 0
-        && blk_st_out == 3
+        && blk_st_out == 2
         && r.virtio_blk_reads == 1
         && r.virtio_blk_writes_rejected == 1
         && r.virtio_notifies == 3
@@ -7932,7 +7936,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
             None,
             RunGuestExtras {
                 demand_premap: initrd_premap,
-                storage_service: Some((generation, slots)),
+                storage_service: Some(slots),
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: None,

@@ -42,8 +42,13 @@ SCRIPTS = {
 }
 # The types of the files that Chrome takes. The guest opens a later file only with this list.
 TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
-# launch.sh gives this file to an image with the font settings of an earlier builder.
-TEXTS = {"cranos/fonts.conf": ("fonts.conf", "launch.sh"), "cranos/bus.conf": ("bus.conf", BUS)}
+# launch.sh gives the first file to an image with the font settings of an earlier builder. The last one
+# has the settings of ALSA for the programs of a guest with sound.
+TEXTS = {
+    "cranos/fonts.conf": ("fonts.conf", "launch.sh"),
+    "cranos/bus.conf": ("bus.conf", BUS),
+    "etc/asound.conf": ("asound.conf", "vr_audio"),
+}
 # A click on a link goes to the desktop. launch.sh adds this folder to an image that has no program
 # of CranOS for links.
 LINKS = {

@@ -74,6 +74,7 @@ pub mod iommu_domain;
 pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
+pub mod lid;
 pub mod linux_app;
 pub mod lock;
 #[cfg(all(

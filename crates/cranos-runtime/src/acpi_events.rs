@@ -37,8 +37,8 @@ impl Events {
         let (mut devices, mut notes, mut usual) = (Vec::new(), Vec::new(), false);
         for table in tables {
             let code = table.get(HEADER..).unwrap_or(&[]);
+            devices.extend(buttons(code));
             for at in 0..code.len() {
-                devices.extend(button_at(&code[at..]));
                 usual |= controller_at(&code[at..]);
                 if let Some((query, body)) = query_at(&code[at..]) {
                     notes.extend((0..body.len()).filter_map(|at| notify_at(&body[at..])).map(
@@ -49,11 +49,11 @@ impl Events {
         }
         let mut found = Vec::new();
         for note in notes.iter().filter(|_| usual) {
-            let device = devices.iter().find(|(name, _)| *name == note.target);
+            let device = devices.iter().find(|(name, ..)| *name == note.target);
             // Only a display has both of these values.
             let shows = |value| notes.iter().any(|other| other.target == note.target && other.value == value);
             let event = match (note.value, device) {
-                (0x80, Some((_, event))) => *event,
+                (0x80, Some((_, event, _))) => *event,
                 (0x86, None) if shows(0x87) => Event::Brighter,
                 (0x87, None) if shows(0x86) => Event::Darker,
                 _ => continue,
@@ -89,15 +89,20 @@ fn device_at(code: &[u8]) -> Option<(Name, u32, &[u8])> {
     Some((name, u32::from_be_bytes(id.try_into().ok()?), body))
 }
 
-fn button_at(code: &[u8]) -> Option<(Name, Event)> {
-    let (name, id, _) = device_at(code)?;
+/// Returns the name, the event and the body of each button in the code of a table.
+pub(crate) fn buttons(code: &[u8]) -> impl Iterator<Item = (Name, Event, &[u8])> {
+    (0..code.len()).filter_map(|at| button_at(&code[at..]))
+}
+
+fn button_at(code: &[u8]) -> Option<(Name, Event, &[u8])> {
+    let (name, id, body) = device_at(code)?;
     let event = match id {
         0x41D0_0C0C => Event::PowerButton,
         0x41D0_0C0E => Event::SleepButton,
         0x41D0_0C0D => Event::Lid,
         _ => return None,
     };
-    Some((name, event))
+    Some((name, event, body))
 }
 
 fn controller_at(code: &[u8]) -> bool {

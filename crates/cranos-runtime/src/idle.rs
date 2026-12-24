@@ -49,6 +49,11 @@ impl Idle {
         core::mem::take(&mut self.dark)
     }
 
+    /// The display turns off now, for example after the lid closed.
+    pub fn rest(&mut self) {
+        self.dark = true;
+    }
+
     /// Returns `true` when the display turns off now. `sound`: the computer plays a film or music.
     pub fn poll(&mut self, now_ns: u64, config: IdleConfig, sound: bool) -> bool {
         if sound && !self.dark {

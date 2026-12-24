@@ -7011,8 +7011,22 @@ fn kernel_main(
             }
         }
         let button = buttons::poll(cpu::now_nanos());
-        if button.is_some() {
+        if button.is_some_and(|event| event != Event::Lid) {
             idle.used(cpu::now_nanos());
+        }
+        match buttons::lid(button == Some(Event::Lid), idle.is_dark(), cpu::now_nanos()) {
+            Some(cranos_runtime::lid::Change::Closed) => {
+                kprintln!("[idle] the lid closed");
+                if system_config::idle().lock {
+                    lock_screen::lock();
+                }
+                idle.rest();
+            }
+            Some(cranos_runtime::lid::Change::Opened) => {
+                kprintln!("[idle] the lid opened");
+                idle.used(cpu::now_nanos());
+            }
+            None => {}
         }
         match button {
             Some(Event::Brighter) => brightness_key = Some(true),

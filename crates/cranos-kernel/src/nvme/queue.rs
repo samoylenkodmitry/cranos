@@ -172,6 +172,7 @@ impl NvmeQueue {
         cmd: NvmeCmd,
         timeout_ms: u64,
     ) -> Result<u32, &'static str> {
+        let _wait = super::pass_time::disk_wait();
         self.prepare()?;
         let cid = self.submit(cmd);
         let deadline = cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));

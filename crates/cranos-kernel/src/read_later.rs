@@ -1,11 +1,12 @@
 //! Runs a reader of files while the desktop goes on. `cranos_runtime::read_later` has the idea.
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::Poll;
 
-use cranos_runtime::read_later::{Answers, Question, Request};
+use cranos_runtime::read_later::{Answers, Parts, Question, Request};
 use cranos_runtime::storage_rpc::VfsMessage;
 
 use crate::nvme::{self, OpenDisk};
@@ -80,6 +81,17 @@ pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
             (answers, writes) = (Answers::default(), crate::fat32::writes());
         }
     }
+}
+
+/// Reads a whole file of a Linux disk. The memory holds one part of it twice.
+pub async fn ext4_file(path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let mut file = read_later(|| crate::ext4::OpenFile::open(path)).await?;
+    let mut parts = Parts::new(file.size(), limit)?;
+    while let Some((at, part)) = parts.next_part() {
+        let read = read_later(|| file.read_at(at, part)).await?;
+        parts.took(read)?;
+    }
+    Ok(parts.bytes)
 }
 
 /// A look at the disks for a window. A new one replaces it.

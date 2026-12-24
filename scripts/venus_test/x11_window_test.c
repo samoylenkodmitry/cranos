@@ -10,17 +10,14 @@
 
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 static Status query_tree(Display *, Window, Window *, Window *, Window **, unsigned *);
-static Status window_attributes(Display *, Window, XWindowAttributes *);
 #define CRANOS_X11_CALL_TEST
 #define XQueryTree query_tree
-#define XGetWindowAttributes window_attributes
 #include "../linux_app/x11.c"
-#undef XGetWindowAttributes
 #undef XQueryTree
 
 static Display *client;
 static Window stable, victim;
-static unsigned scans, lost_before_attributes, lost_before_property;
+static unsigned scans, lost_before_attributes;
 static uint64_t reported_windows, reported_flags;
 static Window covered, cover;
 static unsigned keycode;
@@ -70,9 +67,8 @@ static void destroy(void) {
 static Status query_tree(Display *d, Window root, Window *r, Window *p, Window **children, unsigned *n) {
     // Check the host's last observation before the next scan creates a new window.
     if (scans != 0) {
-        int only_stable = scans == 2 || scans == 4;
-        assert(reported_windows == (only_stable ? 1u : 2u));
-        assert(reported_flags == (SURFACE_META_ASKS | SURFACE_META_LAYOUTS | (only_stable ? SURFACE_META_CSD : 0)));
+        assert(reported_windows == (scans == 2 ? 1u : 2u));
+        assert(reported_flags == (SURFACE_META_ASKS | SURFACE_META_LAYOUTS));
     }
     if (!victim)
         victim = window(100);
@@ -80,17 +76,6 @@ static Status query_tree(Display *d, Window root, Window *r, Window *p, Window *
     if (++scans == 2) {
         destroy();
         ++lost_before_attributes;
-    }
-    return ok;
-}
-
-static Status window_attributes(Display *d, Window w, XWindowAttributes *attr) {
-    int last = scans == 4 && w == victim;
-    Status ok = XGetWindowAttributes(d, w, attr);
-    if (last) {
-        assert(ok);
-        destroy();
-        ++lost_before_property;
     }
     return ok;
 }
@@ -111,8 +96,8 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         reported_flags = ptr;
     }
     if (scans == 6) {
-        assert(lost_before_attributes == 1 && lost_before_property == 1);
-        puts("PASS window count and decorations after destruction during either lookup");
+        assert(lost_before_attributes == 1);
+        puts("PASS the number of windows after the end of a window during the lookup");
         XDestroyWindow(client, stable);
         XDestroyWindow(client, victim);
         covered = window(0);
@@ -207,11 +192,6 @@ int main(void) {
     assert(client);
     stable = window(0);
     assert(stable);
-    // The lower window draws its own title. The upper window has no Motif hints.
-    Atom motif = XInternAtom(client, "_MOTIF_WM_HINTS", False);
-    unsigned long hints[5] = {2, 0, 0, 0, 0};
-    XChangeProperty(client, stable, motif, motif, 32, PropModeReplace,
-                    (const unsigned char *)hints, 5);
     // A window manager places the windows. The bridge then reads the window list for the host only.
     XChangeProperty(client, DefaultRootWindow(client), XInternAtom(client, "_NET_SUPPORTING_WM_CHECK", False),
                     XA_WINDOW, 32, PropModeReplace, (const unsigned char *)&stable, 1);

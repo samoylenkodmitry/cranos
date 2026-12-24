@@ -1,9 +1,10 @@
 use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, FileMap, FsKind, FsProbe, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
-    STORAGE_PART_MMIO_STRIDE, StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled,
+    CLAIMED_WRITE, DirectRead, FileMap, FsKind, FsProbe, PartitionDesc, PartitionOwner, Restarts,
+    STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE, StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled,
     parts_from_bytes, parts_to_bytes,
 };
+use cranos_runtime::unsaved_files::Unsaved;
 
 fn make_part(vol: &str, disk: usize, start: u64, len: u64, fs: FsKind, is_esp: bool) -> PartitionDesc {
     PartitionDesc {
@@ -110,7 +111,8 @@ fn enforces_single_owner_exclusivity_bounds_and_clean_handback() {
     assert!(table.active_service_vol("vol0").is_none());
     assert!(table.is_owned_by_service("vol0"));
     // Nobody else may read the disk before the service has written its last changes.
-    assert!(table.is_unmounting("vol0"));
+    assert_eq!(table.direct_read("vol0"), DirectRead::AfterUnmount);
+    assert_eq!(table.direct_read("ntfs2"), DirectRead::AfterUnmount);
     // The unmount writes to vol0. A read-only volume stays read-only.
     assert!(table.bounds_check_io(gen1, 0, 4096, 4096, true).is_ok());
     assert!(table.bounds_check_io(gen1, 1, 0, 512, true).is_err());
@@ -122,9 +124,11 @@ fn enforces_single_owner_exclusivity_bounds_and_clean_handback() {
     assert_eq!(table.active_service_vol("vol0"), Some((gen1, true)));
     assert_eq!(table.active_service_vol("ntfs2"), Some((gen1, false)));
     assert_eq!(table.begin_unmount(gen1), 4);
-    assert_eq!(table.release_service_generation(gen1), 4);
+    table.unmounted(gen1);
+    assert_eq!(table.direct_read("vol0"), DirectRead::Allowed);
+    assert_eq!(table.release_service_generation(gen1, 1), 4);
     assert!(!table.is_owned_by_service("vol0"));
-    assert!(!table.is_unmounting("vol0"));
+    assert_eq!(table.direct_read("vol0"), DirectRead::Allowed);
     assert!(table.claim_legacy_range(0, 2 * gib, 64 << 20).is_ok());
 
     // Next storage-service generation skips vol0 while legacy CRANVOL1 holds it.
@@ -188,10 +192,10 @@ fn two_services_cannot_use_the_volumes_of_each_other() {
     assert!(table.confirm_mounted(first, "vol0", true) && table.confirm_mounted(second, "vol2", true));
     assert_eq!(table.active_service_vol("vol0"), Some((first, true)));
     // Its end takes away only its own volumes.
-    assert_eq!(table.release_service_generation(second), 1);
+    assert_eq!(table.release_service_generation(second, 1), 1);
     assert_eq!((table.active_service_vol("vol0"), table.active_service_vol("vol2")), (Some((first, true)), None));
     assert_eq!(table.protector_of("/vol0/a"), Some(first));
-    table.release_service_generation(first);
+    table.release_service_generation(first, 1);
     assert!(!table.has_protector());
 }
 
@@ -297,7 +301,7 @@ fn the_owner_of_the_partition_tells_the_blocks() {
     assert_eq!(map(&table), is(FileMap::Service(first)));
     table.begin_unmount(first);
     assert_eq!(map(&table), is(FileMap::Later));
-    table.release_service_generation(first);
+    table.release_service_generation(first, 1);
     assert_eq!(map(&table), is(FileMap::Host));
     let (second, _) = table.claim_partitions_for_service();
     assert!(second != first && table.confirm_mounted(second, "vol0", false));
@@ -366,4 +370,63 @@ fn a_volume_keeps_its_number() {
         assert_eq!((fat.kind(), fat.volume_id()), (FsKind::Vfat, &id[..4]));
     }
     assert!(FsProbe::EMPTY.volume_id().is_empty());
+}
+
+#[test]
+fn a_disk_after_a_crash_waits_for_the_next_mount() {
+    let mut table = StorageLeaseTable::new();
+    for (vol, disk) in [("vol0", 0), ("vol1", 1)] {
+        assert!(table.register_partition(make_part(vol, disk, GIB, GIB, FsKind::Ext4, false)));
+    }
+    let reads = |table: &StorageLeaseTable| ["vol0", "vol1", "vol9"].map(|vol| table.direct_read(vol));
+    let lost = |table: &StorageLeaseTable, at| ["vol0", "vol1"].map(|vol| table.lost_changes(vol, Unsaved::at(at)));
+    use DirectRead::{AfterMount, AfterUnmount, Allowed};
+    assert_eq!(reads(&table), [Allowed; 3]);
+
+    // The service could only read vol1, so its crash changes nothing there.
+    let (first, _) = table.claim_partitions_for_service();
+    assert!(table.confirm_mounted(first, "vol0", true) && table.confirm_mounted(first, "vol1", false));
+    assert!(!table.is_asked_to_end(first) && !table.needs_mount());
+    // Programs learn it at the end of the guest. The lease can end later.
+    table.service_ended(first, 100);
+    assert_eq!(reads(&table), [AfterMount, Allowed, Allowed]);
+    assert!(table.needs_mount() && table.is_owned_by_service("vol0"));
+    table.release_service_generation(first, 105);
+    assert_eq!((reads(&table), table.last_crash("vol0")), ([AfterMount, Allowed, Allowed], Some(100)));
+    assert!(table.needs_mount() && !table.is_owned_by_service("vol0"));
+    assert_eq!((lost(&table, 100), lost(&table, 101)), ([true, false], [false; 2]));
+
+    // The next service ends before it mounted the disk. No program could write.
+    let (second, _) = table.claim_partitions_for_service();
+    assert_eq!(reads(&table), [AfterMount, Allowed, Allowed]);
+    table.release_service_generation(second, 120);
+    assert!(table.needs_mount());
+    assert_eq!((table.last_crash("vol0"), table.last_crash("vol1")), (Some(100), None));
+
+    // The mount repairs the disk. The lost changes stay lost.
+    let (third, _) = table.claim_partitions_for_service();
+    assert!(table.confirm_mounted(third, "vol0", true));
+    assert_eq!(table.direct_read("vol0"), Allowed);
+    assert_eq!((lost(&table, 100), lost(&table, 130)), ([true, false], [false; 2]));
+
+    // An unmount that fails leaves the disk like a crash.
+    table.begin_unmount(third);
+    assert!(table.is_asked_to_end(third) && !table.is_asked_to_end(second));
+    assert_eq!(table.direct_read("vol0"), AfterUnmount);
+    table.release_service_generation(third, 200);
+    assert_eq!((table.direct_read("vol0"), table.last_crash("vol0")), (AfterMount, Some(200)));
+
+    // The guest can end before CranOS reads its answer.
+    table.unmounted(third);
+    assert_eq!((reads(&table), table.last_crash("vol0")), ([Allowed; 3], Some(100)));
+}
+
+#[test]
+fn a_service_that_ends_again_and_again_stays_off() {
+    const SECOND: u64 = 1_000_000_000;
+    let mut restarts = Restarts::new();
+    let next = [100, 103, 110, 120].map(|now| restarts.after_crash(now * SECOND).map(|at| at / SECOND));
+    assert_eq!(next, [Some(100), Some(105), Some(118), None]);
+    assert_eq!(restarts.after_crash(121 * SECOND), None, "a person started it");
+    assert_eq!(restarts.after_crash(800 * SECOND), Some(800 * SECOND), "it worked for a long time");
 }

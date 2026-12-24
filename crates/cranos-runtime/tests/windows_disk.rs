@@ -95,6 +95,6 @@ fn the_service_opens_the_disks_of_windows_for_reading() {
         for slot in &slots {
             assert_eq!(slot.serial.ends_with(":ro"), !slot.rw, "{}", slot.serial);
         }
-        table.release_service_generation(generation);
+        table.release_service_generation(generation, 1);
     }
 }

@@ -41,7 +41,7 @@
 #define CRANOS_MODAL_RUN             2U
 
 /* CranosWindowMetaV2.flags */
-#define CRANOS_META_FLAG_CSD         (1U << 0)
+/* Bit 0 belongs to Windows: the picture has the title bar of Windows. */
 #define CRANOS_META_FLAG_RESIZABLE   (1U << 1)
 #define CRANOS_META_FLAG_GRAB_INPUT  (1U << 2)
 #define CRANOS_META_FLAG_ANCHOR_RECT (1U << 3)

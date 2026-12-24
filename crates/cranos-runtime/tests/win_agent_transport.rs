@@ -1186,6 +1186,7 @@ fn windows_resize_request_end_to_end_backpressure_refused_resize_and_reconnect()
         } => (host_id, host_token),
         other => panic!("expected Mapped, got {other:?}"),
     };
+    assert!(table.by_host_id(host_id).unwrap().has_frame, "Windows draws the title bar");
     assert!(table.set_window_numbered_resizes(host_id, true));
 
     let negotiated_caps = guest_proto::FIRST_PROOF_AGENT_CAPS & FIRST_PROOF_HOST_CAPS;

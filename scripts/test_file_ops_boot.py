@@ -34,7 +34,7 @@ from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_shell_boot import turns_off
-from test_storage_faults_boot import BUILD, start, vfs, wait_stopped
+from test_storage_faults_boot import BUILD, next_start, start, vfs
 from test_task_boot import probe
 
 SECTOR = 512
@@ -526,7 +526,7 @@ def after_power(tmp):
 def end_in_a_change(f, disk):
     """Each round ends the storage guest at another request of one change."""
     wait_for_states(f)
-    start(f.client)
+    runs = start(f.client)
     lost = set()
     for round_ in range(6):
         for step in range(40):
@@ -536,17 +536,16 @@ def end_in_a_change(f, disk):
             state = f.end(f.begin("trash", f"/vol0/docs/{name}"))
             if state["state"] == "failed":
                 lost.add(state["message"].replace(name, "<name>"))
-                wait_stopped(f.client)
-                start(f.client)
+                runs = next_start(f.client, runs)
                 places = [path for path in (f"/vol0/docs/{name}", f"/vol0/.Trash-0/files/{name}") if f.text(path) == name]
                 assert len(places) == 1, (name, places, state)
                 print(f"  {state['message']} The file is in {places[0]}", flush=True)
                 break
         else:
             raise AssertionError("the storage guest did not end")
-        if json.loads(f.client.get("/storage/service")[0])["state"] != "ready":
-            wait_stopped(f.client)
-            start(f.client)
+        state = json.loads(f.client.get("/storage/service")[0])
+        if (state["state"], state["generation"]) != ("ready", runs):
+            runs = next_start(f.client, runs)
     assert lost, "no change ended in the middle"
 
 
@@ -819,13 +818,12 @@ def after_move(tmp):
 
 def end_in_a_move(f, disk):
     """The storage guest ends at its 61st request, in the middle of a move."""
-    start(f.client)
+    runs = start(f.client)
     other = copy_volumes(f)["other"]
     state = f.end(f.begin("move", "/vol0/docs/set", to=f"/{other}"))
     print(f"  {state['message']}", flush=True)
     assert state["state"] == "failed" and "stopped answering" in state["message"], state
-    wait_stopped(f.client)
-    start(f.client)
+    runs = next_start(f.client, runs)
     names = f.names(f"/{other}")
     assert "set" not in names and len(f.names("/vol0/docs/set/deep")) == SET_FILES // 2, names
     # The window shows the rest of the lost copy, although its name starts with a dot.
@@ -837,8 +835,7 @@ def end_in_a_move(f, disk):
     f.d.post("/desktop", dict(action="close", app="files"))
     while f.text("/vol0/docs/report.txt"):
         pass
-    wait_stopped(f.client)
-    start(f.client)
+    runs = next_start(f.client, runs)
     # The next copy into this folder removes the rest.
     f.change("copy", "/vol0/docs/report.txt", to=f"/{other}")
     names = f.names(f"/{other}")

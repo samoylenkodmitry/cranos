@@ -886,7 +886,8 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     srv.hypercall = prev_hc;
 }
 
-/* Reads one configure event of `top` and returns its states as bits. */
+/* Reads one configure event of `top` and returns its states as bits. The program always learns that it
+ * draws no edge and no shadow. */
 static uint32_t configured(struct wl_resource *top) {
     uint32_t msg[64], states = 0;
     wl_client_flush(client);
@@ -894,7 +895,52 @@ static uint32_t configured(struct wl_resource *top) {
     assert(msg[0] == wl_resource_get_id(top) && (msg[1] & 0xffff) == XDG_TOPLEVEL_CONFIGURE);
     for (uint32_t i = 0; i < msg[4] / 4; ++i)
         states |= 1U << msg[5 + i];
-    return states;
+    const uint32_t sides = 1U << XDG_TOPLEVEL_STATE_TILED_LEFT | 1U << XDG_TOPLEVEL_STATE_TILED_RIGHT |
+                           1U << XDG_TOPLEVEL_STATE_TILED_TOP | 1U << XDG_TOPLEVEL_STATE_TILED_BOTTOM;
+    assert((states & sides) == sides);
+    return states & ~sides;
+}
+
+/* Reads one event with one number. Returns the object of the event. */
+static struct wl_resource *answered(uint32_t number) {
+    uint32_t msg[4];
+    wl_client_flush(client);
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) == 12);
+    assert(msg[1] == 12u << 16 && msg[2] == number);
+    return wl_client_get_object(client, msg[0]);
+}
+
+/* The desktop draws the title bar of each program, also when the program asks for its own one. */
+static void check_title_bars(void) {
+    const uint32_t desktop = ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    int prev_v2 = srv.wm_v2;
+    srv.wm_v2 = 1;
+    drain_wire();
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
+    xdg_deco_mgr_get_toplevel_decoration(client, NULL, 0, s->xdg_toplevel);
+    struct wl_resource *bar = answered(desktop);
+    xdg_deco_impl.set_mode(client, bar, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    assert(answered(desktop) == bar);
+    xdg_deco_impl.unset_mode(client, bar);
+    assert(answered(desktop) == bar);
+    wl_resource_destroy(bar);
+    drain_wire();
+
+    bind_kde_decoration_mgr(client, &srv, 1, 0);
+    struct wl_resource *manager = answered(KDE_DECORATION_SERVER);
+    kde_decoration_manager_impl.create(client, manager, 0, s->resource);
+    bar = answered(KDE_DECORATION_SERVER);
+    assert(bar != manager);
+    kde_decoration_impl.request_mode(client, bar, 1);
+    assert(answered(KDE_DECORATION_SERVER) == bar);
+    wl_resource_destroy(bar);
+    wl_resource_destroy(manager);
+    drain_wire();
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    puts("PASS the desktop draws the title bar of each program");
 }
 
 /* GTK 4 can close a window and open it again on the same surface. It then waits for a first size again. */
@@ -1449,6 +1495,7 @@ int main(void) {
 
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
+    check_title_bars();
     check_v2_title_bar_buttons();
     check_window_comes_back();
     check_v2_fullscreen();

@@ -33,6 +33,7 @@
 #include <vulkan/vulkan.h>
 
 #include "nvenc_protocol.h"
+#include "worker_user.h"
 
 #ifndef CUDA_EXTERNAL_MEMORY_DEDICATED
 #define CUDA_EXTERNAL_MEMORY_DEDICATED 0x1u
@@ -2266,7 +2267,9 @@ static int serve_client(int fd, bool *out_shutdown) {
 
 static void start_client(int fd, int srv, int child_events, const sigset_t *old_mask) {
     if (atomic_load(clients) >= MAX_CONNECTIONS) return;
+    static uint32_t sessions;
     pid_t listener = getpid();
+    sessions++;
     atomic_fetch_add(clients, 1);
     pid_t pid = fork();
     if (pid < 0) {
@@ -2278,6 +2281,10 @@ static void start_client(int fd, int srv, int child_events, const sigset_t *old_
     close(child_events);
     close(g_stop_pipe[1]);
     g_stop_pipe[1] = -1;
+    if (!take_user(ENCODER_USER(sessions))) {
+        perror("nvenc: user of a session");
+        _exit(1);
+    }
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != listener ||
         sigprocmask(SIG_SETMASK, old_mask, NULL)) _exit(1);
     bool shutdown_req = false;

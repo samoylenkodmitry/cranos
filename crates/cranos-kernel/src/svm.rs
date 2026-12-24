@@ -6101,6 +6101,10 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
     Ok((arc, false))
 }
 
+/// The graphics service for a computer without a card that CranOS can pass on. Its Vulkan driver uses the
+/// processor. The emulator tests draw with it.
+const SOFTWARE_GPU_SERVICE: &str = "vol0:/cranos/software-gpu-service.img";
+
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
 pub async fn run_gpu_service_vm() -> Result<(), String> {
@@ -6110,12 +6114,19 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     if crate::iommu::is_quarantined() {
         return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
     }
-    let info = crate::iommu::probe_ivrs()?;
-    crate::nvgpu_qwen4::unload_active();
-    let _ = crate::nvgpu::unload_gsp()?;
-    crate::vram_arbiter::reset_gop_scratch();
-    #[cfg(feature = "wgpu-custom")]
-    crate::wgpu_custom::reset_gr_fault();
+    // An image with a processor driver works without a card.
+    let software = || crate::ext4::OpenFile::open(SOFTWARE_GPU_SERVICE).ok();
+    let (card, software) = match crate::iommu::probe_ivrs() {
+        Ok(info) => (Some(info), None),
+        Err(why) => (None, Some(software().ok_or(why)?)),
+    };
+    if card.is_some() {
+        crate::nvgpu_qwen4::unload_active();
+        let _ = crate::nvgpu::unload_gsp()?;
+        crate::vram_arbiter::reset_gop_scratch();
+        #[cfg(feature = "wgpu-custom")]
+        crate::wgpu_custom::reset_gr_fault();
+    }
 
     let assets_start_ns = crate::cpu::now_nanos();
     let (bzimage, k_cached) = read_vm_boot_asset(STOCK_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
@@ -6132,11 +6143,15 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(
-        crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
-            .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
-            .map_err(|e| format!("open gpu-service.img: {e}"))?,
-    );
+    let image = software.map_or_else(
+        || {
+            crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
+                .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
+                .map_err(|e| format!("open gpu-service.img: {e}"))
+        },
+        Ok,
+    )?;
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(image);
 
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
@@ -6152,7 +6167,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
-    let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
+    let passthrough_funcs = card
+        .as_ref()
+        .map(|info| cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs))
+        .transpose()?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let arena_cap = crate::mem::model_arena_cap_range().1;
@@ -6269,8 +6287,8 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 deadline_ns: None,
-                gpu_iommu: Some(&info),
-                pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
+                gpu_iommu: card.as_ref(),
+                pci_passthrough: passthrough_funcs.as_ref().map(|funcs| PciPassthroughMode::BareMetal(funcs)),
                 gpu_service_ctrl: true,
                 direct_gpu: false,
                 dedicated_ap,

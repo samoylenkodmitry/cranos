@@ -140,15 +140,19 @@ fn a_timer_without_sense_keeps_the_first_rate() {
 fn a_person_reads_both_rates() {
     let first = First { hz: 4_724_100_000, agree: true };
     assert_eq!(
-        text("pit", first, TRUE_HZ, TRUE_HZ),
+        text("pit", first, TRUE_HZ, TRUE_HZ, false),
         "3493.3 MHz, from the ACPI timer. At the start the PIT timer gave 4724.1 MHz."
     );
     assert_eq!(
-        text("amd_p0", First { hz: 3_500_000_000, agree: true }, 0, 3_500_000_000),
+        text("amd_p0", First { hz: 3_500_000_000, agree: true }, 0, 3_500_000_000, false),
         "3500.0 MHz, from the processor (P-state). No second timer checked it."
     );
     assert_eq!(
-        text("pit", First { agree: false, ..first }, TRUE_HZ, first.hz),
+        text("pit", first, 0, first.hz, true),
+        "4724.1 MHz, from the PIT timer. The check with a second timer runs."
+    );
+    assert_eq!(
+        text("pit", First { agree: false, ..first }, TRUE_HZ, first.hz, false),
         "4724.1 MHz, from the PIT timer. The ACPI timer gave 3493.3 MHz and did not repeat it. The first measurements did not agree."
     );
 }

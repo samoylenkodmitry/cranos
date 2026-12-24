@@ -186,8 +186,9 @@ impl Check {
 }
 
 /// The rates of the processor clock as a person reads them. `source` gave the first rate, `timer` is the
-/// last result of the ACPI timer or zero, and the clock runs with `used`.
-pub fn text(source: &str, first: First, timer: u64, used: u64) -> String {
+/// last result of the ACPI timer or zero, and the clock runs with `used`. `runs` is true before the end
+/// of the check.
+pub fn text(source: &str, first: First, timer: u64, used: u64, runs: bool) -> String {
     let mhz = |hz: u64| format!("{}.{} MHz", hz / 1_000_000, hz / 100_000 % 10);
     let source = match source {
         "crystal" => "the processor (CPUID 15h)",
@@ -201,6 +202,7 @@ pub fn text(source: &str, first: First, timer: u64, used: u64) -> String {
     let first = mhz(first.hz);
     let used_text = mhz(used);
     match timer {
+        _ if runs => format!("{used_text}, from {source}. The check with a second timer runs.{doubt}"),
         0 => format!("{used_text}, from {source}. No second timer checked it.{doubt}"),
         timer if timer == used => format!("{used_text}, from the ACPI timer. At the start {source} gave {first}.{doubt}"),
         timer => format!("{used_text}, from {source}. The ACPI timer gave {} and did not repeat it.{doubt}", mhz(timer)),

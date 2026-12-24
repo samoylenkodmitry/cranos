@@ -613,6 +613,7 @@ pub fn poll_rate() {
             rate.timer_hz = hz;
             CLOCK[1].set(clock().with_rate(unsafe { _rdtsc() }, hz));
             CORRECTED.store(true, Ordering::Release);
+            crate::smp::correct_timers(first, hz);
             rate.result = "corrected";
             kprintln!(
                 "[clock] TSC {:.3} MHz by the ACPI timer after {} ms, {} gave {:.3} MHz, {:+} ppm",
@@ -647,8 +648,9 @@ pub async fn final_rate() {
 pub fn clock_text() -> (bool, alloc::string::String) {
     let rate = RATE.lock();
     let first = First { hz: CLOCK[0].get().hz, agree: rate.agree };
-    let good = CORRECTED.load(Ordering::Acquire) || rate.timer_hz == 0 && rate.agree;
-    (good, clock_rate::text(rate.source, first, rate.timer_hz, tsc_hz()))
+    let runs = rate.check.is_some();
+    let good = runs || CORRECTED.load(Ordering::Acquire) || rate.timer_hz == 0 && rate.agree;
+    (good, clock_rate::text(rate.source, first, rate.timer_hz, tsc_hz(), runs))
 }
 
 /// The rates for `GET /health`.

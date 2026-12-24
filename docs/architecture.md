@@ -186,6 +186,7 @@ A hardware test starts with the machine off and no guest in RAM. The test measur
 | Restore after power-off | The app resumes with its saved draft. Cancelling the restore leaves that draft available at the next launch. |
 | Two dedicated containers from one template | A change to one app's private state leaves the other instance unchanged. |
 | Two apps in one shared container | The second launch reuses the running group. Closing the first app leaves the second window responsive. |
+| A guest cannot save a session with the GPU active | The app keeps its unsaved work available. The desktop offers a chance to save it or cancel the close. |
 
 Each guest system needs its own results. The [Linux template test](../scripts/test_base_template_boot.py) exercises separate groups from one template. The [Windows boot test](../scripts/test_uefi_vm_boot.py) exercises the guest platform.
 
@@ -202,6 +203,7 @@ Each guest system needs its own results. The [Linux template test](../scripts/te
 | The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
+| The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. A close on this path can lose unsaved work. | 5, 9 | 111 |
 | A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
 | Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
 | The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |

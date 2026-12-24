@@ -338,3 +338,76 @@ fn a_request_that_cannot_work_sends_nothing() {
     // A full card is no reason to lose the queues.
     service.taken(MemoryKind::Card, 1, words(&[1, 0x21_0000_0000]));
 }
+
+#[test]
+fn is_open_is_positive_and_timed_out_unblocks_close() {
+    let mut service = Service::new();
+    assert!(!service.link.is_open(), "closed is not open");
+    service.link.open().unwrap();
+    let open_seq = service.next(Opcode::CardOpen).header.seq;
+    assert!(!service.link.is_open(), "pending open is not open");
+
+    // An unanswered Open timing out becomes Lost, consumes a late reply once, and closes cleanly.
+    service.link.timed_out();
+    assert!(!service.link.is_open());
+    assert!(service.link.is_lost());
+    assert_eq!(service.link.answer().and_then(Result::err), Some(CardError::Lost));
+    service.say(Opcode::CardOpen, open_seq, WireStatus::WorkerDead, Vec::new()).unwrap();
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed());
+
+    // Real open transitions is_open() to true, and leave() clears it immediately.
+    let card = service.opened();
+    assert!(service.link.is_open());
+    let shared = service.taken(MemoryKind::Shared, 4096, share_answer(1, 0x21_0000_0000, 100, 1));
+    service.link.take(MemoryKind::Card, 4096).unwrap();
+    let take_seq = service.next(Opcode::CardTake).header.seq;
+    let used = shared.shared.as_ref().unwrap().enter().unwrap();
+    service.link.timed_out();
+    assert!(!service.link.is_open());
+    assert!(service.link.is_lost());
+    assert_eq!(service.link.answer().and_then(Result::err), Some(CardError::Lost));
+    assert!(!shared.shared.as_ref().unwrap().is_free());
+    service.say(Opcode::CardTake, take_seq, WireStatus::WorkerDead, Vec::new()).unwrap();
+    service.link.leave();
+    assert!(!service.link.has_message(), "waits for in-flight SharedUse before CardClose");
+    drop(used);
+    assert!(card.memory.is_free() && shared.shared.as_ref().unwrap().is_free());
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+}
+
+#[test]
+fn queue_loss_during_pause_and_reclaim_holds_allocations_until_close_then_fresh_link_works() {
+    let mut service = Service::new();
+    let card = service.opened();
+    let mut compute_q = CardQueue::new(card.memory.clone(), 0, card.address).unwrap();
+    let slab = service.taken(MemoryKind::Card, 256 << 20, words(&[10, 0x24_0000_0000]));
+    let shared = service.taken(MemoryKind::Shared, 4096, share_answer(11, 0x25_0000_0000, 102, 1));
+
+    // Submit work and simulate worker loss before drain/pause completes.
+    let target = compute_q.next_number();
+    assert_eq!(compute_q.submit(&[1], || ()), Ok(true));
+    assert_eq!(compute_q.has_ended(target), Ok(false));
+    service.lost();
+    // Drain sees QueueError::Gone (never idle!) and rejects CardGive while lost.
+    assert_eq!(compute_q.in_flight(), Err(QueueError::Gone));
+    assert_eq!(service.link.give(slab.id), Err(CardError::Lost));
+    assert_eq!(service.link.give(shared.id), Err(CardError::Lost));
+    assert_eq!(service.reserved, [0, 11], "allocations stay held until CardClose");
+
+    // Close finishes teardown cleanly, and a fresh link immediately accepts the next request.
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+
+    let fresh = service.opened();
+    assert!(service.link.is_open());
+    let next_slab = service.taken(MemoryKind::Card, 64 << 20, words(&[1, 0x20_1000_0000]));
+    assert_eq!(next_slab.id, 1);
+    assert!(fresh.memory.enter().is_some());
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+}

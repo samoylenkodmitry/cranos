@@ -147,6 +147,11 @@ impl CardLink {
         matches!(self.state, State::Closed | State::Dead) && self.pending.is_none()
     }
 
+    /// The worker answered Open and the caller has not begun leaving.
+    pub fn is_open(&self) -> bool {
+        self.state == State::Open && !self.leaves
+    }
+
     pub fn is_lost(&self) -> bool {
         matches!(self.state, State::Lost | State::Dead)
     }
@@ -219,6 +224,17 @@ impl CardLink {
     /// Read-only check for any queued frame or unanswered RPC.
     pub fn has_pending_ops(&self) -> bool {
         self.tx.is_some() || self.pending.is_some()
+    }
+
+    /// Marks an unanswered request as lost so the caller can leave and close cleanly.
+    pub fn timed_out(&mut self) {
+        if self.state == State::Dead {
+            return;
+        }
+        self.end_memory();
+        self.fail(State::Lost);
+        self.tx = None;
+        self.close_when_free();
     }
 
     /// The service has gone. The caller must wait until each memory is free. Then the pages can go to others.

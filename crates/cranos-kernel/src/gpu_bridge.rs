@@ -1456,6 +1456,7 @@ pub fn attach_service_backing(
             svc.host_nvenc.attach_backing(host_regions, service_generation);
             svc.card_link.attach(card_regions);
             svc.bridge = Some(bridge);
+            crate::nvgpu_card::clear_shared_card_unsupported();
             Ok(ServiceBackingGuard { active: true })
         }
         ServiceState::Idle => Err(String::from("GPU-service state idle during backing attach")),
@@ -1536,6 +1537,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
             *guard = ServiceState::Idle;
         }
     }
+    crate::nvgpu_card::clear_shared_card_unsupported();
     if detached_vr_game {
         vr_runtime::on_game_detached();
     }
@@ -3208,6 +3210,7 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
         }
         ServiceState::Idle => Vec::new(),
     };
+    crate::nvgpu_card::clear_shared_card_unsupported();
     if detached_vr_game {
         vr_runtime::on_game_detached();
     }
@@ -3361,12 +3364,11 @@ pub fn is_card_service_ready() -> bool {
     )
 }
 
-/// Returns `true` when the compute-worker card link is currently open and healthy.
+/// Returns `true` when the compute-worker card link is currently open and usable.
 pub fn is_card_link_open() -> bool {
     matches!(
         &*lock_state_ro(),
-        ServiceState::Active(svc)
-            if svc.service_vm_alive && !svc.card_link.is_closed() && !svc.card_link.is_lost()
+        ServiceState::Active(svc) if svc.service_vm_alive && svc.card_link.is_open()
     )
 }
 
@@ -3379,7 +3381,9 @@ pub fn card_is_lost() -> bool {
 }
 
 fn wait_card_answer(timeout_ms: u64) -> Result<CardAnswer, CardError> {
-    let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let now0 = crate::cpu::now_nanos();
+    let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let mut last_pump = now0;
     loop {
         let step = {
             let mut guard = lock_state();
@@ -3400,8 +3404,18 @@ fn wait_card_answer(timeout_ms: u64) -> Result<CardAnswer, CardError> {
         if let Some(ans) = step {
             return ans;
         }
-        if crate::cpu::now_nanos() >= deadline {
+        let now = crate::cpu::now_nanos();
+        if now >= deadline {
+            let mut guard = lock_state();
+            if let ServiceState::Active(svc) = &mut *guard {
+                svc.card_link.timed_out();
+            }
             return Err(CardError::Lost);
+        }
+        if now.saturating_sub(last_pump) >= 4_000_000 {
+            crate::fb::pump_live_without_net();
+            crate::input::poll_serial();
+            last_pump = now;
         }
         crate::tools::tick_gpu_service_once();
         core::hint::spin_loop();
@@ -3509,7 +3523,9 @@ pub fn card_leave(timeout_ms: u64) {
     if wake {
         notify_service_tx_ready();
     }
-    let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let now0 = crate::cpu::now_nanos();
+    let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let mut last_pump = now0;
     loop {
         let mut wake_now = false;
         let done = {
@@ -3533,8 +3549,14 @@ pub fn card_leave(timeout_ms: u64) {
         if wake_now {
             notify_service_tx_ready();
         }
-        if done || crate::cpu::now_nanos() >= deadline {
+        let now = crate::cpu::now_nanos();
+        if done || now >= deadline {
             break;
+        }
+        if now.saturating_sub(last_pump) >= 4_000_000 {
+            crate::fb::pump_live_without_net();
+            crate::input::poll_serial();
+            last_pump = now;
         }
         crate::tools::tick_gpu_service_once();
         core::hint::spin_loop();

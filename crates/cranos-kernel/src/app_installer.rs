@@ -508,7 +508,7 @@ fn cached_target_probe(
         return *res;
     }
     let out_vol = preferred_native_home_vol();
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(&image);
     let res = match GuestDiskFile::open(&disk) {
         Ok(GuestDiskFile::Storage { vol, .. }) if vol == out_vol => {
             let has_aur = ext4::read_container_root_file(&disk, PACKAGE_LIST)
@@ -914,7 +914,7 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
         return Ok(status);
     }
     let out_vol = preferred_native_home_vol();
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(&image);
     let packages = match GuestDiskFile::open(&disk) {
         Ok(GuestDiskFile::Storage { vol, .. }) if vol == out_vol => {
             if in_use { ext4::read_container_root_file(&disk, PACKAGE_LIST)? } else { None }

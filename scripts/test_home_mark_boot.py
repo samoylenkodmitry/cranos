@@ -6,7 +6,8 @@ in each way that a person can use: the desktop writes a file, Files moves a file
 program replaces a file, the settings give the program another home. The storage service also stops
 and starts between two starts.
 A program with an own volume and a temporary start keep their behavior. Every case runs with two
-processors and with one, because CranOS copies the memory in two ways.
+processors and with one, because CranOS copies the memory in two ways. A program with its home on an NTFS
+disk continues too, but not after the storage service stopped. This part needs mkntfs.
 
 --old-storage takes a STORAGE.CPO from before the marks. The program must start fresh then.
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
@@ -26,21 +27,25 @@ from cranos_ctl import CranosClient
 from linux_guest import live_bytes, start_entry
 from make_guest_volume import create
 from make_usb_image import build_image
-from test_file_ops_boot import Files
+from test_file_ops_boot import WINDOWS, Files, write_disk
 from test_pooled_vfs_boot import (NET_CFG, build_data_disk, build_initrd, build_storage_initrd, build_test_image,
-                                  read_launches, start_qemu, vfs, wait_app_released, wait_present, wait_storage_ready)
+                                  start_qemu, vfs, wait_app_released, wait_present, wait_storage_ready)
 from test_rust_app import Desktop
 
 CHANGED = "Keeps started fresh, because its files changed."
+STALE = "Windows started fresh, because its files changed or the computer restarted."
+MOUNTED = "[close] Replaces: CranOS keeps no memory, because it has a folder of the computer"
 CATALOG = """pvfs calc_persist+home=dir:/vol0/homes/one Keeps
 pvfs calc_replace+mount=one=/vol0/homes/one:rw Replaces
 pvfs calc_shared1+home={volume} Volume
 """
+ON_NTFS = "pvfs calc_persist+home=dir:/ntfs0/homes/one Windows\n"
 
 
 class Test:
     def __init__(self, desktop, log):
         self.d, self.log, self.times, self.faults = desktop, log, {}, []
+        self.index, self.vol = 0, "vol0"
         self.d.post("/desktop", {"action": "workspace", "id": 2})
         wait_storage_ready(self.d)
         self.memory = live_bytes(self.d)
@@ -85,20 +90,19 @@ class Test:
     def expect(self, what, home, continues, look=None):
         """The program continues, or it starts fresh and leaves a note in its home."""
         before = self.starts(home)
-        text = self.use(0, look)
+        text = self.use(self.index, look)
         new = self.starts(home) - before
         self.check(new == (0 if continues else 1), f"{what}: {new} new starts")
         print(f"  {what}: {'starts fresh' if new else 'continues'}", flush=True)
         return text
 
     def starts(self, home):
-        exists = vfs(self.d, "read", f"/vol0/homes/{home}/launches.log").get("ok")
-        return len(read_launches(self.d, home)) if exists else 0
+        return len(vfs(self.d, "read", f"/{self.vol}/homes/{home}/launches.log").get("text", "").split())
 
-    def toast(self):
+    def toast(self, text=CHANGED):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            if any(CHANGED in control["label"] for control in self.d.controls()):
+            if any(text in control["label"] for control in self.d.controls()):
                 return True
             time.sleep(0.1)
         return False
@@ -138,7 +142,7 @@ def marks(test):
         test.expect("Files refuses a file of a running program", "one", True, refused)
         files.change("trash", note)
         test.expect("Files moves a file to the Trash", "one", False)
-        test.use(1, saved=False)
+        test.check(MOUNTED in test.use(1, saved=False), "the log does not say why CranOS keeps no memory")
         test.expect("another program replaces a file", "one", False)
         test.restart_storage()
         test.expect("the storage service stops and starts", "one", True)
@@ -153,6 +157,45 @@ def marks(test):
             # With one processor CranOS cannot read the state of the volume, so it keeps no copy.
             test.check(not copies(test.use(2), "calc_shared1"), "the first start with a volume took a copy")
             test.check(copies(test.use(2), "calc_shared1"), "a program with its own volume starts fresh")
+
+
+def ntfs(test):
+    """A home on an NTFS disk. The disk cannot hold the marks, so they end with the storage service."""
+    d, test.index, test.vol = test.d, 3, "ntfs0"
+    for folder in ("", "/one", "/two"):
+        test.ok(vfs(d, "mkdir", f"/ntfs0/homes{folder}"))
+    for processors in (2, 1):
+        print(f"NTFS, {processors} processors", flush=True)
+        test.set_up(3, vcpus=processors)
+        d.client.delete("/vm/snapshots")
+        test.expect("no saved memory", "one", False)
+        test.expect("no change", "one", True)
+        test.expect("no change again", "one", True)
+        test.ok(vfs(d, "write", "/ntfs0/homes/two/note", "beside the home"))
+        test.expect("a change beside the home", "one", True)
+        test.ok(vfs(d, "write", "/ntfs0/homes/one/note", "in the home"))
+        text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(STALE))
+        test.check(f"[home-mark] {STALE}" in text, "the log has no message")
+        test.expect("no change", "one", True)
+        found = vfs(d, "write", "/ntfs0/HOMES/One/note", "another spelling").get("ok")
+        print(f"  this disk {'finds' if found else 'does not find'} the home under another spelling", flush=True)
+        test.expect("a change under another spelling", "one", not found)
+        test.expect("no change", "one", True)
+        test.restart_storage()
+        test.expect("the storage service stops and starts", "one", False, lambda: test.toast(STALE))
+        test.expect("no change", "one", True)
+
+
+def ntfs_disk(tmp):
+    """Make a disk with an NTFS file system. Return nothing when this computer has no mkntfs."""
+    if not shutil.which("mkntfs"):
+        print("SKIP NTFS: this computer has no mkntfs", flush=True)
+        return None
+    part, disk = tmp / "ntfs.part", tmp / "ntfs.img"
+    subprocess.run(["truncate", "-s", "64M", part], check=True)
+    subprocess.run(["mkntfs", "-F", "-Q", "-q", part], check=True, stdout=subprocess.DEVNULL)
+    write_disk(disk, [(part, WINDOWS)])
+    return disk
 
 
 def old_storage(test):
@@ -183,14 +226,18 @@ def main():
             build_storage_initrd(tmp / "STORAGE.CPO")
         build_test_image(tmp / "pvfs.img")
         volume = tmp / "volume.img"
-        (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=create(volume, 256)))
+        windows = ntfs_disk(tmp) if not args.old_storage else None
+        (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=create(volume, 256)) + (ON_NTFS if windows else ""))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         build_data_disk(tmp / "pvfs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        machine, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4, volumes=[volume])
+        machine, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4,
+                                        volumes=[volume, *([windows] if windows else [])])
         try:
             test = Test(Desktop(CranosClient("127.0.0.1", port), args.capture or tmp), log)
             (old_storage if args.old_storage else marks)(test)
+            if windows:
+                ntfs(test)
             assert not test.faults, "\n".join(test.faults)
         finally:
             if args.capture:

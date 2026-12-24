@@ -9,6 +9,7 @@ use cranos_runtime::home_mark::{
     Watched,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
+use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{OP_HOME_MARK, STATUS_ENOSYS};
 
@@ -46,7 +47,8 @@ pub struct Lease(Binding);
 
 impl Lease {
     pub fn open(id: Binding, folder: Folder) -> Self {
-        HOMES.lock().open(id, folder);
+        let lasts = storage_bridge::vol_file_map(&folder.vol).is_some_and(|(part, _)| part.fs_kind == FsKind::Ext4);
+        HOMES.lock().open(id, folder, lasts);
         Self(id)
     }
 }
@@ -63,9 +65,25 @@ impl Drop for Lease {
 
 /// CranOS can keep a copy of the memory of this program now, and the program comes back from it.
 pub fn can_keep(surface: u64) -> bool {
-    save_order(surface).is_some_and(|order| order.copies())
-        && crate::live_window::comes_back_whole(surface)
-        && HOMES.lock().can_watch(surface)
+    why_not(surface).is_none()
+}
+
+/// The reason against a copy of the memory, for the log.
+pub fn why_not(surface: u64) -> Option<&'static str> {
+    if !save_order(surface).is_some_and(|order| order.copies()) {
+        Some("it has a folder of the computer or shares its container")
+    } else if !crate::live_window::comes_back_whole(surface) {
+        Some("its image has an older display program")
+    } else if !HOMES.lock().can_watch(surface) {
+        Some("the storage service does not watch its home folder")
+    } else {
+        None
+    }
+}
+
+/// See [`Homes::lasts`].
+pub fn lasts(surface: u64) -> bool {
+    HOMES.lock().lasts(surface)
 }
 
 /// Tells the program to save its memory. A program with a home folder gets the order after the
@@ -127,8 +145,12 @@ pub fn poll(now_ns: u64) -> Vec<u64> {
         Some(storage_bridge::poll_vfs2_rpc(ticket)?.map_or_else(|status| status, |reply| reply.status))
     });
     let mut stuck = Vec::new();
-    for Watched { save, ok, left } in ends {
-        if let Some(ticket) = left {
+    for end in ends {
+        let (save, ok) = (end.save, end.ok());
+        if !ok {
+            crate::kprintln!("[home-mark] The storage service watches no home folder: status {:?}", end.status);
+        }
+        if let Some(ticket) = end.left {
             storage_bridge::leave_rpc(ticket);
         }
         if save.exit_after && !(ok && order(save)) {

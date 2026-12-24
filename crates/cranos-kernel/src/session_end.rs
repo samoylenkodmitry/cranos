@@ -480,7 +480,7 @@ fn program(guest: Running) -> Program {
         // have the table of its programs, so CranOS makes none.
         Way::Signal
     } else {
-        let keeps = crate::home_mark::can_keep(guest.id.surface);
+        let keeps = crate::home_mark::can_keep(guest.id.surface) && crate::home_mark::lasts(guest.id.surface);
         Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
     };
     // The window of a build belongs to the compiler.

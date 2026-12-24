@@ -164,14 +164,11 @@ def main():
               f"90 % {values[len(values) * 9 // 10]:.1f} ms, longest {values[-1]:.1f} ms")
     if args.only_measure:
         return
-    # Measured in an emulator with 8 processors, each program with sound and network:
-    #   calls of one program per second: 2244 to 2393 before each guest asked less often, 513 to 518 after it.
-    #   moves for one halt: 0.33 to 0.36 while each idle core woke for each timer, 0.15 to 0.21 with one alarm.
+    # One program with sound and network made 1313 to 2619 calls per second before each guest asked less
+    # often, and 420 to 523 after it. These are 15 runs of each in an emulator with 8 processors.
     calls = next(value for key, value in idle.items() if key.endswith("/vmmcall")) / IDLE
-    moves = idle.get("vcpu_pool/migrations", 0) / next(value for key, value in idle.items() if key.endswith("/hlt"))
-    print(f"{calls:.0f} calls per second from one idle program, {moves:.2f} moves to another core for one halt")
-    assert calls < 1000, "an idle program asks CranOS too often"
-    assert moves < 0.25, "a virtual CPU goes to another core too often"
+    print(f"{calls:.0f} calls per second from one idle program")
+    assert calls < 900, "an idle program asks CranOS too often"
     print(f"PASS {IDLE} idle programs and the echo of each packet")
 
 

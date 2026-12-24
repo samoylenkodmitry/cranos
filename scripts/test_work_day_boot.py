@@ -966,9 +966,10 @@ def many_programs(p):
                 refused = entry
                 break
             steps.note(f"program {number}: window after {time.monotonic() - began:.1f} s")
+            time.sleep(3)
+            assert p.sessions() - known, f"program {number} ended at once"
             if number in (1, 3):
                 waiting(p, number)
-            time.sleep(1)
         waiting(p, number - 1)
         assert refused, f"all {len(entries)} programs run. Give this case more of them"
         steps.number("programs at one time", number - 1)

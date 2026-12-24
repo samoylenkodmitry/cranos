@@ -595,6 +595,20 @@ int main(void) {
     assert(guest(OP_READDIR, HOME "/a") == 0 && rd_u64(buf + VFS_HEADER_BYTES + 4) == 5);
     assert(send(OP_CHMOD, BASE, HOME "/a/f", NULL, 0, 0600) == 0 && guest(OP_UTIMENS, HOME "/a/f") == 0);
     assert(guest(OP_STAT, HOME "/a/f") == 0 && (rd_u32(buf + 24) & 0777) == 0600);
+
+    /* A file keeps its mark after a change and a rename. A new file with the old name has another one. */
+    uint8_t mark[FILE_MARK_BYTES];
+    if (rd_u32(buf + 20) == FILE_MARK_BYTES) {
+        memcpy(mark, buf + VFS_HEADER_BYTES, FILE_MARK_BYTES);
+        assert(guest_with(OP_WRITE, HOME "/a/f", "other") == 0 && renames(HOME "/a/f", BASE, HOME "/a/g", BASE) == 0);
+        assert(guest(OP_STAT, HOME "/a/g") == 0 && !memcmp(buf + VFS_HEADER_BYTES, mark, FILE_MARK_BYTES));
+        assert(guest(OP_UNLINK, HOME "/a/g") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);
+        assert(guest(OP_STAT, HOME "/a/f") == 0 && rd_u32(buf + 20) == FILE_MARK_BYTES);
+        assert(memcmp(buf + VFS_HEADER_BYTES, mark, FILE_MARK_BYTES));
+    } else {
+        puts("SKIP this file system has no time of birth");
+    }
+    assert(guest(OP_STAT, HOME "/a") == 0 && rd_u32(buf + 20) == 0);
     assert(guest_with(OP_FALLOCATE, HOME "/a/f", "\1\1\1\1\1\1\1\1") != 0);
     assert(send(OP_FALLOCATE, BASE, HOME "/a/f", "\10\0\0\0\0\0\0\0", 8, 0) == 0);
     assert(renames(HOME "/a/f", BASE, HOME "/g", BASE) == 0 && guest(OP_TRUNCATE, HOME "/g") == 0);

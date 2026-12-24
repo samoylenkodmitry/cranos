@@ -42,6 +42,8 @@
 #define VFS_HEADER_BYTES 32U
 #define VFS_BUF_BYTES    (1024U * 1024U)
 #define VFS_MAX_PAYLOAD  (VFS_BUF_BYTES - VFS_HEADER_BYTES)
+/* The answer to OP_STAT holds this many bytes for a normal file. */
+#define FILE_MARK_BYTES  20U
 
 #define OP_STAT         1U
 #define OP_READDIR      2U
@@ -726,6 +728,19 @@ static int compare_dirent_names(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
+/* Writes the mark of a file: its number in the file system and the time of its birth. A new file can get the
+ * number of a deleted one, so the number alone does not tell if a file is still the same. Returns the
+ * length of the mark. It is 0 for a place that is no normal file and for a file system without this time. */
+static uint32_t file_mark(const struct place *p, uint8_t *out) {
+    struct statx st;
+    if (statx(p->dir, p->name, AT_SYMLINK_NOFOLLOW, STATX_TYPE | STATX_INO | STATX_BTIME, &st) != 0) return 0;
+    if (!S_ISREG(st.stx_mode) || !(st.stx_mask & STATX_INO) || !(st.stx_mask & STATX_BTIME)) return 0;
+    wr_u64(out, st.stx_ino);
+    wr_u64(out + 8, (uint64_t)st.stx_btime.tv_sec);
+    wr_u32(out + 16, st.stx_btime.tv_nsec);
+    return FILE_MARK_BYTES;
+}
+
 /* Handles every request that names one file. `len` is the length of the path in the payload. */
 static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t len) {
     uint64_t arg0 = rd_u64(buf + 8);
@@ -744,7 +759,8 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
         if (S_ISDIR(st.st_mode)) flags |= FLAG_IS_DIR;
         if (S_ISLNK(st.st_mode)) flags |= FLAG_IS_SYMLINK;
         uint32_t mtime_u32 = (st.st_mtime > 0) ? (uint32_t)st.st_mtime : 0U;
-        write_reply_hdr(buf, op, 0, (uint64_t)st.st_size, flags, 0, (uint32_t)st.st_mode, mtime_u32);
+        uint32_t mark = file_mark(p, buf + VFS_HEADER_BYTES);
+        write_reply_hdr(buf, op, 0, (uint64_t)st.st_size, flags, mark, (uint32_t)st.st_mode, mtime_u32);
         return;
     }
     case OP_READDIR: {

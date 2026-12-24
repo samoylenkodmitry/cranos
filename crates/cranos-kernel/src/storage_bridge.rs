@@ -610,6 +610,11 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     service_with(found.0)?.is_ready().then_some(found)
 }
 
+/// The service writes the last changes of this volume. Its files are on the disk after that.
+pub fn is_unmounting(vol_name: &str) -> bool {
+    LEASES.lock().is_unmounting(vol_name)
+}
+
 /// The volumes that the running service mounted, with their file systems.
 pub fn service_volumes() -> Vec<(String, FsKind)> {
     let mounted = |owner| matches!(owner, PartitionOwner::StorageService { mounted: true, .. });

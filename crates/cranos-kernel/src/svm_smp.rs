@@ -833,6 +833,10 @@ fn poll_pooled_vfs(
                             finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
                             return true;
                         }
+                        crate::vfs_ro::DesktopDispatch::Later { .. } => {
+                            shared.pooled_vfs.lock().put_back(req);
+                            return false;
+                        }
                         crate::vfs_ro::DesktopDispatch::StorageService(fwd) => {
                             let op = fwd.opcode();
                             match fwd.submit(req.binding) {

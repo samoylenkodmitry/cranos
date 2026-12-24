@@ -752,6 +752,14 @@ impl StorageLeaseTable {
         }
     }
 
+    /// The service writes the last changes of this volume. The disk does not have them yet, so a direct
+    /// read could find an old file.
+    pub fn is_unmounting(&self, vol_name: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.desc.vol_name == vol_name && matches!(entry.owner, PartitionOwner::Unmounting { mounted: true, .. })
+        })
+    }
+
     /// Returns `true` when `vol_name` is leased to `storage-service` (mounted or unmounting)
     /// and host bootstrap RO caches must not serve stale direct reads from it.
     pub fn is_owned_by_service(&self, vol_name: &str) -> bool {

@@ -3,7 +3,9 @@
 
 Each program opens its menu with a right click, closes it and opens it again. Then its window fills the
 desktop, and a right click near the lower right corner opens the menu there. The menu must touch the
-pointer and lie inside of the desktop. The image needs the programs of the workflow guest-test.yml.
+pointer and lie inside of the desktop. Firefox opens in the size of the desktop and names its smallest
+size late, so its window comes back larger than it was. The image needs the programs of the workflow
+guest-test.yml.
 """
 import time
 
@@ -44,7 +46,8 @@ def zoom(d):
 
 def open_menu(d, host, name, place):
     """Click with the right button and look where the menu opens."""
-    view = d.control(window_id=host, tag="guest:view")
+    view, window = d.control(window_id=host, tag="guest:view"), windows(d)[host]
+    assert abs(view["w"] - window["w"]) <= 1, f"{name} has a picture of another width: {view} {window}"
     x, y = (round(view[at] + view[size] * place) for at, size in (("x", "w"), ("y", "h")))
     d.post("/input", {"type": "mouse", "action": "click", "x": x, "y": y, "button": 1})
     wait_until(lambda: menus(d), f"{name} opens no menu")
@@ -70,6 +73,10 @@ def exercise(client, log_path, capture):
         # A label of the program is a window without a title.
         host = max((w["w"] * w["h"], host) for host, w in windows(d).items() if w["title"])[1]
         if windows(d)[host]["maximized"]:
+            zoom(d)
+            time.sleep(4)
+            zoom(d)
+            time.sleep(4)
             zoom(d)
             time.sleep(4)
         open_menu(d, host, name, 0.5)

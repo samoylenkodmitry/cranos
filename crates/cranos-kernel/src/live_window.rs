@@ -707,6 +707,20 @@ impl V2HostWindow {
         (w.max(if self.has_frame { 64.0 } else { 160.0 }), h.max(64.0) + self.bar())
     }
 
+    /// Makes the window as large as its program needs. A program can name its smallest size late, and
+    /// the window can come back with an older size. Returns true for a window that was too small.
+    fn grow_to_least(&mut self) -> bool {
+        let (w, h) = self.least();
+        let grows = !self.is_overlay()
+            && !self.maximized
+            && !self.fullscreen
+            && (self.rect.w < w || self.rect.h < h);
+        if grows {
+            (self.rect.w, self.rect.h) = (self.rect.w.max(w), self.rect.h.max(h));
+        }
+        grows
+    }
+
     /// Takes the smallest size that the program named, up to the size of the work area.
     fn set_min_size(&mut self, (w, h): (u32, u32), work_w: f32, work_h: f32) {
         self.min_size = (w.min(work_w as u32), h.min((work_h - self.bar()) as u32));
@@ -1648,6 +1662,7 @@ fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
     w.pre_fullscreen_maximized = false;
     if let Some(prev) = w.pre_fullscreen_rect.take() {
         w.rect = prev;
+        w.grow_to_least();
     }
 }
 
@@ -1798,6 +1813,7 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
                 w.maximized = false;
                 if let Some(prev) = w.saved_rect.take() {
                     w.rect = prev;
+                    w.grow_to_least();
                 }
             } else if !w.resizable {
                 return;
@@ -2374,6 +2390,7 @@ fn sync_v2_windows(
                 }
                 hw.resizable = sn.resizable;
                 hw.set_min_size(sn.min_size, work_w, work_h);
+                let grew = hw.grow_to_least();
                 hw.grab_input = sn.grab_input;
                 if is_overlay
                     && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
@@ -2400,6 +2417,10 @@ fn sync_v2_windows(
                         st.layout_rev = st.layout_rev.wrapping_add(1);
                         changed = true;
                     }
+                }
+                if grew {
+                    st.layout_rev = st.layout_rev.wrapping_add(1);
+                    changed = true;
                 }
             } else {
                 let step = (st.windows.len() % 6) as f32;

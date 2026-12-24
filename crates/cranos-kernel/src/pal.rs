@@ -427,7 +427,7 @@ pub(crate) fn seed_random(firmware: &[u8]) {
 /// The time of an event that nobody can predict exactly.
 pub(crate) fn event_time() {
     let time = unsafe { core::arch::x86_64::_rdtsc() };
-    let _ = EVENTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.rotate_left(11) ^ time));
+    let _ = EVENTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.rotate_left(11) ^ time));
 }
 
 /// Fills `out`. The error means that these bytes make no key that stays on a disk.

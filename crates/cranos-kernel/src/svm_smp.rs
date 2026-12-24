@@ -4045,8 +4045,13 @@ unsafe fn perform_pooled_snapshot_capture(
         }
         FreezeVfsAction::NeedDrain | FreezeVfsAction::DeclineSnapshot => false,
     };
-    if !vfs_ready {
-        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: a file or disk request did not end");
+    let group = match shared.window {
+        Some(Window::Application(id, ..)) if vfs_ready && copy => crate::zygote_bridge::saved(id),
+        _ => Ok(None),
+    };
+    let declined = if vfs_ready { group.as_ref().err().copied() } else { Some("a file or disk request did not end") };
+    if let Some(reason) = declined {
+        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: {reason}");
         SMP_APP_SAVE_ORDER[slot_idx].clear();
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
@@ -4194,6 +4199,7 @@ unsafe fn perform_pooled_snapshot_capture(
             app_key,
             image,
             home_write_seq,
+            group: group.unwrap_or_default(),
         };
         (dev_snap, plat)
     };

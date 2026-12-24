@@ -572,7 +572,8 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
     assert_eq!(keys(&never), ["a", "c"]);
     // The index has a limited number of entries.
     let mut full = SnapshotStoreIndex::default();
-    for i in 0..MAX_SNAPSHOT_STORE_SLOTS as u64 {
+    let count = MAX_SNAPSHOT_STORE_SLOTS as u64;
+    for i in 0..count {
         full.add(slot(&i.to_string(), (2 + 2 * i) * MIB, MIB));
     }
     assert!(full.make_room(1 << 40, MIB, "new").is_some());

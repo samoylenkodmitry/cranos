@@ -35,6 +35,7 @@ use crate::vm_snapshot_host::LiveVmSnapshot;
 pub mod create;
 #[path = "vm_snapshot_store/load.rs"]
 mod load;
+#[path = "vm_snapshot_store/pack.rs"]
 mod pack;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;

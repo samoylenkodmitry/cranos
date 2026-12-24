@@ -198,6 +198,7 @@ async fn write(copy: Copy) -> Result<(), String> {
     if key.is_empty() || key.len() > 128 {
         return Err("invalid name".to_string());
     }
+    let mut out = Output::open().await?;
     let mut manifest = snap.manifest.clone();
     // The place on the disk needs the size. So all chunks are packed twice, and no copy of them fills the RAM.
     let mut stored = Vec::with_capacity(manifest.chunks.len());
@@ -214,7 +215,6 @@ async fn write(copy: Copy) -> Result<(), String> {
         return Err("snapshot chunk count mismatch".to_string());
     }
 
-    let mut out = Output::open().await?;
     // The new copy can need the place of another one. A program that starts now may still read it.
     // Such a start ends before the last eject.
     while super::LOADS.load(Ordering::Acquire) > 0 {

@@ -19,7 +19,9 @@ pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
 pub const PACKED_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK3";
 pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
 pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
-pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
+pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 32;
+/// An older CranOS knows only so many entries. It ignores the other ones and drops them with its next write.
+const OLD_STORE_SLOTS: usize = 16;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
 pub const SNAPSHOT_COOKIE_VERSION_V2: u32 = 2;
@@ -1704,7 +1706,7 @@ impl SnapshotStoreIndex {
                 .find_place(capacity_bytes, need_bytes, None, reserve)
                 .or_else(|| self.find_free_region(capacity_bytes, need_bytes, None));
             if let Some(place) = place
-                && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
+                && self.has_entry()
             {
                 return Some((place, removed));
             }
@@ -1713,6 +1715,15 @@ impl SnapshotStoreIndex {
             self.remove(&key);
             removed.push(key);
         }
+    }
+
+    /// The index has a place for one more entry with a long name and for the note of each entry.
+    fn has_entry(&self) -> bool {
+        let bytes = |key: usize| slot_bytes(key) + program_note::bytes(key);
+        let all: usize = self.slots.iter().map(|slot| bytes(slot.app_key.len())).sum();
+        self.slots.len() < OLD_STORE_SLOTS
+            || (self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
+                && all + bytes(MAX_KEY) <= SNAPSHOT_STORE_INDEX_BYTES - INDEX_HEAD - INDEX_TAIL)
     }
 
     /// The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
@@ -1791,37 +1802,75 @@ pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: u64) -> Me
     }
 }
 
-/// Encodes a [`SnapshotStoreIndex`] into a fixed 4096-byte `CRANIDX1` sector with SHA-256.
+const MAX_KEY: usize = 128;
+/// The start of the index before the entries.
+const INDEX_HEAD: usize = 24;
+/// The start of the notes, the length of the later entries and the hash.
+const INDEX_TAIL: usize = 5 + 2 + 32;
+
+const fn slot_bytes(key_len: usize) -> usize {
+    2 + key_len + 5 * 8 + 2 * 4 + 1
+}
+
+fn push_slot(out: &mut Vec<u8>, slot: &SnapshotStoreSlot) -> Result<(), &'static str> {
+    if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
+        return Err("invalid snapshot store slot key");
+    }
+    push_u16(out, slot.app_key.len() as u16);
+    out.extend_from_slice(slot.app_key.as_bytes());
+    for number in [slot.offset, slot.byte_len, slot.image_size, slot.home_write_seq, slot.generation] {
+        push_u64(out, number);
+    }
+    push_u32(out, slot.mem_mib);
+    push_u32(out, slot.chunk_count);
+    out.push(slot.vcpu_count);
+    Ok(())
+}
+
+fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static str> {
+    let len = rd_u16(bytes, pos)? as usize;
+    if len == 0 || len > MAX_KEY || bytes.len() < *pos + slot_bytes(len) - 2 {
+        return Err("invalid snapshot store slot");
+    }
+    let key = core::str::from_utf8(&bytes[*pos..*pos + len]).map_err(|_| "non-utf8 slot key")?;
+    *pos += len;
+    let slot = SnapshotStoreSlot {
+        app_key: String::from(key),
+        offset: rd_u64(bytes, pos)?,
+        byte_len: rd_u64(bytes, pos)?,
+        image_size: rd_u64(bytes, pos)?,
+        home_write_seq: rd_u64(bytes, pos)?,
+        generation: rd_u64(bytes, pos)?,
+        mem_mib: rd_u32(bytes, pos)?,
+        chunk_count: rd_u32(bytes, pos)?,
+        vcpu_count: bytes[*pos],
+    };
+    *pos += 1;
+    Ok(slot)
+}
+
+/// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
 pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
     if idx.slots.len() > MAX_SNAPSHOT_STORE_SLOTS {
         return Err("too many snapshot store slots");
     }
+    let (first, later) = idx.slots.split_at(idx.slots.len().min(OLD_STORE_SLOTS));
     let mut out = Vec::with_capacity(SNAPSHOT_STORE_INDEX_BYTES);
     out.extend_from_slice(SNAPSHOT_STORE_INDEX_MAGIC);
     push_u32(&mut out, 1);
-    push_u32(&mut out, idx.slots.len() as u32);
+    push_u32(&mut out, first.len() as u32);
     push_u64(&mut out, idx.seq);
-    for s in &idx.slots {
-        if s.app_key.is_empty() || s.app_key.len() > 128 {
-            return Err("invalid snapshot store slot key");
-        }
-        push_u16(&mut out, s.app_key.len() as u16);
-        out.extend_from_slice(s.app_key.as_bytes());
-        push_u64(&mut out, s.offset);
-        push_u64(&mut out, s.byte_len);
-        push_u64(&mut out, s.image_size);
-        push_u64(&mut out, s.home_write_seq);
-        push_u64(&mut out, s.generation);
-        push_u32(&mut out, s.mem_mib);
-        push_u32(&mut out, s.chunk_count);
-        out.push(s.vcpu_count);
-    }
-    if out.len() + 32 > SNAPSHOT_STORE_INDEX_BYTES {
-        return Err("snapshot store index exceeds 4 KiB");
-    }
-    out.extend_from_slice(&program_note::encode(&idx.notes, SNAPSHOT_STORE_INDEX_BYTES - 32 - out.len()));
+    first.iter().try_for_each(|slot| push_slot(&mut out, slot))?;
+    let mut tail = Vec::new();
+    later.iter().try_for_each(|slot| push_slot(&mut tail, slot))?;
+    let len = tail.len() as u16;
+    push_u16(&mut tail, len);
+    let at = (SNAPSHOT_STORE_INDEX_BYTES - 32).checked_sub(tail.len()).filter(|&at| at >= out.len());
+    let at = at.ok_or("snapshot store index exceeds 4 KiB")?;
+    out.extend_from_slice(&program_note::encode(&idx.notes, at - out.len()));
     let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
     page[..out.len()].copy_from_slice(&out);
+    page[at..at + tail.len()].copy_from_slice(&tail);
     let digest = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
     page[SNAPSHOT_STORE_INDEX_BYTES - 32..].copy_from_slice(&digest);
     Ok(page)
@@ -1832,60 +1881,31 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     if bytes.len() < SNAPSHOT_STORE_INDEX_BYTES {
         return Err("snapshot store index too short");
     }
-    let page = &bytes[..SNAPSHOT_STORE_INDEX_BYTES];
-    let computed = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
-    if computed.as_slice() != &page[SNAPSHOT_STORE_INDEX_BYTES - 32..] {
+    let (page, hash) = bytes[..SNAPSHOT_STORE_INDEX_BYTES].split_at(SNAPSHOT_STORE_INDEX_BYTES - 32);
+    if Sha256::digest(page).as_slice() != hash {
         return Err("snapshot store index SHA-256 mismatch");
     }
     if &page[0..8] != SNAPSHOT_STORE_INDEX_MAGIC {
         return Err("bad snapshot store index magic");
     }
     let mut pos = 8usize;
-    let ver = rd_u32(page, &mut pos)?;
-    if ver != 1 {
+    if rd_u32(page, &mut pos)? != 1 {
         return Err("unsupported snapshot store index version");
     }
     let count = rd_u32(page, &mut pos)? as usize;
-    if count > MAX_SNAPSHOT_STORE_SLOTS {
+    if count > OLD_STORE_SLOTS {
         return Err("too many snapshot store slots");
     }
     let seq = rd_u64(page, &mut pos)?;
-    let mut slots = Vec::with_capacity(count);
-    for _ in 0..count {
-        let klen = rd_u16(page, &mut pos)? as usize;
-        if klen == 0 || klen > 128 || pos + klen > SNAPSHOT_STORE_INDEX_BYTES - 32 {
-            return Err("invalid snapshot store slot key");
-        }
-        let app_key = String::from(
-            core::str::from_utf8(&page[pos..pos + klen]).map_err(|_| "non-utf8 slot key")?,
-        );
-        pos += klen;
-        let offset = rd_u64(page, &mut pos)?;
-        let byte_len = rd_u64(page, &mut pos)?;
-        let image_size = rd_u64(page, &mut pos)?;
-        let home_write_seq = rd_u64(page, &mut pos)?;
-        let generation = rd_u64(page, &mut pos)?;
-        let mem_mib = rd_u32(page, &mut pos)?;
-        let chunk_count = rd_u32(page, &mut pos)?;
-        if pos >= SNAPSHOT_STORE_INDEX_BYTES - 32 {
-            return Err("truncated snapshot store slot");
-        }
-        let vcpu_count = page[pos];
-        pos += 1;
-        slots.push(SnapshotStoreSlot {
-            app_key,
-            offset,
-            byte_len,
-            image_size,
-            home_write_seq,
-            generation,
-            mem_mib,
-            chunk_count,
-            vcpu_count,
-        });
+    let mut slots = (0..count).map(|_| rd_slot(page, &mut pos)).collect::<Result<Vec<_>, _>>()?;
+    let (rest, len) = page[pos..].split_last_chunk().ok_or("truncated snapshot store index")?;
+    let at = rest.len().checked_sub(u16::from_le_bytes(*len) as usize).ok_or("truncated snapshot store index")?;
+    let (notes, later) = rest.split_at(at);
+    let mut pos = 0;
+    while pos < later.len() && slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
+        slots.push(rd_slot(later, &mut pos)?);
     }
-    let notes = program_note::decode(&page[pos..SNAPSHOT_STORE_INDEX_BYTES - 32]);
-    Ok(SnapshotStoreIndex { seq, slots, notes })
+    Ok(SnapshotStoreIndex { seq, slots, notes: program_note::decode(notes) })
 }
 
 /// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must

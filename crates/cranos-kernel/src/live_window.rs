@@ -606,6 +606,10 @@ struct Window {
     restores: bool,
     /// The display program ends at its next poll.
     ending: bool,
+    /// The X11 bridge of the session knows the event `CLOSE`.
+    bridge_closes: bool,
+    /// The X11 bridge of an older image goes on after the order to end.
+    ignores_end: bool,
     /// The number of new pictures of its own windows.
     pictures: u64,
 }
@@ -2732,6 +2736,7 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
         }
         if (flags & SURFACE_META_ASKS) != 0 {
             w.asks = Asks::AllAtOnce { windows: active_windows };
+            w.bridge_closes = true;
         }
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
     }
@@ -2817,6 +2822,8 @@ pub struct Running {
     /// See [`ask_to_close`].
     pub asks_windows: bool,
     pub open: bool,
+    /// See [`cranos_runtime::session_end::Program::ignores_end`].
+    pub ignores_end: bool,
     pub alive_ns: u64,
     /// A number that changes with each new picture.
     pub picture: u64,
@@ -2839,6 +2846,7 @@ pub fn running() -> Vec<Running> {
                 Asks::EachWindow => w.asked_windows().next().is_some(),
                 Asks::AllAtOnce { windows } => windows > 0,
             },
+            ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.channel.frames + w.pictures,
         })
@@ -3427,6 +3435,8 @@ impl Lease {
             asks: Asks::Nothing,
             restores: false,
             ending: false,
+            bridge_closes: false,
+            ignores_end: false,
             pictures: 0,
         });
         drop(slots);
@@ -3719,7 +3729,12 @@ pub fn poll(id: Binding) -> Option<u64> {
     w.alive_ns = now;
     // A program can bring its own display program. The one of the session ends too.
     if w.ending && w.channel.queued() == 0 {
-        w.channel.push(id, CLOSE, 1, 0, now);
+        if w.bridge_closes {
+            w.channel.push(id, CLOSE, 1, 0, now);
+        } else {
+            // It cannot tell how many windows it has. Without a picture it has none.
+            w.ignores_end = w.channel.frames == 0;
+        }
     }
     let ev = w.channel.poll(id, now);
     // Polling an empty input queue only means the bridge is idle. Give

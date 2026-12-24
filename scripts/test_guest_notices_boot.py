@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
 """
 # The debug output of the Wayland library names each key. The number of the key 1 is 2.
 TALKER = WINDOWS + r"""
-marks=$'<b>Bold</b> &amp; \e[31mred\e[0m \u202etxt.exe <a href="https://bad.example/">click</a>'
+marks=$'<b>Bold</b> &amp; \e[31mred\e[0m \xe2\x80\xaetxt.exe <a href="https://bad.example/">click</a>'
 while IFS= read -r line; do
     [[ $line =~ wl_keyboard.*key\([0-9]+,\ [0-9]+,\ ([0-9]+),\ 1\) ]] || continue
     case $((BASH_REMATCH[1] - 1)) in

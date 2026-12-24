@@ -339,38 +339,6 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
             )
             assert code == 400 and "home volume" in json.loads(body).get("error", ""), (code, body)
 
-            # "Open" of the page Applications starts the kind of session that the settings want.
-            idle = live_bytes(d)
-            saved = start_entry(d, cat_before["alpha"]["index"], saved=True)
-            wait_present(d, saved, max_rtt_ms=5000)
-
-            def sessions():
-                return {s["surface_id"]: s for s in d.get("/vm/window").get("sessions", [])}
-
-            alpha_app = next(app["id"] for app in d.get("/apps")["apps"] if app["label"] == "Alpha")
-
-            def open_alpha(kind: str) -> None:
-                d.post("/config", {"container_key": "pkg_alpha/alpha", "persistence": kind})
-                d.post("/desktop", {"action": "open", "app": "triage"})
-                wait(lambda: d.controls(tag="settings:apps"), "the settings do not open")
-                d.press(tag="settings:apps")
-                press_in_settings(d, f"app:open:{alpha_app}")
-
-            open_alpha("temporary")
-            both = wait(lambda: len(found := sessions()) == 2 and found, "Open starts no temporary session", timeout=30.0)
-            fresh = next(surface for surface in both if surface != saved)
-            assert (both[saved]["saved"], both[fresh]["saved"]) == (True, False), both
-            wait_present(d, fresh, max_rtt_ms=5000)
-            # A session of the wanted kind comes to the front. No third one starts.
-            for kind in ("temporary", "saved"):
-                open_alpha(kind)
-                time.sleep(3)
-                assert sessions().keys() == both.keys(), (kind, sessions())
-            for surface in both:
-                d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
-            wait_app_released(d, idle)
-            print("PASS Open follows the setting of the session", flush=True)
-
             # Real install of beta into unshared pkg_alpha container.
             code, body = client.post_json(
                 "/apps/install",

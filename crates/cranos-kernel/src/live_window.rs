@@ -25,8 +25,8 @@ use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTIO
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
-    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
-    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2,
+    Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -692,7 +692,9 @@ impl V2HostWindow {
     /// Gives a new window its size and moves it into the work area. A dialog opens in the upper
     /// middle of its owner.
     fn place(&mut self, owner: Option<WinRect>, picture: (u32, u32), work_w: f32, work_h: f32) {
-        self.fit(picture, work_w, work_h);
+        let is_main = matches!(self.kind, WindowKind::Normal) && self.parent_host_id.is_none() && self.resizable;
+        let size = if is_main { opening_size(picture, self.min_size, USUAL_SIZE) } else { picture };
+        self.fit(size, work_w, work_h);
         let r = &mut self.rect;
         if let (WindowKind::Dialog, Some(owner)) = (self.kind, owner) {
             r.x = libm::roundf(owner.x + (owner.w - r.w) * 0.5);
@@ -717,6 +719,9 @@ impl V2HostWindow {
         )
     }
 }
+
+/// A window gets this size when its program names none.
+const USUAL_SIZE: (u32, u32) = (960, 680);
 
 struct V2HostWindowsState {
     windows: Vec<V2HostWindow>,
@@ -826,6 +831,7 @@ pub struct V2WindowSnapshot {
     pub title: String,
     pub app_id: String,
     pub anchor: Option<LogicalRect>,
+    pub placeholder: Option<Placeholder>,
     pub front: Option<Arc<FrameV2>>,
 }
 
@@ -956,9 +962,10 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
     }
 }
 
-/// Latches pending frames and returns snapshots of every mapped Wire ABI v2 window across all
+/// Latches pending frames and returns snapshots of every open Wire ABI v2 window across all
 /// active guest sessions (for multi-window compositing and CranVR lifted windows).
 pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
+    let now = cpu::now_nanos();
     let mut slot = windows();
     let mut out = Vec::new();
     for w in &mut slot.items {
@@ -966,6 +973,9 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
         let ids: Vec<HostWindowId> = w.v2.windows().iter().map(|v| v.host_id).collect();
         for hid in ids {
             let front = w.v2.latch_front(hid);
+            if !w.v2.opens(hid, now) {
+                continue;
+            }
             if let Some(v) = w.v2.by_host_id(hid) {
                 out.push(V2WindowSnapshot {
                     binding,
@@ -983,6 +993,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     title: v.title.clone(),
                     app_id: v.app_id.clone(),
                     anchor: v.anchor,
+                    placeholder: v.placeholder,
                     front,
                 });
             }
@@ -1206,8 +1217,19 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
     let work_h = s.desktop.workspace_h();
     let screen_w = s.desktop.screen_w;
     let screen_h = s.desktop.screen_h;
-    let requests: Vec<MetaResultV2> =
-        windows().items.iter_mut().flat_map(|w| core::mem::take(&mut w.pending_v2_state)).collect();
+    let shown: Vec<HostWindowId> = V2_HOST_WINDOWS.lock().windows.iter().map(|w| w.host_id).collect();
+    let mut requests = Vec::new();
+    for w in &mut windows().items {
+        let v2 = &w.v2;
+        w.pending_v2_state.retain(|request| {
+            // The window is not open yet. It gets the request later.
+            let waits = request.window().is_some_and(|id| !shown.contains(&id) && v2.by_host_id(id).is_some());
+            if !waits {
+                requests.push(*request);
+            }
+            waits
+        });
+    }
     let mut changed = false;
     for request in &requests {
         match *request {
@@ -1726,6 +1748,11 @@ pub fn set_v2_window_fullscreen(
 /// Sends a graceful `POLL_V2(CLOSE_REQUEST)` targeting only `host_id` (never sibling windows).
 pub fn request_v2_window_close(host_id: HostWindowId) {
     let _ = push_v2_event_by_host_id(host_id, CLOSE_REQUEST, 0, 0, 0);
+}
+
+/// False for a window with a fixed size.
+pub fn can_zoom(host_id: HostWindowId) -> bool {
+    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.host_id == host_id && w.resizable)
 }
 
 /// Toggles maximized state of a single v2 window and sends targeted `POLL_V2(RESIZE)`.
@@ -2354,7 +2381,14 @@ fn sync_v2_windows(
                 }
             } else {
                 let step = (st.windows.len() % 6) as f32;
-                let (fw, fh) = sn.front.as_ref().map_or((960, 680), |f| (f.geom_w, f.geom_h));
+                let (fw, fh) = sn.front.as_ref().map_or(USUAL_SIZE, |f| (f.geom_w, f.geom_h));
+                if let Some(Placeholder { size, since_ns }) = sn.placeholder {
+                    let ms = cpu::now_nanos().saturating_sub(since_ns) / 1_000_000;
+                    crate::kprintln!(
+                        "[window] {app_label}: the first picture had {}x{}, after {ms} ms it has {fw}x{fh}",
+                        size.0, size.1,
+                    );
+                }
                 let mut hw = V2HostWindow {
                     host_id: sn.host_id,
                     binding: sn.binding,
@@ -2530,7 +2564,7 @@ fn sync_v2_windows(
                     if !hw.is_overlay() {
                         // The window can be smaller or larger than the program wants.
                         hw.last_sent_resize = hw.body();
-                        answer = Some(hw.last_sent_resize).filter(|&body| body != (gw, gh));
+                        answer = Some(hw.last_sent_resize).filter(|&body| body != (gw, gh) && !is_placeholder((gw, gh)));
                     }
                     if first || before != (hw.rect.w, hw.rect.h) {
                         st.layout_rev = st.layout_rev.wrapping_add(1);
@@ -2946,9 +2980,9 @@ impl Window {
         self.app.is_some() || self.shared_title.is_some()
     }
 
-    /// The guest has no windows of its own, or a person asked for its whole desktop.
+    /// The guest has no open windows of its own, or a person asked for its whole desktop.
     fn uses_common_window(&self, recovery: Option<Binding>) -> bool {
-        self.v2.windows().is_empty() || recovery == Some(self.channel.id)
+        !self.v2.windows().iter().any(|window| window.is_open()) || recovery == Some(self.channel.id)
     }
 
     /// Remembers a click or a key of the person. `window` is the host window that got it.
@@ -3609,7 +3643,8 @@ pub fn quit(surface: u64) -> bool {
     })
 }
 
-fn guest_label(id: Binding) -> String {
+/// The name of the program or of the container in the log.
+pub fn guest_label(id: Binding) -> String {
     windows().find(id).map_or_else(String::new, |w| w.label(&catalog()))
 }
 

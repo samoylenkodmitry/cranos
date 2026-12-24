@@ -1414,3 +1414,53 @@ fn ovmf_varstore_len_parses_valid_fvh_prefix_and_rejects_malformed_headers() {
     stamp_fvh_header(&mut fw, &NV_DATA_GUID, 0x84000, 0x48);
     assert_eq!(ovmf_varstore_len(&fw[..0x40]), 0);
 }
+
+#[test]
+fn a_window_that_settled_keeps_its_place_and_follows_only_the_frame() {
+    // An X11 guest has a 1120x700 display and its window starts with this size.
+    let mut fit = FixedGuestFit::new();
+    let settled = FixedGuestRect {
+        x: 400.0,
+        y: 120.0,
+        w: 1120.0,
+        h: 735.0,
+    };
+    fit.settled(1120, 700, default_guest_ws(settled, 35.0));
+
+    // A strip above the frame takes 30 pixels. The window grows and stays at its place.
+    let with_strip = fit
+        .on_frame(1120, 700, default_guest_ws(settled, 65.0))
+        .expect("the strip makes the body smaller than the frame");
+    assert_eq!(
+        with_strip,
+        FixedGuestRect {
+            h: 765.0,
+            ..settled
+        }
+    );
+    fit.settled(1120, 700, default_guest_ws(with_strip, 65.0));
+
+    // The person makes the window larger. It keeps this size with each later frame.
+    let larger = FixedGuestRect {
+        w: 1400.0,
+        h: 900.0,
+        ..settled
+    };
+    for _ in 0..2 {
+        assert_eq!(fit.on_frame(1120, 700, default_guest_ws(larger, 65.0)), None);
+    }
+
+    // A guest that follows this size settles again, and a new mode of it counts again.
+    fit.settled(1400, 835, default_guest_ws(larger, 65.0));
+    let mode = fit
+        .on_frame(800, 600, default_guest_ws(larger, 65.0))
+        .expect("the guest has another mode");
+    assert_eq!((mode.x, mode.y, mode.w, mode.h), (400.0, 120.0, 800.0, 665.0));
+
+    // A maximized window does not count as settled.
+    let mut fit = FixedGuestFit::new();
+    let mut maximized = default_guest_ws(settled, 35.0);
+    maximized.floating_unmaximized = false;
+    fit.settled(1120, 700, maximized);
+    assert_eq!(fit, FixedGuestFit::new());
+}

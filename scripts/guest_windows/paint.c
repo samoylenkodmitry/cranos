@@ -10,11 +10,15 @@ int main(int argc, char **argv) {
         return 1;
     Window window = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, (unsigned)DisplayWidth(d, 0),
                                         (unsigned)DisplayHeight(d, 0), 0, 0, colours[at % 6]);
+    Atom close = XInternAtom(d, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(d, window, &close, 1);
     XSelectInput(d, window, KeyPressMask);
     XMapWindow(d, window);
     for (;;) {
         XEvent event;
         XNextEvent(d, &event);
+        if (event.type == ClientMessage && (Atom)event.xclient.data.l[0] == close)
+            return 0;
         if (event.type != KeyPress)
             continue;
         XSetWindowBackground(d, window, colours[++at % 6]);

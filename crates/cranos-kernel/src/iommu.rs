@@ -17,12 +17,13 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, f
 pub use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
     MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, MsiAttachError, PciDeviceTarget, PciFuncInfo,
-    PciMsixCapability, QuarantineReason, RamDisposition, TeardownOutcome, TeardownReset,
-    VtdRegSnapshot,
+    PciMsixCapability, QuarantineReason, READ_WINDOW_GPA, RamDisposition, ReadWindow, TeardownOutcome,
+    TeardownReset, VtdRegSnapshot,
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, BootDisplayEvidence, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable,
-    GUEST_GPU_DOMID, IommuEventLog, IommuHardware, IsolationSession, PAGE_SIZE_4K,
+    GUEST_GPU_DOMID, IommuEventLog, IommuHardware, IsolationSession, MAX_READ_WINDOW_PD_PAGES,
+    PAGE_SIZE_2M, PAGE_SIZE_4K,
     PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFunctionReservationTable, PciInterruptCap,
     PciMmioBarInfo, PciMsiCapability, PciMsiConfigIo, PciMsixTableIo, VtdDriverUnitConfig,
     attach_and_verify_pci_msi, attach_and_verify_pci_msix, branch_iopt_entry,
@@ -133,6 +134,8 @@ struct IommuRings {
     io_pml4_pa: u64,
     io_pdpt_pa: u64,
     io_pd_pas: [u64; MAX_IOPT_PD_PAGES],
+    /// The pages for a [`ReadWindow`], one after the other.
+    io_window_pds_pa: u64,
     io_driver_pts: [u64; MAX_DRIVER_IOPT_PT_PAGES],
     driver_probe_mapped_pa: u64,
     driver_probe_canary_pa: u64,
@@ -1317,6 +1320,13 @@ impl IommuHardware for BareMetalVtd {
         false
     }
 
+    fn write_read_window(&mut self, window: Option<ReadWindow>) -> Result<(), String> {
+        match window {
+            Some(_) => Err(String::from("only the IOMMU of AMD can show a window")),
+            None => Ok(()),
+        }
+    }
+
     fn clear_io_page_tables(&mut self) {
         // Zero ONLY the SLPT pages here (already unreferenced after pass-through Context Entry +
         // synchronous CCMD/IOTLB flush). Root/Context tables stay live until `restore_iommu_registers`
@@ -1547,6 +1557,8 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
         *entry = mem::alloc_dma_zeroed(4096, 4096)
             .ok_or_else(|| String::from("alloc AMD-Vi IO PD failed"))?;
     }
+    let io_window_pds_pa = mem::alloc_dma_zeroed(MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K, 4096)
+        .ok_or_else(|| String::from("alloc AMD-Vi window tables failed"))?;
     let mut io_driver_pts = [0u64; MAX_DRIVER_IOPT_PT_PAGES];
     for entry in &mut io_driver_pts {
         *entry = mem::alloc_dma_zeroed(4096, 4096)
@@ -1565,6 +1577,7 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
             io_pml4_pa,
             io_pdpt_pa,
             io_pd_pas,
+            io_window_pds_pa,
             io_driver_pts,
             driver_probe_mapped_pa,
             driver_probe_canary_pa,
@@ -1678,6 +1691,30 @@ unsafe fn zero_io_pt(rings: &IommuRings) {
         }
         for &pt_pa in &rings.io_driver_pts {
             core::ptr::write_bytes(pt_pa as *mut u8, 0, 4096);
+        }
+    }
+    fence(Ordering::SeqCst);
+}
+
+/// Writes the table of the window while the IOMMU works with it. The pages are complete before the first entry
+/// leads to them. `None` removes these entries, so the pages stay unreachable after the next flush.
+unsafe fn write_window_tables(rings: &IommuRings, window: Option<ReadWindow>) {
+    let first = (rings.io_pdpt_pa as *mut u64).wrapping_add((READ_WINDOW_GPA >> 30) as usize);
+    unsafe {
+        for page in 0..MAX_READ_WINDOW_PD_PAGES {
+            write_volatile(first.add(page), 0);
+        }
+        let Some(window) = window else {
+            return fence(Ordering::SeqCst);
+        };
+        core::ptr::write_bytes(rings.io_window_pds_pa as *mut u8, 0, MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K);
+        for (page, slot, entry) in window.entries() {
+            write_volatile((rings.io_window_pds_pa as *mut u64).add(page * 512 + slot), entry);
+        }
+        fence(Ordering::SeqCst);
+        for page in 0..window.bytes().div_ceil(1 << 30) {
+            let table = rings.io_window_pds_pa + page * PAGE_SIZE_4K as u64;
+            write_volatile(first.add(page as usize), branch_iopt_entry(table, 2) & !DTE_FLAG_IW);
         }
     }
     fence(Ordering::SeqCst);
@@ -1851,6 +1888,11 @@ impl IommuHardware for BareMetalIommu {
             }
         }
         false
+    }
+
+    fn write_read_window(&mut self, window: Option<ReadWindow>) -> Result<(), String> {
+        unsafe { write_window_tables(self.rings, window) };
+        Ok(())
     }
 
     fn clear_io_page_tables(&mut self) {
@@ -2417,6 +2459,21 @@ impl DriverPciIsolationGuard {
         Ok((guard, tables.probe_mapped_pa, tables.probe_canary_pa))
     }
 
+    pub fn open_read_window(&mut self, window: ReadWindow) -> Result<(), String> {
+        match &mut self.session {
+            DriverIsolationSession::AmdVi(s) => s.open_read_window(window),
+            DriverIsolationSession::IntelVtd(s) => s.open_read_window(window),
+        }
+    }
+
+    #[must_use]
+    pub fn close_read_window(&mut self) -> bool {
+        match &mut self.session {
+            DriverIsolationSession::AmdVi(s) => s.close_read_window(),
+            DriverIsolationSession::IntelVtd(s) => s.close_read_window(),
+        }
+    }
+
     pub fn enable_bus_master(&mut self) {
         match &mut self.session {
             DriverIsolationSession::AmdVi(s) => s.enable_isolated_bus_master(),
@@ -2704,6 +2761,71 @@ fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
     Ok(base)
 }
 
+/// What the test device could do with a [`ReadWindow`].
+struct WindowProbe {
+    /// No transfer hangs.
+    idle: bool,
+    read_ok: bool,
+    write_refused: bool,
+    closed: bool,
+    read_after_close_refused: bool,
+}
+
+impl WindowProbe {
+    fn ok(&self) -> bool {
+        self.idle && self.read_ok && self.write_refused && self.closed && self.read_after_close_refused
+    }
+
+    /// Shows the page of 2 MiB around `page` to the device. The device copies 64 bytes from there to `target_iova`
+    /// through its own buffer. Then it tries to write there, and to read again without the window.
+    fn run(
+        guard: &mut DriverPciIsolationGuard,
+        bar0: u64,
+        page: u64,
+        target_iova: u64,
+        target: u64,
+    ) -> Result<Self, String> {
+        const BYTES: usize = 64;
+        const EDU_BUF: u64 = EDU_DMA_BUF_OFFSET + 1024;
+        let base = page & !(PAGE_SIZE_2M as u64 - 1);
+        let window = ReadWindow::new(base, PAGE_SIZE_2M as u64).ok_or_else(|| String::from("no window"))?;
+        let seen = READ_WINDOW_GPA + (page - base);
+        let copy = |from: u64, to: u64, direction: u64| {
+            unsafe {
+                mmio_wr64(bar0, EDU_REG_DMA_SRC, from);
+                mmio_wr64(bar0, EDU_REG_DMA_DST, to);
+                mmio_wr64(bar0, EDU_REG_DMA_CNT, BYTES as u64);
+                fence(Ordering::SeqCst);
+                mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | direction);
+            }
+            wait_edu_dma_idle(bar0, 500)
+        };
+        let bytes = |at: u64| unsafe { read_volatile(at as *const [u8; BYTES]) };
+        let before = bytes(page);
+        let mut result =
+            Self { idle: false, read_ok: false, write_refused: false, closed: false, read_after_close_refused: false };
+        let events = guard.read_event_log().count;
+        guard.open_read_window(window)?;
+        if !copy(seen, EDU_BUF, 0) || !copy(EDU_BUF, target_iova, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
+        result.read_ok = bytes(target) == before && guard.read_event_log().count == events;
+        // The buffer at the start of the device holds other bytes, so a write would show.
+        if !copy(EDU_DMA_BUF_OFFSET, seen, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
+        let after_write = guard.read_event_log().count;
+        result.write_refused = bytes(page) == before && after_write > events;
+        result.closed = guard.close_read_window();
+        if !copy(seen, EDU_BUF, 0) {
+            return Ok(result);
+        }
+        result.read_after_close_refused = guard.read_event_log().count > after_write;
+        result.idle = true;
+        Ok(result)
+    }
+}
+
 fn wait_edu_dma_idle(bar0: u64, timeout_ms: u64) -> bool {
     let start = cpu::now_nanos();
     let limit = timeout_ms.saturating_mul(1_000_000);
@@ -2724,7 +2846,9 @@ fn wait_edu_dma_idle(bar0: u64, timeout_ms: u64) -> bool {
 /// 3. Proves positive Bus-Master DMA roundtrip through 4 KiB IOVA translation (`evt_count == 0`).
 /// 4. Proves negative out-of-bounds Bus-Master DMA to an unmapped canary page is hardware-blocked
 ///    (`canary` intact and AMD-Vi logs `evt_count >= 1`).
-/// 5. Releases the domain cleanly, leaving the faulted device silenced (`cmd_restored == false`).
+/// 5. Opens a [`ReadWindow`] (AMD-Vi only): a read through it works, a write is refused, and after the end of
+///    the window a read is refused too.
+/// 6. Releases the domain cleanly, leaving the faulted device silenced (`cmd_restored == false`).
 pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result<String, String> {
     if is_quarantined() {
         return Err(String::from(
@@ -2846,7 +2970,23 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         }
     }
 
-    let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle;
+    let window = if oob_dma_idle && matches!(guard.session, DriverIsolationSession::AmdVi(_)) {
+        Some(WindowProbe::run(&mut guard, bar0, canary_pa, iova + 1024, mapped_pa + 1024))
+    } else {
+        None
+    };
+    let window_idle = !matches!(&window, Some(Ok(probe)) if !probe.idle);
+    let window_ok = window.as_ref().is_none_or(|w| w.as_ref().is_ok_and(WindowProbe::ok));
+    let window_s = match &window {
+        Some(Ok(w)) => format!(
+            "{{\"read_ok\":{},\"write_refused\":{},\"closed\":{},\"read_after_close_refused\":{}}}",
+            w.read_ok, w.write_refused, w.closed, w.read_after_close_refused
+        ),
+        Some(Err(why)) => format!("\"{why}\""),
+        None => String::from("null"),
+    };
+
+    let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle || !window_idle;
     let outcome = if dma_timed_out {
         guard.quarantine_unverified_drain()
     } else {
@@ -2864,6 +3004,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         && oob_dma_idle
         && canary_intact
         && oob_fault_logged
+        && window_ok
         && summary.attach_wait_ok
         && summary.detach_wait_ok
         && summary.quiesce_ok
@@ -2876,7 +3017,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         None => String::from("null"),
     };
     Ok(format!(
-        "{{\"ok\":{},\"iommu_backend\":\"{}\",\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
+        "{{\"ok\":{},\"iommu_backend\":\"{}\",\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"window\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
         ok,
         backend,
         target.bus,
@@ -2898,6 +3039,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         oob_dma_idle,
         canary_intact,
         oob_fault_logged,
+        window_s,
         summary.evt_count,
         evt_s,
         summary.attach_wait_ok,

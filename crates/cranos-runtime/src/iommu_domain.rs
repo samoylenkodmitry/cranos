@@ -235,6 +235,47 @@ pub const fn leaf_2m_pde(hpa: u64) -> u64 {
     flags | aligned_hpa
 }
 
+/// First address of a [`ReadWindow`]. The table for the RAM of the guest ends far below it.
+pub const READ_WINDOW_GPA: u64 = 64 << 30;
+/// One page of the table holds 1 GiB of the window.
+pub const MAX_READ_WINDOW_PD_PAGES: usize = 64;
+
+/// Memory of CranOS that the isolated card can read and never write. The guest has no entry for it in its own
+/// table, so only the card gets there. The weights of the local model can lie in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadWindow {
+    hpa: u64,
+    bytes: u64,
+}
+
+impl ReadWindow {
+    /// `None` when the range has no whole pages of 2 MiB at both ends or is too big. A part of a page would
+    /// show the memory beside the range.
+    pub fn new(hpa: u64, bytes: u64) -> Option<Self> {
+        const PAGE: u64 = PAGE_SIZE_2M as u64;
+        let fits = (PAGE..=(MAX_READ_WINDOW_PD_PAGES as u64) << 30).contains(&bytes)
+            && (hpa | bytes).is_multiple_of(PAGE)
+            && hpa.checked_add(bytes).is_some_and(|end| end <= ADDR_MASK_4K);
+        fits.then_some(Self { hpa, bytes })
+    }
+
+    pub const fn hpa(self) -> u64 {
+        self.hpa
+    }
+
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+
+    /// The entries of the table: page of the table, place in it and the entry.
+    pub fn entries(self) -> impl Iterator<Item = (usize, usize, u64)> {
+        (0..self.bytes >> 21).map(move |i| {
+            let entry = leaf_2m_pde(self.hpa + (i << 21)) & !DTE_FLAG_IW;
+            ((i >> 9) as usize, (i & 511) as usize, entry)
+        })
+    }
+}
+
 /// AMD-Vi event log code for `IO_PAGE_FAULT` (`Event[63:60]` = `w1[31:28]`).
 pub const AMDVI_EVT_IO_PAGE_FAULT: u8 = 0x02;
 
@@ -2155,6 +2196,8 @@ pub trait IommuHardware {
             .first
             .is_some_and(|evt| is_io_page_fault_for(evt, expected_devid))
     }
+    /// Writes the entries of the window into the live table, or removes them all.
+    fn write_read_window(&mut self, window: Option<ReadWindow>) -> Result<(), String>;
     /// Zeroes all IO page-table pages so stale guest HPA entries cannot linger.
     fn clear_io_page_tables(&mut self);
     /// Restores the pre-attach AMD-Vi MMIO control, table, and ring registers.
@@ -2179,10 +2222,40 @@ pub struct IsolationSession<H: IommuHardware> {
     guest_bytes: usize,
     mapped_mib: usize,
     attach_wait_ok: bool,
+    window: Option<ReadWindow>,
     released: bool,
 }
 
 impl<H: IommuHardware> IsolationSession<H> {
+    /// Shows `window` to the card at [`READ_WINDOW_GPA`]. The RAM of the guest keeps its entries, so the guest
+    /// can run. After an error [`Self::close_read_window`] says if the memory is free for others.
+    pub fn open_read_window(&mut self, window: ReadWindow) -> Result<(), String> {
+        if self.window.is_some() {
+            return Err(String::from("the card has a window already"));
+        }
+        self.hw.write_read_window(Some(window))?;
+        self.window = Some(window);
+        if self.hw.flush_devids_sync(&self.devids) {
+            return Ok(());
+        }
+        let _ = self.close_read_window();
+        Err(String::from("the IOMMU does not answer"))
+    }
+
+    /// Takes the window away. After `false` the card may still read there. Then the caller must never give this
+    /// memory to anybody else.
+    #[must_use]
+    pub fn close_read_window(&mut self) -> bool {
+        if self.window.is_none() {
+            return true;
+        }
+        let closed = self.hw.write_read_window(None).is_ok() && self.hw.flush_devids_sync(&self.devids);
+        if closed {
+            self.window = None;
+        }
+        closed
+    }
+
     /// Attaches all `funcs` into AMD-Vi domain `1` over 2 MiB-aligned `[guest_hpa, guest_hpa + guest_bytes)`.
     ///
     /// Fails closed if quiesce or `COMPLETION_WAIT` fails. If rollback invalidation also fails,
@@ -2330,6 +2403,7 @@ impl<H: IommuHardware> IsolationSession<H> {
             guest_bytes,
             mapped_mib: guest_bytes >> 20,
             attach_wait_ok,
+            window: None,
             released: false,
         })
     }
@@ -2383,6 +2457,8 @@ impl<H: IommuHardware> IsolationSession<H> {
             self.hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
         }
         let evts = self.hw.read_event_log();
+        // The card cannot start a read any more. This removes the way to the weights for a late one.
+        let _ = self.hw.write_read_window(None);
         self.hw.quarantine_ram(self.guest_hpa, self.guest_bytes, reason);
         self.released = true;
         // Intentionally do NOT write passthrough DTEs (unless already attempted before detach

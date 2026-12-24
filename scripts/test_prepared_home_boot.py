@@ -160,8 +160,9 @@ class Boot:
     def notepad(self, home, shot, seconds):
         began = time.monotonic()
         surface = self.start(home)
-        # The message "The Wine configuration is being updated" has a small gray window.
-        wait_visible_app(self.d, surface, (255, 255, 255), shot, t0=began, max_rtt_ms=5000, min_pixels=150_000,
+        # The message "The Wine configuration is being updated" has a small gray window. The picture that the
+        # test counts has a quarter of the width and the height of the screen.
+        wait_visible_app(self.d, surface, (255, 255, 255), shot, t0=began, max_rtt_ms=5000, min_pixels=10_000,
                          timeout_s=seconds)
         took = time.monotonic() - began
         self.d.screen(shot)

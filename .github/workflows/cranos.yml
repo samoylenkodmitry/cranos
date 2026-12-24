@@ -433,7 +433,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_kept.c -o "$RUNNER_TEMP/test-vfs-kept"
           "$RUNNER_TEMP/test-vfs-kept"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
-          python3 -m py_compile scripts/test_home_files_boot.py
+          python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
           "$RUNNER_TEMP/test-home-marks"

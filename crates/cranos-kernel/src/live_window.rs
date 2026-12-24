@@ -3685,7 +3685,7 @@ fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     } else if fixed_mode {
         crate::session_end::quit_windows();
         return false;
-    } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
+    } else if !app || !shown && crate::zygote_bridge::cancel_before_ready(id) {
         // A build, or a program without any work yet.
         crate::tools::close_guest(id.instance, app);
     } else if !closes(id) {

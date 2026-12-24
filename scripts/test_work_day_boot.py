@@ -3,7 +3,8 @@
 
 first  starts CranOS with an empty disk. It shows what a new user reads before the first program.
 day    installs a browser, a second program in the same container and a package from the AUR. Then it
-       types, copies, downloads, opens files, plays a sound, restarts, ends programs and fills the disk.
+       types, copies, downloads, opens files, plays a sound, restarts and ends programs.
+full   starts from the disks of the case install and saves files until the disk is full.
 
 The test clicks and types. It reads the web page from the screen. A failed step does not stop the
 others. The table at the end lists each step and each fault that a person would notice.
@@ -608,7 +609,7 @@ def day(p, record):
 
 
 def hurt(p, browser, home):
-    """A program that hangs, a guest that dies and a full disk."""
+    """A program that hangs and a guest that dies."""
     steps, d, args = p.steps, p.d, p.args
 
     def test_program(name):
@@ -663,34 +664,57 @@ def hurt(p, browser, home):
         time.sleep(6)
         if not p.message():
             steps.fault("the only message about the dead program left the screen after a few seconds")
-    with steps("a full disk", needs=["download a file"]):
+
+
+def full_disk(p):
+    """Save more in the browser than the disk can hold. The old files must stay as they are."""
+    steps, d = p.steps, p.d
+    browser = installs(p)[0]
+    downloads = browser["home_dir"] + "/Downloads"
+
+    def free():
+        return p.vfs("statfs", "/vol0/")["free_mib"]
+
+    with steps("save files until the disk is full", needs=["install a browser"]):
         steps.ready()
-        p.end_all()
         p.open_folder("docs")
         p.open_with("work-day.html", browser["label"])
-        p.page.wait("test page", seconds=120)
-
-        def free():
-            return p.vfs("statfs", "/vol0/")["free_mib"]
-
-        p.said = []
-        steps.note(f"free: {free()} MiB")
-        for count in range(80):
-            if free() < 64:
-                break
+        p.page.wait("test page", seconds=300)
+        p.page.click("save")
+        wait_for("small file", lambda: p.folder(downloads).get("work-day.txt") == 14 * 8000, 60)
+        room = free()
+        steps.note(f"free: {room} MiB")
+        p.said, began, before = [], time.monotonic(), room
+        for count in range(1, 20):
             p.page.click("big")
-            time.sleep(4)
-            p.message()
-        steps.note(f"free after {count} downloads: {free()} MiB")
+            end = time.monotonic() + 120
+            while time.monotonic() < end and before - free() < 250 and free() > 32:
+                time.sleep(1)
+                p.message()
+            if count == 1:
+                steps.number("a file of 256 MiB takes", round(time.monotonic() - began, 1), "s")
+                steps.picture("first file")
+            if free() <= 32 or before - free() < 250:
+                break
+            before = free()
         time.sleep(10)
+        steps.note(f"free after {count} files: {free()} MiB")
         steps.picture("full")
         p.message()
         if not any("full" in text.lower() or "space" in text.lower() for text in p.said + p.labels()):
             steps.fault("CranOS shows no message about a full disk")
-        names = p.folder(home + "/Downloads")
-        assert names.get("work-day.txt") == 14 * 8000, f"an old file is damaged: {names}"
         steps.note(f"messages: {p.said}")
-        assert p.page.look(), "the browser does not show its page any more"
+        names = p.folder(downloads)
+        assert names.get("work-day.txt") == 14 * 8000, f"an old file is damaged: {names}"
+        assert free() <= 32, "the disk did not become full"
+    with steps("the browser works while the disk is full", needs=["save files until the disk is full"]):
+        steps.ready()
+        p.key("F5")
+        p.page.wait("page after F5", seconds=60)
+    with steps("the browser starts while the disk is full", needs=["save files until the disk is full"]):
+        steps.ready()
+        p.end_all()
+        p.start(browser)
 
 
 def add_files(disk, files, folders):
@@ -705,6 +729,24 @@ def add_files(disk, files, folders):
         found = subprocess.run(["debugfs", "-R", f"stat {path}", f"{disk}?offset={1 << 20}"], check=True,
                                capture_output=True, text=True).stdout
         assert f"Size: {Path(source).stat().st_size}" in found, (path, found)
+
+
+def fill(disk, room):
+    """Reserve blocks of the first partition until `room` MiB stay free."""
+    def ask(command, *options):
+        return subprocess.run(["debugfs", *options, "-R", command, f"{disk}?offset={1 << 20}"], check=True,
+                              capture_output=True, text=True).stdout
+
+    stats = ask("stats")
+    free, size = (int(re.search(rf"{name}:\s+(\d+)", stats)[1]) for name in ("Free blocks", "Block size"))
+    # One file of ext4 holds at most 16 TiB. The tables of the file need a few blocks too.
+    count = free - (room << 20) // size
+    assert count > 0, f"only {free * size >> 20} MiB are free"
+    empty = Path(disk).with_name("empty")
+    empty.touch()
+    ask(f"write {empty} filler", "-w")
+    ask(f"fallocate filler 0 {count - 1}", "-w")
+    ask(f"sif filler size {count * size}", "-w")
 
 
 def test_image(tmp, source):
@@ -761,6 +803,8 @@ def boot(case, args):
             catalog = kept["catalog"]
             subprocess.run(["cp", "--sparse=always", args.keep / disk.name, disk], check=True)
             add_files(disk, {"/docs/work-day.html": HERE / "work_day_page.html"}, [])
+        if case == "full":
+            fill(disk, 700)
         (tmp / "LINUX.CFG").write_text(catalog)
         extra = [("CRANOSBL.CPO", str(args.initrd)), ("STORAGE.CPO", str(args.storage_initrd))]
         if catalog:
@@ -782,8 +826,10 @@ def boot(case, args):
                         kept.update(rows=installs(person))
                         kept["catalog"] = person.d.client.get("/esp/read?path=/EFI/CRANOS/LINUX.CFG")[0].decode()
                         time.sleep(40)  # The end of the emulator is a power cut for the disks.
+                    elif case == "day":
+                        day(person, record)
                     else:
-                        first_start(person) if case == "first" else day(person, record)
+                        (first_start if case == "first" else full_disk)(person)
                     return person.steps
 
         try:
@@ -805,7 +851,7 @@ def main():
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
     parser.add_argument("--image", type=Path,
                         help="desktop.img from linux_app/build.py --audio, for the hanging program")
-    parser.add_argument("--case", choices=("first", "install", "day"), action="append",
+    parser.add_argument("--case", choices=("first", "install", "day", "full"), action="append",
                         help="the default is first and day. The case install keeps the disks for later days")
     parser.add_argument("--keep", type=Path,
                         help="folder with the disks of the case install. A second install adds the missing programs")
@@ -821,8 +867,8 @@ def main():
     cases = args.case or ["first", "day"]
     if cases != ["first"] and not args.builder:
         parser.error("the cases install and day need --builder")
-    if "install" in cases and not args.keep:
-        parser.error("the case install needs --keep")
+    if {"install", "full"} & set(cases) and not args.keep:
+        parser.error("the cases install and full need --keep")
     results = [boot(case, args) for case in cases]
     print("\n".join(steps.table() for steps in results), flush=True)
     failed = [name for steps in results for name in steps.failed()]

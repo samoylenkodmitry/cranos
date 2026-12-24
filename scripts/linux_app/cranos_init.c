@@ -1215,8 +1215,8 @@ static void record_reaped_child(
 /* See any_program_runs() in session.sh. */
 static int any_program_runs(const char *proc_dir) {
     static const char *const services[] = {
-        "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent", "ssh-agent",
-        "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker", "kglobalaccel",
+        "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
+        "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker", "kglobalaccel",
     };
     DIR *proc = opendir(proc_dir);
     if (!proc) return 0;

@@ -19,7 +19,7 @@ read -r _ _ _ _ own_group _ 2>/dev/null </proc/$$/stat || true
 
 # True while a process does the work of a program. A start script can end before its program, and a
 # program can leave its process group. The display processes have the group of this script. Services
-# of the desktop stay after the program that started them.
+# of the desktop stay after the program that started them, also the one for messages.
 any_program_runs() {
     local stat line fields name
     for stat in /proc/[0-9]*/stat; do
@@ -28,7 +28,7 @@ any_program_runs() {
         [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
         name=${line#*(}
         case ${name%)*} in
-            dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
+            cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
             *) return 0 ;;
         esac
     done 2>/dev/null

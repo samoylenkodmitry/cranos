@@ -2686,7 +2686,7 @@ sys.exit(4)
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
             ("crash", crashed, ("editor",), f"{empty} exit 134"),
-            ("clean end", [0, ["bye"]], ("dbus-daemon", "at-spi2-registr"), empty),
+            ("clean end", [0, ["bye"]], ("dbus-daemon", "cranos_notify"), empty),
             ("the program outlives its start script", stays, ("editor",), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (),

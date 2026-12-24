@@ -1010,6 +1010,8 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
 /// See [`crate::session_end::remote`].
 pub enum RemoteEnd {
     Begin(Goal),
+    /// A restart with the test of the graphics card as its last step.
+    TestCard(crate::card_test::Request),
     Cancel,
 }
 
@@ -3814,13 +3816,7 @@ impl NetStack {
                 seconds,
                 limit: number("limit").unwrap_or(seconds + 120).min(1_200),
             };
-            match crate::card_test::ask(request) {
-                Ok(()) => self.end_session(conn_idx, RemoteEnd::Begin(Goal::Restart { entry: None })),
-                Err(why) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{why}\"}}\n");
-                    self.send_api_http_response(conn_idx, "409 Conflict", "application/json", &body);
-                }
-            }
+            self.end_session(conn_idx, RemoteEnd::TestCard(request));
         } else if method == "GET" && path_base == "/vm/iommu" {
             let body = crate::iommu::status_json();
             let status = if body.contains("\"ok\":true") {

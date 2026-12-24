@@ -9,15 +9,19 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::session_end::{Goal, Origin};
+
 use crate::cpu::{self, now_nanos};
 use crate::gpu_status::GpuStatus;
 use crate::svm::{self, TestCard};
 use crate::sync::SpinMutex;
-use crate::{fat32, fb, gpu_bridge, iommu, power, session_end, smp};
+use crate::{ext4, fat32, fb, gpu_bridge, iommu, power, session_end, smp};
 
 const ANSWER: &str = "/EFI/cranos/CARDTEST.TXT";
 const KERNEL: &str = "vol0:/boot/vmlinuz-linux-lts";
-const START_IMAGE: &str = "/EFI/cranos/CRANOSBL.CPO";
+const START_IMAGE: &str = "CRANOSBL.CPO";
+/// The restart of the test. Another restart or a power off runs no test.
+const RESTART: Goal = Goal::Restart { entry: None };
 const TEXT_BYTES: usize = 16 * 1024;
 const SECOND: u64 = 1_000_000_000;
 
@@ -33,14 +37,26 @@ static REQUEST: SpinMutex<Option<Request>> = SpinMutex::new(None);
 static RUNS: AtomicBool = AtomicBool::new(false);
 static RESTART_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Keeps the test for the end of the restart that the caller requests now.
+/// Requests a restart with the test as its last step. No program ends when the test cannot run.
 pub fn ask(request: Request) -> Result<(), &'static str> {
     session_end::may_start()?;
     if !matches!(gpu_bridge::desktop_status(), GpuStatus::Idle | GpuStatus::Native) {
         return Err("The graphics service has the card. Restart the computer first.");
     }
+    if iommu::is_quarantined() {
+        return Err("The graphics card had an error. Restart the computer first.");
+    }
+    for file in [KERNEL, &request.image] {
+        ext4::OpenFile::open(file)?;
+    }
+    if !fat32::list_dir("/EFI/cranos")?.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(START_IMAGE)) {
+        return Err("The boot disk has no start image for Linux.");
+    }
+    if smp::available_dedicated_aps() == 0 {
+        return Err("No core is free for the restart.");
+    }
     *REQUEST.lock() = Some(request);
-    Ok(())
+    session_end::request(RESTART, Origin::Remote).inspect_err(|_| forget())
 }
 
 /// The restart does not happen.
@@ -48,9 +64,9 @@ pub fn forget() {
     REQUEST.lock().take();
 }
 
-/// Runs the test when somebody asked for one. The caller then restarts the computer.
-pub fn run_before_restart() {
-    let Some(request) = REQUEST.lock().take() else {
+/// Runs the test when this restart has one. The caller then restarts the computer.
+pub fn run_before(goal: Goal) {
+    let Some(request) = REQUEST.lock().take().filter(|_| goal == RESTART) else {
         return;
     };
     RESTART_AT.store(now_nanos().saturating_add(request.limit.saturating_mul(SECOND)), Ordering::Release);
@@ -65,10 +81,11 @@ pub fn run_before_restart() {
     power::restore_auto_fans();
     // The emulator has no card for a guest. The test then shows only its own steps.
     let card = if iommu::probe_ivrs().is_ok() { TestCard::WithReset } else { TestCard::None };
+    let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
     let result = svm::boot_linux_bzimage_from_ext4(
         KERNEL,
-        Some(START_IMAGE),
+        Some(&format!("/EFI/cranos/{START_IMAGE}")),
         Some(&request.image),
         2048,
         40_000_000,
@@ -79,7 +96,8 @@ pub fn run_before_restart() {
     RUNS.store(false, Ordering::Release);
     let text = fat32::read_file(ANSWER, 2 * TEXT_BYTES).unwrap_or_default();
     let result = result.unwrap_or_else(|why| format!("no result: {why}"));
-    save(&format!("{}\n{result}", String::from_utf8_lossy(&text)));
+    let took = now_nanos().saturating_sub(begin) / 1_000_000;
+    save(&format!("{}\nThe test took {took} ms.\n{result}", String::from_utf8_lossy(&text)));
 }
 
 /// The guest of the test has written a line to its serial port.

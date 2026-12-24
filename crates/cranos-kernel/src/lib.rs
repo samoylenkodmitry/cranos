@@ -7234,7 +7234,7 @@ fn kernel_main(
             if session.take().is_some() {
                 mem::release_model_arena();
             }
-            card_test::run_before_restart();
+            card_test::run_before(goal);
             cpu::finish(goal);
         }
         if let Some(action) = session_end::take_show() {

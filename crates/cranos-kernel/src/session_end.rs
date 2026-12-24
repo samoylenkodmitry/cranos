@@ -565,12 +565,16 @@ pub fn status_json() -> String {
 /// Works on `POST /reboot` and `POST /poweroff` and returns the answer. Nobody sits at the computer, so
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
-    let RemoteEnd::Begin(goal) = wish else {
-        cancel(SESSION);
-        return status_json();
-    };
     let names = programs().into_iter().map(|program| program.name).collect();
-    match request(goal, Origin::Remote) {
+    let (goal, begun) = match wish {
+        RemoteEnd::Cancel => {
+            cancel(SESSION);
+            return status_json();
+        }
+        RemoteEnd::Begin(goal) => (goal, request(goal, Origin::Remote)),
+        RemoteEnd::TestCard(test) => (Goal::Restart { entry: None }, crate::card_test::ask(test)),
+    };
+    match begun {
         Ok(()) => remote_answer(goal, names),
         Err(why) => format!("{}\n", serde_json::json!({"ok": false, "error": why})),
     }

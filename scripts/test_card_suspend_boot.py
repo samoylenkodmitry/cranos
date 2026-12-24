@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Run the test of `gpu_service/build_suspend_test.py` in CranOS, in the emulator and without a card.
 
-CranOS closes the session, runs the guest and restarts the computer. The text of the guest is on the boot disk
-after the restart. The second run has too little time. Another core then restarts the computer in the middle of
-the test. The lines up to this moment are on the disk.
+A request without an image ends no program and starts no test, also not with the next restart. Then CranOS
+closes the session, runs the guest and restarts the computer. The text of the guest is on the boot disk after
+the restart. The last run has too little time. Another core then restarts the computer in the middle of the
+test. The lines up to this moment are on the disk.
 
 The image must have the driver for the processor (`--software`), so this says nothing about a card."""
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -39,6 +41,14 @@ def answer(client):
             time.sleep(1)
 
 
+def refused(client):
+    for query in ("image=vol0:/cranos/none.img", "image=none"):
+        status, text = client.post_json(f"/vm/card_test?{query}", {})
+        assert status == 200 and not json.loads(text)["ok"], text
+        print(f"{query}: {json.loads(text)['error']}", flush=True)
+    assert not json.loads(client.get("/reboot")[0])["active"]
+
+
 def run(client, log, query, starts):
     begin = time.monotonic()
     status, text = client.post_json(f"/vm/card_test?{query}", {})
@@ -65,10 +75,20 @@ def main():
 
         def exercise(port):
             client, log = CranosClient("127.0.0.1", port), tmp / "serial.log"
-            full = run(client, log, "seconds=300", 1)
+            refused(client)
+            assert client.post_json("/reboot", {})[0] == 200
+            restarted(log, 1)
+            text = client.get("/esp/list?path=/EFI/cranos")[0].decode()
+            assert "CRANOSBL.CPO" in text and "CARDTEST" not in text, text
+            full = run(client, log, "seconds=300", 2)
             assert "suspend-test: answer: [suspend, reset=no: ok]" in full and '"exit_code"' in full, full
             assert full.count("programs go on: yes") >= 4, full
-            cut = run(client, log, "seconds=300&limit=12", 2)
+            # The limit falls between the start of the work and the answer. The clock of the guest can run at
+            # another speed than the clock of CranOS, so only the shares of the guest's time count.
+            began, ended = (float(re.search(rf"\[ *([0-9.]+)\] suspend-test: {word}", full)[1])
+                            for word in ("before", "answer"))
+            took = int(re.search(r"The test took (\d+) ms", full)[1]) / 1000
+            cut = run(client, log, f"seconds=300&limit={round(took * (began + ended) / 2 / ended)}", 3)
             assert "suspend-test: before: programs work: yes" in cut, cut
             assert "answer:" not in cut and '"exit_code"' not in cut, cut
 

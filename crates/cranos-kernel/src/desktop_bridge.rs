@@ -137,6 +137,12 @@ impl BridgeState {
         }
     }
 
+    /// The headset has access to the windows. Behind the lock screen nobody has it, because another
+    /// person can take the headset too. The picture of the screen then shows the lock screen.
+    fn grants(&self, grant_id: u64) -> bool {
+        !crate::lock_screen::is_shown() && self.policy.is_grant_valid(grant_id)
+    }
+
     fn push_pending(&mut self, action: PendingBridgeAction) {
         if self.pending.len() < MAX_PENDING_ACTIONS {
             self.pending.push(action);
@@ -150,6 +156,9 @@ static GRANT_ACTIVE_HINT: AtomicBool = AtomicBool::new(false);
 static PENDING_HINT: AtomicBool = AtomicBool::new(false);
 
 fn emit_input_actions(actions: &[HostInputAction]) {
+    if crate::lock_screen::is_shown() {
+        return;
+    }
     for &action in actions {
         match action {
             HostInputAction::MouseAbs { x, y } => {
@@ -460,7 +469,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
 /// Returns the current desktop state, windows, cursor, and app catalog for an active grant.
 pub fn state_snapshot(grant_id: u64) -> Result<DesktopStateView, BridgeStatus> {
     let mut st = BRIDGE.lock();
-    if !st.policy.is_grant_valid(grant_id) {
+    if !st.grants(grant_id) {
         st.denied_calls = st.denied_calls.wrapping_add(1);
         return Err(BridgeStatus::Denied);
     }
@@ -478,7 +487,7 @@ pub fn state_snapshot(grant_id: u64) -> Result<DesktopStateView, BridgeStatus> {
 pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
     let identity = {
         let mut st = BRIDGE.lock();
-        if !st.policy.is_grant_valid(grant_id) {
+        if !st.grants(grant_id) {
             st.denied_calls = st.denied_calls.wrapping_add(1);
             return Err(BridgeStatus::Denied);
         }
@@ -625,7 +634,7 @@ pub fn inject_key_text(grant_id: u64, text: &str) -> Result<(), BridgeStatus> {
     }
     {
         let mut st = BRIDGE.lock();
-        if !st.policy.is_grant_valid(grant_id) {
+        if !st.grants(grant_id) {
             st.denied_calls = st.denied_calls.wrapping_add(1);
             return Err(BridgeStatus::Denied);
         }
@@ -646,6 +655,9 @@ pub fn inject_key(grant_id: u64, code: u16, modifiers: u8) -> Result<(), BridgeS
     };
     if let Some(a) = mod_action {
         emit_input_actions(&[a]);
+    }
+    if crate::lock_screen::is_shown() {
+        return Err(BridgeStatus::Denied);
     }
     let shift = modifiers & MOD_SHIFT != 0;
     let ctrl = modifiers & MOD_CTRL != 0;
@@ -747,7 +759,7 @@ pub fn run_catalog_action(
     subject: Option<&str>,
 ) -> Result<String, BridgeStatus> {
     let mut st = BRIDGE.lock();
-    if !st.policy.is_grant_valid(grant_id) {
+    if !st.grants(grant_id) {
         st.denied_calls = st.denied_calls.wrapping_add(1);
         return Err(BridgeStatus::Denied);
     }
@@ -940,7 +952,7 @@ pub fn capture_window(
 ) -> Result<CapturedFrameMeta, BridgeStatus> {
     let (identity, bounds, occluded) = {
         let mut st = BRIDGE.lock();
-        if !st.policy.is_grant_valid(grant_id) {
+        if !st.grants(grant_id) {
             st.denied_calls = st.denied_calls.wrapping_add(1);
             return Err(BridgeStatus::Denied);
         }

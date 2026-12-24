@@ -123,6 +123,15 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
     }
 }
 
+/// Returns true when the person ends this guest, or this launch in it.
+pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
+    is_active()
+        || QUITS.lock().iter().any(|quit| match quit.one_of {
+            Some((of, number)) => of == guest && launch.is_none_or(|launch| launch == number),
+            None => quit.id == guest.surface,
+        })
+}
+
 /// Starts a program that does not run without its kept memory. Returns the answer of
 /// [`tools::start_guest`].
 pub fn start_fresh(app: usize) -> String {

@@ -1400,6 +1400,14 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
+    for (panel, title, opens) in crate::ended_programs::panels() {
+        let rect = place(64.0 + 17.0 * banner_rows(ENDED_TEXT) as f32 + 34.0);
+        let shared = Rc::clone(shared);
+        cranpose::key(("ended", panel), move || {
+            let (shared, title) = (Rc::clone(&shared), title.clone());
+            Banner(format!("__ended:{panel}"), rect, move || EndedPanel(&shared, panel, title.clone(), opens));
+        });
+    }
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
         return;
     }
@@ -1490,6 +1498,34 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));
                     let tag = end_tag(panel, "session-end:anyway");
                     PushButton(tag, label.into(), ButtonKind::Destructive, true, anyway);
+                }
+            },
+        );
+    });
+}
+
+const ENDED_TEXT: &str = "Changes that it did not save are lost.";
+
+/// A program that ended without a wish of the person. The panel stays until a click.
+#[composable(no_skip)]
+fn EndedPanel(shared: &Shared, panel: u64, title: String, opens: bool) {
+    let shared = Rc::clone(shared);
+    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
+        let title = title.clone();
+        Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
+            Message(Symbol::Info, title.clone(), ENDED_TEXT.into());
+        });
+        let shared = Rc::clone(&shared);
+        Row(
+            Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
+            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+            move || {
+                Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                let close = act(&shared, UiAction::CloseEnded(panel));
+                PushButton(format!("ended:close:{panel}"), "Close".into(), ButtonKind::Normal, true, close);
+                if opens {
+                    let open = act(&shared, UiAction::OpenAgain(panel));
+                    PushButton(format!("ended:open:{panel}"), "Open Again".into(), ButtonKind::Primary, true, open);
                 }
             },
         );

@@ -242,6 +242,10 @@ pub enum UiAction {
     CancelEnd(u64),
     /// Goes on without the programs and the disks on this panel.
     EndAnyway(u64),
+    /// Closes the panel of a program that ended. See [`crate::ended_programs::panels`].
+    CloseEnded(u64),
+    /// Starts the program of this panel.
+    OpenAgain(u64),
 }
 
 /// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the

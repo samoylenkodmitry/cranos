@@ -130,7 +130,7 @@ jobs:
           (cd "/usr/lib/modules/$release"
            for name in virtio_mmio virtio_dma_buf virtio_gpu; do
                file=$(modinfo -k "$release" -F filename "$name")
-               cp --parents "${file#"$PWD/"}" "$GITHUB_WORKSPACE/guest/modules/$release/"
+               cp --parents "${file#*/"$release"/}" "$GITHUB_WORKSPACE/guest/modules/$release/"
            done)
           find guest -type f -exec ls -l {} +
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

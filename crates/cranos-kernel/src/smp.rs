@@ -697,6 +697,22 @@ impl Lapic {
     }
 }
 
+/// The desktop core calls this when the clock changes from the rate `first` to `hz`. The timers of all
+/// cores were measured with the first rate.
+pub fn correct_timers(first: u64, hz: u64) {
+    let before = LAPIC_TICKS_PER_MS.load(Ordering::Acquire);
+    if before == 0 || cpu::hypervisor_lapic_div16_hz().is_some() {
+        return;
+    }
+    let right = |ticks: u32| (ticks as u128 * hz as u128 / first.max(1) as u128).clamp(500, u32::MAX as u128) as u32;
+    LAPIC_TICKS_PER_MS.store(right(before), Ordering::Release);
+    kprintln!("[smp] the timers of the cores have {} ticks in 1 ms, before {before}", right(before));
+    if let Some(lapic) = current_lapic().filter(|lapic| lapic_timer_ready() && lapic.current_id() == bsp_apic_id()) {
+        let period = lapic.read_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR);
+        lapic.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, right(period));
+    }
+}
+
 pub fn ap_lapic_ticks_per_ms() -> u32 {
     LAPIC_TICKS_PER_MS.load(Ordering::Acquire)
 }

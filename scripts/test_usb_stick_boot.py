@@ -3,6 +3,10 @@
 
 driver  Read sticks byte by byte over the raw interface. Pull a stick and put another one into its
         port. Let a stick give errors, no answer, or late answers, and pull it during a read.
+slow    The storage service opens a stick that needs a long time for each request. The desktop must
+        answer meanwhile.
+
+The case `slow` needs KVM with nested AMD SVM, mkfs.exfat and a C compiler with a static libc.
 
 The emulator shows the order of the requests. It does not show the speed or the faults of a real
 stick, so the test does not replace a run on hardware.
@@ -13,7 +17,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -23,6 +29,8 @@ from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_disk_faults_boot import Machine
+from test_file_ops_boot import WINDOWS, file_system, write_disk
+from test_storage_faults_boot import BUILD
 from test_task_boot import probe
 
 MIB = 1 << 20
@@ -175,18 +183,64 @@ def driver(client, machine, disks, tmp):
     print("PASS a read ends when the stick is pulled, and the next stick works", flush=True)
 
 
+def slow(client, machine, tmp):
+    """The storage service of CranOS opens the volume of the stick. Each answer takes 0.4 s."""
+    (tmp / "disk.exfat").write_bytes(b"")
+    subprocess.run(["truncate", "-s", "32M", tmp / "disk.exfat"], check=True)
+    subprocess.run(["mkfs.exfat", "-n", "SLOW", tmp / "disk.exfat"], check=True, stdout=subprocess.DEVNULL)
+    write_disk(tmp / "slow.img", [(tmp / "disk.exfat", WINDOWS)])
+    faulty = FaultDisk(tmp / "slow.img", tmp / "slow.sock")
+    machine.plug("slow", faulty, 1)
+    log = tmp / "serial.log"
+    wait_for(lambda: "is usb0 on port 1 " in log.read_text(errors="replace"), "no stick")
+    client.post_json("/storage/service/start", {})
+    wait_for(lambda: "[storage-service] launching" in log.read_text(errors="replace"), "no service")
+    faulty.delay = 0.4
+    longest, before = 0, faulty.delayed
+    end = time.monotonic() + 60
+    while (state := json.loads(client.get("/storage/service")[0]))["state"] != "ready":
+        assert time.monotonic() < end, state
+        start = time.monotonic()
+        client.get("/health")
+        longest = max(longest, time.monotonic() - start)
+        time.sleep(0.02)
+    requests = faulty.delayed - before
+    faulty.delay = 0
+    assert requests >= 5, f"the service read only {requests} times"
+    assert any(part["vol"] == "exfat0" and part["owner"] == "storage_service" for part in state["partitions"]), state
+    print(f"the service opened the stick with {requests} slow requests, longest stop {longest * 1000:.0f} ms", flush=True)
+    assert longest < 0.2, "the desktop waited for the stick"
+    print("PASS a slow stick does not stop the desktop", flush=True)
+
+
+def wait_for(check, message, timeout=20):
+    end = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < end, message
+        time.sleep(0.02)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--capture", required=True, type=Path)
-    parser.add_argument("--only", nargs="*", default=["driver"])
+    parser.add_argument("--kernel", type=Path, help="kernel of the storage guest, for the case `slow`")
+    parser.add_argument("--case", choices=("driver", "slow"), action="append", help="run only this case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
-    for case in args.only:
+    for case in args.case or (("driver", "slow") if args.kernel else ("driver",)):
         with tempfile.TemporaryDirectory(prefix="cranos-usb-") as folder:
             tmp = Path(folder)
             token = secrets.token_hex(32)
-            build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
+            extra, disk = [], None
+            if case == "slow":
+                (tmp / "person/boot").mkdir(parents=True)
+                shutil.copyfile(args.kernel, tmp / "person/boot/vmlinuz-linux-lts")
+                disk = tmp / "person.img"
+                write_disk(disk, [file_system(tmp, tmp / "person", 192)])
+                subprocess.run(["bash", BUILD, tmp / "storage.cpio"], check=True, stdout=subprocess.DEVNULL)
+                extra = [("STORAGE.CPO", str(tmp / "storage.cpio"))]
+            build_image(str(args.efi), str(tmp / "esp.img"), None, token=token, extra_esp_files=extra,
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
             endpoint = tmp / "usb.qmp"
 
@@ -195,12 +249,15 @@ def main():
                 sock = socket.socket(socket.AF_UNIX)
                 sock.connect(str(endpoint))
                 machine = Sticks(sock, sock.makefile("r"))
-                driver(client, machine, Disks(client, tmp / "serial.log", 1), tmp)
+                if case == "slow":
+                    slow(client, machine, tmp)
+                else:
+                    driver(client, machine, Disks(client, tmp / "serial.log", 1), tmp)
 
             devices = ("-qmp", f"unix:{endpoint},server=on,wait=off", "-device", "qemu-xhci,id=usb,p2=8,p3=8",
                        "-device", "qemu-xhci,id=slow,p2=4,p3=0")
             try:
-                probe(tmp, tmp / "esp.img", cpus=4, console_token=token, exercise=run, extra_devices=devices)
+                probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, extra_devices=devices)
             finally:
                 (args.capture / f"{case}.log").write_bytes((tmp / "serial.log").read_bytes())
 

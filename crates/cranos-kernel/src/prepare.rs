@@ -23,7 +23,7 @@ use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, order};
-use cranos_runtime::program_note::{ProgramNote, use_now};
+use cranos_runtime::program_note::{ProgramNote, change, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
 
@@ -88,6 +88,8 @@ static TRIED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// The programs that a person started. The index of the store gets them in a quiet moment.
 static USED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+/// The programs that a person installed. The index gets them like [`USED`].
+static INSTALLED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 
 /// The last request over the network that changes something.
 static REQUEST_NS: AtomicU64 = AtomicU64::new(0);
@@ -201,6 +203,12 @@ pub fn start_fresh(key: &str) {
         crate::kprintln!("[prepare] '{key}' does not go on from its prepared copy");
         store::change_note(key, |note| note.refused = BUILD);
     }
+}
+
+/// A person installed this program with CranOS.
+pub fn note_installed(entry: &Entry) {
+    INSTALLED.lock().push(crate::session_end::memory_name(entry));
+    look_again();
 }
 
 fn note_used(key: &str) {
@@ -501,9 +509,12 @@ fn forget_try(key: &str) {
 }
 
 fn write_uses() {
-    if USED.lock().is_empty() || !store::is_open() {
+    if (USED.lock().is_empty() && INSTALLED.lock().is_empty()) || !store::is_open() {
         return;
     }
-    let used = core::mem::take(&mut *USED.lock());
-    store::change_notes(|notes| used.iter().for_each(|key| use_now(notes, key)));
+    let (used, installed) = (core::mem::take(&mut *USED.lock()), core::mem::take(&mut *INSTALLED.lock()));
+    store::change_notes(|notes| {
+        installed.iter().for_each(|key| change(notes, key, |note| note.installed = true));
+        used.iter().for_each(|key| use_now(notes, key));
+    });
 }

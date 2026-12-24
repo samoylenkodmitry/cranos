@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """CranOS starts programs before a person needs them, under nested AMD SVM.
 
-The first boot starts no program. CranOS prepares all of them, and nothing of it is on the screen, in the
-sound or in the network. After a power off the first click continues each program. An older CranOS starts
+Nobody installed the programs of this test with CranOS, so none starts before somebody opened it once. Then
+CranOS prepares all of them, and nothing of it is on the screen, in the sound or in the network. After a power off the first click continues each program. An older CranOS starts
 it from the common Linux.
 """
 import argparse
@@ -18,16 +18,17 @@ from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_base_template_boot import build_multi_image_disk, wait_visible_app, write_xcalc_app
 from test_close_copy_boot import wait_for
-from test_linux_base_boot import GuestImage
-from test_pooled_vfs_boot import NET_CFG, build_initrd, build_storage_initrd, start_qemu, wait_storage_ready
+from test_linux_base_boot import GuestImage, make_program as make_common
+from test_pooled_vfs_boot import NET_CFG, build_initrd, build_storage_initrd, start_qemu, wait_present, wait_storage_ready
 from test_rust_app import Desktop
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
 
 # This program asks the network from its start.
-TALKS, HOME = "talks", "home"
+TALKS, HOME, WINE = "talks", "home", "wine"
 COLORS = {TALKS: (255, 0, 135), HOME: (0, 224, 118)}
 ROWS = [f"{TALKS} {TALKS}+web+vcpus=2 Talks", f"{HOME} {HOME}+home=dir:/vol0/homes/{HOME}+vcpus=2 With a home"]
+WINE_ROW = f"{WINE} {WINE} Wine Notepad"
 
 
 class Record:
@@ -104,8 +105,13 @@ class Session:
         """Open a program. Return its surface, its time to the first picture and the log lines."""
         at = self.log.stat().st_size
         began = time.monotonic()
-        surface = start_entry(self.d, list(COLORS).index(name), saved=name == HOME)
-        _, ms, _, _ = wait_visible_app(self.d, surface, COLORS[name], name, t0=began, max_rtt_ms=3000, timeout_s=60)
+        surface = start_entry(self.d, [*COLORS, WINE].index(name), saved=name == HOME)
+        if name == WINE:
+            wait_present(self.d, surface, max_rtt_ms=3000, timeout_s=60)
+            ms = (time.monotonic() - began) * 1000
+        else:
+            _, ms, _, _ = wait_visible_app(self.d, surface, COLORS[name], name, t0=began, max_rtt_ms=3000,
+                                           timeout_s=60)
         return surface, ms, self.log.read_bytes()[at:].decode(errors="replace")
 
     def instant(self, name, limit):
@@ -135,22 +141,37 @@ class Session:
         return surfaces(self.d.get("/vm/window"))
 
 
-def first_boot(s, record):
-    s.prepared(COLORS, 240)
+def first_boot(s, record, names):
+    wait_for("common Linux", lambda: "base:@linux" in s.copies(), 120)
+    end = time.monotonic() + 45
+    while time.monotonic() < end:
+        s.nobody_sees()
+        time.sleep(1)
+    assert "[prepare]" not in s.text(), s.text()[-2000:]
+    print("PASS a program that nobody opened never starts", flush=True)
+    for name in names:
+        surface, ms, _ = s.click(name)
+        print(f"first start of {name}: {ms:.0f} ms", flush=True)
+        s.end(surface, "quit")
+    asked = record.count()
+    s.prepared(names, 240)
     ready = [line for line in s.text().splitlines() if "[prepare]" in line]
     print("\n".join(ready), flush=True)
-    assert sum("is ready after" in line for line in ready) == len(COLORS), ready
-    assert not record.count(), record.count()
+    assert sum("is ready after" in line for line in ready) == len(names), ready
+    assert record.count() == asked, (record.count(), asked)
     print("PASS CranOS prepared the programs. No window, no message, no packet", flush=True)
 
 
-def second_boot(s, record, limit):
-    wait_for("open store", lambda: len(s.copies()) >= len(COLORS), 60)
+def second_boot(s, record, names, limit):
+    asked = record.count()
+    wait_for("open store", lambda: len(s.copies()) >= len(names), 60)
     # The programs of the last boot come back into the memory first.
-    wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(COLORS), 90)
-    assert not record.count(), record.count()
+    wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(names), 90)
+    assert record.count() == asked, (record.count(), asked)
+    if WINE in names:
+        s.end(s.instant(WINE, limit), "quit")
     talks = s.instant(TALKS, limit)
-    wait_for("packet after the click", record.count, 10)
+    wait_for("packet after the click", lambda: record.count() > asked, 10)
     print("PASS the network works after the click", flush=True)
     home = s.instant(HOME, limit)
 
@@ -174,7 +195,7 @@ def second_boot(s, record, limit):
     # The memory of a closed program belongs to the person.
     s.end(talks, "close")
     wait_for("kept program", lambda: s.copies().get(TALKS) is False, 60)
-    s.d.client.delete("/vm/snapshots", {"name": f"app:{next(iter(key for key in keys(s) if key.startswith(HOME)))}"})
+    s.end(s.instant(HOME, limit), "quit")
     wait_for("preparation", lambda: (s.d.get("/vm/snapshots")["prepare"]["now"] or {}).get("step") == "starts", 90)
     now = s.d.get("/vm/snapshots")["prepare"]["now"]
     assert now["app_key"].startswith(HOME), now
@@ -185,13 +206,10 @@ def second_boot(s, record, limit):
     assert s.copies().get(TALKS) is False, s.copies()
 
 
-def keys(s):
-    return [slot["app_key"] for slot in s.d.get("/vm/snapshots")["store"]["slots"]]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=float, default=1000, help="the longest time from the click to the picture in ms")
+    parser.add_argument("--wine", action="store_true", help="also prepare Wine Notepad")
     for flag in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + flag, type=Path, required=True)
     args = parser.parse_args()
@@ -202,7 +220,12 @@ def main():
         build_storage_initrd(tmp / "STORAGE.CPO")
         record = Record(tmp)
         images = [make_program(tmp, TALKS, record.body()), make_program(tmp, HOME, "echo start >> $HOME/starts")]
-        (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in ROWS))
+        names, rows = list(COLORS), list(ROWS)
+        if args.wine:
+            images.append(make_common(tmp, WINE))
+            names.append(WINE)
+            rows.append(WINE_ROW)
+        (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in rows))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         store = tmp / "snapshots.img"
@@ -210,7 +233,8 @@ def main():
             for _ in range(2048):
                 out.write(b"\1" * (1 << 20))
         build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        for number, boot in enumerate([lambda s: first_boot(s, record), lambda s: second_boot(s, record, args.limit)]):
+        for number, boot in enumerate([lambda s: first_boot(s, record, names),
+                                       lambda s: second_boot(s, record, names, args.limit)]):
             proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384, network=True,
                                          more=record.option)
             try:

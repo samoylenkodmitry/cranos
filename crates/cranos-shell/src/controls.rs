@@ -1,5 +1,6 @@
 //! Controls that every window shares: buttons, switches, segments, sliders, rows and groups.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -9,6 +10,7 @@ use cranpose_ui::text::{AnnotatedString, SpanStyle, TextLayoutOptions, prepare_t
 
 use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use crate::shell::text_width;
+use crate::text_mouse::{OnEdit, Shown, Spot, TextMouse, first_visible};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
 /// Callback that a value such as a dock item keeps. A clone shares it.
@@ -278,12 +280,13 @@ pub fn TextField(
     placeholder: String,
     cursor: Option<TextEdit>,
     modifier: Modifier,
-    on_focus: impl Fn() + 'static,
+    on_edit: OnEdit,
 ) {
     let p = palette();
     let focused = cursor.is_some();
     let edge = if focused { p.accent } else { p.outline };
     let width = if focused { 2.0 } else { 1.0 };
+    let click = on_edit.clone();
     Button(
         tagged(modifier, &tag)
             .content_description(if value.is_empty() { placeholder.clone() } else { value.clone() })
@@ -293,9 +296,10 @@ pub fn TextField(
             .border(width, edge, RoundedCornerShape::uniform(radius::CONTROL))
             .padding_symmetric(space::S, 0.0),
         ButtonSpec::default(),
-        move || on_focus(),
+        // The keyboard, or a click beside the text.
+        move || click.run(None),
         move || {
-            let (value, placeholder) = (value.clone(), placeholder.clone());
+            let (value, placeholder, on_edit) = (value.clone(), placeholder.clone(), on_edit.clone());
             Row(
                 Modifier::empty().fill_max_width().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
@@ -304,24 +308,8 @@ pub fn TextField(
                         SymbolView(symbol, 14.0, p.label_secondary);
                         Spacer(Modifier::empty().width(space::XS + 2.0));
                     }
-                    let empty = value.is_empty();
-                    if let Some(cursor) = cursor
-                        && !empty
-                    {
-                        FieldText(value.clone(), cursor, size::BODY);
-                    } else if !empty {
-                        Label(value.clone(), text(p.label, size::BODY), Modifier::empty());
-                    }
-                    if focused && empty {
-                        Box(
-                            Modifier::empty().size_points(1.5, 16.0).background(p.accent),
-                            BoxSpec::default(),
-                            || {},
-                        );
-                    }
-                    if empty {
-                        Label(placeholder.clone(), text(p.label_tertiary, size::BODY), Modifier::empty());
-                    }
+                    let place = Modifier::empty().weight(1.0);
+                    FieldText(value.clone(), placeholder.clone(), cursor, size::BODY, on_edit.clone(), place);
                 },
             );
         },
@@ -354,22 +342,54 @@ pub fn CursorText(value: String, selected: Range<usize>, cursor: Option<usize>, 
     BasicText(shown, modifier, style, overflow, !one_line, lines, 1);
 }
 
-/// A line with its cursor. The start of a line that is wider than the field goes out of view, so that the
-/// cursor stays in view.
+/// The text of a field with one line. The start of a line that is wider than the field goes out of view, so
+/// that the cursor stays in view. The mouse moves the cursor and selects.
 #[composable]
-pub(crate) fn FieldText(value: String, edit: TextEdit, size: f32) {
-    BoxWithConstraints(Modifier::empty(), move |field| {
-        let room = field.max_width().0 - space::S;
-        let edit = edit.within(&value);
-        let mut before = &value[..edit.cursor()];
-        while !before.is_empty() && text_width(before, size) > room {
-            let next = before.char_indices().nth(1 + before.chars().count() / 16);
-            before = &before[next.map_or(before.len(), |(at, _)| at)..];
+pub(crate) fn FieldText(
+    value: String,
+    placeholder: String,
+    edit: Option<TextEdit>,
+    size: f32,
+    on_edit: OnEdit,
+    modifier: Modifier,
+) {
+    let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
+    let first = remember(|| Rc::new(Cell::new(0))).with(Rc::clone);
+    let place = modifier.fill_max_height().then(mouse.modifier());
+    Row(place, RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically), move || {
+        let p = palette();
+        if value.is_empty() {
+            first.set(0);
+            mouse.show(Shown { text: String::new(), edit, spot: Box::new(|_| Spot::default()), on_edit: on_edit.clone() });
+            if edit.is_some() {
+                Box(Modifier::empty().size_points(1.5, size + 3.0).background(p.accent), BoxSpec::default(), || {});
+            }
+            Label(placeholder.clone(), text(p.label_tertiary, size), Modifier::empty());
+            return;
         }
-        let (from, selected) = (edit.cursor() - before.len(), edit.selection());
-        let selected = selected.start.max(from) - from..selected.end - from;
-        let style = text(palette().label, size);
-        CursorText(value[from..].into(), selected, Some(before.len()), true, Modifier::empty(), style);
+        let (value, on_edit, mouse, first) = (value.clone(), on_edit.clone(), Rc::clone(&mouse), Rc::clone(&first));
+        BoxWithConstraints(Modifier::empty(), move |field| {
+            let room = field.max_width().0 - space::S;
+            let edit = edit.map(|edit| edit.within(&value));
+            let from = edit.map_or(0, |edit| first_visible(&value, first.get(), edit.cursor(), |part| text_width(part, size) <= room));
+            first.set(from);
+            let style = text(p.label, size);
+            let line = AnnotatedString::from(&value[from..]);
+            let (shown, look) = (String::from(&value[from..]), style.clone());
+            mouse.show(Shown {
+                text: value.clone(),
+                edit,
+                spot: Box::new(move |at| {
+                    let layout = prepare_text_layout(&line, &look, TextLayoutOptions::default(), None);
+                    Spot::in_layout(&shown, &layout, Point { y: 0.0, ..at }).after(from)
+                }),
+                on_edit: on_edit.clone(),
+            });
+            let selected = edit.map_or(0..0, |edit| edit.selection());
+            let selected = selected.start.max(from) - from..selected.end.max(from) - from;
+            let cursor = edit.map(|edit| edit.cursor() - from);
+            CursorText(value[from..].into(), selected, cursor, true, Modifier::empty(), style);
+        });
     });
 }
 
@@ -618,11 +638,14 @@ pub fn TextArea(
     placeholder: String,
     cursor: Option<TextEdit>,
     modifier: Modifier,
-    on_focus: impl Fn() + 'static,
+    on_edit: OnEdit,
 ) {
     let p = palette();
     let focused = cursor.is_some();
     let edge = if focused { p.accent } else { p.outline };
+    let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
+    let measured = remember(|| Rc::new(Cell::new(Size::default()))).with(Rc::clone);
+    let click = on_edit.clone();
     Button(
         tagged(modifier, &tag)
             .background(p.field)
@@ -630,17 +653,28 @@ pub fn TextArea(
             .border(if focused { 2.0 } else { 1.0 }, edge, RoundedCornerShape::uniform(radius::ROW))
             .padding_symmetric(space::M, 6.0),
         ButtonSpec::default(),
-        move || on_focus(),
+        // The keyboard, or a click beside the text.
+        move || click.run(None),
         move || {
             let ink = if value.is_empty() { p.label_tertiary } else { p.label };
-            let (wide, style) = (Modifier::empty().fill_max_width(), text(ink, size::BODY));
-            if let Some(edit) = cursor.filter(|_| !value.is_empty()) {
-                let edit = edit.within(&value);
-                CursorText(value.clone(), edit.selection(), Some(edit.cursor()), false, wide, style);
-                return;
-            }
+            let wide = Modifier::empty().fill_max_width().report_size(Rc::clone(&measured)).then(mouse.modifier());
+            let style = text(ink, size::BODY);
+            let (shown, look, measured) = (value.clone(), style.clone(), Rc::clone(&measured));
+            mouse.show(Shown {
+                text: value.clone(),
+                edit: cursor,
+                spot: Box::new(move |at| {
+                    let line = AnnotatedString::from(shown.as_str());
+                    let layout = prepare_text_layout(&line, &look, TextLayoutOptions::default(), Some(measured.get().width));
+                    Spot::in_layout(&shown, &layout, at)
+                }),
+                on_edit: on_edit.clone(),
+            });
+            // One element for each state. A new one would lose the press that gives it the keyboard.
+            let edit = cursor.map(|edit| edit.within(&value));
             let shown = if value.is_empty() { placeholder.clone() } else { value.clone() };
-            Text(shown, wide, style);
+            let selected = edit.map_or(0..0, |edit| edit.selection());
+            CursorText(shown, selected, edit.map(|edit| edit.cursor()), false, wide, style);
         },
     );
 }

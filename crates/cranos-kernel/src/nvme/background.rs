@@ -16,8 +16,9 @@ type Reply = Arc<OnceLock<Result<Vec<u8>>>>;
 const PAGE: usize = 4096;
 /// A new request waits this long for the recovery of the controller.
 pub const WAIT: u64 = 5_000_000_000;
-const COMMAND_LIMIT: u64 = 5_000_000_000;
-const FLUSH_LIMIT: u64 = 3_000_000_000;
+pub(super) const COMMAND_LIMIT: u64 = 5_000_000_000;
+/// A drive with a full write cache can need several seconds.
+const FLUSH_LIMIT: u64 = 10_000_000_000;
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The time of the next look at an idle controller or of the next recovery step.
 static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
@@ -54,6 +55,7 @@ enum Operation {
 
 struct Command {
     cid: u16,
+    started: u64,
     deadline: u64,
     nsid: u32,
     op: Operation,
@@ -91,6 +93,7 @@ impl NvmeController {
             nsid,
             op,
             reply,
+            started: now,
             deadline: now + limit,
         });
         BUSY.store(true, Ordering::Release);
@@ -100,8 +103,13 @@ impl NvmeController {
     /// Existing synchronous clients can use the same controller. Finish
     /// the outstanding command before they reuse the queue or DMA buffer.
     /// Progress only owns a reply slot. It never reenters the application.
+    /// The desktop core waits here, so a slow flush of another user gives an error. It goes on.
     pub(super) fn prepare_sync(&mut self) -> Result<()> {
         while self.progress_io() {
+            let command = self.background.command.as_ref();
+            if command.is_some_and(|c| cpu::now_nanos() >= c.started + COMMAND_LIMIT) {
+                return Err("the NVMe disk is busy");
+            }
             core::hint::spin_loop();
         }
         self.recover()

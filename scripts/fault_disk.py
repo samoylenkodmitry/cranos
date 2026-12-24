@@ -28,6 +28,9 @@ class FaultDisk:
         self.cache = []
         self.newest = {}
         self.fail = set()
+        # The next request of a kind waits for these seconds. None waits until `release`.
+        self.hold = {}
+        self.release = threading.Event()
         self.powered = True
         self.writable = True
         # Seconds before the answer to each request. The disk counts these requests.
@@ -142,6 +145,8 @@ class FaultDisk:
                     time.sleep(self.delay)
                     self.busy = None
                     self.delayed += 1
+                if NAMES[kind] in self.hold:
+                    self.release.wait(self.hold.pop(NAMES[kind]))
                 if not self.open.is_set():
                     self.held = NAMES[kind]
                     self.open.wait()

@@ -387,9 +387,13 @@ fn a_disk_after_a_crash_waits_for_the_next_mount() {
     let (first, _) = table.claim_partitions_for_service();
     assert!(table.confirm_mounted(first, "vol0", true) && table.confirm_mounted(first, "vol1", false));
     assert!(!table.is_asked_to_end(first) && !table.needs_mount());
-    table.release_service_generation(first, 100);
+    // Programs learn it at the end of the guest. The lease can end later.
+    table.service_ended(first, 100);
     assert_eq!(reads(&table), [AfterMount, Allowed, Allowed]);
-    assert!(table.needs_mount());
+    assert!(table.needs_mount() && table.is_owned_by_service("vol0"));
+    table.release_service_generation(first, 105);
+    assert_eq!((reads(&table), table.last_crash("vol0")), ([AfterMount, Allowed, Allowed], Some(100)));
+    assert!(table.needs_mount() && !table.is_owned_by_service("vol0"));
     assert_eq!((lost(&table, 100), lost(&table, 101)), ([true, false], [false; 2]));
 
     // The next service ends before it mounted the disk. No program could write.

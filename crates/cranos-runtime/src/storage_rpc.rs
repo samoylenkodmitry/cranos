@@ -20,6 +20,9 @@ use crate::vfs_bridge::{STATUS_EIO, STATUS_OK};
 /// Maximum queued storage RPC tickets waiting behind the active in-flight mailbox operation.
 pub const MAX_QUEUED_RPCS: usize = 32;
 
+/// The service ended before it got the request, so the next service can get it. Only CranOS sees this.
+pub const STATUS_NOT_SENT: i16 = i16::MIN;
+
 const _: () = assert!(crate::mp_table::MAX_VM_VCPUS <= u8::BITS as usize);
 
 /// Monotonic identifier for one submitted `VFS2` RPC managed by [`StorageRpcBroker`].
@@ -246,7 +249,8 @@ impl StorageRpcBroker {
         }
     }
 
-    /// Fails all queued tickets bound to stopped `generation` immediately.
+    /// Ends all queued tickets of the stopped `generation` with [`STATUS_NOT_SENT`]. Call it before the
+    /// end of the mailbox, because [`Self::advance`] gives the next queued ticket to the mailbox.
     ///
     /// Any in-flight ticket for `generation` resolves on the next [`Self::advance`] once the
     /// underlying mailbox reports its aborted state.
@@ -254,7 +258,7 @@ impl StorageRpcBroker {
         let mut remaining = VecDeque::with_capacity(self.queue.len());
         while let Some(item) = self.queue.pop_front() {
             if item.generation == generation {
-                self.finish(item.ticket, item.unclaimed, Err(STATUS_EIO));
+                self.finish(item.ticket, item.unclaimed, Err(STATUS_NOT_SENT));
             } else {
                 remaining.push_back(item);
             }

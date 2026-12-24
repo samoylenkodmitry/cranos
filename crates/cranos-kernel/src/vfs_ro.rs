@@ -32,7 +32,7 @@ use cranos_runtime::vfs_bridge::{
 use crate::storage_bridge::{Direct, active_service_vol, comes_back, direct_read, lost_changes};
 use crate::sync::SpinMutex;
 use crate::unsaved_files::Touch;
-use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
+use cranos_runtime::storage_rpc::{RpcTicket, STATUS_NOT_SENT, VfsMessage};
 
 const MAX_VFS_LEASES: usize = 32;
 const O_EXCL: u32 = 0o200;
@@ -516,6 +516,14 @@ impl Drop for AfterStep {
 }
 
 impl PendingStorageReply {
+    /// The service never got the request, so nothing changed.
+    pub fn not_sent(&mut self) {
+        if let Some(after) = self.after.take() {
+            let refusal = VfsMessage { status: STATUS_EIO, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+            after.run(self.op, &Ok(refusal));
+        }
+    }
+
     /// Finalizes a completed `storage-service` RPC result into a guest [`VfsReply`].
     pub fn finish(&mut self, res: Result<VfsMessage, i16>) -> VfsReply {
         if let Some(after) = self.after.take() {
@@ -598,7 +606,7 @@ impl StorageVfsForward {
     }
 
     /// Like [`Self::submit`] for the processor of a guest. Returns `None` without a request when
-    /// `go_on` ends the wait for the broker.
+    /// `go_on` ends the wait for the broker. After [`STATUS_NOT_SENT`] the caller asks again.
     pub fn submit_while(
         self,
         id: Binding,
@@ -613,15 +621,25 @@ impl StorageVfsForward {
             payload: self.payload,
         };
         let sent = time(crate::cpu::now_nanos());
-        let result =
+        let mut result =
             crate::storage_bridge::submit_while(&self.vol, self.require_rw, self.op, request, go_on)?;
+        // The service ended after the look at the volume.
+        if result.is_err() && comes_back(&self.vol) {
+            result = Err(STATUS_NOT_SENT);
+        }
         if let (Ok(_), Some(touch)) = (&result, &self.touch) {
             crate::unsaved_files::sent(id, &self.vol, touch);
         }
         let save = if let Some(Touch::Saved(path)) = self.touch { Some(path) } else { None };
-        let reply =
+        let mut reply =
             PendingStorageReply { op: self.op, kind: self.kind, guest: id, vol: self.vol, sent, after: self.after, save };
-        Some(result.map(|ticket| (ticket, reply)))
+        Some(match result {
+            Ok(ticket) => Ok((ticket, reply)),
+            Err(status) => {
+                reply.not_sent();
+                Err(status)
+            }
+        })
     }
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
@@ -629,6 +647,7 @@ impl StorageVfsForward {
         let op = self.op;
         match self.submit(id) {
             Ok((ticket, mut pending)) => pending.finish(crate::storage_bridge::wait_for_rpc(ticket)),
+            Err(STATUS_NOT_SENT) => VfsReply::error(op, STATUS_EIO),
             Err(status) => VfsReply::error(op, status),
         }
     }

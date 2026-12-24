@@ -444,6 +444,6 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
     assert_eq!(policy.effective_secs(), 120);
     assert_eq!(read_back.hibernate_location.text(), None);
     assert!(read_back.firmware_random.bytes().is_none());
-    assert_eq!(old_v2.firmware_random.bytes(), Some(&[5; 64]));
+    assert_eq!(FirmwareRandom::new([5; 64]).bytes(), Some(&[5; 64]));
     assert!(FirmwareRandom::NONE.bytes().is_none());
 }

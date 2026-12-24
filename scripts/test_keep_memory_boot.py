@@ -8,7 +8,8 @@ Two programs hold a known text in their memory. The test searches the raw disks 
 2. The next start keeps both texts. A person switches the memory of the safe off on the page of its
    container. The text goes away. The other program goes on with its memory. The safe runs and closes. A
    copy of the other program follows, because it can get the same RAM.
-3. The person switches the memory on and off again. The copy comes and goes.
+3. The person switches the memory on and off again. The copy comes and goes. Then the person does it
+   while the safe runs. The next close is a Quit, so a program could ask about unsaved work.
 4. The computer restarts while the safe runs.
 5. The next start finds nothing. The safe starts new, and its switch is still off.
 
@@ -33,6 +34,7 @@ SAFE, NOTES = "safe", "notes"
 PROGRAMS = {SAFE: "Safe", NOTES: "Notes"}
 TEXTS = {SAFE: "the-open-password-of-the-safe", NOTES: "the-open-words-of-the-notes"}
 LIMIT = 200
+QUIT = '[close] Safe: CranOS keeps no memory, because its switch "Keep programs after a close" is off'
 
 
 class Session(CloseSession):
@@ -146,8 +148,20 @@ def switch_off(session, notes):
     session.expect_texts("after the switch went off", safe=False, notes=True)
     print("PASS the switch brings the copy and takes it away", flush=True)
 
+    session.switch(SAFE)
+    wait_for("switch", lambda: session.container(SAFE)["keep_memory"], 10)
+    surface, running = session.start(SAFE)
+    session.switch(SAFE)
+    wait_for("switch", lambda: not session.container(SAFE)["keep_memory"], 10)
+    quits = session.text().count(QUIT)
+    session.close(SAFE, surface, LIMIT)
+    assert session.text().count(QUIT) == quits + 1, "the close did not follow the switch"
+    session.wait_wiped()
+    session.expect_texts("after the switch of a running program", safe=False, notes=True)
+    print("PASS the switch also counts for a program that runs", flush=True)
+
     surface, safe = session.start(SAFE)
-    assert safe["run"] != again["run"], (safe, again)
+    assert safe["run"] not in (again["run"], running["run"]), (safe, again, running)
     session.ask_restart()
     session.desktop.press(tag="restart:confirm")
     wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 90)

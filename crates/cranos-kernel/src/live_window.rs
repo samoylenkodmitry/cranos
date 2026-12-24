@@ -25,8 +25,8 @@ use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTIO
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
-    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
-    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2,
+    Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -538,6 +538,7 @@ struct Windows {
     /// The guest in the common window at the last [`sync`].
     shown: Option<Binding>,
     closed: Option<String>,
+    last_tick: u64,
 }
 
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
@@ -545,6 +546,7 @@ static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     menu: false,
     shown: None,
     closed: None,
+    last_tick: 0,
 });
 
 struct Window {
@@ -571,7 +573,7 @@ struct Window {
     input_ns: Option<u64>,
     latency_us: u64,
     input_frames: u64,
-    last_tick: u64,
+    /// The longest time between two steps of the desktop while this window was in front.
     max_tick_us: u64,
     gpu_imports: u64,
     cpu_imports: u64,
@@ -697,7 +699,9 @@ impl V2HostWindow {
     /// Gives a new window its size and moves it into the work area. A dialog opens in the upper
     /// middle of its owner.
     fn place(&mut self, owner: Option<WinRect>, picture: (u32, u32), work_w: f32, work_h: f32) {
-        self.fit(picture, work_w, work_h);
+        let is_main = matches!(self.kind, WindowKind::Normal) && self.parent_host_id.is_none() && self.resizable;
+        let size = if is_main { opening_size(picture, self.min_size, USUAL_SIZE) } else { picture };
+        self.fit(size, work_w, work_h);
         let r = &mut self.rect;
         if let (WindowKind::Dialog, Some(owner)) = (self.kind, owner) {
             r.x = libm::roundf(owner.x + (owner.w - r.w) * 0.5);
@@ -722,6 +726,9 @@ impl V2HostWindow {
         )
     }
 }
+
+/// A window gets this size when its program names none.
+const USUAL_SIZE: (u32, u32) = (960, 680);
 
 struct V2HostWindowsState {
     windows: Vec<V2HostWindow>,
@@ -831,6 +838,7 @@ pub struct V2WindowSnapshot {
     pub title: String,
     pub app_id: String,
     pub anchor: Option<LogicalRect>,
+    pub placeholder: Option<Placeholder>,
     pub front: Option<Arc<FrameV2>>,
 }
 
@@ -961,9 +969,10 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
     }
 }
 
-/// Latches pending frames and returns snapshots of every mapped Wire ABI v2 window across all
+/// Latches pending frames and returns snapshots of every open Wire ABI v2 window across all
 /// active guest sessions (for multi-window compositing and CranVR lifted windows).
 pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
+    let now = cpu::now_nanos();
     let mut slot = windows();
     let mut out = Vec::new();
     for w in &mut slot.items {
@@ -971,6 +980,9 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
         let ids: Vec<HostWindowId> = w.v2.windows().iter().map(|v| v.host_id).collect();
         for hid in ids {
             let front = w.v2.latch_front(hid);
+            if !w.v2.opens(hid, now) {
+                continue;
+            }
             if let Some(v) = w.v2.by_host_id(hid) {
                 out.push(V2WindowSnapshot {
                     binding,
@@ -988,6 +1000,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     title: v.title.clone(),
                     app_id: v.app_id.clone(),
                     anchor: v.anchor,
+                    placeholder: v.placeholder,
                     front,
                 });
             }
@@ -1211,8 +1224,19 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
     let work_h = s.desktop.workspace_h();
     let screen_w = s.desktop.screen_w;
     let screen_h = s.desktop.screen_h;
-    let requests: Vec<MetaResultV2> =
-        windows().items.iter_mut().flat_map(|w| core::mem::take(&mut w.pending_v2_state)).collect();
+    let shown: Vec<HostWindowId> = V2_HOST_WINDOWS.lock().windows.iter().map(|w| w.host_id).collect();
+    let mut requests = Vec::new();
+    for w in &mut windows().items {
+        let v2 = &w.v2;
+        w.pending_v2_state.retain(|request| {
+            // The window is not open yet. It gets the request later.
+            let waits = request.window().is_some_and(|id| !shown.contains(&id) && v2.by_host_id(id).is_some());
+            if !waits {
+                requests.push(*request);
+            }
+            waits
+        });
+    }
     let mut changed = false;
     for request in &requests {
         match *request {
@@ -1731,6 +1755,11 @@ pub fn set_v2_window_fullscreen(
 /// Sends a graceful `POLL_V2(CLOSE_REQUEST)` targeting only `host_id` (never sibling windows).
 pub fn request_v2_window_close(host_id: HostWindowId) {
     let _ = push_v2_event_by_host_id(host_id, CLOSE_REQUEST, 0, 0, 0);
+}
+
+/// False for a window with a fixed size.
+pub fn can_zoom(host_id: HostWindowId) -> bool {
+    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.host_id == host_id && w.resizable)
 }
 
 /// Toggles maximized state of a single v2 window and sends targeted `POLL_V2(RESIZE)`.
@@ -2359,7 +2388,14 @@ fn sync_v2_windows(
                 }
             } else {
                 let step = (st.windows.len() % 6) as f32;
-                let (fw, fh) = sn.front.as_ref().map_or((960, 680), |f| (f.geom_w, f.geom_h));
+                let (fw, fh) = sn.front.as_ref().map_or(USUAL_SIZE, |f| (f.geom_w, f.geom_h));
+                if let Some(Placeholder { size, since_ns }) = sn.placeholder {
+                    let ms = cpu::now_nanos().saturating_sub(since_ns) / 1_000_000;
+                    crate::kprintln!(
+                        "[window] {app_label}: the first picture had {}x{}, after {ms} ms it has {fw}x{fh}",
+                        size.0, size.1,
+                    );
+                }
                 let mut hw = V2HostWindow {
                     host_id: sn.host_id,
                     binding: sn.binding,
@@ -2535,7 +2571,7 @@ fn sync_v2_windows(
                     if !hw.is_overlay() {
                         // The window can be smaller or larger than the program wants.
                         hw.last_sent_resize = hw.body();
-                        answer = Some(hw.last_sent_resize).filter(|&body| body != (gw, gh));
+                        answer = Some(hw.last_sent_resize).filter(|&body| body != (gw, gh) && !is_placeholder((gw, gh)));
                     }
                     if first || before != (hw.rect.w, hw.rect.h) {
                         st.layout_rev = st.layout_rev.wrapping_add(1);
@@ -2755,6 +2791,13 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
     }
 }
 
+/// The switch "Keep programs after a close" of the container of this guest. A person can change it while
+/// the program runs.
+pub fn keeps_memory(surface: u64) -> bool {
+    let app = windows().items.iter().find(|w| w.channel.id.surface == surface).and_then(|w| w.app);
+    app.and_then(|app| catalog().get(app).map(|entry| entry.keep_memory)).unwrap_or(true)
+}
+
 /// False for a guest whose own windows come back twice from saved memory.
 pub fn comes_back_whole(surface: u64) -> bool {
     let slots = windows();
@@ -2951,9 +2994,9 @@ impl Window {
         self.app.is_some() || self.shared_title.is_some()
     }
 
-    /// The guest has no windows of its own, or a person asked for its whole desktop.
+    /// The guest has no open windows of its own, or a person asked for its whole desktop.
     fn uses_common_window(&self, recovery: Option<Binding>) -> bool {
-        self.v2.windows().is_empty() || recovery == Some(self.channel.id)
+        !self.v2.windows().iter().any(|window| window.is_open()) || recovery == Some(self.channel.id)
     }
 
     /// Remembers a click or a key of the person. `window` is the host window that got it.
@@ -3425,7 +3468,6 @@ impl Lease {
             input_ns: None,
             latency_us: 0,
             input_frames: 0,
-            last_tick: cpu::now_nanos(),
             max_tick_us: 0,
             gpu_imports: 0,
             cpu_imports: 0,
@@ -3589,7 +3631,12 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
 /// without a copy quits. Returns true when the window can go away now.
 pub fn close(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let save = crate::home_mark::can_keep(surface) && crate::home_mark::save(surface, true);
+        let mut why = crate::home_mark::why_not(surface);
+        let save = why.is_none() && crate::home_mark::save(surface, true);
+        if !save {
+            let why = why.get_or_insert("the order did not reach it");
+            crate::kprintln!("[close] {}: CranOS keeps no memory, because {why}", guest_label(id));
+        }
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();
@@ -3603,7 +3650,15 @@ pub fn close(surface: u64) -> bool {
 
 /// See [`crate::session_end::quit`]. Returns true when the window can go away now.
 pub fn quit(surface: u64) -> bool {
-    end_guest(surface, |_| false)
+    end_guest(surface, |id| {
+        crate::kprintln!("[close] {}: CranOS keeps no memory after Quit", guest_label(id));
+        false
+    })
+}
+
+/// The name of the program or of the container in the log.
+pub fn guest_label(id: Binding) -> String {
+    windows().find(id).map_or_else(String::new, |w| w.label(&catalog()))
 }
 
 /// Quits the programs of these windows in order. The other programs of a shared guest go on.
@@ -4032,6 +4087,8 @@ pub fn sync(
 ) -> bool {
     let recovery_changed = reconcile_recovery_desktop_transition(s);
     let mut slot = windows();
+    let now = cpu::now_nanos();
+    let since_tick = now.saturating_sub(core::mem::replace(&mut slot.last_tick, now));
     let closed = slot.closed.take();
     if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
         s.desktop.show_toast(message.clone(), cpu::now_nanos());
@@ -4088,8 +4145,7 @@ pub fn sync(
     let mut prev_size = (0, 0);
     let mut top_chrome_px = TITLE_BAR_H + 1.0;
     if let Some(w) = slot.find(id) {
-        w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
-        w.last_tick = now;
+        w.max_tick_us = w.max_tick_us.max(since_tick / 1000);
         prev_size = w.size;
     }
     if let Some(w) = slot.find(id)

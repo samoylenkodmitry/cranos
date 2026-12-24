@@ -3,14 +3,16 @@
 
 use alloc::vec::Vec;
 
-use cranos_runtime::close_wait::{Order, SaveOrder};
+use cranos_runtime::close_wait::{Order, SaveOrder, cannot_save_text};
 use cranos_runtime::home_mark::{
-    Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
-    Watched,
+    ASK_AGAIN_NS, Folder, Homes, Kept, Question, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS,
+    Watch, compared,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
+use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{OP_HOME_MARK, STATUS_ENOSYS};
+use cranos_runtime::vm_snapshot::SNAPSHOT_GOES_ON;
 
 use crate::storage_bridge;
 use crate::sync::SpinMutex;
@@ -26,7 +28,8 @@ fn submit(request: Request) -> Result<RpcTicket, i16> {
         status: request.origin as i16,
         arg0: request.number,
         arg1: request.step,
-        aux0: 0,
+        // The desktop asks again after `STATUS_EAGAIN`.
+        aux0: (request.step == STEP_ASK) as u32,
         aux1: 0,
         payload: request.folder.path.into_bytes(),
     };
@@ -46,7 +49,12 @@ pub struct Lease(Binding);
 
 impl Lease {
     pub fn open(id: Binding, folder: Folder) -> Self {
-        HOMES.lock().open(id, folder);
+        let lasts = storage_bridge::vol_file_map(&folder.vol).is_some_and(|(part, _)| match part.fs_kind {
+            FsKind::Ext4 => true,
+            FsKind::Ntfs => storage_bridge::sums_homes(),
+            _ => false,
+        });
+        HOMES.lock().open(id, folder, lasts);
         Self(id)
     }
 }
@@ -63,9 +71,27 @@ impl Drop for Lease {
 
 /// CranOS can keep a copy of the memory of this program now, and the program comes back from it.
 pub fn can_keep(surface: u64) -> bool {
-    save_order(surface).is_some_and(|order| order.copies())
-        && crate::live_window::comes_back_whole(surface)
-        && HOMES.lock().can_watch(surface)
+    why_not(surface).is_none()
+}
+
+/// The reason against a copy of the memory, for the log.
+pub fn why_not(surface: u64) -> Option<&'static str> {
+    if !crate::live_window::keeps_memory(surface) {
+        Some("its switch \"Keep programs after a close\" is off")
+    } else if !save_order(surface).is_some_and(|order| order.copies()) {
+        Some("it has a folder of the computer, shares its container, holds the graphics card or started with the switch off")
+    } else if !crate::live_window::comes_back_whole(surface) {
+        Some("its image has an older display program")
+    } else if !HOMES.lock().can_watch(surface) {
+        Some("the storage service does not watch its home folder")
+    } else {
+        None
+    }
+}
+
+/// The same, and the copy still has a use after a restart of the computer.
+pub fn can_keep_over_restart(surface: u64) -> bool {
+    can_keep(surface) && HOMES.lock().lasts(surface)
 }
 
 /// Tells the program to save its memory. A program with a home folder gets the order after the
@@ -116,6 +142,22 @@ pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
     crate::svm_smp::save_order(surface).or_else(|| crate::svm::save_order(surface))
 }
 
+/// Answers [`cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL`]. A guest asks for its order, or it reports
+/// that it cannot save. Its programs then go on, and [`crate::live_window::poll_pending_closes`] asks
+/// them to close. So a program can show its question about unsaved work.
+pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, process: u64) -> u64 {
+    if let Some(id) = id {
+        crate::live_window::note_snapshot_poll(id);
+    }
+    let Some(order) = order else { return 0 };
+    if reason == 0 || !order.refuse() {
+        return order.take();
+    }
+    let label = id.map_or_else(alloc::string::String::new, crate::live_window::guest_label);
+    crate::kprintln!("[close] {}", cannot_save_text(&label, process));
+    SNAPSHOT_GOES_ON
+}
+
 /// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save. A copy
 /// without a watch is worthless, so such a program gets no order.
 pub fn poll(now_ns: u64) -> Vec<u64> {
@@ -127,8 +169,12 @@ pub fn poll(now_ns: u64) -> Vec<u64> {
         Some(storage_bridge::poll_vfs2_rpc(ticket)?.map_or_else(|status| status, |reply| reply.status))
     });
     let mut stuck = Vec::new();
-    for Watched { save, ok, left } in ends {
-        if let Some(ticket) = left {
+    for end in ends {
+        let (save, ok) = (end.save, end.ok());
+        if !ok {
+            crate::kprintln!("[home-mark] The storage service watches no home folder: status {:?}", end.status);
+        }
+        if let Some(ticket) = end.left {
             storage_bridge::leave_rpc(ticket);
         }
         if save.exit_after && !(ok && order(save)) {
@@ -160,7 +206,7 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     let number = crate::vm_snapshot_host::saved_home_seq(slot);
     let answer = match number {
         None | Some(0) => None,
-        Some(number) => Some(ask(number, folder).await),
+        Some(number) => Some(ask(number, folder, label).await),
     };
     let start = Start::decide(number, answer);
     if let Some(notice) = start.notice(label) {
@@ -173,14 +219,31 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     }
 }
 
-async fn ask(number: u64, folder: &Folder) -> i16 {
-    let ticket = match submit(request(STEP_ASK, number, folder)) {
-        Ok(ticket) => ticket,
-        Err(status) => return status,
-    };
-    match storage_bridge::wait_for_rpc_async(ticket).await {
-        Ok(reply) => reply.status,
-        Err(status) => status,
+async fn ask(number: u64, folder: &Folder, label: &str) -> i16 {
+    let mut question = Question::new(crate::cpu::now_nanos());
+    loop {
+        let ticket = match submit(request(STEP_ASK, number, folder)) {
+            Ok(ticket) => ticket,
+            Err(status) => return status,
+        };
+        let reply = match storage_bridge::wait_for_rpc_async(ticket).await {
+            Ok(reply) => reply,
+            Err(status) => return status,
+        };
+        if !Question::goes_on(reply.status) {
+            if let Some(line) = compared(label, &reply) {
+                crate::kprintln!("[home-mark] {line}");
+            }
+            return reply.status;
+        }
+        let now = crate::cpu::now_nanos();
+        if let Some(notice) = question.notice(label, now) {
+            crate::kprintln!("[home-mark] {notice}");
+            crate::zygote_bridge::set_notice(notice);
+        }
+        while crate::cpu::now_nanos() < now + ASK_AGAIN_NS {
+            cranos_runtime::checkpoint().await;
+        }
     }
 }
 

@@ -15,7 +15,8 @@ Two modes:
         container `pkg_legacy`, and a local mock `pkgbuilder.img` that outputs a two-app
         `pkg_alpha.img` (`alpha` + `beta` with `cranos_zygote` and `cran-group-home-v1`).
       - Confirms `pkg_legacy` is rejected with 400 ("home volume").
-      - Installs `beta` into `pkg_alpha_alpha` via real `POST /apps/install` + builder VM.
+      - Installs `beta` into `pkg_alpha_alpha` via real `POST /apps/install` + builder VM. The data disk
+        answers each read late during the install, and the desktop goes on.
       - Confirms `LINUX.CFG` promotes `pkg_alpha` to `+share=alpha` with `#group-home` so both
         `Alpha` and `Beta` share `/vol0/cranos/homes/pkg_alpha` and one container profile.
       - Launches `Alpha` (writes `$HOME/Downloads/vault.kdbx`), launches `Beta` while `Alpha` is
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +45,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS / "linux_app"))
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_installer_readiness_boot import (
@@ -60,6 +63,11 @@ from test_task_boot import probe
 LEGACY_HOME_UUID = "00112233445566778899aabbccddeeff"
 ALPHA_HOME = "/vol0/cranos/homes/pkg_alpha"
 ALPHA_DOWNLOAD = "downloaded-by-alpha-415\n"
+
+# The disk answers each read this late during the install.
+READ_SECONDS = 0.1
+# The longest wait for a disk in one pass of the desktop. A full test computer can stop the emulator.
+LONGEST_MS = 50
 
 ALPHA_SCRIPT = """#!/bin/bash
 set -euo pipefail
@@ -115,12 +123,45 @@ def wait_target(d: Desktop, wanted: str) -> dict:
     return wait(check, lambda: (f"target_container did not switch to {wanted}", d.get("/apps/install/status")))
 
 
-def wait_install_done(d: Desktop, timeout: float = 120.0) -> dict:
+def wait_install_done(d: Desktop, pauses: Pauses, timeout: float = 120.0) -> dict:
     def check():
         s = d.get("/apps/install/status")
+        pauses.look()
         return s if s["installing"] is None else None
 
     return wait(check, lambda: ("mock install did not finish", d.get("/apps/install/status")), timeout=timeout)
+
+
+class Pauses:
+    """The longest pass of the desktop, and its longest wait for a disk, since the start of this look."""
+
+    def __init__(self, d: Desktop):
+        self.d, self.longest, self.disk = d, 0.0, 0.0
+        d.get("/desktop/pause")
+
+    def look(self) -> None:
+        pause = self.d.get("/desktop/pause")
+        self.longest = max(self.longest, pause["longest_us"] / 1000)
+        self.disk = max(self.disk, pause["disk_us"] / 1000)
+
+
+def cancel_at_start(d: Desktop, client: CranosClient, disk: FaultDisk) -> None:
+    """Cancels an install that still reads its images. The first request gets an answer, and no builder starts."""
+    before = d.get("/config")
+    disk.slow = {"read": READ_SECONDS}
+    with ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(client.post_json, "/apps/install", {"package": "gamma", "gpu": False, "audio": False})
+        job = wait(lambda: d.get("/apps/install/status")["active_install"], "the install did not start")
+        code, body = client.post_json("/apps/install/cancel", {"job_id": job["job_id"]})
+        started = asked.result()
+    disk.slow = {}
+    message = "Cancelled install of 'gamma'"
+    assert (code, json.loads(body).get("message")) == (200, message), (code, body, job)
+    assert (started[0], json.loads(started[1]).get("error")) == (400, message), started
+    status = d.get("/apps/install/status")
+    assert status["installing"] is None and status["status"] == message, status
+    assert d.get("/config")["catalog"] == before["catalog"]
+    print("PASS a cancel ends an install that still reads its images", flush=True)
 
 
 def exercise_ui_only(port: int) -> None:
@@ -321,7 +362,8 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
             return reply["text"] if reply.get("ok") else None
 
         # --- Boot 1: install beta into unshared pkg_alpha, run both, verify one shared home ---
-        proc, port, log = start_qemu(tmp, esp, data_disk, cpus=6, memory_mib=14336)
+        disk = FaultDisk(data_disk, tmp / "disk")
+        proc, port, log = start_qemu(tmp, esp, disk.uri, cpus=6, memory_mib=14336)
         try:
             client = CranosClient("127.0.0.1", port)
             d = Desktop(client, capture or tmp)
@@ -340,14 +382,22 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
             assert code == 400 and "home volume" in json.loads(body).get("error", ""), (code, body)
 
             # Real install of beta into unshared pkg_alpha container.
+            pauses, reads, began = Pauses(d), disk.count["read"], time.monotonic()
+            disk.slow = {"read": READ_SECONDS}
             code, body = client.post_json(
                 "/apps/install",
                 {"package": "beta", "target_container": "pkg_alpha_alpha", "gpu": False, "audio": False},
             )
             assert code == 200, (code, body)
-            st = wait_install_done(d, timeout=120.0)
+            st = wait_install_done(d, pauses, timeout=400.0)
+            pauses.look()
+            disk.slow = {}
             assert st["error"] is None and st["status"].startswith("Installed"), st
             print(f"PASS install into unshared container: {st['status']}", flush=True)
+            print(f"  the install took {time.monotonic() - began:.0f} s with {disk.count['read'] - reads} slow reads. The "
+                  f"longest wait for the disk was {pauses.disk:.1f} ms, the longest pass {pauses.longest:.1f} ms", flush=True)
+            assert pauses.disk < LONGEST_MS, pauses.disk
+            print("PASS the desktop went on during an install from a slow disk", flush=True)
 
             # Verify catalog promotion and single shared profile.
             cfg_after = d.get("/config")
@@ -361,6 +411,8 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
             apps_view = d.get("/apps")
             alpha_profiles = [p for p in apps_view["profiles"] if p["image"] == "pkg_alpha"]
             assert len(alpha_profiles) == 1 and alpha_profiles[0]["shared"] is True, alpha_profiles
+
+            cancel_at_start(d, client, disk)
 
             alpha_idx = cat_after["alpha"]["index"]
             beta_idx = cat_after["beta"]["index"]
@@ -428,6 +480,7 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            disk.close()
 
         # --- Boot 2: cold reboot from persisted ESP LINUX.CFG (#group-home round-trip) ---
         proc2, port2, log2 = start_qemu(tmp, esp, data_disk, cpus=2, memory_mib=4096)

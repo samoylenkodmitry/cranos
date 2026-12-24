@@ -34,7 +34,7 @@ use cranos_runtime::vfs_bridge::{
 };
 use cranos_runtime::windows_disk::WindowsDisk;
 
-use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
+use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::file_claim::Opening;
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
@@ -64,6 +64,7 @@ pub fn take_ui_changed() -> bool {
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
+const HOME_SUM_FEATURE: &str = "home-sum-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
@@ -76,6 +77,7 @@ pub struct Service {
     guests_stay_in_folder: AtomicBool,
     new_entries_take_owner: AtomicBool,
     marks_homes: AtomicBool,
+    sums_homes: AtomicBool,
     can_replace: AtomicBool,
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
@@ -196,7 +198,7 @@ impl StoragePartBlkChannel {
                 };
                 let (opened, result) = job.poll()?;
                 *disk = Some(opened);
-                Some(result.map(Bytes::from).map_err(|_| ()))
+                Some(result.map_err(|_| ()))
             });
         }
         ended
@@ -226,10 +228,10 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Request::Read(..) => {
                 let mut data = vec![0; len];
                 let result = crate::block::read_bytes(index, offset, &mut data);
-                result.map(|_| data.into()).map_err(|_| ())
+                result.map(|_| data).map_err(|_| ())
             }
             Request::Write(..) => Err(()),
-            Request::Flush => Ok(Bytes::default()),
+            Request::Flush => Ok(Vec::new()),
         });
     };
     Ok(match request {
@@ -248,6 +250,7 @@ impl Service {
             guests_stay_in_folder: AtomicBool::new(false),
             new_entries_take_owner: AtomicBool::new(false),
             marks_homes: AtomicBool::new(false),
+            sums_homes: AtomicBool::new(false),
             can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
@@ -516,6 +519,13 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     service_with(found.0)?.is_ready().then_some(found)
 }
 
+/// The volumes that the running service can write.
+pub fn writable_volumes() -> Vec<String> {
+    let volumes = LEASES.lock().snapshot();
+    let can_write = |owner| matches!(owner, PartitionOwner::StorageService { rw: true, mounted: true, .. });
+    volumes.into_iter().filter(|(disk, owner)| !disk.is_esp && can_write(*owner)).map(|(disk, _)| disk.vol_name).collect()
+}
+
 /// The volumes that the running service mounted, with their file systems.
 pub fn service_volumes() -> Vec<(String, FsKind)> {
     let mounted = |owner| matches!(owner, PartitionOwner::StorageService { mounted: true, .. });
@@ -581,6 +591,11 @@ pub fn marks_homes() -> bool {
     main_service().marks_homes.load(Ordering::Acquire)
 }
 
+/// Returns true when the service can compare the files of a home with their state at the close.
+pub fn sums_homes() -> bool {
+    main_service().sums_homes.load(Ordering::Acquire)
+}
+
 /// Returns true when the running service can replace a document in one step (`OP_REPLACE`).
 pub fn can_replace() -> bool {
     main_service().can_replace.load(Ordering::Acquire)
@@ -628,6 +643,7 @@ impl Service {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
         }
         self.marks_homes.store(marks, Ordering::Release);
+        self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
         let mut opening = self.opening.lock();
@@ -850,7 +866,13 @@ pub fn submit_while(
 
 fn generation_for(vol_name: &str, require_rw: bool) -> Result<u64, i16> {
     let (generation, rw) = active_service_vol(vol_name).ok_or(STATUS_EIO)?;
-    if require_rw && !rw { Err(STATUS_EROFS) } else { Ok(generation) }
+    if require_rw && !rw {
+        return Err(STATUS_EROFS);
+    }
+    if require_rw {
+        crate::disk_space::written();
+    }
+    Ok(generation)
 }
 
 /// Returns true when the service of this request waits for a disk. Only the desktop core reads it.
@@ -1535,6 +1557,28 @@ pub fn read_file_range(
     Ok(done)
 }
 
+/// Reads a file of the storage service while the desktop goes on. The data ends at the end of the file.
+pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+    let mut data = Vec::new();
+    while data.len() < len {
+        let want = (len - data.len()).min(MAX_VFS_BULK_PAYLOAD_BYTES);
+        let at = offset.saturating_add(data.len() as u64);
+        let payload = path.as_bytes().to_vec();
+        let reply = execute_vfs2_rpc_async(&vol, false, OP_READ, at, want as u32, 0, 0, payload)
+            .await
+            .map_err(|_| "storage-service read rpc failed")?;
+        if reply.status != STATUS_OK {
+            return Err("storage-service read status error");
+        }
+        let take = reply.payload.len().min(want);
+        data.extend_from_slice(&reply.payload[..take]);
+        if take < want {
+            break;
+        }
+    }
+    Ok(data)
+}
+
 /// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `write`,
 /// `mkdir`, `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`.
 pub fn host_vfs_op(
@@ -1676,15 +1720,16 @@ impl GuestFolder {
         Self { vol: String::from(vol), path }
     }
 
-    fn call(&self, op: u16, below: &str, arg0: u64, arg1: u32) -> Result<VfsMessage, String> {
+    async fn call(&self, op: u16, below: &str, arg0: u64, arg1: u32) -> Result<VfsMessage, String> {
         let writes = !matches!(op, OP_STAT | OP_READDIR | OP_READ);
         let path = format!("{}{below}", self.path).into_bytes();
-        checked(op, execute_vfs2_rpc(&self.vol, writes, op, arg0, arg1, 0, self.path.len() as u32, path))
+        let base = self.path.len() as u32;
+        checked(op, execute_vfs2_rpc_async(&self.vol, writes, op, arg0, arg1, 0, base, path).await)
     }
 
     /// Reads a text file of at most `max` bytes.
-    pub fn read_text(&self, name: &str, max: u32) -> Result<String, String> {
-        let bytes = self.call(OP_READ, &format!("/{name}"), 0, max + 1)?.payload;
+    pub async fn read_text(&self, name: &str, max: u32) -> Result<String, String> {
+        let bytes = self.call(OP_READ, &format!("/{name}"), 0, max + 1).await?.payload;
         if bytes.len() > max as usize {
             return Err(format!("{name} is too long"));
         }
@@ -1693,33 +1738,33 @@ impl GuestFolder {
 
     /// Moves the regular file `name` to the service path `dst` on the same volume. The data is on the
     /// disk before the move, so a power loss leaves the old or the new file at `dst`.
-    pub fn publish(&self, name: &str, dst: &str) -> Result<(), String> {
+    pub async fn publish(&self, name: &str, dst: &str) -> Result<(), String> {
         const TYPE: u32 = 0o170000;
         const REGULAR: u32 = 0o100000;
         let below = format!("/{name}");
-        if self.call(OP_STAT, &below, 0, 0)?.aux0 & TYPE != REGULAR {
+        if self.call(OP_STAT, &below, 0, 0).await?.aux0 & TYPE != REGULAR {
             return Err(format!("{name} is not a file"));
         }
-        self.call(OP_FSYNC, &below, 0, 0)?;
+        self.call(OP_FSYNC, &below, 0, 0).await?;
         let src = format!("{}{below}", self.path);
         // The base of the first path is in the low half. The host chose the second path.
         let (len, base) = (src.len() as u32, self.path.len() as u32);
         let paths = format!("{src}{dst}").into_bytes();
-        checked(OP_RENAME, execute_vfs2_rpc(&self.vol, true, OP_RENAME, 0, 0, len, base, paths))?;
+        checked(OP_RENAME, execute_vfs2_rpc_async(&self.vol, true, OP_RENAME, 0, 0, len, base, paths).await)?;
         let parent = dst.rsplit_once('/').map_or("", |(parent, _)| parent);
         // The move changes both folders in one step of the ext4 journal.
-        let synced = execute_vfs2_rpc(&self.vol, true, OP_FSYNC, 0, 0, 0, 0, parent.as_bytes().to_vec());
-        checked(OP_FSYNC, synced)
+        let synced = execute_vfs2_rpc_async(&self.vol, true, OP_FSYNC, 0, 0, 0, 0, parent.as_bytes().to_vec());
+        checked(OP_FSYNC, synced.await)
             .map(|_| ())
             .map_err(|error| format!("{name} moved, but its folder could not be saved ({error}). Install again."))
     }
 
     /// Removes the folder and at most `budget` entries in it.
-    pub fn remove(&self, budget: usize) -> Result<(), String> {
+    pub async fn remove(&self, budget: usize) -> Result<(), String> {
         let mut left = budget;
         let mut open = alloc::vec![String::new()];
         while let Some(folder) = open.last().cloned() {
-            let list = self.call(OP_READDIR, &folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32)?;
+            let list = self.call(OP_READDIR, &folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32).await?;
             let entries = unpack_readdir_page(&list.payload)
                 .map_err(|_| String::from("the storage service sent a broken list"))?;
             let mut child = None;
@@ -1730,13 +1775,13 @@ impl GuestFolder {
                     continue;
                 }
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
-                self.call(OP_UNLINK, &path, 0, 0)?;
+                self.call(OP_UNLINK, &path, 0, 0).await?;
             }
             if let Some(child) = child {
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
                 open.push(child);
             } else if list.arg1 == 0 {
-                self.call(OP_RMDIR, &folder, 0, 0)?;
+                self.call(OP_RMDIR, &folder, 0, 0).await?;
                 open.pop();
             }
         }

@@ -163,6 +163,8 @@ pub enum UiAction {
     WinMinimizeAll,
     /// Moves a guest window into the dock.
     MinimizeV2Window(cranos_runtime::focus_contract::HostWindowId),
+    /// Fills the work area with a guest window, or gives it its size back.
+    ZoomV2Window(cranos_runtime::focus_contract::HostWindowId),
     SwitchWorkspace(u8),
     ToggleLayout,
     OpenApplication(u64),
@@ -548,7 +550,7 @@ impl UiShared {
             discovered_models,
             active_model_idx: None,
             gpu_ready: false,
-            gpu_status: String::from("CPU mode"),
+            gpu_status: String::from("Runs on the processor"),
             ext4_count,
             ntfs_count,
             esp_count,
@@ -933,31 +935,22 @@ pub fn CranosApp(handle: UiHandle) {
                             // The toolbar of the chat names the model.
                             AppId::Chat => String::new(),
                             AppId::Kiwix => format!(
-                                "{} {} | {} offline",
-                                kw_ws.catalog.len(),
-                                if kw_ws.catalog.len() == 1 { "archive" } else { "archives" },
+                                "{}, {}",
+                                crate::ui_kit::counted(kw_ws.catalog.len(), "archive", "archives"),
                                 kw_sz_ws
                             ),
                             AppId::Files => fs_ws.current_path.clone(),
-                            AppId::Editor => format!(
-                                "{}{} | {}",
-                                ed_ws.filename,
-                                if ed_ws.dirty { "*" } else { "" },
-                                if ed_ws.is_asm { "x86_64 Ring-3 W^X" } else { "CranScript" }
-                            ),
-                            AppId::Web => String::from("TLS 1.3 Mozilla Verified"),
-                            AppId::Models => {
-                                format!("{} GGUF | {}", models_ws.len(), gstat_ws)
+                            AppId::Editor => {
+                                format!("{}{}", ed_ws.filename, if ed_ws.dirty { " (changed)" } else { "" })
                             }
-                            AppId::Triage => String::new(),
-                            AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
+                            AppId::Web | AppId::Models | AppId::Triage | AppId::Terminal => String::new(),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),
                             AppId::CranVr => {
                                 if crate::vr_runtime::is_connected() {
-                                    String::from("Quest Connected")
+                                    String::from("Headset connected")
                                 } else {
-                                    String::from("Waiting for Headset")
+                                    String::from("Waits for a headset")
                                 }
                             }
                         };
@@ -1107,7 +1100,6 @@ pub fn CranosApp(handle: UiHandle) {
                                 );
                             }
                             AppId::Models => {
-                                let sy = sys_ws.clone();
                                 let md = models_ws.clone();
                                 let gs = gstat_ws.clone();
                                 let lp = lp_ws.clone();
@@ -1124,7 +1116,6 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         ModelsView(
                                             ModelsState {
-                                                sys: sy.clone(),
                                                 models: md.clone(),
                                                 active: active_model_idx,
                                                 gpu_ready,

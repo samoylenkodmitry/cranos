@@ -284,6 +284,8 @@ def main():
         keyring_name=args.keyring_name,
     )
     print(f"Built {disk} ({disk.stat().st_size // (1 << 20)} MiB)")
+    if args.venus is None:
+        print("This builder has no Venus driver, so its programs cannot use the graphics card. See --venus.")
 
 
 if __name__ == "__main__":

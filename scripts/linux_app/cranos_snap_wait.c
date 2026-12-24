@@ -43,6 +43,9 @@
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
+/* With this reason the call says that the guest cannot save. */
+#define SNAP_CANNOT_GRAPHICS         1ULL
+#define SNAP_GOES_ON                 3ULL
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
 #define SNAP_FLAG_BASE_TEMPLATE      (1ULL << 2)
@@ -79,6 +82,9 @@ _Static_assert(offsetof(struct cranos_snap_cookie, launch_mounts) == 1024, "v1 p
 _Static_assert(offsetof(struct cranos_snap_cookie, launch_share_group) == 1536, "share_group offset mismatch");
 _Static_assert(sizeof(struct cranos_snap_cookie) == 2048, "cookie v2 layout must match Rust");
 
+#ifdef CRANOS_TEST
+static uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx);
+#else
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
     __asm__ volatile(
@@ -88,6 +94,7 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         : "memory", "cc");
     return ret;
 }
+#endif
 
 static void prewarm_path(const char *path) {
     int fd = open(path, O_RDONLY);
@@ -286,6 +293,7 @@ static int is_session_descendant(pid_t pid, pid_t root_pid, pid_t root_pgid) {
     return 0;
 }
 
+/* Code for one family of programs. It goes away when each program can give the graphics card back. */
 static int cmdline_is_gpu_process(pid_t pid) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
@@ -487,8 +495,16 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
     _exit(0);
 }
 
-static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) {
+/* `name` gets the first letters of the process that has the file open. */
+/* `target` is the name of an open file in /proc. The kernel names a graphics buffer "/dmabuf:" and an own
+ * name. The display server has a table of formats open, "/memfd:cranos-dmabuf-fmt", and the copy keeps it. */
+static int is_card_file(const char *target) {
+    return strncmp(target, "/dev/dri/", 9) == 0 || strncmp(target, "/dmabuf:", 8) == 0;
+}
+
+static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, uint64_t *name) {
     if (out && out_sz > 0) out[0] = '\0';
+    *name = 0;
     DIR *pdir = opendir("/proc");
     if (!pdir) return 0;
     struct dirent *pde;
@@ -509,7 +525,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) 
             ssize_t n = readlink(link_path, target, sizeof(target) - 1);
             if (n <= 0) continue;
             target[n] = '\0';
-            if (strncmp(target, "/dev/dri/", 9) == 0 || strstr(target, "dmabuf") != NULL) {
+            if (is_card_file(target)) {
                 if (out && out_sz > 0) {
                     char comm[64] = "?";
                     char cpath[64];
@@ -525,6 +541,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) 
                             }
                         }
                     }
+                    memcpy(name, comm, strnlen(comm, sizeof(*name)));
                     snprintf(out, out_sz, "pid=%ld(%.32s) fd=%.16s target=%.160s", v, comm, fde->d_name, target);
                 }
                 closedir(fdir);
@@ -582,11 +599,12 @@ static void run_live_snapshot_cycle(
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
     int drm_unbound_clean = 1;
+    uint64_t holder = 0;
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
         char busy_detail[256];
         int fd_busy = 0;
         for (int tries = 0; tries < 20; tries++) {
-            fd_busy = find_open_drm_or_dmabuf_fd(self_pid, busy_detail, sizeof(busy_detail));
+            fd_busy = find_open_drm_or_dmabuf_fd(self_pid, busy_detail, sizeof(busy_detail), &holder);
             if (!fd_busy) break;
             usleep(5000);
         }
@@ -608,7 +626,10 @@ static void run_live_snapshot_cycle(
     }
 
     if (!drm_unbound_clean) {
-        if (exit_after) {
+        /* A program can have unsaved work, so the desktop asks it to close. An older CranOS does not know
+         * this report and waits for the end. */
+        uint64_t answer = vmcall2(HC_SNAPSHOT_POLL, SNAP_CANNOT_GRAPHICS, holder);
+        if (exit_after && answer != SNAP_GOES_ON) {
             for (size_t i = 0; i < stopped_cnt; i++) {
                 (void)kill(stopped[i], SIGTERM);
                 (void)kill(stopped[i], SIGCONT);

@@ -42,7 +42,7 @@ pub enum BlkBacking<'a> {
         channel: &'a ApBlkChannel,
     },
     StoragePartProxy {
-        slot: usize,
+        channel: &'a ApBlkChannel,
         len: u64,
         rw: bool,
     },
@@ -83,10 +83,9 @@ impl<'a> BlkBacking<'a> {
     /// The way to the desktop core. `None`: this CPU has the disk.
     fn channel(&self) -> Option<&'a ApBlkChannel> {
         match self {
-            Self::ApProxy { channel, .. } | Self::ApVolumeProxy { channel, .. } => Some(channel),
-            Self::StoragePartProxy { slot, .. } => {
-                crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.part(*slot)
-            }
+            Self::ApProxy { channel, .. }
+            | Self::ApVolumeProxy { channel, .. }
+            | Self::StoragePartProxy { channel, .. } => Some(channel),
             _ => None,
         }
     }

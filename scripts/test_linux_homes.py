@@ -202,7 +202,8 @@ def check(client, capture, phase, volume, delay, log):
 
     if phase.startswith("wine"):
         start(0)
-        wait("winecfg", lambda b: region(b, 306, 320, 302, 155).count(b"\xff\xff\xff") > 33000)
+        # The place of the dialog in the window of the guest depends on the size of the window.
+        wait("winecfg", lambda b: region(b, 264, 137, 1120, 700).count(b"\xff\xff\xff") > 33000)
         with volume.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
             assert disk.find(b"cran-written\r\n") != -1
             assert (disk.find(b"cran-reopened\r\n") != -1) == (phase == "wine-restart")

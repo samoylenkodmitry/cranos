@@ -383,6 +383,13 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
+/// The volumes that the running service can write.
+pub fn writable_volumes() -> Vec<String> {
+    let volumes = LEASES.lock().snapshot();
+    let can_write = |owner| matches!(owner, PartitionOwner::StorageService { rw: true, mounted: true, .. });
+    volumes.into_iter().filter(|(disk, owner)| !disk.is_esp && can_write(*owner)).map(|(disk, _)| disk.vol_name).collect()
+}
+
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.
 pub fn linux_is_asleep() -> bool {
     LEASES.lock().linux_is_asleep
@@ -630,6 +637,9 @@ fn submit_until(
         };
         if require_rw && !rw {
             return Err(STATUS_EROFS);
+        }
+        if require_rw {
+            crate::disk_space::written();
         }
         generation
     };

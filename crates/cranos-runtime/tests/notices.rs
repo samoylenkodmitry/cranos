@@ -157,6 +157,21 @@ fn a_banner_ends_and_the_message_stays() {
 }
 
 #[test]
+fn a_message_about_a_disk_waits_for_the_person() {
+    let mut list = NoticeList::new();
+    list.add_disk("A disk is almost full".into(), "text".into(), "vol0:/".into(), 0);
+    list.add_own("Paint ended", 0);
+    assert_eq!((list.unseen(), list.banners().count()), (1, 1));
+    let disk = list.banners().next().unwrap();
+    assert_eq!((disk.folder.as_str(), disk.source), ("vol0:/", Source::Desktop));
+    assert!(!list.expire(2 * BANNER_NS) && list.expire(3 * BANNER_NS));
+    // The bell still counts the message when the person did not see the banner.
+    assert_eq!((list.unseen(), list.banners().count()), (1, 0));
+    list.see_all();
+    assert_eq!(list.unseen(), 0);
+}
+
+#[test]
 fn a_program_replaces_and_takes_back_only_its_own_message() {
     let mut list = NoticeList::new();
     list.add(message(CHAT, 1, "10 %"), "Chat".into(), false, 0);

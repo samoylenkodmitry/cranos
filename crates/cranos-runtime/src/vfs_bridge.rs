@@ -75,6 +75,7 @@ pub const STATUS_ENOSPC: i16 = -28;
 pub const STATUS_EROFS: i16 = -30;
 pub const STATUS_ENOTEMPTY: i16 = -39;
 pub const STATUS_ENOSYS: i16 = -38;
+pub const STATUS_EDQUOT: i16 = -122;
 
 pub const FLAG_IS_DIR: u32 = 1 << 0;
 pub const FLAG_IS_SYMLINK: u32 = 1 << 1;

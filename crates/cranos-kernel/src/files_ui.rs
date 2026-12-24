@@ -414,6 +414,15 @@ fn volumes([linux, windows, data, boot]: Disks) -> Vec<Volume> {
     out
 }
 
+/// The name and the folder of the volume `vol`, as the sidebar shows them.
+pub fn disk_of(disks: Disks, vol: &str) -> (String, String) {
+    let root = |disk: &Volume| disk.root.trim_matches(['/', ':']) == vol;
+    volumes(disks).into_iter().find(root).map_or_else(
+        || (String::from(volume_name(vol)), format!("/{vol}/")),
+        |disk| (disk.name, disk.root),
+    )
+}
+
 /// Shows the first disk that has a readable folder. The window opens there after the start.
 pub fn load_first(s: &mut UiShared) {
     if !s.files.entries.is_empty() || s.files.current_path != FilesUiState::default().current_path {

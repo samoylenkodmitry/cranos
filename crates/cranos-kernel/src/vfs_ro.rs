@@ -15,6 +15,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use cranos_runtime::disk_space::is_full;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
@@ -295,15 +296,20 @@ enum StorageReplyKind {
 }
 
 /// Post-processing context converting a completed `storage-service` reply into a [`VfsReply`].
-#[derive(Clone, Copy)]
 pub struct PendingStorageReply {
     op: u16,
     kind: StorageReplyKind,
+    guest: Binding,
+    vol: String,
 }
 
 impl PendingStorageReply {
     /// Finalizes a completed `storage-service` RPC result into a guest [`VfsReply`].
-    pub fn finish(self, res: Result<VfsMessage, i16>) -> VfsReply {
+    pub fn finish(&self, res: Result<VfsMessage, i16>) -> VfsReply {
+        let status = res.as_ref().map_or_else(|&status| status, |reply| reply.status);
+        if is_full(status) {
+            crate::disk_space::failed(self.guest, &self.vol);
+        }
         match self.kind {
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
             StorageReplyKind::Stat { writable } => match res {
@@ -378,20 +384,19 @@ impl StorageVfsForward {
             PendingStorageReply {
                 op: self.op,
                 kind: self.kind,
+                guest: id,
+                vol: self.vol,
             },
         ))
     }
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
     pub fn execute_sync(self, id: Binding) -> VfsReply {
-        let pending = PendingStorageReply {
-            op: self.op,
-            kind: self.kind,
-        };
-        let res = self
-            .submit(id)
-            .and_then(|(ticket, _)| crate::storage_bridge::wait_for_rpc(ticket));
-        pending.finish(res)
+        let op = self.op;
+        match self.submit(id) {
+            Ok((ticket, pending)) => pending.finish(crate::storage_bridge::wait_for_rpc(ticket)),
+            Err(status) => VfsReply::error(op, status),
+        }
     }
 
     /// Returns the `VFS2` opcode carried by this forward request.

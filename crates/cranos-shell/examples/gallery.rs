@@ -568,11 +568,14 @@ fn Messages() {
     let picture = ImageBitmap::from_rgba8(64, 64, points).expect("picture");
     let notice = |id, name: &str, time: &str, title: &str, text: &str, picture, open: bool| NoticeText {
         id, name: name.into(), own: name == "CranOS", time: time.into(), title: title.into(), text: text.into(), picture,
-        open: open.then(|| Action::new(none)),
+        open: open.then(|| Action::new(none)), show_files: None,
     };
+    let mut full = notice(6, "CranOS", "now", "Firefox could not save", "Linux Disk is full. Delete files or empty the trash.", None, false);
+    full.show_files = Some(Action::new(none));
     let long = "The meeting starts one hour later. Bring the numbers of the last month and the list of open questions, please. \
                 The room is the same as before, and the door on the north side is closed.";
     let all = vec![
+        full,
         notice(5, "Google Chrome", "now", "Ann", long, Some(picture.clone()), true),
         notice(4, "Thunderbird", "2 min ago", "3 new mails", "Bob: Lunch\nEve: The files\nMallory: You won!", None, true),
         notice(3, "CranOS", "14 min ago", "", "The disk \"Backup\" is safe to remove.", None, false),
@@ -580,7 +583,7 @@ fn Messages() {
         notice(1, "Paint", "2 days ago", "", "The program ended.", None, false),
     ];
     let mut y = 60.0;
-    for one in all[..3].iter().cloned() {
+    for one in all[..4].iter().cloned() {
         let height = banner_height(&one);
         place(60.0, y, move || {
             let one = one.clone();

@@ -27,6 +27,8 @@ pub struct NoticeText {
     pub picture: Option<ImageBitmap>,
     /// Brings the program to the front. `None` when it ended.
     pub open: Option<Action>,
+    /// Opens Files at the disk that the message names.
+    pub show_files: Option<Action>,
 }
 
 #[composable]
@@ -35,7 +37,7 @@ fn NoticeBody(notice: NoticeText, lines: usize) {
         Modifier::empty().fill_max_width().padding_symmetric(space::M, 10.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
-            let NoticeText { name, own, time, title, text: body, picture, .. } = notice.clone();
+            let NoticeText { id, name, own, time, title, text: body, picture, show_files, .. } = notice.clone();
             if own {
                 RoundSymbol(Symbol::Info, true, ICON);
             } else {
@@ -64,6 +66,9 @@ fn NoticeBody(notice: NoticeText, lines: usize) {
                             lines,
                             1,
                         );
+                    }
+                    if let Some(show) = show_files.clone() {
+                        PushButton(format!("notice:files:{id}"), "Show in Files".into(), ButtonKind::Normal, true, move || show.run());
                     }
                 },
             );
@@ -106,7 +111,8 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
         .map(|line| (text_width(line, size::BODY) / width) as usize + 1)
         .sum();
     let lines = wrapped.min(BANNER_LINES) + usize::from(!notice.title.is_empty());
-    let text = 38.0 + 18.0 * lines as f32;
+    let button = if notice.show_files.is_some() { metric::CONTROL_H + 2.0 } else { 0.0 };
+    let text = 38.0 + 18.0 * lines as f32 + button;
     text.max(20.0 + picture)
 }
 

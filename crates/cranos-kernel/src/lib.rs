@@ -35,6 +35,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod disk_space;
 mod dock_ui;
 mod elf_loader;
 mod elf_store;
@@ -6919,7 +6920,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared) | notices::poll(&shared);
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared) | notices::poll(&shared) | disk_space::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

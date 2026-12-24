@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,6 +143,25 @@ class Pauses:
         pause = self.d.get("/desktop/pause")
         self.longest = max(self.longest, pause["longest_us"] / 1000)
         self.disk = max(self.disk, pause["disk_us"] / 1000)
+
+
+def cancel_at_start(d: Desktop, client: CranosClient, disk: FaultDisk) -> None:
+    """Cancels an install that still reads its images. The first request gets an answer, and no builder starts."""
+    before = d.get("/config")
+    disk.slow = {"read": READ_SECONDS}
+    with ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(client.post_json, "/apps/install", {"package": "gamma", "gpu": False, "audio": False})
+        job = wait(lambda: d.get("/apps/install/status")["active_install"], "the install did not start")
+        code, body = client.post_json("/apps/install/cancel", {"job_id": job["job_id"]})
+        started = asked.result()
+    disk.slow = {}
+    message = "Cancelled install of 'gamma'"
+    assert (code, json.loads(body).get("message")) == (200, message), (code, body, job)
+    assert (started[0], json.loads(started[1]).get("error")) == (400, message), started
+    status = d.get("/apps/install/status")
+    assert status["installing"] is None and status["status"] == message, status
+    assert d.get("/config")["catalog"] == before["catalog"]
+    print("PASS a cancel ends an install that still reads its images", flush=True)
 
 
 def exercise_ui_only(port: int) -> None:
@@ -391,6 +411,8 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
             apps_view = d.get("/apps")
             alpha_profiles = [p for p in apps_view["profiles"] if p["image"] == "pkg_alpha"]
             assert len(alpha_profiles) == 1 and alpha_profiles[0]["shared"] is True, alpha_profiles
+
+            cancel_at_start(d, client, disk)
 
             alpha_idx = cat_after["alpha"]["index"]
             beta_idx = cat_after["beta"]["index"]

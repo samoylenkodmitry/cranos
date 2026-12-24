@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 import zlib
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_driver_boot import qmp_exec, qmp_send_events
 from test_rust_app import Desktop
@@ -75,8 +76,8 @@ class Person(Desktop):
         assert found and all(c["tag"].startswith("lock:") or not c["clickable"] for c in found), found
         return found
 
-    def opened(self):
-        end = time.monotonic() + 15
+    def opened(self, seconds=15):
+        end = time.monotonic() + seconds
         while not self.controls(tag="dock:launcher"):
             assert time.monotonic() < end, self.controls()
             time.sleep(0.1)
@@ -209,6 +210,22 @@ def without_token(d):
     print("PASS a locked computer without a token answers nobody", flush=True)
 
 
+def without_a_count(d, disk):
+    """The disk takes no write. The right password opens the desktop after a wait."""
+    disk.fail.add("write")
+    refused = disk.count["write"]
+    d.type(PASSWORD + "\n")
+    began = time.monotonic()
+    d.says("lock:message", "CranOS cannot save the number of attempts. Each attempt takes 30 seconds.")
+    assert disk.count["write"] > refused, "no write reached the disk"
+    d.screen("lock-unsaved")
+    while time.monotonic() - began < 20:
+        d.shows_only_the_lock()
+        time.sleep(1)
+    d.opened(120)
+    print(f"PASS a disk that takes no write opens after {time.monotonic() - began:.0f} s", flush=True)
+
+
 def damaged(d):
     d.says("lock:title", "This computer is locked")
     found = d.shows_only_the_lock()
@@ -282,6 +299,11 @@ def main():
         boot(tmp, image_with(tmp, "copy", token, ("LOCK.KEY", bytes(broken)),
                              ("LOCK.BAK", good)), token, lambda d: (d.type(PASSWORD + "\n"), d.opened()))
         print("PASS the copy opens a computer with a damaged password file", flush=True)
+        # The second start has no write from its first moment.
+        disk = FaultDisk(image_with(tmp, "refuses", token, ("LOCK.KEY", good)), tmp / "disk")
+        for _ in range(2):
+            boot(tmp, disk.uri, token, lambda d: without_a_count(d, disk))
+        disk.close()
         boot(tmp, image_with(tmp, "unused", token, ("LOCK.KEY", good),
                              ("/CRANCFG.DAT", settings("idle.display_min=1\n"))), token, unused)
         boot(tmp, image_with(tmp, "broken", token, ("LOCK.KEY", bytes(broken))), token, damaged)

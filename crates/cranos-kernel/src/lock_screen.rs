@@ -126,10 +126,12 @@ pub fn work() -> bool {
     }
     with(|screen| {
         let until = cpu::now_nanos() + WORK_NS;
-        while screen.is_busy() && cpu::now_nanos() < until {
-            screen.work(2_000, cpu::now_nanos(), &mut Files);
+        let mut now = cpu::now_nanos();
+        while screen.has_work(now) && now < until {
+            screen.work(2_000, now, &mut Files);
+            now = cpu::now_nanos();
         }
-        screen.is_busy()
+        screen.has_work(now)
     })
 }
 
@@ -362,7 +364,7 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
                 TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), || {});
             }
             // The line keeps its place, so nothing moves when a message appears.
-            let message = if view.busy { "Checking…".into() } else { view.message.clone() };
+            let message = if view.busy && view.message.is_empty() { "Checking…".into() } else { view.message.clone() };
             Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
             let (enter, cancel) = (view.field.is_some() && !view.busy && view.letters > 0, view.cancel);
             if view.field.is_some() {

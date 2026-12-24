@@ -32,7 +32,7 @@ use cranos_runtime::vlapic::{
 };
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, HC_SNAPSHOT_POLL, HC_SNAPSHOT_READY, LapicSnapshot, PlatformSnapshot,
-    SNAP_FLAG_EXIT_AFTER_CAPTURE, SNAP_FLAG_LIVE_SESSION, SmpVcpuSnapshot, SnapshotCookie,
+    SNAP_FLAG_EXIT_AFTER_CAPTURE, SmpVcpuSnapshot, SnapshotCookie,
     VcpuSnapshot,
 };
 
@@ -3838,7 +3838,6 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 pub(crate) struct SmpSnapshotCaptureCfg {
     pub app_key: String,
     pub image: cranos_runtime::vm_snapshot::SnapshotImage,
-    pub persist_to_store: bool,
 }
 
 pub(crate) struct SmpRunArgs<'a> {
@@ -4140,6 +4139,9 @@ unsafe fn perform_pooled_snapshot_capture(
     };
     let store_home_seq = if is_base_template { 0 } else { home_write_seq };
 
+    // A passed-through device could still write into the memory. No processor of the guest runs again
+    // after `stop`, and the freeze waited for the requests to the disks and to the storage service.
+    let ended = shared.sparse_vm_id.filter(|_| exit_after && shared.devices.lock().pci_rt.is_none());
     let npt_guard = shared.npt.lock();
     if let Some(npt) = npt_guard.as_ref() {
         match crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
@@ -4149,6 +4151,7 @@ unsafe fn perform_pooled_snapshot_capture(
             vcpu_snaps,
             device_snap,
             Some(platform_snap),
+            ended,
         ) {
             Ok(snap) => {
                 drop(npt_guard);
@@ -4171,26 +4174,13 @@ unsafe fn perform_pooled_snapshot_capture(
                     cap_us,
                 );
                 // No later start could prove that such a copy fits the files.
-                let has_proof = home != Some(0);
-                if has_proof {
-                    crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                }
-                let should_persist = has_proof
-                    && (capture_cfg.is_some_and(|c| c.persist_to_store)
-                        || (flags & SNAP_FLAG_LIVE_SESSION) != 0
-                        || is_base_template);
-                if should_persist {
-                    if let Err(err) = crate::vm_snapshot_store::save_snapshot(
-                        &snap,
-                        &store_key,
+                if home != Some(0) {
+                    crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
+                        snap,
+                        key: store_key,
                         image_size,
-                        store_home_seq,
-                    ) {
-                        crate::kprintln!(
-                            "[vm-snapshot-store] persist '{}' skipped: {err}",
-                            store_key
-                        );
-                    }
+                        home_write_seq: store_home_seq,
+                    });
                 }
             }
             Err(err) => {

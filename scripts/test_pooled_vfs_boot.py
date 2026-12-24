@@ -171,8 +171,12 @@ def build_data_disk(
     app_kernel: Path,
     storage_kernel: Path,
     extra: Path | None = None,
+    store: Path | None = None,
 ) -> None:
-    """`extra` is a folder with more files for the ext4 partition."""
+    """`extra` is a folder with more files for the ext4 partition.
+
+    `store` becomes the file with the memory of closed programs. Its zero blocks would be holes.
+    """
     if stage_root.exists():
         shutil.rmtree(stage_root)
     if extra:
@@ -182,11 +186,12 @@ def build_data_disk(
     shutil.copyfile(app_kernel, stage_root / "cranos/vmlinuz-cranos-app")
     shutil.copyfile(storage_kernel, stage_root / "cranos/vmlinuz-cranos-storage")
     shutil.copyfile(storage_kernel, stage_root / "boot/vmlinuz-linux-lts")
-    dst_img = stage_root / "cranos" / app_img.name
-    try:
-        os.link(app_img, dst_img)
-    except OSError:
-        shutil.copyfile(app_img, dst_img)
+    links = [(app_img, app_img.name)] + ([(store, "snapshots.img")] if store else [])
+    for source, name in links:
+        try:
+            os.link(source, stage_root / "cranos" / name)
+        except OSError:
+            shutil.copyfile(source, stage_root / "cranos" / name)
 
     part_img = Path(str(out_disk) + ".part")
     for p in (part_img, out_disk):

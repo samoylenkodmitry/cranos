@@ -12,6 +12,7 @@ pub mod capture_storage;
 pub mod clipboard;
 pub mod compositor;
 pub mod desktop_look;
+pub mod dock;
 pub mod dev_loop;
 pub mod driver_sdk;
 pub mod driver_service;

@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
+use crate::vm_snapshot_store::save;
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
@@ -29,11 +30,14 @@ use crate::svm::{
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::linux_app::Entry;
+use cranos_runtime::system_config::container_key;
+use cranos_runtime::vfs_bridge::parse_host_path;
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
-    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
+    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
+    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, app_slot, cache_name,
     cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
-    encode_manifest, sha256_chunk, verify_disk_chunk,
+    encode_manifest, memory_of_closed_programs, sha256_chunk, verify_disk_chunk,
 };
 
 /// Immutable live VM snapshot holding dedicated 2 MiB physical frames mapped read-only into
@@ -42,9 +46,10 @@ use cranos_runtime::vm_snapshot::{
 pub struct LiveVmSnapshot {
     pub name: String,
     pub guest_ram_bytes: usize,
+    /// The chunks have their SHA-256 only after a load from the disk.
     pub manifest: SnapshotManifest,
     pub manifest_bytes: usize,
-    sparse_vm_id: SparseVmId,
+    /// Two snapshots can use the same frame.
     pub chunk_frames: Vec<(usize, u64)>,
     pub created_ms: u64,
     pub clones_spawned: AtomicU64,
@@ -53,13 +58,13 @@ pub struct LiveVmSnapshot {
 
 impl Drop for LiveVmSnapshot {
     fn drop(&mut self) {
-        let _ = mem::release_all_sparse_guest_frames(self.sparse_vm_id);
+        mem::release_kept_guest_frames(&self.chunk_frames);
     }
 }
 
 impl LiveVmSnapshot {
-    /// Captures all populated 2 MiB chunks of `npt` into dedicated immutable physical frames,
-    /// computes SHA-256 digests per chunk, and validates `CRANSNP1` v1 encode/decode round-trip.
+    /// Captures all populated 2 MiB chunks of `npt` into dedicated immutable physical frames
+    /// and validates `CRANSNP1` v1 encode/decode round-trip.
     pub fn capture_from_npt(
         name: &str,
         npt: &NptTable,
@@ -67,11 +72,18 @@ impl LiveVmSnapshot {
         vcpus: Vec<VcpuSnapshot>,
         device: DeviceSnapshot,
     ) -> Result<Arc<Self>, String> {
-        Self::capture_from_npt_v2(name, npt, tsc_hz, vcpus, device, None)
+        Self::capture_from_npt_v2(name, npt, tsc_hz, vcpus, device, None, None)
     }
 
     /// Captures all populated 2 MiB chunks of `npt` with optional v2 [`PlatformSnapshot`]
     /// (LAPIC, PIT, TSC anchor, cookie GPA, VirtIO rings) for live 64-bit Linux restores.
+    ///
+    /// `ended` names the memory of a guest that never runs again. The snapshot takes it over, so
+    /// nothing is copied. The caller proves that nobody writes into this memory any more:
+    /// - The processors of the guest are out of it and do not enter it again.
+    /// - These processors and the desktop core serve its virtio devices. No request is open.
+    /// - The GPU service has no address in the memory of its clients. Its pictures are its own memory.
+    /// - No passed-through device can reach the memory.
     pub fn capture_from_npt_v2(
         name: &str,
         npt: &NptTable,
@@ -79,13 +91,52 @@ impl LiveVmSnapshot {
         vcpus: Vec<VcpuSnapshot>,
         device: DeviceSnapshot,
         platform: Option<PlatformSnapshot>,
+        ended: Option<SparseVmId>,
     ) -> Result<Arc<Self>, String> {
         let guest_ram_bytes = npt.total_ram_bytes();
-        let mem_mib = (guest_ram_bytes / (1024 * 1024)) as u32;
         let mapped = npt.mapped_chunks();
+        let manifest = SnapshotManifest {
+            name: String::from(name),
+            mem_mib: (guest_ram_bytes / (1024 * 1024)) as u32,
+            tsc_hz,
+            vcpus,
+            device,
+            chunks: mapped
+                .iter()
+                .map(|&(chunk_idx, gpa, _)| SnapshotChunkDesc {
+                    chunk_idx: chunk_idx as u32,
+                    gpa,
+                    byte_len: PAGE_2M as u32,
+                    sha256: [0; 32],
+                })
+                .collect(),
+            platform,
+        };
+        let encoded =
+            encode_manifest(&manifest).map_err(|e| format!("encode CRANSNP1 manifest failed: {e}"))?;
+        let manifest = decode_manifest(&encoded)
+            .map_err(|e| format!("verify CRANSNP1 manifest decode failed: {e}"))?;
+        let mut frames: Vec<_> = mapped.iter().map(|&(chunk_idx, _, hpa)| (chunk_idx, hpa)).collect();
+        if !ended.is_some_and(|vm_id| mem::keep_guest_frames(vm_id, &frames)) {
+            frames = Self::copy_chunks(name, &mapped)?;
+        }
+        Ok(Arc::new(Self::with_kept_frames(
+            String::from(name),
+            guest_ram_bytes,
+            manifest,
+            encoded.len(),
+            frames,
+        )))
+    }
+
+    /// The guest goes on, so the snapshot needs its own memory.
+    fn copy_chunks(
+        name: &str,
+        mapped: &[(usize, u64, u64)],
+    ) -> Result<Vec<(usize, u64)>, String> {
         let sparse_vm_id = mem::next_sparse_vm_id();
         let mut chunk_frames = Vec::with_capacity(mapped.len());
-        for &(chunk_idx, _, _) in &mapped {
+        for &(chunk_idx, _, _) in mapped {
             let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
                 return Err(format!(
@@ -95,89 +146,33 @@ impl LiveVmSnapshot {
             chunk_frames.push((chunk_idx, dst_hpa));
         }
 
-        // Copy + SHA-256 every 2 MiB chunk in parallel across all physical cores.
-        let mut hashes = vec![[0u8; 32]; mapped.len()];
         let workers = crate::smp::physical_cores().clamp(1, 16).min(mapped.len().max(1));
-        let hashes_addr = hashes.as_mut_ptr() as usize;
-        if workers >= 2 && mapped.len() >= 2 {
-            crate::smp::parallel_run(workers, &|worker, total| {
-                let mut i = worker;
-                while i < mapped.len() {
-                    let (_, _, src_hpa) = mapped[i];
-                    let (_, dst_hpa) = chunk_frames[i];
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src_hpa as *const u8,
-                            dst_hpa as *mut u8,
-                            PAGE_2M as usize,
-                        );
-                        let slice = core::slice::from_raw_parts(dst_hpa as *const u8, PAGE_2M as usize);
-                        let digest = sha256_chunk(slice);
-                        *((hashes_addr as *mut [u8; 32]).add(i)) = digest;
-                    }
-                    i += total;
-                }
-            });
-        } else {
-            for (i, &(_, _, src_hpa)) in mapped.iter().enumerate() {
-                let (_, dst_hpa) = chunk_frames[i];
+        crate::smp::parallel_run(workers, &|worker, total| {
+            for (&(_, _, src_hpa), &(_, dst_hpa)) in
+                mapped.iter().zip(&chunk_frames).skip(worker).step_by(total)
+            {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         src_hpa as *const u8,
                         dst_hpa as *mut u8,
                         PAGE_2M as usize,
                     );
-                    let slice = core::slice::from_raw_parts(dst_hpa as *const u8, PAGE_2M as usize);
-                    hashes[i] = sha256_chunk(slice);
                 }
             }
-        }
+        });
+        mem::keep_guest_frames(sparse_vm_id, &chunk_frames);
+        Ok(chunk_frames)
+    }
 
-        let mut chunk_descs = Vec::with_capacity(mapped.len());
-        for (i, &(chunk_idx, gpa, _)) in mapped.iter().enumerate() {
-            chunk_descs.push(SnapshotChunkDesc {
-                chunk_idx: chunk_idx as u32,
-                gpa,
-                byte_len: PAGE_2M as u32,
-                sha256: hashes[i],
+    /// Computes the SHA-256 of each chunk in one call. Only tests use it.
+    pub fn manifest_with_hashes(&self) -> SnapshotManifest {
+        let mut manifest = self.manifest.clone();
+        for (desc, &(_, hpa)) in manifest.chunks.iter_mut().zip(&self.chunk_frames) {
+            desc.sha256 = sha256_chunk(unsafe {
+                core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize)
             });
         }
-
-        let manifest = SnapshotManifest {
-            name: String::from(name),
-            mem_mib,
-            tsc_hz,
-            vcpus,
-            device,
-            chunks: chunk_descs,
-            platform,
-        };
-        let encoded = match encode_manifest(&manifest) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("encode CRANSNP1 manifest failed: {e}"));
-            }
-        };
-        let decoded = match decode_manifest(&encoded) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-                return Err(format!("verify CRANSNP1 manifest decode failed: {e}"));
-            }
-        };
-
-        Ok(Arc::new(Self {
-            name: String::from(name),
-            guest_ram_bytes,
-            manifest: decoded,
-            manifest_bytes: encoded.len(),
-            sparse_vm_id,
-            chunk_frames,
-            created_ms: crate::cpu::now_nanos() / 1_000_000,
-            clones_spawned: AtomicU64::new(0),
-            total_cow_faults: AtomicU64::new(0),
-        }))
+        manifest
     }
 
     /// Reads the guest's `CRNSCKY1` cookie protocol version directly from the captured immutable
@@ -210,17 +205,17 @@ impl LiveVmSnapshot {
     /// Serializes this live snapshot into a portable, SHA-256-verified `CRANDSK2` container
     /// (4 KiB-aligned header + manifest + chunk offset table + 2 MiB chunk payloads).
     pub fn to_disk_bytes(&self) -> Result<Vec<u8>, String> {
+        let manifest = self.manifest_with_hashes();
         let (mut out, offsets) =
-            encode_disk_header(&self.manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))?;
+            encode_disk_header(&manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))?;
         let total_size = offsets
             .last()
-            .zip(self.manifest.chunks.last())
+            .zip(manifest.chunks.last())
             .map_or(out.len(), |(&off, desc)| {
                 (off as usize).saturating_add(desc.byte_len as usize)
             });
         out.reserve(total_size.saturating_sub(out.len()));
-        for (i, (desc, &(_, hpa))) in self
-            .manifest
+        for (i, (desc, &(_, hpa))) in manifest
             .chunks
             .iter()
             .zip(self.chunk_frames.iter())
@@ -321,17 +316,14 @@ impl LiveVmSnapshot {
             return Err(String::from("CRANDSK2 chunk SHA-256 verification failed"));
         }
         let manifest_bytes = encode_manifest(&hdr.manifest).map_or(0, |v| v.len());
-        Ok(Arc::new(Self {
-            name: hdr.manifest.name.clone(),
+        Ok(Arc::new(Self::from_loaded_parts(
+            hdr.manifest.name.clone(),
             guest_ram_bytes,
-            manifest: hdr.manifest,
+            hdr.manifest,
             manifest_bytes,
             sparse_vm_id,
             chunk_frames,
-            created_ms: crate::cpu::now_nanos() / 1_000_000,
-            clones_spawned: AtomicU64::new(0),
-            total_cow_faults: AtomicU64::new(0),
-        }))
+        )))
     }
 
     /// Streams a persistent `CRANDSK2` snapshot file from ext4/NVMe straight into dedicated
@@ -404,20 +396,17 @@ impl LiveVmSnapshot {
             chunk_frames.push((desc.chunk_idx as usize, dst_hpa));
         }
         let manifest_bytes = encode_manifest(&hdr.manifest).map_or(0, |v| v.len());
-        Ok(Arc::new(Self {
-            name: hdr.manifest.name.clone(),
+        Ok(Arc::new(Self::from_loaded_parts(
+            hdr.manifest.name.clone(),
             guest_ram_bytes,
-            manifest: hdr.manifest,
+            hdr.manifest,
             manifest_bytes,
             sparse_vm_id,
             chunk_frames,
-            created_ms: crate::cpu::now_nanos() / 1_000_000,
-            clones_spawned: AtomicU64::new(0),
-            total_cow_faults: AtomicU64::new(0),
-        }))
+        )))
     }
 
-    /// Constructs a live RAM snapshot from already-loaded & verified 2 MiB frames (used by `vm_snapshot_store`).
+    /// Constructs a live RAM snapshot from 2 MiB frames that came from the disk and are verified.
     pub fn from_loaded_parts(
         name: String,
         guest_ram_bytes: usize,
@@ -426,17 +415,32 @@ impl LiveVmSnapshot {
         sparse_vm_id: SparseVmId,
         chunk_frames: Vec<(usize, u64)>,
     ) -> Self {
+        mem::keep_guest_frames(sparse_vm_id, &chunk_frames);
+        Self::with_kept_frames(name, guest_ram_bytes, manifest, manifest_bytes, chunk_frames)
+    }
+
+    fn with_kept_frames(
+        name: String,
+        guest_ram_bytes: usize,
+        manifest: SnapshotManifest,
+        manifest_bytes: usize,
+        chunk_frames: Vec<(usize, u64)>,
+    ) -> Self {
         Self {
             name,
             guest_ram_bytes,
             manifest,
             manifest_bytes,
-            sparse_vm_id,
             chunk_frames,
             created_ms: crate::cpu::now_nanos() / 1_000_000,
             clones_spawned: AtomicU64::new(0),
             total_cow_faults: AtomicU64::new(0),
         }
+    }
+
+    /// The name of this snapshot in the store. See [`cache_name`].
+    fn store_key(&self) -> &str {
+        self.name.strip_prefix("app:").unwrap_or(&self.name)
     }
 
     /// Creates a new isolated VM [`NptTable`] backed read-only by this snapshot's immutable
@@ -524,6 +528,10 @@ fn load_checked(
     Some(snap)
 }
 
+/// A start of another program waits this long for the disk copy of a closed one.
+const SAVE_WAIT_NS: u64 = 5_000_000_000;
+/// Running guests take this much memory in a few passes of the main loop at most.
+const RESERVE: usize = 128 << 20;
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -531,6 +539,95 @@ pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
     let mut list = SNAPSHOTS.lock();
     list.retain(|s| s.name != snap.name);
     list.push(snap);
+}
+
+/// Keeps the memory of a program in the RAM and starts its way to the disk.
+pub fn keep(copy: save::Copy) {
+    insert_snapshot(Arc::clone(&copy.snap));
+    save::start(copy);
+}
+
+/// Works on the copies of closed programs. Returns false when it has nothing to do.
+pub fn step() -> bool {
+    // A running guest takes memory when it uses it. It would end without a free block.
+    if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
+        let _ = take_memory(0);
+    }
+    save::step()
+}
+
+/// Frees up to `need` bytes for a guest that starts now. `own` belongs to the starting program and stays.
+pub async fn make_room(own: &str, need: usize) {
+    let _own = get_snapshot(own);
+    let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
+    while mem::free_guest_ram_bytes() < need
+        && take_memory(limit.saturating_sub(crate::cpu::now_nanos()))
+    {
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.
+fn take_memory(patience_ns: u64) -> bool {
+    let list = SNAPSHOTS.lock();
+    // A guest uses the blocks of its copy. The removal of this copy frees nothing.
+    let unused = |snap: &&Arc<LiveVmSnapshot>| {
+        let saving = save::time_left_ns(snap.store_key()).is_some();
+        Arc::strong_count(snap) == 1 + saving as usize
+    };
+    let copies: Vec<_> =
+        list.iter().filter(|snap| snap.name.starts_with("app:")).filter(unused).cloned().collect();
+    drop(list);
+    let left = |snap: &Arc<LiveVmSnapshot>| {
+        let key = snap.store_key();
+        save::time_left_ns(key).map(|ns| ns.max(1)).or(save::is_saved(key).then_some(0))
+    };
+    let left: Vec<_> = copies.iter().map(left).collect();
+    match memory_of_closed_programs(&left, patience_ns) {
+        MemoryNeed::Take(index) => give_up(&copies[index]),
+        MemoryNeed::Wait => {}
+        MemoryNeed::Nothing => return false,
+    }
+    true
+}
+
+/// Takes the copy out of the RAM. Tells the person when the program cannot continue.
+fn give_up(snap: &Arc<LiveVmSnapshot>) {
+    let mut list = SNAPSHOTS.lock();
+    let count = list.len();
+    list.retain(|other| !Arc::ptr_eq(other, snap));
+    let was_there = list.len() < count;
+    drop(list);
+    if was_there && !save::is_saved(snap.store_key()) {
+        save::cancel(snap.store_key());
+        if let Some(label) = program_label(snap.store_key()) {
+            let text = format!("The memory was not enough to keep {label}. It starts new next time.");
+            crate::kprintln!("[vm-snapshot] {text}");
+            crate::zygote_bridge::set_notice(text);
+        }
+    }
+}
+
+/// Names the closed programs that a restart starts new, because their copy has no place on a disk.
+pub fn only_in_ram() -> Vec<String> {
+    let list = SNAPSHOTS.lock();
+    list.iter()
+        .map(|snap| snap.store_key())
+        .filter(|key| !save::is_saved(key) && save::time_left_ns(key).is_none())
+        .filter_map(program_label)
+        .collect()
+}
+
+/// The name of the program for a person. A template of a container has none.
+pub fn program_label(key: &str) -> Option<String> {
+    let catalog = crate::live_window::catalog();
+    let slot = |entry: &Entry| {
+        let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok()?.service_path());
+        let home = home.map(|(volume, path)| format!("/{volume}{path}"));
+        app_slot(&container_key(entry), home.as_deref())
+    };
+    let entry = catalog.iter().find(|entry| slot(entry) == key)?;
+    Some(entry.label.clone())
 }
 
 #[allow(dead_code)]
@@ -578,11 +675,21 @@ pub fn status_json() -> String {
     }
     drop(list);
     let store = crate::vm_snapshot_store::status_json();
+    let saving: Vec<_> = save::busy()
+        .iter()
+        .map(|copy| {
+            let save::Saving { label, done_mib, total_mib } = copy;
+            format!("{{\"label\":{label:?},\"done_mib\":{done_mib},\"total_mib\":{total_mib}}}")
+        })
+        .collect();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"snapshots\":[{}],\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"only_in_ram\":{:?},\"store\":{}}}",
         items.len(),
         mem::sparse_guest_ram_bytes(),
+        mem::free_guest_ram_bytes(),
         items.join(","),
+        saving.join(","),
+        only_in_ram(),
         store,
     )
 }
@@ -771,6 +878,7 @@ pub(crate) fn make_fresh_cookie(
         open_file: String::from(open_file),
         launch_mounts: String::new(),
         launch_share_group: String::new(),
+        zone: Some(crate::local_time::zone()),
     }
 }
 

@@ -46,10 +46,10 @@ const SECTORS: usize = 2048;
 const MS: u64 = 1_000_000;
 
 mod cpu {
-    /// Each look at the clock takes 100 us. The device works in this time.
+    /// Each look at the clock takes 100 us or `look`. The device works in this time.
     pub fn now_nanos() -> u64 {
         let device = super::device();
-        device.now += 100_000;
+        device.now += device.look;
         device.tick();
         device.now
     }
@@ -216,6 +216,7 @@ fn buffer(cmd: &NvmeCmd) -> &'static [u8] {
 
 struct Device {
     now: u64,
+    look: u64,
     bar: Vec<u32>,
     config: [u32; 64],
     present: bool,
@@ -445,6 +446,7 @@ fn boot() -> Machine {
     unsafe {
         DEVICE = Some(Box::new(Device {
             now: 0,
+            look: 100_000,
             bar: vec![0; 0x404],
             config,
             present: true,
@@ -872,6 +874,23 @@ fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
         wait_until(Health::Ready, 26_000);
         assert_eq!(finish(read()).1, Ok(vec![2; 512].into()));
     }
+}
+
+#[test]
+fn a_job_without_a_wait_takes_no_time_of_any_turn() {
+    let _machine = boot();
+    device().hold = Some(1);
+    device().look = 1_000;
+    let time = |mut job: Job| {
+        [0; 3].map(|_| {
+            let before = device().now;
+            assert!(job.poll().is_none());
+            device().now - before
+        })
+    };
+    let write = || Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], &[9; 4096]);
+    assert!(time(write().without_wait()).iter().all(|turn| *turn < 10_000));
+    assert!(time(write()).iter().all(|turn| *turn >= 50_000));
 }
 
 #[test]

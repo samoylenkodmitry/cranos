@@ -5704,7 +5704,7 @@ pub async fn run_installed_with_handoff(
     };
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
-        Some(crate::guest_volume::ready(home_id).await?.superblock_fingerprint())
+        Some(crate::guest_volume::ready(home_id).await?.read_fingerprint().await.unwrap_or(0))
     } else {
         home_number
     };

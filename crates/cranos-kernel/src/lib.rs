@@ -1325,8 +1325,8 @@ impl BootAutostart {
                     }) {
                         let image = primary.image();
                         if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::warm_base_container(image) {
-                                Ok(msg) => kprintln!("[base-pool] {msg}"),
+                            match tools::make_template(image, None) {
+                                Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
                                 Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
                             }
                         }

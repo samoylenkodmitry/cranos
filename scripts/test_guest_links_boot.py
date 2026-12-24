@@ -128,7 +128,7 @@ def images(tmp, bundle):
     })
     # This image keeps the start scripts and the X11 bridge of the bundle.
     subprocess.run(["debugfs", "-w", "-R", "rm /cran-open-v1", old], check=True, capture_output=True)
-    add_files(old, {**programs, "/apps/webview.sh": receiver})
+    add_files(old, {**programs, "/apps/webview.sh": receiver, "/etc/cran-own-tools": one})
     return new, old
 
 

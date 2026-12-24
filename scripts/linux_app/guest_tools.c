@@ -1,0 +1,164 @@
+/* Puts the guest tools of CranOS over the copies in an installed image. The first program of the
+ * guest runs this before the start script. The image moves to /image and stays read-only. /mnt
+ * becomes a small file system that shows the same entries. The tools take the place of the entries
+ * with the same name. All paths below /mnt stay as they are. Programs keep such paths in their
+ * settings, so a link to another place would not do.
+ *
+ * /tools/list has one line for each tool: `path need [test]`. The tool goes to `path` only when the
+ * image has the entry `need`. The sign `-` needs nothing. A tool with `test` uses libraries of the
+ * image, so it must start once first. If it does not start, the copy of the image stays. Then the
+ * entries that need the new tool stay away too. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { MAX_FAILED = 8, TEST_MS = 3000 };
+
+struct place { const char *image, *tools, *out; };
+
+static int join(char *to, const char *folder, const char *name) {
+    int n = snprintf(to, PATH_MAX, "%s/%s", folder, name);
+    return n > 0 && n < PATH_MAX ? 0 : -1;
+}
+
+/* Shows the file, folder or link `from` at the path `to`. */
+static int show(const char *from, const char *to) {
+    struct stat st, old;
+    if (lstat(from, &st)) return -1;
+    if (S_ISLNK(st.st_mode)) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(from, target, sizeof(target) - 1);
+        if (n <= 0) return -1;
+        target[n] = '\0';
+        return symlink(target, to);
+    }
+    if (lstat(to, &old)) {
+        int fd = S_ISDIR(st.st_mode) ? mkdir(to, 0755) : open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) return -1;
+        if (!S_ISDIR(st.st_mode)) close(fd);
+    }
+    return mount(from, to, NULL, MS_BIND, NULL);
+}
+
+static int show_all(const char *from, const char *to) {
+    DIR *folder = opendir(from);
+    if (!folder) return -1;
+    int bad = 0;
+    for (struct dirent *entry; !bad && (entry = readdir(folder));) {
+        char old_path[PATH_MAX], new_path[PATH_MAX];
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        bad = join(old_path, from, entry->d_name) || join(new_path, to, entry->d_name) || show(old_path, new_path);
+    }
+    closedir(folder);
+    return bad;
+}
+
+/* Takes an entry of the image away. A folder stays there without its content. */
+static int hide(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return errno != ENOENT;
+    if (!S_ISLNK(st.st_mode) && umount2(path, MNT_DETACH)) return -1;
+    return S_ISDIR(st.st_mode) ? 0 : unlink(path);
+}
+
+/* Puts a tool at its path. A folder on the way shows its entries one by one from then on. */
+static int put(const struct place *at, const char *name) {
+    char target[PATH_MAX], path[PATH_MAX], image[PATH_MAX], part[PATH_MAX], folder[PATH_MAX];
+    struct stat here, top;
+    if (join(path, at->out, name) || join(target, at->tools, name) || stat(at->out, &top)) return -1;
+    for (const char *slash = strchr(name, '/'); slash; slash = strchr(slash + 1, '/')) {
+        snprintf(part, sizeof(part), "%.*s", (int)(slash - name), name);
+        if (join(folder, at->out, part) || join(image, at->image, part)) return -1;
+        int missing = lstat(folder, &here);
+        /* This folder is ours already. */
+        if (!missing && S_ISDIR(here.st_mode) && here.st_dev == top.st_dev) continue;
+        if (hide(folder) || (mkdir(folder, 0755) && errno != EEXIST)) return -1;
+        if (!missing && show_all(image, folder)) return -1;
+    }
+    return hide(path) || show(target, path);
+}
+
+/* Starts a tool with every symbol of its libraries. A tool that hangs fails too. */
+static int starts(const char *tool) {
+    pid_t child = fork();
+    if (child < 0) return 0;
+    if (child == 0) {
+        setenv("LD_BIND_NOW", "1", 1);
+        execl(tool, tool, "--self-test", (char *)NULL);
+        _exit(127);
+    }
+    for (int ms = 0;; ms++) {
+        int status;
+        pid_t done = waitpid(child, &status, ms < TEST_MS ? WNOHANG : 0);
+        if (done == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (done < 0 && errno != EINTR) return 0;
+        if (ms == TEST_MS - 1) kill(child, SIGKILL);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+}
+
+static int set_up(const struct place *at) {
+    char path[PATH_MAX], line[512], name[256], need[256], word[16];
+    char failed[MAX_FAILED][256];
+    int bad = 0, failures = 0;
+    if (show_all(at->image, at->out) || join(path, at->tools, "list")) return -1;
+    FILE *list = fopen(path, "r");
+    if (!list) return -1;
+    /* launch.sh copies this file to the log of the program. */
+    FILE *kept = join(path, at->tools, "kept") ? NULL : fopen(path, "w");
+    while (!bad && fgets(line, sizeof(line), list)) {
+        int words = sscanf(line, "%255s %255s %15s", name, need, word), skip = 0;
+        if (words < 2) continue;
+        for (int i = 0; i < failures; i++) skip |= !strcmp(need, failed[i]);
+        if (skip || (strcmp(need, "-") && (join(path, at->image, need) || access(path, F_OK)))) continue;
+        if (words == 3 && (join(path, at->tools, name) || !starts(path))) {
+            if (kept) fprintf(kept, "CranOS keeps %s of this image. The new one does not start.\n", name);
+            bad = failures == MAX_FAILED;
+            if (!bad) strcpy(failed[failures++], name);
+            continue;
+        }
+        bad = put(at, name);
+    }
+    fclose(list);
+    if (kept) fclose(kept);
+    return bad;
+}
+
+/* The package builder copies its scripts and tools into the images that it makes. They belong
+ * together, so it keeps all of them. A test or a developer can keep the tools of another image. */
+static int keeps_own_tools(const char *image) {
+    const char *signs[] = {"etc/cran-own-tools", "arch_pkg.py"};
+    char path[PATH_MAX];
+    if (join(path, image, "etc/cran-guest") || access(path, F_OK)) return 1;
+    for (size_t i = 0; i < sizeof(signs) / sizeof(signs[0]); i++)
+        if (join(path, image, signs[i]) || !access(path, F_OK)) return 1;
+    return 0;
+}
+
+#ifndef CRANOS_TEST
+int main(void) {
+    const struct place at = {"/image", "/tools", "/mnt"};
+    if (keeps_own_tools(at.out)) return 0;
+    if (mkdir(at.image, 0755) || mount(at.out, at.image, NULL, MS_MOVE, NULL)) {
+        perror("CranOS cannot move the image");
+        return 0;
+    }
+    if (!mount("tools", at.out, "tmpfs", 0, "mode=0755,size=1m")) {
+        if (!set_up(&at) && !mount(NULL, at.out, NULL, MS_REMOUNT | MS_RDONLY, NULL)) return 0;
+        perror("CranOS uses the tools of the image");
+        umount2(at.out, MNT_DETACH);
+    }
+    return mount(at.image, at.out, NULL, MS_MOVE, NULL) ? 1 : 0;
+}
+#endif

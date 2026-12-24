@@ -8,6 +8,7 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod blk_channel;
 mod block;
 mod boot_slots;
 mod boot_trace;
@@ -1250,6 +1251,9 @@ impl BootAutostart {
         ui: &mut CranposeHost,
     ) -> bool {
         if self.pending.is_empty() {
+            if !live_window::has_apps() {
+                tools::renew_old_template();
+            }
             if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
                 self.warmed_base_pool = true;
                 if !live_window::has_apps() {

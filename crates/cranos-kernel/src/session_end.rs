@@ -215,7 +215,8 @@ fn program(guest: Running) -> Program {
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };
-    Program { id, name: guest.name, way, alive_ns: guest.alive_ns, open: guest.open }
+    let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
+    Program { id, name: guest.name, way, alive_ns, open: guest.open }
 }
 
 /// The answer to `GET /reboot`.

@@ -69,6 +69,7 @@ mod iommu;
 mod iso9660;
 mod kvm;
 mod llm_session;
+mod llm_worker;
 mod lock_screen;
 mod mem;
 mod memory_check;
@@ -5240,6 +5241,7 @@ fn kernel_main(
                         sess.stop();
                         let mut s = shared.borrow_mut();
                         s.phase = SessionPhase::Idle;
+                        s.llm_waiting_busy_cores = false;
                         s.notify();
                     }
                 }
@@ -6601,6 +6603,9 @@ fn kernel_main(
 
         // 3. Cooperative bare-metal LLM inference step across physical P-cores
         let mut force_render = input_triggered_render;
+        if let Some(sess) = session.as_mut() {
+            sess.poll_background();
+        }
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
@@ -6608,6 +6613,7 @@ fn kernel_main(
                 sess.stop();
                 let mut s = shared.borrow_mut();
                 s.phase = SessionPhase::Idle;
+                s.llm_waiting_busy_cores = false;
                 s.notify();
                 force_render = true;
             } else if let Some(ref api) = active_api
@@ -6622,6 +6628,7 @@ fn kernel_main(
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
+            sess.set_active_api_conn(active_api.as_ref().map(|a| a.conn_idx));
             vram_arbiter::set_llm_compute_busy(true);
             let mut step = sess.step();
             vram_arbiter::set_llm_compute_busy(false);
@@ -6692,6 +6699,7 @@ fn kernel_main(
             let now = cpu::now_nanos();
             let mut s = shared.borrow_mut();
             s.phase = sess.phase();
+            s.llm_waiting_busy_cores = sess.is_waiting_on_busy_cores();
             s.perf = sess.metrics;
             if let Some(text) = step.piece {
                 kprint!("{}", text);
@@ -7253,7 +7261,10 @@ fn kernel_main(
         trace.report(tsc_hz, tsc_source, pci_buses);
 
         // Hard thermal safety yield only above emergency limits (CPU >= 97 C or GPU >= 91 C).
-        if busy_streaming {
+        let offbsp_llm_inflight = session
+            .as_ref()
+            .is_some_and(LlmSession::has_inflight_cpu_job);
+        if busy_streaming && !offbsp_llm_inflight {
             let cool_ms = power::thermal_cooldown_ms();
             if cool_ms > 0 {
                 let until = cpu::now_nanos() + cool_ms * 1_000_000;
@@ -7271,8 +7282,10 @@ fn kernel_main(
             && !xhci::keeps_awake()
             && !nvme::background::ready_before_idle()
         {
-            memory_check::turn();
-            memory_check::tell(&shared);
+            if !offbsp_llm_inflight {
+                memory_check::turn();
+                memory_check::tell(&shared);
+            }
             smp::idle_wait_tick();
         }
     }

@@ -572,6 +572,10 @@ pub fn request_live_cancel() {
     LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
 }
 
+pub fn live_cancel_requested() -> bool {
+    LIVE_CANCEL_REQUESTED.load(Ordering::Acquire)
+}
+
 pub fn take_live_cancel() -> bool {
     LIVE_CANCEL_REQUESTED.swap(false, Ordering::AcqRel)
 }

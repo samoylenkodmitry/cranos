@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_boot_info::bad_memory::{BadPages, PAGE};
+use cranos_boot_info::bad_memory::{Added, BadPages, PAGE};
 
 /// The largest block of one job. A guest gets its memory in the same blocks.
 pub const BLOCK: u64 = 2 << 20;
@@ -186,6 +186,8 @@ impl Round {
     }
 }
 
+const NOT_CHECKED: &str = "CranOS does not check memory in use.";
+
 /// The page Diagnostics and the interface for other computers show this.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -195,19 +197,51 @@ pub struct Report {
     /// The addresses of the bad pages, the first ones in the order of the list.
     pub bad: Vec<u64>,
     pub bad_pages: u32,
-    /// The bad pages that somebody still uses.
+    /// The bad pages that somebody still uses. A page that CranOS never gets does not count.
     pub in_use: u32,
 }
 
 /// The number of addresses in a [`Report`].
 const SHOWN: usize = 8;
 
-/// The notice at the first find. A program could have used the memory before.
+/// The notice for a new bad page. A program could have used the memory before.
 pub const NOTICE: &str = "Part of the memory of this computer is faulty. CranOS does not use this part. \
 Files saved while this memory was in use can be damaged. Test the memory modules.";
-/// The notice when a bad page stays in use. The firmware can take a page of the list before the loader.
+/// The notice when a bad page is in use now. The firmware can take a page of the list before the loader.
 pub const NOTICE_IN_USE: &str = "Part of the memory of this computer is faulty. The firmware or CranOS still \
 uses this part. Files can be damaged. Test the memory modules.";
+
+/// Tells the person about each bad page one time. Diagnostics shows the state all the time.
+#[derive(Clone, Debug)]
+pub struct Notices {
+    /// The pages that a notice named as in use. A file keeps them for the next start.
+    pub in_use: BadPages,
+    /// The last notice of this round. The same words two times say nothing new.
+    said: Option<&'static str>,
+}
+
+impl Notices {
+    pub fn new(in_use: BadPages) -> Self {
+        Self { in_use, said: None }
+    }
+
+    /// A new round can say each notice again.
+    pub fn next_round(&mut self) {
+        self.said = None;
+    }
+
+    /// The notice for the present state. `new` tells that a page joined the list of bad pages.
+    pub fn next(&mut self, new: bool, in_use: &[u64]) -> Option<&'static str> {
+        let newly_used = in_use.iter().filter(|&&page| self.in_use.add(page) == Added::New).count() > 0;
+        let notice = match (newly_used, new) {
+            (true, _) => NOTICE_IN_USE,
+            // The notice about a page in use says more.
+            (false, true) if self.said.is_none() => NOTICE,
+            _ => return None,
+        };
+        (self.said.replace(notice) != Some(notice)).then_some(notice)
+    }
+}
 
 fn gib(bytes: u64) -> String {
     let tenths = (bytes >> 20) * 10 / 1024;
@@ -240,12 +274,12 @@ impl Report {
     /// The state of the bad pages and what the person can do.
     pub fn detail(&self) -> String {
         let state = match (self.bad_pages, self.in_use) {
-            (0, _) => return String::from("CranOS checks the free memory once after each start."),
+            (0, _) => return format!("CranOS checks the free memory once after each start. {NOT_CHECKED}"),
             (_, 0) => String::from("CranOS does not use the bad memory."),
             (1, _) => String::from("The firmware or CranOS still uses this page."),
             (_, some) => format!("The firmware or CranOS still uses {some} of these pages."),
         };
-        format!("{state} Test the memory modules. {}", self.addresses())
+        format!("{state} Test the memory modules. {}. {NOT_CHECKED}", self.addresses())
     }
 
     /// The addresses for the memory test of another system.

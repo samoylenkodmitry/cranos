@@ -2,13 +2,12 @@
 //! that sleeps, directly before its own sleep. So the check stands still while the desktop, a guest,
 //! a disk or the sound has work. The logic is in [`cranos_runtime::memory_check`].
 
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_boot_info::bad_memory::{self, Added, BadPages, MAX_BYTES};
-use cranos_runtime::memory_check::{Found, Memory, NOTICE, NOTICE_IN_USE, Report, Round, check};
+use cranos_runtime::memory_check::{Found, Memory, Notices, Report, Round, check};
 
 use crate::desktop::AppId;
 use crate::sync::SpinMutex;
@@ -128,6 +127,7 @@ struct Progress {
     list_is_known: bool,
     /// The bad pages that the firmware or CranOS still uses.
     in_use: Vec<u64>,
+    notices: Notices,
     unsaved: bool,
     saved: u64,
     notice: Option<&'static str>,
@@ -139,15 +139,17 @@ static PROGRESS: SpinMutex<Option<Progress>> = SpinMutex::new(None);
 
 impl Progress {
     fn new(now: u64) -> Self {
+        let list = BadPages::new(unsafe { bad_memory::modules(forensics::smbios_phys()) });
         Self {
             round: Round::new(mem::check_areas()),
             runs: true,
             first_turn: now,
             last: 0,
             began: 0,
-            list: BadPages::new(unsafe { bad_memory::modules(forensics::smbios_phys()) }),
+            list,
             list_is_known: false,
             in_use: Vec::new(),
+            notices: Notices::new(list),
             unsaved: false,
             saved: 0,
             notice: None,
@@ -159,31 +161,39 @@ impl Progress {
     /// pages can be in use now.
     fn read_list(&mut self) {
         self.list_is_known = true;
-        let raw = match fat32::read_file(&path(), MAX_BYTES + 1) {
-            Ok(raw) if !raw.is_empty() => raw,
-            _ => return,
-        };
-        let Some(list) = BadPages::decode(&raw).filter(|list| list.modules() == self.list.modules()) else {
-            kprintln!("[memory] the list of bad pages is damaged or belongs to other modules, so it starts again");
-            return;
-        };
+        let Some(list) = read_pages(bad_memory::FILE, self.list.modules()) else { return };
+        if let Some(told) = read_pages(TOLD, list.modules()) {
+            self.notices = Notices::new(told);
+        }
         let held = mem::held_bad_pages();
         let mut late = 0;
         for page in pages(&list).filter(|&page| !held.contains(page)) {
             if mem::retire_page(page) {
                 late += 1;
-            } else {
-                kprintln!("[memory] bad page {:#x} from the list is in use or not in the memory of CranOS", page);
+            } else if mem::may_use(page) {
+                kprintln!("[memory] bad page {:#x} from the list is in use", page);
                 self.in_use.push(page);
+            } else {
+                kprintln!("[memory] bad page {:#x} from the list belongs to the firmware", page);
             }
         }
         kprintln!("[memory] {} bad pages on the list, {} held by the loader, {} taken out now",
             list.pages(), held.pages(), late);
         self.list = list;
-        if !self.in_use.is_empty() {
-            self.notice = Some(NOTICE_IN_USE);
-        }
         self.changed = true;
+        self.tell(false);
+    }
+
+    /// Finds the notice for a change. The next start knows the pages that it named.
+    fn tell(&mut self, new_page: bool) {
+        let told = self.notices.in_use.pages();
+        if let Some(notice) = self.notices.next(new_page, &self.in_use) {
+            kprintln!("[memory] notice: {}", notice);
+            self.notice = Some(notice);
+        }
+        if self.notices.in_use.pages() != told {
+            write_pages(TOLD, &self.notices.in_use);
+        }
     }
 
     /// Writes the list. The loader reads it at the next start.
@@ -192,12 +202,7 @@ impl Progress {
             return;
         }
         (self.unsaved, self.saved) = (false, now);
-        let mut raw = [0; MAX_BYTES];
-        let len = self.list.encode(&mut raw);
-        match fat32::save(&path(), &raw[..len]) {
-            Ok(()) => kprintln!("[memory] saves {} bad pages for the next start", self.list.pages()),
-            Err(error) => kprintln!("[memory] cannot save the bad pages: {}", error),
-        }
+        write_pages(bad_memory::FILE, &self.list);
     }
 
     fn collect(&mut self, state: u8) {
@@ -227,11 +232,9 @@ impl Progress {
             if !free {
                 self.in_use.push(page);
             }
-            if added != Added::Known && self.list.pages() == 1 {
-                self.notice = Some(if free { NOTICE } else { NOTICE_IN_USE });
-            }
             self.unsaved |= added == Added::New;
             self.changed = true;
+            self.tell(added != Added::Known);
         }
     }
 
@@ -290,8 +293,26 @@ impl Progress {
     }
 }
 
-fn path() -> String {
-    alloc::format!("/esp/{}", bad_memory::FILE)
+/// The pages that a notice named as in use. The file has the form of the list of the loader.
+const TOLD: &str = "CRANMEMU.DAT";
+
+/// Reads a list of pages. It gives no list when the file belongs to other memory modules.
+fn read_pages(file: &str, modules: u64) -> Option<BadPages> {
+    let raw = fat32::read_file(&alloc::format!("/esp/{file}"), MAX_BYTES + 1).ok().filter(|raw| !raw.is_empty())?;
+    let list = BadPages::decode(&raw).filter(|list| list.modules() == modules);
+    if list.is_none() {
+        kprintln!("[memory] the list of bad pages is damaged or belongs to other modules, so it starts again");
+    }
+    list
+}
+
+fn write_pages(file: &str, list: &BadPages) {
+    let mut raw = [0; MAX_BYTES];
+    let len = list.encode(&mut raw);
+    match fat32::save(&alloc::format!("/esp/{file}"), &raw[..len]) {
+        Ok(()) => kprintln!("[memory] saves {} pages in {} for the next start", list.pages(), file),
+        Err(error) => kprintln!("[memory] cannot save {}: {}", file, error),
+    }
 }
 
 fn pages(list: &BadPages) -> impl Iterator<Item = u64> {
@@ -320,6 +341,7 @@ pub fn again() {
     let round = Round::new(mem::check_areas());
     if let Some(progress) = PROGRESS.lock().as_mut().filter(|progress| !progress.runs) {
         (progress.round, progress.runs, progress.began, progress.changed) = (round, true, 0, true);
+        progress.notices.next_round();
     }
 }
 
@@ -327,15 +349,14 @@ pub fn report() -> Report {
     PROGRESS.lock().as_ref().map_or_else(|| Report { runs: true, ..Report::default() }, Progress::report)
 }
 
-/// Shows the notice at the first find and new numbers on an open Diagnostics page.
+/// Shows the notice and new numbers on an open Diagnostics page.
 pub fn tell(shared: &Shared) {
     let (notice, changed) = match PROGRESS.lock().as_mut() {
         Some(progress) => (progress.notice.take(), core::mem::take(&mut progress.changed)),
         None => return,
     };
     if let Some(notice) = notice {
-        // Three sentences need more time than a usual notice.
-        shared.borrow_mut().desktop.show_toast(notice.into(), cpu::now_nanos() + 12_000_000_000);
+        shared.borrow_mut().desktop.notices.list.ask(notice, crate::system_ui::DIAGNOSTICS, cpu::now_nanos());
     }
     if notice.is_some() || (changed && shared.borrow().desktop.is_visible(AppId::Triage)) {
         shared.borrow_mut().notify();

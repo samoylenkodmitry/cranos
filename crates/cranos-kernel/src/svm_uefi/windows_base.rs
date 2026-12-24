@@ -75,6 +75,8 @@ pub fn state() -> State {
 /// the queue.
 pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
     let mut base = BASE.lock();
+    // The answer of an earlier guest belongs to the programs that waited for it, not to this click.
+    base.take_end(cpu::now_nanos());
     let backing = |cfg: &UefiVmLaunchConfig| cfg.backing_override.clone();
     match (base.wanted.as_ref().and_then(backing), backing(&container)) {
         (Some(waiting), Some(new)) => {
@@ -117,9 +119,7 @@ pub fn poll() {
         }
         return;
     }
-    if let Some((role, result)) = base.ended.take() {
-        base.after(role, result, now);
-    }
+    base.take_end(now);
     if crate::session_end::may_start().is_err() {
         return;
     }
@@ -168,6 +168,12 @@ fn error_of_last_guest() -> Option<String> {
 }
 
 impl Base {
+    fn take_end(&mut self, now: u64) {
+        if let Some((role, result)) = self.ended.take() {
+            self.after(role, result, now);
+        }
+    }
+
     fn after(&mut self, role: Role, result: Result<(), String>, now: u64) {
         self.empty_since_ns = None;
         let why = match (role, result) {

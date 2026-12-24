@@ -1053,6 +1053,14 @@ impl NvmeBackend for UefiDiskSet {
             false
         }
     }
+
+    /// The guest dropped files. Their changed blocks go out of the memory of the computer.
+    fn deallocate_ns_sectors(&mut self, nsid: u32, lba: u64, sector_count: u32) -> bool {
+        let Some(disk) = (nsid as usize).checked_sub(1).and_then(|at| self.namespaces.get_mut(at)) else { return false };
+        let bytes = u64::from(sector_count) * NVME_SECTOR_BYTES;
+        disk.cow.drop_range(lba * NVME_SECTOR_BYTES, bytes, &mut self.budget);
+        true
+    }
 }
 
 impl GuestDisk {

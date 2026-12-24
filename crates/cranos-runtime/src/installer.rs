@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 /// Where the package builder image (`pkgbuilder.img`) was found on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuilderPresence {
+    /// The look at the disk did not end yet.
+    Unknown,
     /// Neither `LINUX.CFG` nor any mounted volume contains a readable `pkgbuilder.img`.
     Missing,
     /// `LINUX.CFG` lists a `pkgbuilder` container, but its disk image could not be opened.
@@ -75,6 +77,7 @@ impl BuilderCapabilities {
     /// Returns an upfront page-level readiness notice when the builder is missing or unreadable.
     pub fn readiness_notice(&self) -> Option<String> {
         match self.presence {
+            BuilderPresence::Unknown => Some(String::from("Looking for the package builder...")),
             BuilderPresence::Missing => Some(String::from(
                 "Package builder (pkgbuilder.img) is not installed on this device. Copy a matching pkgbuilder.img (built with scripts/linux_app/build_pkgbuilder.py) to /cranos/pkgbuilder.img and click Rescan.",
             )),
@@ -96,6 +99,7 @@ impl BuilderCapabilities {
         non_pkg_image_name: bool,
     ) -> Option<String> {
         match self.presence {
+            BuilderPresence::Unknown => return Some(String::from("CranOS looks for the package builder.")),
             BuilderPresence::Missing => {
                 return Some(String::from(
                     "Package builder (pkgbuilder.img) is not installed on this device.",

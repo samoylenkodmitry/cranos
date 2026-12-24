@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
 use cranos_runtime::storage_rpc::{
@@ -777,11 +778,20 @@ pub fn execute_vfs2_rpc(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<VfsMessage, i16> {
+    // A reader that runs beside the desktop only reads.
+    if !require_rw
+        && matches!(op, OP_READ | OP_READDIR | OP_STAT | OP_STATFS)
+        && let Some(reply) =
+            crate::read_later::ask(|| Question { vol: vol_name.into(), op, arg0, arg1, aux0, aux1, payload: payload.clone() })
+    {
+        return reply;
+    }
     wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
 }
 
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
+    let _wait = crate::pass_time::disk_wait();
     let mut guard = PendingRpcTicket { ticket, completed: false };
     let mut last_power_ns = crate::cpu::now_nanos();
     loop {

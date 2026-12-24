@@ -1,5 +1,5 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_open_status, gpu_busy_notice,
+    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
     network_refresh_failure, windows_vm_failure,
 };
 
@@ -313,6 +313,18 @@ fn file_open_status_hides_transport_and_distinguishes_live_file_from_copy() {
     assert_clean_toast(&copy_running);
     assert!(copy_running.contains("copy"));
     assert!(copy_running.contains("edits only change the copy"));
+}
+
+#[test]
+fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
+    let text = file_not_saved("/esp0/CRANCFG.DAT", "NVMe command timeout");
+    assert_eq!(text, "The settings will be lost at a restart. The boot disk does not work.");
+    let text = file_not_saved("/esp0/EFI/cranos/linux.cfg", "ESP FAT32 volume out of free clusters");
+    assert_eq!(text, "The list of programs will be lost at a restart. The boot partition is full.");
+    let long = format!("/data0/{}.txt", "a long name ".repeat(20));
+    for path in ["/esp0/NEW.CFG", "", &long] {
+        assert_clean_toast(&file_not_saved(path, "the NVMe disk is busy"));
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! recording, and non-ADB Quest capture receiver.
 //!
 //! - Host Ed25519 identity (`CRANVR.ID`) and paired headset keys (`CRANVR.KEY`) persist across
-//!   reboots on the EFI System Partition via `fat32::write_file_safe`.
+//!   reboots on the EFI System Partition via `fat32::save`.
 //! - Screenshots, polygon cutouts, MP4 recordings, and synced Quest captures stay in a bounded
 //!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>` without touching or
 //!   risking exhaustion of the boot ESP filesystem.
@@ -63,8 +63,8 @@ pub fn load_or_create_identity() -> Identity {
         }
         Identity::from_seed(seed)
     });
-    match fat32::write_file_safe(IDENTITY_ESP_PATH, &identity.seed()) {
-        Ok(msg) => kprintln!("[vr] persisted host identity: {msg}"),
+    match fat32::save(IDENTITY_ESP_PATH, &identity.seed()) {
+        Ok(()) => kprintln!("[vr] saves the new host identity"),
         Err(err) => kprintln!("[vr] host identity ephemeral (ESP write skipped: {err})"),
     }
     identity
@@ -100,8 +100,8 @@ pub fn save_paired_keys(keys: &[[u8; KEY_LEN]]) {
         text.push_str(&to_hex(key));
         text.push('\n');
     }
-    match fat32::write_file_safe(PAIRED_ESP_PATH, text.as_bytes()) {
-        Ok(msg) => kprintln!("[vr] saved {} paired key(s): {msg}", keys.len()),
+    match fat32::save(PAIRED_ESP_PATH, text.as_bytes()) {
+        Ok(()) => kprintln!("[vr] saves {} paired key(s)", keys.len()),
         Err(err) => kprintln!("[vr] paired key persistence skipped ({err})"),
     }
 }
@@ -180,9 +180,8 @@ fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
 }
 
 fn try_persist_bytes(kind: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
-    let data_vols = fat32::data_volume_infos();
-    let esp_free = fat32::esp_free_bytes();
-    let target = choose_capture_target(&data_vols, esp_free, kind, name, bytes.len() as u64)
+    let sizes = fat32::sizes();
+    let target = choose_capture_target(&sizes.data, sizes.esp_free, kind, name, bytes.len() as u64)
         .map_err(String::from)?;
     fat32::write_file_verified(
         &target.full_path,
@@ -203,10 +202,7 @@ pub fn ensure_hydrated() {
             return;
         }
     }
-    let mut roots = Vec::new();
-    for vol in fat32::data_volume_infos() {
-        roots.push(vol.mount);
-    }
+    let mut roots = fat32::data_mounts();
     roots.push(String::from("/esp/CRANOS"));
 
     let mut discovered = Vec::new();
@@ -251,9 +247,12 @@ pub fn ensure_hydrated() {
 
 /// Returns the active CranOS storage root description (or `None` when RAM-only).
 pub fn active_storage_root() -> Option<String> {
-    let data_vols = fat32::data_volume_infos();
-    let esp_free = fat32::esp_free_bytes();
-    choose_capture_target(&data_vols, esp_free, "screenshot", "probe.png", 1024)
+    storage_root(&fat32::sizes())
+}
+
+/// See [`active_storage_root`].
+pub fn storage_root(sizes: &fat32::Sizes) -> Option<String> {
+    choose_capture_target(&sizes.data, sizes.esp_free, "screenshot", "probe.png", 1024)
         .ok()
         .map(|t| t.root_dir)
 }

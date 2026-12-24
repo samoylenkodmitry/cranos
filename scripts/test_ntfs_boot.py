@@ -290,8 +290,8 @@ def program(pc):
 
     def closed(w):
         w.start()
-        start_entry(w.d, 0, saved=True)
-        button = w.wait(lambda: [c for c in w.d.controls() if c["tag"].startswith("ended:open:")], "no panel", 30)[0]
+        panel = lambda: [c for c in w.d.controls() if c["tag"].startswith("ended:open:")]
+        button = start_entry(w.d, 0, saved=True, wait=lambda: w.wait(panel, "no panel", 30))[0]
         assert button["label"] == "Open Temporary", button
         for text in ("Notes cannot open its saved files", "Windows did not close this disk."):
             assert w.says(text), (text, [c["label"] for c in w.d.controls()])

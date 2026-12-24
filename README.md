@@ -1,6 +1,18 @@
 # CranOS
 
-Bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`). Boots directly from UEFI into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop with local GPU LLM inference, hardware-accelerated Linux/Wine/SteamVR containers with `<80 ms` persistent snapshots, bare-metal [CranVR](https://github.com/samoylenkodmitry/cranvr) Quest streaming, and offline knowledge/self-hosting infrastructure.
+CranOS is a personal operating system for the post-ASI era. The goal is to let you write your own apps and run them on bare metal with full hardware acceleration. Native CranOS apps come first. Legacy Linux and Windows apps fill gaps until a native app exists.
+
+CranOS boots from UEFI on x86_64 hardware into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop. The loader and kernel in `dist/cranos.efi` use Rust and assembly. CranOS runs local models and [CranVR](https://github.com/samoylenkodmitry/cranvr) directly on the hardware.
+
+## How legacy apps start
+
+**Each legacy app has a dedicated container or shares one with other apps.** CranOS gives each app its own windows. The same desktop controls apply to native and legacy apps. The design forbids special cases based on app names or window titles. Closing an editor leaves a viewer in the same container running.
+
+The design borrows the idea of Android's Zygote. CranOS should keep prewarmed Linux and Windows containers on disk. An empty container is ready for its first app. A launch reuses a compatible running container or creates an instance from stored state. The app then starts or resumes its saved session. The goal is an instant first launch even after a complete power-off.
+
+The design allows an installed Windows system to supply storage and serve as a prewarmed Windows container. CranOS must never mount the user's installed Arch Linux system as the runtime or enter it with `chroot`. The partition can still store CranOS files in its `cranos` folder. A disk supplies files. A container runs the app.
+
+The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). Windows 11 still boots cold today.
 
 ```mermaid
 flowchart TB
@@ -15,9 +27,11 @@ flowchart TB
         VR["Bare-Metal CranVR Host<br/>UDP/Wi-Fi/USB · Virtual Desktop · Stereo Stream"]
     end
 
-    subgraph COMPAT["Isolated Compatibility & GPU Virtualization (AMD SVM)"]
+    subgraph COMPAT["Legacy app model under CranOS"]
         GSVC["GPU-Service Micro-VM (AMD-Vi)<br/>RTX Passthrough · Mesa Venus · NVENC · KMS"]
-        APPS["Linux / Wine / SteamVR Containers<br/>Dynamic vCPUs & Sparse RAM · Live CoW Snapshots · Host VFS Grants"]
+        BASE["Stored prewarmed container<br/>Linux or Windows"]
+        READY["Ready container<br/>Dedicated or shared"]
+        APPS["Start or resume an app"]
     end
 
     HW --> BOOT --> KERN
@@ -26,14 +40,13 @@ flowchart TB
     KERN --> LLM
     KERN --> VR
     KERN --> GSVC
-    GSVC <-->|"Venus / NVENC / VR-Bus"| APPS
+    KERN --> BASE
+    BASE --> READY
+    UI -->|"Reuse a running group"| READY
+    READY --> APPS
+    APPS -->|"App windows"| UI
+    GSVC <-->|"Venus for supported guests"| READY
 ```
-
-## Foreign programs live in containers
-
-CranOS is its own system, from the boot loader to the desktop. Its own programs run on bare metal with full acceleration. A program for Linux or Windows is legacy software. It is there only until CranOS has its own program for this work.
-
-Each foreign program runs in its own container or in a shared one. CranOS keeps prewarmed containers for Linux and Windows on the disk, like the zygote of Android. A click forks a stored container. The program starts in it or continues where it was. This must also hold for the first click after a cold power on. An installed Windows can serve as a container and as storage. An installed Linux system is no part of CranOS: no `chroot` into it and no mount of it as a system. The [container model](docs/architecture.md#the-container-model) has the rules and the parts that are not there yet.
 
 ## Desktop
 
@@ -42,7 +55,7 @@ Each foreign program runs in its own container or in a shared one. CranOS keeps 
 
 ## Screenshots (Bare Metal, Native `1920x1080`)
 
-### 60 ms Instant Hardware-Accelerated Chrome (AMD SVM CoW + RTX 2070 Venus)
+### Chrome session restore on AMD SVM with RTX 2070 Venus
 ![Google Chrome restored in 60.8 ms with RTX 2070 Venus GPU and live TLS networking](docs/screenshots/chrome_instant_60ms.png)
 *Live `Google Chrome (Web)` restored in `60.8 ms` (`64.7 ms` first click after cold reboot) from a persistent `CRANDSK2` snapshot via `27–28 us` AMD SVM NPT CoW fork, running on RTX 2070 Venus Vulkan with saved ext4 home and live TLS networking.*
 
@@ -59,20 +72,22 @@ Each foreign program runs in its own container or in a shared one. CranOS keeps 
 ![Rich Markdown split with AI Chat and 102 GB offline Wikipedia](docs/screenshots/desktop_v018_markdown_tiled.png)
 *Left: `2,176 B` `sm_75` SASS compute shader rendering `1920x1080` directly into GOP VRAM in `76 us` (`108.8 GB/s`). Right: AI Chat beside offline `102 GB` Wikipedia (`14.0 ms` Zstd article load).*
 
-## SOTA Numbers
+## Hardware measurements
 
 Measured on bare-metal reference hardware: AMD Ryzen 9 3950X (`16c`, `64 GiB` DDR4), NVIDIA RTX 2070 Mobile (`TU106M`, `8 GiB` GDDR6, `352 GB/s`), Gen4 `4 TB` NVMe + `4 TB` SATA SSD, Intel AX200 Wi-Fi + RTL8168 GbE.
 
 ### System, Boot, Containers & Snapshots
 
-| Metric | Measured SOTA | Mechanism |
+| Metric | Measured value | Mechanism |
 | :--- | ---: | :--- |
 | UEFI → interactive desktop frame | **`74–99 ms`** | Deferred USB/Wi-Fi/storage discovery (`1,115–1,229 ms` full `CRANOS_READY`) |
 | 16-core physical SMP spin barrier | **`1.42 us`** | Dual-CCD cache-line spin barrier (`MONITOR`/`MWAIT` C1 idle) |
 | Chrome warm restore → first frame | **`60.8 ms`** | AMD SVM NPT CoW fork (**`28 us`**) + `SIGHUP` cached canvas + Venus rebind |
 | Chrome cold-reboot first click → frame | **`64.7 ms`** | Post-boot background `vol0:/cranos/snapshots.img` prefetch (`589 ms`, 16c SHA-256 `63.8 ms`) |
 | Chrome cold launch (warm Venus) | **`1,677 ms`** | NVMe writeback + `VIRTIO_BLK_T_FLUSH` + trimmed guest kernel |
-| Hibernate-on-close (`×`) UX latency | **`14–23 ms`** | Instant window close; async `CRANDSK2` NVMe persist (`~2.5 GiB/s`) |
+| Close a window and keep its session | **`14–23 ms`** | The window closes before the background save finishes. |
+| Read a stored container | **`1,615 ms`** | 808 MiB at about 500 MiB/s in the [storage measurements](https://github.com/samoylenkodmitry/cranos/issues/415) for point 106 |
+| Save a container | **`1,379 ms`** | 816 MiB at about 590 MiB/s in the same test |
 | 1-vCPU app restore (`Calculator`) | **`96.7 ms`** | **`8 us`** CoW fork + `x11` `SIGHUP` repaint (`19.6 ms` capture) |
 | Direct `1920x1080` `sm_75` shader | **`76 us`** (`13,128 FPS`) | `TURING_COMPUTE_A` into GOP VRAM (`0 MiB` model VRAM) |
 | Desktop dirty-rect present | **`58–64 us`** (DMA) / **`449 us`** (AVX2) | `TURING_DMA_COPY_A` (`12.88 GB/s`) / AVX2 WC fallback |
@@ -89,7 +104,7 @@ Measured on bare-metal reference hardware: AMD Ryzen 9 3950X (`16c`, `64 GiB` DD
 
 ### Storage, Offline Knowledge & Networking
 
-| Metric | Measured SOTA | Notes |
+| Metric | Measured value | Notes |
 | :--- | ---: | :--- |
 | Pure-Rust `ext4` NVMe sequential read | **`2.9–3.1 GiB/s`** | `35.6 GiB` GGUF read in `11.5–12.0 s` |
 | Offline `102 GB` Wikipedia search / read | **`66.4 ms`** / **`14.0 ms`** | `24.5M` entries, Xapian Glass + `ruzstd` |
@@ -132,3 +147,9 @@ python3 scripts/audit_sass.py
 - **Remote Control**: HTTP API & browser KVM (`:8080/kvm`), OpenAI-compatible SSE (`POST /v1/chat/completions`), VNC (`:5900`, optional `/EFI/cranos/no_vnc`), optional Bearer auth (`/EFI/cranos/token`), CLI (`scripts/cranos_ctl.py`), and MCP server (`scripts/cranos_mcp.py`).
   CranOS handles F10 and Shift+F10 as ordinary keys. The fullscreen desktop demo uses Shift+F10 to return to the shell. The browser KVM asks for confirmation when you click Reboot.
 - **Key Endpoints**: `GET /health`, `GET/POST /desktop`, `GET /desktop/controls`, `GET /screen.bmp`, `GET /triage`, `GET /models`, `POST /models/{load,unload}`, `GET /vm/{status,window,snapshots}`, `POST /vm/snapshot/app`, `DELETE /vm/snapshots`, `GET/POST /config/{system,containers}`, `GET/POST /wifi/{status,scan,connect}`, `GET /zim/{list,search,read}`, `POST /v1/chat/completions`, `GET/POST /reboot`, `POST /poweroff`.
+
+## License
+
+CranOS is available under the [Apache License 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT). You choose one of them.
+
+Some files come from other projects or belong to the Linux kernel. They keep the license that stands in the file or beside it, for example the kernel modules in `scripts/gpu_service`, the fonts in `crates/cranos-shell/fonts` and the Venus driver in `scripts/linux_app`.

@@ -28,6 +28,115 @@ static void encode_dtd(uint8_t *dst, uint32_t pclk_10khz, uint32_t ha, uint32_t 
     dst[7] = (uint8_t)(((va >> 8) << 4) | ((vb >> 8) & 0x0fu));
 }
 
+struct mock_probe_state {
+    const uint8_t *edp_edid;
+    size_t edp_len;
+    const uint8_t *hdmi_edid;
+    size_t hdmi_len;
+    int hotplug_dp;
+    unsigned probed_edp;
+    unsigned probed_hdmi;
+    unsigned probed_dp;
+};
+
+static void mock_nvidia_detect_probe(const char *status_path, void *ctx) {
+    struct mock_probe_state *st = (struct mock_probe_state *)ctx;
+    char dir[512];
+    const char *slash = strrchr(status_path, '/');
+    assert(slash != NULL);
+    size_t dlen = (size_t)(slash - status_path);
+    assert(dlen < sizeof(dir));
+    memcpy(dir, status_path, dlen);
+    dir[dlen] = '\0';
+
+    char path[640];
+    if (strstr(dir, "-eDP-1")) {
+        st->probed_edp++;
+        snprintf(path, sizeof(path), "%s/edid", dir);
+        write_file(path, st->edp_edid, st->edp_len);
+        snprintf(path, sizeof(path), "%s/modes", dir);
+        write_file(path, "1920x1080\n", 10);
+    } else if (strstr(dir, "-HDMI-A-1")) {
+        st->probed_hdmi++;
+        snprintf(path, sizeof(path), "%s/edid", dir);
+        write_file(path, st->hdmi_edid, st->hdmi_len);
+        snprintf(path, sizeof(path), "%s/modes", dir);
+        write_file(path, "3840x2160\n1920x1080\n", 20);
+    } else if (strstr(dir, "-DP-1")) {
+        st->probed_dp++;
+        if (st->hotplug_dp) {
+            write_file(status_path, "connected\n", 10);
+            snprintf(path, sizeof(path), "%s/modes", dir);
+            write_file(path, "2560x1440\n", 10);
+        }
+    }
+}
+
+static void test_unprobed_nvidia_fbdev0_and_hotplug_refresh(const uint8_t *edp_edid, size_t edp_len,
+                                                            const uint8_t *hdmi_edid,
+                                                            size_t hdmi_len) {
+    char tmp[] = "/tmp/cranos_sysfs_probe_XXXXXX";
+    assert(mkdtemp(tmp) != NULL);
+
+    char dir[512], path[640];
+    // Simulate nvidia-drm (fbdev=0) right after insmod: connected connectors report "connected"
+    // from status_show(), while edid and modes stay 0 bytes until fill_modes() runs via "detect".
+    snprintf(dir, sizeof(dir), "%s/card0-eDP-1", tmp);
+    assert(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/status", dir);
+    write_file(path, "connected\n", 10);
+    snprintf(path, sizeof(path), "%s/edid", dir);
+    write_file(path, "", 0);
+    snprintf(path, sizeof(path), "%s/modes", dir);
+    write_file(path, "", 0);
+
+    snprintf(dir, sizeof(dir), "%s/card0-HDMI-A-1", tmp);
+    assert(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/status", dir);
+    write_file(path, "connected\n", 10);
+    snprintf(path, sizeof(path), "%s/edid", dir);
+    write_file(path, "", 0);
+    snprintf(path, sizeof(path), "%s/modes", dir);
+    write_file(path, "", 0);
+
+    snprintf(dir, sizeof(dir), "%s/card0-DP-1", tmp);
+    assert(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/status", dir);
+    write_file(path, "disconnected\n", 13);
+
+    // Control without detect probe: reproduces 0 modes on both connected displays.
+    struct display_inventory before;
+    assert(inventory_sysfs_at(tmp, "card0", &before) == 0);
+    assert(before.outputs == 3);
+    assert(before.items[1].connection == 1 && before.items[1].modes == 0);
+    assert(before.items[2].connection == 1 && before.items[2].modes == 0);
+
+    // Boot-time probe (force_detect=0): triggers detect on connected-with-0-modes connectors only.
+    struct mock_probe_state st = {
+        .edp_edid = edp_edid,
+        .edp_len = edp_len,
+        .hdmi_edid = hdmi_edid,
+        .hdmi_len = hdmi_len,
+        .hotplug_dp = 0,
+    };
+    struct display_inventory after;
+    assert(inventory_sysfs_at_with_probe(tmp, "card0", &after, 0, mock_nvidia_detect_probe, &st) == 0);
+    assert(st.probed_edp == 1 && st.probed_hdmi == 1 && st.probed_dp == 0);
+    assert(after.items[1].type == 11 && after.items[1].modes >= 4);
+    assert(after.items[1].advertised[0].width == 3840 && after.items[1].advertised[0].height == 2160);
+    assert(after.items[2].type == 14 && after.items[2].modes >= 2);
+    assert((after.items[2].advertised[0].millihz + 500) / 1000 == 144);
+
+    // Explicit refresh (force_detect=1): also re-probes disconnected DP-1 for hotplug.
+    st.hotplug_dp = 1;
+    struct display_inventory refreshed;
+    assert(inventory_sysfs_at_with_probe(tmp, "card0", &refreshed, 1, mock_nvidia_detect_probe, &st) == 0);
+    assert(st.probed_dp == 1);
+    assert(refreshed.items[0].type == 10 && refreshed.items[0].connection == 1);
+    assert(refreshed.items[0].modes == 1);
+    assert(refreshed.items[0].advertised[0].width == 2560 && refreshed.items[0].advertised[0].height == 1440);
+}
+
 int main(void) {
     char tmp[] = "/tmp/cranos_sysfs_test_XXXXXX";
     assert(mkdtemp(tmp) != NULL);
@@ -113,6 +222,9 @@ int main(void) {
     assert((edp->advertised[0].flags & 1u) == 1u);
     assert(edp->advertised[1].width == 1920 && edp->advertised[1].height == 1080);
     assert((edp->advertised[1].millihz + 500) / 1000 == 72);
+
+    test_unprobed_nvidia_fbdev0_and_hotplug_refresh(edp_edid, sizeof(edp_edid), hdmi_edid,
+                                                    sizeof(hdmi_edid));
 
     printf("PASS test_display_sysfs (%u outputs, HDMI preferred %ux%u@%uHz, eDP preferred %ux%u@%uHz)\n",
            inv.outputs,

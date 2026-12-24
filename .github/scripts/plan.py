@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/", "scripts/guest_windows/",
          "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/", "tools/cranos-win-agent/")
 GPU = ("scripts/gpu_service/", "scripts/venus_test/", ".github/")
+BUILDER = ("scripts/linux_app/", ".github/")
 
 
 @cache
@@ -76,27 +77,43 @@ def plan(files, draft=False):
         unused = test and test[1] not in used and (ROOT / name).is_file()
         return name not in tools and (name.startswith(GUEST) or name.endswith(".md") or bool(unused))
 
+    def needs_builder(name):
+        # A removed header under gpu_service may have been included by the guest tools.
+        if name.startswith("scripts/gpu_service/") and not (ROOT / name).is_file():
+            return True
+        return name.startswith(BUILDER) or name in tools
+
     efi = not files or not all(map(guest_only, files))
-    return {"efi": efi, "boot": efi and not draft, "gpu": not files or any(f.startswith(GPU) for f in files)}
+    return {
+        "efi": efi,
+        "boot": efi and not draft,
+        "gpu": not files or any(f.startswith(GPU) for f in files),
+        "builder": not files or any(map(needs_builder, files)),
+    }
 
 
 def self_test():
-    every = {"efi": True, "boot": True, "gpu": True}
-    kernel = {"efi": True, "boot": True, "gpu": False}
-    host = {"efi": False, "boot": False, "gpu": False}
+    every = {"efi": True, "boot": True, "gpu": True, "builder": True}
+    kernel = {"efi": True, "boot": True, "gpu": False, "builder": False}
+    host = {"efi": False, "boot": False, "gpu": False, "builder": False}
     cases = [
         ([], every), (["crates/cranos-kernel/src/ui.rs"], kernel), (["scripts/new_folder/x.c"], kernel),
         (["scripts/test_network_boot.py"], kernel), (["scripts/test_task_boot.py"], kernel),
         (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
         (["scripts/test_removed_boot.py"], kernel), (["scripts/test_base_template_boot.py", "scripts/test_old_name.py"], kernel),
-        (["scripts/linux_app/arch_pkg.py", "scripts/test_base_template_boot.py"], host),
-        (["scripts/linux_app/launch.sh"], kernel), (["scripts/linux_app/wl_headless.c"], kernel),
-        (["scripts/linux_app/open_file_stage.h"], kernel), (["scripts/linux_app/guest_tools.py"], kernel),
-        (["scripts/linux_app/program_icon.py"], kernel), (["scripts/linux_app/removed.h"], kernel),
-        (["scripts/linux_app/old.c", "scripts/linux_app/arch_pkg.py"], kernel),
+        (["scripts/linux_app/arch_pkg.py", "scripts/test_base_template_boot.py"], {**host, "builder": True}),
+        (["scripts/linux_app/build_pkgbuilder.py"], {**host, "builder": True}),
+        (["scripts/linux_app/pkgbuilder.sh"], {**host, "builder": True}),
+        (["scripts/linux_app/launch.sh"], {**kernel, "builder": True}),
+        (["scripts/linux_app/wl_headless.c"], {**kernel, "builder": True}),
+        (["scripts/linux_app/open_file_stage.h"], {**kernel, "builder": True}),
+        (["scripts/linux_app/guest_tools.py"], {**kernel, "builder": True}),
+        (["scripts/linux_app/program_icon.py"], {**kernel, "builder": True}),
+        (["scripts/linux_app/removed.h"], {**kernel, "builder": True}),
+        (["scripts/linux_app/old.c", "scripts/linux_app/arch_pkg.py"], {**kernel, "builder": True}),
         (["scripts/gpu_service/removed.h"], every),
         (["scripts/gpu_service/display_frame.h"], every),
-        (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], kernel),
+        (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], {**kernel, "builder": True}),
         (["docs/audio.md", "README.md"], host), ([".github/workflows/cranos.yml"], every),
         (["scripts/gpu_service/build.py"], {**host, "gpu": True}),
     ]

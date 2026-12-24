@@ -16,14 +16,23 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NEW_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FAILURES: usize = 16;
 
+/// How a queued FAT32 file change is written and tracked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// Small file replacement (settings/configs, `.BAK` backup, retried once, desktop failure toast).
+    SmallReplace,
+    /// Large new file (captures/recordings); fails if target exists and keeps `free` bytes free.
+    New { free: u64 },
+    /// Verified copy-on-write replacement (system updates, up to 128 MiB); no blind retry, caller tracks result.
+    VerifiedReplace,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The whole path. Upper and lower case are the same.
     pub path: String,
     pub data: Arc<Vec<u8>>,
-    /// `None`: a small file that replaces an older one. Otherwise a new file, for example a picture. The
-    /// volume keeps this many bytes free after it.
-    pub new_with_free: Option<u64>,
+    pub kind: ChangeKind,
 }
 
 impl Change {
@@ -61,19 +70,32 @@ impl WriteQueue {
     /// Takes a change. A full queue refuses it and keeps the others.
     pub fn push(&mut self, change: Change) -> Result<(), Error> {
         let first = usize::from(self.writes);
-        let same = self.changes.len() > first && self.changes.back().is_some_and(|(_, last)| last.is_for(&change.path));
+        let is_small = change.kind == ChangeKind::SmallReplace;
+        let same = is_small
+            && self.changes.len() > first
+            && self.changes.back().is_some_and(|(_, last)| {
+                last.kind == ChangeKind::SmallReplace && last.is_for(&change.path)
+            });
         let others = self.changes.len() - usize::from(same);
-        // A large picture leaves the settings their place, and the other way round.
-        let is_new = change.new_with_free.is_some();
-        let kind = self.changes.iter().take(others).filter(|(_, other)| other.new_with_free.is_some() == is_new);
-        let bytes: usize = kind.map(|(_, other)| other.data.len()).sum();
-        let limit = if is_new { MAX_NEW_BYTES } else { MAX_BYTES };
-        if others == MAX_CHANGES || bytes + change.data.len() > limit {
+        // Each write class keeps its own byte budget so captures and kernel updates leave settings their place.
+        let bucket = core::mem::discriminant(&change.kind);
+        let bytes: usize = self
+            .changes
+            .iter()
+            .take(others)
+            .filter(|(_, other)| core::mem::discriminant(&other.kind) == bucket)
+            .map(|(_, other)| other.data.len())
+            .sum();
+        let limit = match change.kind {
+            ChangeKind::SmallReplace => MAX_BYTES,
+            ChangeKind::New { .. } | ChangeKind::VerifiedReplace => MAX_NEW_BYTES,
+        };
+        if others == MAX_CHANGES || bytes.saturating_add(change.data.len()) > limit {
             return Err(FULL);
         }
         self.changes.truncate(others);
         self.pushed += 1;
-        if !is_new {
+        if is_small {
             self.small = self.pushed;
         }
         self.changes.push_back((self.pushed, change));

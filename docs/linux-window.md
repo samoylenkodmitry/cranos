@@ -335,6 +335,18 @@ The first picture of a program gives its window the size. Some programs show a p
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 
+### Scale of the screen
+
+The desktop counts in points. A screen with at least 3000 pixels in a row has 1.75 pixels for one point. Every other screen has one. The loader takes the mode 1920 by 1080 when the firmware offers it, so most screens have one pixel for one point.
+
+A Wayland program learns this scale and draws its text with the pixels of the screen. The display server asks CranOS with the operation `0xc4a00005` and 3 in RCX. The answer counts in parts of 120, so 210 stands for 1.75. The server asks at its start, when a program looks for the screen and when a window gets a new place. A program from saved memory therefore learns the scale of another screen.
+
+- A program with the protocol `fractional-scale-v1` draws with 1.75. The desktop copies its picture to the screen without a change.
+- A program that knows whole numbers only, for example one with GTK 3, draws with 2. The display server makes this picture smaller. The text gets a little softer.
+- A program that knows no scale keeps one pixel for one point. This is also true for X11 programs and Windows programs. The desktop makes their picture larger and mixes the pixels next to each other.
+
+A picture names its size in pixels and in points. The places of windows, menus and the mouse always count in points. With 1.75 a picture needs three times the memory. The limit for the pictures of one guest grows by the same factor, from 128 to 392 MiB.
+
 ## Verification
 
 The [live test](../scripts/test_live_guest.py) requires an idle test machine with a floating desktop. The optional `--chat` flag sends one prompt to a loaded model. The optional `--remote-ip` flag serves synthetic frames on the specified local IPv4 address and cuts the connection during the second frame. The test reads `CRANOS_TOKEN` from the environment.

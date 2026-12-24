@@ -9,8 +9,8 @@ use cranos_runtime::file_ops::select::Pick;
 use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
-    SidebarRow, TextField, Toolbar};
+use crate::controls::{Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton, ResultRow, RowButton, Separator, Sidebar, SidebarHeader,
+    SidebarRow, SidebarRowWithButton, TextField, Toolbar};
 use crate::icons::{FileKind, FileIconView, Symbol, SymbolView};
 use crate::text_mouse::OnEdit;
 use crate::theme::{metric, palette, radius, size, space, strong, text};
@@ -36,6 +36,8 @@ pub struct Place {
     pub symbol: Symbol,
     pub selected: bool,
     pub open: Action,
+    /// Closes a disk that a person can take away.
+    pub eject: Option<Action>,
 }
 
 /// Selected file at the right of the list.
@@ -211,8 +213,7 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
                 }
                 SidebarHeader((*header).into());
                 for place in places {
-                    let open = place.open.clone();
-                    SidebarRow(place.tag.clone(), place.symbol, None, place.name.clone(), place.selected, move || open.run());
+                    PlaceRow(place.clone());
                 }
             }
         });
@@ -255,6 +256,18 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
             PathBar(state.path.clone(), state.status.clone());
         });
     });
+}
+
+#[composable]
+fn PlaceRow(place: Place) {
+    let open = place.open;
+    match place.eject {
+        Some(run) => {
+            let button = RowButton { tag: format!("{}:eject", place.tag), name: format!("Eject {}", place.name), symbol: Symbol::Eject, run };
+            SidebarRowWithButton(place.tag, place.symbol, place.name, place.selected, open, button);
+        }
+        None => SidebarRow(place.tag, place.symbol, None, place.name, place.selected, move || open.run()),
+    }
 }
 
 #[composable]

@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::read_later::read_later;
 use crate::ring0;
-use crate::storage_bridge::Service;
+use crate::storage_bridge::{Service, main_service, stick_service};
 pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::guest::{Budget, Exhausted};
@@ -7873,18 +7873,29 @@ pub fn run_venus_probe() -> Result<String, String> {
 
 const STORAGE_GUEST_INITRD_PATH: &str = "vol0:/cranos/initrd-storage.cpio";
 const STORAGE_GUEST_INITRD_ESP_PATH: &str = "/EFI/cranos/STORAGE.CPO";
+/// Memory of the storage guest for one USB stick.
+const STICK_GUEST_MIB: usize = 256;
 
-struct StorageSessionGuard(u64);
+struct StorageSessionGuard(&'static Service, u64);
 
 impl Drop for StorageSessionGuard {
     fn drop(&mut self) {
-        crate::storage_bridge::main_service().end(self.0);
+        self.0.end(self.1);
     }
+}
+
+/// The disks that a storage guest gets.
+#[derive(Clone, Copy)]
+pub enum StorageGuest {
+    /// All disks inside the computer.
+    Computer,
+    /// The USB disk with this number and nothing else. See [`crate::sticks`].
+    Stick { place: usize, number: usize },
 }
 
 /// Cooperatively boots the isolated single-owner multi-FS `storage-service` micro-VM on the
 /// shared AP vCPU pool, leasing physical partitions exclusively and serving POSIX `VFS2` RPCs.
-pub async fn run_storage_service_vm() -> Result<(), String> {
+pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err(String::from("storage-service requires host LAPIC preemption timer"));
     }
@@ -7907,10 +7918,20 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
 
-    let (generation, slots) = crate::storage_bridge::begin_service_session();
-    let _session_guard = StorageSessionGuard(generation);
+    // Demand paging backs only the used part of the memory. The guest of a stick gets a smaller cache,
+    // because it holds the files of one slow disk.
+    let (service, (generation, slots), mem_mib) = match guest {
+        StorageGuest::Computer => (main_service(), crate::storage_bridge::begin_service_session(), 1024usize),
+        StorageGuest::Stick { place, number } => {
+            (stick_service(place), crate::storage_bridge::begin_stick_session(place, number), STICK_GUEST_MIB)
+        }
+    };
+    let _session_guard = StorageSessionGuard(service, generation);
     if slots.is_empty() {
-        return Err(String::from("no eligible physical partitions for storage-service"));
+        return Err(match guest {
+            StorageGuest::Computer => String::from("no eligible physical partitions for storage-service"),
+            StorageGuest::Stick { .. } => String::from("The USB stick is not there any more."),
+        });
     }
     let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot() else {
         return Err(String::from("all SMP pool slots are busy"));
@@ -7940,7 +7961,6 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
-    let mem_mib = 1024usize;
     let ram_bytes = (mem_mib << 20) as u64;
     let initrd_cap = ram_bytes.min(if initrd_addr_max != 0 {
         initrd_addr_max + 1
@@ -8003,7 +8023,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
             None,
             RunGuestExtras {
                 demand_premap: initrd_premap,
-                storage_service: Some((crate::storage_bridge::main_service(), slots)),
+                storage_service: Some((service, slots)),
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: None,

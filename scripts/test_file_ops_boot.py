@@ -927,8 +927,10 @@ def main():
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
             disk = FaultDisk(tmp / "data.img", tmp / "disk") if faults else None
             try:
+                # A fast copy can end before the test looks at its progress.
                 probe(tmp, tmp / "esp.img", model_disk=disk.uri if faults else tmp / "data.img", cpus=4,
-                      console_token=token, exercise=lambda port: exercise(Files(Desktop(CranosClient("127.0.0.1", port, token=token), capture)), disk))
+                      disk_bps=64 * MIB if case == "copy" else None, console_token=token,
+                      exercise=lambda port: exercise(Files(Desktop(CranosClient("127.0.0.1", port, token=token), capture)), disk))
             finally:
                 shutil.copyfile(tmp / "serial.log", log)
             check = after_power if case == "power" else TWO_VOLUMES.get(case)

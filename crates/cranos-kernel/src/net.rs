@@ -3819,6 +3819,7 @@ impl NetStack {
             let content = crate::tools::extract_json_str(trimmed, "content").unwrap_or_default();
             match crate::cranscript::ram_hot_reload(&file_path, &content) {
                 Ok(bytes) => {
+                    crate::work_state::mark_volatile_ram();
                     let body = format!(
                         "{{\"ok\":true,\"path\":\"{}\",\"bytes\":{}}}\n",
                         json_escape(&file_path),

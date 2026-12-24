@@ -24,9 +24,23 @@ pub fn editor_open_clean() {
     *EDITOR_WORK.lock() = DocumentWork::new_clean(alloc_instance_id());
 }
 
-/// Resets active Code Studio buffer tracking for a new or RAM-only buffer (`Unsaved`).
+/// Resets active Code Studio buffer tracking for a new or unsaved buffer (`Unsaved`, non-sticky
+/// until saved to `/ram`).
 pub fn editor_open_unsaved() {
     *EDITOR_WORK.lock() = DocumentWork::new_unsaved(alloc_instance_id());
+}
+
+/// Resets active Code Studio buffer tracking for an opened volatile `/ram` file (`Unsaved` and
+/// records that a volatile `/ram` file exists in this session even if a clean template is opened
+/// later).
+pub fn editor_open_ram() {
+    *EDITOR_WORK.lock() = DocumentWork::new_unsaved(alloc_instance_id());
+    VOLATILE_RAM_SAVED.store(true, Ordering::Release);
+}
+
+/// Marks that a volatile `/ram` file was written during this session (e.g. via `POST /ram/reload`).
+pub fn mark_volatile_ram() {
+    VOLATILE_RAM_SAVED.store(true, Ordering::Release);
 }
 
 /// Records an edit in Code Studio, bumping its revision and marking it `Unsaved`.

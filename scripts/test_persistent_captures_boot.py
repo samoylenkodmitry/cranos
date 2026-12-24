@@ -248,8 +248,32 @@ def main() -> None:
             ws1 = req_json("/desktop/work_state")
             assert ws1["captures"] == "saved" and ws1["native"] == "saved", ws1
 
-            # Code Studio: opening a custom snippet + saving to volatile /ram must remain Unsaved,
-            # and opening a clean bundled template afterward must not erase that /ram-only document.
+            # Code Studio: a transient unsaved snippet cleared by a bundled template returns Saved,
+            # whereas saving to volatile /ram remains Unsaved even after opening a clean template.
+            fib_template = (
+                "// CranScript bare-metal Fibonacci demo\n"
+                "let a = 0;\nlet b = 1;\nfor i in 0..12 {\n  let next = a + b;\n  a = b;\n  b = next;\n}\n"
+                "print(\"fib(12) =\", a);\nreturn a;"
+            )
+            req_json("/desktop", {"action": "editor_open", "name": "unsaved_note.cs", "code": "return 7;"})
+            deadline = time.monotonic() + 5
+            while True:
+                ws_tmp = req_json("/desktop/work_state")
+                if ws_tmp["editor"]["state"] == "unsaved":
+                    break
+                assert time.monotonic() < deadline, ws_tmp
+                time.sleep(0.05)
+            assert ws_tmp["editor"]["volatile_ram"] is False and ws_tmp["native"] == "unsaved", ws_tmp
+            req_json("/desktop", {"action": "editor_open", "name": "fibonacci.cs", "code": fib_template})
+            deadline = time.monotonic() + 5
+            while True:
+                ws_clean = req_json("/desktop/work_state")
+                if ws_clean["editor"]["state"] == "saved":
+                    break
+                assert time.monotonic() < deadline, ws_clean
+                time.sleep(0.05)
+            assert ws_clean["editor"]["volatile_ram"] is False and ws_clean["native"] == "saved", ws_clean
+
             req_json("/desktop", {"action": "editor_open", "name": "unsaved_note.cs", "code": "return 7;"})
             req_json("/desktop", {"action": "editor_save"})
             deadline = time.monotonic() + 5
@@ -260,11 +284,7 @@ def main() -> None:
                 assert time.monotonic() < deadline, ws_ed
                 time.sleep(0.05)
             assert ws_ed["editor"]["state"] == "unsaved" and ws_ed["native"] == "unsaved", ws_ed
-            req_json("/desktop", {
-                "action": "editor_open",
-                "name": "fibonacci.cs",
-                "code": "// CranScript bare-metal Fibonacci demo\nlet a = 0;\nlet b = 1;\nfor i in 0..12 {\n  let next = a + b;\n  a = b;\n  b = next;\n}\nprint(\"fib(12) =\", a);\nreturn a;",
-            })
+            req_json("/desktop", {"action": "editor_open", "name": "fibonacci.cs", "code": fib_template})
             time.sleep(0.1)
             ws_ed2 = req_json("/desktop/work_state")
             assert ws_ed2["editor"]["volatile_ram"] is True and ws_ed2["editor"]["state"] == "unsaved", ws_ed2
@@ -285,6 +305,21 @@ def main() -> None:
                 assert meta["path"].startswith("/data0/Pictures/Screenshots/"), meta
                 raw = req_bytes(f"/vr/captures/{name}")
                 assert hashlib.sha256(raw).hexdigest() == expected_sha, f"reboot hash mismatch for {name}"
+            # External POST /ram/reload must also mark volatile_ram sticky across template opens.
+            ws2 = req_json("/desktop/work_state")
+            assert ws2["captures"] == "saved" and ws2["editor"]["volatile_ram"] is False and ws2["native"] == "saved", ws2
+            reloaded = req_json("/ram/reload", {"path": "/ram/external.cs", "content": "return 99;"})
+            assert reloaded["ok"] is True, reloaded
+            ws2_ram = req_json("/desktop/work_state")
+            assert ws2_ram["editor"]["volatile_ram"] is True and ws2_ram["editor"]["state"] == "unsaved" and ws2_ram["native"] == "unsaved", ws2_ram
+            req_json("/desktop", {
+                "action": "editor_open",
+                "name": "fibonacci.cs",
+                "code": "// CranScript bare-metal Fibonacci demo\nlet a = 0;\nlet b = 1;\nfor i in 0..12 {\n  let next = a + b;\n  a = b;\n  b = next;\n}\nprint(\"fib(12) =\", a);\nreturn a;",
+            })
+            time.sleep(0.1)
+            ws2_after = req_json("/desktop/work_state")
+            assert ws2_after["editor"]["volatile_ram"] is True and ws2_after["editor"]["state"] == "unsaved", ws2_after
             print("PASS Boot 2 hydrated both persisted captures across cold reboot with exact SHA-256", flush=True)
 
         probe(tmp, esp, extra_devices=nvme_data, exercise=boot2_reboot_hydrate)

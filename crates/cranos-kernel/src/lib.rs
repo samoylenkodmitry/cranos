@@ -6325,7 +6325,7 @@ fn kernel_main(
                             s.open_in_editor(&path, &src, is_asm);
                             s.editor.dirty = false;
                             // `/ram` files are volatile RAM-only copies lost on restart.
-                            work_state::editor_open_unsaved();
+                            work_state::editor_open_ram();
                             s.editor.ram_files = cranscript::ram_list();
                             s.desktop.open_or_focus(desktop::AppId::Editor);
                             s.notify();

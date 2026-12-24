@@ -616,6 +616,18 @@ def day(p, record):
         assert stored == steps.login, f"stored: {stored or 'nothing'}"
         size = p.folder(home + "/Downloads").get("work-day.txt")
         assert size == 14 * 8000, f"the download has {size} B"
+    with steps("quit the browser with its own key", needs=again):
+        steps.ready()
+        p.show_page()
+        surface = d.get("/vm/window")["surface_id"]
+        p.key("q", ctrl=True)
+        began = time.monotonic()
+        time.sleep(3)
+        steps.picture("after Ctrl and Q")
+        wait_for("end of the window", lambda: surface not in p.sessions(), 30)
+        steps.number("the window went away after", round(time.monotonic() - began, 1), "s")
+        told = [text for text in p.labels() if "ended without a warning" in text]
+        assert not told, told
     with steps("start the other programs again", needs=again):
         steps.ready()
         for entry in filter(None, (second, aur)):

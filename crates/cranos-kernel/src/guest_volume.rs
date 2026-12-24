@@ -10,6 +10,7 @@ use crate::blk_channel::Request;
 use crate::ext4;
 use crate::file_claim::{self, FileClaim};
 use crate::nvme;
+use crate::read_later::read_later;
 use crate::sync::SpinMutex;
 use cranos_runtime::block_volume::{
     ExtentMap, HEADER, Id, Reservations, VolumeBacking, discover_all_volumes,
@@ -342,8 +343,11 @@ async fn claim_file(id: Id, path: &str, len: u64) -> Result<(VolumeBacking, Clai
     let claim = FileClaim::take(path, size).await?;
     let first = claim.extents.first().ok_or(GONE)?;
     let sector_size = nvme::disk_info(claim.disk).ok_or(GONE)?.sector_size;
-    let mut header = [0u8; HEADER];
-    nvme::read_bytes(claim.disk, first.phys_start, &mut header)?;
+    let header = read_later(|| {
+        let mut header = [0u8; HEADER];
+        nvme::read_bytes(claim.disk, first.phys_start, &mut header).map(|()| header)
+    })
+    .await?;
     match ExtentMap::new(claim.disk, &header, size, sector_size, &claim.extents) {
         Some((found, map)) if found == id => Ok((VolumeBacking::Extents(map), Claim::File(claim))),
         _ => Err(GONE),
@@ -368,12 +372,12 @@ impl Volume {
             let info = nvme::disk_info(disk).ok_or("missing NVMe namespace")?;
             disks.push((info.sector_size, info.total_sectors));
         }
-        let mut selected = match discover_unique_volume(id, &disks, nvme::read_bytes) {
+        let mut selected = match read_later(|| discover_unique_volume(id, &disks, nvme::read_bytes)).await {
             Ok(range) => Some((VolumeBacking::Range(range), None)),
             Err("Linux home volume unavailable") => None,
             Err(err) => return Err(err),
         };
-        let (files, failed) = scan_file_backed_homes();
+        let (files, failed) = read_later(scan_file_backed_homes).await;
         if let Some(error) = failed {
             // The missing file can hold a second volume with this identifier.
             return Err(error);
@@ -485,6 +489,11 @@ impl Volume {
     /// Makes the writes of a frozen guest durable and returns the fingerprint of the volume.
     pub async fn save(&mut self) -> Option<u64> {
         self.run(Request::Flush).await?;
+        self.read_fingerprint().await
+    }
+
+    /// See [`Self::superblock_fingerprint`]. The desktop goes on during the read.
+    pub async fn read_fingerprint(&mut self) -> Option<u64> {
         Some(fingerprint(&self.run(SUPERBLOCK).await?))
     }
 

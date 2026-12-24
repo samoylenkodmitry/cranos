@@ -10,6 +10,7 @@ use cranos_boot_info::bad_memory::{self, Added, BadPages, MAX_BYTES};
 use cranos_runtime::memory_check::{Found, Memory, Notices, Report, Round, check};
 
 use crate::desktop::AppId;
+use crate::read_later::{Look, read_later};
 use crate::sync::SpinMutex;
 use crate::ui_kit::Shared;
 use crate::{cpu, fat32, forensics, hda, kprintln, mem, nvme, smp, svm_smp, vr_runtime};
@@ -20,7 +21,7 @@ const REST_AFTER_START_NS: u64 = 10_000_000_000;
 const PAUSE_NS: u64 = 8_000_000;
 /// A core that did not take its block until then has other work.
 const TAKE_NS: u64 = 50_000_000;
-/// Each file write holds the desktop loop, so many finds share one.
+/// Many finds share one file write.
 const SAVE_NS: u64 = 5_000_000_000;
 
 /// The core that gets a block and all users of memory share this word. Only the desktop core starts a
@@ -125,6 +126,7 @@ struct Progress {
     began: u64,
     list: BadPages,
     list_is_known: bool,
+    look: Look<[Option<Vec<u8>>; 2]>,
     /// The bad pages that the firmware or CranOS still uses.
     in_use: Vec<u64>,
     notices: Notices,
@@ -148,6 +150,7 @@ impl Progress {
             began: 0,
             list,
             list_is_known: false,
+            look: Look::new(),
             in_use: Vec::new(),
             notices: Notices::new(list),
             unsaved: false,
@@ -159,10 +162,10 @@ impl Progress {
 
     /// Takes the list of the last start. A loader from an older installation did not read it, so the
     /// pages can be in use now.
-    fn read_list(&mut self) {
+    fn take_list(&mut self, [list, told]: [Option<Vec<u8>>; 2]) {
         self.list_is_known = true;
-        let Some(list) = read_pages(bad_memory::FILE, self.list.modules()) else { return };
-        if let Some(told) = read_pages(TOLD, list.modules()) {
+        let Some(list) = decode_pages(list, self.list.modules()) else { return };
+        if let Some(told) = decode_pages(told, list.modules()) {
             self.notices = Notices::new(told);
         }
         let held = mem::held_bad_pages();
@@ -246,6 +249,9 @@ impl Progress {
             _ => return,
         }
         self.save(now);
+        if let Some(files) = self.look.poll() {
+            self.take_list(files);
+        }
         let rests = now - self.first_turn < REST_AFTER_START_NS || now - self.last < PAUSE_NS;
         if !self.runs || rests || others_work() || on_battery() {
             return;
@@ -254,7 +260,10 @@ impl Progress {
             return;
         }
         if !self.list_is_known {
-            self.read_list();
+            if !self.look.is_running() {
+                self.look.start(read_later(|| [bad_memory::FILE, TOLD].map(read_pages)));
+            }
+            return;
         }
         if self.began == 0 {
             self.began = now;
@@ -296,9 +305,13 @@ impl Progress {
 /// The pages that a notice named as in use. The file has the form of the list of the loader.
 const TOLD: &str = "CRANMEMU.DAT";
 
-/// Reads a list of pages. It gives no list when the file belongs to other memory modules.
-fn read_pages(file: &str, modules: u64) -> Option<BadPages> {
-    let raw = fat32::read_file(&alloc::format!("/esp/{file}"), MAX_BYTES + 1).ok().filter(|raw| !raw.is_empty())?;
+fn read_pages(file: &str) -> Option<Vec<u8>> {
+    fat32::read_file(&alloc::format!("/esp/{file}"), MAX_BYTES + 1).ok()
+}
+
+/// Gives no list when the file belongs to other memory modules.
+fn decode_pages(raw: Option<Vec<u8>>, modules: u64) -> Option<BadPages> {
+    let raw = raw.filter(|raw| !raw.is_empty())?;
     let list = BadPages::decode(&raw).filter(|list| list.modules() == modules);
     if list.is_none() {
         kprintln!("[memory] the list of bad pages is damaged or belongs to other modules, so it starts again");

@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::home_mark::{
     Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
-    Watched,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::storage_service::FsKind;

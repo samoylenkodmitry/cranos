@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from urllib.request import Request, urlopen
 
 from make_usb_image import build_image
@@ -311,6 +312,11 @@ def run(args: argparse.Namespace) -> None:
                                  "-device", "nvme,drive=windows,serial=WINDOWS"])
         except AssertionError as err:
             say(f"FAIL {err}")
+            raise
+        except Exception as err:
+            # Another error can hold a text of the guest.
+            places = [f"{Path(at.filename).name}:{at.lineno}" for at in traceback.extract_tb(err.__traceback__)]
+            say(f"FAIL {type(err).__name__} at {' '.join(places)}")
             raise
     say("PASS")
 

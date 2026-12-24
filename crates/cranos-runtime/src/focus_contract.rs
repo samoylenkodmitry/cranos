@@ -592,15 +592,6 @@ impl KeyRecipientTracker {
     }
 }
 
-/// Returns the Linux key codes for one guest key release. The key comes first. The
-/// shift, ctrl and alt keys still held in the guest follow. A remote tap sends no
-/// separate modifier release, so an omitted code leaves that key down in the guest.
-pub fn release_chord(code: u32, held: &mut [bool; 3]) -> impl Iterator<Item = u32> + use<> {
-    let held = core::mem::take(held);
-    let modifiers = [42, 29, 56].into_iter().zip(held);
-    core::iter::once(code).chain(modifiers.filter_map(|(key, down)| down.then_some(key)))
-}
-
 /// Linux `input-event-codes.h` pointer button codes preserved through guest input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -806,10 +797,11 @@ pub struct V2DockTask {
     pub blocked_by_modal: bool,
 }
 
-/// Split of the dock between visible icons and its overflow list, across built-in apps,
-/// native processes and v2 guest windows.
+/// Numbers of the visible icons of the dock. The other programs are in its overflow list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockLayoutPlan {
+    /// Programs that a person keeps in the dock, open or not.
+    pub vis_kept: usize,
     pub vis_dynamic_apps: usize,
     pub vis_running_native: usize,
     pub vis_v2_tasks: usize,
@@ -1230,25 +1222,26 @@ pub fn build_v2_dock_tasks(
         .collect()
 }
 
-/// Splits the running programs between the dock and its overflow list.
+/// Splits the programs between the dock and its overflow list.
 ///
-/// `capacity` is the number of icons that fit into the dock. `anchors` icons always stay.
+/// `capacity` is the number of icons that fit into the dock. The icon of the launcher always stays.
 /// When the rest does not fit, one place goes to the icon that opens the overflow list.
 pub fn compute_dock_layout(
     capacity: usize,
-    anchors: usize,
+    kept: usize,
     dyn_apps: usize,
     run_native: usize,
     run_v2: usize,
 ) -> DockLayoutPlan {
-    let fits = anchors + dyn_apps + run_native + run_v2 <= capacity;
-    let mut free = capacity.saturating_sub(if fits { anchors } else { anchors + 1 });
+    let fits = 1 + kept + dyn_apps + run_native + run_v2 <= capacity;
+    let mut free = capacity.saturating_sub(if fits { 1 } else { 2 });
     let mut take = |wanted: usize| {
         let shown = wanted.min(free);
         free -= shown;
         shown
     };
     DockLayoutPlan {
+        vis_kept: take(kept),
         vis_dynamic_apps: take(dyn_apps),
         vis_running_native: take(run_native),
         vis_v2_tasks: take(run_v2),

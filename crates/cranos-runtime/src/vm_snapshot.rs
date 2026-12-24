@@ -5,6 +5,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+use crate::time_zone::Zone;
+
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
@@ -22,6 +24,8 @@ pub const SNAPSHOT_COOKIE_BYTES_V2: usize = 2048;
 pub const SNAPSHOT_COOKIE_SHORT_BYTES: usize = 64;
 pub const SNAPSHOT_COOKIE_STR_BYTES: usize = 384;
 pub const SNAPSHOT_COOKIE_MOUNTS_BYTES: usize = 512;
+/// Offset of the time zone in the v2 layout. Old pages have zeros there.
+pub const SNAPSHOT_COOKIE_ZONE: usize = 1600;
 pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 /// Hypercall invoked by a live app supervisor to poll whether the host requested a
 /// clean suspend-to-snapshot (e.g. hibernate-on-close or periodic checkpoint).
@@ -274,6 +278,23 @@ pub fn cache_name(slot: &str) -> String {
     }
 }
 
+/// The name of the saved memory of a program. A folder home is a part of the name, because two entries
+/// can start the same program with different homes.
+pub fn app_slot(container_key: &str, home: Option<&str>) -> String {
+    let Some(home) = home else { return String::from(container_key) };
+    let mut h = Sha256::new();
+    h.update((container_key.len() as u64).to_le_bytes());
+    h.update(container_key);
+    h.update(home);
+    // The store takes names of 128 bytes.
+    let mut slot: String = container_key.chars().filter(char::is_ascii).take(100).collect();
+    slot.push('~');
+    for byte in &h.finalize()[..8] {
+        slot.push_str(&alloc::format!("{byte:02x}"));
+    }
+    slot
+}
+
 /// Identity of an immutable guest image. Each ext4 build creates a new filesystem
 /// UUID. Reading its superblock also detects changes to the filesystem metadata
 /// without scanning the entire image on every launch.
@@ -361,6 +382,8 @@ pub struct SnapshotCookie {
     pub launch_mounts: String,
     /// Optional shared container group name matching `CRANOS_SHARE_GROUP` (v2).
     pub launch_share_group: String,
+    /// Time zone of the desktop. A guest helper that does not know the field ignores it (v2).
+    pub zone: Option<Zone>,
 }
 
 impl Default for SnapshotCookie {
@@ -377,6 +400,7 @@ impl Default for SnapshotCookie {
             open_file: String::new(),
             launch_mounts: String::new(),
             launch_share_group: String::new(),
+            zone: None,
         }
     }
 }
@@ -506,6 +530,13 @@ impl SnapshotCookie {
             &self.launch_share_group,
             "snapshot cookie launch_share_group exceeds 63 bytes",
         )?;
+        if let Some(zone) = self.zone {
+            let block = zone.guest_block();
+            out[SNAPSHOT_COOKIE_ZONE..]
+                .get_mut(..block.len())
+                .ok_or("snapshot cookie zone is too long")?
+                .copy_from_slice(&block);
+        }
         Ok(out)
     }
 
@@ -552,7 +583,9 @@ impl SnapshotCookie {
         } else {
             (String::new(), String::new())
         };
+        let zone = bytes.get(SNAPSHOT_COOKIE_ZONE..).filter(|_| version == SNAPSHOT_COOKIE_VERSION_V2);
         Ok(Self {
+            zone: zone.and_then(Zone::from_guest_block),
             flags,
             restore_gen,
             epoch_secs,
@@ -600,11 +633,12 @@ impl SnapshotManifest {
     /// Apply the same checks to RAM, persistent slots and legacy per-program files.
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.
+    /// `home` is `None` for a program without a home. 0 stands for a home without proof.
     pub fn matches_guest(
         &self,
         key: &str,
         image: SnapshotImage,
-        home_write_seq: u64,
+        home: Option<u64>,
         mem_mib: usize,
         vcpus: u8,
     ) -> bool {
@@ -612,7 +646,8 @@ impl SnapshotManifest {
             p.app_key == key
                 && image.has_identity()
                 && p.image == image
-                && p.home_write_seq == home_write_seq
+                && home != Some(0)
+                && p.home_write_seq == home.unwrap_or(0)
                 && self.mem_mib as usize == mem_mib
                 && self.vcpus.len() == vcpus as usize
         })
@@ -1483,6 +1518,52 @@ impl SnapshotStoreIndex {
         } else {
             None
         }
+    }
+
+    /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
+    /// place. The caller must not write there before this index is on the disk. A request that can
+    /// never fit removes only the entry of `key`, because it is older than the request.
+    pub fn make_room(&mut self, capacity_bytes: u64, need_bytes: u64, key: &str) -> Option<u64> {
+        self.slots.retain(|s| s.app_key != key);
+        Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
+        self.slots.sort_by_key(|s| s.generation);
+        loop {
+            let place = self.find_free_region(capacity_bytes, need_bytes, None);
+            if place.is_some() && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
+                return place;
+            }
+            self.slots.remove(0);
+        }
+    }
+
+    /// Adds the entry of a finished copy as the newest one.
+    pub fn add(&mut self, mut slot: SnapshotStoreSlot) {
+        slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        self.slots.push(slot);
+    }
+}
+
+/// A guest needs the memory of a closed program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryNeed {
+    /// The copy with this number leaves the RAM.
+    Take(usize),
+    /// A copy is on the disk soon.
+    Wait,
+    /// No copy is in the RAM.
+    Nothing,
+}
+
+/// `copies` has the time until each copy is on the disk, the oldest copy first. A copy on the disk has
+/// zero. A copy without a place on a disk has none. Its program starts new after it leaves the RAM.
+pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: u64) -> MemoryNeed {
+    if let Some(saved) = copies.iter().position(|left| *left == Some(0)) {
+        return MemoryNeed::Take(saved);
+    }
+    match copies {
+        [] => MemoryNeed::Nothing,
+        _ if copies.iter().flatten().any(|left| *left <= patience_ns) => MemoryNeed::Wait,
+        _ => MemoryNeed::Take(0),
     }
 }
 

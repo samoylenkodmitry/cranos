@@ -92,6 +92,7 @@ def build_test_image(out_img: Path) -> None:
             check=True,
         )
         img.binary(vfs_bin, "vfs_ro")
+        img.binary("/usr/bin/mv")
         img.write("etc/cran-vfs-ro-v1", "1\n")
         img.write("etc/cran-vfs-daemon-v1", "1\n")
 
@@ -121,6 +122,17 @@ def build_test_image(out_img: Path) -> None:
         )
         (tree / "apps/calc_shared2.sh").chmod(0o755)
         shutil.copyfile(tree / "apps/calc.x11", tree / "apps/calc_shared2.x11")
+
+        # Saves a file of another program like an editor: a new file takes the old name.
+        (tree / "apps/calc_replace.sh").write_text(
+            '#!/bin/bash\nset -euo pipefail\n'
+            'cat /host/one/launches.log > /host/one/new\n'
+            'mv /host/one/new /host/one/launches.log\n'
+            'exec /usr/bin/xcalc -geometry 540x580+10+60\n',
+            encoding="utf-8",
+        )
+        (tree / "apps/calc_replace.sh").chmod(0o755)
+        shutil.copyfile(tree / "apps/calc.x11", tree / "apps/calc_replace.x11")
 
         # Multi-worker VFS + block-read churn app to force concurrent HC_VFS_RO across sibling vCPUs
         # while VirtIO-blk root reads run simultaneously.
@@ -158,19 +170,28 @@ def build_data_disk(
     stage_root: Path,
     app_kernel: Path,
     storage_kernel: Path,
+    extra: Path | None = None,
+    store: Path | None = None,
 ) -> None:
+    """`extra` is a folder with more files for the ext4 partition.
+
+    `store` becomes the file with the memory of closed programs. Its zero blocks would be holes.
+    """
     if stage_root.exists():
         shutil.rmtree(stage_root)
-    (stage_root / "cranos").mkdir(parents=True)
+    if extra:
+        extra.rename(stage_root)
+    (stage_root / "cranos").mkdir(parents=True, exist_ok=True)
     (stage_root / "boot").mkdir(parents=True)
     shutil.copyfile(app_kernel, stage_root / "cranos/vmlinuz-cranos-app")
     shutil.copyfile(storage_kernel, stage_root / "cranos/vmlinuz-cranos-storage")
     shutil.copyfile(storage_kernel, stage_root / "boot/vmlinuz-linux-lts")
-    dst_img = stage_root / "cranos" / app_img.name
-    try:
-        os.link(app_img, dst_img)
-    except OSError:
-        shutil.copyfile(app_img, dst_img)
+    links = [(app_img, app_img.name)] + ([(store, "snapshots.img")] if store else [])
+    for source, name in links:
+        try:
+            os.link(source, stage_root / "cranos" / name)
+        except OSError:
+            shutil.copyfile(source, stage_root / "cranos" / name)
 
     part_img = Path(str(out_disk) + ".part")
     for p in (part_img, out_disk):
@@ -181,7 +202,7 @@ def build_data_disk(
     file_mb = (total_bytes + (1 << 20) - 1) >> 20
     model_mb = file_mb + max(128, (file_mb // 10) + 128)
     subprocess.check_call(["truncate", "-s", f"{model_mb}M", str(part_img)])
-    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-m", "0", "-d", str(stage_root), str(part_img)])
+    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-d", str(stage_root), str(part_img)])
 
     ntfs_blob = build_minimal_ntfs_partition()
     ntfs_sectors = len(ntfs_blob) // SECTOR
@@ -246,10 +267,11 @@ def build_data_disk(
     part_img.unlink()
 
 
-def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int = 8192):
+def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib: int = 8192, volumes=(), more=(),
+               variables: Path | None = None):
     code, template = ovmf_paths()
     vars_fd = tmp / "vars.fd"
-    shutil.copyfile(template, vars_fd)
+    shutil.copyfile(variables or template, vars_fd)
     log = tmp / "serial.log"
     log.write_text("", encoding="utf-8")
     with socket.socket() as s:
@@ -266,7 +288,7 @@ def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int =
         "-drive", f"id=esp,if=none,format=raw,file={esp}",
         "-device", "nvme,drive=esp,serial=PVFSESP",
         "-drive", f"id=data,if=none,format=raw,file={disk}",
-        "-device", "nvme,drive=data,serial=PVFSDATA",
+        "-device", "nvme,id=disk,drive=data,serial=PVFSDATA",
         "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080",
         "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0",
         "-vga", "std",
@@ -274,7 +296,11 @@ def start_qemu(tmp: Path, esp: Path, disk: Path, *, cpus: int, memory_mib: int =
         "-serial", f"file:{log}",
         "-monitor", "none",
         "-no-reboot",
+        *more,
     ]
+    for i, volume in enumerate(volumes):
+        cmd += ["-drive", f"id=volume{i},if=none,format=raw,file={volume}",
+                "-device", f"nvme,drive=volume{i},serial=PVFSVOL{i}"]
     proc = subprocess.Popen(cmd)
     client = CranosClient("127.0.0.1", port)
     deadline = time.monotonic() + 30.0

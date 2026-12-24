@@ -6,9 +6,10 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
-use crate::controls::{Action, Label, hover};
+use crate::controls::{Action, FieldText, Label, hover};
 use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use crate::theme::{palette, radius, size, space, strong, text};
 
@@ -194,6 +195,7 @@ impl PartialEq for MenuSink {
 #[derive(Clone, PartialEq)]
 pub struct Launcher {
     pub query: String,
+    pub edit: TextEdit,
     pub items: Vec<LaunchItem>,
     pub board: Board,
     pub selected: Option<usize>,
@@ -206,7 +208,7 @@ pub struct Launcher {
 
 #[composable]
 pub fn LauncherPanel(state: Launcher) {
-    let Launcher { query, items, board, selected, keys, height, on_menu } = state;
+    let Launcher { query, edit, items, board, selected, keys, height, on_menu } = state;
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let seen = remember(|| std::cell::Cell::new(None::<usize>));
     seen.with(|seen| {
@@ -225,7 +227,7 @@ pub fn LauncherPanel(state: Launcher) {
         }
     });
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        SearchField(query.clone(), keys.clone());
+        SearchField(query.clone(), edit, keys.clone());
         let (items, lines, on_menu) = (items.clone(), board.lines.clone(), on_menu.clone());
         if lines.is_empty() {
             return;
@@ -265,10 +267,10 @@ pub fn LauncherPanel(state: Launcher) {
     });
 }
 
-/// The typed text with a caret after it. The keyboard belongs to the panel while it is open,
+/// The typed text with its cursor. The keyboard belongs to the panel while it is open,
 /// so the field needs no focus and no blinking caret.
 #[composable]
-fn SearchField(query: String, keys: String) {
+fn SearchField(query: String, edit: TextEdit, keys: String) {
     let p = palette();
     Row(
         Modifier::empty()
@@ -280,23 +282,18 @@ fn SearchField(query: String, keys: String) {
         move || {
             SymbolView(Symbol::Search, 22.0, p.label_secondary);
             Box(Modifier::empty().size_points(space::M, 1.0), BoxSpec::default(), || {});
-            let caret = || {
+            if query.is_empty() {
                 Box(
                     Modifier::empty().size_points(2.0, 24.0).background(palette().accent).rounded_corners(1.0),
                     BoxSpec::default(),
                     || {},
                 );
-            };
-            if query.is_empty() {
-                caret();
                 Box(Modifier::empty().size_points(3.0, 1.0), BoxSpec::default(), || {});
                 let hint = text(p.label_tertiary, size::TITLE);
                 Label("Search".into(), hint, Modifier::empty().weight(1.0));
                 Text(keys.clone(), Modifier::empty(), text(p.label_tertiary, size::CAPTION));
             } else {
-                Text(query.clone(), Modifier::empty(), text(p.label, size::TITLE));
-                Box(Modifier::empty().size_points(1.0, 1.0), BoxSpec::default(), || {});
-                caret();
+                FieldText(query.clone(), edit, size::TITLE);
             }
         },
     );
@@ -334,9 +331,7 @@ fn pressable(item: &LaunchItem, index: usize, over: MutableState<bool>, on_menu:
                     .await_pointer_event_scope(|events| async move {
                         loop {
                             let event = events.await_pointer_event().await;
-                            if event.kind == PointerEventKind::Down
-                                && event.buttons.contains(PointerButton::Secondary)
-                            {
+                            if event.kind == PointerEventKind::ButtonDown(PointerButton::Secondary) {
                                 event.consume();
                                 (on_menu.0)(index, event.global_position);
                             }

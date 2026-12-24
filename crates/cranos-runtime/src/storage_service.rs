@@ -9,6 +9,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::block_volume::PhysicalExtent;
+
 /// Maximum simultaneous physical partitions exposed to `storage-service` (`0xD000_8000..0xD000_F000`).
 pub const MAX_STORAGE_PARTITIONS: usize = 8;
 
@@ -163,9 +165,18 @@ impl PartitionDesc {
         self.byte_start.saturating_add(self.byte_len)
     }
 
-    /// Formats the compact VirtIO-blk serial (`<= 20` bytes): `"p{slot}:{vol}:{fs}:{rw|ro}"`.
-    pub fn virtio_serial(&self, slot: usize, rw: bool) -> String {
-        let mode = if rw { "rw" } else { "ro" };
+    fn holds(&self, file: &FileClaim) -> bool {
+        file.overlaps(self.disk_idx, self.byte_start, self.byte_end())
+    }
+
+    /// Formats the compact VirtIO-blk serial (`<= 20` bytes): `"p{slot}:{vol}:{fs}:{rw|rc|ro}"`.
+    /// `rc` is a writable volume with a claimed file. A service that knows no claims reads it as `ro`.
+    pub fn virtio_serial(&self, slot: usize, rw: bool, claimed: bool) -> String {
+        let mode = match (rw, claimed) {
+            (false, _) => "ro",
+            (true, false) => "rw",
+            (true, true) => "rc",
+        };
         let fs = self.fs_kind.linux_mount_type().unwrap_or("auto");
         let full = format!("p{slot}:{}:{fs}:{mode}", self.vol_name);
         if full.len() <= VIRTIO_BLK_ID_BYTES {
@@ -227,13 +238,100 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+/// The error of a write of the service into a claimed file. See [`StorageLeaseTable::claim_file`].
+pub const CLAIMED_WRITE: &str = "the storage service wrote into a file that CranOS uses";
+/// The largest number of parts of a claimed file.
+const MAX_PARTS: usize = 4096;
+/// CranOS and the storage service exchange the place and the length of each part.
+const PART_BYTES: usize = 16;
+
+/// A file that CranOS writes past its file system.
+#[derive(Clone, Debug)]
+struct FileClaim {
+    id: u64,
+    disk_idx: usize,
+    /// The path in the storage service, like `/vol0/cranos/snapshots.img`.
+    path: String,
+    /// The parts in the order of the file.
+    extents: Vec<PhysicalExtent>,
+    /// The start and the end of the parts in the order of the disk.
+    spans: Vec<(u64, u64)>,
+}
+
+impl FileClaim {
+    fn overlaps(&self, disk_idx: usize, start: u64, end: u64) -> bool {
+        let next = self.spans.partition_point(|span| span.1 <= start);
+        self.disk_idx == disk_idx && self.spans.get(next).is_some_and(|span| span.0 < end)
+    }
+}
+
+/// Who can tell the blocks of a file on a partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMap {
+    /// CranOS reads the file system by itself.
+    Host,
+    /// The storage service has the volume mounted for writing. Each start of it has another number.
+    Service(u64),
+    /// The service starts or stops.
+    Later,
+    /// The service could mount the volume only for reading.
+    ReadOnly,
+}
+
+/// Returns true when each change of an ext4 file system is in its place. After a loss of power the
+/// journal can hold newer places of files. `superblock` starts at byte 1024 of the partition.
+pub fn ext4_is_settled(superblock: &[u8; 1024]) -> bool {
+    const UNMOUNTED: u16 = 1;
+    const NEEDS_JOURNAL: u32 = 0x4;
+    const HAS_ORPHANS: u32 = 0x1_0000;
+    let le32 = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| superblock[at + i]));
+    let state = u16::from_le_bytes([superblock[0x3A], superblock[0x3B]]);
+    let first_orphan = le32(0xE8);
+    state & UNMOUNTED != 0
+        && le32(0x60) & NEEDS_JOURNAL == 0
+        && le32(0x64) & HAS_ORPHANS == 0
+        && first_orphan == 0
+}
+
+/// Writes the parts of a file for the storage service. It counts from the start of the partition.
+pub fn parts_to_bytes(partition: &PartitionDesc, extents: &[PhysicalExtent]) -> Vec<u8> {
+    let place = |extent: &PhysicalExtent| extent.phys_start.wrapping_sub(partition.byte_start).to_le_bytes();
+    extents.iter().flat_map(|extent| [place(extent), extent.len.to_le_bytes()]).flatten().collect()
+}
+
+/// Reads the parts of the first `bytes` of a file. The storage service reads disks that nobody
+/// checked, so its reply is checked here.
+pub fn parts_from_bytes(partition: &PartitionDesc, bytes: u64, reply: &[u8]) -> Option<Vec<PhysicalExtent>> {
+    let mut extents = Vec::new();
+    let mut done = 0u64;
+    if !reply.len().is_multiple_of(PART_BYTES) || reply.len() / PART_BYTES > MAX_PARTS {
+        return None;
+    }
+    for part in reply.chunks_exact(PART_BYTES) {
+        let (at, len) = part.split_at(8);
+        let at = u64::from_le_bytes(at.try_into().ok()?);
+        let len = u64::from_le_bytes(len.try_into().ok()?);
+        let whole = len != 0 && at.is_multiple_of(4096) && len.is_multiple_of(4096);
+        if !whole || at.checked_add(len)? > partition.byte_len {
+            return None;
+        }
+        extents.push(PhysicalExtent { log_start: done, phys_start: partition.byte_start + at, len });
+        done = done.checked_add(len)?;
+    }
+    (done == bytes && done != 0).then_some(extents)
+}
+
 /// Single-owner partition lease table preventing dual-mount corruption between CranOS,
 /// legacy `CRANVOL1` volumes, and the isolated multi-FS `storage-service` VM.
 #[derive(Default)]
 pub struct StorageLeaseTable {
     entries: Vec<PartitionEntry>,
     legacy_ranges: Vec<LegacyRange>,
+    files: Vec<FileClaim>,
+    last_file: u64,
     active_generation: u64,
+    /// No partition may change now. See [`crate::sleeping_linux`].
+    pub linux_is_asleep: bool,
 }
 
 impl StorageLeaseTable {
@@ -241,7 +339,10 @@ impl StorageLeaseTable {
         Self {
             entries: Vec::new(),
             legacy_ranges: Vec::new(),
+            files: Vec::new(),
+            last_file: 0,
             active_generation: 0,
+            linux_is_asleep: false,
         }
     }
 
@@ -280,6 +381,72 @@ impl StorageLeaseTable {
             service_slot: None,
         });
         true
+    }
+
+    /// Returns the partition that starts at this byte and who can tell the blocks of its files.
+    pub fn file_map(&self, disk_idx: usize, byte_start: u64) -> Option<(PartitionDesc, FileMap)> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.desc.disk_idx == disk_idx && e.desc.byte_start == byte_start)?;
+        let map = match entry.owner {
+            PartitionOwner::HostReadOnly | PartitionOwner::LegacyCranvol => FileMap::Host,
+            PartitionOwner::StorageService { mounted: true, rw: true, generation } => FileMap::Service(generation),
+            PartitionOwner::StorageService { mounted: true, rw: false, .. } => FileMap::ReadOnly,
+            _ => FileMap::Later,
+        };
+        Some((entry.desc.clone(), map))
+    }
+
+    /// Notes that CranOS writes these blocks of a file past its file system, like Linux writes a swap
+    /// file. The storage service can mount the partition meanwhile. It refuses each request that reads,
+    /// changes or moves the file. Returns the number of the claim.
+    pub fn claim_file(
+        &mut self,
+        disk_idx: usize,
+        path: &str,
+        extents: Vec<PhysicalExtent>,
+    ) -> Result<u64, &'static str> {
+        let mut spans: Vec<_> = extents.iter().map(|e| (e.phys_start, e.phys_start + e.len)).collect();
+        spans.sort_unstable();
+        let in_use = |&(start, end): &(u64, u64)| {
+            self.files.iter().any(|file| file.overlaps(disk_idx, start, end))
+                || self.legacy_ranges.iter().any(|r| {
+                    r.disk_idx == disk_idx && ranges_overlap(r.byte_start, r.byte_end, start, end)
+                })
+        };
+        if spans.is_empty() || spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err("the file has no clear place on the disk");
+        }
+        if self.has_file(path) || spans.iter().any(in_use) {
+            return Err("the file is already in use");
+        }
+        self.last_file += 1;
+        let id = self.last_file;
+        self.files.push(FileClaim { id, disk_idx, path: String::from(path), extents, spans });
+        Ok(id)
+    }
+
+    /// Ends a claim and returns the path of the file.
+    pub fn release_file(&mut self, id: u64) -> Option<String> {
+        let at = self.files.iter().position(|file| file.id == id)?;
+        Some(self.files.swap_remove(at).path)
+    }
+
+    pub fn has_file(&self, path: &str) -> bool {
+        self.files.iter().any(|file| file.path == path)
+    }
+
+    /// Returns the path, the size and the parts of each claimed file on the volumes of the service.
+    pub fn files_of_service(&self) -> Vec<(String, u64, Vec<u8>)> {
+        let mut found = Vec::new();
+        for entry in self.entries.iter().filter(|e| e.service_slot.is_some()) {
+            for file in self.files.iter().filter(|file| entry.desc.holds(file)) {
+                let bytes = file.extents.iter().map(|e| e.len).sum();
+                found.push((file.path.clone(), bytes, parts_to_bytes(&entry.desc, &file.extents)));
+            }
+        }
+        found
     }
 
     /// Reserves a legacy `CRANVOL1` byte range; fails if `storage-service` owns an overlapping partition.
@@ -378,9 +545,10 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw();
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep;
             let slot = slots.len();
-            let serial = entry.desc.virtio_serial(slot, rw);
+            let claimed = self.files.iter().any(|file| entry.desc.holds(file));
+            let serial = entry.desc.virtio_serial(slot, rw, claimed);
             entry.owner = PartitionOwner::StorageService {
                 generation,
                 rw,
@@ -497,8 +665,10 @@ impl StorageLeaseTable {
 
     /// Validates a `storage-service` VirtIO-blk I/O request against the partition's exact physical
     /// bounds and RW permission, returning `(physical_disk_idx, physical_byte_offset)`.
+    /// The service never writes into a claimed file. When it does, its view of the file system is
+    /// wrong, so the volume becomes read-only.
     pub fn bounds_check_io(
-        &self,
+        &mut self,
         generation: u64,
         slot: usize,
         part_byte_offset: u64,
@@ -507,7 +677,7 @@ impl StorageLeaseTable {
     ) -> Result<(usize, u64), &'static str> {
         let entry = self
             .entries
-            .iter()
+            .iter_mut()
             .find(|e| e.service_slot == Some(slot))
             .ok_or("unknown storage partition slot")?;
         let (owner_gen, rw) = match entry.owner {
@@ -534,6 +704,13 @@ impl StorageLeaseTable {
             .byte_start
             .checked_add(part_byte_offset)
             .ok_or("physical disk offset overflow")?;
+        let phys_end = phys_off + byte_len as u64;
+        if is_write && self.files.iter().any(|f| f.overlaps(entry.desc.disk_idx, phys_off, phys_end)) {
+            if let PartitionOwner::StorageService { rw, .. } | PartitionOwner::Unmounting { rw, .. } = &mut entry.owner {
+                *rw = false;
+            }
+            return Err(CLAIMED_WRITE);
+        }
         Ok((entry.desc.disk_idx, phys_off))
     }
 

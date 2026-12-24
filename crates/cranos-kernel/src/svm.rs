@@ -23,6 +23,7 @@ use cranos_runtime::guest::{Budget, Exhausted};
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::home_mark::Folder;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
 
@@ -155,15 +156,9 @@ pub(crate) fn request_single_vcpu_snapshot_by_surface(surface_id: u64, exit_afte
     true
 }
 
-/// Requests a live checkpoint or hibernate-on-close for the currently active 1-vCPU app VM.
-pub(crate) fn request_active_single_vcpu_snapshot(exit_after: bool) -> Option<u64> {
-    let sid = SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire);
-    if sid == 0 {
-        return None;
-    }
-    let cmd = if exit_after { 2 } else { 1 };
-    SINGLE_VCPU_SNAP_CMD.store(cmd, Ordering::Release);
-    Some(sid)
+/// Returns the surface of the active 1-vCPU app VM.
+pub(crate) fn active_single_vcpu_surface() -> Option<u64> {
+    Some(SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire)).filter(|sid| *sid != 0)
 }
 
 struct SingleVcpuSnapGuard(u64);
@@ -642,6 +637,9 @@ pub(crate) unsafe fn handle_clipboard_put(
     let mut buf = alloc::vec![0u8; len];
     unsafe {
         read_guest_user_bytes(mem, cr3, gva, &mut buf)?;
+    }
+    if cranos_runtime::guest_request::is_frame(&buf) {
+        return Some(crate::guest_requests::receive(id, &buf));
     }
     crate::clipboard::guest_put_bundle(id, &buf).ok()
 }
@@ -1709,7 +1707,7 @@ pub(crate) unsafe fn run_vmrun_with_state(
     host_xsave: Option<HostXsaveCaps>,
     guest_xcr0: u64,
 ) {
-    unsafe {
+    let run = || unsafe {
         if let Some(caps) = host_xsave {
             if (caps.host_sub1_eax & 1) != 0 {
                 execute_vmrun_regs_xsaveopt(
@@ -1735,7 +1733,8 @@ pub(crate) unsafe fn run_vmrun_with_state(
         } else {
             execute_vmrun_regs(vmcb_pa, host_vmcb_pa, regs, host_xs, guest_xs);
         }
-    }
+    };
+    unsafe { crate::guest_clock::with_rate(vmcb_pa, run) }
 }
 
 /// Reusable physical control structures (`HSAVE`, `VMCB`, host save `VMCB`, `IOPM`, `MSRPM`, `NPT`).
@@ -3220,6 +3219,9 @@ impl VmExecState<'_> {
                         }
                     }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL => {
+                        if let Some(Window::Application(id, ..)) = self.window {
+                            crate::live_window::note_snapshot_poll(id);
+                        }
                         let val = if let Some(Window::Application(id, ..)) = self.window
                             && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
                         {
@@ -3282,16 +3284,19 @@ impl VmExecState<'_> {
                                 uart_lcr,
                             };
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
-                            let capture_tsc = unsafe { core::arch::x86_64::_rdtsc() }
-                                .wrapping_add(unsafe { rd_u64(v, VMCB_TSC_OFFSET) });
-                            let home_write_seq = match self.window {
-                                Some(Window::Application(_, _, Some(home_id))) => {
-                                    crate::guest_volume::Volume::open(home_id)
-                                        .ok()
-                                        .map_or(0, |mut vol| vol.superblock_fingerprint())
+                            let capture_tsc =
+                                unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
+                            let exit_after = flags
+                                & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
+                                != 0;
+                            let home = match self.window {
+                                Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
+                                Some(Window::Application(id, _, None)) => {
+                                    crate::home_mark::keep(id.surface, exit_after)
                                 }
-                                _ => 0,
+                                _ => None,
                             };
+                            let home_write_seq = home.unwrap_or(0);
                             let app_key = self
                                 .snapshot_app_cfg
                                 .as_ref()
@@ -3319,13 +3324,19 @@ impl VmExecState<'_> {
                                 home_write_seq,
                                 ..Default::default()
                             };
+                            // See the capture in svm_smp.rs. This processor does not run the guest again.
+                            let ended = self.sparse_vm_id.filter(|_| {
+                                flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE != 0
+                                    && self.pci_rt.is_none()
+                            });
                             let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
                                 snap_name,
                                 npt,
-                                tsc_hz,
+                                unsafe { crate::guest_clock::guest_hz(v) },
                                 alloc::vec![vcpu_snap],
                                 dev_snap,
                                 Some(platform_snap),
+                                ended,
                             )?;
                             let dt_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0)
                                 as u128)
@@ -3340,23 +3351,19 @@ impl VmExecState<'_> {
                                 next_pc,
                                 dt_us,
                             );
-                            crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                            if let Some(ref cfg) = self.snapshot_app_cfg
-                                && (cfg.persist_to_store
-                                    || (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_LIVE_SESSION)
-                                        != 0)
-                            {
-                                if let Err(err) = crate::vm_snapshot_store::save_snapshot(
-                                    &snap,
-                                    &cfg.app_key,
-                                    cfg.image.size,
+                            // No later start could prove that this copy fits the files.
+                            if home == Some(0) {
+                                return Ok(dt_us);
+                            }
+                            if let Some(ref cfg) = self.snapshot_app_cfg {
+                                crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
+                                    snap,
+                                    key: cfg.app_key.clone(),
+                                    image_size: cfg.image.size,
                                     home_write_seq,
-                                ) {
-                                    crate::kprintln!(
-                                        "[vm-snapshot-store] persist '{}' skipped: {err}",
-                                        cfg.app_key
-                                    );
-                                }
+                                });
+                            } else {
+                                crate::vm_snapshot_host::insert_snapshot(snap);
                             }
                             Ok(dt_us)
                         })();
@@ -4240,8 +4247,7 @@ async unsafe fn run_guest_sliced_ex(
             mmio_bus.enable_render(owner, backend);
         }
         if let Some(id) = volume {
-            crate::guest_volume::closed(id).await?;
-            let vol = crate::guest_volume::Volume::open(id)?;
+            let vol = crate::guest_volume::ready(id).await?;
             if let Some((ref res, _)) = smp_vcpus
                 && let crate::svm_smp::SmpSlot::App(slot_idx) = res.slot()
             {
@@ -4352,7 +4358,7 @@ async unsafe fn run_guest_sliced_ex(
                 mmio_bus.restore_virtio(&non_venus_devs);
                 restored_pit.restore_state(p.pit_access, p.pit_periodic, p.pit_period, now_tsc);
                 // Keep guest TSC monotonic and continuous across capture -> restore (even after reboot).
-                wr_u64(v, VMCB_TSC_OFFSET, p.capture_tsc.wrapping_sub(now_tsc));
+                crate::guest_clock::resume(v, p.capture_tsc, snap.manifest.tsc_hz, now_tsc);
                 if let Some(npt) = dynamic_npt.as_mut() {
                     crate::vm_snapshot_host::inject_cookie(
                         npt,
@@ -5469,12 +5475,14 @@ pub fn exec_workspace_in_linux_vm(
 /// The catalog supplies the only launch parameters. The temporary disk has
 /// no host inputs unless an explicit single-file intent handoff is supplied.
 /// Only an explicit volume grant outlives a session.
-/// Initial file or directory handoff attached when cold-launching a Linux container.
-pub enum OpenHandoff<'a> {
+/// What a program opens when it starts.
+pub enum OpenHandoff {
     /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
-    CopiedFile(&'a str, &'a [u8]),
+    CopiedFile(String, Vec<u8>),
     /// Zero-copy live VFS capability grant mounted at `/grants/1/<name>`.
-    LiveGrant { host_path: &'a str, is_dir: bool },
+    LiveGrant { host_path: String, is_dir: bool },
+    /// The address of a page or a mail.
+    Link(String),
 }
 
 pub async fn run_installed(
@@ -5487,11 +5495,12 @@ pub async fn run_installed(
 pub async fn run_installed_with_handoff(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
-    handoff: Option<OpenHandoff<'_>>,
+    handoff: Option<&OpenHandoff>,
 ) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
+    crate::cpu::final_rate().await;
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
     } else {
@@ -5499,8 +5508,8 @@ pub async fn run_installed_with_handoff(
     };
     let initial_grant = match handoff {
         Some(OpenHandoff::LiveGrant { host_path, is_dir }) => Some(crate::vfs_ro::PendingGrant {
-            host_path: String::from(host_path),
-            is_dir,
+            host_path: host_path.clone(),
+            is_dir: *is_dir,
         }),
         _ => None,
     };
@@ -5535,6 +5544,9 @@ pub async fn run_installed_with_handoff(
             let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await;
         }
     }
+    let container_key = cranos_runtime::system_config::container_key(target);
+    let mut home_folder = None;
+    let mut home_number = None;
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
         let parsed = cranos_runtime::vfs_bridge::parse_host_path(home_path)
             .map_err(|_| format!("invalid native home directory '{home_path}'"))?;
@@ -5544,16 +5556,21 @@ pub async fn run_installed_with_handoff(
             ));
         };
         let Some((_, true)) = crate::storage_bridge::active_service_vol(&vol) else {
-            return Err(format!(
-                "volume '{vol}' is not mounted read-write by storage-service (close legacy .img containers on {vol} or choose another volume)"
-            ));
+            return Err(crate::storage_bridge::why_read_only(&vol));
         };
         let svc_path = format!("/{vol}{rel}");
-        crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await?;
+        let folder = Folder { vol, path: svc_path };
+        let slot = cranos_runtime::vm_snapshot::app_slot(&container_key, Some(&folder.path));
+        home_number = Some(crate::home_mark::start(&slot, &folder, &target.label).await);
+        crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
+        home_folder = Some(folder);
         Some(parsed)
     } else {
         None
     };
+    let _home_mark = home_folder
+        .as_ref()
+        .map(|folder| crate::home_mark::Lease::open(id, folder.clone(), &target.label));
     let (_vfs_ro, initial_grant_path) = if target.vfs_ro
         || target.allow_grants
         || dir_home_target.is_some()
@@ -5640,7 +5657,8 @@ pub async fn run_installed_with_handoff(
     let guest_mem_mib = sized.virtual_ram_mib;
     let open_path_arg = match (&initial_grant_path, &handoff) {
         (Some(p), _) => Some(p.as_str()),
-        (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(*rel),
+        (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(rel.as_str()),
+        (None, Some(OpenHandoff::Link(address))) => Some(address.as_str()),
         _ => None,
     };
     let script = crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
@@ -5658,22 +5676,24 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
-    let app_key = cranos_runtime::system_config::container_key(target);
+    let app_key = cranos_runtime::vm_snapshot::app_slot(
+        &container_key,
+        home_folder.as_ref().map(|folder| folder.path.as_str()),
+    );
     let mut opened_blk_ro = if direct_gpu_hw.is_none() {
         crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
     } else {
         None
     };
     let snapshot_image = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
-    let expected_home_seq = if let Some(home_id) = target.home {
-        crate::guest_volume::closed(home_id).await?;
-        crate::guest_volume::Volume::open(home_id)
-            .ok()
-            .map_or(0, |mut v| v.superblock_fingerprint())
+    // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
+    let home_proof = if let Some(home_id) = target.home {
+        Some(crate::guest_volume::ready(home_id).await?.superblock_fingerprint())
     } else {
-        0
+        home_number
     };
     let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
+    let opens_link = matches!(handoff, Some(OpenHandoff::Link(_)));
     let is_zygote = target.program() == "zygote";
     // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
     // instead of reusing or capturing `app:{app_key}`, because `app_key` does not capture per-run
@@ -5724,6 +5744,7 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
+    crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {
@@ -5731,7 +5752,7 @@ pub async fn run_installed_with_handoff(
             &app_key,
             target.program(),
             image,
-            expected_home_seq,
+            home_proof,
             guest_mem_mib,
             requested_vcpus,
         )
@@ -5744,6 +5765,9 @@ pub async fn run_installed_with_handoff(
                     )
             })
         })
+        // The program changes its home without a trace in the proof. After a loss of power the same
+        // copy must not continue again. The mark does this work for a home folder.
+        .filter(|_| target.home.is_none() || crate::vm_snapshot_store::forget(&app_key))
     } else {
         None
     };
@@ -5753,6 +5777,10 @@ pub async fn run_installed_with_handoff(
             (_, Some(s)) if s.manifest.platform.is_some() => Some((s, true)),
             _ => None,
         };
+    // This start deletes the saved copy.
+    if let (Some(folder), Some(number)) = (&home_folder, home_number) {
+        crate::home_mark::forget(number, folder);
+    }
     if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
@@ -5813,16 +5841,16 @@ pub async fn run_installed_with_handoff(
                         flags: &flags_str,
                         mounts: &base_mounts_str,
                         share_group: base_share_group.unwrap_or(""),
-                        open_url: "",
-                        open_file: base_open_file,
+                        open_url: if opens_link { base_open_file } else { "" },
+                        open_file: if opens_link { "" } else { base_open_file },
                     },
                 )
             } else {
-                crate::vm_snapshot_host::make_fresh_cookie(
-                    restore_gen,
-                    "",
-                    open_path_arg.unwrap_or(""),
-                )
+                // The item goes through the inbox. Then the desktop knows if the program took it.
+                if let Some((handoff, path)) = handoff.zip(open_path_arg) {
+                    crate::live_window::expect_kept_open(id, handoff, path);
+                }
+                crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "")
             };
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {
@@ -5863,7 +5891,6 @@ pub async fn run_installed_with_handoff(
                             Some(crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
-                                persist_to_store: true,
                             })
                         } else {
                             None
@@ -5923,6 +5950,7 @@ pub async fn run_installed_with_handoff(
                     &res.serial_out,
                 );
             }
+            crate::live_window::forget_kept_open(id);
             crate::kprintln!(
                 "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
                 target.label
@@ -5987,7 +6015,6 @@ pub async fn run_installed_with_handoff(
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,
-            persist_to_store: true,
         });
     let res = workspace_job_ex(
         guest_kernel,
@@ -6070,6 +6097,8 @@ fn is_cacheable_boot_asset(path: &str) -> bool {
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
+    // The guest gets the rate of the TSC on its command line and keeps it.
+    crate::cpu::final_rate().await;
     let cacheable = is_cacheable_boot_asset(path);
     if cacheable {
         let guard = BOOT_ASSET_CACHE.lock();
@@ -7926,7 +7955,6 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
     let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
         app_key: format!("base:{image}"),
         image: snapshot_image,
-        persist_to_store: true,
     });
     let _ = workspace_job_ex(
         guest_kernel,
@@ -8174,6 +8202,8 @@ pub async fn restore_linux_snapshot_http(
         Arc::clone(&orig_snap)
     };
 
+    // The clone must change no chunk of the snapshot.
+    let chunks_before = orig_snap.manifest_with_hashes().chunks;
     let restore_gen = orig_snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
     let blk_ro = match blk_ro_path {
@@ -8231,20 +8261,7 @@ pub async fn restore_linux_snapshot_http(
         orig_snap.clones_spawned.fetch_add(1, Ordering::Relaxed);
         orig_snap.record_cow_faults(res.cow_faults);
     }
-    // Verify original immutable snapshot's cookie chunk SHA-256 was untouched by the clone.
-    let cookie_gpa = orig_snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
-    let cookie_chunk = (cookie_gpa >> 21) as usize;
-    let snapshot_intact = orig_snap
-        .manifest
-        .chunks
-        .iter()
-        .zip(orig_snap.chunk_frames.iter())
-        .find(|(desc, _)| desc.chunk_idx as usize == cookie_chunk)
-        .is_none_or(|(desc, &(_, hpa))| {
-            let slice =
-                unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
-            cranos_runtime::vm_snapshot::sha256_chunk(slice) == desc.sha256
-        });
+    let snapshot_intact = orig_snap.manifest_with_hashes().chunks == chunks_before;
 
     let serial_s = res.serial_out.len().saturating_sub(2048);
     let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);

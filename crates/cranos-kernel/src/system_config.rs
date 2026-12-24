@@ -8,11 +8,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::app_model::{AppRecord, ContainerProfile};
+use cranos_runtime::app_model::{
+    AddedToContainer, AppRecord, ContainerProfile, add_app_to_container,
+    reconcile_promoted_container_config,
+};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
-use cranos_runtime::hotkeys::HotkeyBinding;
+use cranos_runtime::dock::DockItems;
+use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
+use cranos_runtime::keyboard::Layout;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
 use cranos_runtime::render::Backend;
@@ -40,7 +45,10 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         appearance: Appearance::Dark,
         accent: Accent::Blue,
     },
+    dock: DockItems::usual(),
     time: TimeConfig::new(),
+    keyboard_layouts: Vec::new(),
+    keyboard_switch: KeyboardSwitch::Standard,
     containers: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
@@ -122,9 +130,20 @@ pub enum ConfigChange {
     UpsertApp(AppRecord),
     RemoveApp(String),
     SetLook(DesktopLook),
+    KeepInDock {
+        app: BootApp,
+        keep: bool,
+    },
+    /// Moves a program of the dock to the place of another one.
+    MoveInDock {
+        app: BootApp,
+        onto: BootApp,
+    },
     /// `None` goes back to the zone that the system finds on the disks.
     SetZone(Option<Zone>),
     SetClock(ClockStyle),
+    /// An empty list goes back to the layouts that the system finds on the disks.
+    SetKeyboardLayouts(Vec<Layout>),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -150,6 +169,7 @@ pub fn restore() {
             vr_host::sync_from_system_config(&cfg.vr);
             crate::audio::sync_from_system_config(cfg.audio);
             cranos_shell::theme::set_look(cfg.look);
+            crate::keyboard::start();
         }
         Err(err) => {
             kprintln!(
@@ -170,12 +190,21 @@ pub fn time() -> TimeConfig {
     CONFIG.lock().time
 }
 
+pub fn keyboard_layouts() -> Vec<Layout> {
+    CONFIG.lock().keyboard_layouts.clone()
+}
+
 pub fn default_temporary(entry: &Entry) -> bool {
     CONFIG.lock().default_temporary(entry)
 }
 
 pub fn boot_on_start(app: &BootApp) -> bool {
     CONFIG.lock().boot_on_start(app)
+}
+
+/// Programs that a person keeps in the dock.
+pub fn dock() -> DockItems {
+    CONFIG.lock().dock.clone()
 }
 
 pub fn boot_apps() -> Vec<BootApp> {
@@ -216,6 +245,7 @@ where
     vr_host::sync_from_system_config(&saved.vr);
     crate::audio::sync_from_system_config(saved.audio);
     cranos_shell::theme::set_look(saved.look);
+    crate::keyboard::apply();
     Ok(saved)
 }
 
@@ -264,8 +294,11 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
                 cfg.remove_app(&id);
             }
             ConfigChange::SetLook(look) => cfg.look = look,
+            ConfigChange::KeepInDock { app, keep } => cfg.dock.keep(&app, keep)?,
+            ConfigChange::MoveInDock { app, onto } => cfg.dock.move_to(&app, &onto),
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
+            ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
@@ -397,7 +430,15 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
         }
         None => next.push(entry),
     }
-    live_window::save_catalog_edit(next, None)?;
+    let next = live_window::save_catalog_edit(next, None)?;
+    if let Some(index) = index {
+        let (old, new) = (container_key(&catalog[index]), container_key(&next[index]));
+        if old != new {
+            update_and_save(|cfg| cfg.rename_container(&old, &new)).map_err(|e| {
+                format!("The app is saved. Its place in the dock and its startup choice are not: {e}")
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -411,14 +452,54 @@ pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> 
     Ok(result)
 }
 
+/// Records a package installed into an existing container, promoting an unshared container to
+/// share one session and one folder home and updating saved config overrides if needed.
+pub fn register_installed_in_container(
+    target: &ContainerProfile,
+    program: &str,
+    label: &str,
+) -> Result<AddedToContainer, String> {
+    let catalog = live_window::catalog();
+    let saved = snapshot();
+    let mut next: Vec<Entry> = catalog.to_vec();
+    let added = add_app_to_container(&mut next, &saved, target, program, label)?;
+    if added.catalog_changed {
+        for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
+            if old != new && live_window::is_in_use(i) {
+                return Err(String::from(
+                    "Stop the running container before changing its program or settings",
+                ));
+            }
+        }
+        live_window::save_catalog_edit(next, None)?;
+    }
+    let mut probe_cfg = snapshot();
+    if reconcile_promoted_container_config(&mut probe_cfg, &target.id, &added) {
+        let old_id = target.id.clone();
+        let added_for_cfg = added.clone();
+        update_and_save(move |cfg| {
+            let _ = reconcile_promoted_container_config(cfg, &old_id, &added_for_cfg);
+            Ok(())
+        })?;
+        let _ = crate::app_registry::refresh();
+    }
+    Ok(added)
+}
+
 /// Removes an existing container entry from `/esp/EFI/cranos/LINUX.CFG` and reloads live.
 pub fn remove_container_entry(index: usize) -> Result<(), String> {
     let mut next: Vec<Entry> = live_window::catalog().to_vec();
     if index >= next.len() {
         return Err(String::from("container index out of range"));
     }
-    next.remove(index);
+    let app = BootApp::Container(container_key(&next.remove(index)));
     live_window::save_catalog_edit(next, Some(index))?;
+    // The dock shows no icon for a program without a catalog entry, also when this fails.
+    if dock().contains(&app)
+        && let Err(e) = update_and_save(|cfg| cfg.dock.keep(&app, false))
+    {
+        kprintln!("[config] the removed app stays in the dock list: {e}");
+    }
     Ok(())
 }
 
@@ -607,10 +688,16 @@ pub fn status_json() -> String {
             "appearance": cfg.look.appearance.as_str(),
             "accent": cfg.look.accent.as_str(),
         },
+        "dock": cfg.dock.programs().iter().filter_map(|app| app.encode().ok()).collect::<Vec<_>>(),
         "time": {
             "zone": cfg.time.zone.map(Zone::name),
             "found": crate::local_time::found_zone().map(Zone::name),
             "clock": cfg.time.clock.as_str(),
+        },
+        "keyboard": {
+            "chosen": crate::keyboard::ids(&cfg.keyboard_layouts),
+            "layouts": crate::keyboard::ids(&crate::keyboard::layouts()),
+            "found": crate::keyboard::is_found(),
         },
         "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,
@@ -649,8 +736,10 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "boot_on_start"
                 | "appearance"
                 | "accent"
+                | "dock"
                 | "time_zone"
                 | "clock"
+                | "keyboard_layouts"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -724,6 +813,14 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
             let name = v.as_str().ok_or("invalid accent")?;
             cfg.look.accent = Accent::parse(name).ok_or("unsupported accent")?;
         }
+        if let Some(v) = obj.get("dock") {
+            for app in cfg.dock.programs() {
+                cfg.dock.keep(&app, false)?;
+            }
+            for name in v.as_array().ok_or("invalid dock")? {
+                cfg.dock.keep(&BootApp::parse(name.as_str().ok_or("invalid dock")?)?, true)?;
+            }
+        }
         if let Some(v) = obj.get("time_zone") {
             cfg.set_zone(match v.as_str() {
                 Some(name) => Some(Zone::find(name).ok_or("unsupported time_zone")?),
@@ -734,6 +831,13 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         if let Some(v) = obj.get("clock") {
             let name = v.as_str().ok_or("invalid clock")?;
             cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
+        }
+        if let Some(v) = obj.get("keyboard_layouts") {
+            cfg.set_keyboard_layouts(match v.as_str() {
+                Some(list) => Layout::parse_list(list).ok_or("unsupported keyboard_layouts")?,
+                None if v.is_null() => Vec::new(),
+                None => return Err("invalid keyboard_layouts"),
+            });
         }
         cfg.vr.validate()
     })?;

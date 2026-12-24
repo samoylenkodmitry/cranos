@@ -5,6 +5,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
+use cranos_runtime::text_edit::{EditKey, Rules, TextEdit};
 use cranos_runtime::time_zone::{ClockStyle, DateTime, Zone};
 use cranos_shell::calendar;
 use cranos_shell::controls::*;
@@ -12,8 +13,9 @@ use cranos_shell::document::{CodeActions, Document};
 use cranos_shell::files::{Browser, BrowserView, Item, Pick, Place, Preview};
 use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
-use cranos_shell::menu::{Command, Menu, MenuItem};
+use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
 use cranos_shell::shell::*;
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
@@ -26,6 +28,8 @@ use cranpose_render_pixels::PixelsRenderer;
 
 const W: u32 = 1280;
 const H: u32 = 800;
+/// Rules of the fields in the pictures.
+const FIELD: Rules = Rules { lines: 1, max: 512, secret: false };
 
 fn none() {}
 
@@ -134,7 +138,7 @@ fn FilesWindow(width: f32) {
         ],
         title: "Home".into(),
         back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
-        query: String::new(), typing: false, focus_query: Action::new(none),
+        query: String::new(), cursor: None, focus_query: Action::new(none),
         more: Action::new(none),
         items: items.into(), pick: Pick::new(|_| {}),
         preview: Some(Preview {
@@ -170,7 +174,7 @@ fn Reader() {
                 Toolbar(|| {
                     IconButton("a".into(), "Back".into(), Symbol::Left, false, true, none);
                     let field = Modifier::empty().weight(1.0);
-                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), false, field, none);
+                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), None, field, none);
                     Segments("c".into(), vec!["Best".into(), "Text".into(), "Title".into()], 0, |_| {});
                     PushButton("d".into(), "Search".into(), ButtonKind::Primary, true, none);
                 });
@@ -202,10 +206,15 @@ fn Reader() {
                     });
                     let field = || Modifier::empty().fill_max_width();
                     let long = "https://example.org/a/long/address/that/does/not/fit/into/the/field/of/this/window/at/all";
-                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), true, field(), none);
-                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), false, field(), none);
-                    TextArea("j".into(), "First line of a message\nand the second line".into(), "Message".into(), true, field(), none);
-                    TextArea("k".into(), String::new(), "Message".into(), false, field(), none);
+                    let mut selected = TextEdit::at_end(long);
+                    for _ in 0..7 {
+                        selected.key(&mut String::from(long), EditKey::Left, true, false, FIELD);
+                    }
+                    let message = "First line of a message\nand the second line";
+                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), Some(selected), field(), none);
+                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), None, field(), none);
+                    TextArea("j".into(), message.into(), "Message".into(), Some(TextEdit::at(message, 5)), field(), none);
+                    TextArea("k".into(), String::new(), "Message".into(), None, field(), none);
                     ResultRow("l".into(), "Turing machine".into(), "wikipedia_en, A/Turing".into(), String::new(), false, none);
                     ResultRow("m".into(), "Alan Turing".into(), "wikipedia_en, A/Alan".into(), "A mathematician.".into(), true, none);
                     LookPicker(DesktopLook { appearance: theme::appearance(), accent: Accent::Purple }, |_| {});
@@ -246,7 +255,7 @@ fn Launch(query: &'static str) {
     };
     let height = board.height().min(560.0);
     let state = Launcher {
-        query: query.into(), items, board, selected: Some(if query.is_empty() { 4 } else { 0 }), keys: "Alt+Space".into(), height,
+        query: query.into(), edit: TextEdit::at_end(query), items, board, selected: Some(if query.is_empty() { 4 } else { 0 }), keys: "Alt+Space".into(), height,
         on_menu: MenuSink::new(|_, _| {}),
     };
     place((W as f32 - WIDTH) * 0.5, 110.0, move || {
@@ -352,7 +361,8 @@ fn Desktop() {
         });
     });
     let item = |name: &str, icon: AppIcon, running: bool| DockItem {
-        tag: name.into(), name: name.into(), icon, badge: String::new(), running, open: false, on_click: Action::new(none),
+        tag: name.into(), name: name.into(), icon, badge: String::new(), running, open: false, movable: true,
+        on_click: Action::new(none),
     };
     let mut two = item("Example 2", AppIcon::Program, true);
     two.badge = "2".into();
@@ -362,7 +372,93 @@ fn Desktop() {
         vec![item("Terminal", AppIcon::Terminal, true), two, item("Chrome", AppIcon::Letter("Google Chrome".into()), true)],
     ];
     let width = dock_width(8, 1);
-    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
+    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), DockSink::new(|_, _| {})));
+}
+
+const DOCK_TOP: f32 = H as f32 - DOCK_H - 6.0;
+
+/// Dock with programs that run and programs that do not run. The pointer can pull them.
+#[composable]
+fn DockScene(menu: bool) {
+    let order = rememberMutableStateOf(|| vec![0usize, 1, 2, 3, 4]);
+    let moved = rememberMutableStateOf(|| None::<Vec<usize>>);
+    let icon = |at: usize| {
+        let (name, icon, running) = [
+            ("Files", AppIcon::Files, true),
+            ("Chat", AppIcon::Chat, false),
+            ("Browser", AppIcon::Letter("Browser".into()), true),
+            ("Editor", AppIcon::Letter("Editor".into()), false),
+            ("Models", AppIcon::Models, false),
+        ][at].clone();
+        DockItem {
+            tag: name.into(), name: name.into(), icon, badge: String::new(), running,
+            open: menu && at == 2, movable: true, on_click: Action::new(none),
+        }
+    };
+    let launcher = DockItem { tag: "Launcher".into(), icon: AppIcon::Launcher, running: false, movable: false, ..icon(1) };
+    let shown = moved.get().unwrap_or_else(|| order.get());
+    let mut kept = vec![launcher];
+    kept.extend(shown.into_iter().map(icon));
+    let terminal = DockItem { tag: "Terminal".into(), icon: AppIcon::Terminal, running: true, movable: false, ..icon(1) };
+    let groups = vec![kept, vec![terminal]];
+    let left = (W as f32 - dock_width(7, 1)) * 0.5;
+    Backdrop();
+    if menu {
+        let items = || vec![
+            Command::new("Start page", none).checked(true).into(),
+            Command::new("Downloads", none).hint("Minimized").into(),
+            MenuItem::Separator,
+            Command::new("Remove from Dock", none).into(),
+            Command::new("Open at Startup", none).into(),
+            MenuItem::Separator,
+            Command::new("Quit", none).into(),
+        ];
+        let (w, h) = (menu_width(&items()), menu_height(&items()));
+        let center = left + dock_label(&groups, "Browser").expect("icon").1;
+        place(center - w * 0.5, DOCK_TOP - h - 6.0, move || {
+            Column(panel(Modifier::empty().size_points(w, h), radius::PANEL).rounded_corners(radius::PANEL), ColumnSpec::default(), move || Menu(items()));
+        });
+    }
+    let sink = DockSink::new(move |tag, event| match event {
+        DockEvent::Pull(places) => {
+            let mut next = order.get_non_reactive();
+            let from = ["Files", "Chat", "Browser", "Editor", "Models"].iter().position(|name| *name == tag).expect("tag");
+            let program = next.remove(from);
+            next.insert((from as i32 + places).clamp(0, 4) as usize, program);
+            moved.set(Some(next));
+        }
+        DockEvent::Drop { done } => {
+            if let Some(next) = moved.get_non_reactive().filter(|_| done) {
+                order.set(next);
+            }
+            moved.set(None);
+        }
+        _ => {}
+    });
+    place(left, DOCK_TOP, move || Dock(groups.clone(), sink.clone()));
+}
+
+#[composable]
+fn Link() {
+    Backdrop();
+    for (at, more) in [0, 40].into_iter().enumerate() {
+        place(80.0 + at as f32 * 560.0, 180.0, move || {
+            Box(
+                panel(Modifier::empty().size_points(link::WIDTH, link::HEIGHT), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || {
+                    let ask = LinkText {
+                        sender: "Text Editor".into(),
+                        program: "Google Chrome".into(),
+                        place: ["www.", &"long-name.".repeat(more / 4), "example.org"].concat(),
+                        address: format!("https://www.example.org/search?q=first+words&page=2{}", "&data=0123456789".repeat(more)),
+                    };
+                    let nothing = || Action::new(none);
+                    LinkQuestion(ask, LinkAnswers { ready: true, cancel: nothing(), open: nothing(), allow: nothing() });
+                },
+            );
+        });
+    }
 }
 
 /// The menu bar with its calendar.
@@ -444,6 +540,11 @@ fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 fn save(path: std::path::PathBuf, content: fn()) {
+    save_after(path, content, |_| {});
+}
+
+/// Saves the picture after `act`, which can use the pointer.
+fn save_after(path: std::path::PathBuf, content: fn(), act: impl FnOnce(&mut AppShell<PixelsRenderer>)) {
     let fonts = TextFonts::from_fonts_or_default(&FONTS);
     let size = (W as f32, H as f32);
     let started = std::time::Instant::now();
@@ -451,6 +552,7 @@ fn save(path: std::path::PathBuf, content: fn()) {
         PixelsRenderer::with_text_fonts(fonts), default_root_key(), content, (W, H), size, 1.0);
     let mut frame = vec![0u8; (W * H * 4) as usize];
     let composed = started.elapsed();
+    act(&mut shell);
     let mut times: Vec<_> = (0..40)
         .map(|_| {
             let started = std::time::Instant::now();
@@ -486,11 +588,29 @@ fn main() {
         save(folder.join(format!("search-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch("c"));
         });
+        save(folder.join(format!("link-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Link());
+        });
         save(folder.join(format!("calendar-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), ClockAndCalendar);
         });
         save(folder.join(format!("desktop-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());
+        });
+        save(folder.join(format!("dock-menu-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || DockScene(true));
+        });
+        save_after(folder.join(format!("dock-pull-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || DockScene(false));
+        }, |shell| {
+            // Pulls the second program to the right by about two places.
+            let (x, y) = ((W as f32 - dock_width(7, 1)) * 0.5 + 135.0, DOCK_TOP + 25.0);
+            shell.primary().set_cursor(x, y);
+            shell.primary().pointer_pressed();
+            for way in [4.0, 20.0, 60.0, 84.0, 128.0] {
+                shell.primary().set_cursor(x + way, y);
+                shell.update();
+            }
         });
     }
 }

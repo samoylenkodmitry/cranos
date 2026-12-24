@@ -922,38 +922,19 @@ impl XhciController {
                 match dev.kind {
                     HidKind::Keyboard if data.len() >= 8 => {
                         let mods = data[0];
-                        let shift = (mods & 0x22) != 0;
-                        let ctrl = (mods & 0x11) != 0;
-                        let alt = (mods & 0x44) != 0;
-                        let meta = (mods & 0x88) != 0;
                         if mods != dev.prev_mods {
                             dev.prev_mods = mods;
-                            input::push(InputEvent::ModifiersChanged {
-                                shift,
-                                ctrl,
-                                alt,
-                                meta,
-                            });
+                            input::push_modifiers(mods);
                         }
                         let keys = &data[2..8];
-
                         for &old in &dev.prev_keys {
                             if old >= 4 && !keys.contains(&old) {
-                                if let Some(kc) = input::hid_usage_to_keycode(old, shift) {
-                                    input::push(InputEvent::KeyUp { key: kc });
-                                }
+                                input::push_key(old, false);
                             }
                         }
-                        for &k in keys {
-                            if k >= 4 && !dev.prev_keys.contains(&k) {
-                                if let Some(kc) = input::hid_usage_to_keycode(k, shift) {
-                                    input::push(InputEvent::KeyDown {
-                                        key: kc,
-                                        shift,
-                                        ctrl,
-                                        alt,
-                                    });
-                                }
+                        for &key in keys {
+                            if key >= 4 && !dev.prev_keys.contains(&key) {
+                                input::push_key(key, true);
                             }
                         }
                         dev.prev_keys.copy_from_slice(keys);

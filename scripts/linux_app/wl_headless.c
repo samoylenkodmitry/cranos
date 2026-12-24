@@ -38,7 +38,9 @@
 #include "cranos_wm_v2.h"
 #include "frame_probe.h"
 #include "desktop_mirror.h"
+#include "keyboard_event.h"
 #include "clipboard_wire.h"
+#include "open_inbox.h"
 #include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
@@ -59,14 +61,9 @@
 #define HC_PRESENT_RGBA 0xc4a00004ULL
 #define HC_PRESENT_XRGB 0xc4a00008ULL
 #define HC_VENUS_PRESENT 0xc4a0000dULL
-#define HC_OPEN_INBOX_POLL 0xc4a00013ULL
-#define HC_OPEN_INBOX_READ 0xc4a00014ULL
 #define HC_SURFACE_META 0xc4a00021ULL
 #define SURFACE_META_CSD 1ULL
 #define SURFACE_META_START_MOVE 2ULL
-#define OPEN_INBOX_MAX_NAME 255
-#define OPEN_INBOX_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
-#define OPEN_INBOX_DIRECT_PATH_SENTINEL 0xFFFFFFFFULL
 
 struct dmabuf_format_entry {
     uint32_t format;
@@ -189,6 +186,8 @@ struct surface_state {
     int is_activated;
     int is_maximized;
     int wants_maximized; /* the last request of the program, or the state from the desktop */
+    int is_fullscreen;
+    int wants_fullscreen;
     int is_resizing;
     int popup_grab;
     int32_t geom_w, geom_h, pending_geom_w, pending_geom_h;
@@ -323,7 +322,6 @@ struct server_state {
     struct wl_list data_devices;
     uint64_t frame_count;
     uint64_t last_activity_ns;
-    const char *open_handler;
     struct frame_probe probe;
     struct desktop_mirror mirror;
     int canvas_pending;
@@ -369,6 +367,7 @@ struct server_state {
     struct xkb_state *xkb_state;
     int keymap_fd;
     uint32_t keymap_size;
+    char layouts[12]; // xkb names of the groups in the keymap.
     uint32_t mods_depressed;
     uint32_t mods_latched;
     uint32_t mods_locked;
@@ -1625,6 +1624,8 @@ static int wm_v2_ensure_mapped(struct surface_state *s) {
         srv->transfer.answer = 0;
     if (s->wants_maximized)
         (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_MAXIMIZED, 1);
+    if (s->wants_fullscreen)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_FULLSCREEN, 1);
     return 1;
 }
 
@@ -2012,9 +2013,7 @@ static void send_pointer_leave(struct server_state *srv, struct surface_state *t
     }
 }
 
-static void sync_host_surface_meta(struct server_state *srv, int start_move) {
-    if (!srv || !srv->hypercall || srv->wm_v2)
-        return;
+static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
     int active_wins = 0;
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
@@ -2024,12 +2023,22 @@ static void sync_host_surface_meta(struct server_state *srv, int start_move) {
     if (active_wins < 1)
         active_wins = 1;
     int csd = srv->focused_surface ? srv->focused_surface->csd_mode : 0;
-    if (!start_move && csd == srv->last_meta_csd && active_wins == srv->last_meta_wins)
+    if (!request && csd == srv->last_meta_csd && active_wins == srv->last_meta_wins)
         return;
     srv->last_meta_csd = csd;
     srv->last_meta_wins = active_wins;
-    uint64_t flags = (csd ? SURFACE_META_CSD : 0ULL) | (start_move ? SURFACE_META_START_MOVE : 0ULL);
-    (void)cranos_vmmcall(HC_SURFACE_META, flags, (uint64_t)active_wins, 0);
+    (void)cranos_vmmcall(HC_SURFACE_META, (csd ? SURFACE_META_CSD : 0ULL) | request, (uint64_t)active_wins, 0);
+}
+
+static void sync_host_surface_meta(struct server_state *srv, int start_move) {
+    if (srv && srv->hypercall && !srv->wm_v2)
+        send_host_surface_meta(srv, start_move ? SURFACE_META_START_MOVE : 0);
+}
+
+// Say that this guest takes the keyboard layouts of the desktop. An older desktop ignores the flag.
+static void offer_layouts(struct server_state *srv) {
+    if (srv->hypercall && srv->xkb_state)
+        send_host_surface_meta(srv, SURFACE_META_LAYOUTS);
 }
 
 static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
@@ -2133,6 +2142,99 @@ static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t
     }
 }
 
+// Compile a keymap with one group for each layout. The old keymap stays when this fails.
+static int load_keymap(struct server_state *srv, const char *layouts) {
+    struct xkb_rule_names names = {
+        .rules = "evdev",
+        .model = "pc105",
+        .layout = layouts,
+        .variant = "",
+        .options = "",
+    };
+    struct xkb_keymap *keymap = xkb_keymap_new_from_names(srv->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
+    char *text = keymap ? xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
+    size_t size = text ? strlen(text) + 1 : 0;
+    int fd = state && text ? memfd_create("cranos-xkb-keymap", MFD_CLOEXEC) : -1;
+    if (fd < 0 || write(fd, text, size) != (ssize_t)size) {
+        if (fd >= 0)
+            close(fd);
+        free(text);
+        xkb_state_unref(state);
+        xkb_keymap_unref(keymap);
+        return -1;
+    }
+    free(text);
+    for (uint32_t key = 0; key < 248; ++key) {
+        if (srv->pressed_keys[key])
+            xkb_state_update_key(state, key + 8, XKB_KEY_DOWN);
+    }
+    xkb_state_unref(srv->xkb_state);
+    xkb_keymap_unref(srv->xkb_keymap);
+    if (srv->keymap_fd >= 0)
+        close(srv->keymap_fd);
+    srv->xkb_state = state;
+    srv->xkb_keymap = keymap;
+    srv->keymap_fd = fd;
+    srv->keymap_size = (uint32_t)size;
+    snprintf(srv->layouts, sizeof(srv->layouts), "%s", layouts);
+    return 0;
+}
+
+static int read_modifiers(struct server_state *srv) {
+    uint32_t dep = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED);
+    uint32_t lat = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LATCHED);
+    uint32_t loc = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LOCKED);
+    uint32_t grp = xkb_state_serialize_layout(srv->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    if (dep == srv->mods_depressed && lat == srv->mods_latched && loc == srv->mods_locked && grp == srv->mods_group)
+        return 0;
+    srv->mods_depressed = dep;
+    srv->mods_latched = lat;
+    srv->mods_locked = loc;
+    srv->mods_group = grp;
+    return 1;
+}
+
+static void send_modifiers(struct server_state *srv) {
+    if (!srv->focused_surface || !srv->focused_surface->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(srv->focused_surface->resource);
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->keyboards, link) {
+        if (wl_resource_get_client(sr->res) == client)
+            wl_keyboard_send_modifiers(sr->res, ++srv->serial, srv->mods_depressed, srv->mods_latched,
+                                       srv->mods_locked, srv->mods_group);
+    }
+}
+
+// Take the layouts and the lock keys of the desktop.
+static void set_keyboard(struct server_state *srv, uint32_t a, uint32_t b) {
+    struct keyboard_event event;
+    if (!srv->xkb_state || !read_keyboard_event(a, b, &event))
+        return;
+    if (strcmp(event.layouts, srv->layouts)) {
+        if (load_keymap(srv, event.layouts) != 0) {
+            fprintf(stderr, "wl_headless: no keymap for %s\n", event.layouts);
+            return;
+        }
+        struct seat_resource *sr;
+        wl_list_for_each(sr, &srv->keyboards, link)
+            wl_keyboard_send_keymap(sr->res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, srv->keymap_fd, srv->keymap_size);
+    }
+    // The desktop has no Num Lock. Its number block gives digits.
+    const char *locks[] = {XKB_MOD_NAME_NUM, event.caps_lock ? XKB_MOD_NAME_CAPS : NULL};
+    uint32_t locked = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        xkb_mod_index_t mod = locks[i] ? xkb_keymap_mod_get_index(srv->xkb_keymap, locks[i]) : XKB_MOD_INVALID;
+        if (mod < 32)
+            locked |= 1u << mod;
+    }
+    xkb_state_update_mask(srv->xkb_state, xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED),
+                          0, locked, 0, 0, event.active);
+    if (read_modifiers(srv))
+        send_modifiers(srv);
+}
+
 static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t state, uint32_t t) {
     if (key >= 248)
         return;
@@ -2141,18 +2243,7 @@ static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t 
     int mods_changed = 0;
     if (srv->xkb_state) {
         xkb_state_update_key(srv->xkb_state, key + 8, state ? XKB_KEY_DOWN : XKB_KEY_UP);
-        uint32_t dep = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED);
-        uint32_t lat = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LATCHED);
-        uint32_t loc = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LOCKED);
-        uint32_t grp = xkb_state_serialize_layout(srv->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
-        if (dep != srv->mods_depressed || lat != srv->mods_latched ||
-            loc != srv->mods_locked || grp != srv->mods_group) {
-            srv->mods_depressed = dep;
-            srv->mods_latched = lat;
-            srv->mods_locked = loc;
-            srv->mods_group = grp;
-            mods_changed = 1;
-        }
+        mods_changed = read_modifiers(srv);
     }
 
     if (!srv->focused_surface || !srv->focused_surface->resource)
@@ -2161,16 +2252,12 @@ static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t 
     uint32_t ser = ++srv->serial;
     struct seat_resource *sr;
     wl_list_for_each(sr, &srv->keyboards, link) {
-        if (wl_resource_get_client(sr->res) != client)
-            continue;
-        wl_keyboard_send_key(sr->res, ser, t, key,
-                             state ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
-        if (mods_changed) {
-            wl_keyboard_send_modifiers(sr->res, ++srv->serial,
-                                       srv->mods_depressed, srv->mods_latched,
-                                       srv->mods_locked, srv->mods_group);
-        }
+        if (wl_resource_get_client(sr->res) == client)
+            wl_keyboard_send_key(sr->res, ser, t, key,
+                                 state ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
     }
+    if (mods_changed)
+        send_modifiers(srv);
 }
 
 static int switch_window_key(struct server_state *srv, uint32_t key, uint32_t down, uint32_t t) {
@@ -2292,6 +2379,9 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
         if (!switch_window_key(srv, a, !!b, t))
             dispatch_key_event(srv, a, !!b, t);
         break;
+    case CRANOS_EV_KEYBOARD:
+        set_keyboard(srv, a, b);
+        break;
     case 4: {
         if (a < 4 || a > 7 || b == 0 || b > 32)
             break;
@@ -2395,152 +2485,9 @@ static void retry_mirror(struct server_state *srv) {
         present_canvas(srv);
 }
 
-static int is_safe_open_name(const char *name, size_t len) {
-    if (len == 0 || len > OPEN_INBOX_MAX_NAME)
-        return 0;
-    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
-        return 0;
-    unsigned char c0 = (unsigned char)name[0];
-    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')))
-        return 0;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)name[i];
-        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-            || c == '.' || c == '_' || c == '-';
-        if (!ok)
-            return 0;
-    }
-    return 1;
-}
-
-static int is_safe_grant_path(const char *path, size_t len) {
-    static const char prefix[] = "/grants/";
-    size_t plen = sizeof(prefix) - 1;
-    if (len <= plen || len > OPEN_INBOX_MAX_NAME)
-        return 0;
-    if (memcmp(path, prefix, plen) != 0)
-        return 0;
-    const char *p = path + plen;
-    const char *slash = strchr(p, '/');
-    if (!slash || slash == p || slash[1] == '\0')
-        return 0;
-    for (const char *q = p; q < slash; ++q) {
-        if (*q < '0' || *q > '9')
-            return 0;
-    }
-    const char *name = slash + 1;
-    if (strchr(name, '/') != NULL || strstr(name, "..") != NULL)
-        return 0;
-    for (const char *q = name; *q; ++q) {
-        unsigned char c = (unsigned char)*q;
-        if (c < 0x20 || c == 0x7f || c == '\\' || c == '\'')
-            return 0;
-    }
-    return 1;
-}
-
-static void launch_open_handler(struct server_state *srv, const char *target_path) {
-    srv->last_activity_ns = monotonic_ns();
-    pid_t pid = fork();
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, 0);
-            (void)dup2(devnull, 1);
-            (void)dup2(devnull, 2);
-            if (devnull > 2)
-                close(devnull);
-        }
-        execl(srv->open_handler, srv->open_handler, target_path, (char *)NULL);
-        _exit(127);
-    }
-}
-
 static void poll_open_inbox(struct server_state *srv) {
-    if (!srv->hypercall || !srv->open_handler || !srv->open_handler[0])
-        return;
-    char name[OPEN_INBOX_MAX_NAME + 1];
-    for (size_t i = 0; i < sizeof(name); ++i)
-        ((volatile char *)name)[i] = 0;
-    uint64_t caps = (access("/grants", R_OK | X_OK) == 0) ? 1ULL : 0ULL;
-    uint64_t info = cranos_vmmcall(HC_OPEN_INBOX_POLL, (uint64_t)(uintptr_t)name, sizeof(name), caps);
-    if (!info || info == UINT64_MAX)
-        return;
-    size_t name_len = (size_t)(info & 0xFFFFFFFFULL);
-    uint64_t total_len = info >> 32;
-    if (name_len == 0 || name_len > OPEN_INBOX_MAX_NAME)
-        return;
-    name[name_len] = '\0';
-    if (total_len == OPEN_INBOX_DIRECT_PATH_SENTINEL) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        if (!is_safe_grant_path(name, name_len))
-            return;
-        launch_open_handler(srv, name);
-        return;
-    }
-    if (name_len > 96 || total_len > OPEN_INBOX_MAX_BYTES)
-        return;
-    if (!is_safe_open_name(name, name_len)) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        return;
-    }
-    (void)mkdir("/tmp/open", 0755);
-    char full_path[128];
-    int n = snprintf(full_path, sizeof(full_path), "/tmp/open/%s", name);
-    if (n <= 0 || (size_t)n >= sizeof(full_path)) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        return;
-    }
-    (void)unlink(full_path);
-    int fd = open(full_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        fprintf(stderr, "wl_headless: open-inbox create %s failed: %s\n", full_path, strerror(errno));
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        return;
-    }
-    static unsigned char buf[65536] __attribute__((aligned(4096)));
-    for (size_t p = 0; p < sizeof(buf); p += 4096)
-        ((volatile unsigned char *)buf)[p] = 0;
-    ((volatile unsigned char *)buf)[sizeof(buf) - 1] = 0;
-    uint64_t off = 0;
-    int ok = 1;
-    if (total_len == 0) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-    } else {
-        while (off < total_len) {
-            uint64_t want = total_len - off;
-            if (want > sizeof(buf))
-                want = sizeof(buf);
-            uint64_t got = cranos_vmmcall(HC_OPEN_INBOX_READ, (uint64_t)(uintptr_t)buf, off, want);
-            if (!got || got == UINT64_MAX || got > want) {
-                fprintf(stderr, "wl_headless: open-inbox read %s off=%llu got=%llu failed\n",
-                    name, (unsigned long long)off, (unsigned long long)got);
-                ok = 0;
-                break;
-            }
-            size_t written = 0;
-            while (written < (size_t)got) {
-                ssize_t w = write(fd, buf + written, (size_t)got - written);
-                if (w <= 0) {
-                    ok = 0;
-                    break;
-                }
-                written += (size_t)w;
-            }
-            if (!ok)
-                break;
-            off += got;
-        }
-    }
-    if (ok)
-        (void)fchmod(fd, 0444);
-    close(fd);
-    if (!ok) {
-        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
-        (void)unlink(full_path);
-        return;
-    }
-    launch_open_handler(srv, full_path);
+    if (srv->hypercall && cranos_inbox_poll(cranos_vmmcall))
+        srv->last_activity_ns = monotonic_ns();
 }
 
 static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
@@ -2552,6 +2499,11 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
     uint32_t kind = (uint32_t)(packed >> 48);
     uint32_t a = (uint32_t)((packed >> 24) & 0xffffffU);
     uint32_t b = (uint32_t)(packed & 0xffffffU);
+    if (kind == CRANOS_EV_KEYBOARD) {
+        // The layouts belong to all windows of the guest.
+        set_keyboard(srv, a, b);
+        return;
+    }
     struct surface_state *target = find_surface_by_local_win_id(srv, (uint32_t)local_win_id);
     if (!target)
         return;
@@ -2648,6 +2600,8 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
             target->is_maximized = (state_r10 & CRANOS_STATE_MAXIMIZED) != 0;
             target->wants_maximized = target->is_maximized;
+            target->is_fullscreen = (state_r10 & CRANOS_STATE_FULLSCREEN) != 0;
+            target->wants_fullscreen = target->is_fullscreen;
             target->is_resizing = (state_r10 & CRANOS_STATE_RESIZING) != 0;
             if (target->xdg_toplevel)
                 send_xdg_configure(target);
@@ -3133,6 +3087,10 @@ static void send_xdg_configure(struct surface_state *s) {
             if (s->is_maximized) {
                 uint32_t *st = wl_array_add(&states, sizeof(*st));
                 if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+            }
+            if (s->is_fullscreen) {
+                uint32_t *st = wl_array_add(&states, sizeof(*st));
+                if (st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
             }
             if (s->is_resizing) {
                 uint32_t *st = wl_array_add(&states, sizeof(*st));
@@ -4624,17 +4582,22 @@ static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, in
     if (s->v2_mapped)
         (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
 }
-static void toplevel_reconfigure(struct wl_client *c, struct wl_resource *r) {
-    (void)c;
-    struct surface_state *s = wl_resource_get_user_data(r);
-    if (s)
-        send_xdg_configure(s);
+static void set_fullscreen(struct surface_state *s, int on) {
+    if (!s)
+        return;
+    s->wants_fullscreen = on;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_FULLSCREEN, (uint64_t)on);
+    /* The program waits for an answer. The full-screen size follows when the desktop agrees. */
+    send_xdg_configure(s);
 }
-static void toplevel_set_fs(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) {
+static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) {
     (void)c; (void)o;
-    struct surface_state *s = wl_resource_get_user_data(r);
-    if (s)
-        send_xdg_configure(s);
+    set_fullscreen(wl_resource_get_user_data(r), 1);
+}
+static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    set_fullscreen(wl_resource_get_user_data(r), 0);
 }
 static void set_maximized(struct surface_state *s, int on) {
     if (!s)
@@ -4672,8 +4635,8 @@ static const struct xdg_toplevel_interface toplevel_impl = {
     .set_min_size = toplevel_set_min_size,
     .set_maximized = toplevel_set_maximized,
     .unset_maximized = toplevel_unset_maximized,
-    .set_fullscreen = toplevel_set_fs,
-    .unset_fullscreen = toplevel_reconfigure,
+    .set_fullscreen = toplevel_set_fullscreen,
+    .unset_fullscreen = toplevel_unset_fullscreen,
     .set_minimized = toplevel_set_minimized,
 };
 
@@ -4719,6 +4682,8 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     s->xdg_toplevel = tr;
     s->csd_mode = 1;
     s->wants_maximized = 0;
+    s->is_fullscreen = 0;
+    s->wants_fullscreen = 0;
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
 }
 
@@ -5449,43 +5414,6 @@ static int init_format_table(struct server_state *srv) {
     return 0;
 }
 
-static int init_xkb_keymap(struct server_state *srv) {
-    srv->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!srv->xkb_ctx)
-        return -1;
-    struct xkb_rule_names names = {
-        .rules = "evdev",
-        .model = "pc105",
-        .layout = "us",
-        .variant = "",
-        .options = "",
-    };
-    srv->xkb_keymap = xkb_keymap_new_from_names(srv->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (!srv->xkb_keymap)
-        return -1;
-    srv->xkb_state = xkb_state_new(srv->xkb_keymap);
-    if (!srv->xkb_state)
-        return -1;
-    char *str = xkb_keymap_get_as_string(srv->xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    if (!str)
-        return -1;
-    size_t len = strlen(str) + 1;
-    int fd = memfd_create("cranos-xkb-keymap", MFD_CLOEXEC);
-    if (fd < 0) {
-        free(str);
-        return -1;
-    }
-    if (write(fd, str, len) != (ssize_t)len) {
-        close(fd);
-        free(str);
-        return -1;
-    }
-    free(str);
-    srv->keymap_fd = fd;
-    srv->keymap_size = (uint32_t)len;
-    return 0;
-}
-
 static void configure_desktop(struct server_state *srv) {
     // A VR guest can start a launcher before its companion window.
     // Window selection also applies before connection and with pacing off.
@@ -5551,6 +5479,8 @@ static void present_cached_canvas(struct server_state *srv) {
 
 static int on_instant_present(int sig, void *data) {
     (void)sig;
+    // The desktop may have other layouts than at the time of the snapshot.
+    offer_layouts(data);
     present_cached_canvas((struct server_state *)data);
     return 0;
 }
@@ -5842,7 +5772,6 @@ int main(int argc, char **argv) {
     /* Default 1280x720 keeps width 64-px / 256-byte aligned (5120 B/row) for linear dmabufs. */
     srv.width = 1280;
     srv.height = 720;
-    srv.open_handler = getenv("CRANOS_OPEN_HANDLER");
     srv.last_activity_ns = monotonic_ns();
     srv.format_table_fd = -1;
     srv.keymap_fd = -1;
@@ -5957,9 +5886,11 @@ int main(int argc, char **argv) {
         perror("wl_headless: format_table");
         return 1;
     }
-    if (init_xkb_keymap(&srv) != 0) {
+    srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (srv.xkb_ctx && load_keymap(&srv, "us") == 0)
+        offer_layouts(&srv);
+    else
         fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
-    }
 
     srv.display = wl_display_create();
     if (!srv.display)

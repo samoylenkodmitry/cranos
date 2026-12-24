@@ -318,9 +318,16 @@ async fn next_program() -> Option<Candidate> {
     Some(found.swap_remove(first))
 }
 
+/// The usual start of this program does not touch its saved home. A preparation would change the home, and
+/// the click could not use it.
+fn leaves_home(entry: &Entry) -> bool {
+    entry.has_persistent_home() && crate::system_config::default_temporary(entry)
+}
+
 /// CranOS can start this program alone, without a headset and without a folder of the person.
 fn can_prepare(entry: &Entry) -> bool {
     entry.mounts.is_empty()
+        && !leaves_home(entry)
         && entry.program() != "zygote"
         && !entry.vrbus
         && entry.vr_grant.is_none()
@@ -400,6 +407,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
     match &mut job.phase {
         Phase::Starts => {
             let needed = job.wanted
+                || leaves_home(&job.entry)
                 || !catalog().contains(&job.entry)
                 || crate::session_end::is_active()
                 || crate::app_installer::is_installing()

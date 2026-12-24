@@ -268,6 +268,7 @@ where
     crate::audio::sync_from_system_config(saved.audio);
     cranos_shell::theme::set_look(saved.look);
     crate::keyboard::apply();
+    crate::prepare::look_again();
     Ok(saved)
 }
 

@@ -33,12 +33,12 @@ class CranosClient:
             except OSError:
                 pass
 
-    def _headers(self, extra: dict | None = None) -> dict:
+    def _headers(self, extra: dict | None = None, *, keep_alive: bool = True) -> dict:
         h = dict(extra or {})
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
         if not any(k.lower() == "connection" for k in h):
-            h["Connection"] = "keep-alive"
+            h["Connection"] = "keep-alive" if keep_alive else "close"
         return h
 
     def _acquire(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
@@ -61,8 +61,9 @@ class CranosClient:
                 pass
         if picked is not None:
             picked.timeout = timeout
-            if picked.sock is not None:
-                picked.sock.settimeout(timeout)
+            sock = getattr(picked, "sock", None)
+            if sock is not None:
+                sock.settimeout(timeout)
             return picked, True
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout), False
 
@@ -87,13 +88,18 @@ class CranosClient:
         extra_headers: dict | None = None,
         timeout: float = 20,
     ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
-        headers = self._headers(extra_headers)
+        # Only idempotent GET requests reuse pooled keep-alive sockets or retry a
+        # dropped pooled connection. Mutating requests (POST, DELETE, ...) always
+        # open a fresh connection and never retry automatically, so a lost reply
+        # after the server executed a write never duplicates side effects.
+        is_get = method.upper() == "GET"
+        headers = self._headers(extra_headers, keep_alive=is_get)
         wants_close = any(
             k.lower() == "connection" and "close" in str(v).lower()
             for k, v in headers.items()
         )
-        for attempt in range(2):
-            if attempt == 0 and not wants_close:
+        for attempt in range(2 if is_get else 1):
+            if attempt == 0 and is_get and not wants_close:
                 conn, reused = self._acquire(timeout)
             else:
                 with self._lock:
@@ -106,7 +112,12 @@ class CranosClient:
                 raw = resp.read()
                 status, reason, msg = resp.status, resp.reason, resp.headers
                 conn_hdr = (resp.getheader("Connection") or "").lower()
-                keep = not wants_close and not resp.will_close and "close" not in conn_hdr
+                keep = (
+                    is_get
+                    and not wants_close
+                    and not bool(getattr(resp, "will_close", False))
+                    and "close" not in conn_hdr
+                )
                 if keep:
                     self._release(conn)
                 else:
@@ -126,7 +137,7 @@ class CranosClient:
                     conn.close()
                 except OSError:
                     pass
-                if reused and attempt == 0:
+                if is_get and reused and attempt == 0:
                     continue
                 raise urllib.error.URLError(exc) from exc
             except http.client.HTTPException as exc:

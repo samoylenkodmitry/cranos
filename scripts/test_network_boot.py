@@ -11,6 +11,7 @@ import urllib.error
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
 from test_boot_timing import record
+from test_cranos_ctl import run_tests as run_cranos_ctl_tests
 from test_disk_faults_boot import Monitor
 from test_task_boot import probe
 
@@ -63,6 +64,7 @@ def run(efi, mode):
 
         def check(port):
             if mode == "multi":
+                run_cranos_ctl_tests()
                 wait("DHCP lease IP=10.0.3.15", timeout=20)
                 wait("DHCP lease IP=10.0.2.15", timeout=20)
                 client_a = CranosClient("127.0.0.1", port_a)

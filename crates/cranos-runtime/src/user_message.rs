@@ -179,6 +179,7 @@ pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
         "LINUX.CFG" => String::from("The list of programs"),
         "CRANVR.JSN" => String::from("The settings of CranVR"),
         "WIFI.KEY" | "WIFI.BAK" => String::from("The Wi-Fi networks"),
+        crate::document::SECRET_FILE_NAME => String::from("The addresses of opened files"),
         _ => format!("The file {}", sanitize_short(file, MAX_FILE_CHARS, "of a program")),
     };
     let why = if raw_reason.contains("free cluster") || raw_reason.contains("full") {

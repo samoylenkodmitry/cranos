@@ -5497,7 +5497,7 @@ pub enum OpenHandoff {
     /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
     CopiedFile(String, Vec<u8>),
     /// Zero-copy live VFS capability grant mounted at `/grants/1/<name>`.
-    LiveGrant { host_path: String, is_dir: bool },
+    LiveGrant(crate::vfs_ro::PendingGrant),
     /// The address of a page or a mail.
     Link(String),
 }
@@ -5524,10 +5524,7 @@ pub async fn run_installed_with_handoff(
         None
     };
     let initial_grant = match handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => Some(crate::vfs_ro::PendingGrant {
-            host_path: host_path.clone(),
-            is_dir: *is_dir,
-        }),
+        Some(OpenHandoff::LiveGrant(grant)) => Some(grant.clone()),
         _ => None,
     };
     let _vr_guest_guard = ActiveVrGuestGuard::new(target.vrbus);
@@ -5746,7 +5743,6 @@ pub async fn run_installed_with_handoff(
     {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
-            target.program(),
             image,
             home_proof,
             guest_mem_mib,
@@ -5762,12 +5758,15 @@ pub async fn run_installed_with_handoff(
                     )
             })
         })
-        // The program changes its home without a trace in the proof. After a loss of power the same
-        // copy must not continue again. The mark does this work for a home folder.
-        .filter(|_| target.home.is_none() || crate::vm_snapshot_store::forget(&app_key))
     } else {
         None
     };
+    // The program changes its home without a trace in the proof. After a loss of power the same
+    // copy must not continue again. The mark does this work for a home folder.
+    let stays = app_snap_candidate.is_some()
+        && target.home.is_some()
+        && !crate::vm_snapshot_store::forget(&app_key).await;
+    let app_snap_candidate = app_snap_candidate.filter(|_| !stays);
     // The template is large too. A program with its own memory does not need it.
     let base_snap_candidate = if app_snap_candidate.is_none()
         && base_compatible_target
@@ -5804,11 +5803,9 @@ pub async fn run_installed_with_handoff(
     if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
-        if (!is_base_template && target.has_persistent_home())
-            || (!allow_app_snap && !is_zygote)
-        {
+        if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
             let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
-            let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+            let _ = crate::vm_snapshot_store::forget(&app_key).await;
         }
         let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
             && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
@@ -5989,7 +5986,7 @@ pub async fn run_installed_with_handoff(
     }
     if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
-        let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+        let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }
     let guest_kernel = if direct_gpu_hw.is_none()
         && has_trimmed_kernel().await

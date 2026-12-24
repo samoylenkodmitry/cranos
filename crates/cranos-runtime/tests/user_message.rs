@@ -353,6 +353,8 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
     assert_eq!(text, "The settings will be lost at a restart. The boot disk does not work.");
     let text = file_not_saved("/esp0/EFI/cranos/linux.cfg", "ESP FAT32 volume out of free clusters");
     assert_eq!(text, "The list of programs will be lost at a restart. The boot partition is full.");
+    let text = file_not_saved("/esp0/EFI/cranos/OPENED.KEY", "NVMe command timeout");
+    assert_eq!(text, "The addresses of opened files will be lost at a restart. The boot disk does not work.");
     let long = format!("/data0/{}.txt", "a long name ".repeat(20));
     for path in ["/esp0/NEW.CFG", "", &long] {
         assert_clean_toast(&file_not_saved(path, "the NVMe disk is busy"));

@@ -101,8 +101,8 @@ fn normalize_esp_components(path: &str) -> Vec<&str> {
 }
 
 /// Returns `true` if `path` refers to a private Wi-Fi credential store file (`WIFI.KEY`,
-/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`) or to the HTTP token
-/// of a boot volume (`EFI/cranos/token` and its backup).
+/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`), or to one of the
+/// [`BOOT_VOLUME_SECRETS`].
 ///
 /// Used on reads, directory listings, and writes across all public file surfaces.
 pub fn is_restricted_secret_path(path: &str) -> bool {
@@ -119,9 +119,12 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
     is_secret_of_boot_volume(path)
 }
 
-/// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen
-/// and its wrong attempts.
-const BOOT_VOLUME_SECRETS: [&str; 6] = ["token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK"];
+/// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
+/// its wrong attempts and the secret for the addresses of opened files. Each one can have a backup.
+const BOOT_VOLUME_SECRETS: [&str; 8] = [
+    "token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", crate::document::SECRET_FILE_NAME,
+    "OPENED.BAK",
+];
 
 /// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots
 /// and spaces at the end of a FAT name.

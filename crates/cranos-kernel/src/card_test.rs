@@ -13,7 +13,7 @@ use cranos_runtime::session_end::{Goal, Origin};
 
 use crate::cpu::{self, now_nanos};
 use crate::gpu_status::GpuStatus;
-use crate::svm::{self, GRAPHICS_KERNEL_PATH, TestCard};
+use crate::svm::{self, GPU_SERVICE_LINUX_CMDLINE, GRAPHICS_KERNEL_PATH, TestCard};
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, fb, gpu_bridge, iommu, power, session_end, smp};
 
@@ -83,7 +83,11 @@ pub fn run_before(goal: Goal) {
     // The emulator has no card for a guest. The test then shows only its own steps.
     let has_card = iommu::probe_ivrs().is_ok();
     let window = Window::fill(if has_card { request.window_mib } else { 0 });
+    let size = window.as_ref().map_or(0, |w| w.0.bytes() >> 20);
     let card = if has_card { TestCard::WithReset(window.as_ref().map(|w| w.0)) } else { TestCard::None };
+    // The start of the graphics service, also without a card.
+    let command_line =
+        format!("{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={} cranos.window={size}", cpu::tsc_hz() / 1000);
     let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
     let result = svm::boot_linux_bzimage_from_ext4(
@@ -92,7 +96,7 @@ pub fn run_before(goal: Goal) {
         Some(&request.image),
         2048,
         40_000_000,
-        None,
+        Some(&command_line),
         card,
         Some(request.seconds),
     );
@@ -101,7 +105,7 @@ pub fn run_before(goal: Goal) {
     let result = result.unwrap_or_else(|why| format!("no result: {why}"));
     let took = now_nanos().saturating_sub(begin) / 1_000_000;
     let window = match window {
-        Some(window) => format!("Window of {} MiB, unchanged: {}.", window.0.bytes() >> 20, window.is_unchanged()),
+        Some(window) => format!("Window of {size} MiB, unchanged: {}.", window.is_unchanged()),
         None => format!("No window ({} MiB requested).", request.window_mib),
     };
     save(&format!("{}\nThe test took {took} ms. {window}\n{result}", String::from_utf8_lossy(&text)));

@@ -231,8 +231,10 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
         if now - told > 20:
             told = now
             say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halts={state['hlt_count']} "
-                f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB")
-        time.sleep(0.02)
+                f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB "
+                f"copy_refused={state['copy_refused']!r} store_error={state['store_error']!r}")
+        # Each look takes time from the processor of Windows.
+        time.sleep(0.02 if stored else 0.5)
     off = agent["clock_off_ms"]
     assert off is not None and abs(off) < 1000, f"the clock of Windows is {off} ms off"
     windows = [one["app"] for one in guest.call("/desktop")["windows"] if one.get("open", True)]

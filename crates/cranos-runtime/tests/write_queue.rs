@@ -105,7 +105,10 @@ fn a_video_leaves_the_settings_their_place() {
     queue.push(video("ONE.MP4", 96)).unwrap();
     assert_eq!(queue.push(video("TWO.MP4", 33)), Err(FULL));
     queue.push(video("TWO.MP4", 32)).unwrap();
+    // No caller of a small change waits for a video of another one.
+    assert_eq!((queue.number(), queue.number_of_small()), (2, 0));
     queue.push(change("A", &"x".repeat(16 << 20))).unwrap();
+    assert_eq!((queue.number(), queue.number_of_small()), (3, 3));
     assert_eq!(queue.push(change("B", "x")), Err(FULL));
     let order: Vec<_> = std::iter::from_fn(|| {
         let change = queue.begin()?;

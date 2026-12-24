@@ -39,6 +39,8 @@ pub struct WriteQueue {
     changes: VecDeque<(u64, Change)>,
     writes: bool,
     pushed: u64,
+    /// The number of the newest change that is no new large file.
+    small: u64,
     ended: u64,
     /// The first and the last number of a change that did not reach the disk.
     failures: VecDeque<(u64, u64, Error)>,
@@ -50,6 +52,7 @@ impl WriteQueue {
             changes: VecDeque::new(),
             writes: false,
             pushed: 0,
+            small: 0,
             ended: 0,
             failures: VecDeque::new(),
         }
@@ -70,6 +73,9 @@ impl WriteQueue {
         }
         self.changes.truncate(others);
         self.pushed += 1;
+        if !is_new {
+            self.small = self.pushed;
+        }
         self.changes.push_back((self.pushed, change));
         Ok(())
     }
@@ -123,6 +129,12 @@ impl WriteQueue {
     /// The number of the newest change. See [`Self::result`].
     pub fn number(&self) -> u64 {
         self.pushed
+    }
+
+    /// The number of the newest change of a small file. A picture has its own caller, so nobody else waits
+    /// for it.
+    pub fn number_of_small(&self) -> u64 {
+        self.small
     }
 
     /// The result of a change. `None`: it still waits.

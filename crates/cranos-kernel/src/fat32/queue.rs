@@ -129,9 +129,9 @@ pub(crate) fn take_failure() -> Option<(String, &'static str)> {
     FAILED.lock().unwrap_or_else(|e| e.into_inner()).pop()
 }
 
-/// The number of the newest change. See [`result`].
+/// The number of the newest change of [`save`]. See [`result`].
 pub(crate) fn number() -> u64 {
-    queue().number()
+    queue().number_of_small()
 }
 
 /// The result of a change. `None`: it is not on the disk yet.

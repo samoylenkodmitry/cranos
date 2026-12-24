@@ -6008,13 +6008,7 @@ impl HttpClient {
         http_conn_token(conn_idx).map(|token| Self { conn_idx, token })
     }
 
-    /// Sends the answer now. Its text tells what the disk did, so it waits for no change.
     pub fn answer(self, body: &str) {
-        if let Some(conn) = NET_STATE.lock().as_mut().and_then(|net| net.api_conns.get_mut(self.conn_idx))
-            && conn.generation == self.token
-        {
-            conn.changes_before = u64::MAX;
-        }
         finish_http_response_for(self.conn_idx, self.token, "200 OK", "application/json", body.as_bytes());
     }
 }

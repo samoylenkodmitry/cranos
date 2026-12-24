@@ -1,5 +1,5 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, app_launch_failure, file_open_status, gpu_busy_notice,
+    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_open_status, gpu_busy_notice,
     network_refresh_failure, windows_vm_failure,
 };
 
@@ -313,4 +313,14 @@ fn file_open_status_hides_transport_and_distinguishes_live_file_from_copy() {
     assert_clean_toast(&copy_running);
     assert!(copy_running.contains("copy"));
     assert!(copy_running.contains("edits only change the copy"));
+}
+
+#[test]
+fn an_ended_program_has_its_name_and_no_word_about_the_start() {
+    assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
+    for name in ["", "Two\nlines", &"long name ".repeat(30)] {
+        let title = app_ended(name);
+        assert_clean_toast(&title);
+        assert!(!title.contains("start"), "{title:?}");
+    }
 }

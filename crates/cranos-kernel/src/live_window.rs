@@ -4419,9 +4419,10 @@ pub fn status_json() -> String {
             .iter()
             .map(|item| {
                 format!(
-                    r#"{{"surface_id":{},"instance":{},"frames":{},"consumed":{},"focused":{}}}"#,
+                    r#"{{"surface_id":{},"instance":{},"saved":{},"frames":{},"consumed":{},"focused":{}}}"#,
                     item.channel.id.surface,
                     item.channel.id.instance,
+                    item.saved,
                     item.channel.frames,
                     item.channel.consumed,
                     item.focused,

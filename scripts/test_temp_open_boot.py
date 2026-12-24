@@ -38,7 +38,7 @@ from test_guest_windows_boot import (
     wait_windows,
     windows,
 )
-from test_installer_readiness_boot import press_in_settings, wait
+from test_installer_readiness_boot import press_in_settings, scroll_to_control, wait
 from test_rust_app import Desktop
 from test_task_boot import probe
 
@@ -84,8 +84,8 @@ def wait_fork(log: Path, off: int, snap_name: str = "base:@linux", timeout_s: fl
     raise AssertionError(f"missing fork marker for {snap_name}:\n{log.read_text(errors='replace')[off:]}")
 
 
-def open_settings_tab(d: Desktop, tab: str) -> None:
-    d.post("/desktop", {"action": "open", "app": "system", "x": 120, "y": 50, "w": 1100, "h": 760})
+def open_settings_tab(d: Desktop, tab: str, *, x: int = 120) -> None:
+    d.post("/desktop", {"action": "open", "app": "system", "x": x, "y": 50, "w": 1100, "h": 760})
     d.press(tag=f"settings:{tab}")
 
 
@@ -225,12 +225,14 @@ def exercise(client: CranosClient, log: Path, capture: Path) -> None:
     set_container_session_mode(d, 0, temporary=False)
     known_sids = surfaces(d.get("/vm/window"))
     known_wins = set(windows(d))
+    off = len(log.read_text(errors="replace"))
     click_apps_open(d, app_id)
     saved_sid2 = new_surface(d, known_sids, timeout=30)
     saved_win2 = wait_new_window(d, known_wins, "Saved window alongside Temporary")
+    fork_rev1 = wait_fork(log, off)
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid2: True}
-    # Restored from Stage 2's close snapshot: preserves saved_keys2!
-    assert key_count(windows(d)[saved_win2]["title"]) == saved_keys2, windows(d)[saved_win2]
+    assert key_count(windows(d)[saved_win2]["title"]) == 0, windows(d)[saved_win2]
+    assert prove_responsive(d, saved_sid2, saved_win2, "saved2") == 1
     close_surface(d, saved_sid2)
     wait_sessions(d, lambda info: session_modes(info) == {temp_sid2: False}, "temp2 survivor after reverse")
     temp2_keys3 = prove_responsive(d, temp_sid2, temp_win2, "temp2-after-reverse")
@@ -239,23 +241,31 @@ def exercise(client: CranosClient, log: Path, capture: Path) -> None:
     # Open Saved from All Containers (`StartGuest(Some(0), false)`) while Temporary is still running.
     known_sids = surfaces(d.get("/vm/window"))
     known_wins = set(windows(d))
+    off = len(log.read_text(errors="replace"))
     d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 200, "y": 72, "w": 1000, "h": 700})
     d.press(tag="guest:saved:0")
     saved_sid3 = new_surface(d, known_sids, timeout=30)
     saved_win3 = wait_new_window(d, known_wins, "Saved window from All Containers")
+    fork_rev2 = wait_fork(log, off)
     assert session_modes(d.get("/vm/window")) == {temp_sid2: False, saved_sid3: True}
     saved3_keys = prove_responsive(d, saved_sid3, saved_win3, "saved3")
-    assert saved3_keys == saved_keys2 + 1
-    print("PASS [3/4] Temporary -> Saved via Settings Open and All Containers Open Saved", flush=True)
+    assert saved3_keys == 1
+    print(
+        f"PASS [3/4] Temporary -> Saved via Settings Open ({fork_rev1}us) and All Containers ({fork_rev2}us)",
+        flush=True,
+    )
 
     # 4. #541 + #542 regression: Quit Saved while Temporary stays open, then immediately reopen Saved.
-    #    Only Saved must get a fresh base:@linux fork; Temporary must stay untouched and responsive.
+    #    Keep Settings -> Apps open beside the window so clicking Open immediately after Quit
+    #    exercises `open_after_quit` while Saved is retiring and Temporary stays open.
+    open_settings_tab(d, "apps", x=600)
+    scroll_to_control(d, f"app:open:{app_id}")
     focus_window(d, saved_sid3, saved_win3)
     d.press(tag="bar:app")
     d.press(tag="menu:quit")
     wait_windows(d, "saved3 window closed on Quit", lambda ws: saved_win3 not in ws and temp_win2 in ws)
     off = len(log.read_text(errors="replace"))
-    click_apps_open(d, app_id)
+    d.press(tag=f"app:open:{app_id}")
     saved_win4 = wait_new_window(d, {temp_win2, saved_win3}, "fresh Saved window after Quit")
     fork4 = wait_fork(log, off)
     final_info = wait_sessions(

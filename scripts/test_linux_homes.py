@@ -152,8 +152,8 @@ def check(client, capture, phase, volume, delay, log):
             time.sleep(.15)
         assert arena_bytes(d) == 0 and not d.get("/vm/snapshots")["snapshots"]
 
-    def wait(label, predicate):
-        deadline = time.monotonic() + 35
+    def wait(label, predicate, seconds=35):
+        deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             assert state()["active"]
             if predicate(d.screen(phase + "-" + label)):
@@ -205,7 +205,9 @@ def check(client, capture, phase, volume, delay, log):
         # The place of the dialog in the window of the guest depends on the size of the window.
         wait("winecfg", lambda b: region(b, 264, 137, 1120, 700).count(b"\xff\xff\xff") > 33000)
         with volume.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
-            assert disk.find(b"cran-written\r\n") != -1
+            # Linux can keep a change in the memory for 30 seconds.
+            newest = b"cran-reopened\r\n" if phase == "wine-restart" else b"cran-written\r\n"
+            wait("write of Windows", lambda b: disk.find(newest) != -1, 60)
             assert (disk.find(b"cran-reopened\r\n") != -1) == (phase == "wine-restart")
         print("PASS", phase, "Windows prefix and Wine configuration", flush=True)
         return

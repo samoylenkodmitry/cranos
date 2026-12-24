@@ -31,6 +31,8 @@ use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
 use cranos_runtime::win_platform::VirtualRtc;
 
+pub(crate) mod linux_base;
+
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
 pub(crate) const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
@@ -4222,6 +4224,9 @@ async unsafe fn run_guest_sliced_ex(
     }
 
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
+    if smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY) {
+        mmio_bus.hide_disks_before_fork();
+    }
     if use_demand_ram {
         mmio_bus.enable_balloon(ram_size, initial_scrub_bytes);
     }
@@ -6477,6 +6482,25 @@ async fn workspace_job_ex(
     let (bzimage, k_cached) = read_vm_boot_asset(kernel_path, MAX_BZIMAGE_BYTES).await?;
     let (mut initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
     let is_template = smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key.starts_with("base:"));
+    let diskless = smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY);
+    if diskless && (window.is_some() || blk_ro_path.is_some() || direct_gpu_hw.is_some()
+        || !files.is_empty() || GUEST_TOOLS.is_empty() || requested_vcpus < 2
+        || kernel_path != TRIMMED_APP_KERNEL_PATH
+        || smp_snapshot_capture.as_ref().unwrap().image != linux_base::identity(&bzimage, &initrd).await)
+    {
+        return Err(String::from("expected an empty Linux guest with matching boot files"));
+    }
+    // Kept programs and matching per-image templates have already had first choice.
+    // A common checkpoint has no mounted disk, so it can use the ordinary workspace
+    // protocol, including a file, a Wine command or a shared group's first launch.
+    let mut linux_restore = if matches!(window, Some(Window::Application(..)))
+        && kernel_path == TRIMMED_APP_KERNEL_PATH && direct_gpu_hw.is_none()
+        && !GUEST_TOOLS.is_empty() && !is_template
+    {
+        linux_base::restore(&bzimage, &initrd, mem_mib, requested_vcpus).await
+    } else {
+        None
+    };
     // A build job has no programs. It keeps the files of its image.
     if (window.is_some() || is_template) && !GUEST_TOOLS.is_empty() {
         initrd = alloc::sync::Arc::new(GUEST_TOOLS.append_to(&initrd));
@@ -6493,7 +6517,7 @@ async fn workspace_job_ex(
         Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?),
         _ => None,
     };
-    if let Some(cfg) = &smp_snapshot_capture {
+    if !diskless && let Some(cfg) = &smp_snapshot_capture {
         let mut current = match opened_blk_ro.as_mut() {
             Some(file) => read_later(|| file.snapshot_image()).await,
             None => None,
@@ -6617,6 +6641,12 @@ async fn workspace_job_ex(
         (blk, None)
     };
     let smp_vcpu_count = smp_vcpus.as_ref().map_or(1usize, |(r, _)| r.len());
+    if smp_vcpu_count != requested_vcpus as usize {
+        if diskless {
+            return Err(String::from("no processor slot for the Linux checkpoint"));
+        }
+        linux_restore = None;
+    }
     let mp_tables = if smp_vcpu_count >= 2 {
         let leaf1 = ring0::cpuid_read(1, 0);
         Some(cranos_runtime::mp_table::build_mp_tables(
@@ -6654,6 +6684,11 @@ async fn workspace_job_ex(
             "{base_cmd}{x2apic_opt} lpj={calibrated_lpj} tsc_early_khz={}",
             crate::cpu::tsc_hz() / 1000
         )
+    };
+    let command_line = if diskless {
+        format!("{command_line} rdinit=/tools/cranos_snap_wait -- --linux-base")
+    } else {
+        command_line
     };
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
@@ -6736,11 +6771,11 @@ async fn workspace_job_ex(
             true,
             window,
             RunGuestExtras {
-                demand_premap: initrd_premap,
+                demand_premap: if linux_restore.is_some() { None } else { initrd_premap },
                 storage_service: None,
                 snapshot_capture: None,
                 smp_snapshot_capture,
-                snapshot_restore: None,
+                snapshot_restore: linux_restore,
             },
         ).await?
     };

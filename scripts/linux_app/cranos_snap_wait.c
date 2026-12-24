@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/random.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,6 +33,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1015,6 +1017,35 @@ static int run_wait_socket(int argc, char **argv, int idx) {
     }
 }
 
+/* The host boots this PID 1 from the initramfs with both block devices absent.
+ * The kernel has registered its platform slots. No application file has been read.
+ * Each clone gets its own devices before the normal /init probes the root disk. */
+static int run_linux_base(void) {
+    static struct cranos_snap_cookie cookie __attribute__((aligned(4096)));
+    memcpy(cookie.magic, "CRNSCKY1", 8);
+    cookie.version = SNAPSHOT_COOKIE_VERSION;
+    if (mlock(&cookie, sizeof cookie) != 0) return 1;
+    if (vmcall2(HC_SNAPSHOT_READY, (uintptr_t)&cookie,
+                SNAP_FLAG_BASE_TEMPLATE | SNAP_FLAG_EXIT_AFTER_CAPTURE) != 1 ||
+        !cookie.restore_gen) return 1;
+
+    (void)mkdir("/dev", 0755);
+    (void)mkdir("/sys", 0755);
+    if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0 ||
+        mount("sysfs", "/sys", "sysfs", 0, NULL) != 0) return 1;
+    /* A cloned random generator must absorb host entropy before any app starts. */
+    int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || write(fd, cookie.rng64, sizeof cookie.rng64) != sizeof cookie.rng64 ||
+        ioctl(fd, RNDRESEEDCRNG, 0) != 0) return 1;
+    close(fd);
+    /* A kernel with virtio-mmio built in saw empty slots. A modular kernel
+     * will probe them when /init loads the driver. */
+    (void)bind_unbound_virtio_mmio_devices();
+    if (umount("/sys") != 0 || umount("/dev") != 0) return 1;
+    execl("/init", "/init", (char *)NULL);
+    return 1;
+}
+
 static int run_base_template(void) {
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -1156,6 +1187,8 @@ static void ask_program(struct kept_program kept, char *zone, size_t size) {
 }
 
 int main(int argc, char **argv) {
+    if (getpid() == 1 && argc == 2 && !strcmp(argv[1], "--linux-base"))
+        return run_linux_base();
     int exit_after_capture = 0;
     int test_init = 0;
     int live_session = 0;

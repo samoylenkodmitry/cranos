@@ -1323,6 +1323,7 @@ struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
+    prepare_linux: bool,
     warmed_base_pool: bool,
     base_pool_after_ns: u64,
 }
@@ -1337,6 +1338,7 @@ impl BootAutostart {
             },
             net_deadline_ns: None,
             prewarmed_gpu: false,
+            prepare_linux: enabled,
             warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
             base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
         }
@@ -1347,6 +1349,11 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
+        // The first launch of any app can use the same guest, even after a power-off.
+        // Check again after installation when the catalog was empty at startup.
+        if self.prepare_linux && !live_window::catalog().is_empty() && tools::prepare_linux_base() {
+            self.prepare_linux = false;
+        }
         if self.pending.is_empty() {
             if !live_window::has_apps() {
                 tools::renew_old_template();

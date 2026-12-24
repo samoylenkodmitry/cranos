@@ -3335,11 +3335,31 @@ fn image_identity(image: &str) -> Result<cranos_runtime::vm_snapshot::SnapshotIm
 }
 
 /// The memory and the processors of a template.
-fn template_size() -> (usize, u8) {
+pub(crate) fn template_size() -> (usize, u8) {
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
     (sized.virtual_ram_mib, sized.vcpus)
+}
+
+/// Uses an ordinary cancellable guest slot. A full machine retries once it has room.
+pub fn prepare_linux_base() -> bool {
+    let (mem_mib, vcpus) = template_size();
+    if vcpus < 2 || !crate::svm::is_supported() || crate::svm::GUEST_TOOLS.is_empty() {
+        return true;
+    }
+    if crate::mem::free_guest_ram_bytes() < 1 << 30 {
+        return false;
+    }
+    let mut jobs = guests();
+    let Ok(slot) = free_slot(&mut jobs) else { return false };
+    let Some(preparation) = crate::svm::linux_base::Preparation::begin() else { return true };
+    let id = cranos_runtime::lifecycle::allocate_id();
+    slot.start(|| (id, async move {
+        if let Err(reason) = preparation.run(mem_mib, vcpus).await {
+            crate::kprintln!("[linux-base] preparation skipped: {reason}");
+        }
+    })).is_ok()
 }
 
 /// Makes the template of an image unless it is there. Returns the number of the job. The job reads the

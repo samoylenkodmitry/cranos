@@ -1555,6 +1555,15 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        // Rebuilding a system checkpoint must never displace a user's session.
+        if key == crate::linux_base::KEY {
+            let at = self.find_free_region(capacity_bytes, need_bytes, Some(key))?;
+            if self.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS && !self.slots.iter().any(|s| s.app_key == key) {
+                return None;
+            }
+            self.slots.retain(|s| s.app_key != key);
+            return Some((at, Vec::new()));
+        }
         self.slots.retain(|s| s.app_key != key);
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
         self.slots.sort_by_key(|s| s.generation);

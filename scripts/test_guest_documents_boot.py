@@ -69,7 +69,9 @@ hold*)
         # Three processes work at the same time, on more than one processor.
         while { printf 'y' >> "$f"; } 2>/dev/null; do :; done &
         while { printf 'z' > "$d/new"; } 2>/dev/null; do rm -f "$d/new"; done &
-        while { printf 'x' >> "$f"; } 2>/tmp/e; do :; done; wait; report "stopped $(< /tmp/e)"
+        while { printf 'x' >> "$f"; } 2>/tmp/e; do :; done; wait
+        sleep 5  # The list of the open files shows this program until its end.
+        report "stopped $(< /tmp/e)"
     fi
     report "refused" ;;
 esac
@@ -244,14 +246,17 @@ def first_boot(t, disk, addresses):
     [stop] = [c for c in t.d.controls(clickable=True) if c["tag"].startswith("file:stop:")]
     answered = t.d.get("/storage/service")["file_requests"]["answered"]
     t.d.press(tag=stop["tag"])
+    pressed = time.monotonic()
     # A write that runs ends before the answer to the person.
     t.wait("the answer", lambda: sum("Editor can only read this file" in label for label in t.labels()) == 1)
+    print(f"  the right ended after {time.monotonic() - pressed:.2f} s", flush=True)
     size = vfs(t.d.client, "stat", f"{FOLDER}/hold.txt")
     time.sleep(1)
     assert vfs(t.d.client, "stat", f"{FOLDER}/hold.txt") == size, "a write came after the answer to the person"
     assert answered > 100, t.d.get("/storage/service")
     t.wait("the end of the writes of the first program",
            lambda: "REPORT hold.txt stopped" in t.log.read_text(errors="replace"))
+    print(f"  the program knows it after {time.monotonic() - pressed - 5:.2f} s", flush=True)
     t.wait("no hidden file", lambda: not t.hidden())
     print(f"PASS the second program could only read, and the person stopped the first one at {size}", flush=True)
 
@@ -306,6 +311,7 @@ def main():
         tmp = Path(directory)
         service = tmp / "service"
         shutil.copytree(HERE / "storage_service", service)
+        (tmp / "linux_app").symlink_to(HERE / "linux_app")  # The service uses a header from there.
         if args.storage_source:
             shutil.copyfile(args.storage_source, service / "storage_svc.c")
         subprocess.run(["bash", service / "build_storage_initrd.sh", tmp / "STORAGE.CPO"], check=True,

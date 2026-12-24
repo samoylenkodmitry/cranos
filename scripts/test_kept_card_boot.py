@@ -6,6 +6,7 @@ start. The service of this test draws with the processor (gpu_service/build_soft
 nothing about the driver or the speed of a card.
 
 1. A program that draws without a pause goes on three times. Another program gets nothing of its memory.
+   The worker of the local model opens the card, computes and leaves beside waiting and open programs.
 2. A person ends a waiting program in Settings.
 3. No place is free for one more program. The program with the longest wait ends. A program that does not
    close stays open, and the next one ends.
@@ -173,6 +174,32 @@ def go_on(session):
         session.close(surface)
     print("PASS two programs wait and go on together with their own memory", flush=True)
     return runs
+
+
+def model_beside(session, runs):
+    """The worker of the local model uses the same service. No program loses its card or its place."""
+    def compute():
+        answer = session.desktop.post("/vm/card_smoke", {})
+        service = session.service()
+        assert answer["ok"] and "window=" in answer["smoke"], answer
+        assert not service["card_open"] and not service["card_lost"], service
+
+    compute()
+    assert session.kept() == ["cube1", "cube2"], session.service()
+    surface, run = session.start("cube1", 20)
+    assert run == runs["cube1"], f"a new run {run} after {runs['cube1']}"
+    compute()
+    before = session.check(run)[1]
+    wait_for("next check beside the worker", lambda: session.check(run)[1] > before + 1, 30)
+    session.close(surface)
+    compute()
+    # The program with the shorter wait stands last.
+    assert session.kept() == ["cube2", "cube1"], session.service()
+    for name in ("cube1", "cube2"):
+        surface, run = session.start(name, 20)
+        assert run == runs[name], f"a new run {run} after {runs[name]}"
+        session.close(surface)
+    print("PASS the worker of the model computes beside waiting and open programs", flush=True)
 
 
 def end_in_settings(session, runs):
@@ -348,6 +375,7 @@ def restart(session):
 
 def first_boot(session):
     runs = go_on(session)
+    model_beside(session, runs)
     end_in_settings(session, runs)
     full_card(session)
     lose_service(session)

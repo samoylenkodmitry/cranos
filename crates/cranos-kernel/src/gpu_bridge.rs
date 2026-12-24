@@ -1605,7 +1605,8 @@ pub fn free_client_places() -> usize {
     let guard = lock_state_ro();
     match &*guard {
         ServiceState::Active(svc) if is_service_ready() && !svc.stopping => {
-            MAX_VENUS_CLIENTS.saturating_sub(svc.refcount as usize)
+            // The model holds the service, not a place.
+            MAX_VENUS_CLIENTS.saturating_sub(svc.refcount - usize::from(svc.card_ref_held))
         }
         _ => 0,
     }

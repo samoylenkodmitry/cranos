@@ -317,7 +317,8 @@ def used_profile(args, out):
                 f"+mount=results=/vol0/cranos/{NAME}:rw First\n")
 
         def first(person):
-            measure(person, "page", "folder", "/vol0/cranos")
+            with person.steps("first-start"):
+                measure(person, "page", "folder", "/vol0/cranos")
             time.sleep(15)  # The end of the emulator is a power cut for the disk.
 
         boot(tmp, args, disk, rows, first)

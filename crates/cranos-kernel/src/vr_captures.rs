@@ -618,15 +618,6 @@ pub fn capture_count() -> usize {
     store_lock().entries.len()
 }
 
-pub fn ram_only_capture_count() -> usize {
-    ensure_hydrated();
-    store_lock()
-        .entries
-        .iter()
-        .filter(|e| e.persisted_path.is_none())
-        .count()
-}
-
 // ============================================================================
 // Lossless PNG Screenshots & Freehand Polygon Cutouts
 // ============================================================================

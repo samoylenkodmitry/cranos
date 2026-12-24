@@ -4582,6 +4582,9 @@ impl NetStack {
                 && let Some(name) = v.get("name").and_then(|x| x.as_str())
                 && !name.is_empty()
             {
+                if name == cranos_runtime::linux_base::KEY {
+                    crate::svm::linux_base::request();
+                }
                 let store_removed = if let Some(key) = name.strip_prefix("app:") {
                     crate::vm_snapshot_store::delete_slot(key)
                 } else {
@@ -4589,6 +4592,7 @@ impl NetStack {
                 };
                 usize::from(crate::vm_snapshot_host::delete_snapshot(name) || store_removed)
             } else {
+                crate::svm::linux_base::request();
                 crate::vm_snapshot_host::clear_snapshots() + crate::vm_snapshot_store::clear_slots()
             };
             let body = format!(

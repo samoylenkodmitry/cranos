@@ -550,7 +550,9 @@ pub fn step_prefetch() -> Option<String> {
         let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
-            if used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
+            // Linux preparation checks the system itself. Older bases contain app disks.
+            if slot.app_key.starts_with("base:")
+                || used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
                 || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
             {
                 continue;

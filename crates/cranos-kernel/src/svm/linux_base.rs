@@ -11,6 +11,21 @@ use cranos_runtime::vm_snapshot::{SnapshotCookie, SnapshotImage};
 
 const INITRD: &str = "/EFI/cranos/CRANOSBL.CPO";
 static PREPARING: AtomicBool = AtomicBool::new(false);
+static REQUESTED: AtomicBool = AtomicBool::new(true);
+
+/// Clearing saved memory also discards Linux. Rebuild it in the desktop loop.
+pub(crate) fn request() {
+    REQUESTED.store(true, Ordering::Release);
+}
+
+pub(crate) fn poll() {
+    if !REQUESTED.load(Ordering::Acquire) || crate::live_window::catalog().is_empty() {
+        return;
+    }
+    if REQUESTED.swap(false, Ordering::AcqRel) && !crate::tools::prepare_linux_base() {
+        request();
+    }
+}
 
 /// Dropping a cancelled job must release launches waiting for it.
 pub(crate) struct Preparation;
@@ -23,11 +38,15 @@ impl Drop for Preparation {
 
 impl Preparation {
     pub(crate) fn begin() -> Option<Self> {
-        PREPARING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).ok().map(|_| Self)
+        PREPARING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
     }
 
     pub(crate) async fn run(self, mem_mib: usize, vcpus: u8) -> Result<(), String> {
-        let (kernel, _) = super::read_vm_boot_asset(TRIMMED_APP_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
+        let (kernel, _) =
+            super::read_vm_boot_asset(TRIMMED_APP_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
         let (initrd, _) = super::read_vm_boot_asset(INITRD, MAX_INITRD_BYTES).await?;
         let image = identity(&kernel, &initrd).await;
         crate::vm_snapshot_store::opened().await;
@@ -42,13 +61,28 @@ impl Preparation {
             copies: true,
         };
         super::workspace_job_ex(
-            TRIMMED_APP_KERNEL_PATH, INITRD, None, mem_mib, 2, 6_000_000, &[], None, None,
-            None, vcpus, Some(capture), None, None,
-        ).await?;
+            TRIMMED_APP_KERNEL_PATH,
+            INITRD,
+            None,
+            mem_mib,
+            2,
+            6_000_000,
+            &[],
+            None,
+            None,
+            None,
+            vcpus,
+            Some(capture),
+            None,
+            None,
+        )
+        .await?;
         let Some(snap) = snapshots::get_snapshot(KEY) else {
             return Err(String::from("guest ended without a Linux checkpoint"));
         };
-        if !snap.manifest.matches_guest(KEY, image, None, mem_mib, vcpus)
+        if !snap
+            .manifest
+            .matches_guest(KEY, image, None, mem_mib, vcpus)
             || !linux_base::ready(&snap.manifest, snap.cookie_version())
         {
             return Err(String::from("invalid Linux checkpoint"));
@@ -91,7 +125,7 @@ pub(super) async fn identity(kernel: &Arc<Vec<u8>>, initrd: &Arc<Vec<u8>>) -> Sn
 }
 
 async fn load(image: SnapshotImage, mem_mib: usize, vcpus: u8) -> Option<Arc<LiveVmSnapshot>> {
-    snapshots::load_or_get_app_snapshot_checked(KEY, image, None, mem_mib, vcpus)
+    snapshots::load_or_get_app_snapshot_checked(KEY, image, None, mem_mib, vcpus, None)
         .await
         .filter(|snap| linux_base::ready(&snap.manifest, snap.cookie_version()))
 }
@@ -101,20 +135,20 @@ pub(super) async fn restore(
     initrd: &Arc<Vec<u8>>,
     mem_mib: usize,
     vcpus: u8,
-) -> Option<(Arc<LiveVmSnapshot>, SnapshotCookie)> {
-    if (mem_mib, vcpus) != crate::tools::template_size() || vcpus < 2 {
-        return None;
-    }
+) -> Result<(Arc<LiveVmSnapshot>, SnapshotCookie), String> {
     // A first click can race the one preparation job or the store probe at power-on.
     while PREPARING.load(Ordering::Acquire) {
         cranos_runtime::checkpoint().await;
     }
     crate::vm_snapshot_store::opened().await;
-    let snap = load(identity(kernel, initrd).await, mem_mib, vcpus).await?;
+    let Some(snap) = load(identity(kernel, initrd).await, mem_mib, vcpus).await else {
+        request();
+        return Err(String::from("Linux is not ready. CranOS will retry preparation."));
+    };
     let generation = snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let mut cookie = snapshots::make_fresh_cookie(generation, "", "");
     for word in &mut cookie.rng64 {
-        *word = crate::pal::try_rdrand_u64()?;
+        *word = crate::pal::try_rdrand_u64().ok_or("no fresh entropy for Linux")?;
     }
-    Some((snap, cookie))
+    Ok((snap, cookie))
 }

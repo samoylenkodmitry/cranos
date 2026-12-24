@@ -1,6 +1,6 @@
 //! The Linux kernel can be shared before it has seen a single application disk.
 //! An image template is a later checkpoint. It still needs the exact ext4 image.
-use crate::vm_snapshot::{SnapshotImage, SnapshotManifest, SNAPSHOT_COOKIE_VERSION_V2};
+use crate::vm_snapshot::{SNAPSHOT_COOKIE_VERSION_V2, SnapshotImage, SnapshotManifest};
 use sha2::{Digest, Sha256};
 
 /// The catalog accepts no '@' in image names. Only a diskless host job owns this slot.
@@ -29,16 +29,23 @@ impl BootIdentity {
     }
 
     pub fn finish(self) -> SnapshotImage {
-        SnapshotImage { size: self.bytes, superblock_sha256: self.hash.finalize().into() }
+        SnapshotImage {
+            size: self.bytes,
+            superblock_sha256: self.hash.finalize().into(),
+        }
     }
 }
 
 /// A stale or incomplete capture cannot be used as a diskless guest. The ordinary
 /// loader also checks the RAM size, processor count and contents of the boot files.
 pub fn ready(manifest: &SnapshotManifest, cookie: u32) -> bool {
-    cookie == SNAPSHOT_COOKIE_VERSION_V2 && manifest.platform.as_ref().is_some_and(|p| {
-        p.app_key == KEY && p.home_write_seq == 0 && p.cookie_gpa != 0 && manifest.vcpus.len() >= 2
-            && p.smp_vcpus.len() == manifest.vcpus.len()
-            && !p.virtio_devs.iter().any(|dev| dev.device_id == 2)
-    })
+    cookie == SNAPSHOT_COOKIE_VERSION_V2
+        && manifest.platform.as_ref().is_some_and(|p| {
+            p.app_key == KEY
+                && p.home_write_seq == 0
+                && p.cookie_gpa != 0
+                && manifest.vcpus.len() >= 2
+                && p.smp_vcpus.len() == manifest.vcpus.len()
+                && !p.virtio_devs.iter().any(|dev| dev.device_id == 2)
+        })
 }

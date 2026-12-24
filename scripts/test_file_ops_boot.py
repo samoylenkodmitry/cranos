@@ -8,7 +8,8 @@ loses the power after a change. In the third boot the storage guest ends inside 
 fourth boot a slow disk shows that the desktop stays responsive.
 
 The other boots copy and move items between disks: in the window, with a power cut during the copy
-and during the delete of the old items, and with a storage guest that ends inside a move.
+and during the delete of the old items, and with a storage guest that ends inside a move. The last boot
+asks for a restart and for a shutdown while a copy runs.
 
 The host needs KVM with nested AMD SVM, e2fsprogs and a C compiler with a static libc. Pass the CranOS
 guest kernel. Its virtio_mmio driver and its file systems are built in.
@@ -32,6 +33,7 @@ from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_rust_app import Desktop
+from test_shell_boot import turns_off
 from test_storage_faults_boot import BUILD, start, vfs, wait_stopped
 from test_task_boot import probe
 
@@ -796,6 +798,52 @@ def end_in_a_move(f, disk):
     assert "report.txt" in names and not [name for name in names if name.startswith(".cran-copy")], names
 
 
+def shut_down_in_a_move(f, disk):
+    """The first request to end is cancelled. The second one stops the move."""
+    name = "The change in Files"
+    start(f.client)
+    other = copy_volumes(f)["other"]
+    disk.delay = 0.15
+    copy = f.begin("copy", "/vol0/docs/set", to=f"/{other}")
+    later = f.begin("new_folder", "/vol0/docs", name="later")
+    f.wait(lambda: f.state(copy).get("bytes"), "the copy does not start", 60)
+    reply = f.d.post("/reboot", {})
+    assert reply["rebooting"] is False and reply["waiting_for"] == [name], reply
+    code, reply = f.ask("new_folder", "/vol0/docs", name="refused")
+    assert code != 200 and "Cancel this first" in reply["error"], (code, reply)
+    state = f.d.post("/reboot", {"cancel": True})
+    assert not state["active"] and state["outcome"] == "cancelled", state
+    disk.delay = 0
+    states = [f.end(change)["state"] for change in (copy, later)]
+    assert states == ["done", "done"], states
+    assert len(f.names(f"/{other}/set/deep")) == SET_FILES // 2
+    print("PASS Cancel in the window of a restart keeps the copy and the change after it", flush=True)
+
+    move = f.begin("move", "/vol0/docs", to=f"/{other}")
+    f.begin("new_folder", f"/{other}", name="never")
+    f.wait(lambda: f.state(move).get("bytes", 0) > BIG // 8, "the move does not start", 60)
+    # From here on each request takes longer, also the ones that remove the unfinished copy.
+    disk.delay = 0.03
+    f.d.press(tag="bar:system")
+    f.d.press(tag="menu:shutdown")
+    f.d.press(tag="restart:confirm")
+    f.wait(lambda: f.says(f"{name} still runs"), "the panel does not name the change")
+    assert f.state(move)["state"] == "runs", f.state(move)
+    f.d.screen("files-shut-down")
+    point = f.d.center(f.d.control(tag="session-end:anyway", label="Shut Down Anyway"))
+    turns_off(f.client, Path(disk.image.name).with_name("serial.log"), lambda: f.d.click(point))
+
+
+def after_shut_down(tmp):
+    person, other = two_volumes(tmp)
+    assert sorted(other.names("/")) == ["lost+found", "other.txt", "set"], other.names("/")
+    assert "later" in person.names("/docs")
+    source = tmp / "person/docs"
+    for path in (path for path in source.rglob("*") if path.is_file() and not path.is_symlink()):
+        name = path.relative_to(source)
+        assert person.read(f"/docs/{name}") == path.read_bytes(), f"{name} is not complete"
+
+
 CASES = {
     "window": (first_boot, (), False, "changes work in the window and on each file system"),
     "power": (lose_power, (), True, "a finished change survives a power cut"),
@@ -807,8 +855,10 @@ CASES = {
     "move-power": (move_until(1), (), True, "a power cut after the copy loses no file"),
     "copy-end": (end_in_a_move, ("-DSTORAGE_TEST_EXIT_AFTER=61",), False,
                  "a move keeps the source when the storage guest ends"),
+    "shut-down": (shut_down_in_a_move, (), True, "Shut Down Anyway removes the unfinished copy and keeps the source"),
 }
-TWO_VOLUMES = {"copy": after_copy, "copy-power": after_move, "move-power": after_move, "copy-end": None}
+TWO_VOLUMES = {"copy": after_copy, "copy-power": after_move, "move-power": after_move, "copy-end": None,
+               "shut-down": after_shut_down}
 
 
 def main():

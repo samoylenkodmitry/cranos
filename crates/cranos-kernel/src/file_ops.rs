@@ -63,6 +63,8 @@ struct Known {
 
 struct Work {
     waiting: VecDeque<(u64, Change)>,
+    /// Changes that end without a start.
+    stopped: VecDeque<(u64, Change)>,
     running: Option<(u64, Change, Receipt<Outcome>)>,
     reports: VecDeque<Report>,
     /// Folder that the window wants to see, and whether it needs the entries.
@@ -73,6 +75,7 @@ struct Work {
 
 static WORK: SpinMutex<Work> = SpinMutex::new(Work {
     waiting: VecDeque::new(),
+    stopped: VecDeque::new(),
     running: None,
     reports: VecDeque::new(),
     look_next: None,
@@ -291,6 +294,7 @@ async fn look(folder: Place, entries: bool) -> Option<Look> {
 
 /// Puts a change into the queue. Returns its number.
 pub fn start(change: Change) -> Result<u64, String> {
+    crate::session_end::may_start()?;
     let mut work = WORK.lock();
     if work.waiting.len() >= MAX_WAITING {
         return Err("Wait for the other changes first.".into());
@@ -303,6 +307,21 @@ pub fn start(change: Change) -> Result<u64, String> {
 /// Asks the running change to stop after its present step.
 pub fn stop() {
     STOP.store(true, Ordering::Release);
+}
+
+/// Stops the running change and every change that waits.
+pub fn stop_all() {
+    let mut work = WORK.lock();
+    let mut waiting = core::mem::take(&mut work.waiting);
+    work.stopped.append(&mut waiting);
+    drop(work);
+    stop();
+}
+
+/// True while a change runs or waits. A stopped copy runs until its unfinished files are gone.
+pub fn is_busy() -> bool {
+    let work = WORK.lock();
+    work.running.is_some() || !work.waiting.is_empty()
 }
 
 /// Asks for a look at a folder. The last question wins.
@@ -369,20 +388,22 @@ pub fn poll() -> Step {
 
     let mut work = WORK.lock();
     let result = work.running.as_ref().and_then(|(_, _, receipt)| receipt.result().cloned());
-    let ended = result.and_then(|result| {
-        let (id, change, _) = work.running.take()?;
-        let report = Report { id, change, result };
+    let ended = match result {
+        Some(result) => work.running.take().map(|(id, change, _)| Report { id, change, result }),
+        None => work.stopped.pop_front().map(|(id, change)| Report { id, change, result: Err("Stopped".into()) }),
+    };
+    if let Some(report) = &ended {
         if work.reports.len() >= MAX_REPORTS {
             work.reports.pop_front();
         }
         work.reports.push_back(report.clone());
-        Some(report)
-    });
+    }
     let look = work.looking.as_ref().and_then(|receipt| receipt.result().cloned());
     if look.is_some() {
         work.looking = None;
     }
-    Step { busy: work.running.is_some() || work.looking.is_some() || !work.waiting.is_empty(), ended, look: look.flatten() }
+    let busy = work.running.is_some() || work.looking.is_some() || !work.waiting.is_empty() || !work.stopped.is_empty();
+    Step { busy, ended, look: look.flatten() }
 }
 
 /// Who can write to a volume now.
@@ -492,5 +513,5 @@ fn status(id: u64) -> Option<serde_json::Value> {
             "bytes": progress.bytes, "all_bytes": progress.all,
         }));
     }
-    work.waiting.iter().any(|(waiting, _)| *waiting == id).then(|| state("waits"))
+    work.waiting.iter().chain(&work.stopped).any(|(waiting, _)| *waiting == id).then(|| state("waits"))
 }

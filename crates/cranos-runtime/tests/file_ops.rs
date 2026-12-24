@@ -8,7 +8,7 @@ use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{
-    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, names, run,
+    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, is_unfinished, names, run,
 };
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
@@ -40,6 +40,8 @@ enum Trouble {
     /// The answer comes too late, and the disk does the work after the next request.
     Late,
     Cancel,
+    /// From this request on the disk gives errors only.
+    Broken,
     /// Another program writes to the file `EDITED` before this request.
     Edit,
 }
@@ -55,6 +57,7 @@ struct State {
     history: Vec<Tree>,
     cancelled: bool,
     lost: bool,
+    broken: bool,
     late: Option<Request>,
     /// Number of bytes that the volumes can still take.
     free: Option<u64>,
@@ -308,6 +311,10 @@ impl Storage for Fake {
         if state.lost {
             return Err(Fault::Lost);
         }
+        state.broken |= trouble == Some(Trouble::Broken);
+        if state.broken {
+            return Err(Fault::Status(STATUS_EIO));
+        }
         let late = state.late.take();
         let answer = match trouble {
             Some(Trouble::Status(status)) => Err(Fault::Status(status)),
@@ -336,7 +343,7 @@ impl Storage for Fake {
                 state.cancelled = true;
                 state.answer(&request).map_err(Fault::Status)
             }
-            None => state.answer(&request).map_err(Fault::Status),
+            Some(Trouble::Broken) | None => state.answer(&request).map_err(Fault::Status),
         };
         let tree = state.tree.clone();
         state.history.push(tree);
@@ -990,7 +997,8 @@ fn a_disk_of_windows_without_a_mount_counts_too() {
 
 #[test]
 fn a_disk_that_is_only_readable_can_be_a_source() {
-    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: false, writable_disk: false, service_runs: true, service_can_run: true, service_keeps_inside: true };
+    // A copy changes nothing on its source, so a Linux that sleeps does not close it.
+    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: false, writable_disk: false, service_runs: true, service_can_run: true, service_keeps_inside: true, linux_sleeps: true };
     let stopped = Partition { service_runs: false, ..open };
     assert_eq!(rules::closed_source(open, true), None);
     assert_eq!(rules::closed_source(stopped, false), None);
@@ -1213,6 +1221,7 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
     let old = "/vol1/to/from/old";
     let files = [&FROM[..], &[old]].concat();
     let contents = [FROM[0], FROM[1], FROM[4], old];
+    let mut rests = 0;
     for (way, to) in [(Way::Copy, "/vol1/to"), (Way::Move, "/vol1/to"), (Way::Copy, "/vol0"), (Way::Move, "/vol0/outside")] {
         for clash in [Clash::Replace, Clash::KeepBoth] {
             let clean = Fake::new(&files);
@@ -1226,6 +1235,7 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     Trouble::LostAfter,
                     Trouble::Late,
                     Trouble::Cancel,
+                    Trouble::Broken,
                     Trouble::Edit,
                 ] {
                     let fake = Fake::new(&files).trouble(at, trouble);
@@ -1256,22 +1266,34 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                             }
                         }
                     }
-                    if way == Way::Copy && trouble != Trouble::Edit {
+                    // The source goes away after the whole copy is on the disk, so a stop cannot cut its delete.
+                    if trouble == Trouble::Cancel && result.is_err() || way == Way::Copy && trouble != Trouble::Edit {
                         assert_eq!(inside(&state.tree, "/vol0/from"), inside(&before, "/vol0/from"), "{context}");
                     }
-                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late) {
+                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late | Trouble::Broken) {
                         assert!(state.tree.contains_key("/vol1/to/from"), "{context}: the old item did not come back");
                     }
                     if way == Way::Copy && !copies(&state.tree, "edited").is_empty() && copies(&state.tree, EDITED).is_empty() {
                         let told = result.as_ref().is_ok_and(|done| done.message.ends_with("deep changed during the copy, so its copy can be incomplete"));
                         assert!(told || result.is_err() || state.tree.values().filter(|node| **node == Node::File(b"edited".to_vec(), true)).count() == 2, "{context}");
                     }
-                    if result.is_ok() || trouble == Trouble::Cancel {
-                        assert!(!state.tree.keys().any(|path| path.contains(".cran-copy-")), "{context}: a rest stays");
+                    let rest = state.tree.keys().any(|path| path.contains(".cran-copy-"));
+                    assert!(!rest || (result.is_err() && trouble != Trouble::Cancel), "{context}: a rest stays");
+                    if rest && trouble == Trouble::Broken {
+                        rests += 1;
+                        assert!(result.unwrap_err().contains(". The folder has the unfinished copy .cran-copy-1 now."), "{context}");
                     }
                 }
             }
         }
+    }
+    assert!(rests > 20, "{rests}");
+}
+
+#[test]
+fn the_name_of_an_unfinished_copy_is_known() {
+    for (name, unfinished) in [(".cran-copy-1", true), (".cran-copy-99", true), (".cran-copy-0", false), (".cran-copy-mine", false), ("cran-copy-1", false)] {
+        assert_eq!(is_unfinished(name), unfinished, "{name}");
     }
 }
 

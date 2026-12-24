@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target};
 use cranos_runtime::file_ops::select::{Pick, Selection};
-use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, names, trash_files};
+use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{Action, ButtonKind};
@@ -345,8 +345,9 @@ impl FilesUiState {
     }
 
     fn visible(&self) -> impl Iterator<Item = &FsDirEntry> {
-        // Empty Trash deletes hidden files too, so the Trash shows them.
-        self.entries.iter().filter(|e| self.show_hidden || self.level == Level::Trash || !e.name.starts_with('.'))
+        // Empty Trash deletes hidden files too, so the Trash shows them. The rest of a copy takes space.
+        let all = self.show_hidden || self.level == Level::Trash;
+        self.entries.iter().filter(move |e| all || !e.name.starts_with('.') || is_unfinished(&e.name))
     }
 
     /// Action that opens the selected row.
@@ -936,7 +937,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             Item {
                 name: entry.name.clone(),
                 kind: kind_of(media),
-                kind_name: media.category(),
+                kind_name: if is_unfinished(&entry.name) { "Unfinished copy" } else { media.category() },
                 bytes: (!entry.is_dir).then_some(entry.size),
                 selected: state.selection.has(&entry.name) || (state.selection.names().is_empty() && state.path_of(entry) == state.selected_path),
                 edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name)),

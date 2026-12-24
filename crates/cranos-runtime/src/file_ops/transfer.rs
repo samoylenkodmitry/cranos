@@ -13,6 +13,17 @@ use crate::vfs_bridge::*;
 pub const PART: &str = ".cran-copy-";
 const MAX_PARTS: u32 = 99;
 
+/// True for the name of a copy that is not complete. Such an item stays after a power cut.
+pub fn is_unfinished(name: &str) -> bool {
+    let number = name.strip_prefix(PART).and_then(|number| number.parse().ok());
+    number.is_some_and(|number| (1..=MAX_PARTS).contains(&number))
+}
+
+/// Adds a sentence to the text of a fault.
+fn add(why: &str, more: &str) -> String {
+    format!("{}. {more}", why.trim_end_matches('.'))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
     Copy,
@@ -263,8 +274,11 @@ impl<S: Storage> Disk<'_, S> {
             // Nobody knows what the disk holds. The next copy into this folder removes the rest.
             Err(Fault::Lost) => return Err(Fault::Lost),
             Err(fault) => {
-                self.forget_part(&part).await;
-                return Err(fault);
+                if self.forget_part(&part).await {
+                    return Err(fault);
+                }
+                let rest = format!("The folder has the unfinished copy {} now.", part.name());
+                return Err(Fault::Refused(add(&fault.text(from.name()), &rest)));
             }
         };
         if job.way == Way::Move {
@@ -273,10 +287,8 @@ impl<S: Storage> Disk<'_, S> {
                 self.delete_copied(from, &work.copied).await
             };
             if let Err(fault) = gone.await {
-                return Err(Fault::Refused(format!(
-                    "{} The new item is complete. CranOS did not delete all of the old one.",
-                    fault.text(from.name())
-                )));
+                let rest = "The new item is complete. CranOS did not delete all of the old one.";
+                return Err(Fault::Refused(add(&fault.text(from.name()), rest)));
             }
         }
         Ok(place)
@@ -295,10 +307,11 @@ impl<S: Storage> Disk<'_, S> {
         Err(Fault::Refused("The folder has too many rests of old copies".into()))
     }
 
-    /// Deletes a copy that is not complete.
-    async fn forget_part(&self, part: &Place) {
-        if let Ok(stat) = self.stat(part).await {
-            let _ = self.delete(part, stat.is_dir, &mut 0, false).await;
+    /// Deletes a copy that is not complete. Returns false when a rest of it can be on the disk.
+    async fn forget_part(&self, part: &Place) -> bool {
+        match self.stat(part).await {
+            Ok(stat) => self.delete(part, stat.is_dir, &mut 0, false).await.is_ok(),
+            Err(fault) => matches!(fault, Fault::Status(STATUS_ENOENT)),
         }
     }
 
@@ -318,7 +331,7 @@ impl<S: Storage> Disk<'_, S> {
                 Err(Fault::Lost) => Err(Fault::Lost),
                 Err(fault) => match self.from_trash(&kept, old).await {
                     Ok(()) => Err(fault),
-                    Err(_) => Err(Fault::Refused(format!("{} The old item is in the Trash now.", fault.text(name)))),
+                    Err(_) => Err(Fault::Refused(add(&fault.text(name), "The old item is in the Trash now."))),
                 },
             };
         }

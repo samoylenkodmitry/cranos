@@ -23,7 +23,7 @@ mod trash;
 
 pub use place::Place;
 pub use rules::{Claim, Survey, Volume};
-pub use transfer::{Clash, Way};
+pub use transfer::{Clash, Way, is_unfinished};
 pub use trash::{TRASH, trash_files};
 
 /// One request to `storage-service`.

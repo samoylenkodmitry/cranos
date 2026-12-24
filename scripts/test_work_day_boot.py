@@ -728,9 +728,11 @@ def old_programs(p):
 
     def start(entry, height=150):
         p.start(entry)
-        sizes = [(w["w"], w["h"]) for w in d.get("/vm/window")["v2_windows"]]
+        state = d.get("/vm/window")
+        # A program in the common window has no windows of its own in the list.
+        sizes = [(w["w"], w["h"]) for w in state["v2_windows"]] or [(state["width"], state["height"])]
         steps.note(f"windows: {sizes}")
-        assert not sizes or max(h for _, h in sizes) >= height, "a person cannot use a window of this size"
+        assert max(h for _, h in sizes) >= height, "a person cannot use a window of this size"
 
     def memory(entry):
         """Return how often a program came back from its kept memory. The value is None without this memory."""

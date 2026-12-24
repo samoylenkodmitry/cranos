@@ -44,6 +44,7 @@ fn a_fault_comes_first_and_hides_the_good_words_about_the_same_part() {
   [WARN] nvme3 'Mute': SMART log unavailable
   [CRITICAL] nvme4 'Bad': crit=0x4 media_err=7 err_log=9 spare=3% (thr 10%) wear=99% temp=50C
   [CRITICAL] nvme5 'Gone': state=failed, no SMART log
+  [CRITICAL] nvme6 'Marked': crit=0x0 media_err=55 err_log=1210 spare=99% (thr 32%) wear=0% temp=44C
   [CRITICAL] CPU MCA logged 2 uncorrected machine-check bank(s)
   [WARN] Processor clock: 3600.0 MHz, from the PIT timer. No second timer checked it.
   [WARN] No active bare-metal Ethernet NIC
@@ -63,6 +64,8 @@ fn a_fault_comes_first_and_hides_the_good_words_about_the_same_part() {
     assert_eq!(text("Disk Quiet"), (State::Warning, "It refused 3 commands. No file is damaged."));
     assert_eq!(text("Disk Mute"), (State::Warning, "It gives no report about its health."));
     assert_eq!(text("Disk Bad"), (State::Problem, "It has a fault. Copy your files to another disk soon."));
+    let marked = "Errors in stored data since it was new: 55. Keep a copy of your files on another disk.";
+    assert_eq!(text("Disk Marked"), (State::Problem, marked));
     assert!(text("Disk Gone").1.starts_with("It does not answer."));
     assert_eq!(text("Network"), (State::Warning, "CranOS found no network card that it can use."));
     assert_eq!(text("Other"), (State::Warning, "A new finding without a plain text"));

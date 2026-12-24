@@ -132,6 +132,10 @@ fn disk(state: State, finding: &str) -> String {
             }
         }
         State::Problem if finding.contains("state=") => "It does not answer. Restart the computer. If it stays, look at its connection.".into(),
-        State::Problem => "It has a fault. Copy your files to another disk soon.".into(),
+        // The disk counts these errors for its whole life, so the number alone does not say when they came.
+        State::Problem => match number("media_err=").filter(|&count| count > 0 && finding.contains("crit=0x0 ")) {
+            Some(count) => format!("Errors in stored data since it was new: {count}. Keep a copy of your files on another disk."),
+            None => "It has a fault. Copy your files to another disk soon.".into(),
+        },
     }
 }

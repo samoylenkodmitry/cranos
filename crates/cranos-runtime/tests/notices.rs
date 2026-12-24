@@ -154,7 +154,8 @@ fn a_question_stays_until_its_setting_has_a_value() {
     // A second question for one setting replaces the first one.
     list.ask("Choose your city.", "time:zone", 2 * SECOND);
     assert_eq!(settings(&list), [Some("time:zone"), None, Some("printer")]);
-    list.answered("time:zone");
+    assert!(list.answered("time:zone"));
+    assert!(!list.answered("time:zone"));
     assert_eq!((settings(&list), list.banners().count()), (vec![None, Some("printer")], 1));
     list.see_all();
     assert_eq!((list.unseen(), list.banners().count(), list.recent().count()), (0, 0, 2));

@@ -15,7 +15,7 @@ use core::panic::PanicInfo;
 use cranos_boot_info::bad_memory::{self, BadPages};
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
-    PixelFormat, UefiBootEntry, slots::HibernateLocation,
+    PixelFormat, UefiBootEntry, slots::{FirmwareRandom, HibernateLocation},
 };
 
 use uefi::{
@@ -23,7 +23,7 @@ use uefi::{
     EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA, EFI_BUFFER_TOO_SMALL,
     EFI_CONVENTIONAL_MEMORY, EFI_GLOBAL_VARIABLE_GUID, EFI_LOADER_CODE, EFI_LOADER_DATA,
     EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol,
-    GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle, MemoryDescriptor,
+    GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle, MemoryDescriptor, RNG_PROTOCOL_GUID, RngProtocol,
     SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
     SimpleFileSystemProtocol, Status, SystemTable, print_ascii, print_u64,
 };
@@ -630,6 +630,19 @@ fn hibernate_location(st: &SystemTable) -> HibernateLocation {
     }
 }
 
+/// Asks the random generator of the firmware.
+fn firmware_random(bs: &BootServices) -> FirmwareRandom {
+    let mut found: *mut c_void = core::ptr::null_mut();
+    if (bs.locate_protocol)(&RNG_PROTOCOL_GUID, core::ptr::null_mut(), &mut found) != EFI_SUCCESS || found.is_null() {
+        return FirmwareRandom::NONE;
+    }
+    let generator = found as *mut RngProtocol;
+    let mut bytes = [0; 64];
+    // SAFETY: the firmware gave this protocol, and the buffer has the named length.
+    let status = unsafe { ((*generator).get_rng)(generator, core::ptr::null(), bytes.len(), bytes.as_mut_ptr()) };
+    if status == EFI_SUCCESS { FirmwareRandom::new(bytes) } else { FirmwareRandom::NONE }
+}
+
 /// Captures Ventoy's `VentoyOsParam` UEFI variable and its referenced `ventoy_image_location`
 /// disk-extent table into `EFI_LOADER_DATA` pages before `ExitBootServices`.
 fn collect_ventoy_os_param(bs: &BootServices, st: &SystemTable) -> (u64, u32, u64, u32) {
@@ -875,6 +888,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
         collect_ventoy_os_param(bs, st);
     let hibernate_location = hibernate_location(st);
+    let firmware_random = firmware_random(bs);
     use cranos_boot_info::slots::{BootInfoV2, BootUpdate, RECOVERY};
     let device = slot_ab::boot_device(bs, image_handle);
     let esp_guid = device.and_then(|d| slot_ab::esp_guid(bs, d)).unwrap_or_default();
@@ -1136,6 +1150,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             update,
             esp_guid,
             hibernate_location,
+            firmware_random,
         });
     }
 

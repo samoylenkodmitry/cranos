@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod card_test;
 mod chunk_reader;
 mod clipboard;
 mod launcher;
@@ -103,6 +104,7 @@ mod pci;
 mod pci_passthrough;
 mod persist;
 mod power;
+mod prepare;
 mod ps2;
 mod ring0;
 mod svm;
@@ -116,6 +118,7 @@ mod serial;
 mod smp;
 mod smp_selftest;
 mod spare_work;
+mod sticks;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
@@ -1368,6 +1371,11 @@ impl BootAutostart {
         }
     }
 
+    /// The programs of the person come before the prepared ones.
+    fn is_done(&self) -> bool {
+        self.prepare_linux && self.pending.is_empty()
+    }
+
     fn poll(
         &mut self,
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
@@ -2229,6 +2237,7 @@ fn kernel_main(
     });
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
+    pal::seed_random(extended.and_then(|b| b.firmware_random.bytes()).map_or(&[], |bytes| &bytes[..]));
     let trial_watchdog_secs =
         cranos_boot_info::watchdog::decode_trial_watchdog_word(boot_info.trial_watchdog_tagged);
     let initial_watchdog_secs = cranos_boot_info::watchdog::WatchdogPolicy::new(
@@ -2788,6 +2797,9 @@ fn kernel_main(
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
+            if boot_autostart.is_done() {
+                prepare::poll(idle.rests_ns(polled_ns));
+            }
         }
         if deferred.is_none() {
             vr_host::poll();
@@ -2858,6 +2870,10 @@ fn kernel_main(
         }
         toolchain::poll();
 
+        if deferred.is_none() && sticks::poll() {
+            files_ui::sticks_changed(&UiHandle(Rc::clone(&shared)));
+        }
+
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         // Wait for deferred device discovery (SATA, USB xHCI, volumes, audio,
@@ -2875,7 +2891,8 @@ fn kernel_main(
             | tools_look::poll(&shared)
             | app_installer::poll(&shared)
             | vr_captures::poll()
-            | boot_slots::poll();
+            | boot_slots::poll()
+            | sticks::is_busy();
         if let Some(report) = triage_for_llm {
             start_triage_llm_diagnosis(&shared, &mut session, &report);
         }
@@ -3753,102 +3770,33 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::VmSnapshotCapture { conn_idx, payload } => {
-                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
-                    let name = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("name").and_then(|x| x.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("linux-snap");
-                    let kernel_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("kernel").and_then(|x| x.as_str()));
-                    let initrd_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("initrd").and_then(|x| x.as_str()));
-                    let blk_ro_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("blk_ro").and_then(|x| x.as_str()));
-                    let mem_mib = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("mem_mib").and_then(|x| x.as_u64()))
-                        .unwrap_or(256) as usize;
-                    let timeout_ms = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
-                        .unwrap_or(60_000);
-                    let reply = match cranos_runtime::drive(
+                    net_tasks.spawn_http(conn_idx, async move {
+                        let asked = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
+                        let number = |key: &str| asked[key].as_u64();
                         svm::capture_linux_snapshot_http(
-                            name,
-                            kernel_path,
-                            initrd_path,
-                            blk_ro_path,
-                            mem_mib,
-                            timeout_ms,
-                        ),
-                        || {
-                            net::poll();
-                            Ok(())
-                        },
-                    ) {
-                        Ok(json) => json,
-                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                    };
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        reply.as_bytes(),
-                    );
+                            asked["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("linux-snap"),
+                            asked["kernel"].as_str(),
+                            asked["initrd"].as_str(),
+                            asked["blk_ro"].as_str(),
+                            number("mem_mib").unwrap_or(256) as usize,
+                            number("timeout_ms").unwrap_or(60_000),
+                        )
+                        .await
+                    });
                 }
                 net::PendingHttpAction::VmSnapshotRestore { conn_idx, payload } => {
-                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
-                    let name = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("name").and_then(|x| x.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("linux-snap");
-                    let open_url = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("open_url").and_then(|x| x.as_str()))
-                        .unwrap_or("");
-                    let open_file = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("open_file").and_then(|x| x.as_str()))
-                        .unwrap_or("");
-                    let blk_ro_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("blk_ro").and_then(|x| x.as_str()));
-                    let disk_roundtrip = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("disk_roundtrip").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
-                    let timeout_ms = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
-                        .unwrap_or(30_000);
-                    let reply = match cranos_runtime::drive(
+                    net_tasks.spawn_http(conn_idx, async move {
+                        let asked = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
                         svm::restore_linux_snapshot_http(
-                            name,
-                            open_url,
-                            open_file,
-                            blk_ro_path,
-                            disk_roundtrip,
-                            timeout_ms,
-                        ),
-                        || {
-                            net::poll();
-                            Ok(())
-                        },
-                    ) {
-                        Ok(json) => json,
-                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                    };
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        reply.as_bytes(),
-                    );
+                            asked["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("linux-snap"),
+                            asked["open_url"].as_str().unwrap_or(""),
+                            asked["open_file"].as_str().unwrap_or(""),
+                            asked["blk_ro"].as_str(),
+                            asked["disk_roundtrip"].as_bool().unwrap_or(false),
+                            asked["timeout_ms"].as_u64().unwrap_or(30_000),
+                        )
+                        .await
+                    });
                 }
                 net::PendingHttpAction::VmUefiBoot { conn_idx, payload } => {
                     let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
@@ -7260,6 +7208,7 @@ fn kernel_main(
             if session.take().is_some() {
                 mem::release_model_arena();
             }
+            card_test::run_before(goal);
             cpu::finish(goal);
         }
         if let Some(action) = session_end::take_show() {

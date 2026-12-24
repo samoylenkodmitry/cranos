@@ -139,6 +139,24 @@ pub fn give_order(surface_id: u64, order: Order) -> bool {
     true
 }
 
+/// Lets all processors of a guest stand still, or lets them go on. Returns false before its first
+/// instruction.
+pub fn set_still(surface_id: u64, still: bool) -> bool {
+    app_slot(surface_id).inspect(|&slot| pool::set_still(slot, still)).is_some()
+}
+
+/// A processor of this guest runs now.
+pub fn works_now(surface_id: u64) -> bool {
+    app_slot(surface_id).is_some_and(pool::works_now)
+}
+
+/// A guest that nobody waits for uses the processors after all others.
+pub fn set_background(surface_id: u64, background: bool) {
+    if let Some(slot) = app_slot(surface_id) {
+        pool::set_background(slot, background);
+    }
+}
+
 fn app_slot(surface_id: u64) -> Option<usize> {
     (0..MAX_SMP_APP_SLOTS).find(|&i| {
         SMP_APP_ACTIVE[i].load(Ordering::Acquire)
@@ -3079,7 +3097,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 }
                                 if hc == HC_AUDIO_RECV {
                                     let dst = core::slice::from_raw_parts_mut(host as *mut u8, len);
-                                    return Some(crate::audio::read_mic_pcm(dst) as u64);
+                                    return Some(crate::audio::read_mic_pcm(id.surface, dst) as u64);
                                 }
                                 let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
                                 crate::net::guest::transfer(id, page, hc == HC_NET_SEND)
@@ -4027,8 +4045,13 @@ unsafe fn perform_pooled_snapshot_capture(
         }
         FreezeVfsAction::NeedDrain | FreezeVfsAction::DeclineSnapshot => false,
     };
-    if !vfs_ready {
-        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: a file or disk request did not end");
+    let group = match shared.window {
+        Some(Window::Application(id, ..)) if vfs_ready && copy => crate::zygote_bridge::saved(id),
+        _ => Ok(None),
+    };
+    let declined = if vfs_ready { group.as_ref().err().copied() } else { Some("a file or disk request did not end") };
+    if let Some(reason) = declined {
+        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: {reason}");
         SMP_APP_SAVE_ORDER[slot_idx].clear();
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
@@ -4176,6 +4199,7 @@ unsafe fn perform_pooled_snapshot_capture(
             app_key,
             image,
             home_write_seq,
+            group: group.unwrap_or_default(),
         };
         (dev_snap, plat)
     };
@@ -4240,6 +4264,7 @@ unsafe fn perform_pooled_snapshot_capture(
                         key: store_key,
                         image_size,
                         home_write_seq: store_home_seq,
+                        prepared: crate::live_window::is_hidden(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire)),
                     });
                 }
             }
@@ -4397,6 +4422,7 @@ pub(crate) async fn run_smp_guest<'a>(
             SMP_APP_INSTANCES[slot_idx].store(id.instance, Ordering::Release);
             SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
         }
+        pool::set_background(slot_idx, args.surface.is_some_and(|id| crate::live_window::is_hidden(id.surface)));
         SMP_APP_SAVE_ORDER[slot_idx].open(capture_cfg.as_ref().is_some_and(|cfg| cfg.copies));
         if let Some(vg) = args.venus_grant {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.

@@ -609,6 +609,11 @@ fn session_is_ending() -> bool {
     false
 }
 
+/// The computer restarts soon, or the disks leave it.
+pub(super) fn is_ending() -> bool {
+    session_is_ending() || crate::storage_bridge::is_last_eject_active()
+}
+
 fn sample_activity(pacer: &mut CreatePacer, now_ns: u64) -> CreateActivity {
     let guests = guest_samples();
     let activity = pacer.classify(

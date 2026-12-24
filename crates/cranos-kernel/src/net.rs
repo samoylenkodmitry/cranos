@@ -1010,6 +1010,8 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
 /// See [`crate::session_end::remote`].
 pub enum RemoteEnd {
     Begin(Goal),
+    /// A restart with the test of the graphics card as its last step.
+    TestCard(crate::card_test::Request),
     Cancel,
 }
 
@@ -2200,6 +2202,9 @@ impl NetStack {
                 b"{\"error\":\"unauthorized (supply Authorization: Bearer <token> or ?token=...)\"}\n",
             );
             return;
+        }
+        if !is_question {
+            crate::prepare::note_request();
         }
         // The check above passes every caller when the computer has no token.
         if crate::lock_screen::is_locked()
@@ -3794,7 +3799,8 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                gpu_pt,
+                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                None,
             ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
@@ -3807,6 +3813,15 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/card_test" {
+            let number = |name| query_param(path, name).and_then(|s| s.parse::<u64>().ok());
+            let seconds = number("seconds").unwrap_or(400).min(900);
+            let request = crate::card_test::Request {
+                image: query_param(path, "image").unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
+                seconds,
+                limit: number("limit").unwrap_or(seconds + 120).min(1_200),
+            };
+            self.end_session(conn_idx, RemoteEnd::TestCard(request));
         } else if method == "GET" && path_base == "/vm/iommu" {
             let body = crate::iommu::status_json();
             let status = if body.contains("\"ok\":true") {
@@ -4465,6 +4480,15 @@ impl NetStack {
         } else if method == "POST" && path_base == "/storage/service/stop" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::StopStorageService { conn_idx });
+        } else if method == "GET" && path_base == "/storage/sticks" {
+            let body = format!("{}\n", crate::sticks::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/sticks" {
+            let body = match crate::sticks::api(body_part) {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(why) => serde_json::json!({ "ok": false, "error": why }),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &format!("{body}\n"));
         } else if method == "POST" && path_base == "/storage/vfs" {
             let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
                 Ok(v) => {
@@ -5239,6 +5263,7 @@ impl NetStack {
     }
 
     fn receive_address(&mut self, iface: IfaceId, frame: &[u8]) -> bool {
+        crate::pal::event_time();
         let Some(idx) = self.iface_idx(iface) else {
             return false;
         };

@@ -6,6 +6,15 @@ use sha2::{Digest, Sha256};
 /// The catalog accepts no '@' in image names. Only a diskless host job owns this slot.
 pub const KEY: &str = "base:@linux";
 
+/// Only the diskless PID 1 interprets the flags word as a CPU mask.
+/// The requested count includes the boot processor of the guest.
+pub fn affinity(vcpus: u8, allowed: u8) -> Option<u32> {
+    (vcpus >= 2
+        && vcpus as usize <= crate::mp_table::MAX_VM_VCPUS
+        && (1..=vcpus).contains(&allowed))
+    .then(|| (1u32 << allowed) - 1)
+}
+
 /// Hash the three immutable inputs in order. A caller can yield between chunks.
 /// The domain also identifies the point at which PID 1 and the host stop the guest.
 pub struct BootIdentity {

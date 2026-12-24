@@ -50,7 +50,9 @@ def make_program(tmp, name):
     else:
         image.calculator()
         color = "#%02x%02x%02x" % COLORS[NAMES.index(name)]
+        last_cpu = 5 if name == "first" else 1
         write_xcalc_app(root, name, color, "540x580+285+60",
+                        f"[[ $(</proc/self/status) =~ Cpus_allowed_list:[[:space:]]+0-{last_cpu}[[:space:]] ]]\n"
                         f"test ! -e /tmp/clone-owner\necho {name} >/tmp/clone-owner")
     path = tmp / f"{name}.img"
     with path.open("wb") as out:
@@ -142,7 +144,7 @@ def main():
         images = [make_program(tmp, name) for name in names]
 
         def install(catalog):
-            rows = ["first first Calculator first", "second second+ram=1024+vcpus=2 Calculator second",
+            rows = ["first first+vcpus=6 Calculator first", "second second+ram=1024+vcpus=2 Calculator second",
                     "wine wine Wine Notepad"]
             (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in rows[:len(catalog)]))
             build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[

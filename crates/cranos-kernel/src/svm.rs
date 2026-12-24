@@ -5956,6 +5956,7 @@ pub async fn run_installed_with_handoff(
         venus_lease,
         direct_gpu_hw,
         requested_vcpus,
+        common.then_some(prior.1),
         smp_snap_cfg,
         capture_command.as_deref(),
         Some(&target.label),
@@ -6316,6 +6317,7 @@ pub async fn workspace_job(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -6378,6 +6380,7 @@ async fn workspace_job_ex(
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
     direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
     requested_vcpus: u8,
+    linux_affinity: Option<u8>,
     mut smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     capture_command: Option<&str>,
     label: Option<&str>,
@@ -6397,11 +6400,13 @@ async fn workspace_job_ex(
     // A matching kept program has already had first choice.
     // A common checkpoint has no mounted disk, so it can use the ordinary workspace
     // protocol, including a file, a Wine command or a shared group's first launch.
-    let linux_restore = if matches!(window, Some(Window::Application(..)))
-        && kernel_path == TRIMMED_APP_KERNEL_PATH && direct_gpu_hw.is_none()
-        && !GUEST_TOOLS.is_empty() && requested_vcpus >= 2
-    {
-        Some(linux_base::restore(&bzimage, &initrd, mem_mib, requested_vcpus).await?)
+    let linux_restore = if let Some(allowed) = linux_affinity {
+        if !matches!(window, Some(Window::Application(..))) || kernel_path != TRIMMED_APP_KERNEL_PATH
+            || direct_gpu_hw.is_some() || diskless
+        {
+            return Err(String::from("invalid Linux clone request"));
+        }
+        Some(linux_base::restore(&bzimage, &initrd, mem_mib, requested_vcpus, allowed).await?)
     } else {
         None
     };

@@ -72,6 +72,7 @@ impl Preparation {
             None,
             None,
             vcpus,
+            None,
             Some(capture),
             None,
             None,
@@ -135,6 +136,7 @@ pub(super) async fn restore(
     initrd: &Arc<Vec<u8>>,
     mem_mib: usize,
     vcpus: u8,
+    allowed: u8,
 ) -> Result<(Arc<LiveVmSnapshot>, SnapshotCookie), String> {
     // A first click can race the one preparation job or the store probe at power-on.
     while PREPARING.load(Ordering::Acquire) {
@@ -143,10 +145,13 @@ pub(super) async fn restore(
     crate::vm_snapshot_store::opened().await;
     let Some(snap) = load(identity(kernel, initrd).await, mem_mib, vcpus).await else {
         request();
-        return Err(String::from("Linux is not ready. CranOS will retry preparation."));
+        return Err(String::from(
+            "Linux is not ready. CranOS will retry preparation.",
+        ));
     };
     let generation = snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let mut cookie = snapshots::make_fresh_cookie(generation, "", "");
+    cookie.flags = linux_base::affinity(vcpus, allowed).ok_or("invalid Linux CPU count")?;
     for word in &mut cookie.rng64 {
         *word = crate::pal::try_rdrand_u64().ok_or("no fresh entropy for Linux")?;
     }

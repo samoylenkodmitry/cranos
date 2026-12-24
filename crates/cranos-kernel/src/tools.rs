@@ -3295,7 +3295,10 @@ pub fn warm_base_container(_image: &str) -> Result<String, String> {
 pub(crate) fn template_size() -> (usize, u8) {
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
-    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
+    // The checkpoint must cover explicit game profiles even when the default app
+    // would use fewer processors. Each clone sets its own initial affinity.
+    let max = cranos_runtime::mp_table::MAX_VM_VCPUS as u8;
+    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, max);
     (sized.virtual_ram_mib, sized.vcpus)
 }
 

@@ -146,3 +146,16 @@ fn migrate_per_image_bases_without_losing_older_work() {
     );
     assert_eq!(index.slots, [draft]);
 }
+
+#[test]
+fn one_topology_serves_a_small_program_and_a_six_processor_game() {
+    use cranos_runtime::linux_base::affinity;
+    assert_eq!(affinity(8, 1), Some(1));
+    assert_eq!(affinity(8, 2), Some(3));
+    assert_eq!(affinity(8, 6), Some(63));
+    assert_eq!(affinity(8, 8), Some(255));
+    assert_eq!(affinity(4, 6), None);
+    assert_eq!(affinity(8, 0), None);
+    assert_eq!(affinity(1, 1), None);
+    assert_eq!(affinity(255, 255), None);
+}

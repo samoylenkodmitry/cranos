@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/random.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1052,6 +1053,14 @@ static int run_linux_base(void) {
     (void)mkdir("/sys", 0755);
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0 ||
         mount("sysfs", "/sys", "sysfs", 0, NULL) != 0) return 1;
+    /* The booted topology stays fixed. Only this clone inherits this CPU mask. */
+    cpu_set_t mask, actual;
+    CPU_ZERO(&mask);
+    for (unsigned int cpu = 0; cpu < 32; ++cpu)
+        if (cookie.flags & (1U << cpu)) CPU_SET(cpu, &mask);
+    if (sched_setaffinity(0, sizeof mask, &mask) != 0 ||
+        sched_getaffinity(0, sizeof actual, &actual) != 0 ||
+        !CPU_EQUAL(&mask, &actual)) return 1;
     apply_clone_clock(&cookie);
     /* A cloned random generator must absorb host entropy before any app starts. */
     int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);

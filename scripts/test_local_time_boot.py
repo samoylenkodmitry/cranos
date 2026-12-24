@@ -65,7 +65,7 @@ class Clock(Desktop):
 def without_a_zone(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
-    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
+    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h", "network": True}
     print("PASS A computer without a Linux system shows UTC and says so", flush=True)
 
     # A click on the question opens the settings and the regions.
@@ -112,7 +112,7 @@ def choose_a_city(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     # The disk has the old name of the zone, as many installations do.
     d.shows(r"Fri Jul 2   0[345]:\d\d")
-    assert d.get("/config")["time"] == {"zone": None, "found": "Asia/Kolkata", "clock": "24h"}
+    assert d.get("/config")["time"] == {"zone": None, "found": "Asia/Kolkata", "clock": "24h", "network": True}
     time.sleep(2)
     assert not d.question(), "the desktop asks for a city that it knows"
     print("PASS The clock follows the Linux system on the disk", flush=True)
@@ -171,7 +171,7 @@ def after_a_restart(port, capture):
     d.shows(r"Fri Jul 2   [678]:\d\d AM")
     time.sleep(2)
     assert not d.question(), "the desktop asks for a city that the person chose"
-    d.post("/config", {"time_zone": "America/New_York", "clock": "24h"})
+    d.post("/config", {"time_zone": "America/New_York", "clock": "24h", "network": True})
     d.shows(r"Thu Jul 1   1[789]:\d\d")
     d.post("/config", {"time_zone": None})
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
@@ -181,7 +181,7 @@ def after_a_restart(port, capture):
 def two_systems(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
-    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
+    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h", "network": True}
     wait(d.question, "nothing asks for the city")
     print("PASS Two Linux systems with different zones give none and the desktop asks", flush=True)
 

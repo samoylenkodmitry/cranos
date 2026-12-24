@@ -12,8 +12,8 @@ use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Ver
 use cranos_runtime::user_message::NetFailure;
 
 use crate::{
-    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, tools, ui::UiShared,
-    ui_kit, web,
+    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, system_config, tools,
+    ui::UiShared, ui_kit, web,
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
@@ -377,7 +377,8 @@ impl NetTasks {
                     let clk = local_time::clock_text();
                     {
                         let mut s = shared.borrow_mut();
-                        if s.desktop.clock_text != clk {
+                        // The settings show the time of the last answer.
+                        if s.desktop.clock_text != clk || s.desktop.is_visible(desktop::AppId::Triage) {
                             s.desktop.clock_text = clk;
                             s.notify();
                         }
@@ -415,7 +416,11 @@ impl NetTasks {
                 }
             }
         }
-        let disabled = self.sntp_cfg.as_ref().is_some_and(Vec::is_empty);
+        let no_servers = self.sntp_cfg.as_ref().is_some_and(Vec::is_empty);
+        if no_servers {
+            local_time::set_no_servers();
+        }
+        let disabled = no_servers || !system_config::time().network;
         let now = cpu::now_nanos();
         let iface_rev = net::interfaces_revision();
         if self

@@ -753,6 +753,9 @@ impl Run {
                 view.anyway = Some(force);
             }
             (Phase::Disks { .. }, Disks::Copying(names)) => {
+                if names.is_empty() {
+                    view.lines.push("The disks save.".into());
+                }
                 let line = |name| format!("{name} is being saved and comes back at the next start.");
                 view.lines.extend(names.iter().map(line));
                 view.anyway = Some(force);

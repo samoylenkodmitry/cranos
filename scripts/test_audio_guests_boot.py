@@ -5,6 +5,7 @@ The host needs KVM with nested AMD SVM and ALSA development files. The image
 comes from scripts/linux_app/build.py with --calculator and --audio.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -26,6 +27,7 @@ APPS = {
     "low": f"/mnt/tone {LOW} left &\n{CALCULATOR}",
     "high": f"/mnt/tone {HIGH} right &\n{CALCULATOR}",
     "crash": f"/mnt/tone {HIGH} right crash 6 &\n{CALCULATOR}",
+    "memory": 'cd "$HOME"\nexec /mnt/close_memory 1024',
     "web": "export CRANOS_OPEN_URL=file:///mnt/tone.html\nexec bash /mnt/apps/chrome.sh",
 }
 PAGE = f"""<title>Tone</title><body style="background:#246">
@@ -52,9 +54,12 @@ def fixture(tmp, source, bridge):
                     "-lasound", "-lm", "-o", tmp / "tone"], check=True)
     # The image can contain an older sound bridge than the source tree.
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", bridge, "-lasound", "-o", tmp / "bridge"], check=True)
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).with_name("test_close_memory.c"),
+                    "-lX11", "-o", tmp / "close_memory"], check=True)
     (tmp / "tone.html").write_text(PAGE)
     commands = ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755",
                 "write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
+                "write close_memory /close_memory", "sif /close_memory mode 0100755",
                 "write tone.html /tone.html", "sif /tone.html mode 0100644"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")
@@ -170,22 +175,98 @@ def check(path, survivor):
     assert sum(quiet > 0 for _, quiet in gaps) <= 3, gaps
 
 
-def boot(args, exercise, devices=()):
+def native(port, args, record, log):
+    """A native program plays while a Linux program starts and closes four times. Then a program with
+    1 GiB of memory starts, CranOS copies this memory with all idle cores, and the program closes.
+
+    Return the parts of the record, the turns of the idle core before, with and after the sound, and the
+    causes of the gaps of the native program."""
+    d = Desktop(CranosClient("127.0.0.1", port), args.capture)
+
+    def app(action, item=None):
+        body = {"action": action, **({k: item[k] for k in ("handle", "run", "surface")} if item else {})}
+        result = d.post("/tool", {"name": "application", "args": body})["result"]
+        assert not result.startswith("error:"), result
+        return json.loads(result)
+
+    def turns(seconds):
+        """Return how often the idle core woke up for the sound."""
+        before = d.get("/audio")["spare_core"]["turns"]
+        time.sleep(seconds)
+        return d.get("/audio")["spare_core"]["turns"] - before
+
+    parts = []
+
+    def part(name):
+        """Name the part of the record that ends now."""
+        time.sleep(2)
+        parts.append((name, record.stat().st_size // 4 - RATE))
+
+    d.post("/audio", {"volume_pct": 100})
+    silent = turns(5)
+    program = next(item for item in app("list") if item["kind"] == "Process")
+    run = app("open", program)
+    time.sleep(3)
+    loud = turns(5)
+    for name in ["low"] * 4 + ["memory"]:
+        surface = start_entry(d, list(APPS).index(name))
+        end = time.monotonic() + 60
+        while not (window := d.get("/vm/window"))["presented"] or window["surface_id"] != surface:
+            assert time.monotonic() < end, ("no picture", window)
+            time.sleep(.2)
+        time.sleep(5)
+        if name == "memory":
+            part("start of a program with 1 GiB")
+            assert d.post("/vm/snapshot/app", {"surface_id": surface, "exit": False})["ok"]
+            while not (copies := [copy["footprint_mib"] for copy in d.get("/vm/snapshots")["snapshots"]
+                                  if name in copy["name"]]):
+                assert time.monotonic() < end, "no copy of the memory"
+                time.sleep(.2)
+            print(f"a copy of the running program with {copies} MiB", flush=True)
+            assert max(copies) >= 1024
+            part("copy of its memory while it runs")
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+        end = time.monotonic() + 20
+        while surface in surfaces(d.get("/vm/window")):
+            assert time.monotonic() < end, "the Linux program stays open"
+            time.sleep(.2)
+        part(f"close of {name}")
+        state = d.get("/audio")
+        print(f"{name}: longest pause {d.get('/desktop/pause')['longest_us'] / 1000:.0f} ms, "
+              f"causes {state['causes']}, idle core {state['spare_core']}", flush=True)
+    for gap in state["gaps"]:
+        print(f"gap {json.dumps(gap)}", flush=True)
+    causes, = (stream["causes"] for stream in state["active_streams"] if stream["kind"] == "native")
+    app("stop", run)
+    time.sleep(1)
+    after = turns(5)
+    # The device plays while the computer restarts.
+    app("open", program)
+    time.sleep(1)
+    d.post("/reboot", {})
+    end = time.monotonic() + 60
+    while log.read_text(errors="replace").count("[smp] Online") < 2:
+        assert time.monotonic() < end, "no second start"
+        time.sleep(1)
+    return parts, (silent, loud, after), causes
+
+
+def boot(args, exercise, devices=(), files=(), **options):
     """Run the exercise against a CranOS that has all test programs installed."""
     with tempfile.TemporaryDirectory(dir=args.work) as directory:
         tmp = Path(directory)
         image = fixture(tmp, args.image, args.bridge)
         build_gpt_ext4_disk(str(image), str(tmp / "data.img"), str(tmp / "root"), kernel=args.kernel)
-        rows = "".join(f"desktop {name}+audio {name.title()} tone\n" for name in APPS)
+        rows = "".join(f"desktop {name}+audio{'+ram=2048' * (name == 'memory')} {name.title()} tone\n" for name in APPS)
         (tmp / "LINUX.CFG").write_text(rows)
         build_image(str(args.efi), str(tmp / "esp.img"), None,
-                    extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(args.initrd))],
+                    extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(args.initrd)), *files],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         record = args.capture / "guests.wav"
         try:
             return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8,
                          audio_capture=record, extra_devices=[item.format(tmp=tmp) for item in devices],
-                         exercise=lambda port: exercise(port, tmp, record))
+                         exercise=lambda port: exercise(port, tmp, record), **options)
         finally:
             shutil.copy(tmp / "serial.log", args.capture / "guests.log")
 
@@ -206,8 +287,37 @@ if __name__ == "__main__":
     p.add_argument("--chrome", action="store_true", help="play the second tone with Web Audio in Chrome")
     p.add_argument("--busy-host", action="store_true",
                    help="check only that each tone plays until its end. Other work on the host causes gaps")
+    p.add_argument("--native", type=Path, metavar="STREAM_ELF",
+                   help="play this native program during the start of a Linux program instead")
     args = p.parse_args()
     args.capture.mkdir(exist_ok=True)
+    if args.native:
+        with tempfile.TemporaryDirectory() as directory:
+            apps, policy = Path(directory, "APPS.TXT"), Path(directory, "AUDIO.CFG")
+            apps.write_text("TWO.ELF Music\n")
+            policy.write_text(f"TWO.ELF {hashlib.sha256(args.native.read_bytes()).hexdigest()}\n")
+            files = [("TWO.ELF", str(args.native)), (apps.name, str(apps)), (policy.name, str(policy))]
+            parts, turns, causes = boot(
+                args, lambda port, tmp, record: native(port, args, record, tmp / "serial.log"),
+                files=files, allow_reboot=True)
+        # The Linux program plays on the left channel only. The native tone has 960 Hz.
+        _, right = load(args.capture / "guests.wav")
+        first = next(i for i, value in enumerate(right) if abs(value) > 64)
+        heard = 0
+        for name, last in parts:
+            gaps = [round(quiet * 1000 / RATE, 1) for _, quiet in defects(right, 50, first, last) if quiet]
+            print(f"{(last - first) / RATE:.0f} s until the end of the {name}: silent ms {gaps}")
+            heard += len(gaps)
+            first = last
+        print(f"causes of the gaps of the native program: {causes}")
+        print("turns of the idle core in 5 s: {} before the sound, {} with it, {} after it".format(*turns))
+        # The program itself runs on the desktop core. It has up to 160 ms of samples in its queue. A longer
+        # pause of the desktop core still gives a gap, but then the program was late.
+        assert causes["device_empty"] == 0, "nobody moved the samples of the native program into the device"
+        assert heard <= sum(causes.values()), "the record has gaps that nobody counted"
+        assert turns[0] == turns[2] == 0 and turns[1] > 100, "the idle core works only while sound plays"
+        print("PASS a native program during five starts of a Linux program, a copy of 1 GiB, and a restart during a tone")
+        raise SystemExit
     survivor = boot(args, lambda port, tmp, record: exercise(port, args, record))
     if not args.busy_host:
         check(args.capture / "guests.wav", survivor)

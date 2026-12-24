@@ -17,7 +17,7 @@ use cranos_shell::link::{HEIGHT, LinkAnswers, LinkText, WIDTH};
 use cranpose::prelude::*;
 
 use crate::desktop::AppId;
-use crate::open_wait::{self, Open};
+use crate::open_wait::{self, Image, Open};
 use crate::shell_ui::{Popover, Shared, act, change};
 use crate::ui::UiAction;
 use crate::{app_registry, guest_requests, intents, live_window, system_config, tools};
@@ -142,10 +142,11 @@ fn start(shared: &Shared, question: &Question, waited: bool) {
         IntentTarget::Container { key } => {
             // Before a look at the image, the desktop does not know if the program takes links.
             let opened = installed(key).ok_or_else(|| String::from("it is not installed")).and_then(|(index, entry)| {
-                if open_wait::must_wait(index, &entry, waited)? {
+                let image = open_wait::image(index, &entry, waited);
+                if image == Image::Later {
                     return open_wait::hold(&entry, Open::Link(question.clone()), "The address").map(Some);
                 }
-                open_in_container(index, &entry, request).map(|()| None)
+                open_in_container(index, &entry, image, request).map(|()| None)
             });
             match opened {
                 Ok(None) => {}
@@ -162,13 +163,14 @@ fn start(shared: &Shared, question: &Question, waited: bool) {
     s.notify();
 }
 
-fn open_in_container(index: usize, entry: &Entry, request: &LinkRequest) -> Result<(), String> {
+fn open_in_container(index: usize, entry: &Entry, image: Image, request: &LinkRequest) -> Result<(), String> {
     let address = &request.link.address;
     if live_window::deliver_link_to_running(index, address) {
         return Ok(());
     }
     let temporary = system_config::default_temporary(entry);
-    let started = if opens_of(&app_registry::program_types(), entry).is_some() {
+    let takes_links = image == Image::Unreadable || opens_of(&app_registry::program_types(), entry).is_some();
+    let started = if takes_links {
         intents::check_not_running(index, entry)?;
         tools::start_guest_with_link(index, temporary, address.clone())
     } else {

@@ -385,8 +385,6 @@ pub struct DesktopState {
     pub gpu: crate::gpu_status::GpuStatus,
     pub layout_rev: u64,
     next_open_gen: u64,
-    last_title_click_ns: u64,
-    last_title_click_app: Option<AppId>,
 }
 
 fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
@@ -475,8 +473,6 @@ impl DesktopState {
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
             next_open_gen: 1,
-            last_title_click_ns: 0,
-            last_title_click_app: None,
         }
     }
 
@@ -568,7 +564,7 @@ impl DesktopState {
     }
 
     pub fn show_toast_for(&mut self, msg: String, now_ns: u64, time_ns: u64) {
-        self.notices.list.add_own(&msg, now_ns);
+        self.notices.list.add_own(&msg, now_ns, crate::lock_screen::covers_desktop());
         self.toast_text = msg;
         self.toast_until_ns = now_ns.saturating_add(time_ns);
     }
@@ -657,7 +653,20 @@ impl DesktopState {
         self.context_menu = Some((wx, wy));
     }
 
-    pub fn open_or_focus(&mut self, id: AppId) {
+    /// Opens the window of a built-in app and brings it to the front. The last used guest can have
+    /// windows of its own. The common window of the guests stays as it is then, and the result is
+    /// `false`.
+    pub fn open_or_focus(&mut self, id: AppId) -> bool {
+        if id == AppId::Guest && crate::live_window::last_guest_has_own_windows() {
+            self.close_popovers();
+            return false;
+        }
+        self.bring_to_front(id);
+        true
+    }
+
+    /// Opens the window of a built-in app, whatever the guests show.
+    pub fn bring_to_front(&mut self, id: AppId) {
         let cur_ws = self.active_ws;
         let was_open = self.windows[id.index()].open;
         if !was_open {
@@ -947,14 +956,6 @@ impl DesktopState {
         win.rect.w = nw;
         win.rect.h = nh;
         true
-    }
-
-    pub fn record_title_click_is_double(&mut self, id: AppId, now_ns: u64) -> bool {
-        let is_dbl = self.last_title_click_app == Some(id)
-            && now_ns.saturating_sub(self.last_title_click_ns) < 400_000_000;
-        self.last_title_click_app = Some(id);
-        self.last_title_click_ns = now_ns;
-        is_dbl
     }
 
     pub fn snap_zone_for(&self, sx: f32, sy: f32) -> Option<SnapZone> {

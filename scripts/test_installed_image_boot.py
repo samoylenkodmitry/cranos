@@ -7,13 +7,15 @@ desktop knows the file types of the program. Firefox opens a file and a link bef
 started the storage service. A web server of this test sees what Firefox opened.
 In two cases a volume with btrfs holds the image. Only the storage service reads this volume, so the
 file waits for the service. In two cases the ESP has no storage service at all.
-The test runs on Linux with KVM and nested SVM, debugfs and mkfs.btrfs. It needs no GPU."""
+The test runs on Linux with KVM and nested SVM, debugfs, mkfs.btrfs and unshare. It needs no GPU."""
 import argparse
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,10 +29,11 @@ import test_guest_links_boot as links
 from test_pooled_vfs_boot import build_storage_initrd
 from test_task_boot import probe
 
-# A guest reaches no private address. The emulator uses a public range for its own network, so the
-# guest reaches this computer.
-NET = "11.0.2.0/24"
-NET_CFG = "ip=11.0.2.15 mask=255.255.255.0 gw=11.0.2.2 dns=11.0.2.3"
+# A guest reaches only public addresses. This one belongs to the test, because the test runs in its own
+# network without a way out.
+SERVER = "11.22.33.44"
+OWN_NET = "CRANOS_TEST_OWN_NET"
+NET = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
 PROGRAMS = ("pkg_firefox/firefox", "pkg_firefox/keepassxc")
 FIREFOX = "container:pkg_firefox/firefox"
 CATALOG = """pkg_firefox firefox+web+share=firefox+home=dir:/vol0/cranos/homes/pkg_firefox Firefox
@@ -42,7 +45,7 @@ FOLDER = "vol0:/cranos/docs"
 
 
 class Web:
-    """The web server on this computer."""
+    """The web server of the test."""
 
     def __init__(self):
         web = self
@@ -59,8 +62,8 @@ class Web:
             def log_message(self, *_):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.address = f"http://11.0.2.2:{self.server.server_port}"
+        self.server = ThreadingHTTPServer((SERVER, 80), Handler)
+        self.address = f"http://{SERVER}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def saw(self, start):
@@ -196,7 +199,7 @@ def other_volume(run):
 
 def other_volume_no_service(run):
     run.open_page()
-    run.refuses("CranOS cannot read the image of Firefox")
+    run.refuses("Firefox could not open its program image. Check the drive or Storage in Settings.")
     print("PASS without the storage service a file on another volume does not open", flush=True)
 
 
@@ -211,6 +214,10 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--case", choices=CASES, action="append")
     args = parser.parse_args()
+    if OWN_NET not in os.environ:
+        commands = f'ip link set lo up && ip address add {SERVER}/32 dev lo && exec "$@"'
+        os.execvpe("unshare", ["unshare", "--map-root-user", "--net", "sh", "-c", commands, "sh",
+                               sys.executable, "-u", "-B", *sys.argv], {**os.environ, OWN_NET: "1"})
     for name in args.case or CASES:
         exercise, other, service = CASES[name]
         capture = args.capture / name
@@ -244,13 +251,14 @@ def main():
             if service:
                 build_storage_initrd(tmp / "STORAGE.CPO")
                 extra.append(("STORAGE.CPO", str(tmp / "STORAGE.CPO")))
-            build_image(str(args.efi), str(esp), None, extra_esp_files=extra, net_cfg=NET_CFG)
+            build_image(str(args.efi), str(esp), None, extra_esp_files=extra, net_cfg=NET)
             print(f"== {name}", flush=True)
             try:
-                probe(tmp, esp, model_disk=disk, volumes=volumes, memory_mib=12288, cpus=6, allow_web=True, net=NET,
+                probe(tmp, esp, model_disk=disk, volumes=volumes, memory_mib=12288, cpus=6, allow_web=True,
                       exercise=lambda port: exercise(Person(port, tmp / "serial.log", capture, web, args.image)))
             finally:
                 web.server.shutdown()
+                web.server.server_close()
                 shutil.copyfile(tmp / "serial.log", capture / "serial.log")
 
 

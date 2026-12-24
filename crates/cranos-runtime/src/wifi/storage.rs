@@ -117,13 +117,19 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
             return true;
         }
     }
-    is_boot_secret_path(path)
+    is_secret_of_boot_volume(path)
 }
 
-/// The boot loader reads the HTTP token from `EFI/cranos/token` of a boot volume. Another file
-/// with the name `token` stays open, so this test needs the folder. The same holds for the secret of
-/// the opened files. Linux removes dots and spaces at the end of a FAT name.
-fn is_boot_secret_path(path: &str) -> bool {
+/// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
+/// its wrong attempts and the secret for the addresses of opened files. Each one can have a backup.
+const BOOT_VOLUME_SECRETS: [&str; 8] = [
+    "token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", crate::document::SECRET_FILE_NAME,
+    "OPENED.BAK",
+];
+
+/// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots
+/// and spaces at the end of a FAT name.
+fn is_secret_of_boot_volume(path: &str) -> bool {
     let parts = normalize_esp_components(path);
     let [.., efi, cranos, name] = parts.as_slice() else {
         return false;
@@ -131,11 +137,11 @@ fn is_boot_secret_path(path: &str) -> bool {
     let name = name.trim_end_matches(['.', ' ']);
     efi.eq_ignore_ascii_case("EFI")
         && cranos.eq_ignore_ascii_case("cranos")
-        && ["token", "token.bak", crate::document::SECRET_FILE_NAME, "OPENED.BAK"].iter().any(|secret| name.eq_ignore_ascii_case(secret))
+        && BOOT_VOLUME_SECRETS.iter().any(|secret| name.eq_ignore_ascii_case(secret))
 }
 
 /// Returns `true` if writing to `path` would touch a private credential file directly OR create
-/// an implicit FAT32 `<STEM>.BAK` backup colliding with `/esp/EFI/cranos/WIFI.BAK`.
+/// an implicit FAT32 `<STEM>.BAK` backup that replaces a secret file in `/esp/EFI/cranos`.
 ///
 /// Unrelated files outside `/esp/EFI/cranos` (for example `/esp/docs/WIFI.TXT`) are allowed.
 pub fn is_restricted_secret_write_path(path: &str) -> bool {
@@ -146,7 +152,7 @@ pub fn is_restricted_secret_write_path(path: &str) -> bool {
     if parts.len() == 3
         && parts[0].eq_ignore_ascii_case("EFI")
         && parts[1].eq_ignore_ascii_case("cranos")
-        && backup_file_name(parts[2]) == wifi_backup_file_name()
+        && [wifi_backup_file_name().as_str(), "LOCK.BAK", "LOCKTRY.BAK"].contains(&backup_file_name(parts[2]).as_str())
     {
         return true;
     }

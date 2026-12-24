@@ -437,6 +437,13 @@ unsafe fn fill_entropy_bytes(dest: *mut u8, len: usize) {
     }
 }
 
+/// Random bytes, for a salt or a key.
+pub(crate) fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    unsafe { fill_entropy_bytes(bytes.as_mut_ptr(), N) };
+    bytes
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sys_read_entropy(buf: *mut u8, len: usize, flags: u32) -> isize {
     if flags != 0 {

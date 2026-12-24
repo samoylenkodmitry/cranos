@@ -63,6 +63,8 @@ struct Known {
 
 struct Work {
     waiting: VecDeque<(u64, Change)>,
+    /// Changes that end without a start.
+    stopped: VecDeque<(u64, Change)>,
     running: Option<(u64, Change, Receipt<Outcome>)>,
     reports: VecDeque<Report>,
     /// Folder that the window wants to see, and whether it needs the entries.
@@ -73,6 +75,7 @@ struct Work {
 
 static WORK: SpinMutex<Work> = SpinMutex::new(Work {
     waiting: VecDeque::new(),
+    stopped: VecDeque::new(),
     running: None,
     reports: VecDeque::new(),
     look_next: None,
@@ -82,7 +85,7 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
 static CHANGE_JOB: SpinMutex<Slot<Outcome>> = SpinMutex::new(Slot::new());
 static LOOK_JOB: SpinMutex<Slot<Option<Look>>> = SpinMutex::new(Slot::new());
 static STOP: AtomicBool = AtomicBool::new(false);
-static PROGRESS: SpinMutex<Progress> = SpinMutex::new(Progress { done: 0, name: String::new() });
+static PROGRESS: SpinMutex<Progress> = SpinMutex::new(Progress { done: 0, name: String::new(), bytes: 0, all: 0 });
 
 /// The disks as `storage-service` holds them.
 struct Live {
@@ -147,12 +150,36 @@ impl Storage for Live {
     }
 }
 
+/// Facts for the rules about one partition.
+fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
+    Partition {
+        fs: rules::kind_of(&part.fs),
+        boot: part.esp,
+        owner: part.owner,
+        rw: part.rw,
+        writable_disk: crate::block::is_writable(part.disk),
+        service_runs: ready,
+        service_can_run: ready || crate::svm::is_supported(),
+        service_keeps_inside: bridge::guests_stay_in_folder(),
+        linux_sleeps: bridge::LEASES.lock().linux_is_asleep,
+    }
+}
+
+/// Reason why nobody can copy the files of a volume.
+pub fn closed_source(vol: &str) -> Option<String> {
+    let ready = bridge::is_service_ready();
+    let parts = bridge::snapshot_status().partitions;
+    let Some(part) = parts.iter().find(|part| part.vol == vol) else {
+        return Some("Files cannot copy from this place.".into());
+    };
+    let mounted = ready && bridge::active_service_vol(vol).is_some();
+    rules::closed_source(facts(part, ready), mounted).map(String::from)
+}
+
 /// The partitions that the storage service can open. `sleep` reads the hibernation files of the NTFS
 /// volumes that the service does not hold.
 fn volumes(sleep: bool) -> Vec<Volume> {
     let ready = bridge::is_service_ready();
-    let can_run = ready || crate::svm::is_supported();
-    let linux_sleeps = bridge::LEASES.lock().linux_is_asleep;
     bridge::snapshot_status()
         .partitions
         .into_iter()
@@ -160,17 +187,7 @@ fn volumes(sleep: bool) -> Vec<Volume> {
             let fs = rules::kind_of(&part.fs);
             let mounted = ready && bridge::active_service_vol(&part.vol).is_some();
             Volume {
-                access: rules::access(Partition {
-                    fs,
-                    boot: part.esp,
-                    owner: part.owner,
-                    rw: part.rw,
-                    writable_disk: crate::block::is_writable(part.disk),
-                    service_runs: ready,
-                    service_can_run: can_run,
-                    service_keeps_inside: bridge::guests_stay_in_folder(),
-                    linux_sleeps,
-                }),
+                access: rules::access(facts(&part, ready)),
                 mounted,
                 hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
                 name: part.vol,
@@ -277,6 +294,7 @@ async fn look(folder: Place, entries: bool) -> Option<Look> {
 
 /// Puts a change into the queue. Returns its number.
 pub fn start(change: Change) -> Result<u64, String> {
+    crate::session_end::may_start()?;
     let mut work = WORK.lock();
     if work.waiting.len() >= MAX_WAITING {
         return Err("Wait for the other changes first.".into());
@@ -289,6 +307,21 @@ pub fn start(change: Change) -> Result<u64, String> {
 /// Asks the running change to stop after its present step.
 pub fn stop() {
     STOP.store(true, Ordering::Release);
+}
+
+/// Stops the running change and every change that waits.
+pub fn stop_all() {
+    let mut work = WORK.lock();
+    let mut waiting = core::mem::take(&mut work.waiting);
+    work.stopped.append(&mut waiting);
+    drop(work);
+    stop();
+}
+
+/// True while a change runs or waits. A stopped copy runs until its unfinished files are gone.
+pub fn is_busy() -> bool {
+    let work = WORK.lock();
+    work.running.is_some() || !work.waiting.is_empty()
 }
 
 /// Asks for a look at a folder. The last question wins.
@@ -355,20 +388,22 @@ pub fn poll() -> Step {
 
     let mut work = WORK.lock();
     let result = work.running.as_ref().and_then(|(_, _, receipt)| receipt.result().cloned());
-    let ended = result.and_then(|result| {
-        let (id, change, _) = work.running.take()?;
-        let report = Report { id, change, result };
+    let ended = match result {
+        Some(result) => work.running.take().map(|(id, change, _)| Report { id, change, result }),
+        None => work.stopped.pop_front().map(|(id, change)| Report { id, change, result: Err("Stopped".into()) }),
+    };
+    if let Some(report) = &ended {
         if work.reports.len() >= MAX_REPORTS {
             work.reports.pop_front();
         }
         work.reports.push_back(report.clone());
-        Some(report)
-    });
+    }
     let look = work.looking.as_ref().and_then(|receipt| receipt.result().cloned());
     if look.is_some() {
         work.looking = None;
     }
-    Step { busy: work.running.is_some() || work.looking.is_some() || !work.waiting.is_empty(), ended, look: look.flatten() }
+    let busy = work.running.is_some() || work.looking.is_some() || !work.waiting.is_empty() || !work.stopped.is_empty();
+    Step { busy, ended, look: look.flatten() }
 }
 
 /// Who can write to a volume now.
@@ -450,7 +485,8 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why, "checked": checked || why.is_some() }))
         }
         _ => {
-            let change = Ask { op, paths, name: text("name"), confirm: json["confirm"] == true }.change(date())?;
+            let ask = Ask { op, paths, name: text("name"), confirm: json["confirm"] == true, to: text("to"), clash: text("clash") };
+            let change = ask.change(date())?;
             Ok(serde_json::json!({ "ok": true, "id": start(change)? }))
         }
     }
@@ -463,14 +499,19 @@ fn status(id: u64) -> Option<serde_json::Value> {
         return Some(match &report.result {
             Ok(done) => {
                 let places: Vec<String> = done.places.iter().map(Place::shown).collect();
-                serde_json::json!({ "ok": true, "id": id, "state": "done", "message": done.message, "places": places })
+                // With names in `asks` the change did nothing. A new one needs the answer in `clash`.
+                let state = if done.asks.is_empty() { "done" } else { "asks" };
+                serde_json::json!({ "ok": true, "id": id, "state": state, "message": done.message, "places": places, "asks": done.asks })
             }
             Err(why) => serde_json::json!({ "ok": true, "id": id, "state": "failed", "message": why }),
         });
     }
     if work.running.as_ref().is_some_and(|(running, ..)| *running == id) {
         let progress = PROGRESS.lock().clone();
-        return Some(serde_json::json!({ "ok": true, "id": id, "state": "runs", "done": progress.done, "item": progress.name }));
+        return Some(serde_json::json!({
+            "ok": true, "id": id, "state": "runs", "done": progress.done, "item": progress.name,
+            "bytes": progress.bytes, "all_bytes": progress.all,
+        }));
     }
-    work.waiting.iter().any(|(waiting, _)| *waiting == id).then(|| state("waits"))
+    work.waiting.iter().chain(&work.stopped).any(|(waiting, _)| *waiting == id).then(|| state("waits"))
 }

@@ -583,6 +583,12 @@ impl KeyRecipientTracker {
         released
     }
 
+    /// Forgets the held keys of the desktop. Another user interface takes the keys now, so their
+    /// releases do not come here. A guest still gets its releases from [`Self::release_for_blur`].
+    pub fn forget_host_keys(&mut self) {
+        self.held.retain(|(_, recipient)| matches!(recipient, KeyRecipient::GuestWindow(_)));
+    }
+
     fn record(&mut self, key_code: u32, recipient: KeyRecipient) {
         if let Some(entry) = self.held.iter_mut().find(|(k, _)| *k == key_code) {
             entry.1 = recipient;

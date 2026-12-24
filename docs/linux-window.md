@@ -150,7 +150,7 @@ The existing home identifiers and other grants stay unchanged.
 
 ## Running applications together
 
-The Containers window also lists the running sessions. **Open Temporary** and **Open Saved** start an isolated guest. **Show** resumes a running session. Both guests keep running while you switch. The desktop displays one session at a time. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
+The Containers window also lists the running sessions. **Open Temporary** and **Open Saved** start an isolated guest. **Show** resumes a running session. Both guests keep running while you switch. A program with windows of its own has them on the desktop. All other programs share one window. It shows the last used one of them and stays open beside the other windows. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
 
 The image builder can also install a group of trusted programs. The group shares one guest account. Its home remains temporary unless the installer assigns a volume to the group. The programs can see each other's files and input. The group has a single network policy. The builder requires an explicit `--share-web` grant for group web access. Individual grants stay with the individual entries. A group with Steam can also use `--share-steam-ports` to grant every member access to ports 27015 through 27050. A web grant alone leaves those ports closed. The default group uses Xfwm4 for window management. Alt+Tab switches between programs inside the group. Closing one client leaves the other running. The CranOS close control ends the entire session.
 
@@ -289,7 +289,7 @@ A local model can call `vm_exec` with action `window`. The following request to 
 
 The receipt includes a `build_id` and a `surface_id`. The caller supplies the build ID for `status` or `cancel`. An explicit `cmd` replaces the example. Window jobs start with an empty input selection unless the request supplies `inputs`. The command runs in the existing builder environment. A custom program must implement the display protocol below. A regular command with no frames exits without a persistent view. The `start` action still runs background commands without a window.
 
-`GET /vm/window` reports the current instance and surface ID. The desktop API requires that surface ID for operations on an active guest. A `focus` request can also name another surface ID from the `sessions` list. That guest then becomes the current one. An expired ID returns HTTP 409. A request to `POST /desktop` can resize the window. The example assumes a surface ID of 7.
+`GET /vm/window` reports the instance and surface ID of the last used guest. The desktop API requires that surface ID or the surface ID of the guest in the shared window for operations on an active guest. A `focus` request can also name another surface ID from the `sessions` list. That guest then becomes the current one. An expired ID returns HTTP 409. A request to `POST /desktop` can resize the window. The example assumes a surface ID of 7.
 
 ```json
 {"action":"focus","app":"guest","surface_id":7,"x":100,"y":72,"w":624,"h":398}

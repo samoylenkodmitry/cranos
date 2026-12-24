@@ -22,7 +22,7 @@ use crate::desktop::{self, AppId};
 use crate::documents::{self, Access};
 use crate::system_config::{self, ConfigChange};
 use crate::ui::{UiAction, UiShared};
-use crate::open_wait::{self, Open};
+use crate::open_wait::{self, Image, Open};
 use crate::vfs_ro::PendingGrant;
 use crate::{live_window, tools};
 
@@ -307,14 +307,14 @@ fn dispatch(
             let host_target = parse_host_path(p).ok();
             let host_grantable = host_target.is_some();
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
-            let image_waits = open_wait::must_wait(idx, entry, waited)?;
+            let image = open_wait::image(idx, entry, waited);
             let access = match host_target {
-                Some(host) if res.media.is_editable() && !image_waits => {
+                Some(host) if res.media.is_editable() && image == Image::Readable => {
                     documents::access(entry, &host, live_window::grant_binding(idx), waited)
                 }
                 _ => Access::Read(String::new()),
             };
-            if image_waits || matches!(access, Access::Wait) {
+            if image == Image::Later || matches!(access, Access::Wait) {
                 let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
                 let detail = open_wait::hold(entry, open, base)?;
                 let mut s = shared.borrow_mut();
@@ -344,7 +344,7 @@ fn dispatch(
                 format!("opened {grant_path} (zero-copy grant) in running {}. {status}", entry.label)
             } else if host_grantable
                 && !live_window::is_app_running(idx)
-                && crate::ext4::container_image_has_vfs_ro(&entry.disk())
+                && (image == Image::Unreadable || crate::ext4::container_image_has_vfs_ro(&entry.disk()))
             {
                 // 2. Cold-launch a VFS-capable container with an initial zero-copy live grant.
                 let temporary = system_config::default_temporary(entry);

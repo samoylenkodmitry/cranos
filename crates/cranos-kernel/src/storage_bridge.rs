@@ -33,7 +33,7 @@ use cranos_runtime::vfs_bridge::{
     unpack_readdir_page,
 };
 
-use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
+use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::file_claim::Opening;
 use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
@@ -183,7 +183,7 @@ impl StoragePartBlkChannel {
                 };
                 let (opened, result) = job.poll()?;
                 *disk = Some(opened);
-                Some(result.map(Bytes::from).map_err(|_| ()))
+                Some(result.map_err(|_| ()))
             });
         }
         ended
@@ -213,10 +213,10 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Request::Read(..) => {
                 let mut data = vec![0; len];
                 let result = crate::block::read_bytes(index, offset, &mut data);
-                result.map(|_| data.into()).map_err(|_| ())
+                result.map(|_| data).map_err(|_| ())
             }
             Request::Write(..) => Err(()),
-            Request::Flush => Ok(Bytes::default()),
+            Request::Flush => Ok(Vec::new()),
         });
     };
     Ok(match request {
@@ -1377,6 +1377,28 @@ pub fn read_file_range(
         }
     }
     Ok(done)
+}
+
+/// Reads a file of the storage service while the desktop goes on. The data ends at the end of the file.
+pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+    let mut data = Vec::new();
+    while data.len() < len {
+        let want = (len - data.len()).min(MAX_VFS_BULK_PAYLOAD_BYTES);
+        let at = offset.saturating_add(data.len() as u64);
+        let payload = path.as_bytes().to_vec();
+        let reply = execute_vfs2_rpc_async(&vol, false, OP_READ, at, want as u32, 0, 0, payload)
+            .await
+            .map_err(|_| "storage-service read rpc failed")?;
+        if reply.status != STATUS_OK {
+            return Err("storage-service read status error");
+        }
+        let take = reply.payload.len().min(want);
+        data.extend_from_slice(&reply.payload[..take]);
+        if take < want {
+            break;
+        }
+    }
+    Ok(data)
 }
 
 /// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `write`,

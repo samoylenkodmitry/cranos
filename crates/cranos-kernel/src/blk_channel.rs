@@ -5,13 +5,12 @@
 //! device at any time. The desktop core still finishes the request, because a volume must see the
 //! result of each write.
 use alloc::vec::Vec;
-use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
 use cranos_runtime::virtio_blk::SHORT_WAIT;
 
 use crate::guest_volume::Volume;
-use crate::nvme::{Job, RECOVERY_WAIT};
+use crate::nvme::{Job, RECOVERY_WAIT, Work};
 use crate::svm_mmio::GuestDiskFile;
 use crate::sync::SpinMutex;
 
@@ -24,61 +23,25 @@ pub enum Request {
     Flush,
 }
 
-/// The bytes of one read. The buffer behind them can be longer and hold bytes of an older read. No
-/// one can see those.
-#[derive(Debug, Default)]
-pub struct Bytes {
-    buffer: Vec<u8>,
+pub type Reply = Result<Vec<u8>, ()>;
+
+/// A read of the image of the guest.
+struct ImageRead {
+    offset: u64,
     len: usize,
-}
-
-impl Deref for Bytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.buffer[..self.len]
-    }
-}
-
-impl From<Vec<u8>> for Bytes {
-    fn from(buffer: Vec<u8>) -> Self {
-        Self { len: buffer.len(), buffer }
-    }
-}
-
-impl PartialEq for Bytes {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-pub type Reply = Result<Bytes, ()>;
-
-/// Reads into an old buffer. New memory of the host costs time, because it needs zeros first.
-fn read(file: &mut GuestDiskFile, offset: u64, len: usize, mut buffer: Vec<u8>) -> Reply {
-    if buffer.len() < len {
-        buffer.resize(len, 0);
-    }
-    let mut done = 0;
-    while done < len {
-        match file.read_at(offset + done as u64, &mut buffer[done..len]) {
-            Ok(0) | Err(_) => return Err(()),
-            Ok(n) => done += n,
-        }
-    }
-    Ok(Bytes { buffer, len })
+    work: Work<Result<Vec<u8>, &'static str>>,
+    /// The read ends with an error at this time.
+    limit: Option<u64>,
 }
 
 /// Holds one request at a time.
 pub struct ApBlkChannel {
     mailbox: ApBlkMailbox,
     request: SpinMutex<Option<Request>>,
-    reply: SpinMutex<Bytes>,
-    /// The buffer for the next read of the image.
-    spare: SpinMutex<Vec<u8>>,
+    reply: SpinMutex<Vec<u8>>,
     /// The desktop core holds this lock during each step.
     job: SpinMutex<Option<Job>>,
-    /// A read of the image ends with an error at this time.
-    limit: SpinMutex<Option<u64>>,
+    image: SpinMutex<Option<ImageRead>>,
     replied: AtomicU64,
     failed: AtomicBool,
 }
@@ -88,10 +51,9 @@ impl ApBlkChannel {
         Self {
             mailbox: ApBlkMailbox::new(),
             request: SpinMutex::new(None),
-            reply: SpinMutex::new(Bytes { buffer: Vec::new(), len: 0 }),
-            spare: SpinMutex::new(Vec::new()),
+            reply: SpinMutex::new(Vec::new()),
             job: SpinMutex::new(None),
-            limit: SpinMutex::new(None),
+            image: SpinMutex::new(None),
             replied: AtomicU64::new(0),
             failed: AtomicBool::new(false),
         }
@@ -99,10 +61,9 @@ impl ApBlkChannel {
 
     fn clear(&self) {
         *self.job.lock() = None;
-        *self.limit.lock() = None;
+        *self.image.lock() = None;
         *self.request.lock() = None;
-        *self.reply.lock() = Bytes::default();
-        *self.spare.lock() = Vec::new();
+        *self.reply.lock() = Vec::new();
     }
 
     /// Prepares the channel for a new guest.
@@ -178,13 +139,8 @@ impl ApBlkChannel {
         Some(self.mailbox.poll_result()?.then_some(data).ok_or(()))
     }
 
-    /// Gives the buffer of an image read back for the next one.
-    pub fn give_back(&self, data: Bytes) {
-        *self.spare.lock() = data.buffer;
-    }
-
     /// One step of the desktop core. `work` gets a new request once. Then it gets `None` until it
-    /// returns a reply, unless it puts the request back. Returns `true` at the end of the request.
+    /// returns a reply. Returns `true` at the end of the request.
     pub fn step(
         &self,
         work: impl FnOnce(Option<Request>, &mut Option<Job>) -> Option<Reply>,
@@ -198,30 +154,37 @@ impl ApBlkChannel {
             return false;
         };
         *job = None;
-        *self.limit.lock() = None;
         let ok = reply.is_ok();
         *self.reply.lock() = reply.unwrap_or_default();
         self.replied.store(crate::cpu::now_nanos(), Ordering::Relaxed);
         self.mailbox.complete(ok)
     }
 
-    /// Reads from the image of the guest. No one changes the image, so a read can run again. It
+    /// Advances a read of the image of the guest. No one changes the image, so a read can run again. It
     /// waits for a short recovery of the controller, like the requests to a volume.
     pub fn service_once(&self, file: &mut GuestDiskFile) -> bool {
         self.step(|request, _| {
-            let Some(Request::Read(offset, len)) = request else {
+            let mut image = self.image.lock();
+            if let Some(request) = request {
+                let Request::Read(offset, len) = request else {
+                    return Some(Err(()));
+                };
+                *image = Some(ImageRead { offset, len, work: file.read_later(offset, len), limit: None });
+            }
+            let Some(read) = image.as_mut() else {
                 return Some(Err(()));
             };
-            let buffer = core::mem::take(&mut *self.spare.lock());
-            let reply = read(file, offset, len, buffer);
-            if reply.is_err() && file.is_recovering() {
+            let result = read.work.poll()?;
+            if result.is_err() && file.is_recovering() {
                 let now = crate::cpu::now_nanos();
-                if now < *self.limit.lock().get_or_insert(now + RECOVERY_WAIT) {
-                    // The next step gets the request again.
-                    *self.request.lock() = Some(Request::Read(offset, len));
+                if now < *read.limit.get_or_insert(now + RECOVERY_WAIT) {
+                    read.work = file.read_later(read.offset, read.len);
                     return None;
                 }
             }
+            // The image can end before the last byte of the request.
+            let reply = result.ok().filter(|data| data.len() == read.len).ok_or(());
+            *image = None;
             Some(reply)
         })
     }
@@ -238,7 +201,7 @@ impl ApBlkChannel {
                 Some(job) => {
                     let (disk, result) = job.poll()?;
                     volume.finish(disk, result.is_ok());
-                    result.map(Bytes::from).map_err(|_| ())
+                    result.map_err(|_| ())
                 }
             };
             if volume.failed() {

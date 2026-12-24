@@ -6183,7 +6183,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::svm_mmio::GuestDiskFile::Ext4(
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(
         crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
             .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
             .map_err(|e| format!("open gpu-service.img: {e}"))?,

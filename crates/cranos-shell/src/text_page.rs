@@ -20,11 +20,20 @@ const LINE_H: f32 = 20.0;
 /// Sizes of the lines after the last layout.
 type Sizes = Rc<RefCell<Vec<Rc<Cell<Size>>>>>;
 
-/// Top and height of the line with the number `index`.
-fn line_place(sizes: &Sizes, index: usize) -> (f32, f32) {
+/// Number, top and height of the first line that `wanted` takes, or of the last line.
+fn find_line(sizes: &Sizes, wanted: impl Fn(usize, f32) -> bool) -> (usize, f32, f32) {
     let sizes = sizes.borrow();
-    let height = |at: usize| sizes.get(at).map(|size| size.get().height).filter(|&h| h > 0.0).unwrap_or(LINE_H);
-    ((0..index).map(height).sum(), height(index))
+    let mut place = (0, 0.0, LINE_H);
+    let mut bottom = 0.0;
+    for (index, size) in sizes.iter().enumerate() {
+        let height = Some(size.get().height).filter(|&height| height > 0.0).unwrap_or(LINE_H);
+        place = (index, bottom, height);
+        bottom += height;
+        if wanted(index, bottom) {
+            break;
+        }
+    }
+    place
 }
 
 /// Bytes of each line without its line end.
@@ -61,20 +70,20 @@ pub fn TextPage(
         let edit = edit.map(|edit| edit.within(&source));
         let lines = Rc::new(line_ranges(&source));
         sizes.borrow_mut().resize_with(lines.len(), Rc::default);
-        follow(&lines, &sizes, scroll, place.max_height().0, &seen, edit);
+        if mouse.take_press() {
+            seen.set(Seen { edit, tries: 0 });
+        } else {
+            follow(&lines, &sizes, scroll, place.max_height().0, &seen, edit);
+        }
         let room = place.max_width().0 - 2.0 * space::M - NUMBER_W;
         let (text, found, measured) = (source.clone(), Rc::clone(&lines), Rc::clone(&sizes));
         mouse.show(Shown {
             text: source.clone(),
             edit,
             spot: Box::new(move |at| {
-                let mut index = 0;
-                while index + 1 < found.len() && at.y >= line_place(&measured, index + 1).0 {
-                    index += 1;
-                }
+                let (index, top, _) = find_line(&measured, |_, bottom| at.y < bottom);
                 let line = &text[found[index].clone()];
-                let top = line_place(&measured, index).0 + LINE_PAD;
-                let at = Point { x: at.x - space::M - NUMBER_W, y: at.y - top };
+                let at = Point { x: at.x - space::M - NUMBER_W, y: at.y - top - LINE_PAD };
                 let style = code(Color::WHITE, size::BODY);
                 let layout = prepare_text_layout(&AnnotatedString::from(line), &style, TextLayoutOptions::default(), Some(room));
                 Spot::in_layout(line, &layout, at).after(found[index].start)
@@ -96,7 +105,7 @@ pub fn TextPage(
                         let end = TextEdit::at(&source, range.end);
                         CodeLine(format!("{tag}:{}", index + 1), index, range.start, line.into(), edit, caret, ink(line), size, move || {
                             // The keyboard pressed this line. The mouse put the cursor already.
-                            if !mouse.take_press() {
+                            if !mouse.end_press() {
                                 on_edit.run(Some(end));
                             }
                         });
@@ -127,8 +136,8 @@ fn follow(
     let (Some(edit), Some(_)) = (edit.filter(|_| before != edit), before) else {
         return;
     };
-    let index = lines.iter().position(|line| edit.cursor() <= line.end).unwrap_or(0);
-    let (top, line_height) = line_place(sizes, index);
+    let line = lines.iter().position(|line| edit.cursor() <= line.end).unwrap_or(0);
+    let (_, top, line_height) = find_line(sizes, |index, _| index == line);
     // The padding of the page belongs to the first line and to the last one.
     let bottom = top + line_height + 2.0 * space::S;
     let now = scroll.value_non_reactive();
@@ -200,8 +209,10 @@ mod tests {
         for height in [30.0, 0.0, 10.0] {
             sizes.borrow_mut().push(Rc::new(Cell::new(Size { width: 1.0, height })));
         }
-        assert_eq!(line_place(&sizes, 0), (0.0, 30.0));
-        assert_eq!(line_place(&sizes, 2), (30.0 + LINE_H, 10.0));
-        assert_eq!(line_place(&sizes, 4), (40.0 + 2.0 * LINE_H, LINE_H));
+        assert_eq!(find_line(&sizes, |index, _| index == 0), (0, 0.0, 30.0));
+        assert_eq!(find_line(&sizes, |index, _| index == 2), (2, 30.0 + LINE_H, 10.0));
+        assert_eq!(find_line(&sizes, |_, bottom| 31.0 < bottom), (1, 30.0, LINE_H));
+        assert_eq!(find_line(&sizes, |_, bottom| 900.0 < bottom).0, 2);
+        assert_eq!(find_line(&Sizes::default(), |_, _| true), (0, 0.0, LINE_H));
     }
 }

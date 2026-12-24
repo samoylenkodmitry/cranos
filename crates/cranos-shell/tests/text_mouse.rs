@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use cranos_runtime::text_edit::{EditKey, History, Rules, TextEdit};
 use cranos_shell::FONTS;
-use cranos_shell::controls::{TextArea, TextField};
+use cranos_shell::controls::{Action, ButtonKind, PushButton, TextArea, TextField};
+use cranos_shell::files::{Browser, BrowserView, Item, OnRow, Press};
+use cranos_shell::icons::FileKind;
 use cranos_shell::shell::text_width;
 use cranos_shell::text_mouse::OnEdit;
 use cranos_shell::text_page::TextPage;
@@ -15,7 +17,7 @@ use cranpose_app_shell::placed_semantics::placed_semantics_from_shell;
 use cranpose_app_shell::{AppShell, default_root_key};
 use cranpose_render_common::text_fonts::TextFonts;
 use cranpose_render_pixels::PixelsRenderer;
-use cranpose_ui::Modifiers;
+use cranpose_ui::{Key, KeyEvent, Modifiers};
 
 const PAGE: Rules = Rules { lines: 100, max: 4000, secret: false };
 
@@ -27,9 +29,11 @@ struct Model {
     history: History,
     /// Calls of the callback without a place in the text.
     focused: usize,
+    /// Presses of the elements around the text.
+    others: usize,
     changes: Option<MutableState<u32>>,
     scroll: Option<ScrollState>,
-    /// Width of the text from the start of the line up to each character.
+    /// Width of the text from the start of its line to each character. All characters have one byte.
     widths: Vec<f32>,
 }
 
@@ -55,7 +59,9 @@ fn Scene(field: fn(String, Option<TextEdit>, OnEdit)) {
         m.changes = Some(changes);
         let ends = m.text.char_indices().map(|(at, _)| at).chain([m.text.len()]);
         let line = |end: usize| &m.text[m.text[..end].rfind('\n').map_or(0, |at| at + 1)..end];
-        m.widths = ends.map(|end| text_width(line(end), size::BODY)).collect();
+        // The measure leaves out the spaces at the end of a text.
+        let width = |text: &str| text_width(&format!("{text}."), size::BODY) - text_width(".", size::BODY);
+        m.widths = ends.map(|end| width(line(end))).collect();
         (m.text.clone(), m.edit)
     });
     let on_edit = OnEdit::new(|edit| {
@@ -124,6 +130,13 @@ impl Screen {
         self.shell.set_modifiers(Modifiers { shift, ..Modifiers::default() });
     }
 
+    /// A key for the element with the focus ring.
+    fn ring(&mut self, key: Key) {
+        self.shell.on_key_event(&KeyEvent::key_down(key, ""));
+        self.shell.on_key_event(&KeyEvent::key_up(key));
+        self.frames();
+    }
+
     fn press(&mut self, key: EditKey) {
         model(|m| {
             let edit = m.edit.get_or_insert_default();
@@ -163,7 +176,7 @@ fn a_field_takes_clicks_and_a_drag() {
     screen.click(at(5) + 1.0, y);
     assert_eq!(selected(), "one two three");
     screen.pause();
-    screen.drag(&[(at(8) + 1.0, y), (at(10), y + 40.0), (at(3) - 1.0, y)]);
+    screen.drag(&[(at(8) + 1.0, y), (at(10), y + 40.0), (at(3) + 1.0, y)]);
     assert_eq!((cursor(), selected()), (3, " two ".into()));
     screen.shift(true);
     screen.click(at(13) + 30.0, y);
@@ -215,6 +228,85 @@ fn a_message_takes_a_drag_over_two_lines() {
     assert_eq!(selected(), "four");
 }
 
+fn other() {
+    model(|m| m.others += 1);
+}
+
+#[test]
+fn a_release_over_a_button_does_not_press_it() {
+    let mut screen = Screen::new("one two", || {
+        Row(Modifier::empty(), RowSpec::default(), || {
+            line();
+            PushButton("button".into(), "Search".into(), ButtonKind::Normal, true, other);
+        });
+    });
+    let (field, button) = (screen.place("field"), screen.place("button"));
+    let y = field.y + field.height * 0.5;
+    let over = button.x + button.width * 0.5;
+    screen.drag(&[(field.x + 9.0, y), (field.x + 60.0, y), (over, y)]);
+    assert_eq!((selected(), model(|m| m.others)), ("one two".into(), 0));
+    // The pointer goes back without a press and selects nothing.
+    screen.pause();
+    let edit = model(|m| m.edit);
+    screen.shell.primary().set_cursor(field.x + 20.0, y);
+    screen.frames();
+    assert_eq!(model(|m| m.edit), edit);
+    screen.click(over, y);
+    assert_eq!(model(|m| m.others), 1);
+}
+
+#[test]
+fn the_name_of_a_file_takes_the_mouse_and_not_its_row() {
+    let mut screen = Screen::new("letter one.txt", || {
+        Box(Modifier::empty().size_points(600.0, 300.0), BoxSpec::default(), || {
+            Scene(|text, edit, on_edit| {
+                let name = String::from("letter one.txt");
+                let item = |name: String, edit| Item { name, kind: FileKind::Text, kind_name: "Text", bytes: Some(5), selected: false, edit };
+                let nothing = || Action::new(|| {});
+                BrowserView(Browser {
+                    places: Vec::new(),
+                    title: "home".into(),
+                    back: None,
+                    forward: None,
+                    up: None,
+                    query: String::new(),
+                    cursor: None,
+                    edit_query: OnEdit::new(|_| {}),
+                    more: nothing(),
+                    items: vec![item(name, Some((text, edit, on_edit))), item("other.txt".into(), None)].into(),
+                    on_row: OnRow::new(|_, press| {
+                        if !matches!(press, Press::Menu) {
+                            other();
+                        }
+                    }),
+                    on_space: nothing(),
+                    notice: None,
+                    preview: None,
+                    reading: false,
+                    stop_reading: nothing(),
+                    search: None,
+                    stop_search: nothing(),
+                    path: Vec::new(),
+                    status: String::new(),
+                });
+            });
+        });
+    });
+    let (name, row) = (screen.place("files:name"), screen.place("files:item:other.txt"));
+    let y = name.y + name.height * 0.5;
+    let left = name.x + 4.0;
+    screen.click(left + 60.0, y);
+    screen.click(left + 60.0, y);
+    assert_eq!(selected(), "one");
+    screen.pause();
+    screen.drag(&[(left + 60.0, y), (left - 30.0, y + 24.0)]);
+    let start = selected();
+    assert!(start.starts_with("letter ") && cursor() == 0, "{start}");
+    assert_eq!(model(|m| (m.others, m.focused)), (0, 0));
+    screen.click(row.x + 60.0, row.y + row.height * 0.5);
+    assert_eq!(model(|m| m.others), 1);
+}
+
 fn page() {
     Scene(|text, edit, on_edit| {
         let scroll = remember(|| ScrollState::new(0.0)).with(|state| *state);
@@ -240,6 +332,14 @@ fn an_editor_takes_a_drag_over_lines() {
     assert_eq!(selected(), "third");
     screen.drag(&[(left - 20.0, one), (left + 90.0, two)]);
     assert_eq!(selected(), "first line\n");
+    // The keyboard presses a line after the mouse did. Then the cursor goes to the end of the line.
+    screen.click(left + 1.0, one);
+    screen.shell.primary().set_cursor(left + 40.0, three);
+    screen.frames();
+    assert_eq!(cursor(), 0);
+    screen.ring(Key::Tab);
+    screen.ring(Key::Enter);
+    assert_eq!((cursor(), model(|m| m.focused)), (10, 0));
     // The second row of the last line.
     screen.click(left + 1.0, four + 18.0);
     let row = cursor() - "first line\n\nthird\n".len();
@@ -288,4 +388,14 @@ fn an_editor_shows_its_cursor() {
     assert_eq!(scrolled(), 0.0);
     screen.press(EditKey::Char('x'));
     visible(&mut screen, 44);
+    // A click on a line at the edge keeps the page, so the second click finds the same word.
+    model(|m| m.scroll).expect("a page").scroll_to(5.0);
+    screen.frames();
+    let edge = (1..40).map(|number| screen.place(&format!("line:{number}"))).find(|line| line.y + line.height > 200.0);
+    let edge = edge.expect("a line at the edge");
+    screen.click(first.x + 60.0, edge.y + 2.0);
+    screen.click(first.x + 60.0, edge.y + 2.0);
+    assert_eq!((scrolled(), selected()), (5.0, "line".into()));
+    screen.press(EditKey::End);
+    assert!(scrolled() > 5.0);
 }

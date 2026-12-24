@@ -1,7 +1,7 @@
 //! Selects a text with the mouse. A press puts the cursor, and a drag selects. A double click takes a word,
 //! and a triple click takes a line.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use cranos_runtime::text_edit::TextEdit;
@@ -93,8 +93,9 @@ impl Presses {
         Some(TextEdit::selecting(text, range.start..range.end))
     }
 
-    pub fn release(&mut self) {
-        self.held = None;
+    /// Ends the drag. Returns false when no press was on this text.
+    pub fn release(&mut self) -> bool {
+        self.held.take().is_some()
     }
 }
 
@@ -124,7 +125,8 @@ pub struct Shown {
 pub struct TextMouse {
     shown: RefCell<Option<Shown>>,
     presses: RefCell<Presses>,
-    pressed: std::cell::Cell<bool>,
+    /// A press put the cursor, and nobody asked since then.
+    pressed: Cell<bool>,
 }
 
 impl TextMouse {
@@ -132,9 +134,15 @@ impl TextMouse {
         self.shown.replace(Some(shown));
     }
 
-    /// Returns true once after a press of the mouse. A click without a press comes from the keyboard.
+    /// Tells one time that a press put the cursor. The text must not move under the next click.
     pub fn take_press(&self) -> bool {
         self.pressed.take()
+    }
+
+    /// Ends the press of the mouse for an element inside the text that got the click. Returns false for a
+    /// click of the keyboard.
+    pub fn end_press(&self) -> bool {
+        self.presses.borrow_mut().release()
     }
 
     /// The part of an element that takes the presses.
@@ -172,10 +180,7 @@ impl TextMouse {
                     Some(presses.press(&shown.text, spot(), event.position, event.uptime(), shown.edit.filter(|_| shift)))
                 }
                 PointerEventKind::Move => presses.drag(&shown.text, spot()),
-                PointerEventKind::Up | PointerEventKind::Cancel => {
-                    presses.release();
-                    None
-                }
+                PointerEventKind::Up | PointerEventKind::Cancel => return presses.release(),
                 _ => None,
             };
             edit.map(|edit| (edit, shown.on_edit.clone()))
@@ -244,7 +249,7 @@ mod tests {
         assert_eq!(mouse.press(text, over(4), LINE, at(0), None), TextEdit::at(text, 4));
         assert_eq!(selected(text, mouse.drag(text, over(6)).unwrap()), ("tw", true));
         assert_eq!(selected(text, mouse.drag(text, over(1)).unwrap()), ("ne ", false));
-        mouse.release();
+        assert!(mouse.release() && !mouse.release());
         assert_eq!(mouse.drag(text, over(2)), None);
     }
 

@@ -170,7 +170,10 @@ def exercise(port, capture):
 
     d.key("a", ctrl=True)
     lines = [f"line {number}" for number in range(1, 61)]
-    d.text("\n".join(lines))
+    # One request takes 256 characters.
+    for part in range(0, 60, 20):
+        d.text("\n" * bool(part) + "\n".join(lines[part:part + 20]))
+        d.shows(lines[part + 19])
     # The page follows the cursor to a new line at the end and back.
     d.shows(lines[-1])
     d.screen("editor-end")

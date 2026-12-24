@@ -294,6 +294,16 @@ fn undo_knows_cut_paste_and_new_lines() {
 }
 
 #[test]
+fn a_field_with_undo_keeps_the_column_over_a_short_line() {
+    let mut page = Undo::new("long line\nab\nlong line", PAGE);
+    page.press(Home, false, true);
+    assert_eq!(page.keys(&[Right, Right, Right, Right, Down]), "long line\nab|\nlong line");
+    assert_eq!(page.keys(&[Down]), "long line\nab\nlong| line");
+    assert_eq!(page.keys(&[Char('x'), Char('y')]), "long line\nab\nlongxy| line");
+    assert_eq!(page.undo(), "long line\nab\nlong| line");
+}
+
+#[test]
 fn undo_forgets_a_text_that_somebody_else_wrote() {
     let mut field = Undo::new("", LINE);
     field.text("old");

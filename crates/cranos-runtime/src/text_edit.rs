@@ -329,8 +329,8 @@ impl History {
             return run(edit, text);
         }
         self.follow(text);
-        *edit = TextEdit { column: None, ..edit.within(text) };
-        let before = *edit;
+        *edit = edit.within(text);
+        let before = TextEdit { column: None, ..*edit };
         let reply = run(edit, text);
         if self.text == *text {
             return reply;
@@ -342,7 +342,7 @@ impl History {
             old: self.text[at..old_end].into(),
             new: text[at..edit.cursor].into(),
             before,
-            after: *edit,
+            after: TextEdit { column: None, ..*edit },
             typed,
         };
         self.next.clear();

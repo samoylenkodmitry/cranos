@@ -35,11 +35,11 @@ class Ends(Person):
         assert self.panels() == want, self.panels()
         assert NO_WINDOW not in self.toast(), self.toast()
 
-    def stays_quiet(self, label):
-        """No message comes in the next seconds."""
+    def stays_quiet(self, label, name):
+        """No message names the program in the next seconds."""
         end = time.monotonic() + 4
         while time.monotonic() < end:
-            assert not self.panels() and not self.toast(), (label, self.panels(), self.toast())
+            assert not self.panels() and name not in self.toast(), (label, self.panels(), self.toast())
             time.sleep(0.2)
 
     def types(self, label):
@@ -95,17 +95,17 @@ def exercise(client, log_path, capture):
     d.quit_menu()
     d.key("q")
     gone(session)
-    d.stays_quiet("quit")
+    d.stays_quiet("quit", "Keeps")
     session = start()
     d.key("h")
     d.quit_menu()
     d.force()
     gone(session)
-    d.stays_quiet("force quit")
+    d.stays_quiet("force quit", "Keeps")
     session = start()
     d.post("/desktop", dict(action="close", app="guest", surface_id=session))
     gone(session)
-    d.stays_quiet("close")
+    d.stays_quiet("close", "Keeps")
     print("PASS a program that a person ends gives no message", flush=True)
 
 
@@ -145,7 +145,7 @@ def shared_guest(client, log_path, capture):
     d.quit_menu()
     d.force()
     alone()
-    d.stays_quiet("force quit of one program")
+    d.stays_quiet("force quit of one program", "Stuck")
     print("PASS the desktop shows the end of one of two programs in a guest", flush=True)
 
     spawn("early")

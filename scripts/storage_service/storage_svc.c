@@ -591,7 +591,7 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);
         free(root);
         p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp, &still);
-        /* Linux mounts an NTFS volume for writing only when the last system unmounted it. */
+        /* The desktop gives an NTFS volume for writing only when the last system unmounted it. */
         int ntfs = actual_rw && has_spellings(fs);
         p->marked = p->stamped || ntfs;
         if (p->marked) load_marks(g_part_count - 1, known ? &before : NULL, clean || ntfs);

@@ -255,7 +255,7 @@ def build_pkgbuilder_image(
             disk.unlink()
         with disk.open("xb") as f:
             f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
+        subprocess.run([str(linux_build.host_program("mkfs.ext4")), "-q", "-F", "-d", tree, disk], check=True)
         cfg = (
             "pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n"
         )

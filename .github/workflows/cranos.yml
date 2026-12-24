@@ -212,7 +212,7 @@ jobs:
           persist-credentials: false
       - name: Build pkgbuilder.img and install a local package without the network
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb x11-xkb-utils xkb-data libx11-data libx11-dev libxtst-dev libxdamage-dev libxrandr2 libasound2-dev libvulkan-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev dbus-daemon pkg-config fakeroot pacman-package-manager libgl1 libglx-mesa0 libegl1 libegl-mesa0 libglu1-mesa libgl1-mesa-dri libgbm1 mesa-utils librsvg2-bin libglib2.0-bin shared-mime-info zstd libarchive-tools fonts-dejavu-core kmod
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb x11-xkb-utils xkb-data libx11-data libx11-dev libxtst-dev libxdamage-dev libxrandr2 libasound2-dev libvulkan-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev dbus-daemon pkg-config fakeroot pacman-package-manager makepkg libgl1 libglx-mesa0 libegl1 libegl-mesa0 libglu1-mesa libgl1-mesa-dri libgbm1 mesa-utils librsvg2-bin libglib2.0-bin shared-mime-info zstd libarchive-tools fonts-dejavu-core kmod
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 -B scripts/linux_app/test_builder_install.py
 

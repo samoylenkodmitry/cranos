@@ -253,3 +253,33 @@ fn an_idle_worker_serves_the_timers_alone() {
     assert_eq!(sched.request_drain_workers(1), [(second, 11)]);
     assert_eq!(sched.next_deadline(), Some(5000));
 }
+
+#[test]
+fn a_guest_that_nobody_waits_for_runs_last() {
+    let mut pool = PoolScheduler::new(64);
+    assert_eq!(pool.add_worker(1), Some(0));
+    pool.register_vm(0, 1).unwrap();
+    pool.register_vm(1, 1).unwrap();
+    pool.set_vm_background(0, true);
+    // Both guests always have work. The other one gets each turn.
+    for now in 0..20 {
+        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else { panic!("no work") };
+        assert_eq!(key.slot, 1);
+        pool.yield_vcpu(0, key, YieldOutcome::Preempted);
+    }
+    // It sleeps, so the background guest runs.
+    let PickDecision::Run { key, .. } = pool.pick_next(0, 20) else { panic!("no work") };
+    pool.yield_vcpu(0, key, YieldOutcome::Halted { deadline_tsc: Some(1000), poll_1ms: false });
+    let PickDecision::Run { key, .. } = pool.pick_next(0, 21) else { panic!("no work") };
+    assert_eq!(key.slot, 0);
+    pool.yield_vcpu(0, key, YieldOutcome::Preempted);
+    // A person opens it.
+    pool.set_vm_background(0, false);
+    let mut turns = [0; 2];
+    for now in 1000..1020 {
+        let PickDecision::Run { key, .. } = pool.pick_next(0, now) else { panic!("no work") };
+        turns[key.slot as usize] += 1;
+        pool.yield_vcpu(0, key, YieldOutcome::Preempted);
+    }
+    assert_eq!(turns, [10, 10]);
+}

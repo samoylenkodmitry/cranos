@@ -1,7 +1,7 @@
 //! Reads chunks of guest memory from the drive. The drive works on several requests at a time.
 //!
 //! The desktop core only sends the requests and takes the answers. A free processor copies an answer into
-//! the memory of the guest and checks each chunk, see [`crate::spare_work`]. A reader that ends early drops
+//! the memory of the guest, checks each chunk and unpacks it, see [`crate::spare_work`]. A reader that ends early drops
 //! its part. The memory goes back after the last processor has left it, so no other guest gets it before.
 //! The owner of the chunks knows their places on the disk and keeps them in its own file.
 use alloc::sync::Arc;
@@ -10,15 +10,19 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
+use cranos_runtime::packed_chunk::{self, BLOCK};
 use cranos_runtime::vm_snapshot::ChunkCheck;
 
 use crate::mem;
 use crate::nvme::{Answer, OpenDisk, Stream, Ticket};
 use crate::spare_work::{self, Work};
+use crate::sync::SpinMutex;
 
 pub const CHUNK: usize = PAGE_2M as usize;
 /// A processor checks so many bytes in one piece of work.
-const CHECKED: usize = 256 * 1024;
+const CHECKED: usize = BLOCK;
+/// So many chunks wait for a processor at one time. More of them would only fill the RAM.
+const WAITING: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -31,8 +35,23 @@ pub enum Fault {
 struct Chunk {
     frame: u64,
     hash: [u8; 32],
-    /// So many bytes are not in the frame yet.
+    /// The length on the disk. A chunk with a shorter one than [`CHUNK`] is packed.
+    len: usize,
+    /// So many bytes are not here yet.
     missing: AtomicUsize,
+    /// The bytes of a packed chunk until the check.
+    packed: SpinMutex<Vec<u8>>,
+}
+
+impl Chunk {
+    /// # Safety
+    /// The caller is the only user of this block of the frame.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn block(&self, number: usize) -> &mut [u8] {
+        assert!((number + 1) * BLOCK <= CHUNK);
+        // SAFETY: the frame has the size of a chunk.
+        unsafe { core::slice::from_raw_parts_mut((self.frame as *mut u8).add(number * BLOCK), BLOCK) }
+    }
 }
 
 /// The memory of the program. The load and each piece of work for it share this value.
@@ -68,31 +87,60 @@ impl Memory {
         }
         let bytes = answer.bytes();
         let to = &self.chunks[chunk];
-        assert!(at + bytes.len() <= CHUNK);
-        // SAFETY: the frame has the size of a chunk and belongs to `self`. No other answer has this part.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (to.frame as *mut u8).add(at), bytes.len()) };
+        assert!(at + bytes.len() <= to.len && to.len <= CHUNK);
+        if to.len < CHUNK {
+            let mut packed = to.packed.lock();
+            packed.resize(to.len, 0);
+            packed[at..][..bytes.len()].copy_from_slice(bytes);
+        } else {
+            // SAFETY: the frame has the size of a chunk and belongs to `self`. No other answer has this part.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (to.frame as *mut u8).add(at), bytes.len()) };
+        }
         let missing = to.missing.fetch_sub(bytes.len(), Ordering::AcqRel) - bytes.len();
         // The driver gets its buffer back here.
         drop(answer);
-        (missing == 0).then(|| Work::new(move || self.check(chunk, 0, ChunkCheck::new())))
+        let packed = (missing == 0).then(|| core::mem::take(&mut *to.packed.lock()))?;
+        Some(Work::new(move || self.check(chunk, packed, 0, ChunkCheck::new())))
     }
 
     /// Checks a part of a chunk. This is the only place that decides about the data of the disk.
-    fn check(self: Arc<Self>, chunk: usize, at: usize, mut check: ChunkCheck) -> Option<Work> {
+    fn check(self: Arc<Self>, chunk: usize, packed: Vec<u8>, at: usize, mut check: ChunkCheck) -> Option<Work> {
         if self.is_useless() {
             return None;
         }
-        let Chunk { frame, hash, .. } = &self.chunks[chunk];
-        // SAFETY: all bytes of the frame are there, and nobody writes to it before the end of the load.
-        check.add(unsafe { core::slice::from_raw_parts((*frame as *const u8).add(at), CHECKED) });
-        let at = at + CHECKED;
-        if at < CHUNK {
-            return Some(Work::new(move || self.check(chunk, at, check)));
+        let Chunk { frame, hash, len, .. } = &self.chunks[chunk];
+        let end = (*len).min(at + CHECKED);
+        if packed.is_empty() {
+            // SAFETY: all bytes of the frame are there, and nobody writes to it before the end of the load.
+            check.add(unsafe { core::slice::from_raw_parts((*frame as *const u8).add(at), end - at) });
+        } else {
+            check.add(&packed[at..end]);
         }
-        if check.ends_with(hash) {
+        if end < *len {
+            return Some(Work::new(move || self.check(chunk, packed, end, check)));
+        }
+        if !check.ends_with(hash) {
+            self.wrong.store(true, Ordering::Release);
+        } else if packed.is_empty() {
             self.checked.fetch_add(1, Ordering::Release);
         } else {
+            return Some(Work::new(move || self.unpack(chunk, packed, 0)));
+        }
+        None
+    }
+
+    fn unpack(self: Arc<Self>, chunk: usize, packed: Vec<u8>, number: usize) -> Option<Work> {
+        if self.is_useless() {
+            return None;
+        }
+        // SAFETY: only this work writes into the frame, and nobody reads it before the end of the load.
+        let raw = unsafe { self.chunks[chunk].block(number) };
+        if packed_chunk::unpack(&packed, number, raw).is_err() {
             self.wrong.store(true, Ordering::Release);
+        } else if (number + 1) * BLOCK == CHUNK {
+            self.checked.fetch_add(1, Ordering::Release);
+        } else {
+            return Some(Work::new(move || self.unpack(chunk, packed, number + 1)));
         }
         None
     }
@@ -106,7 +154,8 @@ struct Part {
     at: usize,
 }
 
-/// The places of one chunk on the disk with their lengths, and the hash of its data.
+/// The places of one chunk on the disk with their lengths, and the hash of its data there. A chunk that is
+/// shorter than [`CHUNK`] there is packed.
 pub struct ChunkPlaces {
     pub places: Vec<(u64, usize)>,
     pub sha256: [u8; 32],
@@ -149,9 +198,15 @@ impl ChunkReader {
                     (place, len, at) = (place + take as u64, len - take, at + take);
                 }
             }
-            let frame = (at == CHUNK).then(|| mem::alloc_sparse_guest_frame(memory.id)).flatten();
+            let frame = (1..=CHUNK).contains(&at).then(|| mem::alloc_sparse_guest_frame(memory.id)).flatten();
             let frame = frame.ok_or(Fault::Refused)?;
-            memory.chunks.push(Chunk { frame, hash: *sha256, missing: AtomicUsize::new(CHUNK) });
+            memory.chunks.push(Chunk {
+                frame,
+                hash: *sha256,
+                len: at,
+                missing: AtomicUsize::new(at),
+                packed: SpinMutex::new(Vec::new()),
+            });
         }
         left.reverse();
         Ok(Self { memory: Arc::new(memory), stream, left, running: Vec::new() })
@@ -204,7 +259,8 @@ impl ChunkReader {
     }
 
     fn send(&mut self, urgent: bool) -> Result<(), Fault> {
-        while let Some(part) = self.left.pop() {
+        let checked = self.memory.checked.load(Ordering::Relaxed);
+        while let Some(part) = self.left.pop_if(|part| part.chunk < checked + WAITING) {
             match self.stream.read(part.place, part.len, urgent).map_err(|_| Fault::Read)? {
                 Some(ticket) => self.running.push((ticket, part)),
                 None => {

@@ -139,6 +139,9 @@ pub enum Symbol {
     Document,
     Image,
     Drive,
+    /// A disk that a person carries.
+    Stick,
+    Eject,
     Home,
     Globe,
     Display,
@@ -268,6 +271,8 @@ impl Symbol {
                 Line("M 3.4 13.6 L 6.2 6.6 C 6.6 5.6 7.2 5.2 8.2 5.2 H 15.8 C 16.8 5.2 17.4 5.6 17.8 6.6 L 20.6 13.6"),
                 Frame(3.2, 13.2, 17.6, 5.8, 1.8), Dot(17.0, 16.1, 1.0),
             ],
+            Self::Stick => &[Frame(6.6, 9.4, 10.8, 11.6, 2.0), Frame(8.6, 3.4, 6.8, 6.0, 0.8), Dot(12.0, 16.4, 1.0)],
+            Self::Eject => &[Fill("M 12 5.4 L 19.4 14.2 H 4.6 Z"), Block(4.6, 16.6, 14.8, 2.4, 0.8)],
             Self::Home => &[
                 Line("M 3.4 11.6 L 12 4 L 20.6 11.6"), Line("M 6 9.8 V 19.6 H 18 V 9.8"), Line("M 10 19.4 V 14 H 14 V 19.4"),
             ],
@@ -660,13 +665,13 @@ pub fn FileIconView(kind: FileKind, side: f32) {
 mod tests {
     use super::*;
 
-    const ALL: [Symbol; 57] = [
+    const ALL: [Symbol; 59] = [
         Symbol::More,
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
         Symbol::Ethernet, Symbol::EthernetOff,
         Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,
         Symbol::Power, Symbol::Restart, Symbol::Gear, Symbol::Grid, Symbol::Folder, Symbol::Document,
-        Symbol::Image, Symbol::Drive, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
+        Symbol::Image, Symbol::Drive, Symbol::Stick, Symbol::Eject, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
         Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,

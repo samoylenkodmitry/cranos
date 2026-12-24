@@ -506,6 +506,26 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
     }
 }
 
+/// Like [`freeze_pooled_vm`] without a wait, or the opposite.
+pub(super) fn set_still(slot_idx: usize, still: bool) {
+    let apics = with_pool(|inner| {
+        let apics = inner.sched.set_vm_frozen(slot_idx, still);
+        inner.publish_demand();
+        apics
+    });
+    for apic_id in apics {
+        crate::smp::wake_ap(apic_id);
+    }
+}
+
+pub(super) fn works_now(slot_idx: usize) -> bool {
+    with_pool(|inner| !inner.sched.is_vm_quiesced(slot_idx))
+}
+
+pub(super) fn set_background(slot_idx: usize, background: bool) {
+    with_pool(|inner| inner.sched.set_vm_background(slot_idx, background));
+}
+
 /// Resumes a frozen pooled VM `slot_idx` after BSP finishes snapshot capture.
 pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
     if slot_idx >= MAX_POOL_SLOTS {

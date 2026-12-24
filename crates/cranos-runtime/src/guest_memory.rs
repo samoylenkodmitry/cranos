@@ -2,7 +2,9 @@
 //! Slots also identify private SVM control pages. All offsets are arena-relative.
 use core::ops::Range;
 
-pub const SLOTS: usize = 8;
+/// Guests that can run at the same time: programs, the services of CranOS and one guest for each open
+/// USB stick.
+pub const SLOTS: usize = 8 + crate::sticks::OPEN;
 const PAGE: usize = 2 << 20;
 /// Initial guest RAM mapped & zeroed upfront for non-IOMMU demand-paged VMs (128 MiB).
 /// Covers Linux bzImage, initramfs, boot params, MP table, early page tables, and early slab

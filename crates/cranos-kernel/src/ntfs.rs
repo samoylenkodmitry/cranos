@@ -15,10 +15,12 @@ use crate::nvme;
 
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_VOLUME_NAME: u32 = 0x60;
+const ATTR_VOLUME_INFORMATION: u32 = 0x70;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_INDEX_ROOT: u32 = 0x90;
 const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
 const ROOT_MFT_REC: u64 = 5;
+const LOG_MFT_REC: u64 = 2;
 const VOLUME_MFT_REC: u64 = 3;
 
 #[derive(Clone, Copy, Debug)]
@@ -609,6 +611,18 @@ pub fn init() -> usize {
 pub fn volume_at(disk_idx: usize, part_num: usize) -> Option<usize> {
     let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
     vols.iter().position(|v| v.disk_idx == disk_idx && v.part_num == part_num)
+}
+
+/// The flags of the volume on this partition, and the first `log_bytes` of its log.
+pub fn volume_state(disk_idx: usize, part_num: usize, log_bytes: usize) -> (Option<u16>, Option<Vec<u8>>) {
+    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    let Some(vol) = volume_at(disk_idx, part_num).and_then(|index| vols.get(index)) else { return (None, None) };
+    let flags = vol.read_mft_record(VOLUME_MFT_REC).ok().and_then(|record| {
+        let info = collect_attrs(&record).into_iter().find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;
+        resident_payload(&info).filter(|info| info.len() >= 12).map(|info| le16(info, 10))
+    });
+    let log = vol.read_file_range_mft(LOG_MFT_REC, 0, log_bytes).ok().map(|(bytes, _)| bytes);
+    (flags, log)
 }
 
 pub fn volume_count() -> usize {

@@ -136,6 +136,7 @@ pub mod wifi;
 pub mod win_agent_proto;
 pub mod win_lifecycle;
 pub mod win_platform;
+pub mod windows_disk;
 pub mod worker;
 pub mod write_queue;
 pub mod xhci_init;

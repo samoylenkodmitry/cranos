@@ -9,7 +9,7 @@ use alloc::{format, string::String, vec::Vec};
 
 use crate::linux_app::Entry;
 use crate::program_types::{Opens, ProgramTypes, opens_of};
-use crate::system_config::{container_key, valid_container_key};
+use crate::system_config::{BuiltinBootApp, container_key, valid_container_key};
 
 /// Maximum single-file payload copied into a Linux container workspace for an open intent.
 pub const MAX_INTENT_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -375,12 +375,12 @@ impl NativeHandler {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::FilesPreview => "Files Preview",
-            Self::CodeEditor => "Code Studio",
-            Self::KiwixReader => "Kiwix Reader",
-            Self::WebReader => "Web Reader",
-            Self::ModelsLoader => "Models & GPU",
-            Self::AiChat => "AI Chat",
+            Self::FilesPreview => BuiltinBootApp::Files.name(),
+            Self::CodeEditor => BuiltinBootApp::Editor.name(),
+            Self::KiwixReader => BuiltinBootApp::Kiwix.name(),
+            Self::WebReader => BuiltinBootApp::Web.name(),
+            Self::ModelsLoader => BuiltinBootApp::Models.name(),
+            Self::AiChat => BuiltinBootApp::Chat.name(),
         }
     }
 
@@ -516,36 +516,36 @@ pub fn resolve_media(
     // 1. Native CranOS handlers suited to this media type and verb.
     match media {
         MediaType::KiwixZim => {
-            push_native(NativeHandler::KiwixReader, "Native offline ZIM search & reader");
-            push_native(NativeHandler::FilesPreview, "Inspect ZIM header metadata");
+            push_native(NativeHandler::KiwixReader, "Read and search the archive");
+            push_native(NativeHandler::FilesPreview, "Facts about the archive");
         }
         MediaType::GgufModel => {
-            push_native(NativeHandler::ModelsLoader, "Native bare-metal LLM loader");
-            push_native(NativeHandler::FilesPreview, "Inspect GGUF header metadata");
+            push_native(NativeHandler::ModelsLoader, "Load the model");
+            push_native(NativeHandler::FilesPreview, "Facts about the model");
         }
         MediaType::PlainText | MediaType::SourceCode | MediaType::Markdown => {
-            push_native(NativeHandler::FilesPreview, "Native inline text preview");
-            push_native(NativeHandler::CodeEditor, "Native Code Studio editor");
-            push_native(NativeHandler::AiChat, "Send excerpt to local LLM");
+            push_native(NativeHandler::FilesPreview, "Read the text");
+            push_native(NativeHandler::CodeEditor, "Change the text");
+            push_native(NativeHandler::AiChat, "Ask about the text");
         }
         MediaType::Html => {
-            push_native(NativeHandler::FilesPreview, "Native source & text preview");
-            push_native(NativeHandler::CodeEditor, "Edit HTML in Code Studio");
-            push_native(NativeHandler::AiChat, "Send excerpt to local LLM");
+            push_native(NativeHandler::FilesPreview, "Read the text");
+            push_native(NativeHandler::CodeEditor, "Change the text");
+            push_native(NativeHandler::AiChat, "Ask about the text");
         }
         MediaType::Directory => {
-            push_native(NativeHandler::FilesPreview, "Browse folder in CranOS Files");
+            push_native(NativeHandler::FilesPreview, "Open the folder");
         }
-        MediaType::WebLink => push_native(NativeHandler::WebReader, "Text of the page in CranOS Web"),
+        MediaType::WebLink => push_native(NativeHandler::WebReader, "Read the text of the page"),
         MediaType::MailLink => {}
         _ => {
-            push_native(NativeHandler::FilesPreview, "Native metadata & hex preview");
+            push_native(NativeHandler::FilesPreview, "Facts and first bytes of the file");
         }
     }
     if verb == IntentVerb::Edit {
-        push_native(NativeHandler::CodeEditor, "Native Code Studio editor");
+        push_native(NativeHandler::CodeEditor, "Change the text");
     } else if verb == IntentVerb::AskAi {
-        push_native(NativeHandler::AiChat, "Send excerpt to local LLM");
+        push_native(NativeHandler::AiChat, "Ask about the text");
     }
 
     // 2. Installed Linux containers (skipping dedicated VR headset game entries by default).

@@ -126,6 +126,51 @@ pub fn network_refresh_failure(raw_reason: &str) -> String {
     cap_single_line(&msg, MAX_TOAST_CHARS)
 }
 
+/// A page, a search or a download that failed, in words of a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetFailure {
+    pub text: &'static str,
+    /// The computer has no way into the internet. The page Network of the settings can help.
+    pub offline: bool,
+    /// The words of the network code, for the place behind "Details".
+    pub cause: String,
+}
+
+impl NetFailure {
+    pub fn new(raw_reason: &str) -> Self {
+        let lower = raw_reason.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        let offline = has(&[
+            "no ip/dns",
+            "nic ready",
+            "nic missing",
+            "no network interface",
+            "link down",
+            "airgap",
+            "air-gap",
+            "no route to host",
+            "arp resolve",
+            "dns query timed out",
+        ]);
+        let text = if offline {
+            "No internet connection."
+        } else if has(&["no a record", "invalid hostname", "invalid port", "empty host"]) {
+            "This address does not exist. Look at its spelling."
+        } else if has(&["connect timeout", "connect failed", "refused", "timed out", "timeout"]) {
+            "The site does not answer. Try again later."
+        } else if has(&["tls"]) {
+            "CranOS cannot make a safe connection to this site."
+        } else if has(&["too many"]) {
+            "Too many pages load at the same time. Try again in a moment."
+        } else if has(&["http 404"]) {
+            "The site has no such page."
+        } else {
+            "The site did not give an answer that CranOS can read."
+        };
+        Self { text, offline, cause: String::from(raw_reason.trim()) }
+    }
+}
+
 /// The boot disk did not take a file with settings. They work until the next start.
 pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);

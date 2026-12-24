@@ -407,6 +407,41 @@ pub fn SectionTitle(label: String) {
     );
 }
 
+/// Rows for a technician. A person sees them after a press on "Details".
+#[composable(no_skip)]
+pub fn Details(tag: String, content: impl Fn() + 'static) {
+    let open = cranpose::rememberMutableStateOf(|| false);
+    let content = Rc::new(content);
+    Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
+        let shown = open.get();
+        Button(
+            tagged(Modifier::empty(), &tag)
+                .content_description(String::from(if shown { "Hide Details" } else { "Details" }))
+                .height(metric::CONTROL_H)
+                .rounded_corners(radius::CONTROL)
+                .padding_symmetric(space::XS, 0.0),
+            ButtonSpec::default(),
+            move || open.set(!open.get_non_reactive()),
+            move || {
+                Row(
+                    Modifier::empty().fill_max_height(),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                    move || {
+                        let ink = palette().label_secondary;
+                        SymbolView(if shown { Symbol::Down } else { Symbol::Right }, 12.0, ink);
+                        Text("Details", Modifier::empty(), text(ink, size::BODY));
+                    },
+                );
+            },
+        );
+        if shown {
+            content();
+        }
+    });
+}
+
 /// Box around the rows of one section.
 #[composable]
 pub fn Group(content: impl Fn() + 'static) {

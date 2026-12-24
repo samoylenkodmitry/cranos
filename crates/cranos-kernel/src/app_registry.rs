@@ -58,23 +58,23 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
 
 fn native_apps() -> Vec<AppRecord> {
     let mut out: Vec<AppRecord> = [
-        ("chat", "AI Chat"),
-        ("files", "Files"),
-        ("web", "Web"),
-        ("models", "Models & AI"),
-        ("cranvr", "CranVR"),
-        ("kiwix", "Kiwix"),
-        ("triage", "System Settings"),
-        ("terminal", "Terminal"),
-        ("editor", "Code Editor"),
-        ("compose", "Compose Studio"),
+        BuiltinBootApp::Chat,
+        BuiltinBootApp::Files,
+        BuiltinBootApp::Web,
+        BuiltinBootApp::Models,
+        BuiltinBootApp::CranVr,
+        BuiltinBootApp::Kiwix,
+        BuiltinBootApp::Triage,
+        BuiltinBootApp::Terminal,
+        BuiltinBootApp::Editor,
+        BuiltinBootApp::ComposeApp,
     ]
     .into_iter()
-    .map(|(cmd, label)| AppRecord {
-        id: format!("native_{cmd}"),
-        label: String::from(label),
+    .map(|app| AppRecord {
+        id: format!("native_{}", app.id()),
+        label: String::from(app.name()),
         source: AppSource::Native,
-        command: String::from(cmd),
+        command: String::from(app.id()),
         backend: AppBackend::Native,
         container_target: ContainerTarget::Dedicated,
         steam_app_id: None,
@@ -724,9 +724,13 @@ pub fn launch_app(
                 crate::kprintln!("[apps] '{}' unknown native command '{}'", app.label, app.command);
                 cranos_runtime::user_message::app_launch_failure(&app.label, "unknown native app")
             })?;
-            let id = AppId::from_builtin_boot_app(builtin);
             let mut s = shared.borrow_mut();
-            s.desktop.open_or_focus(id);
+            match AppId::from_builtin_boot_app(builtin) {
+                Some(id) => {
+                    s.desktop.open_or_focus(id);
+                }
+                None => s.actions.push(crate::ui::UiAction::OpenAppInstaller),
+            }
             s.notify();
             Ok(format!("Opened {}", app.label))
         }

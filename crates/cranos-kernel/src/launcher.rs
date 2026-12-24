@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::system_config::{BootApp, container_key};
+use cranos_runtime::system_config::{BootApp, BuiltinBootApp, container_key};
 use cranos_runtime::text_edit::{EditKey, TextEdit};
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
@@ -45,6 +45,8 @@ impl LauncherState {
     }
 }
 
+const INSTALLER: &str = "launcher:installer";
+
 fn builtin_tag(id: AppId) -> String {
     format!("launcher:app:{}", id.dock_label().to_ascii_lowercase())
 }
@@ -54,13 +56,13 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
         AppId::Guest => (String::from("launcher:containers"), "linux container virtual machine"),
         AppId::Files => (builtin_tag(id), "folder disk documents search"),
         AppId::Chat => (builtin_tag(id), "assistant llm ask"),
-        AppId::Models => (builtin_tag(id), "gpu gguf llm ai"),
+        AppId::Models => (builtin_tag(id), "models gpu gguf llm ai artificial intelligence"),
         AppId::Triage => (builtin_tag(id), "preferences system triage configuration"),
         AppId::Terminal => (builtin_tag(id), "shell console command"),
-        AppId::Editor => (builtin_tag(id), "text code editor script assembly"),
+        AppId::Editor => (builtin_tag(id), "text code editor script assembly programming"),
         AppId::Kiwix => (builtin_tag(id), "kiwix wikipedia zim library offline"),
-        AppId::Web => (builtin_tag(id), "browser internet"),
-        AppId::ComposeApp => (builtin_tag(id), "cranscript compose apps"),
+        AppId::Web => (builtin_tag(id), "web reader browser internet"),
+        AppId::ComposeApp => (builtin_tag(id), "cranscript compose studio cranpose apps"),
         AppId::CranVr => (builtin_tag(id), "quest headset virtual reality"),
     };
     LaunchItem {
@@ -120,8 +122,8 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         });
     }
     items.push(LaunchItem {
-        tag: "launcher:installer".into(),
-        name: "App Installer".into(),
+        tag: INSTALLER.into(),
+        name: BuiltinBootApp::Installer.name().into(),
         detail: "Arch and AUR packages".into(),
         icon: AppIcon::Installer,
         running: false,
@@ -374,6 +376,8 @@ fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> 
         let edit = act(shared, UiAction::OpenContainerEditor(Some(index)));
         menu.push(Command::new("Folders and Settings…", edit).tag("item:settings").into());
         Some(BootApp::Container(container_key(entry)))
+    } else if tag == INSTALLER {
+        Some(BootApp::Builtin(BuiltinBootApp::Installer))
     } else {
         ALL_APPS
             .into_iter()

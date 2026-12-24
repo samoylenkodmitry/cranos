@@ -6,10 +6,14 @@ use alloc::vec::Vec;
 use alloc::format;
 use core::cell::RefCell;
 
-use cranos_shell::controls::{Action, PopUpButton};
+use cranos_runtime::user_message::NetFailure;
+use cranos_shell::controls::{Action, ButtonKind, Details, Note, PopUpButton, PushButton};
 use cranos_shell::menu::{Command, MenuItem};
 
+use cranos_shell::theme::palette;
+
 use crate::desktop::{ChoiceMenu, InputTarget};
+use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiShared};
 
 pub type Shared = Rc<RefCell<UiShared>>;
@@ -95,4 +99,17 @@ pub fn PopUp(shared: &Shared, tag: &str, name: &str, choices: Vec<Choice>) {
     let value = choices.iter().find(|c| c.on).map_or_else(|| String::from("Choose"), |c| c.label.clone());
     let shared = Rc::clone(shared);
     PopUpButton(tag.into(), name.into(), value, move || open_choices(&shared, choices.clone()));
+}
+
+/// Button for a computer without a network, and the words of the network code behind "Details".
+#[allow(non_snake_case)]
+pub fn NetworkHelp(shared: &Shared, tag: &str, failure: &NetFailure) {
+    if failure.offline {
+        let open = crate::shell_ui::open_settings(shared, SystemTab::Network);
+        PushButton(format!("{tag}:network"), "Open Network Settings".into(), ButtonKind::Normal, true, open);
+    }
+    if !failure.cause.is_empty() {
+        let cause = failure.cause.clone();
+        Details(format!("{tag}:details"), move || Note(cause.clone(), palette().label_secondary));
+    }
 }

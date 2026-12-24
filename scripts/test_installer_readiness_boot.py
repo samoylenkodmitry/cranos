@@ -3,7 +3,7 @@
 
 Boot 1: Stale LINUX.CFG referencing pkgbuilder with no pkgbuilder.img on disk.
   - Verifies builder_available=false (catalog_missing_disk), upfront notice without internal vol0:,
-    Rescan button visible, Install button disabled for a selected package, POST /apps/install -> 400,
+    "Check Again" button visible, Install button disabled for a selected package, POST /apps/install -> 400,
     POST /apps/install/cancel -> 409, POST /apps/install/rescan -> 200.
 
 Boot 2: No LINUX.CFG, GPT ext4 disk containing /cranos/pkgbuilder.img with names+list markers only
@@ -109,30 +109,41 @@ def exercise_stale_catalog(port: int):
     st = d.get("/apps/install/status")
     assert st["builder_available"] is False, st
     assert st["builder_capabilities"]["presence"] == "catalog_missing_disk", st
-    notice = st["builder_notice"] or ""
-    assert "pkgbuilder.img" in notice and "vol0:" not in notice, st
+    gone = "The file of App Installer is no longer on the disk."
+    assert st["builder_notice"] == gone, st
 
     open_installer(d)
     rescan = d.control(tag="installer:rescan")
     assert rescan["enabled"] is True, rescan
+    # The page names the file only behind "Details".
+    def labels():
+        return " ".join(c["label"] for c in d.controls(owner="desktop:system"))
+
+    assert "pkgbuilder.img" not in labels(), labels()
+    press_in_settings(d, "installer:details")
+    end = time.monotonic() + 10
+    while "LINUX.CFG names" not in labels():
+        assert time.monotonic() < end, labels()
+        time.sleep(0.1)
+    assert "vol0:" not in labels(), labels()
+    press_in_settings(d, "installer:details")
 
     press_in_settings(d, "installer:get:firefox")
     st = wait_selected(d, "firefox")
-    reason = st["install_block_reason"] or ""
-    assert "pkgbuilder.img" in reason and "vol0:" not in reason, st
+    assert st["install_block_reason"] == gone, st
 
     # Disabled Install button must ignore direct pointer clicks without firing a toast.
     click_disabled_in_settings(d, "installer:install")
     time.sleep(0.3)
     st_after = d.get("/apps/install/status")
     assert st_after["installing"] is None and st_after["error"] is None, st_after
-    toast_labels = [c["label"] for c in d.controls() if "not found on disk" in c["label"] and c["owner"] != "desktop:system"]
+    toast_labels = [c["label"] for c in d.controls() if gone in c["label"] and c["owner"] != "desktop:system"]
     assert not toast_labels, toast_labels
 
     code, body = client.post_json("/apps/install", {"package": "firefox"})
     assert code == 400, (code, body)
     err = json.loads(body).get("error", "")
-    assert "not found on disk" in err and "vol0:" not in err, body
+    assert err == gone, body
 
     # Missing, malformed, or zero job_id must be rejected with 400 (never wildcard).
     for bad in ({}, {"job_id": 0}, {"job_id": "not-a-number"}, {"job_id": ""}):
@@ -166,7 +177,7 @@ def exercise_autodiscovered_no_aur(port: int):
     assert st["builder_notice"] is None, st
 
     open_installer(d)
-    assert not d.controls(tag="installer:rescan"), "Rescan warning banner should not appear when ready"
+    assert not d.controls(tag="installer:rescan"), "the notice about the file stays when the page is ready"
 
     # Official package is unblocked and Install button is enabled.
     press_in_settings(d, "installer:get:firefox")

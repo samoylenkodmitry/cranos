@@ -111,6 +111,7 @@ def boot(tmp, efi, capture, with_stops):
         result[:] = (int(re.search(rule, text)[1]) for rule in
                      (r"\[clock\] TSC .* tries=(\d+)", r"timers of the cores have (\d+) ticks"))
         desktop.post("/desktop", {"action": "system_tab", "tab": "triage"})
+        desktop.press(tag="diagnostics:details")
         end = time.monotonic() + 15
         while not (rows := [c["label"] for c in desktop.controls() if "Processor clock" in c["label"]]):
             assert time.monotonic() < end, desktop.controls()

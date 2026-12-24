@@ -571,7 +571,7 @@ def main() -> None:
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
         assert '"os":"CranOS v0.22"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.22 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
@@ -746,7 +746,7 @@ def main() -> None:
         sata_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=2&lba=1&count=1", timeout=4).read()
         assert sata_gpt[:8] == b"EFI PART", f"SATA AHCI raw GPT read failed: {sata_gpt[:16]!r}"
         zim_browse = urllib.request.urlopen("http://127.0.0.1:18080/zim/browse", timeout=4).read().decode("utf-8")
-        assert "CranOS v0.22 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
+        assert "CranOS Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
         zim_cat = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/list", timeout=4).read().decode("utf-8"))
         assert zim_cat["ok"] and zim_cat["count"] == 1 and zim_cat["archives"][0]["title"] == "Test Offline Wiki", f"bad /zim/list: {zim_cat}"
         zim_srch = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/search?archive=test_wiki&q=Rust", timeout=4).read().decode("utf-8"))

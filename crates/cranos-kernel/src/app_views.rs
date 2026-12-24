@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{
-    Badge, ButtonKind, ContentBar, CursorText, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
+    Badge, ButtonKind, ContentBar, CursorText, Details, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
     ProgramRow, PushButton, ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar,
     Switch, TextArea, TextField, ToggleButton, Toolbar,
 };
@@ -21,7 +21,7 @@ use crate::desktop::{AppId, EDITOR_TEMPLATES, EditorUiState, InputTarget, KiwixU
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::SessionPhase;
 use crate::ui::{ChatMessage, ModelLoadProgress, SystemSummary, UiAction, UiShared};
-use crate::ui_kit::{PopUp, Shared, act, choice, edit, type_into};
+use crate::ui_kit::{NetworkHelp, PopUp, Shared, act, choice, edit, type_into};
 
 /// Characters of an article that one page shows.
 const PAGE: usize = 6000;
@@ -215,10 +215,25 @@ pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scr
         }
         page(Modifier::empty().fill_max_width().weight(1.0), palette().content, scroll, space::XS, move || {
             if reading {
+                if let Some(failure) = &st.failure {
+                    Note(failure.text.into(), palette().orange);
+                    NetworkHelp(&sh, "web", failure);
+                }
                 document(st.page_text.clone(), &sh);
             } else if st.results.is_empty() {
-                let help = "TLS 1.3 checks each server against the root certificates of Mozilla.";
-                EmptyState(Symbol::Globe, "Web Search".into(), help.into(), || {});
+                match st.failure.clone() {
+                    Some(failure) => {
+                        let sh = Rc::clone(&sh);
+                        EmptyState(Symbol::Globe, failure.text.into(), String::new(), move || NetworkHelp(&sh, "web", &failure));
+                    }
+                    None => {
+                        let help = "Type some words or an address. Each page opens as text.";
+                        EmptyState(Symbol::Globe, AppId::Web.name().into(), help.into(), || {});
+                    }
+                }
+            } else if let Some(failure) = &st.failure {
+                Note(failure.text.into(), palette().orange);
+                NetworkHelp(&sh, "web", failure);
             }
             for (index, hit) in st.results.iter().enumerate().filter(|_| !reading) {
                 let open = act(&sh, UiAction::WebFetch(hit.url.clone()));
@@ -302,7 +317,7 @@ pub fn EditorView(
             Segments("editor:kind".into(), kinds, usize::from(st.is_asm), move |index| {
                 edit(&sh2, move |s| {
                     s.editor.is_asm = index == 1;
-                    let kind = if index == 1 { "Mode: x86_64 Ring-3 W^X" } else { "Mode: CranScript" };
+                    let kind = if index == 1 { "x86 program" } else { "Script" };
                     s.editor.status = kind.into();
                 })();
             });
@@ -314,6 +329,7 @@ pub fn EditorView(
                     PushButton("editor:fix".into(), "Fix with AI".into(), ButtonKind::Normal, true, fix);
                 }
             }
+            Text("Kept until the restart", Modifier::empty(), text(palette().label_secondary, size::CAPTION));
             let save = act(&sh, UiAction::EditorSave);
             PushButton("editor:save".into(), "Save".into(), ButtonKind::Normal, st.dirty, save);
             PushButton("editor:run".into(), "Run".into(), ButtonKind::Primary, true, act(&sh, UiAction::EditorRun));
@@ -428,7 +444,7 @@ const PROMPTS: [(&str, &str); 4] = [
         "Call zim_search on wikipedia for Turing architecture and summarize the top result.",
     ),
     ("Check this computer", "Call triage and summarize disk health, temperatures, and any warnings."),
-    ("Run a program in Ring 3", "Use exec_sandbox to compute 21 * 2 in x86_64 assembly."),
+    ("Run a small program", "Use exec_sandbox to compute 21 * 2 in x86_64 assembly."),
     ("Write Rust code", "Write a concise zero-copy power-of-two ring buffer in Rust."),
 ];
 
@@ -576,10 +592,9 @@ fn composer(state: &Rc<ChatState>, shared: &Shared) {
     );
 }
 
-/// What the Models window shows besides the facts of the computer.
+/// What the Models window shows.
 #[derive(Clone)]
 pub struct ModelsState {
-    pub sys: SystemSummary,
     pub models: Vec<DiscoveredModel>,
     pub active: Option<usize>,
     pub gpu_ready: bool,
@@ -589,35 +604,40 @@ pub struct ModelsState {
     pub scanned: bool,
 }
 
-/// Models on the disks and the computer that runs them.
+/// Models on the disks. The page Diagnostics has the facts about the computer that runs them.
 #[composable(no_skip)]
 pub fn ModelsView(state: ModelsState, scroll: ScrollState, shared: Shared) {
     let state = Rc::new(state);
     page(Modifier::empty().fill_max_size(), palette().window, scroll, space::XS, move || {
         let p = palette();
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
-        PageTitle("Models".into(), move || {
-            Badge(st.gpu_status.clone(), if st.gpu_ready { palette().green } else { palette().gray });
-            let label = if st.scanned { "Scan Again" } else { "Scan Disks" };
-            PushButton("models:scan".into(), label.into(), ButtonKind::Primary, true, act(&sh, UiAction::RescanModels));
+        PageTitle(AppId::Models.name().into(), move || {
+            if !st.models.is_empty() {
+                Badge(st.gpu_status.clone(), if st.gpu_ready { palette().green } else { palette().gray });
+                PushButton("models:scan".into(), "Scan Again".into(), ButtonKind::Normal, true, act(&sh, UiAction::RescanModels));
+            }
         });
         if let Some(loading) = &state.loading {
             progress(loading);
         }
         if let Some(error) = &state.error {
-            Note(format!("The model did not load: {error}"), p.red);
+            Note("The model did not load.".into(), p.red);
+            let error = error.clone();
+            Details("models:details".into(), move || Note(error.clone(), palette().label_secondary));
         }
         if state.models.is_empty() {
-            let help = if state.scanned {
-                "The disks hold no GGUF file."
+            let (title, help, label) = if state.scanned {
+                ("No Models on the Disks", "Copy a model file with the ending .gguf to a disk. Then scan again.", "Scan Again")
             } else {
-                "The start does not search the disks. Scan them to list the GGUF files."
+                ("No Models Yet", "CranOS did not search the disks for models.", "Scan Disks")
             };
-            Note(help.into(), p.label_secondary);
+            let sh = Rc::clone(&shared);
+            EmptyState(Symbol::Box, title.into(), help.into(), move || {
+                PushButton("models:scan".into(), label.into(), ButtonKind::Primary, true, act(&sh, UiAction::RescanModels));
+            });
         } else {
             model_rows(&state, &shared);
         }
-        computer(&state.sys, &shared);
     });
 }
 
@@ -672,61 +692,6 @@ fn model_rows(state: &Rc<ModelsState>, shared: &Shared) {
             });
         }
     });
-}
-
-/// Facts about the computer that decide how fast a model runs.
-fn computer(sys: &SystemSummary, shared: &Shared) {
-    let sh = Rc::clone(shared);
-    PageRow("This Computer", move || {
-        let open = act(&sh, UiAction::WinOpen(AppId::Triage));
-        PushButton("models:settings".into(), "System Settings".into(), ButtonKind::Normal, true, open);
-    });
-    let present = crate::fb::ui_present_stats();
-    let huge = if sys.huge_pages_1g { ", pages of 1 GiB" } else { "" };
-    let rows = [
-        (
-            "Processor",
-            format!("{}, {} threads on {} cores, {}", sys.cpu_brand, sys.logical_cores, sys.physical_cores, sys.simd_label),
-        ),
-        ("Core handoff", format!("{} ns", sys.barrier_ns)),
-        ("Memory", format!("{} MiB{huge}, {} MiB for models", sys.ram_mib, sys.arena_mib)),
-        ("Storage", sys.storage_summary.clone()),
-        ("Display", sys.gop_res.clone()),
-        (
-            "Drawing",
-            format!(
-                "{}, last {} us, mean {} us, {} copies by the GPU and {} by the processor, {} MiB",
-                present.mode, present.last_us, present.avg_us, present.gpu_blits, present.cpu_blits, present.total_bytes >> 20
-            ),
-        ),
-        ("Input", sys.input_summary.clone()),
-        ("Network", sys.net_summary.clone()),
-        ("Sound", sys.audio_summary.clone()),
-        ("Start", format!("{} ms", sys.boot_ms)),
-    ];
-    Group(move || {
-        for (index, (name, value)) in rows.iter().enumerate() {
-            if index > 0 {
-                Separator(0.0);
-            }
-            GroupRow(String::from(*name), value.clone(), || {});
-        }
-    });
-}
-
-/// Title of a group with a control at its right.
-#[allow(non_snake_case)]
-fn PageRow(title: &'static str, trailing: impl Fn() + 'static) {
-    let trailing = Rc::new(trailing);
-    Row(
-        Modifier::empty().fill_max_width().padding_each(0.0, space::S, 0.0, space::S),
-        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            SectionTitle(title.into());
-            Spacer(Modifier::empty().weight(1.0));
-            trailing();
-        },
-    );
 }
 
 /// A Linux session that runs in the background.

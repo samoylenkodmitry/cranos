@@ -1,5 +1,5 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
+    MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
     network_refresh_failure, windows_vm_failure,
 };
 
@@ -313,6 +313,38 @@ fn file_open_status_hides_transport_and_distinguishes_live_file_from_copy() {
     assert_clean_toast(&copy_running);
     assert!(copy_running.contains("copy"));
     assert!(copy_running.contains("edits only change the copy"));
+}
+
+#[test]
+fn a_computer_without_a_network_has_one_text() {
+    for raw in [
+        "DNS resolve failed for archlinux.org: no IP/DNS configured (run DHCP first)",
+        "Arch API: DNS resolve failed for archlinux.org: DNS query timed out; AUR: airgap mode active",
+        "no Ethernet NIC ready",
+        "ARP resolve failed for 10.0.2.2",
+    ] {
+        let failure = NetFailure::new(raw);
+        assert_eq!((failure.text, failure.offline), ("No internet connection.", true), "{raw}");
+        assert_eq!(failure.cause, raw);
+    }
+}
+
+#[test]
+fn a_fault_of_one_site_does_not_blame_the_network() {
+    for (raw, text) in [
+        ("DNS resolve failed for nowhere.example: DNS response contained no A record", "This address does not exist."),
+        ("TLS 1.3 TCP connect failed for archlinux.org", "The site does not answer."),
+        ("TCP connection refused by 10.0.2.2:80", "The site does not answer."),
+        ("TLS 1.3 failed for old.example (aes128=InvalidCertificate, aes256=InvalidCertificate)", "CranOS cannot make a safe"),
+        ("Wikipedia HTTP 503", "The site did not give an answer"),
+        ("", "The site did not give an answer"),
+    ] {
+        let failure = NetFailure::new(raw);
+        assert!(failure.text.starts_with(text) && !failure.offline, "{raw}: {failure:?}");
+        for word in ["DNS", "DHCP", "TLS", "TCP", "HTTP"] {
+            assert!(!failure.text.contains(word), "{failure:?}");
+        }
+    }
 }
 
 #[test]

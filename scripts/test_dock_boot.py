@@ -15,7 +15,8 @@ from test_rust_app import Desktop
 from test_task_boot import probe
 
 NOTES, DRAWING = "container:desktop/notes", "container:desktop/draw"
-USUAL = ["builtin:files", "builtin:chat", "builtin:models"]
+# The dock of a new computer. test_system_config_boot.py has the one of an older settings file.
+USUAL = ["builtin:files", "builtin:chat", "builtin:installer", "builtin:triage"]
 # The dock at 832x624 has 14 places. One entry belongs to a program that is not installed.
 CROWD = [f"container:desktop/p{n}" for n in range(16)]
 MANY = USUAL[:1] + CROWD[:8] + ["container:desktop/gone"] + CROWD[8:]
@@ -68,7 +69,7 @@ def green(bmp, control):
 
 
 def tag(item):
-    return "dock:" + item.removeprefix("builtin:")
+    return "dock:" + item.removeprefix("builtin:").replace("triage", "system")
 
 
 def wait(check, message, timeout=20):
@@ -134,7 +135,7 @@ class Dock:
 def keep_and_remove(port, capture):
     dock = Dock(Desktop(CranosClient("127.0.0.1", port), capture))
     d = dock.d
-    [files, chat, models] = USUAL
+    [files, chat, installer, settings] = USUAL
     # A new disk has no settings file.
     dock.shows(*USUAL)
     assert dock.saved() == USUAL
@@ -155,7 +156,7 @@ def keep_and_remove(port, capture):
         wait(lambda: dock.saved()[-1] == item, dock.saved)
         d.post("/input", dict(type="key", code="Escape"))
     icons = dock.shows(*USUAL, NOTES, DRAWING)
-    assert [c["label"] for c in icons[4:6]] == ["Notes", "Drawing"], icons
+    assert [c["label"] for c in icons[5:7]] == ["Notes", "Drawing"], icons
     assert dock.menu(tag(NOTES)) == {
         "item:open": "Open", "item:dock": "Remove from Dock", "item:startup": "Open at Startup"}
     d.screen("dock-linux-menu")
@@ -164,8 +165,8 @@ def keep_and_remove(port, capture):
     d.post("/input", dict(type="key", code="Escape"))
     dock.menu("dock:chat")
     dock.choose("item:dock")
-    dock.shows(files, models, NOTES, DRAWING)
-    assert dock.saved() == [files, models, NOTES, DRAWING]
+    dock.shows(files, installer, settings, NOTES, DRAWING)
+    assert dock.saved() == [files, installer, settings, NOTES, DRAWING]
 
     # It shows its icon while it runs, and its menu puts it back.
     d.post("/desktop", dict(action="open", app="chat"))
@@ -175,6 +176,23 @@ def keep_and_remove(port, capture):
     dock.choose("item:quit")
     wait(lambda: "dock:chat" not in [c["tag"] for c in dock.icons()], "the icon of a closed app stays")
     print("PASS the menus keep programs in the dock and remove them without a gap", flush=True)
+
+    # App Installer is a page of System Settings with an icon of its own.
+    assert dock.menu("dock:installer") == {
+        "item:open": "Open", "item:dock": "Remove from Dock", "item:startup": "Open at Startup"}
+    dock.choose("item:dock")
+    dock.shows(files, settings, NOTES, DRAWING)
+    d.press(tag="dock:launcher")
+    assert dock.menu("launcher:installer")["item:dock"] == "Keep in Dock"
+    dock.choose("item:dock")
+    d.post("/input", dict(type="key", code="Escape"))
+    dock.shows(files, settings, NOTES, DRAWING, installer)
+    d.press(tag="dock:installer")
+    wait(lambda: d.controls(tag="installer:query"), "the icon does not open the App Installer")
+    d.post("/desktop", dict(action="close", app="triage"))
+    dock.pull(installer, settings)
+    dock.shows(files, installer, settings, NOTES, DRAWING)
+    print("PASS App Installer has an icon in the dock and opens its page", flush=True)
 
     # The window of a label ends with the label. The blue wallpaper is below it.
     x, y = d.center(d.control(tag="dock:files"))
@@ -188,18 +206,18 @@ def keep_and_remove(port, capture):
 
     # The icons change places during a pull. The settings change at the end.
     release = dock.pull(DRAWING, files, release=False)
-    dock.shows(DRAWING, files, models, NOTES)
+    dock.shows(DRAWING, files, installer, settings, NOTES)
     d.screen("dock-pull")
     assert not d.controls(tag="dock:label"), "a label covers the pull"
-    assert dock.saved() == [files, models, NOTES, DRAWING], "a pull writes before its end"
+    assert dock.saved() == [files, installer, settings, NOTES, DRAWING], "a pull writes before its end"
     release()
-    wait(lambda: dock.saved() == [DRAWING, files, models, NOTES], dock.saved)
-    dock.shows(DRAWING, files, models, NOTES)
+    wait(lambda: dock.saved() == [DRAWING, files, installer, settings, NOTES], dock.saved)
+    dock.shows(DRAWING, files, installer, settings, NOTES)
     # A pull that comes back changes nothing, and it is no click.
     dock.pull(files, NOTES, files)
     time.sleep(0.5)
-    assert dock.saved() == [DRAWING, files, models, NOTES], dock.saved()
-    dock.shows(DRAWING, files, models, NOTES)
+    assert dock.saved() == [DRAWING, files, installer, settings, NOTES], dock.saved()
+    dock.shows(DRAWING, files, installer, settings, NOTES)
     state = d.get("/desktop")
     assert not any(w["open"] for w in state["windows"]), state["windows"]
     print("PASS a pull changes the order and starts no program", flush=True)
@@ -207,15 +225,15 @@ def keep_and_remove(port, capture):
     # Another GPU setting changes the identity of a program. Its icon keeps the place.
     d.post("/config/containers", dict(action="upsert", index=1, render="cpu"))
     changed = DRAWING + "+reference"
-    dock.shows(changed, files, models, NOTES)
+    dock.shows(changed, files, installer, settings, NOTES)
     # A program that leaves the catalog leaves the dock.
     d.post("/config/containers", dict(action="remove", index=0))
-    dock.shows(changed, files, models)
-    assert dock.saved() == [changed, files, models], dock.saved()
+    dock.shows(changed, files, installer, settings)
+    assert dock.saved() == [changed, files, installer, settings], dock.saved()
     print("PASS the dock follows the list of installed programs", flush=True)
 
     status, reply = d.client.post_json("/config", dict(dock=["builtin:weather"]))
-    assert status != 200 and dock.saved() == [changed, files, models], (status, reply)
+    assert status != 200 and dock.saved() == [changed, files, installer, settings], (status, reply)
     d.post("/config", dict(dock=MANY))
     assert dock.saved() == MANY
 

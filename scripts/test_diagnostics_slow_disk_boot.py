@@ -91,6 +91,8 @@ def run(efi, tmp, capture):
         pause.reset()
         d.press(tag="settings:triage")
         wait(lambda: "Diagnostics" in labels(), lambda: f"Diagnostics did not open: {labels()}")
+        # The lines of the report are behind this button.
+        d.press(tag="diagnostics:details")
         saw_running = False
         end = time.monotonic() + 45
         while time.monotonic() < end:

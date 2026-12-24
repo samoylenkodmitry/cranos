@@ -1848,11 +1848,11 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
     let report = props.report.clone();
     let checking = crate::triage_look::is_running();
     Group(move || {
-        if report.is_empty() || checking {
-            Rows::default().note("The check of the hardware runs.");
-        }
         let p = palette();
         let rows = Rows::default();
+        if report.is_empty() || checking {
+            rows.note("The check of the hardware runs.");
+        }
         for part in health::parts(&report) {
             let (word, color) = match part.state {
                 health::State::Good => ("Good", p.green),

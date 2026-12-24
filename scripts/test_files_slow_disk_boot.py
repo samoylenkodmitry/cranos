@@ -69,13 +69,16 @@ def settings(files, disk):
         reads += last - before
         return last - before
 
-    # The first looks for the pictures of the programs end 30 s after the start.
-    time.sleep(10)
+    def launcher():
+        """Open the launcher and close it. It looks for a missing picture after the looks of the start, which end after 30 s."""
+        press = lambda: files.d.press(tag="dock:launcher")
+        count = look(press)
+        press()
+        return count
+
     files.waited()
     disk.slow = {"read": READ_SECONDS}
-    launcher = lambda: files.d.press(tag="dock:launcher")
-    assert look(launcher), "the launcher did not look for the picture of a program"
-    launcher()
+    files.wait(launcher, "the launcher did not look for the picture of a program")
     files.d.post("/desktop", dict(action="open", app="triage"))
     files.d.press(tag="settings:installer")
     files.wait(lambda: any("Looking for the package builder" in t for t in files.labels()), "the page does not say that it looks")

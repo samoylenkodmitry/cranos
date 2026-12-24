@@ -159,10 +159,11 @@ pub struct InstallerSnapshot {
     pub active_install: Option<ActiveInstallSnapshot>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+type Catalog = Arc<[cranos_runtime::linux_app::Entry]>;
+
+#[derive(Clone, PartialEq, Eq)]
 struct BuilderProbeKey {
-    catalog_ptr: usize,
-    catalog_len: usize,
+    catalog: Catalog,
     storage_ready: bool,
     guests_stay_in_folder: bool,
     probe_epoch: u64,
@@ -173,8 +174,7 @@ struct TargetProbeKey {
     image: String,
     has_explicit_target: bool,
     storage_ready: bool,
-    catalog_ptr: usize,
-    catalog_len: usize,
+    catalog: Catalog,
     probe_epoch: u64,
 }
 
@@ -185,10 +185,10 @@ struct TargetProbeResult {
     missing_target_disk: bool,
 }
 
-/// Images that the page of the installer has to know, with the catalog of this moment.
+/// Images that the page of the installer has to know.
 #[derive(Default)]
 struct Wanted {
-    builder: Option<(BuilderProbeKey, Arc<[cranos_runtime::linux_app::Entry]>)>,
+    builder: Option<BuilderProbeKey>,
     target: Option<TargetProbeKey>,
 }
 
@@ -482,14 +482,13 @@ fn probe_builder_capabilities_uncached(
 }
 
 fn cached_builder_capabilities(
-    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    catalog: &Catalog,
 ) -> (BuilderCapabilities, u64) {
     let storage_ready = crate::storage_bridge::is_service_ready();
     let guests_stay_in_folder = crate::storage_bridge::guests_stay_in_folder();
     let probe_epoch = STATE.lock().probe_epoch;
     let key = BuilderProbeKey {
-        catalog_ptr: Arc::as_ptr(catalog) as *const () as usize,
-        catalog_len: catalog.len(),
+        catalog: Arc::clone(catalog),
         storage_ready,
         guests_stay_in_folder,
         probe_epoch,
@@ -497,7 +496,7 @@ fn cached_builder_capabilities(
     let mut st = STATE.lock();
     let known = st.builder_cache.clone();
     if known.as_ref().is_none_or(|(known, _)| *known != key) {
-        st.wanted.builder = Some((key, Arc::clone(catalog)));
+        st.wanted.builder = Some(key);
     }
     let unknown = || BuilderCapabilities { presence: BuilderPresence::Unknown, ..Default::default() };
     (known.map_or_else(unknown, |(_, caps)| caps), probe_epoch)
@@ -509,8 +508,8 @@ impl Wanted {
     }
 }
 
-fn probe_builder((key, catalog): &(BuilderProbeKey, Arc<[cranos_runtime::linux_app::Entry]>)) -> BuilderCapabilities {
-    probe_builder_capabilities_uncached(catalog, key.storage_ready, key.guests_stay_in_folder)
+fn probe_builder(key: &BuilderProbeKey) -> BuilderCapabilities {
+    probe_builder_capabilities_uncached(&key.catalog, key.storage_ready, key.guests_stay_in_folder)
 }
 
 fn show(probed: Probed) {
@@ -533,9 +532,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         }
         look.start(async move {
             let mut probed = Probed { builder: None, target: None };
-            if let Some(builder) = builder {
-                let caps = read_later(|| probe_builder(&builder)).await;
-                probed.builder = Some((builder.0, caps));
+            if let Some(key) = builder {
+                let caps = read_later(|| probe_builder(&key)).await;
+                probed.builder = Some((key, caps));
             }
             if let Some(key) = target {
                 let result = read_later(|| probe_target(&key)).await;
@@ -555,7 +554,7 @@ fn snapshot_now() -> InstallerSnapshot {
         return known;
     }
     show(Probed {
-        builder: wanted.builder.map(|builder| (builder.0, probe_builder(&builder))),
+        builder: wanted.builder.map(|key| (key.clone(), probe_builder(&key))),
         target: wanted.target.map(|key| (key.clone(), probe_target(&key))),
     });
     snapshot()
@@ -566,7 +565,7 @@ fn cached_target_probe(
     image: &str,
     in_use: bool,
     has_explicit_target: bool,
-    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    catalog: &Catalog,
     probe_epoch: u64,
 ) -> Option<TargetProbeResult> {
     if !in_use {
@@ -576,8 +575,7 @@ fn cached_target_probe(
         image: String::from(image),
         has_explicit_target,
         storage_ready: crate::storage_bridge::is_service_ready(),
-        catalog_ptr: Arc::as_ptr(catalog) as *const () as usize,
-        catalog_len: catalog.len(),
+        catalog: Arc::clone(catalog),
         probe_epoch,
     };
     let mut st = STATE.lock();
@@ -613,7 +611,7 @@ fn compute_install_block_reason(
     builder_caps: &BuilderCapabilities,
     selected: Option<&(String, PackageSource)>,
     target_container: Option<&str>,
-    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    catalog: &Catalog,
     probe_epoch: u64,
 ) -> Option<String> {
     let (pkg, source) = selected?;

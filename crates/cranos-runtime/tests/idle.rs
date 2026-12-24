@@ -51,15 +51,3 @@ fn the_settings_file_keeps_the_choice() {
     cfg.set_idle(IdleConfig::default());
     assert_eq!(cfg.encode().unwrap(), usual);
 }
-
-#[test]
-fn the_settings_file_keeps_the_switch_for_the_waiting_program() {
-    let usual = SystemConfig::default().encode().unwrap();
-    let mut cfg = SystemConfig::default();
-    cfg.set_waiting_program(false);
-    let file = cfg.encode().unwrap();
-    assert!(String::from_utf8_lossy(&file[12..]).contains("programs.waiting=off\n"));
-    assert_eq!(SystemConfig::decode(&file).unwrap(), cfg);
-    cfg.set_waiting_program(true);
-    assert_eq!(cfg.encode().unwrap(), usual);
-}

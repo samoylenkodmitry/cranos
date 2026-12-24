@@ -191,9 +191,7 @@ fn start_card(untouched: bool) {
         return;
     }
     CARD_DECIDED.store(true, Ordering::Relaxed);
-    if !untouched
-        || !crate::system_config::waiting_program()
-        || crate::vram_arbiter::mode() != crate::vram_arbiter::VramPoolMode::DesktopOnly {
+    if !untouched || crate::vram_arbiter::mode() != crate::vram_arbiter::VramPoolMode::DesktopOnly {
         return;
     }
     let notes = store::notes();
@@ -451,11 +449,8 @@ async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
     same
 }
 
-/// Returns the last used one of the programs that CranOS cannot keep. A switch in Settings turns this off.
+/// Returns the last used one of the programs that CranOS cannot keep.
 fn next_waiting(mut programs: Vec<Candidate>, notes: &[ProgramNote]) -> Option<Candidate> {
-    if !crate::system_config::waiting_program() {
-        return None;
-    }
     let versions: Vec<_> = programs.iter().map(|one| (one.key.clone(), one.version)).collect();
     let last = programs.swap_remove(last_used(&versions, notes)?);
     if let Some(waiting) = &mut *WAITING.lock() {
@@ -501,7 +496,6 @@ fn start(Candidate { entry, index, key, version, waits }: Candidate, now: u64) {
 fn is_needed(job: &Job, computer: &Computer) -> bool {
     job.wanted
         || !catalog().contains(&job.entry)
-        || (job.waits && !crate::system_config::waiting_program())
         || crate::session_end::is_active()
         || crate::app_installer::snapshot().active_install.is_some()
         || crate::file_ops::is_busy()

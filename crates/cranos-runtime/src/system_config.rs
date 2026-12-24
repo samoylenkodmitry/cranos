@@ -356,8 +356,6 @@ pub struct SystemConfig {
     pub keyboard_layouts: Vec<Layout>,
     pub keyboard_switch: KeyboardSwitch,
     pub idle: IdleConfig,
-    /// CranOS starts no program that it cannot keep before the click.
-    pub no_waiting_program: bool,
     pub containers: Vec<ContainerPref>,
     /// Containers whose messages get no banner.
     pub muted: Vec<String>,
@@ -677,11 +675,6 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
     }
 
-    pub fn set_waiting_program(&mut self, on: bool) {
-        self.no_waiting_program = !on;
-        self.unknown.retain(|line| !line.trim_start().starts_with("programs.waiting="));
-    }
-
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
@@ -833,9 +826,6 @@ impl SystemConfig {
         }
         if !self.idle.lock {
             body.push_str("idle.lock=off\n");
-        }
-        if self.no_waiting_program {
-            body.push_str("programs.waiting=off\n");
         }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -1027,10 +1017,6 @@ impl SystemConfig {
                 },
                 "idle.lock" => match value {
                     "on" | "off" => cfg.idle.lock = value == "on",
-                    _ => cfg.unknown.push(String::from(raw_line)),
-                },
-                "programs.waiting" => match value {
-                    "on" | "off" => cfg.no_waiting_program = value == "off",
                     _ => cfg.unknown.push(String::from(raw_line)),
                 },
                 "audio.volume_pct" => {

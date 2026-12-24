@@ -29,21 +29,6 @@ impl GpuStatus {
         }
     }
 
-    /// Who has the graphics card, in the words of Settings.
-    pub fn user(self) -> String {
-        match self {
-            Self::Idle => "Nobody".into(),
-            Self::Native => "CranOS".into(),
-            Self::Starting => "The graphics service starts".into(),
-            Self::Venus(0) => "The graphics service".into(),
-            Self::Venus(1) => "1 Linux program".into(),
-            Self::Venus(n) => alloc::format!("{n} Linux programs"),
-            Self::Stopping => "The graphics service ends".into(),
-            Self::Failed => "The graphics service failed".into(),
-            Self::Quarantined => "Nobody can use it until the next power on".into(),
-        }
-    }
-
     pub fn label(self) -> String {
         match self {
             Self::Idle => "GPU idle".into(),

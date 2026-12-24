@@ -16,7 +16,8 @@ power      Linux reads a file and ends without an unmount of the ext4 volume. Th
 
 A run without the other system comes first. The home has 2000 files, as many as the profile of a browser, so
 the times of the starts also show the price of the check. `--files 30000` is a large profile. Each start of CranOS
-reads from the disk and not from the memory of the test computer.
+reads from the disk and not from the memory of the test computer. During each start a second reader asks for a
+file again and again, as another program does. The desktop and this reader must not wait for the check.
 --ntfs does the same with a home on an NTFS disk. It needs mkntfs.
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
 """
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from make_usb_image import build_image
@@ -44,6 +46,33 @@ CHANGED, MAYBE = "because its files changed.", "because its files may have chang
 # The text for the person when the program starts fresh.
 STEPS = [(None, None), ("look", None), ("beside", None), ("same-size", CHANGED), ("replace", CHANGED),
          ("power", MAYBE)]
+
+
+# The check of 30,000 files takes longer, so a longer wait shows that somebody waited for the check.
+WAIT_MS = 250
+
+
+class Reader:
+    """Read a file of the volume again and again. `longest` is the longest answer in milliseconds."""
+
+    def __init__(self, desktop, path):
+        self.desktop, self.path, self.longest, self.count, self.end = desktop, path, 0, 0, threading.Event()
+        self.thread = threading.Thread(target=self.work)
+
+    def work(self):
+        while not self.end.wait(.005):
+            began = time.monotonic()
+            assert "text" in vfs(self.desktop, "read", self.path)
+            self.longest = max(self.longest, (time.monotonic() - began) * 1000)
+            self.count += 1
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.end.set()
+        self.thread.join()
 
 
 def drop_cache(file):
@@ -99,7 +128,7 @@ class Computer:
             command += ["-blockdev", f"driver=raw,node-name=v{number},offset={first},size={size},"
                         f"file.driver=file,file.filename={disk}",
                         "-device", f"virtio-blk-device,drive=v{number}"]
-        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=120)
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=1500)
         assert f"[other-system] done: {step}" in done.stdout, done.stdout[-2500:] + done.stderr[-500:]
 
     def cranos(self, step, use):
@@ -122,12 +151,18 @@ class Computer:
         if text == MAYBE and label == "Windows":
             text = None
         continues = text is None
+        run.longest_ms()
         began, at = time.monotonic(), len(run.text())
-        surface, continued = run.start_app(index)
-        took = time.monotonic() - began
+        with Reader(run.d, f"{home}/note") as reader:
+            surface, continued = run.start_app(index)
+            took = time.monotonic() - began
+        pause = run.longest_ms()
         starts = len(vfs(run.d, "read", f"{home}/launches.log").get("text", "").split())
         print(f"  {label}, {what}: {'continues' if continued else 'starts fresh'} in {took:.1f} s, "
-              f"{starts} fresh starts", flush=True)
+              f"{starts} fresh starts, longest pause of the desktop {pause:.0f} ms, "
+              f"longest of {reader.count} reads {reader.longest:.0f} ms", flush=True)
+        if not reader.count or max(pause, reader.longest) > WAIT_MS:
+            self.faults.append(f"{label}, {what}: the desktop or another program waited")
         if continued != continues:
             self.faults.append(f"{label}, {what}: {'continues' if continued else 'starts fresh'}")
         said = [line for line in run.text()[at:].splitlines() if "[home-mark]" in line]

@@ -415,6 +415,8 @@ enum GpuCtrlRole {
 
 /// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
 pub struct MmioBus<'a> {
+    // The kernel has built-in virtio drivers. PID 1 must see neither disk until the fork.
+    disks_absent: bool,
     lapic_tpr: u32,
     lapic_ldr: u32,
     lapic_dfr: u32,
@@ -451,6 +453,7 @@ impl<'a> MmioBus<'a> {
     /// Creates an MMIO bus with read-only (`0xD000_1000`) and optional read-write (`0xD000_2000`) disks.
     pub fn new_with_rw(blk_ro: BlkBacking<'a>, blk_rw_backing: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
         Self {
+            disks_absent: false,
             lapic_tpr: 0,
             lapic_ldr: 0,
             lapic_dfr: 0xFFFF_FFFF,
@@ -477,6 +480,10 @@ impl<'a> MmioBus<'a> {
             console_rx_pos: 0,
             blk_counters: Counters::default(),
         }
+    }
+
+    pub fn hide_disks_before_fork(&mut self) {
+        self.disks_absent = true;
     }
 
     /// Returns `true` when `gpa` targets an emulated MMIO peripheral window.
@@ -723,6 +730,9 @@ impl<'a> MmioBus<'a> {
     }
 
     fn read32(&self, gpa: u64) -> u32 {
+        if self.disks_absent && (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
+            return 0;
+        }
         if (STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa) {
             let rel = gpa - STORAGE_PART_MMIO_BASE;
             let idx = (rel / STORAGE_PART_MMIO_STRIDE) as usize;
@@ -854,6 +864,9 @@ impl<'a> MmioBus<'a> {
         mem: &GuestMemTable,
         prepare_write: &mut impl FnMut(u64, usize) -> bool,
     ) {
+        if self.disks_absent && (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
+            return;
+        }
         let ensure_ram = &mut |addr, len| {
             prepare_write(addr, len);
         };
@@ -1049,8 +1062,10 @@ impl<'a> MmioBus<'a> {
     pub fn snapshot_virtio(&self) -> Vec<VirtioDevSnapshot> {
         let mut out = Vec::with_capacity(6);
         out.push(self.console.snapshot(VIRTIO_MMIO_BASE));
-        out.push(self.blk.dev.snapshot(VIRTIO_BLK_MMIO_BASE));
-        out.push(self.blk_rw.dev.snapshot(VIRTIO_BLK_RW_MMIO_BASE));
+        if !self.disks_absent {
+            out.push(self.blk.dev.snapshot(VIRTIO_BLK_MMIO_BASE));
+            out.push(self.blk_rw.dev.snapshot(VIRTIO_BLK_RW_MMIO_BASE));
+        }
         if let Some(ref device) = self.volume {
             out.push(device.dev.snapshot(VOLUME_BASE));
         }

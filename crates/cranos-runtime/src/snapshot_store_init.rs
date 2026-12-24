@@ -7,6 +7,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::vm_snapshot::SnapshotStoreIndex;
 
@@ -24,10 +25,20 @@ pub const MIN_AUTO_CAP_BYTES: u64 = 1 << 30;
 pub const MAX_AUTO_CAP_BYTES: u64 = 8 << 30;
 /// Default automatic cap when host RAM is unknown (4 GiB).
 pub const DEFAULT_AUTO_CAP_BYTES: u64 = 4 << 30;
-/// Real zero-fill write size per non-blocking `storage-service` RPC (512 KiB).
+/// Real zero-fill write size per non-blocking `storage-service` RPC when idle (512 KiB).
 pub const WRITE_CHUNK_BYTES: usize = 512 << 10;
-/// Periodic `fsync` cadence during creation so page cache stays bounded and `ENOSPC` surfaces early (32 MiB).
-pub const SYNC_INTERVAL_BYTES: u64 = 32 << 20;
+/// Periodic `fsync` cadence when idle so a sudden program launch never inherits a large dirty backlog (8 MiB).
+pub const SYNC_INTERVAL_BYTES: u64 = 8 << 20;
+/// Smaller zero-fill piece size while another program is running (128 KiB).
+pub const PACED_WRITE_CHUNK_BYTES: usize = 128 << 10;
+/// Tighter `fsync` cadence while another program is running so ext4 journal commits stay tiny (2 MiB).
+pub const PACED_SYNC_INTERVAL_BYTES: u64 = 2 << 20;
+/// Cooperative pause between write/sync steps while another program is running (100 ms).
+pub const PACED_STEP_PAUSE_NS: u64 = 100_000_000;
+/// Pause poll interval while creation defers completely to a starting program or file transfer (250 ms).
+pub const START_PAUSE_NS: u64 = 250_000_000;
+/// Window after a guest's first window appears during which it still counts as starting (15 s).
+pub const STARTUP_QUIET_NS: u64 = 15_000_000_000;
 /// Target ext4 volume name in `storage-service`.
 pub const STORE_VOL: &str = "vol0";
 /// Relative path of the snapshot store inside `vol0`.
@@ -87,20 +98,77 @@ impl StoreInitError {
     }
 }
 
-/// Lifecycle state of `/cranos/snapshots.img` creation for telemetry and Settings UI.
+/// Lifecycle state of `/cranos/snapshots.img` creation for telemetry, Storage, and Diagnostics UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreInitPhase {
     /// Not yet needed on this boot; created automatically on the first saved program.
     Idle,
     /// Actively writing real zero blocks into the staging file in non-blocking chunks.
-    Creating { done_bytes: u64, total_bytes: u64 },
+    Creating { done_bytes: u64, total_bytes: u64, paused: bool },
     /// Store file is present and ready to be opened or already mounted.
     Ready { capacity_bytes: u64 },
     /// Creation or validation could not proceed; holds a plain-language explanation.
     Unavailable { message: String },
 }
 
-/// One step of the chunked zero-write creation loop.
+impl StoreInitPhase {
+    /// Whole-percent completion `[0, 100]` while creating.
+    pub fn percent(&self) -> Option<u64> {
+        match *self {
+            Self::Creating { done_bytes, total_bytes, .. } => Some(if total_bytes == 0 {
+                0
+            } else {
+                done_bytes.saturating_mul(100).checked_div(total_bytes).unwrap_or(0).min(100)
+            }),
+            _ => None,
+        }
+    }
+
+    /// Plain-language progress or status text shared by Settings and Diagnostics.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Idle => String::from("Created automatically when you close a program"),
+            Self::Creating { done_bytes, total_bytes, paused } => {
+                let pct = self.percent().unwrap_or(0);
+                let verb = if *paused { "Paused while a program starts" } else { "Preparing file" };
+                let done = if *done_bytes == 0 {
+                    String::from("0 MB")
+                } else {
+                    format_size_human(*done_bytes)
+                };
+                format!("{verb} ({done} of {}, {pct}%)", format_size_human(*total_bytes))
+            }
+            Self::Ready { capacity_bytes } => {
+                format!("{} on disk", format_size_human(*capacity_bytes))
+            }
+            Self::Unavailable { message } => message.clone(),
+        }
+    }
+}
+
+/// Activity of other programs that share the disk with `/cranos/snapshots.img` creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateActivity {
+    /// No guest program is running, or CranOS is shutting down / restarting and needs the save.
+    IdleOrEnding,
+    /// At least one guest program is running past its startup window.
+    ProgramRunning,
+    /// A guest program is starting (or a file copy/move is active) and should get the disk first.
+    ProgramStarting,
+}
+
+impl CreateActivity {
+    /// Short telemetry label for `/vm/snapshots`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IdleOrEnding => "idle",
+            Self::ProgramRunning => "running",
+            Self::ProgramStarting => "starting",
+        }
+    }
+}
+
+/// One step of the unpaced chunked zero-write creation loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkStep {
     /// Write `len` real zero bytes at `offset`.
@@ -109,6 +177,144 @@ pub enum ChunkStep {
     Sync,
     /// All bytes have been written and flushed.
     Done,
+}
+
+/// One step of the paced zero-write creation loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateStep {
+    /// Yield without issuing disk I/O until `wait_ns` elapses (or activity becomes idle/ending).
+    Pause { wait_ns: u64 },
+    /// Write `len` real zero bytes at `offset`.
+    Write { offset: u64, len: usize },
+    /// Flush written blocks to disk before continuing or renaming.
+    Sync,
+    /// All bytes have been written and flushed.
+    Done,
+}
+
+/// Guest identity and window-open flag sampled from the running desktop sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestSample {
+    pub id: (u64, u64),
+    pub open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedGuest {
+    id: (u64, u64),
+    first_open_ns: Option<u64>,
+}
+
+/// Tracks which guest programs are currently in their startup burst vs steady running state.
+#[derive(Clone, Debug, Default)]
+pub struct CreatePacer {
+    guests: Vec<TrackedGuest>,
+    last_io_ns: Option<u64>,
+}
+
+impl CreatePacer {
+    /// Seeds guests that were already running when creation began so already-open programs start
+    /// in steady `ProgramRunning` mode rather than triggering a fresh startup deferral.
+    pub fn with_initial_guests(initial: &[GuestSample], now_ns: u64) -> Self {
+        let settled = now_ns.saturating_sub(STARTUP_QUIET_NS);
+        let guests = initial
+            .iter()
+            .map(|g| TrackedGuest { id: g.id, first_open_ns: g.open.then_some(settled) })
+            .collect();
+        Self { guests, last_io_ns: None }
+    }
+
+    /// Classifies current foreground activity from running guests and shutdown/transfer flags.
+    pub fn classify(
+        &mut self,
+        guests: &[GuestSample],
+        other_running: bool,
+        file_transfer_busy: bool,
+        session_ending: bool,
+        now_ns: u64,
+    ) -> CreateActivity {
+        self.guests.retain(|t| guests.iter().any(|g| g.id == t.id));
+        let mut any_starting = false;
+        for g in guests {
+            if let Some(tracked) = self.guests.iter_mut().find(|t| t.id == g.id) {
+                if g.open && tracked.first_open_ns.is_none() {
+                    tracked.first_open_ns = Some(now_ns);
+                }
+                if tracked.first_open_ns.is_none_or(|t0| now_ns.saturating_sub(t0) < STARTUP_QUIET_NS) {
+                    any_starting = true;
+                }
+            } else {
+                let first_open_ns = g.open.then_some(now_ns);
+                self.guests.push(TrackedGuest { id: g.id, first_open_ns });
+                any_starting = true;
+            }
+        }
+        if session_ending {
+            return CreateActivity::IdleOrEnding;
+        }
+        if any_starting || file_transfer_busy {
+            return CreateActivity::ProgramStarting;
+        }
+        if !guests.is_empty() || other_running {
+            return CreateActivity::ProgramRunning;
+        }
+        CreateActivity::IdleOrEnding
+    }
+
+    /// Records completion of one write or sync RPC so paced steps pause cleanly after I/O.
+    pub fn note_io_done(&mut self, now_ns: u64) {
+        self.last_io_ns = Some(now_ns);
+    }
+
+    /// Chooses the next action for the creation loop under `activity` at timestamp `now_ns`.
+    pub fn next_step(
+        &self,
+        written: u64,
+        total: u64,
+        since_sync: u64,
+        activity: CreateActivity,
+        now_ns: u64,
+    ) -> CreateStep {
+        if written >= total {
+            if since_sync == 0 {
+                return CreateStep::Done;
+            }
+            if activity == CreateActivity::ProgramStarting {
+                return CreateStep::Pause { wait_ns: START_PAUSE_NS };
+            }
+            if activity == CreateActivity::ProgramRunning
+                && let Some(last) = self.last_io_ns
+            {
+                let elapsed = now_ns.saturating_sub(last);
+                if elapsed < PACED_STEP_PAUSE_NS {
+                    return CreateStep::Pause { wait_ns: PACED_STEP_PAUSE_NS - elapsed };
+                }
+            }
+            return CreateStep::Sync;
+        }
+        match activity {
+            CreateActivity::ProgramStarting => CreateStep::Pause { wait_ns: START_PAUSE_NS },
+            CreateActivity::ProgramRunning => {
+                if let Some(last) = self.last_io_ns {
+                    let elapsed = now_ns.saturating_sub(last);
+                    if elapsed < PACED_STEP_PAUSE_NS {
+                        return CreateStep::Pause { wait_ns: PACED_STEP_PAUSE_NS - elapsed };
+                    }
+                }
+                if since_sync >= PACED_SYNC_INTERVAL_BYTES {
+                    CreateStep::Sync
+                } else {
+                    let len = (total - written).min(PACED_WRITE_CHUNK_BYTES as u64) as usize;
+                    CreateStep::Write { offset: written, len }
+                }
+            }
+            CreateActivity::IdleOrEnding => match next_chunk_step(written, total, since_sync) {
+                ChunkStep::Write { offset, len } => CreateStep::Write { offset, len },
+                ChunkStep::Sync => CreateStep::Sync,
+                ChunkStep::Done => CreateStep::Done,
+            },
+        }
+    }
 }
 
 /// Formats a byte count for plain-language user messages (`"64 MB"`, `"1.5 GB"`, etc.).

@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::read_later::read_later;
 use crate::ring0;
+use crate::storage_bridge::Service;
 pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::guest::{Budget, Exhausted};
@@ -474,6 +475,7 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
 }
 
 pub(crate) unsafe fn handle_storage_svc_hello(
+    service: &Service,
     mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
@@ -484,10 +486,11 @@ pub(crate) unsafe fn handle_storage_svc_hello(
     }
     let mut buf = alloc::vec![0u8; len];
     unsafe { guest_user::read(mem, cr3, gva, &mut buf)? };
-    Ok(crate::storage_bridge::handle_hello(&buf))
+    Ok(service.handle_hello(&buf))
 }
 
 pub(crate) unsafe fn handle_storage_svc_recv(
+    service: &Service,
     mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
@@ -496,7 +499,7 @@ pub(crate) unsafe fn handle_storage_svc_recv(
     if !(HEADER_BYTES..=MAX_VFS_BULK_BUF_BYTES).contains(&cap) {
         return Err(CopyError::Address);
     }
-    let len = crate::storage_bridge::handle_recv(cap, |hdr, payload| unsafe {
+    let len = service.handle_recv(cap, |hdr, payload| unsafe {
         guest_user::write(mem, cr3, gva, hdr)?;
         guest_user::write(mem, cr3, gva + HEADER_BYTES as u64, payload)
     })?;
@@ -504,6 +507,7 @@ pub(crate) unsafe fn handle_storage_svc_recv(
 }
 
 pub(crate) unsafe fn handle_storage_svc_send(
+    service: &Service,
     mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
@@ -515,7 +519,7 @@ pub(crate) unsafe fn handle_storage_svc_send(
         Err(CopyError::Address) => None,
         Ok(reply) => Some(reply),
     };
-    if crate::storage_bridge::handle_send(reply) { Ok(0) } else { Err(CopyError::Address) }
+    if service.handle_send(reply) { Ok(0) } else { Err(CopyError::Address) }
 }
 
 unsafe fn read_storage_svc_reply(
@@ -3903,7 +3907,7 @@ unsafe fn run_guest_64_ex(
 
 struct RunGuestExtras {
     demand_premap: Option<(u64, usize)>,
-    storage_service: Option<Vec<cranos_runtime::storage_service::LeasedPartitionSlot>>,
+    storage_service: Option<(&'static Service, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
     snapshot_capture: Option<String>,
     smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     snapshot_restore: Option<(
@@ -3957,7 +3961,6 @@ async unsafe fn run_guest_sliced_ex(
     let snapshot_capture = extras.snapshot_capture;
     let smp_snapshot_capture = extras.smp_snapshot_capture;
     let mut snapshot_restore = extras.snapshot_restore;
-    let storage_service_ctrl = storage_service.is_some();
     let surface = window.map(Window::binding);
     let GuestLaunch {
         mem_mib,
@@ -4252,8 +4255,8 @@ async unsafe fn run_guest_sliced_ex(
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
     }
-    if let Some(ref slots) = storage_service {
-        mmio_bus.attach_storage_partitions(slots);
+    if let Some((service, ref slots)) = storage_service {
+        mmio_bus.attach_storage_partitions(service, slots);
     }
     let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {
@@ -4547,7 +4550,7 @@ async unsafe fn run_guest_sliced_ex(
             surface,
             direct_gpu,
             gpu_service_ctrl,
-            storage_service_ctrl,
+            storage_service: storage_service.map(|(service, _)| service),
             venus_grant,
             npt: dynamic_npt,
             devices: smp_dev,
@@ -5743,7 +5746,6 @@ pub async fn run_installed_with_handoff(
     {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
-            target.program(),
             image,
             home_proof,
             guest_mem_mib,
@@ -5759,12 +5761,15 @@ pub async fn run_installed_with_handoff(
                     )
             })
         })
-        // The program changes its home without a trace in the proof. After a loss of power the same
-        // copy must not continue again. The mark does this work for a home folder.
-        .filter(|_| target.home.is_none() || crate::vm_snapshot_store::forget(&app_key))
     } else {
         None
     };
+    // The program changes its home without a trace in the proof. After a loss of power the same
+    // copy must not continue again. The mark does this work for a home folder.
+    let stays = app_snap_candidate.is_some()
+        && target.home.is_some()
+        && !crate::vm_snapshot_store::forget(&app_key).await;
+    let app_snap_candidate = app_snap_candidate.filter(|_| !stays);
     // The template is large too. A program with its own memory does not need it.
     let base_snap_candidate = if app_snap_candidate.is_none()
         && base_compatible_target
@@ -5801,11 +5806,9 @@ pub async fn run_installed_with_handoff(
     if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
-        if (!is_base_template && target.has_persistent_home())
-            || (!allow_app_snap && !is_zygote)
-        {
+        if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
             let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
-            let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+            let _ = crate::vm_snapshot_store::forget(&app_key).await;
         }
         let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
             && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
@@ -5986,7 +5989,7 @@ pub async fn run_installed_with_handoff(
     }
     if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
-        let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+        let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }
     let guest_kernel = if direct_gpu_hw.is_none()
         && has_trimmed_kernel().await
@@ -7819,7 +7822,7 @@ struct StorageSessionGuard(u64);
 
 impl Drop for StorageSessionGuard {
     fn drop(&mut self) {
-        crate::storage_bridge::end_service_session(self.0);
+        crate::storage_bridge::main_service().end(self.0);
     }
 }
 
@@ -7946,7 +7949,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
             None,
             RunGuestExtras {
                 demand_premap: initrd_premap,
-                storage_service: Some(slots),
+                storage_service: Some((crate::storage_bridge::main_service(), slots)),
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: None,

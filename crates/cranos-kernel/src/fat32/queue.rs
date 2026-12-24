@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::Poll;
-use cranos_runtime::write_queue::{Change, WriteQueue};
+use cranos_runtime::write_queue::{Change, ChangeKind, WriteQueue};
 use std::sync::{Mutex, MutexGuard};
 
 type Work = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -33,7 +33,11 @@ pub(crate) fn save(path: &str, data: &[u8]) -> Result<()> {
     }
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
-    queue().push(Change { path: full_path(volume, &rel), data: Arc::new(data.into()), new_with_free: None })
+    queue().push(Change {
+        path: full_path(volume, &rel),
+        data: Arc::new(data.into()),
+        kind: ChangeKind::SmallReplace,
+    })
 }
 
 /// Writes a new file in the background, for example a picture. It makes missing folders. The volume keeps
@@ -46,8 +50,39 @@ pub(crate) fn save_new(path: &str, data: Arc<Vec<u8>>, free: u64) -> Result<u64>
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
     let mut queue = queue();
-    queue.push(Change { path: full_path(volume, &rel), data, new_with_free: Some(free) })?;
+    queue.push(Change {
+        path: full_path(volume, &rel),
+        data,
+        kind: ChangeKind::New { free },
+    })?;
     Ok(queue.number())
+}
+
+/// Replaces a file (up to `limit` bytes, e.g. a 128 MiB kernel image) in the background using the exact
+/// copy-on-write, double-flush, readback-verified path. Does not silently retry; returns the change number
+/// for [`result`] / [`wait_result`].
+pub(crate) fn replace_verified_later(path: &str, data: Arc<Vec<u8>>, limit: usize) -> Result<u64> {
+    if data.len() > limit || data.len() > u32::MAX as usize {
+        return Err("ESP write exceeds size limit");
+    }
+    let (volume, rel) = resolve_esp(path)?;
+    split_name(&rel)?;
+    let mut queue = queue();
+    queue.push(Change {
+        path: full_path(volume, &rel),
+        data,
+        kind: ChangeKind::VerifiedReplace,
+    })?;
+    Ok(queue.number())
+}
+
+/// Yields until the queued change `number` finishes on disk and returns its result.
+pub(crate) async fn wait_result(number: u64) -> Result<()> {
+    poll_fn(|_| match result(number) {
+        Some(done) => Poll::Ready(done),
+        None => Poll::Pending,
+    })
+    .await
 }
 
 /// Works on the changes. Only the desktop core calls this function.
@@ -65,7 +100,7 @@ pub(crate) fn poll() {
     let change = queue().end(result);
     if let (Err(error), Some(change)) = (result, change) {
         kprintln!("[fat32] {} is not on the disk: {}", change.path, error);
-        if change.new_with_free.is_none() {
+        if change.kind == ChangeKind::SmallReplace {
             FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((change.path, error));
         }
     }
@@ -75,13 +110,18 @@ pub(crate) fn poll() {
 /// recovery.
 async fn write(change: Change) -> Result<()> {
     let (volume, rel) = resolve_esp(&change.path)?;
-    if let Some(free) = change.new_with_free {
-        return volume.write_new(&mut Io::new(volume, false)?, &rel, &change.data, free).await;
+    match change.kind {
+        ChangeKind::New { free } => {
+            volume.write_new(&mut Io::new(volume, false)?, &rel, &change.data, free).await
+        }
+        ChangeKind::VerifiedReplace => replace(volume, &rel, &change.data).await,
+        ChangeKind::SmallReplace => {
+            if replace(volume, &rel, &change.data).await.is_err() {
+                replace(volume, &rel, &change.data).await?;
+            }
+            Ok(())
+        }
     }
-    if replace(volume, &rel, &change.data).await.is_err() {
-        replace(volume, &rel, &change.data).await?;
-    }
-    Ok(())
 }
 
 async fn replace(volume: &Fat32Volume, rel: &str, data: &[u8]) -> Result<()> {

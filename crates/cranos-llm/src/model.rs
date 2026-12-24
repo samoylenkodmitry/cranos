@@ -13,6 +13,9 @@ use crate::quant::{
 };
 use crate::tokenizer::Tokenizer;
 
+/// Error string returned when a [`ParallelRunner`] reports cancellation mid-forward pass.
+pub const CANCELLED_ERR: &str = "inference cancelled";
+
 /// Abstraction over bare-metal SMP spin-barrier pool (`cranos-kernel`) and
 /// host `std::thread::scope` (Linux verification & benchmarks).
 pub trait ParallelRunner {
@@ -22,6 +25,10 @@ pub trait ParallelRunner {
     /// so bare-metal hosts keep pointer motion and thermal/fan updates live
     /// during long prefill or speculative verification batches.
     fn poll_progress(&self) {}
+    /// Returns `true` when the caller has cancelled the in-flight inference turn.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 pub struct SerialRunner;
@@ -1159,8 +1166,12 @@ impl<'a> Model<'a> {
 
         // 2. Transformer layers with weight-reusing batched GEMM
         for (l, layer) in dense.layers.iter().enumerate() {
-            if (l & 3) == 0 {
+            if runner.worker_count() == 1 || (l & 3) == 0 {
                 runner.poll_progress();
+            }
+            if runner.is_cancelled() {
+                state.dense_batch = Some(bs);
+                return Err(CANCELLED_ERR);
             }
 
             for t in 0..b_cnt {
@@ -1536,8 +1547,11 @@ impl<'a> Model<'a> {
 
         // 2. Transformer layers
         for (l, layer) in dense.layers.iter().enumerate() {
-            if (l & 3) == 0 {
+            if runner.worker_count() == 1 || (l & 3) == 0 {
                 runner.poll_progress();
+            }
+            if runner.is_cancelled() {
+                return Err(CANCELLED_ERR);
             }
             // Pre-attention RMSNorm
             rms_norm(&state.x, &layer.attn_norm, eps, &mut state.xb);

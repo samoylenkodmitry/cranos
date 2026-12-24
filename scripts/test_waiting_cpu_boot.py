@@ -158,11 +158,12 @@ def cores(d, seconds):
 def keys(d, count):
     """The time from a key to its picture, in milliseconds. The program sleeps before each key."""
     times = []
-    for number in range(count):
+    d.post("/input", dict(type="key", code="5"))
+    for _ in range(count):
         time.sleep(0.4)
         before = d.get("/vm/window")["frames"]
         began = time.monotonic()
-        d.post("/input", dict(type="key", code=str(number % 10)))
+        d.post("/input", dict(type="key", code="n"))  # Changes the sign of the number.
         while d.get("/vm/window")["frames"] == before:
             assert time.monotonic() - began < 5, "the program does not answer to a key"
         times.append((time.monotonic() - began) * 1000)

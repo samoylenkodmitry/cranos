@@ -148,6 +148,23 @@ elif [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n,b"
 fi
 
+has_x11_randr() {
+    [[ -f /mnt/etc/cran-x11-randr-v1 && ( -e /usr/lib/libXrandr.so.2 || -e /usr/lib64/libXrandr.so.2 || -e /usr/lib/x86_64-linux-gnu/libXrandr.so.2 ) ]]
+}
+
+wait_for_x11_ready() {
+    local pid=$1 path=$2 i st
+    for ((i=0;i<250;i++)); do
+        [[ -e $path ]] && return 0
+        kill -0 "$pid" 2>/dev/null || return 0
+        if read -r st 2>/dev/null <"/proc/$pid/stat" && [[ ${st##*) } == Z* ]]; then
+            return 0
+        fi
+        sleep .002
+    done
+}
+
+x11_randr=0
 if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri/renderD128 ]]; then
     if [[ ${CRANOS_VENUS:-0} == 1 ]]; then
         export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
@@ -309,6 +326,10 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/xwayland-0" || exit 12
         WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
         server=$!
+    elif has_x11_randr; then
+        x11_randr=1
+        Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
+        server=$!
     else
         Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
         server=$!
@@ -319,14 +340,27 @@ else
         options=(+extension GLX)
         export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1
     fi
-    Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
+    if has_x11_randr; then
+        x11_randr=1
+        Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
+    else
+        Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
+    fi
     server=$!
 fi
 
 wait_for_display "$server" /tmp/.X11-unix/X0 || exit 10
-/mnt/x11 &
-bridge=$!
-printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
+if (( x11_randr )); then
+    rm -f /tmp/cranos-x11-ready
+    CRANOS_X11_INIT_MODE="${CRANOS_X11_GEOMETRY:-1120x700}" CRANOS_X11_READY=/tmp/cranos-x11-ready /mnt/x11 &
+    bridge=$!
+    printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
+    wait_for_x11_ready "$bridge" /tmp/cranos-x11-ready
+else
+    /mnt/x11 &
+    bridge=$!
+    printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
+fi
 set -m
 /usr/bin/bash "$1" > /tmp/output 2>&1 </dev/null &
 start_client "$1"

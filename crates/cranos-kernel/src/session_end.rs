@@ -6,9 +6,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
-    Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
+    Area, Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
 };
 use cranos_runtime::surface::Binding;
 
@@ -16,6 +17,7 @@ use crate::cpu::now_nanos;
 use crate::live_window::{self, Running};
 use crate::net::RemoteEnd;
 use crate::sync::SpinMutex;
+use crate::ui::UiAction;
 use crate::{app_installer, storage_bridge, svm_uefi, tools, zygote_bridge};
 
 static STATE: SpinMutex<SessionEnd> = SpinMutex::new(SessionEnd::new());
@@ -25,6 +27,8 @@ static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
 static QUITS: SpinMutex<Vec<Quit>> = SpinMutex::new(Vec::new());
+/// The program that comes to the front in the next pass of the desktop.
+static SHOW: SpinMutex<Option<u64>> = SpinMutex::new(None);
 /// The surfaces of the programs that start fresh the next time.
 static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
@@ -74,6 +78,44 @@ pub fn panels() -> Vec<(u64, View)> {
     let quits = QUITS.lock();
     let quits = quits.iter().filter_map(|quit| Some((quit.id, quit.end.view(now)?)));
     session.into_iter().chain(quits).collect()
+}
+
+/// Brings the next program of a panel to the front that waits for the person.
+pub fn show(panel: u64) {
+    let next = if panel == SESSION {
+        STATE.lock().show_next()
+    } else {
+        let mut quits = QUITS.lock();
+        quits.iter_mut().find(|quit| quit.id == panel).and_then(|quit| quit.end.show_next())
+    };
+    if next.is_some() {
+        *SHOW.lock() = next;
+    }
+}
+
+/// The action that brings a program with a question to the front.
+pub fn take_show() -> Option<UiAction> {
+    let id = SHOW.lock().take()?;
+    let (binding, window) = window_of(id)?;
+    Some(window.map_or(UiAction::ShowGuest { binding, dock: false }, UiAction::FocusV2Window))
+}
+
+/// The guest of a program and the window for its question. A program without own windows has none.
+fn window_of(id: u64) -> Option<(Binding, Option<HostWindowId>)> {
+    let one_of = QUITS.lock().iter().find(|quit| quit.id == id).and_then(|quit| quit.one_of);
+    let (guest, launch) = match one_of {
+        Some((guest, launch)) => (guest, Some(launch)),
+        None => (live_window::running().into_iter().find(|guest| guest.id.surface == id)?.id, None),
+    };
+    Some((guest, live_window::front_window(guest, launch)))
+}
+
+/// The place of the window with the question. `common`: the place of the common window.
+pub fn question_place(common: Option<Area>) -> Option<Area> {
+    let front = STATE.lock().front();
+    let front = front.or_else(|| QUITS.lock().iter().find_map(|quit| quit.end.front()))?;
+    let Some(window) = window_of(front)?.1 else { return common };
+    live_window::window_place(window).map(|[x, y, w, h]| Area { x, y, w, h })
 }
 
 /// A program that a person quits.
@@ -192,7 +234,8 @@ fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
     let own = |program: &(u32, String, Option<usize>)| program.0 == launch;
     let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
     let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
-    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open })
+    let picture = Some(live_window::program_picture(guest, launch));
+    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open, picture })
 }
 
 fn end_one_of(guest: Binding, launch: u32, step: Step) {
@@ -214,6 +257,7 @@ fn end_one_of(guest: Binding, launch: u32, step: Step) {
             cancel(id);
             quit(guest.surface);
         }
+        Step::Show(id) => *SHOW.lock() = Some(id),
         _ => {}
     }
 }
@@ -327,6 +371,7 @@ fn run(steps: Vec<Step>) {
             Step::Ask(id) => with_guest(id, live_window::ask_to_close),
             // A program shows its own question. The person answers it there.
             Step::GoOn(_) => {}
+            Step::Show(id) => *SHOW.lock() = Some(id),
             Step::Save(id) => {
                 crate::home_mark::save(id, true);
             }
@@ -381,7 +426,8 @@ fn stop(id: u64) {
 
 fn programs() -> Vec<Program> {
     let now = now_nanos();
-    let without_window = |id, name: String, way| Program { id, name, way, alive_ns: now, open: true };
+    let without_window =
+        |id, name: String, way| Program { id, name, way, alive_ns: now, open: true, picture: None };
     let mut out: Vec<Program> = live_window::running()
         .into_iter()
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
@@ -401,19 +447,36 @@ fn programs() -> Vec<Program> {
 }
 
 fn program(guest: Running) -> Program {
-    // A group takes a request without a list of its windows, because its supervisor ends the programs.
     let way = if !guest.app {
         Way::Nothing
-    } else if guest.asks_windows || !guest.open || zygote_bridge::is_zygote_host(guest.id) {
+    } else if guest.asks_windows || !guest.open {
         Way::Request
+    } else if zygote_bridge::is_zygote_host(guest.id) {
+        // The display program of an older Linux image. A copy of the memory of a shared guest would not
+        // have the table of its programs, so CranOS makes none.
+        Way::Signal
     } else {
         let keeps = crate::home_mark::can_keep(guest.id.surface);
         Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };
+    let name = shared_name(guest.id).unwrap_or(guest.name);
+    let picture = guest.app.then_some(guest.picture);
     let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
-    Program { id, name: guest.name, way, alive_ns, open: guest.open }
+    Program { id, name, way, alive_ns, open: guest.open, picture }
+}
+
+/// Names all programs of a shared guest, because they end together.
+fn shared_name(guest: Binding) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, name, _) in zygote_bridge::programs_of(&live_window::catalog(), guest) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let last = names.pop()?;
+    Some(if names.is_empty() { last } else { format!("The container of {} and {last}", names.join(", ")) })
 }
 
 /// The answer to `GET /reboot`.

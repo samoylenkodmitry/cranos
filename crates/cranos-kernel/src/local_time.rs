@@ -43,7 +43,7 @@ pub fn zone() -> Zone {
 /// Unix time of the hardware clock in UTC. A clock without a valid date gives `None`.
 pub fn rtc_unix_now() -> Option<i64> {
     let r = power::rtc_utc();
-    ((1..=12).contains(&r.month) && (1..=31).contains(&r.day))
+    r.is_date()
         .then(|| openai::rtc_to_unix_secs(r.year, r.month, r.day, r.hour, r.minute, r.second) as i64)
 }
 

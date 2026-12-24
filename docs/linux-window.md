@@ -117,7 +117,7 @@ CranOS runs a few programs of its own in each Linux guest: the start scripts, th
 
 The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
 
-- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it.
+- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
@@ -209,7 +209,7 @@ A program sends a message with `org.freedesktop.Notifications`, for example with
 - A program can send six messages at once and then one every two seconds. A title has at most 100 letters and a text 500. Marks, control characters and letters that change the direction of a line go away. An address in a text is plain text.
 - The switch **Show messages** of a container in **Containers & Storage** turns the banners off. The messages stay in the list.
 
-An image from an older builder has no bus, as before. An older desktop refuses the request. The service then ends, so a program that can show its own message does this. The [boot test](../scripts/test_guest_notices_boot.py) covers both. It needs KVM with nested AMD SVM.
+The service is one of the [guest tools](#guest-tools). An installed program from an older builder gets it when its image has `dbus-daemon`. An image without this program has no bus, as before. An older desktop refuses the request. The service then ends, so a program that can show its own message does this. The [boot test](../scripts/test_guest_notices_boot.py) covers both. It needs KVM with nested AMD SVM.
 
 ## Public web access
 

@@ -86,6 +86,7 @@ pub struct Status {
     pub underruns: u64,
     pub causes: Causes,
     pub dropped_frames: u64,
+    pub start_ahead: Option<i64>,
     pub peak: u16,
 }
 
@@ -96,6 +97,7 @@ pub fn status() -> Status {
         underruns: player.mixer.underruns,
         causes: player.mixer.causes,
         dropped_frames: player.mixer.dropped_frames,
+        start_ahead: player.start_ahead,
         peak: player.peak,
     }
 }

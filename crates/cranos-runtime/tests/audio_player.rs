@@ -532,6 +532,28 @@ fn one_empty_device_can_have_a_late_source_and_one_in_time() {
 }
 
 #[test]
+fn the_player_knows_the_frames_that_the_device_takes_at_its_start() {
+    let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
+    m.run(20, 5 * MS);
+    // The device fills its own buffer with 10 ms of sound.
+    let at = m.position.as_mut().unwrap();
+    *at += RATE / 100;
+    m.run(60, 5 * MS);
+    assert_eq!(m.player.start_ahead, None);
+    m.run(40, 5 * MS);
+    assert_eq!(m.player.start_ahead, Some(RATE as i64 / 100));
+    // The difference of the two clocks adds up later and does not belong to it.
+    *m.position.as_mut().unwrap() += 48;
+    m.run(100, 5 * MS);
+    assert_eq!(m.player.start_ahead, Some(RATE as i64 / 100));
+    // The next start has its own value. The old one stays until then.
+    m.pause(400);
+    assert_eq!((m.position, m.player.start_ahead), (None, Some(RATE as i64 / 100)));
+    m.run(120, 5 * MS);
+    assert_eq!(m.player.start_ahead, Some(0));
+}
+
+#[test]
 fn a_fast_device_shows_its_own_frames() {
     let mut m = playing(1);
     // The device takes 40 ms more. The next packet comes 15 ms after the last one.

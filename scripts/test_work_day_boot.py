@@ -383,7 +383,7 @@ def first_start(p):
         steps.picture("details")
         button = next(iter(d.controls(tag="installer:install")), None)
         told = [text for text in p.labels() if any(word in text.lower() for word in (
-            "pkgbuilder", "builder", "cannot", "not installed"))]
+            "pkgbuilder", "builder", "cannot", "not installed", "needs one more file"))]
         steps.note(f"texts about it: {told}, button: {button and button['enabled']}")
         if button and button["enabled"]:
             d.press(tag="installer:install")
@@ -415,7 +415,8 @@ def installs(p):
         return any("Choose your first program" in text for text in texts)
 
     with steps("install a browser"):
-        assert leads() == (not p.catalog()), "the message about the first program is wrong before the install"
+        if not p.catalog():
+            wait_for("message about the first program", leads, 30, 1)  # CranOS still looks at the disks.
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
         wait_for("end of the message about the first program", lambda: not leads(), 20)

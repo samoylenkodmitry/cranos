@@ -200,8 +200,11 @@ def ntfs(test):
 
 def many(test):
     """The time of a sum over many files."""
-    test.use(3, saved=False)
     deadline = time.monotonic() + 60
+    while len(test.d.get("/config")["catalog"]) < 4:
+        assert time.monotonic() < deadline, "no catalog"
+        time.sleep(0.1)
+    test.use(3)
     while not (sums := re.findall(SUM, test.log.read_text(errors="replace"))):
         assert time.monotonic() < deadline, "no sum in the log"
         time.sleep(0.1)

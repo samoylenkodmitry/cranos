@@ -537,7 +537,7 @@ pub async fn load_or_get_app_snapshot_checked(
             Loss::Unreadable
         };
         // The next copy of the program takes the place of this one. Until then an older CranOS could
-        // still use it.
+        // still use it. A program with a home loses it at this start.
         tell_loss(app_key, loss);
     }
     found

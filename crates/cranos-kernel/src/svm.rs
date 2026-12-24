@@ -5700,6 +5700,8 @@ pub async fn run_installed_with_handoff(
         None
     };
     let snapshot_image = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
+    // Without its image the program does not start, so its copy stays.
+    let can_start = snapshot_image.is_some() || direct_gpu_hw.is_some();
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
         Some(crate::guest_volume::ready(home_id).await?.superblock_fingerprint())
@@ -5776,13 +5778,13 @@ pub async fn run_installed_with_handoff(
         })
     } else {
         // The settings of the program changed, for example its folders.
-        if crate::vm_snapshot_host::has_app_snapshot(&app_key) {
+        if can_start && crate::vm_snapshot_host::has_app_snapshot(&app_key) {
             crate::vm_snapshot_host::tell_loss(&app_key, Loss::Refused);
         }
         None
     };
     // This start changes the home. An older CranOS must not continue from a refused copy after it.
-    if app_snap_candidate.is_none() && target.home.is_some() {
+    if can_start && app_snap_candidate.is_none() && target.has_persistent_home() {
         let _ = crate::vm_snapshot_store::forget(&app_key);
     }
     // The template is large too. A program with its own memory does not need it.

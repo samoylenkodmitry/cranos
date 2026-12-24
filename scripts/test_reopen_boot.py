@@ -540,8 +540,9 @@ def older(pc):
             d.open(name)
             d.shows(NEW, *others)
             refused(d, NAMES[name])
-        # The older CranOS could still use these copies. The next close replaces them.
-        assert len(d.copies()) == 2, d.copies()
+        # The older CranOS could still use this copy. The next close replaces it. Notes changes its home
+        # now, so its copy is gone.
+        assert d.copies() == ["desktop/letters"], d.copies()
         assert d.new_starts() == 2
         diary = d.post("/storage/vfs", dict(action="read", path=f"{HOME}/diary"))
         assert diary["text"] == "a file from before\n", diary

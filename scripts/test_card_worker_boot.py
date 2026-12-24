@@ -105,11 +105,11 @@ def main():
             )
             print(f"PASS Venus app visible in {visible_ms:.0f} ms (surface={surface})", flush=True)
 
-            bridge = wait_for(
-                "gpu_bridge service_ready",
-                lambda: (b := desktop.get("/vm/gpu_bridge")) if b.get("service_ready") else None,
-                timeout=30,
-            )
+            def ready_bridge():
+                b = desktop.get("/gpu/service/status")
+                return b if b.get("ready") else None
+
+            bridge = wait_for("gpu service ready", ready_bridge, 30)
             assert not bridge.get("card_open") and not bridge.get("card_lost"), bridge
 
             # 2. Run POST /vm/card_smoke twice in a row (full CardOpen/Take[VRAM+Shared+Window]/RW/Give/Close).
@@ -117,36 +117,38 @@ def main():
                 status, body = client.post_json("/vm/card_smoke", {})
                 res = json.loads(body)
                 assert status == 200 and res.get("ok") is True, (run_idx, status, res)
-                summary = res.get("result", "")
+                summary = res.get("smoke", "")
                 assert "software=true" in summary and "window=" in summary, (run_idx, summary)
-                bridge = desktop.get("/vm/gpu_bridge")
+                bridge = desktop.get("/gpu/service/status")
                 assert not bridge.get("card_open") and not bridge.get("card_lost"), (run_idx, bridge)
                 print(f"PASS card_smoke #{run_idx}: {summary}", flush=True)
 
             # 3. POST /gpu/init must cleanly reject software=true without wedging CardLink.
             status, body = client.post_json("/gpu/init", {})
             init_res = json.loads(body)
-            assert status == 200 and init_res.get("ok") is False, (status, init_res)
+            assert status == 500 and init_res.get("ok") is False and init_res.get("mode") == "shared", (status, init_res)
+            bridge = desktop.get("/gpu/service/status")
+            assert not bridge.get("card_open") and not bridge.get("card_lost"), bridge
             print(f"PASS /gpu/init rejected software worker cleanly: {init_res}", flush=True)
 
             # 4. A third /vm/card_smoke proves CardLink is clean and reusable after rejection.
             status, body = client.post_json("/vm/card_smoke", {})
             res3 = json.loads(body)
             assert status == 200 and res3.get("ok") is True, (status, res3)
-            print(f"PASS card_smoke #3 after /gpu/init rejection: {res3.get('result')}", flush=True)
+            print(f"PASS card_smoke #3 after /gpu/init rejection: {res3.get('smoke')}", flush=True)
 
             # 5. /gpu/pause and /gpu/resume succeed without disrupting the live Venus window.
-            for ep in ("/gpu/pause", "/gpu/resume"):
+            for ep, expected_paused in (("/gpu/pause", True), ("/gpu/resume", False)):
                 status, body = client.post_json(ep, {})
                 pr = json.loads(body)
-                assert status == 200 and pr.get("ok") is True, (ep, status, pr)
+                assert status == 200 and pr.get("ok") is True and pr.get("paused") is expected_paused, (ep, status, pr)
             print("PASS /gpu/pause and /gpu/resume succeeded alongside live Venus window", flush=True)
 
             # 6. Verify Venus window stayed alive and closes cleanly.
             assert surface in surfaces(desktop.get("/vm/window"))
             wait_visible_app(desktop, surface, APP_COLOR, "venusapp-after", t0=time.monotonic(), max_rtt_ms=5000)
             desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
-            wait_for("venusapp exit", lambda: surface not in surfaces(desktop.get("/vm/window")), timeout=30)
+            wait_for("venusapp exit", lambda: surface not in surfaces(desktop.get("/vm/window")), 30)
             print("PASS CARD WORKER BOOT", flush=True)
         finally:
             proc.terminate()

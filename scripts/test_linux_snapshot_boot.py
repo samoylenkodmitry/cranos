@@ -265,6 +265,7 @@ def main() -> None:
             )
             assert snap_entry is not None, listing
             assert snap_entry["version"] == 2 and snap_entry["has_platform"] is True, snap_entry
+            assert listing["snapshot_bytes"] == snap_entry["footprint_mib"] << 20, listing
 
             # 2. Restore Clone 1 with Google URL + first file grant.
             rst_timeout = 15000 if use_kvm else 60000
@@ -352,6 +353,7 @@ def main() -> None:
             deleted = request("/vm/snapshots", {"name": "linux-test"}, method="DELETE", timeout=10.0)
             assert deleted.get("removed") == 1, deleted
             assert deleted["snapshots"]["sparse_guest_ram_bytes"] == 0, deleted
+            assert deleted["snapshots"]["snapshot_bytes"] == 0, deleted
             print("LINUX_SNAPSHOT_BOOT_PASS", flush=True)
         except Exception:
             if log.exists():

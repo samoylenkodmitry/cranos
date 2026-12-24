@@ -136,9 +136,9 @@ mod shell_ui;
 mod ui;
 mod ui_kit;
 mod app_views;
+mod read_later;
 mod remote_window;
 #[cfg(feature = "wgpu-custom")]
-mod read_later;
 mod render_bench;
 mod virtio_gpu;
 mod vfs_ro;

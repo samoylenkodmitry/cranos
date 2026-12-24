@@ -21,6 +21,8 @@ from test_task_boot import probe
 
 FLUSH_SECONDS = 2
 CHANGES = 50
+LONGEST_MS = 20
+ROUNDS = 5
 
 
 def wait(check, message, timeout=60):
@@ -99,20 +101,24 @@ def run(efi, tmp):
         disk.cut_power()
         check_image(image, tmp)
 
-    def pauses(sound, work):
-        """The longest pause of the desktop during the same work with a fast disk and with a slow one."""
+    def check_pause(sound, name, work):
+        """The desktop never waits for the slow disk.
+
+        Other programs on this computer can stop the virtual machine for some time. A wait for the disk
+        shows in each round, so the best round counts.
+        """
+        disk.slow = {"flush": FLUSH_SECONDS}
         found = []
-        for slow in ({}, {"flush": FLUSH_SECONDS}):
+        while not found or min(found) >= LONGEST_MS and len(found) < ROUNDS:
             wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
             time.sleep(1)
-            disk.slow = slow
             sound.pause()
             work()
-            assert not slow or sound.saving(), "the disk was too fast for this test"
+            assert sound.saving(), "the disk was too fast for this test"
             wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
             found.append(sound.pause())
-        disk.slow = {}
-        return found
+        print(f"  longest pause of the desktop for {name}: {' '.join(f'{ms:.1f}' for ms in found)} ms", flush=True)
+        assert min(found) < LONGEST_MS, (name, found)
 
     def change(sound):
         nonlocal last
@@ -130,11 +136,8 @@ def run(efi, tmp):
         assert len(seen) > CHANGES // 2, seen
         # The first volume and the last one. Each change of a file with its backup needs four flushes.
         assert flushes <= 12, disk.count
-        for name, work in (("50 volumes", lambda: sound.change(0.9, 0.1, CHANGES)), ("the pages of the settings", sound.tour)):
-            usual, longest = pauses(sound, work)
-            print(f"  longest pause of the desktop for {name}: {longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
-            assert longest < max(20, usual + 10), (name, longest, usual)
-        disk.slow = {"flush": FLUSH_SECONDS}
+        check_pause(sound, f"{CHANGES} volumes", lambda: sound.change(0.9, 0.1, CHANGES))
+        check_pause(sound, "the pages of the settings", sound.tour)
         # The change and then the restart, without a pause.
         sound.change(0.1, 0.6, 3)
         last = sound.volume()

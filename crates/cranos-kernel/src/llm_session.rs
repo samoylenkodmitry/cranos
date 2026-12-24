@@ -14,6 +14,11 @@ use crate::llm_worker::{CpuJobOp, LlmCpuJob};
 use crate::smp;
 use crate::tools::{self, ToolContext};
 
+mod compute;
+mod prompt;
+use compute::Compute;
+use prompt::Prompt;
+
 pub struct SmpRunner {
     workers: usize,
 }
@@ -222,16 +227,16 @@ const MAX_TOOL_HOPS_PER_TURN: u32 = 8;
 #[derive(Clone, Copy)]
 pub struct InferenceInfo {
     pub supports_tools: bool,
-    cpu_reason: Option<&'static str>,
+    compute: Compute,
 }
 
 impl InferenceInfo {
     fn gpu_attached(self) -> bool {
-        self.cpu_reason.is_none()
+        self.compute == Compute::Gpu
     }
 
     pub fn current(self) -> (&'static str, Option<&'static str>) {
-        if let Some(reason) = self.cpu_reason {
+        if let Some(reason) = self.compute.cpu_reason() {
             ("cpu", Some(reason))
         } else if crate::nvgpu_qwen4::is_active() {
             ("hybrid", None)
@@ -239,6 +244,17 @@ impl InferenceInfo {
             ("gpu", None)
         } else {
             ("cpu", Some("gpu_unloaded"))
+        }
+    }
+}
+
+fn upload_model(model: &Model<'_>) -> Compute {
+    match crate::nvgpu_llm::try_load_model(model) {
+        Ok(true) => Compute::Gpu,
+        Ok(false) => Compute::Unsupported,
+        Err(err) => {
+            kprintln!("[nvgpu-llm] upload failed: {}", err);
+            Compute::UploadFailed
         }
     }
 }
@@ -285,8 +301,8 @@ pub struct LlmSession {
     sampler: Sampler,
     decoder: Utf8StreamDecoder,
     phase: SessionPhase,
-    pending_prompt: Vec<u32>,
-    prompt_cursor: usize,
+    prompt: Prompt,
+    profile: cranos_runtime::boot_profile::BootProfile,
     generated_tokens: Vec<u32>,
     max_gen_tokens: usize,
     next_token: u32,
@@ -343,26 +359,19 @@ impl LlmSession {
             None
         };
 
-        let cpu_reason = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
-            Some("configured_cpu_backend")
+        let compute = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
+            Compute::CpuOnly
         } else if crate::nvgpu_exec::is_compute_ready() {
-            match crate::nvgpu_llm::try_load_model(&model) {
-                Ok(true) => None,
-                Ok(false) => Some("unsupported_model"),
-                Err(e) => {
-                    kprintln!("[nvgpu-llm] upload failed (using CPU fallback): {}", e);
-                    Some("gpu_upload_failed")
-                }
-            }
+            upload_model(&model)
         } else {
-            Some("gpu_compute_unavailable")
+            Compute::Unavailable
         };
         let inference = InferenceInfo {
             supports_tools: model.tokenizer.supports_any_tools(),
-            cpu_reason,
+            compute,
         };
-        let gpu_active = cpu_reason.is_none();
-        cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, cpu_reason)?;
+        let gpu_active = inference.gpu_attached();
+        cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, compute.cpu_reason())?;
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
         // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
@@ -500,8 +509,8 @@ impl LlmSession {
             sampler: Sampler::chat(cpu::now_nanos()),
             decoder: Utf8StreamDecoder::default(),
             phase: SessionPhase::Idle,
-            pending_prompt: Vec::new(),
-            prompt_cursor: 0,
+            prompt: Prompt::default(),
+            profile,
             generated_tokens: Vec::new(),
             max_gen_tokens: 256,
             next_token: 0,
@@ -657,6 +666,7 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
         if let Some(inflight) = self.inflight.take() {
             inflight.job.request_cancel();
@@ -680,7 +690,7 @@ impl LlmSession {
         if let Some(rc) = &mut self.routecrack {
             rc.clear();
         }
-        self.pending_prompt.clear();
+        self.prompt = Prompt::default();
         self.generated_tokens.clear();
         self.decoder.clear();
         self.header_buf.clear();
@@ -912,20 +922,19 @@ impl LlmSession {
         self.df2_dyn_draft = 0;
         self.prefill_kv_base = cur_pos;
         self.prefill_is_tool = false;
-        self.pending_prompt = tokens;
-        self.prompt_cursor = 0;
+        self.prompt = Prompt::new(tokens);
         self.max_gen_tokens = max_tokens.min(avail_gen);
         self.t_start_ns = cpu::now_nanos();
         self.t_decode_start_ns = 0;
         if self.inference.gpu_attached() && crate::nvgpu_qwen4::is_active() {
             crate::nvgpu_qwen4::reset_prof();
         }
-        self.phase = if self.pending_prompt.is_empty() {
+        self.phase = if self.prompt.tokens.is_empty() {
             SessionPhase::Idle
         } else {
             SessionPhase::Prefilling {
                 done: 0,
-                total: self.pending_prompt.len(),
+                total: self.prompt.tokens.len(),
                 kv_base: self.prefill_kv_base,
                 is_tool: false,
             }
@@ -1068,20 +1077,19 @@ impl LlmSession {
         self.df2_dyn_draft = 0;
         self.prefill_kv_base = cur_pos;
         self.prefill_is_tool = false;
-        self.pending_prompt = tokens;
-        self.prompt_cursor = 0;
+        self.prompt = Prompt::new(tokens);
         self.max_gen_tokens = max_tokens;
         self.t_start_ns = cpu::now_nanos();
         self.t_decode_start_ns = 0;
         if self.inference.gpu_attached() && crate::nvgpu_qwen4::is_active() {
             crate::nvgpu_qwen4::reset_prof();
         }
-        self.phase = if self.pending_prompt.is_empty() {
+        self.phase = if self.prompt.tokens.is_empty() {
             SessionPhase::Idle
         } else {
             SessionPhase::Prefilling {
                 done: 0,
-                total: self.pending_prompt.len(),
+                total: self.prompt.tokens.len(),
                 kv_base: self.prefill_kv_base,
                 is_tool: false,
             }
@@ -1393,11 +1401,10 @@ impl LlmSession {
             self.header_buf.clear();
             self.prefill_kv_base = self.state_pos();
             self.prefill_is_tool = true;
-            self.pending_prompt = delta;
-            self.prompt_cursor = 0;
+            self.prompt = Prompt::new(delta);
             self.phase = SessionPhase::Prefilling {
                 done: 0,
-                total: self.pending_prompt.len(),
+                total: self.prompt.tokens.len(),
                 kv_base: self.prefill_kv_base,
                 is_tool: true,
             };
@@ -1417,6 +1424,60 @@ impl LlmSession {
             },
             finished,
         })
+    }
+
+    /// Runs between complete steps, after CPU workers return their state. The
+    /// GPU leaves only a position in the CPU cache. Neither device can reuse
+    /// the other device's attention or recurrent state at that position.
+    fn reconcile_compute(&mut self) -> Result<(), &'static str> {
+        let previous = self.inference.compute;
+        let rebuild = self.inference.compute.reconcile(
+            crate::nvgpu_llm::is_active(),
+            || {
+                // Use only an existing native engine with a free arena. Never
+                // take the display or start a driver to resume inference.
+                crate::nvgpu_exec::is_compute_ready()
+                    && !crate::iommu::is_gpu_assigned()
+                    && crate::gpu_bridge::desktop_status() == crate::gpu_status::GpuStatus::Native
+                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false)
+            },
+            || upload_model(&self.model),
+        );
+        if self.inference.compute != previous {
+            crate::net::set_active_model(Some(self));
+        }
+        cranos_runtime::boot_profile::enforce_fallback_policy(
+            self.profile,
+            self.inference.gpu_attached(),
+            self.inference.compute.cpu_reason(),
+        )?;
+        if !rebuild {
+            return Ok(());
+        }
+        self.gpu_greedy_tok = None;
+        if self.inference.gpu_attached() {
+            crate::nvgpu_llm::reset_state();
+        }
+        if self.kv_tokens.is_empty() {
+            self.state_mut().reset();
+            return Ok(());
+        }
+        let next = (self.phase == SessionPhase::Generating).then_some(self.next_token);
+        let state = self.state.as_deref_mut().expect("llm state missing");
+        kprintln!(
+            "[llm] rebuilding {} tokens on {}",
+            self.kv_tokens.len(),
+            self.inference.current().0
+        );
+        self.prompt.rebuild(state, &mut self.kv_tokens, next);
+        self.metrics.kv_pos = 0;
+        self.phase = SessionPhase::Prefilling {
+            done: 0,
+            total: self.prompt.tokens.len(),
+            kv_base: 0,
+            is_tool: self.prefill_is_tool,
+        };
+        Ok(())
     }
 
     /// Advances inference by one cooperative step (a batched prefill slice or one
@@ -1467,6 +1528,14 @@ impl LlmSession {
         if self.pending_build.is_some() {
             return StepResult::empty();
         }
+        if self.is_busy() && self.reconcile_compute().is_err() {
+            self.stop();
+            self.kv_tokens.clear();
+            return StepResult {
+                piece: Some(String::from("\n[This model requires GPU acceleration.]")),
+                finished: true,
+            };
+        }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
             SessionPhase::Prefilling {
@@ -1480,7 +1549,7 @@ impl LlmSession {
                 } else {
                     8
                 };
-                let slice_end = (self.prompt_cursor + batch_limit).min(total);
+                let slice_end = (self.prompt.cursor + batch_limit).min(total);
                 let is_final_slice = slice_end >= total;
                 let mode = if is_final_slice {
                     LogitsMode::Last
@@ -1492,7 +1561,7 @@ impl LlmSession {
                     && crate::nvgpu_qwen4::is_active()
                     && self.model.qwen4exp().is_some()
                 {
-                    let slice = &self.pending_prompt[self.prompt_cursor..slice_end];
+                    let slice = &self.prompt.tokens[self.prompt.cursor..slice_end];
                     let pos0 = self.state_pos();
                     let win_cap = crate::nvgpu_qwen4::dflash_win_cap();
                     let inject_skip = if win_cap == 0 {
@@ -1500,7 +1569,7 @@ impl LlmSession {
                     } else {
                         let inj_start = total.saturating_sub(win_cap);
                         inj_start
-                            .saturating_sub(self.prompt_cursor)
+                            .saturating_sub(self.prompt.cursor)
                             .min(slice.len())
                     };
                     let greedy_only = is_final_slice && self.use_greedy_sampling();
@@ -1547,8 +1616,8 @@ impl LlmSession {
 
                 if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
                     let mut res = Ok(());
-                    for i in self.prompt_cursor..slice_end {
-                        let tok = self.pending_prompt[i];
+                    for i in self.prompt.cursor..slice_end {
+                        let tok = self.prompt.tokens[i];
                         let need_logits = is_final_slice && i + 1 == slice_end;
                         if let Err(e) = self.forward_one_token_sync(tok, need_logits) {
                             res = Err(e);
@@ -1561,7 +1630,7 @@ impl LlmSession {
 
                 // CPU backend: prefer running the prefill slice completely off Core 0 on free
                 // dedicated APs (never stealing cores from the Linux vCPU pool).
-                let tokens = self.pending_prompt[self.prompt_cursor..slice_end].to_vec();
+                let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
                 let state = self.state.take().expect("llm state missing");
                 let model_ptr: *const Model<'static> = &*self.model;
                 match unsafe {
@@ -1591,14 +1660,14 @@ impl LlmSession {
                         // Run 1 token at a time with per-layer input/HTTP/cancel polling.
                         self.state = Some(state);
                         self.waiting_busy_cores = true;
-                        let single_end = (self.prompt_cursor + 1).min(total);
+                        let single_end = (self.prompt.cursor + 1).min(total);
                         let single_mode = if single_end >= total {
                             LogitsMode::Last
                         } else {
                             LogitsMode::None
                         };
                         let runner = BspFallbackRunner::new(self.active_api_conn);
-                        let slice = &self.pending_prompt[self.prompt_cursor..single_end];
+                        let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
                         let st = self.state.as_deref_mut().expect("llm state missing");
                         let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
                         self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
@@ -1971,17 +2040,18 @@ impl LlmSession {
         }
         if res.is_err() {
             self.waiting_busy_cores = false;
+            self.prompt.cancel(&mut self.kv_tokens);
             self.phase = SessionPhase::Idle;
             let mut r = StepResult::empty();
             r.piece = Some(String::from("\n[context limit reached]"));
             r.finished = true;
             return r;
         }
-        let slice = &self.pending_prompt[self.prompt_cursor..slice_end];
+        let slice = &self.prompt.tokens[self.prompt.cursor..slice_end];
         self.kv_tokens.extend_from_slice(slice);
         self.metrics.kv_pos = self.state_pos();
 
-        self.prompt_cursor = slice_end;
+        self.prompt.cursor = slice_end;
         if slice_end >= total {
             let now = cpu::now_nanos();
             if self.t_decode_start_ns == 0 {
@@ -1994,11 +2064,11 @@ impl LlmSession {
                     crate::nvgpu_qwen4::reset_prof();
                 }
             }
-            self.next_token = self.sample_next_token();
+            self.next_token = self.prompt.finish().unwrap_or_else(|| self.sample_next_token());
             self.phase = SessionPhase::Generating;
         } else {
             self.phase = SessionPhase::Prefilling {
-                done: self.prompt_cursor,
+                done: self.prompt.cursor,
                 total,
                 kv_base,
                 is_tool,

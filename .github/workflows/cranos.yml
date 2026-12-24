@@ -456,7 +456,7 @@ jobs:
           "$RUNNER_TEMP/gpu_status"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/wifi/rings.rs -o "$RUNNER_TEMP/wifi_rings"
           "$RUNNER_TEMP/wifi_rings"
-      - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
+      - run: cargo +nightly test --locked -p cranos-llm --test quant_simd_parity --test cancel_inference
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration

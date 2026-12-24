@@ -9,12 +9,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "guest_request.h"
 
 #ifndef CRANOS_PACKAGE_OPEN
 #define CRANOS_PACKAGE_OPEN "/usr/bin/xdg-open.package"
+#endif
+#ifndef CRANOS_IMAGE_OPEN
+#define CRANOS_IMAGE_OPEN "/usr/bin/xdg-open"
 #endif
 #define MAX_ADDRESS 2048
 
@@ -42,6 +46,14 @@ static size_t address_of(const char *text, char *out, size_t cap) {
     return n;
 }
 
+/* An image from an older builder gets this program from CranOS at another path. The script of the
+ * package still has its own name there. */
+static int is_other_program(const char *path) {
+    struct stat own, other;
+    return !stat("/proc/self/exe", &own) && !stat(path, &other)
+        && (own.st_dev != other.st_dev || own.st_ino != other.st_ino);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "--manual"))) {
         puts("xdg-open { file | URL }");
@@ -58,6 +70,7 @@ int main(int argc, char **argv) {
     const char *target = argv[1];
     if (!has_scheme(target, "http://") && !has_scheme(target, "https://") && !has_scheme(target, "mailto:")) {
         execv(CRANOS_PACKAGE_OPEN, argv);
+        if (is_other_program(CRANOS_IMAGE_OPEN)) execv(CRANOS_IMAGE_OPEN, argv);
         fprintf(stderr, "xdg-open: this container has no program for %s\n", target);
         return 3;
     }

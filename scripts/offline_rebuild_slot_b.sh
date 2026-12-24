@@ -50,6 +50,11 @@ mkdir -p "$OUT_DIR"
 if [[ -n "$FROM_ELF" ]]; then
   KERNEL_ELF="$FROM_ELF"
 else
+  # A slot without guest tools would send its programs back to the tools of their images.
+  if [[ -z "${CRANOS_GUEST_TOOLS:-}" && "$(uname -sm)" != "Linux x86_64" ]]; then
+    echo "set CRANOS_GUEST_TOOLS to the archive from CI" >&2
+    exit 1
+  fi
   CRANOS_FEATURES="$FEATURES" CARGO_NET_OFFLINE=true bash "$ROOT/scripts/build.sh"
   KERNEL_ELF="$ROOT/target/x86_64-cranos/release/cranos-kernel"
 fi

@@ -5,16 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
-cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false }
 cranos-runtime = { path = "../cranos-runtime" }
 libm = "0.2"
 
 [dev-dependencies]
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false, features = ["renderer-pixels"] }
-cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false, features = ["test-support"] }
-cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
-cranpose-render-pixels = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "ade2b7a81b29ffbcfb0e3e9b7271b89cf988d358", default-features = false }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, features = ["renderer-pixels"] }
+cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, features = ["test-support"] }
+cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false }
+cranpose-render-pixels = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false }
 
 [lints]
 workspace = true

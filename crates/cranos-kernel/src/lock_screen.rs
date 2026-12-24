@@ -17,7 +17,7 @@ use cranos_runtime::session_end::{Goal, Origin};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
 use cranos_shell::icons::{Symbol, SymbolView};
-use cranos_shell::theme::{FollowLook, size, space, strong, text};
+use cranos_shell::theme::{OtherInterface, size, space, strong, text};
 use cranpose::prelude::*;
 
 pub use cranos_runtime::lock::Task;
@@ -202,6 +202,7 @@ pub struct Cover {
     state: Rc<State>,
     /// The next look at the hardware clock.
     clock_ns: u64,
+    _look: OtherInterface,
 }
 
 impl Cover {
@@ -212,11 +213,12 @@ impl Cover {
             changes: RefCell::default(),
         });
         let shown = Rc::clone(&state);
+        let look = OtherInterface::begin();
         let area = (width as f32 / scale, height as f32 / scale);
         let host = CranposeHost::new(width, height, scale, SystemTheme::Dark, fonts, move || {
             LockApp(&shown, area);
         });
-        Self { host, state, clock_ns: 0 }
+        Self { host, state, clock_ns: 0, _look: look }
     }
 
     pub fn host(&mut self) -> &mut CranposeHost {
@@ -294,7 +296,6 @@ const FIELD_W: f32 = 240.0;
 
 #[composable(no_skip)]
 fn LockApp(state: &Rc<State>, (width, height): (f32, f32)) {
-    FollowLook();
     let changes = rememberMutableStateOf(|| 0u64);
     state.changes.borrow_mut().get_or_insert(changes);
     let _ = changes.get();

@@ -31,7 +31,7 @@ def exercise(client, log_path, capture):
     def key(code):
         d.post("/input", dict(type="key", code=code))
 
-    session = start_entry(d, 0, saved=True)
+    session = start_entry(d, 0)
     wait_windows(d, "three windows", lambda ws: len(ws) == 3)
     before = titles()
     wait("the dark display", is_dark, timeout=240)
@@ -49,7 +49,7 @@ def exercise(client, log_path, capture):
     wait("the saved memory", lambda: d.get("/vm/snapshots")["snapshots"])
     wait_windows(d, "the end", lambda ws: not ws)
     assert is_dark(), "a close turns the display on"
-    start_entry(d, 0, saved=True)
+    start_entry(d, 0)
     wait_windows(d, "the windows again", lambda ws: len(ws) == 3)
     assert titles() == before and is_dark(), (before, titles())
     print("PASS a memory copy and a start work while the display is off", flush=True)

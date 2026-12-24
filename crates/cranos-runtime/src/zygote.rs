@@ -453,8 +453,12 @@ impl ZygoteGroupTable {
         self.apps.iter().any(|a| a.program == program && a.is_active())
     }
 
+    pub fn active_apps(&self) -> impl Iterator<Item = &ZygoteAppRecord> {
+        self.apps.iter().filter(|a| a.is_active())
+    }
+
     pub fn active_app_count(&self) -> usize {
-        self.apps.iter().filter(|a| a.is_active()).count()
+        self.active_apps().count()
     }
 
     pub fn apps(&self) -> &[ZygoteAppRecord] {

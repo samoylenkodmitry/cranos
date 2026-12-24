@@ -8,6 +8,7 @@ use crate::app_model::{
 };
 use crate::audio::{AudioConfig, MicSource, OutputSink};
 use crate::desktop_look::{Accent, Appearance, DesktopLook};
+use crate::dock::DockItems;
 use crate::block_volume::crc32_ieee;
 use crate::hotkeys::{
     HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
@@ -323,6 +324,7 @@ pub struct SystemConfig {
     pub vr: VrConfig,
     pub audio: AudioConfig,
     pub look: DesktopLook,
+    pub dock: DockItems,
     pub time: TimeConfig,
     /// Keyboard layouts that the person chose. An empty list follows the Linux system on the disk.
     pub keyboard_layouts: Vec<Layout>,
@@ -646,6 +648,31 @@ impl SystemConfig {
         }
     }
 
+    /// Follows a catalog entry whose key changed. The choices for the old key go to the new one.
+    pub fn rename_container(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+        if !valid_container_key(new) {
+            return Err("invalid container config key");
+        }
+        let (from, to) = (BootApp::Container(String::from(old)), BootApp::Container(String::from(new)));
+        self.dock.rename(&from, &to)?;
+        if self.boot_on_start(&from) {
+            self.set_boot_on_start(from, false)?;
+            self.set_boot_on_start(to, true)?;
+        }
+        if let Some(persistence) = self.container_persistence(old) {
+            self.clear_container_persistence(old)?;
+            self.set_container_persistence(new, persistence)?;
+        }
+        for binding in &mut self.intents {
+            if let IntentTarget::Container { key } = &mut binding.target
+                && key == old
+            {
+                *key = String::from(new);
+            }
+        }
+        Ok(())
+    }
+
     /// Selects the catalog index matching the user's preferred VR runtime among VR-bus entries.
     pub fn preferred_vr_entry(&self, catalog: &[Entry]) -> Option<usize> {
         let want = match self.vr.runtime {
@@ -719,6 +746,9 @@ impl SystemConfig {
         }
         if self.look.accent != usual.accent {
             body.push_str(&format!("desktop.accent={}\n", self.look.accent.as_str()));
+        }
+        if let Some(items) = self.dock.encode() {
+            body.push_str(&format!("dock.items={items}\n"));
         }
         if let Some(zone) = self.time.zone {
             body.push_str(&format!("time.zone={}\n", zone.name()));
@@ -895,6 +925,7 @@ impl SystemConfig {
                 "desktop.accent" => {
                     cfg.look.accent = Accent::parse(value).ok_or("invalid desktop.accent")?;
                 }
+                "dock.items" => cfg.dock = DockItems::parse(value),
                 // The list of zones changes with each release. A zone from another release must not
                 // cost the other settings.
                 "time.zone" => match Zone::find(value) {

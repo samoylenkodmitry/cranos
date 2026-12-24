@@ -439,7 +439,8 @@ fn Desktop() {
         });
     });
     let item = |name: &str, icon: AppIcon, running: bool| DockItem {
-        tag: name.into(), name: name.into(), icon, badge: String::new(), running, open: false, on_click: Action::new(none),
+        tag: name.into(), name: name.into(), icon, badge: String::new(), running, open: false, movable: true,
+        on_click: Action::new(none),
     };
     let mut two = item("Example 2", AppIcon::Program, true);
     two.badge = "2".into();
@@ -449,7 +450,70 @@ fn Desktop() {
         vec![item("Terminal", AppIcon::Terminal, true), two, item("Chrome", AppIcon::Letter("Google Chrome".into()), true)],
     ];
     let width = dock_width(8, 1);
-    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
+    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), DockSink::new(|_, _| {})));
+}
+
+const DOCK_TOP: f32 = H as f32 - DOCK_H - 6.0;
+
+/// Dock with programs that run and programs that do not run. The pointer can pull them.
+#[composable]
+fn DockScene(menu: bool) {
+    let order = rememberMutableStateOf(|| vec![0usize, 1, 2, 3, 4]);
+    let moved = rememberMutableStateOf(|| None::<Vec<usize>>);
+    let icon = |at: usize| {
+        let (name, icon, running) = [
+            ("Files", AppIcon::Files, true),
+            ("Chat", AppIcon::Chat, false),
+            ("Browser", AppIcon::Letter("Browser".into()), true),
+            ("Editor", AppIcon::Letter("Editor".into()), false),
+            ("Models", AppIcon::Models, false),
+        ][at].clone();
+        DockItem {
+            tag: name.into(), name: name.into(), icon, badge: String::new(), running,
+            open: menu && at == 2, movable: true, on_click: Action::new(none),
+        }
+    };
+    let launcher = DockItem { tag: "Launcher".into(), icon: AppIcon::Launcher, running: false, movable: false, ..icon(1) };
+    let shown = moved.get().unwrap_or_else(|| order.get());
+    let mut kept = vec![launcher];
+    kept.extend(shown.into_iter().map(icon));
+    let terminal = DockItem { tag: "Terminal".into(), icon: AppIcon::Terminal, running: true, movable: false, ..icon(1) };
+    let groups = vec![kept, vec![terminal]];
+    let left = (W as f32 - dock_width(7, 1)) * 0.5;
+    Backdrop();
+    if menu {
+        let items = || vec![
+            Command::new("Start page", none).checked(true).into(),
+            Command::new("Downloads", none).hint("Minimized").into(),
+            MenuItem::Separator,
+            Command::new("Remove from Dock", none).into(),
+            Command::new("Open at Startup", none).into(),
+            MenuItem::Separator,
+            Command::new("Quit", none).into(),
+        ];
+        let (w, h) = (menu_width(&items()), menu_height(&items()));
+        let center = left + dock_label(&groups, "Browser").expect("icon").1;
+        place(center - w * 0.5, DOCK_TOP - h - 6.0, move || {
+            Column(panel(Modifier::empty().size_points(w, h), radius::PANEL).rounded_corners(radius::PANEL), ColumnSpec::default(), move || Menu(items()));
+        });
+    }
+    let sink = DockSink::new(move |tag, event| match event {
+        DockEvent::Pull(places) => {
+            let mut next = order.get_non_reactive();
+            let from = ["Files", "Chat", "Browser", "Editor", "Models"].iter().position(|name| *name == tag).expect("tag");
+            let program = next.remove(from);
+            next.insert((from as i32 + places).clamp(0, 4) as usize, program);
+            moved.set(Some(next));
+        }
+        DockEvent::Drop { done } => {
+            if let Some(next) = moved.get_non_reactive().filter(|_| done) {
+                order.set(next);
+            }
+            moved.set(None);
+        }
+        _ => {}
+    });
+    place(left, DOCK_TOP, move || Dock(groups.clone(), sink.clone()));
 }
 
 #[composable]
@@ -554,6 +618,11 @@ fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 fn save(path: std::path::PathBuf, content: fn()) {
+    save_after(path, content, |_| {});
+}
+
+/// Saves the picture after `act`, which can use the pointer.
+fn save_after(path: std::path::PathBuf, content: fn(), act: impl FnOnce(&mut AppShell<PixelsRenderer>)) {
     let fonts = TextFonts::from_fonts_or_default(&FONTS);
     let size = (W as f32, H as f32);
     let started = std::time::Instant::now();
@@ -561,6 +630,7 @@ fn save(path: std::path::PathBuf, content: fn()) {
         PixelsRenderer::with_text_fonts(fonts), default_root_key(), content, (W, H), size, 1.0);
     let mut frame = vec![0u8; (W * H * 4) as usize];
     let composed = started.elapsed();
+    act(&mut shell);
     let mut times: Vec<_> = (0..40)
         .map(|_| {
             let started = std::time::Instant::now();
@@ -615,6 +685,21 @@ fn main() {
         });
         save(folder.join(format!("desktop-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());
+        });
+        save(folder.join(format!("dock-menu-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || DockScene(true));
+        });
+        save_after(folder.join(format!("dock-pull-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || DockScene(false));
+        }, |shell| {
+            // Pulls the second program to the right by about two places.
+            let (x, y) = ((W as f32 - dock_width(7, 1)) * 0.5 + 135.0, DOCK_TOP + 25.0);
+            shell.primary().set_cursor(x, y);
+            shell.primary().pointer_pressed();
+            for way in [4.0, 20.0, 60.0, 84.0, 128.0] {
+                shell.primary().set_cursor(x + way, y);
+                shell.update();
+            }
         });
     }
 }

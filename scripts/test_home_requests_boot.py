@@ -47,7 +47,7 @@ def build_guest(out):
             image.binary(temp / name, name)
         for marker in ("cran-vfs-ro-v1", "cran-vfs-daemon-v1"):
             image.write(f"etc/{marker}", "1\n")
-        for name, folder in (("keeps", '"$HOME"'), ("plain", "/mounts/work")):
+        for name, folder in (("keeps", '"$HOME"'), ("plain", "/host/work")):
             image.write(f"apps/{name}.sh", PROGRAM % folder)
             (tree / f"apps/{name}.sh").chmod(0o755)
             shutil.copyfile(tree / "apps/calc.x11", tree / f"apps/{name}.x11")
@@ -58,7 +58,9 @@ def build_guest(out):
 
 
 def counts(d):
-    return d.get("/storage/service")["requests"]
+    found = d.get("/storage/service").get("requests")
+    assert found, "the desktop core does all requests"
+    return found
 
 
 def rounds(d, folder):
@@ -98,8 +100,9 @@ def close(d, surface, idle):
     wait_app_released(d, idle)
 
 
-def answers(d):
-    """Most answers come without the desktop core."""
+def answers(d, few_cores):
+    """Most answers come without the desktop core. With few cores the storage service needs the core of
+    the program, so the desktop core gets more requests."""
     before, began = counts(d), time.monotonic()
     first = rounds(d, KEPT)
     time.sleep(10)
@@ -108,7 +111,10 @@ def answers(d):
     made = sum(rounds(d, KEPT)) - sum(first)
     print(f"  {made / seconds:.1f} rounds each second, ends of the requests: {ends}", flush=True)
     whole = sum(count for name, count in ends.items() if name != "late_for_disk")
-    assert ends["answered"] * 2 > whole, "the desktop core does most requests"
+    if few_cores:
+        assert ends["core_needed"], "the storage service never waited for the core of the program"
+    else:
+        assert ends["answered"] * 2 > whole, "the desktop core does most requests"
     assert whole > ends["answered"], "no request went to the desktop core, so the test does not cover this way"
 
 
@@ -120,13 +126,13 @@ def restart_service(d, stay):
     wait_storage_ready(d)
 
 
-def exercise(d, cycles):
+def exercise(d, cycles, few_cores):
     must(vfs(d, "mkdir", "/vol0/homes"))
     must(vfs(d, "mkdir", KEPT))
     must(vfs(d, "mkdir", PLAIN))
     idle = live_bytes(d)
     surface = open_program(d, 0, True, KEPT)
-    answers(d)
+    answers(d, few_cores)
     for cycle in range(cycles):
         close(d, surface, idle)
         rounds(d, KEPT)
@@ -153,7 +159,7 @@ def main():
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--cycles", type=int, default=5)
-    parser.add_argument("--cpus", type=int, default=6)
+    parser.add_argument("--cpus", type=int, default=6, help="with 2 the programs share one core")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-requests-boot-") as directory:
@@ -169,7 +175,7 @@ def main():
         try:
             desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
             wait_storage_ready(desktop)
-            exercise(desktop, args.cycles)
+            exercise(desktop, args.cycles, args.cpus < 4)
         finally:
             shutil.copyfile(log, args.capture / "serial.log")
             process.terminate()

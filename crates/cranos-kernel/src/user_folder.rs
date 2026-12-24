@@ -100,7 +100,7 @@ pub async fn look() -> Option<Place> {
 /// The identity of a volume in the computer.
 fn identity(vol: &str) -> Option<String> {
     let (part, _) = bridge::vol_file_map(vol)?;
-    user::identity(part.fs_kind, |at, bytes| crate::block::read_bytes(part.disk_idx, part.byte_start + at, bytes).is_ok())
+    user::identity(part.fs_kind, &part.volume_id)
 }
 
 /// Chooses the volume with the help of the file service. It keeps the choice for the next time.
@@ -164,10 +164,9 @@ async fn candidates() -> Vec<Candidate> {
     let mut found = Vec::new();
     for volume in file_ops::volumes(false).into_iter().filter(|volume| volume.mounted && inside.contains(&volume.name)) {
         let Ok(has_folder) = user::exists(&live, &volume.name).await else { continue };
-        let id = read_later(|| identity(&volume.name)).await;
         // A Windows disk belongs to Windows, so CranOS makes no folder there by itself.
         let writable = volume.access == Access::Write && volume.fs != FsKind::Ntfs;
-        found.push(Candidate { vol: volume.name, id, has_folder, writable });
+        found.push(Candidate { id: identity(&volume.name), vol: volume.name, has_folder, writable });
     }
     found
 }

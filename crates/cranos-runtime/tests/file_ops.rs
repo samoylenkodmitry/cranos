@@ -1607,23 +1607,8 @@ fn the_person_keeps_the_home_folder_from_the_last_time() {
 
 #[test]
 fn a_file_system_has_an_identity() {
-    for (fs, at, text) in [
-        (FsKind::Ext4, 1024 + 104, "ext4-000102030405060708090a0b0c0d0e0f"),
-        (FsKind::Btrfs, 65536 + 32, "btrfs-000102030405060708090a0b0c0d0e0f"),
-        (FsKind::Exfat, 100, "exfat-00010203"),
-    ] {
-        let mut disk = vec![0; 70_000];
-        let read = |disk: &[u8]| {
-            let disk = disk.to_vec();
-            move |from: u64, bytes: &mut [u8]| {
-                assert_eq!((from % 512, bytes.len()), (0, 512));
-                bytes.copy_from_slice(&disk[from as usize..from as usize + 512]);
-                true
-            }
-        };
-        assert_eq!(identity(fs, read(&disk)), None, "a disk without an identity");
-        disk[at..at + 16].copy_from_slice(&core::array::from_fn::<u8, 16, _>(|index| index as u8));
-        assert_eq!(identity(fs, read(&disk)).as_deref(), Some(text));
-        assert_eq!(identity(fs, |_, _: &mut [u8]| false), None);
-    }
+    assert_eq!(identity(FsKind::Ext4, &[0, 1, 0xfe]).as_deref(), Some("ext4-0001fe"));
+    assert_eq!(identity(FsKind::Exfat, &[0, 1, 0xfe]).as_deref(), Some("exfat-0001fe"));
+    assert_eq!(identity(FsKind::Ext4, &[0; 16]), None, "a disk without an identity");
+    assert_eq!(identity(FsKind::Iso9660, &[]), None);
 }

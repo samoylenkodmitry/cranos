@@ -97,25 +97,8 @@ pub fn make_on<'a>(volumes: &'a [Candidate], programs: &str) -> Option<&'a Candi
     writable.clone().find(|volume| volume.vol == programs).or_else(|| writable.next())
 }
 
-/// Finds the identity of a file system. `read` fills the bytes from an offset in the volume.
-pub fn identity(fs: FsKind, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Option<String> {
-    let (at, len) = match fs {
-        FsKind::Ext4 => (1024 + 104, 16),
-        FsKind::Xfs => (32, 16),
-        FsKind::Btrfs => (65536 + 32, 16),
-        FsKind::F2fs => (1024 + 108, 16),
-        FsKind::Exfat => (100, 4),
-        FsKind::Vfat => (67, 4),
-        FsKind::Ntfs => (72, 8),
-        FsKind::Iso9660 | FsKind::Unknown => return None,
-    };
-    // Some drivers read whole sectors only.
-    let mut sector = [0; 512];
-    let start = at / 512 * 512;
-    if !read(start, &mut sector) {
-        return None;
-    }
-    let id = &sector[(at - start) as usize..][..len];
+/// The identity of a file system as text. `id` is the number that the format gave to it.
+pub fn identity(fs: FsKind, id: &[u8]) -> Option<String> {
     if id.iter().all(|byte| *byte == 0) {
         return None;
     }

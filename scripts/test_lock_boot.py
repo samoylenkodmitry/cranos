@@ -54,15 +54,15 @@ class Person(Desktop):
             self.chord(*(["shift", name] if letter.isupper() else [name]))
 
     def point(self, **want):
+        """Click with the USB mouse. It starts at the top left corner, because it knows only steps."""
         x, y = self.center(self.control(clickable=True, **want))
-        width, height = struct.unpack_from("<ii", self.client.get("/screen.bmp?scale=1", timeout=45)[0], 18)
-        axes = (("x", x, width), ("y", y, abs(height)))
-        qmp_send_events(self.qmp, [{"type": "abs", "data": {"axis": axis, "value": value * 0x7fff // (size - 1)}}
-                                   for axis, value, size in axes])
-        time.sleep(0.2)
+        for dx, dy in (-5000, -5000), (int(x), int(y)):
+            qmp_send_events(self.qmp, [{"type": "rel", "data": {"axis": axis, "value": value}}
+                                       for axis, value in (("x", dx), ("y", dy))])
+            time.sleep(2)
         for down in True, False:
             qmp_send_events(self.qmp, [{"type": "btn", "data": {"button": "left", "down": down}}])
-            time.sleep(0.05)
+            time.sleep(0.1)
 
     def says(self, tag, text):
         end = time.monotonic() + 15
@@ -229,7 +229,7 @@ def main():
         # The socket of the last run is in the way.
         qmp = tmp / f"lock-{secrets.token_hex(4)}.qmp"
         probe(tmp, image, virtual_clock=True, fast_forward_idle=False, no_vnc=True,
-              extra_devices=("-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0",
+              extra_devices=("-device", "qemu-xhci,id=xhci", "-device", "usb-mouse,bus=xhci.0",
                              "-qmp", f"unix:{qmp},server=on,wait=off"),
               exercise=lambda port: exercise(Person(CranosClient("127.0.0.1", port, token=token), args.capture, qmp)))
 

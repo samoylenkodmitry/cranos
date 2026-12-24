@@ -240,7 +240,7 @@ fn windows_of_two_programs_present_crop_and_reject_stale_tokens() {
         }
     );
     let snap1 = table.latch_front(h_chrome).expect("front frame");
-    let crop1 = snap1.crop_visible_geometry().expect("shadow-safe crop");
+    let crop1 = snap1.crop_visible_geometry().expect("shadow-safe crop").pixels;
     assert_eq!(crop1.len(), 4 * 2 * 4);
     assert!(crop1.chunks_exact(4).all(|c| c == 0xFF11_2233u32.to_le_bytes()));
 
@@ -264,7 +264,7 @@ fn windows_of_two_programs_present_crop_and_reject_stale_tokens() {
     // Captured snap1 stayed completely immutable!
     assert_eq!(snap1.commit_seq, 1);
     assert_eq!(
-        snap1.crop_visible_geometry().unwrap()[0..4],
+        snap1.crop_visible_geometry().unwrap().pixels[0..4],
         0xFF11_2233u32.to_le_bytes()
     );
 

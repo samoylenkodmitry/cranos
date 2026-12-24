@@ -2518,6 +2518,7 @@ fn kernel_main(
     } else {
         1.0
     };
+    fb::set_scale(ui_scale);
     let logical_w = (boot_info.fb.width as f32) / ui_scale;
     let logical_h = (boot_info.fb.height as f32) / ui_scale;
     let shared = UiShared::new(

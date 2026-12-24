@@ -2561,15 +2561,15 @@ fn sync_v2_windows(
         changed = true;
     }
 
-    for (hid, seq, gw, gh, pixels, bar, can_fb, chosen) in frames_to_build {
+    for (hid, seq, gw, gh, picture, bar, can_fb, chosen) in frames_to_build {
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
                 ws,
                 bar,
-                gw,
-                gh,
-                &pixels,
+                picture.width,
+                picture.height,
+                &picture.pixels,
                 hw_fb,
                 show_cursor,
             )
@@ -2580,7 +2580,7 @@ fn sync_v2_windows(
             }
             continue;
         }
-        if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
+        if let Ok(img) = ImageBitmap::from_rgba8(picture.width, picture.height, picture.pixels) {
             let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
             let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };

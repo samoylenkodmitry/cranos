@@ -787,7 +787,7 @@ def old_programs(p):
         p.start(entry)
         state = d.get("/vm/window")
         # A program in the common window has no windows of its own in the list.
-        sizes = [(w["w"], w["h"]) for w in state["v2_windows"]] or [(state["width"], state["height"])]
+        sizes = [(w["w"], w["h"]) for w in state.get("v2_windows", [])] or [(state["width"], state["height"])]
         steps.note(f"windows: {sizes}")
         assert max(h for _, h in sizes) >= height, "a person cannot use a window of this size"
 
@@ -915,7 +915,7 @@ def many_programs(p):
 
 def save_size(p, home, width, height):
     """Change the size of the main window in the profile of Firefox. Firefox opens with it."""
-    bases = [home + base for base in ("/.mozilla/firefox", "/.config/mozilla/firefox")]
+    bases = [home + base for base in ("/.mozilla/firefox", "/config/mozilla/firefox")]
     found = [f"{base}/{name}" for base in bases for name in p.folder(base) if name.endswith(".default-release")]
     assert len(found) == 1, (found, [sorted(p.folder(base)) for base in (home, *bases)])
     path = found[0] + "/xulstore.json"

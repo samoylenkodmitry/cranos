@@ -32,7 +32,7 @@ class Desk(Person):
 
     def settings_in_front(self, **place):
         self.post("/desktop", dict(action="open", app="system", **place))
-        self.control(tag="window:close", owner="desktop:triage", reachable=True)
+        self.control(tag="window:close", owner="desktop:system", reachable=True)
 
     def line(self, text, timeout=30):
         """Wait for a text on the panel."""

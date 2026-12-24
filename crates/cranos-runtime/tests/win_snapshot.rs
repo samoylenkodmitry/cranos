@@ -687,7 +687,8 @@ fn incompatible_source_corrupted_chunks_and_io_failures_fail_closed() {
 
 #[test]
 fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_tables_fail_closed() {
-    // Distinct session seeds MUST produce distinct guest MACs even on each allocator's first clone.
+    // Distinct session seeds within a 2^32 window produce distinct guest MACs, live-MAC avoidance
+    // skips collisions across 2^32 wrap, and saturating at u64::MAX returns None instead of reuse.
     let mut alloc_a = WinCloneAllocator::new(100, 500);
     let mut alloc_b = WinCloneAllocator::new(200, 600);
     let first_a = alloc_a.allocate();
@@ -696,6 +697,14 @@ fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_ta
     assert_ne!(first_a.session_id, first_b.session_id);
     let second_a = alloc_a.allocate();
     assert_ne!(first_a.guest_mac, second_a.guest_mac);
+
+    let mut wrapped = WinCloneAllocator::new((1u64 << 32) + 100, 1);
+    let avoided = wrapped.try_allocate_avoiding(|mac| mac == first_a.guest_mac).unwrap();
+    assert_ne!(avoided.guest_mac, first_a.guest_mac);
+
+    let mut maxed = WinCloneAllocator::new(u64::MAX, 1);
+    assert_eq!(maxed.try_allocate().unwrap().session_id, u64::MAX);
+    assert_eq!(maxed.try_allocate(), None);
 
     let src = clean_source();
 

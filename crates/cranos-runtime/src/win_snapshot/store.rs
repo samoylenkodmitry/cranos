@@ -854,12 +854,15 @@ impl WinSnapshotStore {
             base_cow_layers.insert(nsid, Arc::new(overlay.into_frozen()));
         }
 
+        let Some(identity) = clone_alloc.try_allocate() else {
+            return Err(WinSnapshotError::Codec("Windows clone identity allocator exhausted"));
+        };
         Ok(RestoredWinBase {
             manifest,
             ram_chunks,
             fb_chunks,
             base_cow_layers,
-            identity: clone_alloc.allocate(),
+            identity,
             key_header: slot.key_header,
         })
     }

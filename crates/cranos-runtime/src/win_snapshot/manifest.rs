@@ -186,12 +186,17 @@ pub struct WinCloneIdentity {
     pub guest_mac: [u8; 6],
 }
 
-/// Allocates strictly monotonic, non-overlapping [`WinCloneIdentity`] values for clones.
+/// Allocates strictly monotonic, non-repeating [`WinCloneIdentity`] values for live clones.
+///
+/// One host-wide allocator guarantees distinct locally-administered guest MACs (`52:54:XX:XX:XX:XX`)
+/// across any `2^32` contiguous sessions; callers managing long-lived concurrent guests can pass
+/// an active-MAC check to [`Self::try_allocate_avoiding`]. Once any counter reaches `u64::MAX`,
+/// further allocations return `None` instead of saturating and reusing `u64::MAX`.
 #[derive(Clone, Debug)]
 pub struct WinCloneAllocator {
-    next_session_id: u64,
-    next_clone_seq: u64,
-    next_overlay_id: u64,
+    next_session_id: Option<u64>,
+    next_clone_seq: Option<u64>,
+    next_overlay_id: Option<u64>,
 }
 
 impl Default for WinCloneAllocator {
@@ -203,26 +208,45 @@ impl Default for WinCloneAllocator {
 impl WinCloneAllocator {
     pub const fn new(first_session_id: u64, first_overlay_id: u64) -> Self {
         Self {
-            next_session_id: if first_session_id == 0 { 1 } else { first_session_id },
-            next_clone_seq: 1,
-            next_overlay_id: if first_overlay_id == 0 { 1 } else { first_overlay_id },
+            next_session_id: Some(if first_session_id == 0 { 1 } else { first_session_id }),
+            next_clone_seq: Some(1),
+            next_overlay_id: Some(if first_overlay_id == 0 { 1 } else { first_overlay_id }),
         }
     }
 
-    /// Allocates a fresh unique identity (including a unique locally-administered guest MAC
-    /// derived from `session_id` so distinct allocator seeds never collide on the first clone).
-    pub fn allocate(&mut self) -> WinCloneIdentity {
-        let session_id = self.next_session_id;
-        let clone_seq = self.next_clone_seq;
-        let overlay_id = self.next_overlay_id;
-        self.next_session_id = self.next_session_id.saturating_add(1).max(1);
-        self.next_clone_seq = self.next_clone_seq.saturating_add(1).max(1);
-        self.next_overlay_id = self.next_overlay_id.saturating_add(1).max(1);
-        let mac_seed = (session_id as u32) ^ ((session_id >> 32) as u32);
-        let mac_tail = mac_seed.to_be_bytes();
-        // Locally administered unicast MAC (`52:54:...`) unique per session seed and clone.
+    /// Allocates the next unique identity, returning `None` if any monotonic counter has exhausted
+    /// `u64::MAX` (never reuses a saturated ID).
+    pub fn try_allocate(&mut self) -> Option<WinCloneIdentity> {
+        let session_id = self.next_session_id?;
+        let clone_seq = self.next_clone_seq?;
+        let overlay_id = self.next_overlay_id?;
+        self.next_session_id = session_id.checked_add(1);
+        self.next_clone_seq = clone_seq.checked_add(1);
+        self.next_overlay_id = overlay_id.checked_add(1);
+        let mac_tail = (session_id as u32).to_be_bytes();
+        // Locally administered unicast MAC (`52:54:...`), distinct over any 2^32 sequential IDs.
         let guest_mac = [0x52, 0x54, mac_tail[0], mac_tail[1], mac_tail[2], mac_tail[3]];
-        WinCloneIdentity { session_id, clone_seq, overlay_id, guest_mac }
+        Some(WinCloneIdentity { session_id, clone_seq, overlay_id, guest_mac })
+    }
+
+    /// Allocates the next unique identity whose `guest_mac` is not currently held by any live
+    /// concurrent guest (`mac_in_use(mac) == false`), bounded to at most 1024 skip attempts.
+    pub fn try_allocate_avoiding<F>(&mut self, mut mac_in_use: F) -> Option<WinCloneIdentity>
+    where
+        F: FnMut([u8; 6]) -> bool,
+    {
+        for _ in 0..1024 {
+            let id = self.try_allocate()?;
+            if !mac_in_use(id.guest_mac) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Convenience wrapper over [`Self::try_allocate`] for non-saturated allocators.
+    pub fn allocate(&mut self) -> WinCloneIdentity {
+        self.try_allocate().expect("WinCloneAllocator counter exhausted")
     }
 }
 

@@ -288,7 +288,7 @@ fn the_name_of_a_file_takes_the_mouse_and_not_its_row() {
                     stop_search: nothing(),
                     path: Vec::new(),
                     status: String::new(),
-                });
+                }, 600.0, rememberLazyListState(), remember(|| ScrollState::new(0.0)).with(|scroll| *scroll));
             });
         });
     });
@@ -398,4 +398,11 @@ fn an_editor_shows_its_cursor() {
     assert_eq!((scrolled(), selected()), (5.0, "line".into()));
     screen.press(EditKey::End);
     assert!(scrolled() > 5.0);
+    // A drag to a place below the page moves the page with each move.
+    model(|m| m.scroll).expect("a page").scroll_to(0.0);
+    screen.frames();
+    screen.pause();
+    screen.drag(&[(first.x + 60.0, first.y + 8.0), (first.x + 60.0, 230.0), (first.x + 61.0, 230.0), (first.x + 60.0, 230.0)]);
+    let lines = selected().lines().count();
+    assert!(lines > 10 && scrolled() > 24.0, "{lines} {}", scrolled());
 }

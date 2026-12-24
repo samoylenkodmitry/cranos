@@ -1,9 +1,10 @@
 //! Local time: time zones with their summer time, dates, and the text of the clock.
 //!
-//! The table `time_zones.txt` has the present rule of each zone. A date before a country changed
-//! its law can therefore be an hour off. The hardware clock and all stored times stay in UTC.
+//! The table `time_zones.txt` has the present rule of each zone, and the rule before it when a
+//! country changed its law in 2026. A date before an older law can therefore be an hour off. The
+//! hardware clock and all stored times stay in UTC.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 const TABLE: &str = include_str!("time_zones.txt");
 /// First bytes of the zone in the memory page of a guest.
@@ -15,7 +16,7 @@ fn table() -> impl Iterator<Item = (&'static str, &'static str)> {
     TABLE.lines().filter(other).filter_map(|line| line.split_once(' '))
 }
 
-/// Last moment and time of a zone whose rule starts later.
+/// End and text of the rule that a zone had before its present rule.
 fn until(name: &str) -> Option<(i64, &'static str)> {
     TABLE.lines().skip(1).map_while(|line| line.strip_prefix("until ")).find_map(|line| {
         let mut words = line.split(' ');
@@ -81,29 +82,44 @@ impl Zone {
 
     /// Zone file for the C library and for programs that read `/etc/localtime`.
     ///
-    /// The file has one change of the clock in the past. The C library uses the rule at the end
-    /// of the file only after the last change. Version 3 of the format allows a rule with a
-    /// negative hour, as in Greenland.
+    /// The file has a change of the clock in the past. The C library uses the rule at the end of
+    /// the file only after the last change. An earlier rule has its changes of ten years before
+    /// it. Version 3 of the format allows a rule with a negative hour, as in Greenland.
     pub fn file(self) -> Vec<u8> {
-        let (change, rule) = self.until.unwrap_or((0, self.rule));
-        let standard = Rule::parse(rule).map_or(0, |rule| rule.standard);
-        let short = rule.trim_start_matches('<');
-        let short = &short[..short.find(|c: char| if rule.starts_with('<') { c == '>' } else { !c.is_ascii_alphabetic() }).unwrap_or(short.len())];
+        let (end, old) = self.until.unwrap_or((0, self.rule));
+        // The first kind of time holds before the first change.
+        let mut kinds = time_kinds(old);
+        let mut changes: Vec<(i64, u8)> = Vec::new();
+        if let Some(rule) = self.until.and_then(|(_, rule)| Rule::parse(rule)) {
+            let last = DateTime::from_unix(end).year;
+            changes = (last - 9..=last).filter_map(|year| rule.changes(year)).flat_map(|(on, off)| [(on, 1), (off, 0)]).collect();
+            changes.sort_unstable();
+            changes.retain(|(at, _)| *at < end);
+        }
+        let now = time_kinds(self.rule);
+        let now = now[usize::from(self.offset(end) != now[0].0)];
+        let place = kinds.iter().position(|kind| *kind == now).unwrap_or(kinds.len());
+        if place == kinds.len() {
+            kinds.push(now);
+        }
+        changes.push((end, place as u8));
+        let names: String = kinds.iter().flat_map(|kind| [kind.1, "\0"]).collect();
         let mut file = Vec::new();
-        for changes in [0u32, 1] {
+        for changes in [&[][..], &changes] {
             file.extend_from_slice(b"TZif3");
             file.extend_from_slice(&[0; 15]);
-            for count in [0, 0, 0, changes, 1, short.len() as u32 + 1] {
-                file.extend_from_slice(&count.to_be_bytes());
+            for count in [0, 0, 0, changes.len(), kinds.len(), names.len()] {
+                file.extend_from_slice(&(count as u32).to_be_bytes());
             }
-            if changes == 1 {
-                file.extend_from_slice(&change.to_be_bytes());
-                file.push(0);
+            changes.iter().for_each(|(at, _)| file.extend_from_slice(&at.to_be_bytes()));
+            file.extend(changes.iter().map(|(_, kind)| kind));
+            let mut name_at = 0;
+            for (offset, name, summer) in &kinds {
+                file.extend_from_slice(&offset.to_be_bytes());
+                file.extend_from_slice(&[u8::from(*summer), name_at]);
+                name_at += name.len() as u8 + 1;
             }
-            file.extend_from_slice(&standard.to_be_bytes());
-            file.extend_from_slice(&[0, 0]);
-            file.extend_from_slice(short.as_bytes());
-            file.push(0);
+            file.extend_from_slice(names.as_bytes());
         }
         file.push(b'\n');
         file.extend_from_slice(self.rule.as_bytes());
@@ -195,12 +211,10 @@ impl Rule {
 
     /// Seconds east of UTC at a Unix time.
     pub fn offset(&self, unix: i64) -> i32 {
-        let Some((summer, start, end)) = self.summer else {
+        let year = DateTime::from_unix(unix + i64::from(self.standard)).year;
+        let (Some((summer, ..)), Some((start, end))) = (self.summer, self.changes(year)) else {
             return self.standard;
         };
-        let year = DateTime::from_unix(unix + i64::from(self.standard)).year;
-        let start = start.local(year) - i64::from(self.standard);
-        let end = end.local(year) - i64::from(summer);
         let in_summer = if start < end {
             (start..end).contains(&unix)
         } else {
@@ -208,6 +222,28 @@ impl Rule {
         };
         if in_summer { summer } else { self.standard }
     }
+
+    /// Start and end of the summer time in a year, as Unix times.
+    fn changes(&self, year: i32) -> Option<(i64, i64)> {
+        let (summer, start, end) = self.summer?;
+        Some((start.local(year) - i64::from(self.standard), end.local(year) - i64::from(summer)))
+    }
+}
+
+/// Offset, short name and summer mark of the standard time of a rule, and of its summer time.
+fn time_kinds(rule: &'static str) -> Vec<(i32, &'static str, bool)> {
+    let name = |text: &'static str| {
+        let rest = after_name(text)?;
+        Some((text[..text.len() - rest.len()].trim_matches(['<', '>']), rest))
+    };
+    let parsed = Rule::parse(rule);
+    let (first, rest) = name(rule).unwrap_or(("UTC", ""));
+    let mut kinds = vec![(parsed.map_or(0, |rule| rule.standard), first, false)];
+    let second = time(rest).and_then(|(_, rest)| name(rest));
+    if let (Some((summer, ..)), Some((second, _))) = (parsed.and_then(|rule| rule.summer), second) {
+        kinds.push((summer, second, true));
+    }
+    kinds
 }
 
 impl Change {

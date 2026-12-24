@@ -247,13 +247,17 @@ fn each_close_of_a_restored_guest_needs_the_same_memory() {
     for id in 2..100 {
         // The program changes the first two frames and reads the other ones.
         let next = start(&mut pool, id, &copy[2..], 2);
+        assert_eq!(pool.used_bytes() - pool.snapshot_bytes(), 2 * FRAME_2M);
         let newer = close(&mut pool, next);
         assert_eq!(pool.sparse_bytes(), 7 * FRAME_2M);
+        assert_eq!(pool.snapshot_bytes(), 7 * FRAME_2M, "three frames belong to both copies");
         assert_eq!(pool.release_kept(copy.iter().copied()), 2);
+        assert_eq!(pool.snapshot_bytes(), 5 * FRAME_2M);
         assert_eq!(pool.sparse_bytes(), 5 * FRAME_2M, "close {id}");
         copy = newer;
     }
     assert_eq!(pool.release_kept(copy.iter().copied()), 5);
+    assert_eq!(pool.snapshot_bytes(), 0);
     assert_eq!(pool.model_limit_bytes(), 16 * FRAME_2M);
 }
 
@@ -269,6 +273,7 @@ fn a_snapshot_takes_no_memory_of_anybody_else() {
         assert!(!pool.keep_frames(guest.id, list.into_iter()), "{foreign:#x}");
     }
     // Every refused call changed nothing.
+    assert_eq!(pool.snapshot_bytes(), 0);
     assert_eq!(pool.release_kept(guest.frames.iter().copied()), 0);
     assert_eq!(pool.release_all_sparse(guest.id), 2);
     assert_eq!(pool.release_all_sparse(other.id), 1);

@@ -65,6 +65,8 @@ pub struct FramePool {
     generation: u64,
     contiguous_count: usize,
     sparse_count: usize,
+    /// Part of sparse_count. Two snapshots may hold the same physical frame.
+    kept_count: usize,
     quarantined_count: usize,
     bad_count: usize,
     /// The first frame of a model. See [`Self::model_offset`].
@@ -82,6 +84,7 @@ impl FramePool {
             generation: 0,
             contiguous_count: 0,
             sparse_count: 0,
+            kept_count: 0,
             quarantined_count: 0,
             bad_count: 0,
             model_first: 0,
@@ -161,6 +164,11 @@ impl FramePool {
 
     pub fn sparse_bytes(&self) -> usize {
         self.sparse_count * FRAME_2M
+    }
+
+    /// Physical memory held by one or more snapshots.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.kept_count * FRAME_2M
     }
 
     pub fn contiguous_bytes(&self) -> usize {
@@ -310,10 +318,12 @@ impl FramePool {
         if known {
             for frame in hpas {
                 let Some(frame) = self.frame_at(frame) else { continue };
-                *frame = match *frame {
-                    FrameState::Kept(users) => FrameState::Kept(users + 1),
-                    _ => FrameState::Kept(1),
-                };
+                if let FrameState::Kept(users) = frame {
+                    *users += 1;
+                } else {
+                    *frame = FrameState::Kept(1);
+                    self.kept_count += 1;
+                }
             }
         }
         known
@@ -332,6 +342,7 @@ impl FramePool {
                 _ => {}
             }
         }
+        self.kept_count -= freed;
         self.sparse_count -= freed;
         freed
     }

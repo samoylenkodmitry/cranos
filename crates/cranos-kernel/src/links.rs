@@ -150,11 +150,8 @@ pub fn open(shared: &Shared, question: &Question, allow: bool) {
             if let Some((index, entry)) = installed(key)
                 && must_wait(index, &entry)
             {
-                let note = match open_wait::hold(Open::Link(question.clone())) {
-                    Ok(()) => format!("The disk with {program} starts. The address opens in a moment."),
-                    Err(reason) => format!("{program} did not open the address: {reason}"),
-                };
-                return say(shared, note);
+                let held = open_wait::hold(&entry, Open::Link(question.clone()), "The address");
+                return say(shared, held.unwrap_or_else(|reason| reason));
             }
             if let Err(reason) = open_in_container(key, request) {
                 return say(shared, format!("{program} did not open the address: {reason}"));

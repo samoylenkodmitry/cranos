@@ -308,12 +308,11 @@ fn dispatch(
                 if waited {
                     return Err(open_wait::unread_image(entry));
                 }
-                open_wait::hold(Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() })?;
+                let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
+                let detail = open_wait::hold(entry, open, base)?;
                 let mut s = shared.borrow_mut();
-                s.files.status =
-                    format!("The disk with {} starts. {base} opens in a moment.", entry.label);
+                s.files.status = detail.clone();
                 s.notify();
-                let detail = format!("{p} opens when the storage service runs");
                 return Ok(DispatchOutcome { media: res.media, verb: res.verb, target, detail });
             }
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container

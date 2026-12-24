@@ -7,6 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::intent::{IntentTarget, IntentVerb};
 use cranos_runtime::linux_app::Entry;
@@ -26,12 +27,24 @@ pub enum Open {
     Link(Question),
 }
 
+impl Open {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File { path, target, .. }, Self::File { path: other, target: with, .. }) => {
+                path == other && target == with
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Waiting {
     open: Open,
     until_ns: u64,
 }
 
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
+static WAS_READY: AtomicBool = AtomicBool::new(false);
 
 /// Returns `false` when the desktop cannot read the image of this program now.
 pub fn can_read_image(entry: &Entry) -> bool {
@@ -48,20 +61,33 @@ pub fn unread_image(entry: &Entry) -> String {
     format!("CranOS cannot read the image of {}. {reason}", entry.label)
 }
 
-/// Starts the storage service and keeps the open until it runs.
-pub fn hold(open: Open) -> Result<(), String> {
-    crate::tools::start_storage_service_vm()?;
-    WAITING.lock().push(Waiting { open, until_ns: now_nanos().saturating_add(LIMIT_NS) });
-    Ok(())
+/// Starts the storage service and keeps the open until it runs. Returns a text for the person.
+/// `what` is the file or the link. A service that runs has no such image, so there is no wait.
+pub fn hold(entry: &Entry, open: Open, what: &str) -> Result<String, String> {
+    if storage_bridge::is_service_ready() {
+        return Err(unread_image(entry));
+    }
+    crate::tools::start_storage_service_vm()
+        .map_err(|reason| format!("CranOS cannot read the image of {}. {reason}", entry.label))?;
+    let mut waiting = WAITING.lock();
+    // A person who opens the same file again while it waits wants it one time.
+    waiting.retain(|w| !w.open.is_same(&open));
+    waiting.push(Waiting { open, until_ns: now_nanos().saturating_add(LIMIT_NS) });
+    Ok(format!("{what} opens in {} as soon as the storage service runs.", entry.label))
 }
 
 /// Opens what waited. The desktop loop calls this. Returns `true` when the desktop changed.
 pub fn poll(shared: &Shared) -> bool {
+    let ready = storage_bridge::is_service_ready();
+    if !WAS_READY.swap(ready, Ordering::Relaxed) && ready {
+        // The pictures of some programs can be on a volume that only the service reads.
+        crate::program_icons::retry();
+    }
     if WAITING.lock().is_empty() {
         return false;
     }
     let now = now_nanos();
-    let ended = storage_bridge::is_service_ready() || !crate::tools::is_storage_service_running();
+    let ended = ready || !crate::tools::is_storage_service_running();
     let ready: Vec<Waiting> = WAITING.lock().extract_if(.., |w| ended || now >= w.until_ns).collect();
     let changed = !ready.is_empty();
     for waiting in ready {

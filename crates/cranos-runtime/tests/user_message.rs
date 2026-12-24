@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
-    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, file_not_saved, file_open_status,
-    gpu_busy_notice, home_closed, install_notice, network_refresh_failure, windows_vm_failure,
+    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -97,9 +97,21 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
         ),
         (
             "Galculator",
-            "error: all Linux application slots are in use",
+            "error: too many programs are open. Close one and try again.",
             "Galculator",
             "Close another program",
+        ),
+        (
+            "Firefox",
+            "GPU client limit (4) reached",
+            "Firefox",
+            "Close one",
+        ),
+        (
+            "Galculator",
+            "error: The computer restarts or shuts down. Cancel this first.",
+            "Galculator",
+            "Cancel this first",
         ),
         (
             "Busy",
@@ -418,4 +430,14 @@ fn an_ended_program_has_its_name_and_no_word_about_the_start() {
         assert_clean_toast(&home_closed(name));
     }
     assert_eq!(home_closed("KeePassXC"), "KeePassXC cannot open its saved files");
+}
+
+#[test]
+fn a_click_that_starts_nothing_names_the_program_and_the_reason() {
+    let full = did_not_start("Program 7", "error: too many programs are open. Close one and try again.");
+    assert_clean_toast(&full);
+    assert_eq!(full, "Program 7 did not start: too many programs are open. Close one and try again.");
+    let long = did_not_start(&"x".repeat(300), &"y ".repeat(300));
+    assert_clean_toast(&long);
+    assert!(did_not_start("", "It ended.").starts_with("The program did not start"));
 }

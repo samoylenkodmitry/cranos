@@ -6011,10 +6011,9 @@ fn kernel_main(
                         open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
-                    let result = tools::start_guest(entry, temporary);
-                    if result.starts_with("error:") {
+                    if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
                         let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(result, cpu::now_nanos());
+                        s.desktop.show_toast(text, cpu::now_nanos());
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
@@ -6037,10 +6036,10 @@ fn kernel_main(
                         let temporary = catalog
                             .get(idx)
                             .is_some_and(system_config::default_temporary);
-                        let result = tools::start_guest(Some(idx), temporary);
-                        if result.starts_with("error:") {
+                        let answer = tools::start_guest(Some(idx), temporary);
+                        if let Some(text) = tools::start_error(Some(idx), &answer) {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(result, cpu::now_nanos());
+                            s.desktop.show_toast(text, cpu::now_nanos());
                             s.notify();
                         } else {
                             open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);

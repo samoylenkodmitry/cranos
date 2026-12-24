@@ -278,7 +278,7 @@ fn stop_template_work() {
 /// Returns a place for a new guest. No guest starts while the computer restarts or shuts down.
 fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
     crate::session_end::may_start()?;
-    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("all Linux application slots are in use")
+    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("too many programs are open. Close one and try again.")
 }
 
 /// Returns true while the compiler works for the desktop.
@@ -3046,6 +3046,15 @@ fn rust_app(json: &str) -> ToolOutcome {
         invocation: None,
     });
     out
+}
+
+/// The text for the person when `answer` of [`start_guest`] is an error.
+pub fn start_error(entry: Option<usize>, answer: &str) -> Option<String> {
+    let reason = answer.strip_prefix("error:")?;
+    let label = entry.and_then(|index| Some(crate::live_window::catalog().get(index)?.label.clone()));
+    let text = cranos_runtime::user_message::did_not_start(&label.unwrap_or_default(), reason);
+    crate::kprintln!("[guest-app] {text}");
+    Some(text)
 }
 
 pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {

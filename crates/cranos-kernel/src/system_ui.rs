@@ -135,6 +135,7 @@ pub struct SystemViewProps {
     pub installer_query: String,
     pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: String,
+    pub memory: cranos_runtime::memory_check::Report,
     pub has_model: bool,
     pub sys: SystemSummary,
     pub power_label: String,
@@ -1709,6 +1710,15 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
             button(&sh, "diagnostics:ask", "Ask the AI Model", ButtonKind::Normal, UiAction::DiagnoseTriageWithLlm);
         }
         button(&sh, "diagnostics:refresh", "Check Again", ButtonKind::Normal, UiAction::RefreshTriage);
+    });
+    let (memory, sh) = (props.memory.clone(), Rc::clone(shared));
+    Group(move || {
+        let (runs, sh) = (memory.runs, Rc::clone(&sh));
+        Rows::default().row(memory.line(), memory.detail(), move || {
+            if !runs {
+                button(&sh, "diagnostics:memory", "Check Memory Again", ButtonKind::Normal, UiAction::CheckMemory);
+            }
+        });
     });
     let report = props.report.clone();
     Group(move || {

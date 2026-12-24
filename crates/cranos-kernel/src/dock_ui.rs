@@ -21,6 +21,7 @@ use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, prelud
 use crate::applications::Entry;
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, DesktopState};
 use crate::live_window::{self, CommonGuest};
+use crate::program_icons;
 use crate::shell_ui::{Shared, act, app_icon, guest_name, program_icon, quit, quit_guest, running_programs};
 use crate::system_config::ConfigChange;
 use crate::ui::{UiAction, UiHandle, UiShared};
@@ -202,6 +203,11 @@ impl DockPlan {
         self.windows.iter().filter(|task| own(task.host_id)).collect()
     }
 
+    /// Catalog entry of the program with this window.
+    fn entry_of(&self, task: &V2DockTask) -> Option<usize> {
+        self.entries.iter().find(|w| w.0 == task.host_id).map(|w| w.1)
+    }
+
     /// Guests of a program in the common window, the one in front last.
     fn guests_of(&self, program: &Program) -> Vec<&CommonGuest> {
         let is_own = |guest: &&CommonGuest| match program {
@@ -229,10 +235,10 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
 }
 
 fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Program) -> DockItem {
-    let (label, running) = match program {
+    let (entry, label, running) = match program {
         Program::Builtin(id) => return builtin_item(shared, d, *id),
-        Program::Linux { index, label, .. } => (label, live_window::is_program_running(*index)),
-        Program::Guest(guest) => (&guest.label, true),
+        Program::Linux { index, label, .. } => (Some(*index), label, live_window::is_program_running(*index)),
+        Program::Guest(guest) => (guest.entry, &guest.label, true),
     };
     let click = plan.guests_of(program).last().map_or_else(
         || program.open(),
@@ -241,7 +247,7 @@ fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Pr
     DockItem {
         tag: format!("dock:{}", program.name()),
         name: label.clone(),
-        icon: AppIcon::Letter(label.clone()),
+        icon: program_icons::icon(entry, label),
         badge: String::new(),
         running,
         open: false,
@@ -250,12 +256,12 @@ fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Pr
     }
 }
 
-fn guest_item(shared: &Shared, task: &V2DockTask) -> DockItem {
+fn guest_item(shared: &Shared, plan: &DockPlan, task: &V2DockTask) -> DockItem {
     let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
     DockItem {
         tag: format!("dock:window:{}", task.host_id.0),
         name: guest_name(task),
-        icon: AppIcon::Letter(label.clone()),
+        icon: program_icons::icon(plan.entry_of(task), label),
         badge: String::new(),
         running: true,
         open: false,
@@ -411,7 +417,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         });
     }
     for task in &plan.guests[..plan.layout.vis_v2_tasks] {
-        running.push(guest_item(shared, task));
+        running.push(guest_item(shared, &plan, task));
     }
 
     let minimized = |id: AppId| {
@@ -438,7 +444,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         tag: format!("dock:minimized:window:{}", task.host_id.0),
         name: format!("{} (minimized)", guest_name(task)),
         running: false,
-        ..guest_item(shared, task)
+        ..guest_item(shared, &plan, task)
     });
     let mut last: Vec<DockItem> = apps.chain(common).chain(guests).take(plan.free).collect();
     let hidden = plan.hidden();

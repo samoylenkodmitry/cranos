@@ -76,6 +76,7 @@ pub mod linux_app;
     feature = "math-shims"
 ))]
 mod math;
+pub mod memory_check;
 pub mod mp_table;
 pub mod net_iface;
 pub mod net_tasks;

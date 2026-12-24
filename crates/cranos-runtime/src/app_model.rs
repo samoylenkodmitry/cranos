@@ -240,23 +240,224 @@ impl ContainerProfile {
         Ok(entry)
     }
 
-    /// Returns the catalog entry of an application that a package adds to this container. The
-    /// applications of a shared container use one home. In another container the new application
-    /// gets its own folder below `homes`.
-    pub fn added_entry(&self, program: &str, app_label: &str, homes: &str) -> Result<Entry, String> {
-        let entry = self.app_entry(program, app_label)?;
-        if self.shared && entry.home_dir.is_none() && (entry.home.is_some() || !entry.mounts.is_empty()) {
-            // Only a home folder makes the applications start in one guest. See `shares_home`.
+    /// Checks whether this container can accept another application sharing its session and home.
+    pub fn check_can_add_app(&self) -> Result<(), String> {
+        let has_home_dir = self.persistence == LaunchPersistence::Saved && self.home_dir.is_some();
+        let has_volume_home =
+            self.persistence == LaunchPersistence::Saved && self.home.is_some() && !has_home_dir;
+        if has_volume_home {
             return Err(format!(
-                "'{}' is a shared container with a home volume or a mount. It cannot take another application yet.",
+                "'{}' uses a home volume, which only one application can use. Switch its home to a folder in System Settings first.",
                 self.label
             ));
         }
-        if self.shared || !entry.has_persistent_home() {
-            return Ok(entry);
+        if !has_home_dir && !self.mounts.is_empty() {
+            return Err(format!(
+                "'{}' has a mounted folder without a folder home. Switch its home to a folder in System Settings first.",
+                self.label
+            ));
         }
-        Ok(entry.with_home_dir(Some(format!("{homes}/{}_{program}", self.image)))?)
+        Ok(())
     }
+
+    /// Returns the catalog entry of an application that a package adds to this container. The
+    /// applications of one container share one session and one folder home.
+    pub fn added_entry(&self, program: &str, app_label: &str) -> Result<Entry, String> {
+        self.check_can_add_app()?;
+        let mut shared_profile = self.clone();
+        shared_profile.shared = true;
+        if !shared_profile
+            .share_group
+            .as_deref()
+            .is_some_and(crate::linux_app::valid_share_group)
+        {
+            shared_profile.share_group = Some(String::from("desktop"));
+        }
+        shared_profile
+            .app_entry(program, app_label)
+            .map_err(String::from)
+    }
+}
+
+fn is_catalog_user_entry(entry: &Entry) -> bool {
+    !is_demo_or_combo_entry(entry) && !is_package_builder(entry)
+}
+
+/// Result of registering a package application inside an existing container profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedToContainer {
+    /// What happened to the catalog (`Added(label)` or `Kept(label)`).
+    pub installed: crate::linux_app::InstalledEntry,
+    /// `true` when `entries` changed (a new row was added or existing container rows were promoted).
+    pub catalog_changed: bool,
+    /// Effective share group of the container after the install.
+    pub share_group: Option<String>,
+    /// Effective container profile ID for both existing and added applications.
+    pub profile_id: String,
+    /// `true` when an unshared container was promoted to a shared container during this install.
+    pub promoted: bool,
+}
+
+fn target_member_indices(
+    entries: &[Entry],
+    saved: &crate::system_config::SystemConfig,
+    target: &ContainerProfile,
+) -> Vec<usize> {
+    let mut ids = LinuxIds::new(saved);
+    let mut members = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if !is_catalog_user_entry(entry) {
+            continue;
+        }
+        let prof_id = ids.profile_id(entry);
+        let matches_home = target.home_dir.is_some()
+            && entry.home_dir == target.home_dir
+            && entry.share_group == target.share_group;
+        if entry.image() == target.image && (prof_id == target.id || matches_home) {
+            members.push(idx);
+        }
+    }
+    members
+}
+
+fn pick_container_share_group(
+    entries: &[Entry],
+    target: &ContainerProfile,
+    members: &[usize],
+) -> String {
+    if target.shared {
+        if let Some(ref group) = target.share_group
+            && crate::linux_app::valid_share_group(group)
+        {
+            return group.clone();
+        }
+        if crate::linux_app::valid_share_group(&target.id) {
+            return target.id.clone();
+        }
+    }
+    let taken: Vec<&str> = entries
+        .iter()
+        .enumerate()
+        .filter(|(idx, e)| e.image() == target.image && !members.contains(idx))
+        .filter_map(|(_, e)| e.share_group.as_deref())
+        .collect();
+    if let Some(&first_idx) = members.first() {
+        let prog = entries[first_idx].program();
+        if members.iter().all(|&i| entries[i].program() == prog)
+            && crate::linux_app::valid_share_group(prog)
+            && !taken.contains(&prog)
+        {
+            return String::from(prog);
+        }
+    }
+    if !taken.contains(&"desktop") {
+        return String::from("desktop");
+    }
+    for n in 2..=64u32 {
+        let candidate = format!("group{n}");
+        if !taken.contains(&candidate.as_str()) {
+            return candidate;
+        }
+    }
+    String::from("desktop")
+}
+
+/// Adds a package application to an existing container in `entries`, promoting an unshared
+/// container (and its existing rows) into a shared group so all applications in the container
+/// share one session and one folder home.
+///
+/// Reinstalling a program that already exists in `target.image` keeps the existing catalog
+/// entries untouched.
+pub fn add_app_to_container(
+    entries: &mut Vec<Entry>,
+    saved: &crate::system_config::SystemConfig,
+    target: &ContainerProfile,
+    program: &str,
+    app_label: &str,
+) -> Result<AddedToContainer, String> {
+    target.check_can_add_app()?;
+    if let Some(existing) = entries
+        .iter()
+        .find(|e| e.image() == target.image && e.program() == program)
+    {
+        return Ok(AddedToContainer {
+            installed: crate::linux_app::InstalledEntry::Kept(existing.label.clone()),
+            catalog_changed: false,
+            share_group: existing.share_group.clone(),
+            profile_id: target.id.clone(),
+            promoted: false,
+        });
+    }
+    let members = target_member_indices(entries, saved, target);
+    let group = pick_container_share_group(entries, target, &members);
+    let mut shared_target = target.clone();
+    shared_target.shared = true;
+    shared_target.share_group = Some(group.clone());
+    let added = shared_target.app_entry(program, app_label).map_err(String::from)?;
+
+    let mut promoted = !target.shared;
+    for &idx in &members {
+        if entries[idx].share_group.as_deref() != Some(group.as_str()) {
+            entries[idx].share_group = Some(group.clone());
+            promoted = true;
+        }
+        if entries[idx].home_dir.is_none() && entries[idx].home.is_none() && added.home_dir.is_some() {
+            entries[idx].home_dir.clone_from(&added.home_dir);
+        }
+    }
+    let installed = crate::linux_app::register_install(entries, added);
+    let has_saved_profile = saved.profiles.iter().any(|p| p.id == target.id);
+    let profile_id = if has_saved_profile {
+        target.id.clone()
+    } else {
+        let mut ids = LinuxIds::new(saved);
+        let mut resolved = None;
+        for entry in entries.iter() {
+            if !is_catalog_user_entry(entry) {
+                continue;
+            }
+            let pid = ids.profile_id(entry);
+            if entry.image() == target.image && entry.program() == program {
+                resolved = Some(pid);
+            }
+        }
+        resolved.unwrap_or_else(|| target.id.clone())
+    };
+    Ok(AddedToContainer {
+        installed,
+        catalog_changed: true,
+        share_group: Some(group),
+        profile_id,
+        promoted,
+    })
+}
+
+/// Updates persisted `CRANCFG.DAT` profile and app assignments when an existing container is
+/// promoted to shared or receives a new synthesized profile ID. Returns `true` if `cfg` changed.
+pub fn reconcile_promoted_container_config(
+    cfg: &mut crate::system_config::SystemConfig,
+    old_profile_id: &str,
+    added: &AddedToContainer,
+) -> bool {
+    let mut changed = false;
+    if let Some(ref group) = added.share_group
+        && let Some(profile) = cfg.profiles.iter_mut().find(|p| p.id == old_profile_id)
+        && (!profile.shared || profile.share_group.as_deref() != Some(group.as_str()))
+    {
+        profile.shared = true;
+        profile.share_group = Some(group.clone());
+        changed = true;
+    }
+    if added.profile_id != old_profile_id {
+        for app in &mut cfg.apps {
+            if matches!(&app.container_target, ContainerTarget::Assigned(id) if id == old_profile_id)
+            {
+                app.container_target = ContainerTarget::Assigned(added.profile_id.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Finds the container for a new package: the one with the ID `wanted`, or the only one with an
@@ -462,7 +663,7 @@ pub fn synthesize_linux_catalog(
     let mut apps: Vec<AppRecord> = Vec::new();
 
     for entry in entries {
-        if is_demo_or_combo_entry(entry) || is_package_builder(entry) {
+        if !is_catalog_user_entry(entry) {
             continue;
         }
         let prof_id = ids.profile_id(entry);
@@ -1422,50 +1623,86 @@ mod tests {
 
     #[test]
     fn an_added_application_starts_with_the_settings_of_its_container() {
-        for (row, home, same_container) in [
-            ("pkg_a one+web+audio+vfs=ro+share=work+render=venus+clip=auto+ram=2048+vcpus=2 A", None, true),
-            ("pkg_a one+web+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a_two"), false),
-            ("pkg_a one+home=00112233445566778899aabbccddeeff A", Some("/vol0/homes/pkg_a_two"), false),
-            ("pkg_a one+share=work+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a"), true),
+        for (row, expected_group, home) in [
+            (
+                "pkg_a one+web+audio+vfs=ro+share=work+render=venus+clip=auto+ram=2048+vcpus=2 A",
+                "work",
+                None,
+            ),
+            (
+                "pkg_a one+web+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A",
+                "one",
+                Some("/vol0/homes/pkg_a"),
+            ),
+            (
+                "pkg_a one+web+audio+render=venus A",
+                "one",
+                None,
+            ),
+            (
+                "pkg_a one+share=work+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A",
+                "work",
+                Some("/vol0/homes/pkg_a"),
+            ),
         ] {
             let mut entries = crate::linux_app::parse(row.as_bytes()).unwrap();
             let before = entries[0].clone();
+            let saved_cfg = crate::system_config::SystemConfig::default();
             let (profiles, _) = synthesize_from_linux_entries(&entries);
             let target = install_target(&profiles, "pkg_a").unwrap();
-            let added = target.added_entry("two", "B", "/vol0/homes").unwrap();
-            crate::linux_app::register_install(&mut entries, added);
+            assert!(target.added_entry("two", "B").is_ok());
+            let added = add_app_to_container(&mut entries, &saved_cfg, target, "two", "B").unwrap();
+            assert_eq!(added.installed, crate::linux_app::InstalledEntry::Added(String::from("B")));
+            assert!(added.catalog_changed);
+            assert_eq!(added.share_group.as_deref(), Some(expected_group));
+            assert_eq!(added.promoted, before.share_group.is_none());
+
             let saved = crate::linux_app::format_catalog(&entries).unwrap();
+            if home.is_some() {
+                assert!(saved.contains("#group-home\n"), "expected #group-home in:\n{saved}");
+            }
             assert_eq!(crate::linux_app::parse(saved.as_bytes()).unwrap(), entries);
-            assert_eq!(entries[0], before);
+            assert_eq!(entries[0].share_group.as_deref(), Some(expected_group));
+            assert_eq!(entries[1].share_group.as_deref(), Some(expected_group));
+            assert_eq!((entries[0].home, entries[0].home_dir.as_deref()), (None, home));
             assert_eq!((entries[1].home, entries[1].home_dir.as_deref()), (None, home));
             let settings = |e: &Entry| (e.web, e.audio, e.vfs_ro, e.allow_grants, e.render, e.memory_mib, e.vcpus);
             assert_eq!(settings(&entries[1]), settings(&before));
             assert_eq!(entries[1].mounts, before.mounts);
             assert_eq!(entries[1].clipboard_policy, before.clipboard_policy);
 
-            // The host of a share group can run both. Other applications have a container each.
+            // Both applications share one container profile, and one guest when they have a folder home.
             let (after, apps) = synthesize_from_linux_entries(&entries);
-            assert_eq!(after[0], profiles[0]);
-            assert_eq!(after.len(), if same_container { 1 } else { 2 });
+            assert_eq!(after.len(), 1);
+            assert!(after[0].shared);
+            assert_eq!(after[0].id, added.profile_id);
             let placed = resolve_linux_placement(&apps[1], &after, &entries, &[]).unwrap();
             let ResolvedLinuxPlacement::CatalogEntry { catalog_index, profile_id, .. } = placed else {
                 panic!("no catalog entry: {placed:?}");
             };
             assert_eq!(catalog_index, 1);
-            assert_eq!(profile_id == profiles[0].id, same_container);
+            assert_eq!(profile_id, after[0].id);
             for entry in &entries {
-                assert_eq!(shares_home(entry, &after, &apps), same_container && home.is_some());
+                assert_eq!(shares_home(entry, &after, &apps), home.is_some());
             }
         }
 
+        // Switching a saved profile to Temporary clears home_dir on the added entry.
         let entries = crate::linux_app::parse(b"pkg_a one+share=work+home=dir:/vol0/homes/pkg_a A").unwrap();
         let (mut profiles, _) = synthesize_from_linux_entries(&entries);
         profiles[0].persistence = LaunchPersistence::Temporary;
-        assert_eq!(profiles[0].added_entry("two", "B", "/vol0/homes").unwrap().home_dir, None);
-        for option in ["mount=docs=/vol0/docs:ro", "home=00112233445566778899aabbccddeeff"] {
-            let entries = crate::linux_app::parse(format!("pkg_a one+share=work+{option} A").as_bytes()).unwrap();
+        assert_eq!(profiles[0].added_entry("two", "B").unwrap().home_dir, None);
+
+        // Containers with a legacy CRANVOL1 home volume or a mount without a folder home are rejected.
+        for row in [
+            "pkg_a one+share=work+mount=docs=/vol0/docs:ro A",
+            "pkg_a one+mount=docs=/vol0/docs:ro A",
+            "pkg_a one+share=work+home=00112233445566778899aabbccddeeff A",
+            "pkg_a one+home=00112233445566778899aabbccddeeff A",
+        ] {
+            let entries = crate::linux_app::parse(row.as_bytes()).unwrap();
             let (profiles, _) = synthesize_from_linux_entries(&entries);
-            assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
+            assert!(profiles[0].added_entry("two", "B").is_err(), "{row}");
         }
     }
 

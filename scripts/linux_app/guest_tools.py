@@ -51,6 +51,7 @@ LINKS = {
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
     "etc/cran-vfs-daemon-v1": "vfs_ro",
+    "cran-document-write-v1": "vfs_ro",
     "etc/cran-wait-socket-v1": "cranos_snap_wait",
     "etc/cran-init-v1": "cranos_init",
     "etc/cran-restored-windows-v1": "wl_headless",

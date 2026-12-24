@@ -195,7 +195,7 @@ pub async fn reclaim_pool_aps_for_dedicated(needed: usize) -> DedicatedApClaim {
     while POOL_DRAINING_WORKERS.load(Ordering::Acquire) > 0
         && crate::smp::available_dedicated_aps() < needed
     {
-        let _ = crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.service_once();
+        crate::storage_bridge::serve_disks();
         let _ = reap_drained_workers_inner(false);
         if POOL_DRAINING_WORKERS.load(Ordering::Acquire) == 0
             || crate::smp::available_dedicated_aps() >= needed
@@ -380,7 +380,7 @@ fn wake_draining_workers() {
 fn wait_and_reap_all_draining_when_empty() {
     let mut spins = 0u32;
     while POOL_DRAINING_WORKERS.load(Ordering::Acquire) > 0 {
-        let _ = crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.service_once();
+        crate::storage_bridge::serve_disks();
         let _ = reap_drained_workers_inner(false);
         if POOL_DRAINING_WORKERS.load(Ordering::Acquire) == 0 {
             break;

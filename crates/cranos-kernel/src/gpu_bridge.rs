@@ -1546,6 +1546,14 @@ pub fn is_service_ready() -> bool {
     SERVICE_READY_HINT.load(Ordering::Acquire)
 }
 
+/// The graphics service does not run, and nothing else uses the card.
+pub fn can_start_service() -> bool {
+    matches!(&*lock_state_ro(), ServiceState::Idle)
+        && !is_direct_gpu_active()
+        && crate::vram_arbiter::mode() == crate::vram_arbiter::VramPoolMode::DesktopOnly
+        && !crate::iommu::is_quarantined()
+}
+
 /// The number of programs that can still get the graphics card. A service that does not run has no place.
 pub fn free_client_places() -> usize {
     let guard = lock_state_ro();

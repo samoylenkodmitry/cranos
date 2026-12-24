@@ -136,6 +136,13 @@ pub fn order(programs: &[(String, u64)], notes: &[ProgramNote], build: u32) -> V
     order
 }
 
+/// Returns the last used one of the programs that CranOS cannot keep. A program that nobody used has no
+/// place in the memory. A program that shows no window by itself has nothing for the click.
+pub fn last_used(programs: &[(String, u64)], notes: &[ProgramNote]) -> Option<usize> {
+    let used = |at: usize| notes.iter().find(|note| note.key == programs[at].0 && !note.no_window).map_or(0, |note| note.used);
+    (0..programs.len()).filter(|&at| used(at) > 0).max_by_key(|&at| used(at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +260,18 @@ mod tests {
         }
         assert!(Computer { quiet_ns: 0, free_places: 0, ..rests }.goes_on());
         assert!(!Computer { full_screen: true, ..rests }.goes_on());
+    }
+
+    #[test]
+    fn the_last_used_program_waits_in_the_memory() {
+        let programs: Vec<_> = ["a", "b", "c", "d"].map(|key| (String::from(key), 7)).into();
+        let note = |key: &str, used, no_window| ProgramNote { key: key.into(), used, no_window, ..Default::default() };
+        let mut notes = Vec::from([note("a", 0, false), note("b", 3, false), note("c", 5, true)]);
+        assert_eq!(last_used(&programs, &notes), Some(1));
+        notes.push(note("d", 4, false));
+        assert_eq!(last_used(&programs, &notes), Some(3));
+        assert_eq!(last_used(&programs, &notes[..1]), None);
+        assert_eq!(last_used(&[], &notes), None);
     }
 
     #[test]

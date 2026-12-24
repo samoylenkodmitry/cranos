@@ -3,7 +3,8 @@
 //!
 //! One program at a time starts without a window, without sound and without the network. After its first
 //! picture is complete it is kept like a program that a person closed. A program that CranOS cannot keep
-//! gets one try for each version of its image. Nothing of the person is in such a guest, so CranOS can end
+//! gets one try for each version of its image. The last used one of these programs starts too, after all
+//! others. It then stands still in the memory and waits for the click. Nothing of the person is in such a guest, so CranOS can end
 //! it at any time.
 
 use crate::cpu::now_nanos;
@@ -22,7 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, order};
+use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, last_used, order};
 use cranos_runtime::program_note::{ProgramNote, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
@@ -46,6 +47,8 @@ const HOT_C: u8 = 80;
 /// The state of the program that starts now.
 enum Phase {
     Starts,
+    /// The first picture is complete. CranOS cannot keep the program, so the guest stands still until the click.
+    Waits,
     /// The guest writes its files and CranOS copies its memory.
     Saves(CloseWait),
     /// The program gets the signal to end.
@@ -62,6 +65,8 @@ struct Job {
     surface: u64,
     began_ns: u64,
     pictures: Pictures,
+    /// CranOS cannot keep this program. It waits in the memory.
+    waits: bool,
     /// A start of a person needs the home of this program.
     wanted: bool,
     /// All processors of the guest stand still.
@@ -74,16 +79,21 @@ struct Candidate {
     index: usize,
     key: String,
     version: u64,
+    waits: bool,
 }
 
 type Search = Pin<Box<dyn Future<Output = Option<Candidate>> + Send>>;
 
+/// The program that starts now.
 static JOB: SpinMutex<Option<Job>> = SpinMutex::new(None);
+/// The program that stands still until the click.
+static WAITING: SpinMutex<Option<Job>> = SpinMutex::new(None);
 static SEARCH: SpinMutex<Option<Search>> = SpinMutex::new(None);
 static NEXT_SEARCH_NS: AtomicU64 = AtomicU64::new(0);
 static NEXT_PASS_NS: AtomicU64 = AtomicU64::new(0);
-/// The versions that this boot has tried. A start by a person allows the next try.
-static TRIED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
+/// The versions that this boot has tried, and the way: true for a program that waits in the memory. A start
+/// by a person allows the next try.
+static TRIED: SpinMutex<Vec<(String, u64, bool)>> = SpinMutex::new(Vec::new());
 /// The copies whose home has not changed since they were made. This boot asks once.
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// The programs that a person started. The index of the store gets them in a quiet moment.
@@ -106,35 +116,39 @@ pub fn note_request() {
 
 /// CranOS still ends a program that nobody waits for.
 pub fn is_running() -> bool {
-    JOB.lock().is_some()
+    JOB.lock().is_some() || WAITING.lock().is_some()
 }
 
 /// The program that CranOS prepares now and the programs that it could not keep.
 pub fn status_json() -> String {
-    let job = JOB.lock();
-    let now = job.as_ref().map_or_else(
+    let (now, waiting) = (job_json(&JOB), job_json(&WAITING));
+    let tried: Vec<_> = TRIED.lock().iter().map(|(key, ..)| format!("{key:?}")).collect();
+    format!("{{\"now\":{now},\"waiting\":{waiting},\"tried\":[{}]}}", tried.join(","))
+}
+
+fn job_json(slot: &SpinMutex<Option<Job>>) -> String {
+    slot.lock().as_ref().map_or_else(
         || String::from("null"),
         |job| {
             let step = match job.phase {
-                Phase::Starts if job.still => "waits",
+                Phase::Starts if job.still => "stands still",
+                Phase::Waits => "waits",
                 Phase::Starts => "starts",
                 Phase::Saves(_) => "saves",
                 Phase::Ends { .. } | Phase::Writes { .. } => "ends",
             };
             format!("{{\"app_key\":{:?},\"step\":\"{step}\",\"surface\":{}}}", job.key, job.surface)
         },
-    );
-    drop(job);
-    let tried: Vec<_> = TRIED.lock().iter().map(|(key, _)| format!("{key:?}")).collect();
-    format!("{{\"now\":{now},\"tried\":[{}]}}", tried.join(","))
+    )
 }
 
 /// A person starts this program and nothing else. Returns its surface when it already starts or waits.
 /// It then has its window.
 pub fn click(entry: &Entry) -> Option<u64> {
-    let mut slot = JOB.lock();
-    let job = slot.take_if(|job| job.entry == *entry && matches!(job.phase, Phase::Starts))?;
-    drop(slot);
+    let of = |slot: &SpinMutex<Option<Job>>| {
+        slot.lock().take_if(|job| job.entry == *entry && matches!(job.phase, Phase::Starts | Phase::Waits))
+    };
+    let job = of(&JOB).or_else(|| of(&WAITING))?;
     let shown = live_window::reveal(job.surface);
     crate::svm_smp::set_background(job.surface, false);
     crate::svm_smp::set_still(job.surface, false);
@@ -175,10 +189,16 @@ pub async fn make_way(target: &Entry, key: &str) {
     };
     loop {
         {
-            let mut slot = JOB.lock();
-            let Some(job) = slot.as_mut().filter(|job| same_home(job)) else { break };
             // The main loop ends it. This start can hold the list of the guests.
-            job.wanted = true;
+            let ends = |slot: &SpinMutex<Option<Job>>| {
+                let mut slot = slot.lock();
+                let job = slot.as_mut().filter(|job| same_home(job));
+                job.map(|job| job.wanted = true).is_some()
+            };
+            // Both must hear it.
+            if !(ends(&JOB) | ends(&WAITING)) {
+                break;
+            }
         }
         cranos_runtime::checkpoint().await;
     }
@@ -204,7 +224,7 @@ pub fn start_fresh(key: &str) {
 }
 
 fn note_used(key: &str) {
-    TRIED.lock().retain(|(tried, _)| tried != key);
+    forget_try(key);
     if copies::program_label(key).is_some() {
         let mut used = USED.lock();
         used.retain(|other| other != key);
@@ -226,12 +246,21 @@ pub fn poll(rests_ns: u64) {
     if crate::session_end::is_active() {
         store::save::cancel_prepared();
     }
+    let waiting = WAITING.lock().take();
+    if let Some(mut waiting) = waiting {
+        if watch(&mut waiting, &computer, now) {
+            *WAITING.lock() = Some(waiting);
+        } else {
+            look_again();
+        }
+    }
     let job = JOB.lock().take();
     if let Some(mut job) = job {
         // The search belongs to the time before this job.
         *SEARCH.lock() = None;
         if watch(&mut job, &computer, now) {
-            *JOB.lock() = Some(job);
+            let slot = if matches!(job.phase, Phase::Waits) { &WAITING } else { &JOB };
+            *slot.lock() = Some(job);
         }
         return;
     }
@@ -279,9 +308,10 @@ fn look_at_computer(rests_ns: u64) -> Computer {
 
 /// Returns the next program without a copy that its next start can use.
 async fn next_program() -> Option<Candidate> {
-    let mut found = Vec::new();
+    let (mut found, mut cannot) = (Vec::new(), Vec::new());
+    let notes = store::notes();
     for (index, entry) in catalog().iter().enumerate() {
-        if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
+        if !can_prepare(entry) || live_window::is_in_use(index) {
             continue;
         }
         let key = crate::session_end::memory_name(entry);
@@ -292,18 +322,26 @@ async fn next_program() -> Option<Candidate> {
         });
         let Some(image) = image.await.filter(|image| image.has_identity()) else { continue };
         let version = image.version();
-        if TRIED.lock().iter().any(|(tried, of)| *tried == key && *of == version)
+        let waits = notes.iter().any(|note| note.key == key && note.refuses(version, BUILD));
+        if waits {
+            cannot.push(Candidate { entry: entry.clone(), index, key, version, waits });
+            continue;
+        }
+        if has_tried(&key, version, false)
+            || !gets_card(entry, false)
             || !store::can_prepare(&key, version)
             || has_copy(entry, &key, image).await
         {
             continue;
         }
-        found.push(Candidate { entry: entry.clone(), index, key, version });
+        found.push(Candidate { entry: entry.clone(), index, key, version, waits });
         cranos_runtime::checkpoint().await;
     }
     let programs: Vec<_> = found.iter().map(|one| (one.key.clone(), one.version)).collect();
-    let first = *order(&programs, &store::notes(), BUILD).first()?;
-    Some(found.swap_remove(first))
+    match order(&programs, &notes, BUILD).first() {
+        Some(&first) => Some(found.swap_remove(first)),
+        None => next_waiting(cannot, &notes),
+    }
 }
 
 /// CranOS can start this program alone, without a headset and without a folder of the person.
@@ -316,10 +354,13 @@ fn can_prepare(entry: &Entry) -> bool {
         && !crate::app_registry::shares_home(entry)
 }
 
-/// A program with the graphics card leaves one place free for the person. CranOS does not start the
-/// graphics service for a preparation, because the service takes the screen and ends a loaded model.
-fn gets_card(entry: &Entry) -> bool {
-    entry.render != Some(Backend::Venus) || crate::gpu_bridge::free_client_places() >= START_PLACES
+/// A program with the graphics card leaves one place free for the person. The graphics service takes the
+/// screen and ends a loaded model. So it starts only for a program that a person used before, and only
+/// without such a model.
+fn gets_card(entry: &Entry, waits: bool) -> bool {
+    entry.render != Some(Backend::Venus)
+        || crate::gpu_bridge::free_client_places() >= START_PLACES
+        || (waits && crate::gpu_bridge::can_start_service())
 }
 
 /// Returns true when the next start continues a copy. A changed home makes a copy worthless.
@@ -352,12 +393,28 @@ async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
     same
 }
 
-fn start(Candidate { entry, index, key, version }: Candidate, now: u64) {
+/// Returns the last used one of the programs that CranOS cannot keep.
+fn next_waiting(mut programs: Vec<Candidate>, notes: &[ProgramNote]) -> Option<Candidate> {
+    let versions: Vec<_> = programs.iter().map(|one| (one.key.clone(), one.version)).collect();
+    let last = programs.swap_remove(last_used(&versions, notes)?);
+    if let Some(waiting) = &mut *WAITING.lock() {
+        // The one that waits already gives its place to a program that was used later.
+        waiting.wanted |= waiting.key != last.key;
+        return None;
+    }
+    (!has_tried(&last.key, last.version, true) && gets_card(&last.entry, true)).then_some(last)
+}
+
+fn has_tried(key: &str, version: u64, waits: bool) -> bool {
+    TRIED.lock().iter().any(|(tried, of, way)| tried == key && *of == version && *way == waits)
+}
+
+fn start(Candidate { entry, index, key, version, waits }: Candidate, now: u64) {
     // The list of programs can be another one now.
     if catalog().get(index) != Some(&entry) {
         return;
     }
-    TRIED.lock().push((key.clone(), version));
+    TRIED.lock().push((key.clone(), version, waits));
     match crate::tools::prepare_guest(index, entry.clone()) {
         Ok((instance, surface)) => {
             crate::kprintln!("[prepare] '{}' starts without a window", entry.label);
@@ -369,6 +426,7 @@ fn start(Candidate { entry, index, key, version }: Candidate, now: u64) {
                 surface,
                 began_ns: now,
                 pictures: Pictures::default(),
+                waits,
                 wanted: false,
                 still: false,
                 phase: Phase::Starts,
@@ -378,29 +436,33 @@ fn start(Candidate { entry, index, key, version }: Candidate, now: u64) {
     }
 }
 
+/// Somebody needs what this guest has.
+fn is_needed(job: &Job, computer: &Computer) -> bool {
+    job.wanted
+        || !catalog().contains(&job.entry)
+        || crate::session_end::is_active()
+        || crate::app_installer::snapshot().active_install.is_some()
+        || crate::file_ops::is_busy()
+        || computer.free_places == 0
+        || job.entry.render == Some(Backend::Venus) && crate::gpu_bridge::free_client_places() == 0
+        || computer.free_bytes < LEAST_BYTES
+}
+
 /// Returns false when the guest has ended.
 fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
     let Some(count) = live_window::hidden_pictures(job.surface) else {
         finish(job, now);
         return false;
     };
+    if matches!(job.phase, Phase::Starts | Phase::Waits) && is_needed(job, computer) {
+        crate::kprintln!("[prepare] '{}' ends. CranOS needs its place.", job.entry.label);
+        forget_try(&job.key);
+        end(job);
+        return true;
+    }
     let label = &job.entry.label;
     match &mut job.phase {
         Phase::Starts => {
-            let needed = job.wanted
-                || !catalog().contains(&job.entry)
-                || crate::session_end::is_active()
-                || crate::app_installer::snapshot().active_install.is_some()
-                || crate::file_ops::is_busy()
-                || computer.free_places == 0
-                || job.entry.render == Some(Backend::Venus) && crate::gpu_bridge::free_client_places() == 0
-                || computer.free_bytes < LEAST_BYTES;
-            if needed {
-                crate::kprintln!("[prepare] '{label}' ends. CranOS needs its place.");
-                forget_try(&job.key);
-                end(job);
-                return true;
-            }
             let still = !computer.goes_on();
             if still != job.still && crate::svm_smp::set_still(job.surface, still) {
                 job.still = still;
@@ -420,7 +482,13 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
                 }
                 Look::NoPicture => {
                     crate::kprintln!("[prepare] '{label}' shows no window");
-                    refuse(job);
+                    refuse(job, true);
+                }
+                Look::Complete if job.waits => {
+                    let passed = now.saturating_sub(job.began_ns) / 1_000_000;
+                    crate::kprintln!("[prepare] '{label}' waits for the click after {passed} ms");
+                    job.still = crate::svm_smp::set_still(job.surface, true);
+                    job.phase = Phase::Waits;
                 }
                 Look::Complete => save(job, now),
             }
@@ -428,7 +496,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
         Phase::Saves(wait) => {
             if wait.update(now, home_mark::save_order(job.surface)) == Step::Quit {
                 crate::kprintln!("[prepare] '{label}' cannot be kept");
-                refuse(job);
+                refuse(job, false);
             }
         }
         Phase::Ends { until_ns } if now >= *until_ns => {
@@ -439,7 +507,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
             crate::tools::close_guest(job.instance, true);
             *until_ns = u64::MAX;
         }
-        Phase::Ends { .. } | Phase::Writes { .. } => {}
+        Phase::Waits | Phase::Ends { .. } | Phase::Writes { .. } => {}
     }
     true
 }
@@ -449,7 +517,7 @@ fn save(job: &mut Job, now: u64) {
         || !live_window::comes_back_whole(job.surface)
     {
         crate::kprintln!("[prepare] CranOS cannot keep the memory of '{}'", job.entry.label);
-        refuse(job);
+        refuse(job, false);
     } else if home_mark::can_keep(job.surface) && home_mark::save(job.surface, true) {
         job.phase = Phase::Saves(CloseWait::new(now, home_mark::wait_ns()));
     } else {
@@ -458,10 +526,13 @@ fn save(job: &mut Job, now: u64) {
     }
 }
 
-/// CranOS does not try this version again, also not after a restart.
-fn refuse(job: &mut Job) {
+/// CranOS does not try to keep this version again, also not after a restart.
+fn refuse(job: &mut Job, no_window: bool) {
     let version = job.version;
-    store::change_note(&job.key, |note| (note.version, note.refused) = (version, BUILD));
+    store::change_note(&job.key, |note| {
+        (note.version, note.refused, note.no_window) = (version, BUILD, no_window);
+    });
+    look_again();
     end(job);
 }
 
@@ -497,7 +568,7 @@ fn finish(job: &Job, now: u64) {
 }
 
 fn forget_try(key: &str) {
-    TRIED.lock().retain(|(tried, _)| tried != key);
+    TRIED.lock().retain(|(tried, ..)| tried != key);
 }
 
 fn write_uses() {

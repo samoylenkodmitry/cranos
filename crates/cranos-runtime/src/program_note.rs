@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 const MAGIC: &[u8; 4] = b"NOTE";
 const PREPARED: u8 = 1 << 0;
+const NO_WINDOW: u8 = 1 << 1;
 const MAX_KEY: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub struct ProgramNote {
     pub prepared: bool,
     /// The build of CranOS that could not keep this version. Another build tries again. 0: none.
     pub refused: u32,
+    /// `refused` means a program that shows no window by itself.
+    pub no_window: bool,
     /// The settings of the container in its prepared copy. 0: unknown.
     pub settings: u32,
     /// Rises with each start by a person. 0: never.
@@ -75,7 +78,7 @@ pub fn encode(notes: &[ProgramNote], room: usize) -> Vec<u8> {
         out.extend_from_slice(note.key.as_bytes());
         out.extend_from_slice(&note.version.to_le_bytes());
         out.extend_from_slice(&note.mib.to_le_bytes());
-        out.push(if note.prepared { PREPARED } else { 0 });
+        out.push(if note.prepared { PREPARED } else { 0 } | if note.no_window { NO_WINDOW } else { 0 });
         out.extend_from_slice(&note.refused.to_le_bytes());
         out.extend_from_slice(&note.settings.to_le_bytes());
         out.extend_from_slice(&note.used.to_le_bytes());
@@ -112,6 +115,7 @@ fn read(bytes: &[u8]) -> Option<Vec<ProgramNote>> {
                 mib,
                 prepared: marks & PREPARED != 0,
                 refused,
+                no_window: marks & NO_WINDOW != 0,
                 settings,
                 used,
             })

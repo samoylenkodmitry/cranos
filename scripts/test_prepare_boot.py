@@ -4,6 +4,9 @@
 The first boot starts no program. CranOS prepares all of them, and nothing of it is on the screen, in the
 sound or in the network. After a power off the first click continues each program. An older CranOS starts
 it from the common Linux.
+
+One program holds a file of the graphics card, so CranOS cannot keep it. After its first use it waits in the
+memory and stands still, also after a power off.
 """
 import argparse
 from pathlib import Path
@@ -25,9 +28,16 @@ from test_rust_app import Desktop
 sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
 
 # This program asks the network from its start.
-TALKS, HOME = "talks", "home"
-COLORS = {TALKS: (255, 0, 135), HOME: (0, 224, 118)}
-ROWS = [f"{TALKS} {TALKS}+web+vcpus=2 Talks", f"{HOME} {HOME}+home=dir:/vol0/homes/{HOME}+vcpus=2 With a home"]
+TALKS, HOME, CARD = "talks", "home", "card"
+KEPT = (TALKS, HOME)
+COLORS = {TALKS: (255, 0, 135), HOME: (0, 224, 118), CARD: (255, 176, 0)}
+TICK = "tick of the program with the card"
+HOLDS_CARD = f"""mkdir -p /dev/dri
+mknod /dev/dri/held c 1 3
+exec 9<>/dev/dri/held
+while sleep 0.5; do echo "{TICK}" > /dev/ttyS0; done &"""
+ROWS = [f"{TALKS} {TALKS}+web+vcpus=2 Talks", f"{HOME} {HOME}+home=dir:/vol0/homes/{HOME}+vcpus=2 With a home",
+        f"{CARD} {CARD}+web+vcpus=2 With the card"]
 
 
 class Record:
@@ -79,6 +89,30 @@ class Session:
         state = self.d.get("/vm/snapshots")
         slots = state["store"].get("slots", []) if not state["saving"] else []
         return {slot["app_key"].partition("/")[0]: slot.get("prepared", False) for slot in slots}
+
+    def waiting(self):
+        """The program that waits in the memory, without its version."""
+        return ((self.d.get("/vm/snapshots")["prepare"]["waiting"] or {}).get("app_key") or "").partition("/")[0]
+
+    def stands_still(self):
+        """CARD waits for the click and its processors do nothing."""
+        wait_for("program that waits", lambda: self.waiting() == CARD, 120, 0.3)
+        self.nobody_sees()
+        time.sleep(1)
+        ticks = self.text().count(TICK)
+        time.sleep(5)
+        assert ticks and self.text().count(TICK) == ticks, (ticks, self.text().count(TICK))
+        return ticks
+
+    def opens_waiting(self, limit):
+        ticks = self.stands_still()
+        surface = self.d.get("/vm/snapshots")["prepare"]["waiting"]["surface"]
+        opened, ms, lines = self.click(CARD)
+        assert opened == surface and "a person opened" in lines, (surface, opened, lines[-2000:])
+        assert ms < limit, ms
+        wait_for("work after the click", lambda: self.text().count(TICK) > ticks, 5)
+        print(f"PASS the program that CranOS cannot keep shows its window after {ms:.0f} ms", flush=True)
+        return opened
 
     def nobody_sees(self):
         window = self.d.get("/vm/window")
@@ -136,18 +170,21 @@ class Session:
 
 
 def first_boot(s, record):
-    s.prepared(COLORS, 240)
+    s.prepared(KEPT, 240)
+    wait_for("one try", lambda: "'With the card' cannot be kept" in s.text(), 120)
     ready = [line for line in s.text().splitlines() if "[prepare]" in line]
     print("\n".join(ready), flush=True)
-    assert sum("is ready after" in line for line in ready) == len(COLORS), ready
+    assert sum("is ready after" in line for line in ready) == len(KEPT), ready
+    time.sleep(5)
+    assert not s.waiting() and s.text().count("'With the card' starts") == 1, s.d.get("/vm/snapshots")
     assert not record.count(), record.count()
     print("PASS CranOS prepared the programs. No window, no message, no packet", flush=True)
 
 
 def second_boot(s, record, limit):
-    wait_for("open store", lambda: len(s.copies()) >= len(COLORS), 60)
+    wait_for("open store", lambda: len(s.copies()) >= len(KEPT), 60)
     # The programs of the last boot come back into the memory first.
-    wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(COLORS), 90)
+    wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(KEPT), 90)
     assert not record.count(), record.count()
     talks = s.instant(TALKS, limit)
     wait_for("packet after the click", record.count, 10)
@@ -183,6 +220,18 @@ def second_boot(s, record, limit):
     assert "a person opened" in lines, lines[-2000:]
     print(f"PASS a click takes over a preparation, picture after {ms:.0f} ms", flush=True)
     assert s.copies().get(TALKS) is False, s.copies()
+    s.end(surface, "quit")
+
+    # Nobody used the program with the card before. From now on it waits.
+    card, _, lines = s.click(CARD)
+    assert "forked 'base:" in lines, lines[-3000:]
+    s.end(card, "quit")
+    s.end(s.opens_waiting(limit), "quit")
+    s.stands_still()
+
+
+def third_boot(s, limit):
+    s.opens_waiting(limit)
 
 
 def keys(s):
@@ -201,7 +250,8 @@ def main():
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
         record = Record(tmp)
-        images = [make_program(tmp, TALKS, record.body()), make_program(tmp, HOME, "echo start >> $HOME/starts")]
+        images = [make_program(tmp, TALKS, record.body()), make_program(tmp, HOME, "echo start >> $HOME/starts"),
+                  make_program(tmp, CARD, HOLDS_CARD)]
         (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in ROWS))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
@@ -210,7 +260,8 @@ def main():
             for _ in range(2048):
                 out.write(b"\1" * (1 << 20))
         build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        for number, boot in enumerate([lambda s: first_boot(s, record), lambda s: second_boot(s, record, args.limit)]):
+        for number, boot in enumerate([lambda s: first_boot(s, record), lambda s: second_boot(s, record, args.limit),
+                                       lambda s: third_boot(s, args.limit)]):
             proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384, network=True,
                                          more=record.option)
             try:

@@ -59,8 +59,6 @@ struct SessionLease {
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
     documents: Vec<OpenDocument>,
-    /// Grants of files that the person opened in an earlier session. See `opened_files`.
-    remembered: Vec<u64>,
     /// The file bridge of this guest came from an earlier CranOS. It cannot save a document.
     old_bridge: bool,
 }
@@ -189,7 +187,6 @@ impl Lease {
             mounts,
             grants,
             documents: Vec::new(),
-            remembered: Vec::new(),
             old_bridge: false,
         };
         if change && !other_writer(&guard, id, &session.grants[0].target) {
@@ -296,14 +293,15 @@ pub fn keeps_home(guest: Binding) -> bool {
     GRANTS.lock().iter().any(|s| s.id == guest && s.dir_home.is_some())
 }
 
-/// The person takes a file of an earlier session back from the guests that `is_in` names.
+/// The person takes a file from the guests that `is_in` names. A guest that can change the file keeps it
+/// until its end, so no save fails.
 pub fn take_back(number: u64, is_in: impl Fn(Binding) -> bool) {
+    let taken = |g: &DynamicGrant| g.id == number && !g.writable;
     let guests: Vec<Binding> =
-        GRANTS.lock().iter().filter(|s| s.remembered.contains(&number)).map(|s| s.id).collect();
+        GRANTS.lock().iter().filter(|s| s.grants.iter().any(taken)).map(|s| s.id).collect();
     for guest in guests.into_iter().filter(|guest| is_in(*guest)) {
         if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest) {
-            session.remembered.retain(|n| *n != number);
-            session.grants.retain(|g| g.id != number);
+            session.grants.retain(|g| !taken(g));
         }
     }
 }
@@ -341,8 +339,6 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         .find(|g| g.target == target && g.is_dir == is_dir)
     {
         let (grant, path) = (existing.id, format!("/grants/{}/{}", existing.id, existing.display_name));
-        // The person opened it in this session too, so it stays until the end of the session.
-        sess.remembered.retain(|number| *number != grant);
         if change {
             sess.allow_changes(grant);
         }
@@ -516,7 +512,6 @@ fn give_back(guest: Binding, grant: DynamicGrant, mark: &[u8], res: Result<VfsMe
     if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest)
         && session.grants.iter().all(|g| g.id != grant.id)
     {
-        session.remembered.push(grant.id);
         session.add(grant);
     }
     VfsReply { arg1: answer.arg1 & !FLAG_WRITABLE, payload: Vec::new(), ..VfsReply::from_raw(OP_STAT, Ok(answer)) }

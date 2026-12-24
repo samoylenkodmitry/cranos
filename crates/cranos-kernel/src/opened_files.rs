@@ -34,25 +34,27 @@ struct Look {
 }
 
 struct State {
-    files: Option<OpenedFiles>,
+    files: OpenedFiles,
     waiting: VecDeque<Look>,
     ticket: Option<RpcTicket>,
 }
 
-static STATE: SpinMutex<State> = SpinMutex::new(State { files: None, waiting: VecDeque::new(), ticket: None });
+static STATE: SpinMutex<State> = SpinMutex::new(State { files: OpenedFiles::new(), waiting: VecDeque::new(), ticket: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 fn store_path() -> String {
     format!("/esp/EFI/cranos/{STORE_FILE_NAME}")
 }
 
-/// Runs `work` with the list. The first call reads the list from the boot volume.
+/// Reads the list from the boot volume. The desktop calls this once, before the first program starts.
+pub fn restore() {
+    if let Ok(bytes) = fat32::read_file(&store_path(), MAX_BYTES + 1) {
+        STATE.lock().files = OpenedFiles::decode(&bytes);
+    }
+}
+
 fn with<T>(work: impl FnOnce(&mut OpenedFiles) -> T) -> T {
-    let mut state = STATE.lock();
-    let files = state.files.get_or_insert_with(|| {
-        fat32::read_file(&store_path(), MAX_BYTES + 1).map(|bytes| OpenedFiles::decode(&bytes)).unwrap_or_default()
-    });
-    work(files)
+    work(&mut STATE.lock().files)
 }
 
 /// Changes the list, and writes it when `work` returns `true`.
@@ -182,7 +184,7 @@ pub fn list() -> Vec<ProgramFiles> {
     })
 }
 
-/// The person takes this file away from the program. A program that runs loses it too.
+/// The person takes this file away from the program, also from one that runs and only reads it.
 pub fn forget(program: &str, number: u64) {
     change(|files| files.forget(program, number));
     crate::vfs_ro::take_back(number, |guest| live_window::containers_of(guest, 0).iter().any(|key| key == program));

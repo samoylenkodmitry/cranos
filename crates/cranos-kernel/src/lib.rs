@@ -2260,6 +2260,7 @@ fn kernel_main(
         driver_host::restore();
         dev_loop::restore();
         live_window::restore_catalog();
+        opened_files::restore();
     }
     trace.mark("catalog");
     // The ESP and its application manifests use NVMe directly. Only a

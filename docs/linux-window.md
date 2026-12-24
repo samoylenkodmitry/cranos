@@ -214,6 +214,20 @@ An image from an older builder gets a link as a small page and a file as before.
 
 The [boot test](../scripts/test_guest_documents_boot.py) covers a full volume, a power cut in the middle of a save, two programs with one file and a volume that is read-only.
 
+## Files of earlier sessions
+
+A program with a folder home can read a file again after its next start, for example for a restored tab or for its list of recent files. CranOS keeps the last 50 files that the person opened in each program, for 30 days after the last open. The program gets such a file for reading only. The right to change it needs a new open.
+
+- The address `/grants/<number>/<name>` stays the same. The number is a hash of the volume and the path with a secret of this installation.
+- The file must still be the same one. The storage service tells its number in the file system and the time of its birth. A new file with the old name needs a new open. A save by the program itself keeps the file in the list.
+- FAT and exFAT give a file another number after each mount, so these files need a new open after a restart of the computer.
+- A temporary session and a home in an image get no file and add none. A folder that the person opened is not in the list. A file of a mounted folder has no entry either.
+- **Settings**, **Applications**, **Files of Earlier Sessions** shows the files of each program. **Forget** takes a file away at once. A document that the program can change stays open until the end of the session.
+- The list is `EFI/cranos/OPENLIST.DAT` on the boot volume. Programs and the HTTP service cannot read it. The list of a program ends when the person removes the program.
+- An older `STORAGE.CPO` tells no mark, so CranOS remembers nothing.
+
+The [boot test](../scripts/test_opened_files_boot.py) covers a missing disk, a new file with an old name and the Trash.
+
 ## Messages of programs
 
 A program sends a message with `org.freedesktop.Notifications`, for example with `notify-send`. The guest has a session bus for its programs. The daemon of the bus starts with the first program that connects. The service [`cranos_notify`](../scripts/linux_app/cranos_notify.c) starts with the first message. It sends the title, the text and a small picture to the desktop as a [request](../crates/cranos-runtime/src/guest_request.rs).

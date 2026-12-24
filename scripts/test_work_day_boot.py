@@ -13,6 +13,7 @@ pkgbuilder.img from linux_app/build_pkgbuilder.py and the CranOS guest kernel.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import secrets

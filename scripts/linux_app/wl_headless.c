@@ -2699,7 +2699,7 @@ static void poll_host_clipboard(struct server_state *srv);
 
 static int has_window(const struct server_state *srv) {
     const struct surface_state *s;
-    wl_list_for_each(s, &srv->surfaces, link) {
+    wl_list_for_each(s, &srv->surfaces, all_link) {
         if (s->v2_mapped || (s->xdg_toplevel && s->mapped))
             return 1;
     }

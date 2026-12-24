@@ -435,8 +435,6 @@ fn lock_page(shared: &Shared) {
 
 /// The tag of the choice of the city.
 pub const TIME_ZONE: &str = "time:zone";
-/// Tag of the page that installs programs.
-pub const INSTALLER: &str = "settings:installer";
 /// Tag of the page that shows the state of the computer.
 pub const DIAGNOSTICS: &str = "settings:triage";
 
@@ -444,7 +442,6 @@ pub const DIAGNOSTICS: &str = "settings:triage";
 pub fn show_setting(s: &mut UiShared, tag: &'static str) {
     let page = match tag {
         TIME_ZONE => SystemTab::General,
-        INSTALLER => SystemTab::Installer,
         DIAGNOSTICS => SystemTab::Triage,
         _ => return,
     };

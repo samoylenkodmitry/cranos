@@ -61,7 +61,7 @@ pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, wai
         return Access::Wait;
     }
     match storage_bridge::active_service_vol(&vol) {
-        Some((_, true)) if !storage_bridge::can_replace() => read("The file STORAGE.CPO is older than the desktop."),
+        Some((_, true)) if !storage_bridge::can_replace(&vol) => read("The file STORAGE.CPO is older than the desktop."),
         Some((_, true)) => taken(target, guest).map_or(Access::Change, Access::Read),
         _ => read("The volume is read-only."),
     }

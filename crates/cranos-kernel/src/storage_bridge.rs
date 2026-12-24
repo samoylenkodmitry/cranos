@@ -628,9 +628,10 @@ pub fn marks_homes() -> bool {
     main_service().marks_homes.load(Ordering::Acquire)
 }
 
-/// Returns true when the running service can replace a document in one step (`OP_REPLACE`).
-pub fn can_replace() -> bool {
-    main_service().can_replace.load(Ordering::Acquire)
+/// Returns true when the service of this volume can replace a document in one step (`OP_REPLACE`).
+pub fn can_replace(vol_name: &str) -> bool {
+    let service = active_service_vol(vol_name).and_then(|(generation, _)| service_with(generation));
+    service.is_some_and(|service| service.can_replace.load(Ordering::Acquire))
 }
 
 /// Counts the hypercalls that the storage program repeats after a page fault.

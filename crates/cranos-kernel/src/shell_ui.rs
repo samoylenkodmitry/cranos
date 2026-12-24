@@ -11,6 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
 use cranos_runtime::session_end::{Goal, View};
@@ -327,6 +328,15 @@ fn link_symbol(link: Option<&crate::net::DesktopLink>) -> Symbol {
     }
 }
 
+/// Symbol and color of a battery.
+fn battery_look(supply: Supply, battery: &Battery) -> (Symbol, Option<Color>) {
+    let symbol = match battery.flow {
+        Flow::Charging => Symbol::BatteryCharging,
+        _ => Symbol::Battery((battery.percent + 12) / 25),
+    };
+    (symbol, (!supply.plugged && battery.percent <= battery::LOW[0]).then(|| palette().red))
+}
+
 #[composable(no_skip)]
 fn BarStatus(shared: &Shared) {
     use crate::gpu_status::GpuStatus;
@@ -412,6 +422,11 @@ fn BarStatus(shared: &Shared) {
 
     let open = s.desktop.power_menu_open;
     let run = Rc::new(change(shared, move |d| d.power_menu_open = !open));
+    if let Some((supply, Some(battery))) = crate::battery::supply().map(|supply| (supply, supply.battery)) {
+        let (symbol, tint) = battery_look(supply, &battery);
+        let run = Rc::clone(&run) as Rc<dyn Fn()>;
+        status("bar:battery", "Battery", symbol, tint, format!("{} %", battery.percent), open, run);
+    }
     status("bar:control", "Control Center", Symbol::Controls, None, String::new(), open, run);
     let open = s.desktop.calendar.is_some();
     let show = change(shared, move |d| {
@@ -896,17 +911,24 @@ fn shortcut_hint(shortcut: cranpose::menu_host::KeyShortcut) -> String {
 
 const CONTROL_CENTER_W: f32 = 328.0;
 const CONTROL_CENTER_H: f32 = 382.0;
+const BATTERY_GROUP_H: f32 = 66.0;
+const BRIGHTNESS_GROUP_H: f32 = 66.0;
 
 /// Panel with the switches that the menu bar had in separate buttons before.
 #[composable(no_skip)]
 fn ControlCenter(shared: &Shared, s: &UiShared) {
     use crate::gpu_status::GpuStatus;
     let d = &s.desktop;
+    let supply = crate::battery::supply();
+    let brightness = crate::brightness::percent();
+    let height = CONTROL_CENTER_H
+        + if supply.is_some() { BATTERY_GROUP_H } else { 0.0 }
+        + if brightness.is_some() { BRIGHTNESS_GROUP_H } else { 0.0 };
     let place = Rect {
         x: d.screen_w - CONTROL_CENTER_W - GAP,
         y: TOP_BAR_H + GAP,
         width: CONTROL_CENTER_W,
-        height: CONTROL_CENTER_H.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
+        height: height.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
     };
     let link = s.sys.link.clone().filter(|_| !s.airgap_mode);
     let network = match &link {
@@ -1017,6 +1039,24 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         );
                     },
                 );
+                if let Some(supply) = supply {
+                    let percent = supply.battery.map(|battery| format!("{} %", battery.percent));
+                    ControlGroup("Battery".into(), percent.unwrap_or_default(), move || {
+                        let style = text(palette().label_secondary, size::SMALL);
+                        Label(battery::describe(supply), style, Modifier::empty().test_tag("control:battery"));
+                    });
+                }
+                if let Some(percent) = brightness {
+                    let bright = Rc::clone(&shared);
+                    ControlGroup("Brightness".into(), format!("{percent} %"), move || {
+                        let bright = Rc::clone(&bright);
+                        let value = f32::from(percent) / 100.0;
+                        Slider("control:brightness".into(), "Brightness".into(), value, true, move |value| {
+                            crate::brightness::set(libm::roundf(value * 100.0) as u8);
+                            bright.borrow_mut().notify();
+                        });
+                    });
+                }
                 let sound = Rc::clone(&shared);
                 ControlGroup("Sound".into(), format!("{} %", audio.volume_pct), move || {
                     SoundRow(&sound, audio);

@@ -59,7 +59,8 @@ fn Icons() {
         Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
-        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info, Symbol::Bell,
+        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info, Symbol::Battery(0), Symbol::Battery(1),
+        Symbol::Battery(2), Symbol::Battery(3), Symbol::Battery(4), Symbol::BatteryCharging, Symbol::Bell,
     ];
     for (i, symbol) in symbols.into_iter().enumerate() {
         let (col, row) = ((i % 16) as f32, (i / 16) as f32);

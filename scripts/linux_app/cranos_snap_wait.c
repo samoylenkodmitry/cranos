@@ -24,6 +24,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/random.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,6 +34,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -204,14 +207,18 @@ static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
     }
 }
 
-static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
-                               int before_launch) {
+static void apply_clone_clock(const struct cranos_snap_cookie *c) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
         ts.tv_sec = (time_t)c->epoch_secs;
         ts.tv_nsec = 0;
         (void)clock_settime(CLOCK_REALTIME, &ts);
     }
+}
+
+static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
+                               int before_launch) {
+    apply_clone_clock(c);
     int rfd = open("/dev/urandom", O_WRONLY);
     if (rfd >= 0) {
         ssize_t wr = write(rfd, c->rng64, sizeof(c->rng64));
@@ -1036,6 +1043,52 @@ static int run_wait_socket(int argc, char **argv, int idx) {
     }
 }
 
+/* The host boots this PID 1 from the initramfs with both block devices absent.
+ * The kernel has registered its platform slots. No application file has been read.
+ * Each clone gets its own devices before the normal /init probes the root disk. */
+static int run_linux_base(void) {
+    static struct cranos_snap_cookie cookie __attribute__((aligned(4096)));
+    memcpy(cookie.magic, "CRNSCKY1", 8);
+    cookie.version = SNAPSHOT_COOKIE_VERSION;
+    if (mlock(&cookie, sizeof cookie) != 0) return 1;
+    if (vmcall2(HC_SNAPSHOT_READY, (uintptr_t)&cookie,
+                SNAP_FLAG_BASE_TEMPLATE | SNAP_FLAG_EXIT_AFTER_CAPTURE) != 1 ||
+        !cookie.restore_gen) return 1;
+
+    (void)mkdir("/dev", 0755);
+    (void)mkdir("/sys", 0755);
+    if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0 ||
+        mount("sysfs", "/sys", "sysfs", 0, NULL) != 0) return 1;
+    /* The booted topology stays fixed. Only this clone inherits this CPU mask. */
+    cpu_set_t mask, actual;
+    CPU_ZERO(&mask);
+    for (unsigned int cpu = 0; cpu < 32; ++cpu)
+        if (cookie.flags & (1U << cpu)) CPU_SET(cpu, &mask);
+    if (sched_setaffinity(0, sizeof mask, &mask) != 0 ||
+        sched_getaffinity(0, sizeof actual, &actual) != 0 ||
+        !CPU_EQUAL(&mask, &actual)) return 1;
+    apply_clone_clock(&cookie);
+    /* A cloned random generator must absorb host entropy before any app starts. */
+    int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
+    struct {
+        int entropy_count;
+        int buf_size;
+        uint64_t seed[4];
+    } entropy = { .entropy_count = 256, .buf_size = sizeof cookie.rng64 };
+    memcpy(entropy.seed, cookie.rng64, sizeof entropy.seed);
+    if (fd < 0 || ioctl(fd, RNDADDENTROPY, &entropy) != 0 ||
+        ioctl(fd, RNDRESEEDCRNG, 0) != 0) return 1;
+    explicit_bzero(&entropy, sizeof entropy);
+    explicit_bzero(cookie.rng64, sizeof cookie.rng64);
+    close(fd);
+    /* A kernel with virtio-mmio built in saw empty slots. A modular kernel
+     * will probe them when /init loads the driver. */
+    (void)bind_unbound_virtio_mmio_devices();
+    if (umount("/sys") != 0 || umount("/dev") != 0) return 1;
+    execl("/init", "/init", (char *)NULL);
+    return 1;
+}
+
 static int run_base_template(void) {
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -1177,6 +1230,8 @@ static void ask_program(struct kept_program kept, char *zone, size_t size) {
 }
 
 int main(int argc, char **argv) {
+    if (getpid() == 1 && argc == 2 && !strcmp(argv[1], "--linux-base"))
+        return run_linux_base();
     int exit_after_capture = 0;
     int test_init = 0;
     int live_session = 0;

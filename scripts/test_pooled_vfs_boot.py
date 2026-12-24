@@ -268,7 +268,7 @@ def build_data_disk(
 
 
 def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib: int = 8192, volumes=(), more=(),
-               variables: Path | None = None):
+               variables: Path | None = None, network: bool = False):
     code, template = ovmf_paths()
     vars_fd = tmp / "vars.fd"
     shutil.copyfile(variables or template, vars_fd)
@@ -289,7 +289,7 @@ def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib:
         "-device", "nvme,drive=esp,serial=PVFSESP",
         "-drive", f"id=data,if=none,format=raw,file={disk}",
         "-device", "nvme,id=disk,drive=data,serial=PVFSDATA",
-        "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080",
+        "-netdev", f"user,id=n,restrict={'off' if network else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080",
         "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0",
         "-vga", "std",
         "-display", "none",

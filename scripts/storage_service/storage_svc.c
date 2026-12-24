@@ -34,6 +34,7 @@
 #include "home_marks.h"
 
 #define HC_SHUTDOWN          0xC4A00003ULL
+#define HC_CLOCK             0xC4A00005ULL
 #define HC_STORAGE_SVC_HELLO 0xC4A00015ULL
 #define HC_STORAGE_SVC_RECV  0xC4A00016ULL
 #define HC_STORAGE_SVC_SEND  0xC4A00017ULL
@@ -1026,6 +1027,15 @@ static int handle_rpc(uint8_t *buf) {
     return 0;
 }
 
+/* The dates of new files come from the clock of this service. CranOS can get the right time from the
+ * network after the start of the service. An older CranOS answers with -1. */
+static void follow_clock(void) {
+    struct timespec now, right = {.tv_sec = (time_t)vmcall2(HC_CLOCK, 0, 0)};
+    if (right.tv_sec <= 0 || clock_gettime(CLOCK_REALTIME, &now) != 0) return;
+    /* The answer has whole seconds. */
+    if (labs((long)(right.tv_sec - now.tv_sec)) >= 2) clock_settime(CLOCK_REALTIME, &right);
+}
+
 int main(void) {
     mkdir("/proc", 0755);
     mkdir("/sys", 0755);
@@ -1079,6 +1089,7 @@ int main(void) {
         if (memmem(buf + VFS_HEADER_BYTES, rd_u32(buf + 20), STORAGE_TEST_CRASH_NAME,
                    sizeof(STORAGE_TEST_CRASH_NAME) - 1)) vmcall2(HC_SHUTDOWN, 1, 0);
 #endif
+        if (!only_reads(rd_u16(buf + 4))) follow_clock();
         int should_exit = handle_rpc(buf);
         uint32_t out_pay = rd_u32(buf + 20);
         buffer_call(HC_STORAGE_SVC_SEND, buf, VFS_HEADER_BYTES + out_pay);

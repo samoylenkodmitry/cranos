@@ -80,6 +80,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod linux_base;
 pub mod llm_worker;
 pub mod lock;
 #[cfg(all(
@@ -126,6 +127,7 @@ pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;
 pub mod touchpad;
+pub mod unix_clock;
 pub mod usb_adb;
 pub mod usb_generic;
 pub mod usb_hub;

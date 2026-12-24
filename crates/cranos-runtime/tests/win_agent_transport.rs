@@ -934,6 +934,37 @@ fn fresh_helper_restart_reconciles_surviving_app_and_resumes_commit_seq_for_firs
 }
 
 #[test]
+fn a_program_that_the_ended_guest_did_not_get_waits_for_the_next_guest() {
+    let mut inbox = WindowsLaunchInbox::new();
+    let open = |inbox: &mut WindowsLaunchInbox, name: &str| {
+        inbox.enqueue(name.into(), format!("{name}.exe"), vec!["a.txt".into()], "C:\\Docs".into())
+    };
+    let ready = |env| {
+        let mut ctrl = WindowsEnvController::new(EnvId(env));
+        ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+        assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+        ctrl
+    };
+    let mut old = ready(1);
+    let opened = open(&mut inbox, "Editor");
+    let waits = open(&mut inbox, "Viewer");
+    assert_eq!(inbox.dispatch_next(&mut old, |_| true), Some(opened));
+    inbox.guest_ended();
+    assert!(inbox.pending().map(|(run, _)| run).eq([waits]));
+
+    let later = open(&mut inbox, "Player");
+    let mut new = ready(2);
+    for (run, name) in [(waits, "Viewer.exe"), (later, "Player.exe")] {
+        let sent = inbox.dispatch_next(&mut new, |cmd| {
+            assert_eq!((cmd.exe_path.as_str(), cmd.args.len(), cmd.working_dir.as_str()), (name, 1, "C:\\Docs"));
+            true
+        });
+        assert_eq!(sent, Some(run));
+    }
+    assert_eq!(inbox.dispatch_next(&mut new, |_| true), None);
+}
+
+#[test]
 fn cancelling_a_pending_launch_keeps_only_its_sibling_on_the_guest_stream() {
     let mut bridge = GuestEthBridge::new(GUEST_MAC);
     let mut srv = LocalTcpServer::new(WIN_AGENT_TCP_PORT);
@@ -1186,6 +1217,7 @@ fn windows_resize_request_end_to_end_backpressure_refused_resize_and_reconnect()
         } => (host_id, host_token),
         other => panic!("expected Mapped, got {other:?}"),
     };
+    assert!(table.by_host_id(host_id).unwrap().has_frame, "Windows draws the title bar");
     assert!(table.set_window_numbered_resizes(host_id, true));
 
     let negotiated_caps = guest_proto::FIRST_PROOF_AGENT_CAPS & FIRST_PROOF_HOST_CAPS;

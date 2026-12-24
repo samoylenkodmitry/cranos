@@ -7,8 +7,10 @@ extern crate alloc;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, PlatformSnapshot, SnapshotChunkDesc, SnapshotImage, SnapshotManifest,
-    SnapshotStoreSlot, VcpuSnapshot, encode_store_index, newest_store_index,
+    SnapshotStoreIndex, SnapshotStoreSlot, VcpuSnapshot, encode_disk_snapshot, encode_store_index, newest_store_index,
+    sha256_chunk,
 };
+use cranos_runtime::kept_memory::Rules;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vm_snapshot_host::LiveVmSnapshot;
@@ -20,8 +22,6 @@ pub(crate) use kprintln;
 
 #[path = "../../cranos-kernel/src/chunk_reader.rs"]
 mod chunk_reader;
-#[path = "../../cranos-kernel/src/chunk_writer.rs"]
-mod chunk_writer;
 #[path = "../../cranos-kernel/src/spare_work.rs"]
 mod spare_work;
 #[path = "../../cranos-kernel/src/sync.rs"]
@@ -47,8 +47,6 @@ struct Disk {
     /// The one command that the drive has now. It ends before the next command, also when nobody waits
     /// for its answer.
     in_flight: Option<Command>,
-    /// The writes of the second queue without an answer.
-    sent: Vec<Sent>,
     /// This write and all later ones fail.
     failing_write: usize,
     flushes_fail: bool,
@@ -104,15 +102,6 @@ struct Disk {
     notices: Vec<String>,
 }
 
-struct Sent {
-    number: usize,
-    at: u64,
-    data: Vec<u8>,
-    ready: u64,
-    /// Nobody waits for the answer.
-    lost: bool,
-}
-
 /// The parts of a write. A flush has none.
 type Command = Option<Vec<(u64, Vec<u8>)>>;
 
@@ -121,7 +110,6 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     unflushed: Vec::new(),
     flushed: Vec::new(),
     in_flight: None,
-    sent: Vec::new(),
     failing_write: usize::MAX,
     flushes_fail: false,
     resets: 0,
@@ -203,6 +191,10 @@ mod mem {
         free: Vec<u64>,
     }
     pub static RAM: Mutex<Ram> = Mutex::new(Ram { last: 0, owned: BTreeMap::new(), free: Vec::new() });
+    pub static FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4 << 30);
+    pub fn free_guest_ram_bytes() -> usize {
+        FREE.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn next_sparse_vm_id() -> SparseVmId {
         let mut ram = RAM.lock().unwrap();
         ram.last += 1;
@@ -530,22 +522,12 @@ mod nvme {
         disk: OpenDisk,
         range: (u64, usize),
         ready: u64,
-        /// The number of a write. `Err`: the drive refuses it.
-        write: Option<Result<usize>>,
     }
-    pub struct Piece(Vec<u8>);
-    pub struct Blank;
+    pub struct Answer(Vec<u8>);
 
-    impl Piece {
+    impl Answer {
         pub fn bytes(&self) -> &[u8] {
             &self.0
-        }
-    }
-
-    impl Blank {
-        pub fn fill(self, from: &[u8]) -> Piece {
-            assert!(from.len() <= super::MIB / 2);
-            Piece(from.to_vec())
         }
     }
 
@@ -560,83 +542,34 @@ mod nvme {
             disk().most
         }
         pub fn read(&mut self, at: u64, len: usize, urgent: bool) -> Result<Option<Ticket>> {
-            self.start(at, len, urgent, None)
-        }
-        pub fn write(&mut self, at: u64, piece: &Piece, urgent: bool) -> Result<Option<Ticket>> {
-            self.start(at, piece.0.len(), urgent, Some(piece))
-        }
-        pub fn blank(&mut self) -> Result<Option<Blank>> {
-            self.0.check().map(|()| Some(Blank))
-        }
-        pub async fn flush(&mut self) -> Result<()> {
-            let mut job = Job::flush(self.0).without_wait();
-            loop {
-                if let Some((_, answer)) = job.poll() {
-                    return answer.map(drop);
-                }
-                cranos_runtime::checkpoint().await;
-            }
-        }
-        fn start(&self, at: u64, len: usize, urgent: bool, piece: Option<&Piece>) -> Result<Option<Ticket>> {
             self.0.check()?;
             let mut disk = disk();
-            // The driver starts no write before the end of a lost one.
-            if disk.on_their_way == if urgent { 16 } else { 4 }
-                || piece.is_some() && disk.sent.iter().any(|sent| sent.lost)
-            {
+            if disk.on_their_way == if urgent { 16 } else { 4 } {
                 return Ok(None);
             }
             disk.on_their_way += 1;
             disk.most = disk.most.max(disk.on_their_way);
             disk.drive_free = disk.drive_free.max(disk.now) + disk.read_ns * len as u64 / (2 * super::MIB as u64);
-            let ready = disk.drive_free;
-            let write = piece.map(|piece| {
-                disk.writes += 1;
-                if disk.writes > disk.failing_write {
-                    return Err("the NVMe command failed");
-                }
-                let number = disk.writes;
-                disk.sent.push(super::Sent { number, at, data: piece.0.clone(), ready, lost: false });
-                Ok(number)
-            });
-            Ok(Some(Ticket { disk: self.0, range: (at, len), ready, write }))
+            Ok(Some(Ticket { disk: self.0, range: (at, len), ready: disk.drive_free }))
         }
     }
 
     impl Ticket {
-        pub fn poll(&mut self) -> Option<Result<Piece>> {
+        pub fn poll(&mut self) -> Option<Result<Answer>> {
             if disk().silent || disk().now < self.ready {
                 return None;
             }
-            let Some(write) = self.write else { return Some(self.disk.read(&[self.range]).map(Piece)) };
-            Some(self.disk.check().and(write).map(|number| {
-                disk().end_writes(|sent| sent.number == number);
-                Piece(Vec::new())
-            }))
+            Some(self.disk.read(&[self.range]).map(Answer))
         }
     }
 
     impl Drop for Ticket {
         fn drop(&mut self) {
-            let mut disk = disk();
-            disk.on_their_way -= 1;
-            if let Some(Ok(number)) = self.write {
-                disk.sent.iter_mut().filter(|sent| sent.number == number).for_each(|sent| sent.lost = true);
-            }
+            disk().on_their_way -= 1;
         }
     }
 
     impl super::Disk {
-        /// The drive has written this data into its cache.
-        pub fn end_writes(&mut self, ends: impl Fn(&super::Sent) -> bool) {
-            let (ended, sent) = core::mem::take(&mut self.sent).into_iter().partition(ends);
-            self.sent = sent;
-            for super::Sent { at, data, .. } in ended {
-                self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
-                self.unflushed.push((at, data));
-            }
-        }
-
         pub fn end_command(&mut self) {
             match self.in_flight.take() {
                 None => {}
@@ -657,12 +590,7 @@ mod nvme {
     pub mod background {
         /// The driver takes the answer of the drive.
         pub fn poll() -> bool {
-            let mut disk = crate::disk();
-            disk.end_command();
-            if !disk.silent {
-                let now = disk.now;
-                disk.end_writes(|sent| sent.lost && sent.ready <= now);
-            }
+            crate::disk().end_command();
             true
         }
     }
@@ -740,6 +668,12 @@ mod read_later {
     }
 }
 
+mod prepare {
+    pub fn is_running() -> bool {
+        false
+    }
+}
+
 mod vm_snapshot_host {
     use cranos_runtime::{frame_pool::SparseVmId, vm_snapshot::SnapshotManifest};
     use std::sync::Arc;
@@ -767,6 +701,7 @@ mod vm_snapshot_host {
         ) -> Self {
             Self { manifest, chunk_frames, id }
         }
+        pub fn set_prepared(&self, _: bool) {}
     }
     pub fn get_snapshot(_: &str) -> Option<Arc<LiveVmSnapshot>> {
         None
@@ -801,17 +736,56 @@ fn manifest_of(key: &str, chunks: usize) -> SnapshotManifest {
     }
 }
 
-/// The memory of a closed program. All chunks have the same pattern.
+/// The memory of a program begins with `fill`. LZ4 finds no pattern in it, so it keeps its size on the disk.
+/// From [`SPARSE`] on the memory is empty behind its first block.
+fn memory(fill: u8) -> &'static [u8] {
+    static ALL: Mutex<Vec<(u8, &[u8])>> = Mutex::new(Vec::new());
+    let mut all = ALL.lock().unwrap();
+    if let Some((_, memory)) = all.iter().find(|(of, _)| *of == fill) {
+        return memory;
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut memory: Vec<u8> = (0..2 * MIB / 8)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state ^ u64::from(fill)).to_le_bytes()
+        })
+        .collect();
+    if fill >= SPARSE {
+        memory[256 * 1024..].fill(0);
+    }
+    memory[0] = fill;
+    let memory = memory.leak();
+    all.push((fill, memory));
+    memory
+}
+
+const SPARSE: u8 = 200;
+
+/// The memory of a closed program. All chunks are the same.
 fn start_large(key: &str, fill: u8, chunks: usize) {
-    let memory: &[u8] = (0..2 * MIB).map(|i| (i >> 12) as u8 ^ fill).collect::<Vec<_>>().leak();
-    let chunk_frames = (0..chunks).map(|i| (i, memory.as_ptr() as u64)).collect();
+    start_copy(key, fill, chunks, false);
+}
+
+fn start_copy(key: &str, fill: u8, chunks: usize, prepared: bool) {
+    let chunk_frames = (0..chunks).map(|i| (i, memory(fill).as_ptr() as u64)).collect();
     let snap = LiveVmSnapshot { manifest: manifest_of(key, chunks), chunk_frames, id: SparseVmId(0) };
     save::start(save::Copy {
         snap: snap.into(),
         key: key.into(),
         image_size: 0,
         home_write_seq: 0,
+        prepared,
     });
+}
+
+/// Nobody used this program.
+fn prepare(key: &str, fill: u8) -> Result<(), ()> {
+    start_copy(key, fill, 1, true);
+    while pass() {}
+    save::is_saved(key).then_some(()).ok_or(())
 }
 
 fn start(key: &str, fill: u8) {
@@ -887,10 +861,11 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     save::abandon();
     reset_probe();
+    vm_snapshot_store::wipe::set_rules(Rules::unknown());
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
     disk.flushed = disk.data.clone();
-    (disk.unflushed, disk.in_flight, disk.sent) = (Vec::new(), None, Vec::new());
+    (disk.unflushed, disk.in_flight) = (Vec::new(), None);
     (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
@@ -1003,7 +978,6 @@ fn power_cut(kept: impl Fn(usize, usize) -> bool) {
     // A write can still reach the disk. A flush without an answer means nothing.
     disk.in_flight.take_if(|command| command.is_none());
     disk.end_command();
-    disk.end_writes(|_| true);
     disk.data = disk.flushed.clone();
     let writes = std::mem::take(&mut disk.unflushed);
     for (i, (at, data)) in writes.iter().enumerate() {
@@ -1020,8 +994,14 @@ fn power_cut(kept: impl Fn(usize, usize) -> bool) {
 
 /// Two copies, then an entry that fills the store. The next copy takes the place of "old".
 fn full_store() {
-    save("old", 1).unwrap();
-    save("other", 2).unwrap();
+    full_store_after(|| {
+        save("old", 1).unwrap();
+        save("other", 2).unwrap();
+    });
+}
+
+fn full_store_after(copies: impl FnOnce()) {
+    copies();
     let mut index = {
         let disk = disk();
         let bank = |at: u64| disk.data[at as usize..at as usize + 4096].try_into().unwrap();
@@ -1101,9 +1081,8 @@ fn a_disk_fault_at_any_step_leaves_no_half_copy() {
                     "write" => disk.failing_write = disk.writes,
                     "flush" => disk.flushes_fail = true,
                     "reset" => {
-                        // The drive forgets its commands.
+                        // The drive forgets its command.
                         disk.in_flight = None;
-                        disk.sent.clear();
                         disk.resets += 1;
                     }
                     _ => {}
@@ -1241,6 +1220,60 @@ fn a_copy_that_can_never_fit_keeps_the_others() {
     while pass() {}
     assert!(!save::is_saved("big"));
     assert_eq!(entries().len(), 3);
+}
+
+#[test]
+fn a_prepared_program_takes_no_place_of_a_person() {
+    let _lock = boot();
+    full_store();
+    assert!(prepare("ready", 4).is_err());
+    assert_eq!(entries().len(), 3);
+    assert_eq!((load("old"), load("other")), (Some(1), Some(2)));
+    assert!(disk().removed.is_empty() && disk().notices.is_empty());
+    // CranOS knows the size now and does not start this version again in vain.
+    let version = SnapshotImage { size: 1, superblock_sha256: [1; 32] }.version();
+    assert!(!vm_snapshot_store::can_prepare("ready", version));
+    assert!(vm_snapshot_store::can_prepare("ready", version + 1));
+}
+
+#[test]
+fn the_memory_of_a_person_takes_the_place_of_a_prepared_program() {
+    let _lock = boot();
+    prepare("old", 1).unwrap();
+    assert!(vm_snapshot_store::is_prepared("old"));
+    // The program with the name "old" is the only prepared one now.
+    full_store_after(|| save("other", 2).unwrap());
+    restart();
+    save("new", 3).unwrap();
+    assert_eq!((load("old"), load("other"), load("new")), (None, Some(2), Some(3)));
+    // Nobody used the program, so CranOS says nothing.
+    assert!(disk().removed.is_empty(), "{:?}", disk().removed);
+    assert!(!vm_snapshot_store::is_prepared("new"));
+}
+
+#[test]
+fn a_prepared_program_never_replaces_its_kept_memory() {
+    let _lock = boot();
+    save("one", 1).unwrap();
+    assert!(prepare("one", 2).is_err());
+    assert_eq!(load("one"), Some(1));
+    // A person closes a prepared program. Its memory belongs to the person.
+    prepare("two", 3).unwrap();
+    save("two", 4).unwrap();
+    assert_eq!(load("two"), Some(4));
+    assert!(!vm_snapshot_store::is_prepared("two"));
+}
+
+#[test]
+fn notes_of_programs_stay_after_a_restart() {
+    let _lock = boot();
+    save("one", 1).unwrap();
+    vm_snapshot_store::change_note("two", |note| (note.version, note.refused) = (7, 5));
+    while pass() {}
+    restart();
+    idle(20);
+    let notes = vm_snapshot_store::notes();
+    assert!(notes.iter().any(|note| note.key == "two" && note.refuses(7, 5)), "{notes:?}");
 }
 
 /// Runs the idle loop of the desktop for some seconds.
@@ -1512,6 +1545,23 @@ fn a_start_reads_its_memory_a_second_time_after_an_error() {
 }
 
 #[test]
+fn a_boot_loads_copies_into_half_of_the_free_memory() {
+    let _lock = boot();
+    save_large("old", 1, 6).unwrap();
+    save_large("new", 2, 6).unwrap();
+    save("small", 3).unwrap();
+    // The copy "new" does not fit, and the smaller one does.
+    mem::FREE.store(20 * MIB, Ordering::Relaxed);
+    restart();
+    idle(40);
+    assert_eq!(cached(), [("small".into(), 3)]);
+    mem::FREE.store(4 << 30, Ordering::Relaxed);
+    restart();
+    idle(40);
+    assert_eq!(cached(), [("small".into(), 3), ("new".into(), 2), ("old".into(), 1)]);
+}
+
+#[test]
 fn a_damaged_copy_does_not_continue() {
     for damaged in [0, 5] {
         let _lock = boot();
@@ -1560,55 +1610,6 @@ fn a_start_reads_its_memory_with_many_requests_at_a_time() {
     assert!(took < 14_000_000, "{took} ns");
     let disk = disk();
     assert_eq!((disk.most, disk.read_bytes), (16, 40 * MIB));
-}
-
-#[test]
-fn a_save_writes_its_memory_with_some_requests_at_a_time() {
-    let _lock = boot();
-    disk().read_ns = 500_000;
-    let began = disk().now;
-    save_large("one", 1, 20).unwrap();
-    // The drive needs 10 ms for the chunks. The desktop makes a pass each millisecond. One request in each
-    // pass would need 80 ms.
-    let took = disk().now - began;
-    assert!(took < 40_000_000, "{took} ns");
-    assert_eq!(disk().most, 4);
-    assert_eq!(load("one"), Some(1));
-}
-
-#[test]
-fn a_free_core_copies_and_hashes_the_memory_of_a_save() {
-    let _lock = boot();
-    smp::FREE_CORE.store(true, Ordering::Relaxed);
-    start_large("one", 1, 3);
-    (0..50).for_each(|_| drop(pass()));
-    assert!(disk().sent.is_empty() && disk().on_their_way == 0, "the desktop core copied the memory");
-    let mut turns = 0;
-    while pass() {
-        spare_work::run(|| true);
-        turns += 1;
-        assert!(turns < 100, "the save does not end");
-    }
-    assert!(save::is_saved("one"));
-    smp::FREE_CORE.store(false, Ordering::Relaxed);
-    assert_eq!(load("one"), Some(1));
-}
-
-#[test]
-fn a_late_core_of_an_ended_save_writes_nothing() {
-    let _lock = boot();
-    smp::FREE_CORE.store(true, Ordering::Relaxed);
-    start_large("one", 9, 3);
-    while !spare_work::is_busy() {
-        pass();
-    }
-    let writes = disk().writes;
-    save::cancel("one");
-    core_works();
-    assert_eq!(disk().writes, writes);
-    smp::FREE_CORE.store(false, Ordering::Relaxed);
-    save("one", 3).unwrap();
-    assert_eq!(load("one"), Some(3));
 }
 
 #[test]
@@ -1662,13 +1663,69 @@ fn a_free_core_copies_and_checks_the_memory() {
     assert_eq!((start.pass(), disk().unreadable), (Some(None), 1));
 }
 
+/// All memory of a program after its load.
+fn load_all(key: &str) -> Option<Vec<u8>> {
+    let snapshot = wait(load_snapshot(key, Expected::default(), |_| true))?;
+    let frame = |&(_, frame): &(usize, u64)| unsafe { core::slice::from_raw_parts(frame as *const u8, 2 * MIB) };
+    Some(snapshot.chunk_frames.iter().flat_map(frame).copied().collect())
+}
+
+/// The memory of most programs is empty or has a pattern.
+#[test]
+fn the_store_packs_the_memory() {
+    let _lock = boot();
+    let pages = |fill: u8| (0..2 * MIB).map(move |i| if i >> 19 == 1 { 0 } else { (i >> 12) as u8 ^ fill });
+    let chunks: Vec<&[u8]> =
+        vec![pages(3).collect::<Vec<_>>().leak(), vec![0; 2 * MIB].leak(), memory(9), pages(5).collect::<Vec<_>>().leak()];
+    save::start(save::Copy {
+        snap: LiveVmSnapshot {
+            manifest: manifest_of("one", 4),
+            chunk_frames: chunks.iter().enumerate().map(|(i, chunk)| (i, chunk.as_ptr() as u64)).collect(),
+            id: SparseVmId(0),
+        }
+        .into(),
+        key: "one".into(),
+        image_size: 0,
+        home_write_seq: 0,
+        prepared: false,
+    });
+    while pass() {}
+    let entry = &entries()[0];
+    assert!((2 * MIB as u64..2 * MIB as u64 + 200_000).contains(&entry.byte_len), "{}", entry.byte_len);
+    assert!(load_all("one").unwrap() == chunks.concat());
+    // The check finds a wrong byte in the packed data.
+    disk().data[(START + entry.offset) as usize + 4096 * 2] ^= 1;
+    assert!(load_all("one").is_none());
+    assert_eq!(disk().unreadable, 1);
+}
+
+/// The store has copies from an older CranOS.
+#[test]
+fn a_copy_without_packing_still_continues() {
+    let _lock = boot();
+    save("new", 1).unwrap();
+    let mut manifest = manifest_of("old", 2);
+    let chunks = [memory(4), memory(5)];
+    for (desc, chunk) in manifest.chunks.iter_mut().zip(chunks) {
+        desc.sha256 = sha256_chunk(chunk);
+    }
+    let entry = encode_disk_snapshot(&manifest, &chunks).unwrap();
+    let mut index = SnapshotStoreIndex { slots: entries(), seq: 100, ..Default::default() };
+    let offset = 20 * MIB as u64;
+    index.add(SnapshotStoreSlot { app_key: "old".into(), offset, byte_len: entry.len() as u64, ..Default::default() });
+    disk().data[(START + offset) as usize..][..entry.len()].copy_from_slice(&entry);
+    disk().data[BANK_A as usize..][..4096].copy_from_slice(&encode_store_index(&index).unwrap());
+    reset_probe();
+    assert!(load_all("old").unwrap() == chunks.concat());
+    assert_eq!(load("new"), Some(1));
+}
+
 /// A core is slow. The person cancels the start and opens the program again.
 #[test]
 fn a_late_core_never_reaches_the_memory_of_the_next_start() {
     let _lock = boot();
-    save_large("one", 7, 3).unwrap();
-    let next = disk().data.clone();
     save_large("one", 1, 3).unwrap();
+    save_large("two", 7, 3).unwrap();
     smp::FREE_CORE.store(true, Ordering::Relaxed);
     let frames = || mem::RAM.lock().unwrap().owned.values().flatten().copied().collect::<Vec<u64>>();
     assert!(frames().is_empty());
@@ -1679,10 +1736,8 @@ fn a_late_core_never_reaches_the_memory_of_the_next_start() {
     let old = frames();
     drop(start);
     assert_eq!((old.len(), frames()), (3, old.clone()), "the memory went back before the core left it");
-    // The next copy of the program has other data.
-    disk().data = next;
-    restart();
-    let mut start = begin_start("one");
+    // The person opens another program.
+    let mut start = begin_start("two");
     for _ in 0..20 {
         assert!(start.pass().is_none());
     }
@@ -1896,4 +1951,245 @@ fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
     let writes_before = disk().svc_writes;
     assert!(save("two", 4).is_err());
     assert_eq!(disk().svc_writes, writes_before);
+}
+
+/// The person sets the switch "Keep programs after a close" of these programs.
+fn switch(rows: &[(&str, bool)]) {
+    let rows = rows.iter().map(|(key, keeps)| (key.to_string(), *keeps)).collect();
+    vm_snapshot_store::wipe::set_rules(Rules::new(rows));
+}
+
+/// Every block of the store that belongs to no entry must be zero on the disk, also after a power cut.
+fn check_free_blocks_are_zero(at: &str) {
+    let disk = disk();
+    assert_eq!(disk.unflushed.len(), 0, "{at}: a power cut can take a write back");
+    let slots = entries_in(&disk.flushed);
+    let mut place = 2 * MIB;
+    while place < CAPACITY {
+        let used = |s: &&SnapshotStoreSlot| (s.offset as usize..(s.offset + s.byte_len) as usize).contains(&place);
+        if slots.iter().find(used).is_none() {
+            let block = &disk.flushed[START as usize + place..][..4096];
+            assert!(block.iter().all(|byte| *byte == 0), "{at}: old memory at {place}");
+        }
+        place += 4096;
+    }
+}
+
+/// The bytes that are not zero behind the index.
+fn has_memory() -> bool {
+    disk().flushed[START as usize + 2 * MIB..].iter().any(|byte| *byte != 0)
+}
+
+#[test]
+fn the_memory_of_a_program_with_the_switch_off_leaves_the_disk() {
+    let _lock = boot();
+    // The first copy of the program lies in the free space after the second one.
+    save_large("safe/safe", 1, 3).unwrap();
+    save_large("notes/notes", 2, 2).unwrap();
+    save_large("safe/safe", 3, 4).unwrap();
+    // A copy that a start used has no entry any more.
+    save_large("bank/bank", 4, 2).unwrap();
+    assert!(forget("bank/bank"));
+    let rows = [("safe/safe", false), ("notes/notes", true), ("bank/bank", false)];
+    switch(&rows);
+    assert!(status_json().contains("\"wipes\":true"));
+    // Nobody can use the copy while it is still on the disk.
+    assert!(!vm_snapshot_store::has_slot("safe/safe"));
+    assert_eq!(load("safe/safe"), None);
+    while pass() {}
+    check_free_blocks_are_zero("after the wipe");
+    assert_eq!(entries().iter().map(|s| s.app_key.as_str()).collect::<Vec<_>>(), ["notes/notes"]);
+    assert_eq!(load("notes/notes"), Some(2));
+    assert!(status_json().contains("\"wipes\":false"));
+
+    // The next starts of the computer have nothing to do.
+    for _ in 0..2 {
+        restart();
+        switch(&rows);
+        disk().writes = 0;
+        assert_eq!(load("notes/notes"), Some(2));
+        while pass() {}
+        assert_eq!(disk().writes, 0);
+    }
+    // The program closes again. Its memory reaches neither the RAM nor the disk.
+    assert!(save("safe/safe", 5).is_err());
+    assert_eq!(disk().writes, 0);
+
+    // The person switches the copy on and off again.
+    switch(&[("safe/safe", true), ("notes/notes", true), ("bank/bank", false)]);
+    while pass() {}
+    assert_eq!(disk().writes, 0);
+    save("safe/safe", 6).unwrap();
+    assert_eq!(load("safe/safe"), Some(6));
+    switch(&rows);
+    while pass() {}
+    check_free_blocks_are_zero("after the second change");
+    assert_eq!((load("safe/safe"), load("notes/notes")), (None, Some(2)));
+}
+
+/// The index has its first 16 entries at another place than the later ones. A packed copy ends in the middle
+/// of its 2 MiB, and old memory can lie behind it.
+#[test]
+fn a_wipe_reaches_each_entry_and_the_rest_behind_a_packed_copy() {
+    let _lock = boot();
+    let key = |i: usize| format!("many/program{i}");
+    let off = [3, 20];
+    let set = |all: bool| {
+        let rows = (0..24).map(|i| (key(i), all || !off.contains(&i))).collect();
+        vm_snapshot_store::wipe::set_rules(Rules::new(rows));
+    };
+    // Old memory of the programs fills the store. Smaller copies take its place later.
+    disk().flushed[START as usize + 2 * MIB..].fill(0xEE);
+    disk().data[START as usize + 2 * MIB..].fill(0xEE);
+    set(true);
+    for i in 0..24 {
+        save(&key(i), SPARSE + i as u8).unwrap();
+    }
+    assert_eq!(entries().len(), 24);
+    assert!(entries().iter().any(|slot| slot.byte_len % (2 * MIB as u64) != 0));
+    set(false);
+    while pass() {}
+    check_free_blocks_are_zero("after the wipe");
+    restart();
+    set(false);
+    assert_eq!(entries().len(), 22);
+    for i in 0..24 {
+        assert_eq!(load(&key(i)), (!off.contains(&i)).then_some(SPARSE + i as u8), "program {i}");
+    }
+}
+
+#[test]
+fn a_program_continued_before_the_update_leaves_no_memory_on_the_disk() {
+    let _lock = boot();
+    // The older version of CranOS keeps each program and writes no marks.
+    switch(&[("safe/safe", true)]);
+    save_large("safe/safe", 1, 4).unwrap();
+    assert!(forget("safe/safe"));
+    restart();
+    assert!(entries().is_empty() && has_memory());
+    switch(&[("safe/safe", false)]);
+    assert_eq!(load("safe/safe"), None);
+    while pass() {}
+    assert!(!has_memory());
+    check_free_blocks_are_zero("after the update");
+}
+
+#[test]
+fn a_catalog_without_an_answer_destroys_no_copy() {
+    let _lock = boot();
+    switch(&[("safe/safe", true)]);
+    save("safe/safe", 1).unwrap();
+    restart();
+    vm_snapshot_store::wipe::set_rules(Rules::unknown());
+    disk().writes = 0;
+    idle(2_000);
+    assert_eq!((load("safe/safe"), disk().writes), (Some(1), 0));
+}
+
+#[test]
+fn a_power_cut_during_a_wipe_leaves_the_old_memory_for_the_next_wipe() {
+    for steps in (0..120).step_by(3) {
+        let _lock = boot();
+        let rows = [("safe/safe", false), ("notes/notes", true)];
+        save_large("safe/safe", 1, 3).unwrap();
+        save_large("notes/notes", 2, 2).unwrap();
+        save_large("safe/safe", 3, 4).unwrap();
+        switch(&rows);
+        for _ in 0..steps {
+            pass();
+        }
+        power_cut(|i, _| i % 2 == 0);
+        // No boot can continue the half memory.
+        switch(&rows);
+        assert_eq!((load("safe/safe"), load("notes/notes")), (None, Some(2)), "after {steps} steps");
+        while pass() {}
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+        assert_eq!(load("notes/notes"), Some(2), "after {steps} steps");
+    }
+}
+
+#[test]
+fn a_new_copy_during_a_wipe_keeps_all_of_its_blocks() {
+    for steps in 1..90 {
+        let _lock = boot();
+        save_large("safe/safe", 1, 5).unwrap();
+        switch(&[("safe/safe", false), ("notes/notes", true)]);
+        for _ in 0..steps {
+            pass();
+        }
+        // The copy goes to the place of the wipe at once. The answer of the disk can come late.
+        disk().silent = steps % 2 == 0;
+        start_large("notes/notes", 2, 6);
+        for _ in 0..5 {
+            pass();
+        }
+        disk().silent = false;
+        while !save::is_saved("notes/notes") {
+            assert!(pass(), "after {steps} steps");
+        }
+        assert_eq!(load("notes/notes"), Some(2), "after {steps} steps");
+        while pass() {}
+        assert_eq!(load("notes/notes"), Some(2), "after {steps} steps and the wipe");
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+    }
+}
+
+#[test]
+fn a_new_copy_never_ends_a_second_wipe_too_early() {
+    // The first wipe left its place at the end of the store. The second one stops after a few steps.
+    for steps in 0..30 {
+        let _lock = boot();
+        save_large("safe/safe", 1, 2).unwrap();
+        switch(&[("safe/safe", false), ("bank/bank", true), ("notes/notes", true)]);
+        while pass() {}
+        save_large("bank/bank", 2, 4).unwrap();
+        switch(&[("safe/safe", false), ("bank/bank", false), ("notes/notes", true)]);
+        for _ in 0..steps {
+            pass();
+        }
+        start("notes/notes", 3);
+        while pass() {}
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+        assert_eq!((load("bank/bank"), load("notes/notes")), (None, Some(3)), "after {steps} steps");
+    }
+}
+
+#[test]
+fn a_disk_that_refuses_the_zeros_gets_no_endless_work() {
+    let _lock = boot();
+    save("safe/safe", 1).unwrap();
+    let writes = disk().writes;
+    disk().failing_write = writes + 3;
+    switch(&[("safe/safe", false)]);
+    for _ in 0..5_000 {
+        pass();
+        disk().now += 100_000_000;
+    }
+    assert!(!pass());
+    assert_eq!(load("safe/safe"), None);
+    // The next boot tries again.
+    disk().failing_write = usize::MAX;
+    restart();
+    switch(&[("safe/safe", false)]);
+    idle(1);
+    assert_eq!(load("safe/safe"), None);
+    while pass() {}
+    assert!(!has_memory());
+}
+
+#[test]
+fn first_launch_never_waits_for_an_empty_store_to_be_created() {
+    let _lock = boot();
+    enable_service(1024, 320, true);
+    start(cranos_runtime::linux_base::KEY, 3);
+    for _ in 0..10 {
+        assert!(pass());
+    }
+    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    // Creation pauses while a guest starts. This lookup must finish without another write.
+    let mut opening = std::pin::pin!(vm_snapshot_store::opened());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(opening.as_mut().poll(&mut cx).is_ready());
+    while pass() {}
+    assert_eq!(load(cranos_runtime::linux_base::KEY), Some(3));
 }

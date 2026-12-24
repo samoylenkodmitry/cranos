@@ -1,24 +1,9 @@
 #!/usr/bin/env python3
-"""Verify v2 base-template CoW-fork restore for mounted containers and shared zygote groups.
+"""Exercise isolated guests and shared groups from one diskless Linux checkpoint.
 
-Exercises on real nested AMD SVM (`--cpus 4`) + real `storage-service` + real ext4:
-1. Cold-start control (`GroupA1` before warming `base:btst`): records presented time and
-   visible app-pixel time (`#20d060` painted on `/screen.bmp?scale=4`) with no base restore.
-2. Warms `base:btst` (v2 cookie, 2048 B) via `POST /vm/warm_base`.
-3. Restores two distinct fresh shared groups from ONE `base:btst` with different saved homes
-   and different mount aliases:
-   - `group_a` (`home=dir:/vol0/homes/ga`, `mount=alpha=/vol0/alpha:ro`) + warm sibling `GroupA2`
-   - `group_b` (`home=dir:/vol0/homes/gb`, `mount=beta=/vol0/beta:rw`, verifies real ext4 write)
-   Verifies `restored from 'base:btst'`, exact `fork_us`, visible app-pixel time, `~/Host/<alias>`
-   symlinks + GTK/Qt bookmarks, `CRANOS_SHARE_GROUP`, and zero cross-group leakage.
-4. Restores a dedicated mounted container (`DedMounted`, `mount=alpha=/vol0/alpha:ro`) from
-   `base:btst` and verifies visible app-pixel time + mount/bookmark visibility.
-5. Cancels a fresh mounted shared-group launch (`group_c`) mid-flight, waits for RAM release,
-   and retries cleanly from `base:btst`.
-6. Older v1 image (`btst_v1`, 1024 B v1 cookie):
-   - Unmounted, unshared `V1Plain` still restores from `base:btst_v1` (backwards compatibility).
-   - Mounted `V1Mount` and shared-group `V1Group` fail closed to cold boot (no `base:btst_v1`
-     restore) while still delivering `/host/alpha/a.txt` and `CRANOS_SHARE_GROUP=gv1`.
+Use current and legacy app disks. Check the permissions of each launch, the
+visible pixels of each group and cancellation during restore. The Linux base
+always uses the EFI helper. Old disk helpers run only after the fork.
 """
 from __future__ import annotations
 
@@ -584,18 +569,14 @@ def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> flo
     t0 = time.monotonic()
     rep = d.post("/vm/warm_base", {"image": image})
     assert rep.get("ok") is True, rep
-    marker = f"[warm-pool] base:{image} warm template ready"
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        text = log.read_text(errors="replace")[off:]
-        if marker in text:
-            snaps = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
-            assert f"base:{image}" in snaps, f"base:{image} missing from /vm/snapshots: {snaps}"
+        snaps = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
+        if "base:@linux" in snaps:
+            assert f"base:{image}" not in snaps, snaps
             return (time.monotonic() - t0) * 1000.0
-        if f"[warm-pool] base:{image} capture skipped" in text:
-            raise AssertionError(f"base:{image} warm capture failed:\n{text}")
         time.sleep(0.05)
-    raise AssertionError(f"base:{image} did not become ready:\n{log.read_text(errors='replace')[off:]}")
+    raise AssertionError(log.read_text(errors="replace")[off:])
 
 
 def zygote_ready_marker(group: str, image: str) -> str:
@@ -646,35 +627,35 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert vfs(d, "write", "/vol0/alpha/a.txt", "alpha-secret-a").get("ok") is True
     assert vfs(d, "write", "/vol0/beta/b.txt", "beta-secret-b").get("ok") is True
 
-    # A guest that starts cold gets the time zone of the desktop, also from an old image.
+    # The first fork gets the current time zone of the desktop.
     d.post("/config", {"time_zone": "Asia/Kolkata"})
     worst_tick_us = 0
 
-    # 1. Cold-start control (before warming base:btst).
+    # 1. First group on a new installation.
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid = start_entry(d, 0, saved=True)
-    cold_pres_ms, cold_vis_ms, rtt, tick_us = wait_visible_app(
-        d, sid, COLOR_GA, "cold-ga1", t0=t0, max_rtt_ms=max_stall_ms
+    first_pres_ms, first_vis_ms, rtt, tick_us = wait_visible_app(
+        d, sid, COLOR_GA, "first-ga1", t0=t0, max_rtt_ms=max_stall_ms
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep = wait_vfs_report(d, "/vol0/homes/ga/report_ga1.txt")
     assert rep["group"] == "group_a" and rep["alpha"] == "alpha-secret-a" and rep["beta"] == "ABSENT", rep
-    assert rep["init_mode"] == "shell" and rep["zone"] == "IST+0530", rep
+    assert rep["init_mode"] == "zygote" and rep["zone"] == "IST+0530", rep
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid})
-    wait_app_released(d, baseline, drop_snapshots=True)
+    wait_app_released(d, baseline, drop_snapshots=False)
     delta = log.read_text(errors="replace")[off:]
-    assert "[vm-snapshot] forked 'base:btst'" not in delta, delta
+    assert "[vm-snapshot] forked 'base:@linux'" in delta, delta
     assert vfs(d, "unlink", "/vol0/homes/ga/report_ga1.txt").get("ok") is True
     print(
-        f"PASS [1/6] cold control group_a: presented={cold_pres_ms:.1f}ms "
-        f"visible_app={cold_vis_ms:.1f}ms max_rtt={rtt:.1f}ms",
+        f"PASS [1/6] initial group_a: presented={first_pres_ms:.1f}ms "
+        f"visible_app={first_vis_ms:.1f}ms max_rtt={rtt:.1f}ms",
         flush=True,
     )
 
-    # 2. Warm base:btst (v2 cookie).
+    # 2. Warm base:@linux (v2 cookie).
     warm_base_ms = warm_base(d, log, "btst")
-    print(f"PASS [2/6] base:btst (v2) warm template captured in {warm_base_ms:.1f}ms", flush=True)
+    print(f"PASS [2/6] base:@linux (v2) system available in {warm_base_ms:.1f}ms", flush=True)
     # CranOS makes its file for saved memories now. The storage service keeps a part of it in its memory.
     deadline = time.monotonic() + 60
     while "[vm-snapshot-store] mounted" not in log.read_text(errors="replace"):
@@ -684,7 +665,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     # The programs that start from the template get the zone of today, not the zone of the template.
     d.post("/config", {"time_zone": "Asia/Tokyo"})
 
-    # 3a. Group A from base:btst (+ warm sibling GroupA2 inside live group_a).
+    # 3a. Group A from base:@linux (+ warm sibling GroupA2 inside live group_a).
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_a = start_entry(d, 0, saved=True)
@@ -723,13 +704,13 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
 
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_a})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_a_us, delta_a = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_a_us, delta_a = wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     assert zygote_ready_marker("group_a", "btst") in delta_a, delta_a
     assert "Wrong magic value 0x00000000" not in delta_a, f"unexpected unbound virtio-mmio probe:\n{delta_a}"
     snaps_after_a = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_a), f"zygote must not save app snap: {snaps_after_a}"
 
-    # 3b. Group B from the SAME base:btst with DIFFERENT home and DIFFERENT RW mount.
+    # 3b. Group B from the SAME base:@linux with DIFFERENT home and DIFFERENT RW mount.
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_b = start_entry(d, 2, saved=True)
@@ -759,13 +740,13 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
 
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_b})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_b_us, delta_b = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_b_us, delta_b = wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     assert zygote_ready_marker("group_b", "btst") in delta_b, delta_b
     assert "Wrong magic value 0x00000000" not in delta_b, f"unexpected unbound virtio-mmio probe:\n{delta_b}"
     snaps_after_b = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_b), f"zygote must not save app snap: {snaps_after_b}"
     print(
-        f"PASS [3/6] two shared groups from ONE base:btst: "
+        f"PASS [3/6] two shared groups from ONE base:@linux: "
         f"group_a(fork={fork_a_us}us init={rep_a['init_mode']}:{rep_a['init_ms']}ms pres={ga_pres_ms:.1f}ms vis={ga_vis_ms:.1f}ms "
         f"sib_rep={ga2_rep_ms:.1f}ms sib_vis={ga2_vis_ms:.1f}ms) "
         f"group_b(fork={fork_b_us}us init={rep_b['init_mode']}:{rep_b['init_ms']}ms pres={gb_pres_ms:.1f}ms vis={gb_vis_ms:.1f}ms)",
@@ -787,13 +768,13 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_d0["init_mode"] == "x11", rep_d0
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d0})
     wait_app_released(d, baseline, drop_snapshots=False)
-    wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     snaps_d0 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert any(name.startswith("app:btst/app_ded~") for name in snaps_d0), f"expected unmounted app snapshot, got {snaps_d0}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
     # 4b. Edit index 4 in place to add mount alpha:ro: must skip & drop app:btst/app_ded,
-    #     restore fresh from base:btst, and leave no app: snapshot behind.
+    #     restore fresh from base:@linux, and leave no app: snapshot behind.
     upd = d.post("/config/containers", {
         "action": "upsert",
         "index": 4,
@@ -814,13 +795,13 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_d["xkb_real"] == "0", f"expected Xvfb xkbcomp cache hit in DedMounted: {rep_d}"
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_d_us, delta_d = wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     assert "Wrong magic value 0x00000000" not in delta_d, f"unexpected unbound virtio-mmio probe:\n{delta_d}"
     snaps_d1 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(name.startswith("app:btst/app_ded") for name in snaps_d1), f"mounted launch must drop/skip app snap: {snaps_d1}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
-    # 4c. Edit index 4 in place to replace alpha:ro with beta:rw: must restore fresh from base:btst.
+    # 4c. Edit index 4 in place to replace alpha:ro with beta:rw: must restore fresh from base:@linux.
     upd = d.post("/config/containers", {
         "action": "upsert",
         "index": 4,
@@ -842,10 +823,10 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert ded_w.get("ok") is True and ded_w.get("text") == "written-by-ded-beta", ded_w
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_db})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_db_us, _ = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_db_us, _ = wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
 
-    # 4d. Edit index 4 in place to remove all mounts: must restore fresh from base:btst, not stale app:.
+    # 4d. Edit index 4 in place to remove all mounts: must restore fresh from base:@linux, not stale app:.
     upd = d.post("/config/containers", {
         "action": "upsert",
         "index": 4,
@@ -864,9 +845,9 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_d2["init_mode"] == "x11", rep_d2
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d2})
     wait_app_released(d, baseline, drop_snapshots=False)
-    wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     print(
-        f"PASS [4/6] dedicated in-place mount edits (index 4) from base:btst: "
+        f"PASS [4/6] dedicated in-place mount edits (index 4) from base:@linux: "
         f"nomount1={d0_vis_ms:.1f}ms({rep_d0['init_mode']}) "
         f"alpha(fork={fork_d_us}us init={rep_d['init_mode']}:{rep_d['init_ms']}ms vis={ded_vis_ms:.1f}ms) "
         f"beta_rw(fork={fork_db_us}us init={rep_db['init_mode']}:{rep_db['init_ms']}ms vis={db_vis_ms:.1f}ms) "
@@ -882,15 +863,17 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     saw_restore = False
     while time.monotonic() < cancel_deadline:
         delta_pre = log.read_text(errors="replace")[off_cancel:]
-        if "restoring 'base:btst'" in delta_pre:
+        if "restoring 'base:@linux'" in delta_pre:
             saw_restore = True
             break
         time.sleep(0.005)
-    assert saw_restore, f"never observed base:btst restore marker before cancel:\n{log.read_text(errors='replace')[off_cancel:]}"
+    assert saw_restore, f"never observed base:@linux restore marker before cancel:\n{log.read_text(errors='replace')[off_cancel:]}"
     delta_pre = log.read_text(errors="replace")[off_cancel:]
     assert_not_zygote_ready(delta_pre, "group_c", "btst")
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_cancel})
     wait_app_released(d, baseline, drop_snapshots=False)
+    cancelled = log.read_text(errors="replace")[off_cancel:]
+    assert "[zygote] group='group_c' spawned" not in cancelled, cancelled
     # Prove the cancelled run left no stale report that could satisfy the retry.
     assert vfs(d, "read", "/vol0/homes/gc/report_gc1.txt").get("ok") is False, (
         "cancelled mid-restore run must not leave a stale report_gc1.txt"
@@ -908,18 +891,18 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_c["init_mode"] == "zygote", rep_c
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_c})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_c_us, delta_c = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_c_us, delta_c = wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
     assert zygote_ready_marker("group_c", "btst") in delta_c, delta_c
     print(
-        f"PASS [5/6] mid-restore cancel + clean retry from base:btst: "
+        f"PASS [5/6] mid-restore cancel + clean retry from base:@linux: "
         f"fork={fork_c_us}us pres={gc_pres_ms:.1f}ms vis={gc_vis_ms:.1f}ms max_rtt={rtt_c:.1f}ms",
         flush=True,
     )
 
-    # 6. Legacy v1 image control: plain restores from base:btst_v1; mounted & shared-group fail closed.
+    # 6. The EFI helper forks before the v1 disk becomes visible.
     warm_base(d, log, "btst_v1")
 
-    # 6a. Plain unmounted/unshared app MUST restore from base:btst_v1 (catalog index 7).
+    # 6a. Plain unmounted/unshared app MUST restore from base:@linux (catalog index 7).
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_v1p = start_entry(d, 7, saved=False)
@@ -929,14 +912,14 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1p})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_v1p_us, _ = wait_fork_us(log, off, "base:btst_v1", expected_cookie_v=1)
+    fork_v1p_us, _ = wait_fork_us(log, off, "base:@linux", expected_cookie_v=2)
 
-    # 6b. Mounted container MUST fail closed to cold boot on v1 base template (catalog index 8).
+    # 6b. Mounted container uses the same v2 base with a v1 disk (catalog index 8).
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_v1m = start_entry(d, 8, saved=True)
     v1m_pres_ms, v1m_vis_ms, _, tick_us = wait_visible_app(
-        d, sid_v1m, COLOR_DED, "v1-mount-cold", t0=t0, max_rtt_ms=max_stall_ms
+        d, sid_v1m, COLOR_DED, "v1-mount-fork", t0=t0, max_rtt_ms=max_stall_ms
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1m = wait_vfs_report(d, "/vol0/homes/v1m/report_v1m.txt")
@@ -944,35 +927,37 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1m})
     wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1m = log.read_text(errors="replace")[off:]
-    assert "[vm-snapshot] forked 'base:btst_v1'" not in delta_v1m, f"v1 mounted must fail closed:\n{delta_v1m}"
+    assert "[vm-snapshot] forked 'base:@linux'" in delta_v1m, delta_v1m
 
-    # 6c. Shared-group container MUST fail closed to cold boot on v1 base template (catalog index 9).
+    # 6c. Shared-group container uses the same v2 base with a v1 disk (catalog index 9).
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_v1g = start_entry(d, 9, saved=True)
     v1g_pres_ms, v1g_vis_ms, _, tick_us = wait_visible_app(
-        d, sid_v1g, COLOR_GB, "v1-group-cold", t0=t0, max_rtt_ms=max_stall_ms
+        d, sid_v1g, COLOR_GB, "v1-group-fork", t0=t0, max_rtt_ms=max_stall_ms
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_v1g = wait_vfs_report(d, "/vol0/homes/v1g/report_v1g.txt")
     assert rep_v1g["group"] == "gv1" and rep_v1g["init_mode"] == "shell" and rep_v1g["zone"] == "JST+0900", rep_v1g
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1g})
-    wait_app_released(d, baseline, drop_snapshots=True)
+    wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1g = log.read_text(errors="replace")[off:]
     assert zygote_ready_marker("gv1", "btst_v1") in delta_v1g, delta_v1g
-    assert "[vm-snapshot] forked 'base:btst_v1'" not in delta_v1g, f"v1 shared-group must fail closed:\n{delta_v1g}"
+    assert "[vm-snapshot] forked 'base:@linux'" in delta_v1g, delta_v1g
 
     print(
-        f"PASS [6/6] v1 compatibility + fail-closed: "
+        f"PASS [6/6] legacy image on the common base: "
         f"v1_plain(fork={fork_v1p_us}us vis={v1p_vis_ms:.1f}ms) "
-        f"v1_mount_cold(vis={v1m_vis_ms:.1f}ms) v1_group_cold(vis={v1g_vis_ms:.1f}ms)",
+        f"v1_mount_fork(vis={v1m_vis_ms:.1f}ms) v1_group_fork(vis={v1g_vis_ms:.1f}ms)",
         flush=True,
     )
 
     assert 0 < worst_tick_us < 2_000_000, f"invalid or stalled max_tick_us={worst_tick_us}"
-    assert ga_vis_ms < cold_vis_ms, f"expected v2 base restore faster than cold ({ga_vis_ms:.1f}ms vs {cold_vis_ms:.1f}ms)"
+    assert log.read_text(errors="replace").count("[linux-base] preparing") == 1
+    # Deleting the checkpoint requests a new one. Count only the preparations before cleanup.
+    d.client.delete("/vm/snapshots")
     print(
-        f"BASE_TEMPLATE_BOOT_PASS native_init=zygote+x11 warm_base_ms={warm_base_ms:.1f} cold_vis_ms={cold_vis_ms:.1f} "
+        f"BASE_TEMPLATE_BOOT_PASS native_init=zygote+x11 warm_base_ms={warm_base_ms:.1f} first_vis_ms={first_vis_ms:.1f} "
         f"ga_vis_ms={ga_vis_ms:.1f} gb_vis_ms={gb_vis_ms:.1f} ded_vis_ms={ded_vis_ms:.1f} "
         f"gc_retry_vis_ms={gc_vis_ms:.1f} fork_us=[{fork_a_us},{fork_b_us},{fork_d_us},{fork_c_us}] "
         f"worst_tick_us={worst_tick_us}",

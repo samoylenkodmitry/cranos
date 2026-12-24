@@ -383,6 +383,29 @@ impl ZygoteHostCaps {
     }
 }
 
+/// A program that runs in the saved memory of a shared guest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedApp {
+    pub app_id: u32,
+    pub guest_pid: u32,
+    pub program: String,
+    pub label: String,
+}
+
+/// The state of a group at the moment of a save. The guest does not report it again after its wake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedGroup {
+    pub capabilities: u32,
+    pub next_app_id: u32,
+    pub apps: Vec<SavedApp>,
+}
+
+impl SavedGroup {
+    pub fn has(&self, program: &str) -> bool {
+        self.apps.iter().any(|app| app.program == program)
+    }
+}
+
 /// Per-share-group host state machine managing command queueing and active app slots.
 #[derive(Clone, Debug)]
 pub struct ZygoteGroupTable {
@@ -431,9 +454,102 @@ impl ZygoteGroupTable {
         }
     }
 
+    /// The state for the saved memory. `None` while the guest starts or ends a program: the copy would
+    /// miss it.
+    pub fn saved(&self) -> Option<SavedGroup> {
+        let settled = self.ready && !self.closing && self.queue.is_empty();
+        let mut apps = self.active_apps();
+        if !settled || apps.any(|app| app.state != ZygoteAppState::Running) || self.active_app_count() == 0 {
+            return None;
+        }
+        let apps = self.active_apps().map(|app| SavedApp {
+            app_id: app.app_id,
+            guest_pid: app.guest_pid,
+            program: app.program.clone(),
+            label: app.label.clone(),
+        });
+        Some(SavedGroup {
+            capabilities: self.capabilities,
+            next_app_id: self.next_app_id,
+            apps: apps.collect(),
+        })
+    }
+
+    /// The guest continues with these programs. A launch that waits for the guest gets a number after them.
+    /// A launch without a file ends here when its program runs already. `prepared`: nothing of a person is in
+    /// the programs, so the ones that nobody asked for end.
+    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64, prepared: bool) {
+        let mut next = saved.next_app_id;
+        let mut apps: Vec<ZygoteAppRecord> = saved
+            .apps
+            .iter()
+            .map(|app| ZygoteAppRecord {
+                app_id: app.app_id,
+                surface_id,
+                catalog_index: None,
+                program: app.program.clone(),
+                label: app.label.clone(),
+                guest_pid: app.guest_pid,
+                spawn_us: 0,
+                state: ZygoteAppState::Running,
+            })
+            .collect();
+        let old = apps.len();
+        let mut asked = Vec::new();
+        // The number of each waiting launch before and after.
+        let mut numbers = Vec::new();
+        for mut command in core::mem::take(&mut self.queue) {
+            match &mut command {
+                ZygoteCommand::Spawn { app_id, program, open_file, .. } => {
+                    let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else { continue };
+                    let mut record = self.apps.swap_remove(at);
+                    let running = apps[..old].iter_mut().find(|app| app.program == *program && open_file.is_empty());
+                    if let Some(running) = running {
+                        asked.push(running.app_id);
+                        numbers.push((*app_id, running.app_id));
+                        running.catalog_index = record.catalog_index;
+                        running.label = record.label;
+                        continue;
+                    }
+                    numbers.push((*app_id, next));
+                    (record.app_id, *app_id) = (next, next);
+                    next = next.saturating_add(1);
+                    apps.push(record);
+                }
+                ZygoteCommand::Kill { app_id }
+                | ZygoteCommand::Focus { app_id }
+                | ZygoteCommand::OpenFile { app_id, .. } => {
+                    let Some((_, new)) = numbers.iter().find(|(before, _)| before == app_id) else { continue };
+                    *app_id = *new;
+                }
+                ZygoteCommand::Shutdown => {}
+            }
+            self.queue.push(command);
+        }
+        if prepared {
+            // The new programs start first, because the guest ends with its last program.
+            let others = apps[..old].iter().map(|app| app.app_id).filter(|id| !asked.contains(id));
+            self.queue.extend(others.map(|app_id| ZygoteCommand::Kill { app_id }));
+        }
+        self.apps = apps;
+        self.next_app_id = next;
+        self.mark_ready(saved.capabilities);
+    }
+
     pub fn mark_ready(&mut self, capabilities: u32) {
         self.ready = true;
         self.capabilities = capabilities;
+    }
+
+    /// A late hello must never deliver a launch after the user cancelled the whole group.
+    /// A ready supervisor can already have running programs that need a normal close.
+    pub fn cancel_before_ready(&mut self) -> bool {
+        if self.ready {
+            return false;
+        }
+        self.begin_shutdown();
+        self.apps.clear();
+        true
     }
 
     /// Stops the guest. It takes no more applications.

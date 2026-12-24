@@ -64,6 +64,7 @@ def check(archive: Path | None):
         check_download()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        work.chmod(0o755)  # The workers of the service are other users. They read the files here.
         tree = work / "tree"
         bad = work / "bad.tar.gz"
         bad.write_bytes(b"wrong source")
@@ -97,7 +98,9 @@ def check(archive: Path | None):
         check_encoder_isolation(daemon, work, env=env)
         check_host_slots(daemon, work, env=env)
         for script, args in (("test_fenced_submit.py", ["--count", "32"]),
-                             ("test_display_client.py", [])):
+                             ("test_display_client.py", []),
+                             ("test_parked_card.py", []),
+                             ("test_worker_users.py", [])):
             subprocess.run([sys.executable, HERE / script, daemon, *args], env=env, check=True, timeout=90)
 
 

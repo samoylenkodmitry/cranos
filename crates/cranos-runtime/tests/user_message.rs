@@ -1,6 +1,7 @@
 use cranos_runtime::user_message::{
-    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, file_not_saved, file_open_status,
-    gpu_busy_notice, home_closed, install_notice, network_refresh_failure, windows_vm_failure,
+    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, not_enough_memory,
+    stick_not_opened, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -71,6 +72,7 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
             "Chrome",
             "boot files",
         ),
+        ("Chrome", cranos_runtime::guest_kernel::MISSING, "Chrome", "boot files"),
         (
             "Chrome",
             "fat32 read /EFI/cranos/CRANOSBL.CPO: NotFound",
@@ -97,9 +99,21 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
         ),
         (
             "Galculator",
-            "error: all Linux application slots are in use",
+            "error: too many programs are open. Close one and try again.",
             "Galculator",
             "Close another program",
+        ),
+        (
+            "Firefox",
+            "GPU client limit (4) reached",
+            "Firefox",
+            "Close one",
+        ),
+        (
+            "Galculator",
+            "error: The computer restarts or shuts down. Cancel this first.",
+            "Galculator",
+            "Cancel this first",
         ),
         (
             "Busy",
@@ -243,6 +257,10 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
     assert_clean_toast(&no_disk);
     assert!(no_disk.contains("no Windows drive or image"), "{no_disk:?}");
 
+    let asleep = windows_vm_failure("Windows was not shut down completely. Windows sleeps on this disk.");
+    assert_clean_toast(&asleep);
+    assert!(asleep.contains("Start it without CranOS and shut it down."), "{asleep:?}");
+
     let bad_fw = windows_vm_failure(
         "invalid OVMF firmware size 1234 B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
     );
@@ -287,6 +305,8 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
 
     let gpu = gpu_busy_notice();
     assert_clean_toast(&gpu);
+    assert!(gpu.contains("processor"));
+    assert!(!gpu.contains("Close"));
 
     // Very long app label still stays inside 115 chars with zero newlines.
     let long_label = "A Very Long Application Display Name That Exceeds Normal Width\nExtra";
@@ -409,6 +429,17 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 }
 
 #[test]
+fn a_program_without_memory_does_not_start_and_names_both_sizes() {
+    let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
+    let linux = app_launch_failure("Notes", &not_enough_memory(512 << 20, 62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 512 MB of memory and 62 MB is free. Close another program.");
+    let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
+    assert_clean_toast(&near);
+    assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");
+}
+
+#[test]
 fn an_ended_program_has_its_name_and_no_word_about_the_start() {
     assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
     for name in ["", "Two\nlines", &"long name ".repeat(30)] {
@@ -418,4 +449,45 @@ fn an_ended_program_has_its_name_and_no_word_about_the_start() {
         assert_clean_toast(&home_closed(name));
     }
     assert_eq!(home_closed("KeePassXC"), "KeePassXC cannot open its saved files");
+}
+
+#[test]
+fn a_stick_that_does_not_open_says_what_to_do() {
+    for (raw, text) in [
+        ("all SMP pool slots are busy", "Too many programs are open. Close one of them"),
+        ("no physical arena for micro-VM", "The memory is low. Close a program"),
+        ("out of 2 MiB frames", "The memory is low. Close a program"),
+        ("fat32 read /esp/EFI/cranos/STORAGE.CPO: not found", "Reinstall the CranOS boot files"),
+        ("invalid storage-service bzImage", "Reinstall the CranOS boot files"),
+        ("storage-service requires host LAPIC preemption timer", "hardware virtualization is off"),
+        ("something else", "Open the stick again"),
+    ] {
+        let said = stick_not_opened(raw);
+        assert!(said.contains(text), "{raw}: {said}");
+        assert!(!said.contains(raw));
+    }
+}
+
+#[test]
+fn a_click_that_starts_nothing_names_the_program_and_the_reason() {
+    let full = did_not_start("Program 7", "error: too many programs are open. Close one and try again.");
+    assert_clean_toast(&full);
+    assert_eq!(full, "Program 7 did not start: too many programs are open. Close one and try again.");
+    let long = did_not_start(&"x".repeat(300), &"y ".repeat(300));
+    assert_clean_toast(&long);
+    assert!(did_not_start("", "It ended.").starts_with("The program did not start"));
+}
+
+#[test]
+fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
+    for (reason, words) in [
+        ("the sign-in of Windows did not end", "waits for its sign-in"),
+        ("Windows ended before it was ready: TRIPLE FAULT", "ended during its start"),
+        ("other programs use the memory", "other programs use the memory"),
+    ] {
+        let text = app_launch_failure(&"Long name of a program ".repeat(3), reason);
+        assert_clean_toast(&text);
+        assert!(text.contains(words), "{text:?}");
+        assert!(text.ends_with('.'), "the text is too long: {text:?}");
+    }
 }

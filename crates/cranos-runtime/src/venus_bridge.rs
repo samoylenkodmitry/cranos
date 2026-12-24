@@ -16,6 +16,8 @@
 //!   [`GrantedBlobPageTable`] (`PendingUnmapAck`) across `UNMAP_BLOB`, `RESOURCE_UNREF`, client
 //!   exit, or worker crash until [`VenusBridge::confirm_guest_npt_unmapped`] confirms NPT unmap +
 //!   TLB flush (or permanently quarantined via [`VenusBridge::quarantine_guest_npt_unmap`]).
+//! - **Parking**: a closed guest can leave its worker in the service. Its saved memory names the
+//!   worker with a [`CardToken`] that works one time. See [`VenusBridge::park`].
 //! - **Fault containment**: `WireStatus::WorkerDead` revokes only the crashed client's grant and
 //!   completes its pending requests with `VIRTIO_GPU_RESP_ERR_UNSPEC`; sibling guests continue
 //!   rendering uninterrupted.
@@ -36,11 +38,18 @@ use crate::gpu_protocol::{
     WireStatus, validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::{
-    BLOB_PAGE_SIZE, ClientGrant, HOST_NVENC_GEN_MIN, MAX_BLOBS_PER_CLIENT,
+    BLOB_PAGE_SIZE, ClientGrant, HOST_CARD_GEN, MAX_BLOBS_PER_CLIENT,
     MAX_CONTEXTS_PER_CLIENT, RevocationId, ShmWindow, VIRTIO_GPU_CAPSET_VENUS,
     host_nvenc_channel_gen,
 };
 use crate::npt_plan::NptSpan;
+
+mod parking;
+
+pub use parking::{Attach, CardToken, ParkedCard};
+
+/// The token of an answer that belongs to no descriptor of the guest.
+pub const NO_DESCRIPTOR: u16 = u16::MAX;
 
 /// VirtIO-GPU control command opcodes (Linux UAPI `include/uapi/linux/virtio_gpu.h`).
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
@@ -405,6 +414,7 @@ struct ClientState {
     contexts: Vec<u32>,
     resources: Vec<BlobResource>,
     display: Option<DisplayBinding>,
+    place: parking::Place,
     pending_count: usize,
     queued_cmds: VecDeque<QueuedGuestCmd>,
     ready: VecDeque<(GuestCompletion, Option<u64>)>,
@@ -714,15 +724,15 @@ impl VenusBridge {
 
     /// Returns `true` when the GPU-service micro-VM requires cooperative scheduling ticks:
     /// during startup handshake, whenever control frames or GPU fences are pending, or while any
-    /// app guest holds a live Venus client (which communicates via lockless SHM rings without
-    /// touching `0xD000_5000`).
+    /// running app guest holds a live Venus client (which communicates via lockless SHM rings
+    /// without touching `0xD000_5000`). A parked client does not ask for anything.
     pub fn needs_service_poll(&self) -> bool {
         !self.is_service_ready()
             || self.has_service_tx()
             || matches!(self.renderer_drain, RendererDrain::Waiting { .. })
             || !self.inflight_ops.is_empty()
             || self.has_waiting_fences()
-            || self.active_client_count() > 0
+            || self.clients.iter().any(|c| !c.place.is_parked())
     }
 
     /// Number of in-flight service control ops awaiting a reply from the GPU-service VM.
@@ -957,9 +967,9 @@ impl VenusBridge {
             return Err(String::from("client blob quota must be non-zero and 4 KiB aligned"));
         }
         let client_gen = self.next_client_generation;
-        if client_gen >= HOST_NVENC_GEN_MIN {
+        if client_gen >= HOST_CARD_GEN {
             return Err(String::from(
-                "client_generation reached reserved host NVENC range",
+                "client_generation reached the reserved range of the host",
             ));
         }
         self.next_client_generation = self
@@ -991,6 +1001,7 @@ impl VenusBridge {
             contexts: Vec::new(),
             resources: Vec::new(),
             display: None,
+            place: parking::Place::Guest,
             pending_count: 0,
             queued_cmds: VecDeque::new(),
             ready: VecDeque::new(),
@@ -1101,6 +1112,9 @@ impl VenusBridge {
             .iter()
             .position(|c| c.grant == grant)
             .ok_or_else(|| String::from("unknown GPU client grant"))?;
+        if self.clients[client_idx].place.is_parked() {
+            return Err(String::from("the card of this guest is parked"));
+        }
         if self.clients[client_idx].dead {
             self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
             return Ok(());
@@ -1581,35 +1595,7 @@ impl VenusBridge {
                     self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
-                let guest_gpa = c.shm.guest_base + guest_offset;
-                let mapping_generation = self.alloc_mapping_gen();
-                // Default trusted backing window spans GPU-service RAM (or BAR1); refined per-blob
-                // when supervisor allocation bounds are supplied.
-                let trusted_backing_bounds = self.backing_regions.service_ram_hpa
-                    ..(self.backing_regions.service_ram_hpa + self.backing_regions.service_ram_bytes);
-                let seq = self.alloc_seq();
-                let frame = Frame::map_blob(
-                    grant.client_generation as u32,
-                    seq,
-                    res_id,
-                    mapping_generation,
-                )?;
-                self.enqueue_service_op(
-                    client_idx,
-                    seq,
-                    token,
-                    hdr,
-                    resp_cap,
-                    PendingKind::MapBlob {
-                        resource_id: res_id,
-                        guest_offset,
-                        guest_gpa,
-                        size,
-                        mapping_generation,
-                        trusted_backing_bounds,
-                    },
-                    &frame,
-                )
+                self.request_map(client_idx, token, hdr, resp_cap, res_id, guest_offset, size)
             }
             VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB => {
                 if req_bytes.len() < 32 {
@@ -1914,6 +1900,22 @@ impl VenusBridge {
             .release_host_spans(grant, slot_id, slot_generation)
     }
 
+    /// Keeps other programs away from the pages that `card_link.rs` shares with the card. `None` for `host_ranges`
+    /// frees the pages of this memory.
+    pub fn card_spans(&mut self, id: u32, host_ranges: Option<&[Range<u64>]>) -> Result<(), String> {
+        let grant = ClientGrant {
+            service_generation: self.service_generation,
+            client_generation: HOST_CARD_GEN as u64,
+        };
+        match host_ranges {
+            Some(ranges) => self.page_table.reserve_host_spans(grant, id, 1, ranges),
+            None => {
+                self.page_table.release_host_spans(grant, id, 1);
+                Ok(())
+            }
+        }
+    }
+
     /// Releases every reserved host NVENC span on GPU-service VM loss before memory reclamation.
     pub fn release_all_host_slot_spans(&mut self) -> usize {
         self.page_table.release_all_host_spans()
@@ -1978,6 +1980,46 @@ impl VenusBridge {
             kind,
         });
         Ok(())
+    }
+
+    /// Asks the service for the pages of a blob. The answer brings the change of the guest pages.
+    #[expect(clippy::too_many_arguments)]
+    fn request_map(
+        &mut self,
+        client_idx: usize,
+        token: u16,
+        hdr: CtrlHdr,
+        resp_cap: usize,
+        resource_id: u32,
+        guest_offset: u64,
+        size: u64,
+    ) -> Result<(), String> {
+        let client = &self.clients[client_idx];
+        let generation = client.grant.client_generation as u32;
+        let guest_gpa = client.shm.guest_base + guest_offset;
+        let mapping_generation = self.alloc_mapping_gen();
+        // Default trusted backing window spans GPU-service RAM (or BAR1); refined per-blob
+        // when supervisor allocation bounds are supplied.
+        let trusted_backing_bounds = self.backing_regions.service_ram_hpa
+            ..(self.backing_regions.service_ram_hpa + self.backing_regions.service_ram_bytes);
+        let seq = self.alloc_seq();
+        let frame = Frame::map_blob(generation, seq, resource_id, mapping_generation)?;
+        self.enqueue_service_op(
+            client_idx,
+            seq,
+            token,
+            hdr,
+            resp_cap,
+            PendingKind::MapBlob {
+                resource_id,
+                guest_offset,
+                guest_gpa,
+                size,
+                mapping_generation,
+                trusted_backing_bounds,
+            },
+            &frame,
+        )
     }
 
     fn push_immediate_reply(
@@ -2611,7 +2653,7 @@ impl VenusBridge {
         for (res_id, mapped, size) in to_unmap {
             let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
             self.clients[client_idx].complete(GuestCompletion {
-                token: u16::MAX, // control-plane unmap action (not tied to a guest descriptor)
+                token: NO_DESCRIPTOR,
                 reply: Vec::new(),
                 npt_action: Some(action),
             });

@@ -8,7 +8,7 @@ use super::GuestDiskFile;
 use super::device::{
     VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring,
 };
-use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
+use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::guest_volume::Volume;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
@@ -101,14 +101,14 @@ impl<'a> BlkBacking<'a> {
                     n => done += n,
                 }
             }
-            Ok(data.into())
+            Ok(data)
         };
         let ok = match (self, request) {
             (Self::Slice(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec().into());
+                return Ok(disk[offset as usize..][..len].to_vec());
             }
             (Self::RamRw(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec().into());
+                return Ok(disk[offset as usize..][..len].to_vec());
             }
             (Self::RamRw(disk), Request::Write(offset, data)) => {
                 disk[offset as usize..][..data.len()].copy_from_slice(&data);
@@ -127,7 +127,7 @@ impl<'a> BlkBacking<'a> {
             (_, Request::Flush) => true,
             _ => false,
         };
-        ok.then(Bytes::default).ok_or(())
+        ok.then(Vec::new).ok_or(())
     }
 }
 
@@ -344,9 +344,6 @@ impl<'a> BlkDevice<'a> {
                 (Step::Read { len, .. }, Ok(data)) => {
                     let ok = data.len() == len
                         && unsafe { put(&active.request, &data, mem, ensure_ram) };
-                    if let BlkBacking::ApProxy { channel, .. } = &self.backing {
-                        channel.give_back(data);
-                    }
                     (len, ok)
                 }
                 (Step::Write { len, .. }, reply) => (len, reply.is_ok()),

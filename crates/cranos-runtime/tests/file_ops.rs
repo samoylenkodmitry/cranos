@@ -8,7 +8,7 @@ use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{
-    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, is_unfinished, names, run,
+    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, cause, is_unfinished, names, run,
 };
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
@@ -44,11 +44,14 @@ enum Trouble {
     Broken,
     /// From this request on the disk refuses changes. Linux does this with ext4 after an error.
     ReadOnly,
+    /// A person pulls out this disk before the request. The other disks go on.
+    Pull(&'static str),
     /// Another program writes to the file `EDITED` before this request.
     Edit,
 }
 
 const EDITED: &str = "/vol0/from/b/deep";
+const PULLED: &str = "The USB stick is not there any more.";
 
 #[derive(Default)]
 struct State {
@@ -61,6 +64,7 @@ struct State {
     lost: bool,
     broken: bool,
     read_only: bool,
+    pulled: Option<&'static str>,
     /// New entries that a power cut can still take away. exFAT keeps them after a flush of their folder.
     loose: BTreeSet<String>,
     late: Option<Request>,
@@ -352,6 +356,12 @@ impl Storage for Fake {
         if state.read_only && request.write {
             return Err(Fault::Status(STATUS_EROFS));
         }
+        if let Some(Trouble::Pull(vol)) = trouble {
+            state.pulled = Some(vol);
+        }
+        if state.pulled == Some(request.vol.as_str()) {
+            return Err(Fault::Refused(PULLED.into()));
+        }
         let late = state.late.take();
         let answer = match trouble {
             Some(Trouble::Status(status)) => Err(Fault::Status(status)),
@@ -380,7 +390,7 @@ impl Storage for Fake {
                 state.cancelled = true;
                 state.answer(&request).map_err(Fault::Status)
             }
-            Some(Trouble::Broken | Trouble::ReadOnly) | None => state.answer(&request).map_err(Fault::Status),
+            Some(Trouble::Broken | Trouble::ReadOnly | Trouble::Pull(_)) | None => state.answer(&request).map_err(Fault::Status),
         };
         let tree = state.tree.clone();
         state.history.push(tree);
@@ -1275,6 +1285,8 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     Trouble::Cancel,
                     Trouble::Broken,
                     Trouble::ReadOnly,
+                    Trouble::Pull("vol0"),
+                    Trouble::Pull("vol1"),
                     Trouble::Edit,
                 ] {
                     let fake = Fake::new(&files).trouble(at, trouble);
@@ -1309,7 +1321,7 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     if trouble == Trouble::Cancel && result.is_err() || way == Way::Copy && trouble != Trouble::Edit {
                         assert_eq!(inside(&state.tree, "/vol0/from"), inside(&before, "/vol0/from"), "{context}");
                     }
-                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late | Trouble::Broken | Trouble::ReadOnly) {
+                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late | Trouble::Broken | Trouble::ReadOnly | Trouble::Pull("vol1")) {
                         assert!(state.tree.contains_key("/vol1/to/from"), "{context}: the old item did not come back");
                     }
                     if way == Way::Copy && !copies(&state.tree, "edited").is_empty() && copies(&state.tree, EDITED).is_empty() {
@@ -1318,6 +1330,12 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     }
                     let rest = state.tree.keys().any(|path| path.contains(".cran-copy-"));
                     assert!(!rest || (result.is_err() && trouble != Trouble::Cancel), "{context}: a rest stays");
+                    if let Trouble::Pull(vol) = trouble
+                        && let Err(why) = &result
+                    {
+                        assert!(why.starts_with(PULLED), "{context}");
+                        assert!(!rest || to.starts_with(&format!("/{vol}")), "{context}: a rest stays on the disk that still answers");
+                    }
                     if rest && matches!(trouble, Trouble::Broken | Trouble::ReadOnly) {
                         rests += 1;
                         assert!(result.unwrap_err().contains(". The folder has the unfinished copy .cran-copy-1 now."), "{context}");
@@ -1452,4 +1470,16 @@ fn the_api_copies_and_moves_too() {
     assert_eq!(ask("move", Some("/vol1/to"), Some("replace")), Ok(change(Way::Move, Some(Clash::Replace))));
     assert_eq!(ask("move", None, None).unwrap_err(), "move needs the folder \"to\"");
     assert_eq!(ask("copy", Some("/vol1/to"), Some("yes")).unwrap_err(), "CranOS does not know the answer yes");
+}
+
+/// A person sees these texts, so they hold no number.
+#[test]
+fn a_full_disk_and_a_changed_file_have_a_text() {
+    for (status, text) in [
+        (STATUS_ENOSPC, "the disk is full"),
+        (STATUS_EDQUOT, "the disk is full"),
+        (STATUS_ESTALE, "it changed in the meantime"),
+    ] {
+        assert_eq!(cause(status), text);
+    }
 }

@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
 
@@ -671,7 +672,7 @@ static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_p
     if (net_pid < 0) return 11;
     if (net_pid == 0) {
         setenv("CRANOS_NET_READY", net_ready, 1);
-        execl(cfg->net_bin, cfg->net_bin, (char *)NULL);
+        exec_guest_child((char *[]){ (char *)cfg->net_bin, NULL });
         _exit(127);
     }
 
@@ -898,6 +899,10 @@ static int status_to_code(int st) {
     return 1;
 }
 
+/* The graphics card can be busy with other programs, so a start takes its time. A server that ends does not
+ * use this time. */
+#define DISPLAY_WAIT_MS 20000
+
 static int wait_for_display_inproc(pid_t server_pid, const char *sock_path, int timeout_ms, int *server_status) {
     int64_t deadline = init_mono_ms() + timeout_ms;
     for (;;) {
@@ -984,7 +989,7 @@ static pid_t spawn_client_app(
             setenv("GDK_BACKEND", "x11", 1);
         }
         char *argv[] = { (char *)cfg->bash_bin, script, NULL };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     /* Both processes do this, so the group exists before the first signal. */
@@ -1107,11 +1112,11 @@ static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct se
             "-geometry", "1280x720", "-nolisten", "tcp", "-noreset",
             NULL,
         };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     st->xwl_pid = xp;
-    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, 2500, NULL);
+    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, DISPLAY_WAIT_MS, NULL);
 }
 
 static void add_client(struct session_supervisor *st, pid_t pid, const char *name) {
@@ -1459,12 +1464,12 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             "-extension", "GLX",
             NULL,
         };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
 
     int server_st = 0;
-    if (wait_for_display_inproc(server, cfg->x11_sock_path, 2500, &server_st) != 0) {
+    if (wait_for_display_inproc(server, cfg->x11_sock_path, DISPLAY_WAIT_MS, &server_st) != 0) {
         terminate_and_reap_child(server, 200);
         return 10;
     }
@@ -1482,7 +1487,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             setenv("CRANOS_X11_READY", ready_path, 1);
         }
         char *argv[] = { (char *)cfg->x11_bin, NULL };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     write_pid_file(cfg->x11_pid_path, bridge);
@@ -1569,7 +1574,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     pid_t wl_pid = fork();
     if (wl_pid < 0) return 12;
     if (wl_pid == 0) {
-        execv(wl_argv[0], wl_argv);
+        exec_guest_child(wl_argv);
         _exit(127);
     }
     write_pid_file(cfg->wl_pid_path, wl_pid);
@@ -1582,7 +1587,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     char wl_sock[384];
     snprintf(wl_sock, sizeof(wl_sock), "%s/wayland-0", xdg_run);
     int wl_st = 0;
-    if (wait_for_display_inproc(wl_pid, wl_sock, 2500, &wl_st) != 0) {
+    if (wait_for_display_inproc(wl_pid, wl_sock, DISPLAY_WAIT_MS, &wl_st) != 0) {
         terminate_and_reap_child(wl_pid, 200);
         return 12;
     }
@@ -1599,7 +1604,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     if (obs_bin && obs_bin[0] && access(obs_bin, X_OK) == 0) {
         observer = fork();
         if (observer == 0) {
-            execl(obs_bin, obs_bin, (char *)NULL);
+            exec_guest_child((char *[]){ (char *)obs_bin, NULL });
             _exit(127);
         }
     }
@@ -1723,7 +1728,7 @@ static int run_vfs_daemon(const struct cranos_init_cfg *cfg, int rw) {
         argv[ac++] = (char *)cfg->vfs_base_dir;
         argv[ac++] = (char *)cfg->vfs_ready_file;
         argv[ac] = NULL;
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     int st = 0;
@@ -1745,7 +1750,7 @@ static void start_session_bus(const struct cranos_init_cfg *cfg) {
     pid_t p = fork();
     if (p == 0) {
         if (drop_to_unprivileged(cfg) != 0) _exit(1);
-        execl(helper, helper, "--start-bus", path, (char *)NULL);
+        exec_guest_child((char *[]){ helper, "--start-bus", path, NULL });
         _exit(127);
     }
     int st = 0;
@@ -1889,6 +1894,12 @@ int main(int argc, char **argv) {
     log_init_serial(trace);
 
     if (is_zygote) {
+        if (env_eq_one("CRANOS_LIVE_SNAP") && cfg->snap_wait_bin && access(cfg->snap_wait_bin, X_OK) == 0) {
+            /* It saves the memory of the whole group. */
+            execl(cfg->snap_wait_bin, cfg->snap_wait_bin, "--live-session", "--",
+                  "/mnt/cranos_zygote", (char *)NULL);
+            perror("cranos_init: exec cranos_snap_wait for a group");
+        }
         execl("/mnt/cranos_zygote", "/mnt/cranos_zygote", (char *)NULL);
         perror("cranos_init: exec /mnt/cranos_zygote");
         return 127;

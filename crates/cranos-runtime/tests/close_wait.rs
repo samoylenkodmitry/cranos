@@ -56,6 +56,23 @@ fn a_program_without_a_copy_still_writes_its_files() {
 }
 
 #[test]
+fn only_a_guest_that_ends_with_a_copy_can_leave_its_card() {
+    let order = with_copies();
+    assert!(!order.ends_with_copy());
+    order.give(END);
+    assert!(order.ends_with_copy());
+    order.take();
+    assert!(order.ends_with_copy());
+    for other in [Order::Checkpoint, Order::WriteAndEnd] {
+        order.give(other);
+        assert!(!order.ends_with_copy(), "{other:?}");
+    }
+    order.open(false);
+    order.give(END);
+    assert!(!order.ends_with_copy(), "this program never starts from a copy");
+}
+
+#[test]
 fn a_program_that_never_asks_for_its_order_ends_in_the_ordinary_way() {
     let order = with_copies();
     order.give(END);

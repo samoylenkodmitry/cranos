@@ -377,6 +377,22 @@ option accepts either pinned archive without a network request.
 The `--system-virgl` option selects the installed distribution pair for
 comparison. The builder leaves the host installation unchanged.
 
+### Users in the service
+
+The service runs one worker for each program. A program sends commands and
+shader code to its worker, so a fault in the renderer or in the driver can
+give a program control of this worker. Each worker has its own user without
+rights ([worker_user.h](../scripts/gpu_service/worker_user.h)). It cannot
+read, trace or stop another worker or the service. The processes that a
+worker starts get the same user. Each session of the video encoder has a
+user too. The service itself stays root, because it reads the page numbers
+of shared memory. If the change of the user fails, the program does not get
+the card.
+
+The NVIDIA driver refuses a high or realtime queue priority
+(`VK_KHR_global_priority`) to a user without rights. A program in a
+container gets the low and the medium priority, as on a Linux desktop.
+
 ### Renderer integration tests
 
 The image test builds the service with its pinned renderer. It checks

@@ -839,8 +839,11 @@ impl HeadlessProcess {
                     }
                 };
                 let mut buf = vec![0u8; len];
-                let _ = crate::pal::fill_random(&mut buf);
-                if self.space.write_user(a0, &buf) { len as i64 } else { EFAULT }
+                match crate::pal::fill_random(&mut buf) {
+                    Err(_) => EAGAIN,
+                    Ok(()) if self.space.write_user(a0, &buf) => len as i64,
+                    Ok(()) => EFAULT,
+                }
             }
             SYS_READDIR => match self.read_scoped_path(a0, a1) {
                 Ok(dir) => match workspace.readdir(&dir) {

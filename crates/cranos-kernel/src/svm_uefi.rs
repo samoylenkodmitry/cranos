@@ -36,13 +36,14 @@ use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
+use cranos_runtime::time_zone::Zone;
 use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
 use cranos_runtime::virtual_e1000::{
     VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
 };
 use cranos_runtime::virtual_nvme::{
-    CowBudget, CowOverlay, CowReject, CowRejectReason, NVME_SECTOR_BYTES, NvmeBackend,
-    NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+    CowBudget, CowReject, CowRejectReason, FrozenCowLayer, LayeredCowOverlay, NVME_SECTOR_BYTES,
+    NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
@@ -54,16 +55,20 @@ use cranos_runtime::win_lifecycle::{
     ActiveWindowsBacking, TempDiskContainer, TempDiskOverlayId, TempDiskUsage, TempDiskWarning,
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
+use cranos_runtime::win_snapshot::{BinReader, BinWriter};
+use cranos_runtime::windows_container::{Next, Preparation};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
-    HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
+    CLOCK_PAGE, HPET_MMIO_BASE, HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR,
+    CRASH_NOTIFY, HV_X64_MSR_CRASH_CTL, HV_X64_MSR_REFERENCE_TSC,
     HV_X64_MSR_TPR, HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, Ps2Controller, RtcUtc,
     VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet, WarmResetBudget,
-    WarmResetOutcome, WarmResetSource, WinPointerRouter, ovmf_varstore_header_len,
+    WarmResetOutcome, WarmResetSource, WinPointerRouter, clock_page, ovmf_varstore_header_len,
     ovmf_varstore_len,
 };
 
+use crate::ended_programs::MemoryQuestion;
 use crate::npt::NptTable;
 use crate::svm::{
     ControlPagesLease, EFER_LMA, EFER_SVME, GuestRegs, INTERCEPT_XSETBV, MSR_EFER,
@@ -82,9 +87,16 @@ use crate::sync::SpinMutex;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem};
 
+mod settings;
+pub mod stored;
+pub mod windows_base;
+
 const MAX_OVMF_BYTES: usize = 8 << 20;
 const LAPIC_BASE: u64 = 0xFEE0_0000;
 const LAPIC_END: u64 = LAPIC_BASE + 0x1000;
+/// A device writes the data of one request into this much new memory at most: 32 pages of 4 KiB, and each
+/// of them can lie in its own piece of 2 MiB.
+const ROOM_FOR_DEVICES: usize = 32 * PAGE_2M as usize;
 const BOCHS_FB_FRAMES: usize = (BOCHS_FB_SIZE / PAGE_2M) as usize;
 const MAX_DEBUG_LOG_BYTES: usize = 32 * 1024;
 const VMEXIT_SHUTDOWN: u64 = 0x7F;
@@ -117,6 +129,12 @@ static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
+static UEFI_STORE_REQ: AtomicBool = AtomicBool::new(false);
+/// How often the guest asked for the time of CranOS since its start, see `win_platform::CLOCK_PAGE`.
+static UEFI_CLOCK_READS: AtomicU64 = AtomicU64::new(0);
+/// The time of the last read.
+static UEFI_CLOCK_READ_NS: AtomicU64 = AtomicU64::new(0);
+static UEFI_ROLE: SpinMutex<Role> = SpinMutex::new(Role::Desktop);
 static UEFI_ACPI_POWER_BUTTON_READY: AtomicBool = AtomicBool::new(false);
 static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> = SpinMutex::new(None);
 static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
@@ -177,6 +195,11 @@ pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
 }
 
+/// CranOS starts a Windows for its copy. It shows nothing and takes no program.
+pub fn is_preparing() -> bool {
+    is_running() && *UEFI_ROLE.lock() == Role::Preparation
+}
+
 /// Returns `true` while the running (or spawning) UEFI / Windows 11 VM has the VM-private
 /// multi-window agent endpoint enabled.
 pub fn is_agent_mode_enabled() -> bool {
@@ -232,6 +255,44 @@ pub fn active_backing_mode() -> Option<ActiveWindowsBacking> {
     UEFI_ACTIVE_BACKING.lock().clone()
 }
 
+/// What a UEFI guest can reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestNetwork {
+    /// The network of the computer and the agent endpoint.
+    Full,
+    /// Only the agent endpoint of CranOS. No packet of the guest leaves the computer.
+    AgentOnly,
+    /// The guest has no network card.
+    NoCard,
+}
+
+impl GuestNetwork {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "full" => Some(Self::Full),
+            "agent" => Some(Self::AgentOnly),
+            "none" => Some(Self::NoCard),
+            _ => None,
+        }
+    }
+}
+
+/// What a UEFI guest does for CranOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A system with its own desktop.
+    Desktop,
+    /// An installed Windows that opens the agent and not its desktop. It starts from the copy when one fits.
+    Container,
+    /// The same Windows without a program. CranOS stores it when it is ready, see [`windows_base`].
+    Preparation,
+    /// The same Windows for the programs of a person. It starts only from the copy.
+    Programs,
+}
+
+/// Why a guest for programs did not start: the reason follows.
+const NO_COPY: &str = "no stored Windows fits: ";
+
 /// Launch parameters for a bare-metal AMD SVM UEFI / Windows 11 guest VM.
 #[derive(Clone, Debug)]
 pub struct UefiVmLaunchConfig {
@@ -245,11 +306,32 @@ pub struct UefiVmLaunchConfig {
     /// e1000 local link UP offline. Desktop-only VMs leave this `false` to preserve `#327`
     /// host-link-loss semantics unchanged.
     pub agent_mode: bool,
+    pub role: Role,
+    pub network: GuestNetwork,
     /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
     /// checked by `check_running_windows_reuse`.
     pub backing_override: Option<ActiveWindowsBacking>,
     /// Optional host-authored container display name for temporary-disk notices and Apps usage.
     pub container_label: Option<String>,
+}
+
+impl UefiVmLaunchConfig {
+    /// The container for the programs of a person.
+    pub fn programs(disk: String, backing: Option<ActiveWindowsBacking>, label: Option<String>) -> Self {
+        Self {
+            firmware_path: None,
+            disk_spec: Some(disk),
+            mem_mib: 4096,
+            max_ms: 0,
+            open_window: true,
+            title: Some(String::from("Windows")),
+            agent_mode: true,
+            role: Role::Programs,
+            network: GuestNetwork::Full,
+            backing_override: backing,
+            container_label: label,
+        }
+    }
 }
 
 /// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
@@ -269,16 +351,22 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         .unwrap_or_else(|| classify_uefi_disk_spec_with_mode(cfg.disk_spec.as_deref(), cfg.agent_mode));
     *UEFI_ACTIVE_BACKING.lock() = Some(backing);
     UEFI_AGENT_MODE.store(cfg.agent_mode, Ordering::Release);
+    *UEFI_ROLE.lock() = cfg.role;
     let fut = Box::pin(async move {
         let min_overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.load(Ordering::Relaxed));
-        if let Err(err) = boot_uefi_vm_http(cfg).await {
+        let role = cfg.role;
+        let result = boot_uefi_vm_http(cfg).await;
+        // The desktop names the programs that wait for this guest.
+        let speaks = !matches!(role, Role::Preparation | Role::Programs);
+        windows_base::ended(role, result.clone().map(|_| ()));
+        if let Err(err) = result {
             *UEFI_ACTIVE_BACKING.lock() = None;
             UEFI_AGENT_MODE.store(false, Ordering::Release);
             let mut st = UEFI_STATUS.lock();
             st.running = false;
             st.last_error = err.clone();
             drop(st);
-            if !TEMP_DISK_TRACKER.lock().had_fatal_since(min_overlay_id) {
+            if speaks && !TEMP_DISK_TRACKER.lock().had_fatal_since(min_overlay_id) {
                 let mut toast = UEFI_PENDING_TOAST_ERR.lock();
                 if toast.is_none() {
                     *toast = Some(cranos_runtime::user_message::windows_vm_failure(&err));
@@ -354,6 +442,20 @@ struct UefiStatus {
     max_yield_gap_us: u64,
     warm_resets: u32,
     last_reset_source: String,
+    /// "firmware" or "copy".
+    started_from: &'static str,
+    /// Why this start could not use the stored guest.
+    copy_refused: String,
+    /// Why CranOS could not store this guest.
+    store_error: String,
+    /// The guest stands still until another program gives memory back.
+    waits_for_memory: bool,
+    /// The last stop error of Windows. A restart of the guest keeps it.
+    stop_error: String,
+    /// The time from the call to the first instruction of the guest.
+    start_us: u64,
+    /// Pieces of 2 MiB that this container copied before its first write to them.
+    memory_copies: u64,
     shutdown_reason: String,
     last_error: String,
     last_exit_code: u64,
@@ -422,6 +524,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
         launches_sent: 0,
         launches_succeeded: 0,
         launches_failed: 0,
+        clock_off_ms: None,
         forced_resets: 0,
         concurrent_syn_resets: 0,
         last_launch_error: String::new(),
@@ -445,6 +548,13 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     max_yield_gap_us: 0,
     warm_resets: 0,
     last_reset_source: String::new(),
+    started_from: "",
+    copy_refused: String::new(),
+    store_error: String::new(),
+    waits_for_memory: false,
+    stop_error: String::new(),
+    start_us: 0,
+    memory_copies: 0,
     shutdown_reason: String::new(),
     last_error: String::new(),
     last_exit_code: 0,
@@ -470,6 +580,13 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     debug_tail: String::new(),
     serial_tail: String::new(),
 });
+
+/// Stores the running guest at its next halt, see [`stored`]. The guest ends there.
+pub fn request_store() -> bool {
+    let running = UEFI_RUNNING.load(Ordering::Acquire);
+    UEFI_STORE_REQ.store(running, Ordering::Release);
+    running
+}
 
 /// Requests clean forced termination of any running UEFI / Windows 11 guest VM.
 pub fn request_stop() -> bool {
@@ -551,6 +668,7 @@ pub fn status_json() -> String {
         "fb_blits_skipped": st.fb_blits_skipped,
         "halted": st.halted,
         "hlt_count": st.hlt_count,
+        "clock_reads": UEFI_CLOCK_READS.load(Ordering::Relaxed),
         "hlt_immediate_wakes": st.hlt_immediate_wakes,
         "yield_count": st.yield_count,
         "yield_wait_us": st.yield_wait_us,
@@ -564,6 +682,14 @@ pub fn status_json() -> String {
         "regs": regs,
     });
     if let Some(obj) = out.as_object_mut() {
+        obj.insert(String::from("started_from"), serde_json::json!(st.started_from));
+        obj.insert(String::from("windows"), serde_json::json!(windows_base::state().name()));
+        obj.insert(String::from("copy_refused"), serde_json::json!(st.copy_refused));
+        obj.insert(String::from("store_error"), serde_json::json!(st.store_error));
+        obj.insert(String::from("waits_for_memory"), serde_json::json!(st.waits_for_memory));
+        obj.insert(String::from("stop_error"), serde_json::json!(st.stop_error));
+        obj.insert(String::from("start_us"), serde_json::json!(st.start_us));
+        obj.insert(String::from("memory_copies"), serde_json::json!(st.memory_copies));
         obj.insert(
             String::from("last_pre_code_hex"),
             serde_json::json!(st.last_pre_code_hex),
@@ -650,6 +776,7 @@ pub fn status_json() -> String {
                 "launches_sent": st.agent.launches_sent,
                 "launches_succeeded": st.agent.launches_succeeded,
                 "launches_failed": st.agent.launches_failed,
+                "clock_off_ms": st.agent.clock_off_ms,
                 "forced_resets": st.agent.forced_resets,
                 "concurrent_syn_resets": st.agent.concurrent_syn_resets,
                 "last_launch_error": st.agent.last_launch_error,
@@ -686,6 +813,7 @@ impl Drop for RunningFlagGuard {
         UEFI_AGENT_MODE.store(false, Ordering::Release);
         UEFI_STOP_REQ.store(false, Ordering::Release);
         UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
+        UEFI_STORE_REQ.store(false, Ordering::Release);
         UEFI_ACPI_POWER_BUTTON_READY.store(false, Ordering::Release);
         *UEFI_ACTIVE_BACKING.lock() = None;
         crate::win_agent_host::clear_global_state();
@@ -742,39 +870,48 @@ struct UefiExecBox {
     fw_cfg: FwCfg,
 }
 
-/// Non-destructive NVMe storage backend:
-/// - `Empty`: 0 sectors (pure OVMF firmware boot / UEFI shell)
-/// - `FileCow`: reads an ext4 disk image (`vol0:/cranos/win11.img`) with an in-RAM 4 KiB CoW overlay
-/// - `RawDiskCow`: reads a physical host NVMe drive (`disk:0` or `disk:1`) read-only with an in-RAM
-///   4 KiB CoW overlay so host Windows 11 partitions are NEVER mutated on physical media.
-enum UefiDiskBacking {
-    Empty,
-    FileCow {
-        path: String,
-        file: crate::ext4::OpenFile,
-        total_sectors: u64,
-        cow: CowOverlay,
-        reads: u64,
-        writes: u64,
-        read_ns: u64,
-        write_ns: u64,
-    },
-    RawDiskCow {
-        disk_idx: usize,
-        hw_identity: String,
-        total_sectors: u64,
-        cow: CowOverlay,
-        reads: u64,
-        writes: u64,
-        read_ns: u64,
-        write_ns: u64,
-    },
+/// Where the unchanged blocks of a disk come from. CranOS never writes there.
+enum DiskSource {
+    /// `vol0:/cranos/win11.img`
+    File { path: String, file: crate::ext4::OpenFile },
+    /// `disk:0`, a disk of the computer.
+    Raw { disk_idx: usize, hw_identity: String },
+    /// A small disk that CranOS makes itself.
+    Memory { name: &'static str, bytes: Arc<Vec<u8>> },
+}
+
+impl DiskSource {
+    fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
+        match self {
+            Self::File { file, .. } => read_ext4_range(file, at, to),
+            Self::Raw { disk_idx, .. } => crate::nvme::read_bytes(*disk_idx, at, to).is_ok(),
+            Self::Memory { bytes, .. } => {
+                let bytes = bytes.get(at as usize..).unwrap_or_default();
+                let len = bytes.len().min(to.len());
+                to[..len].copy_from_slice(&bytes[..len]);
+                to[len..].fill(0);
+                true
+            }
+        }
+    }
+}
+
+/// One disk of the guest. Its changed blocks lie in the RAM above the source.
+struct GuestDisk {
+    source: DiskSource,
+    total_sectors: u64,
+    cow: LayeredCowOverlay,
+    reads: u64,
+    writes: u64,
+    read_ns: u64,
+    write_ns: u64,
 }
 
 /// Multi-namespace wrapper exposing 1..=N read-only CoW disks over one NVMe 1.4 controller
 /// backed by a single shared VM-wide [`CowBudget`].
 struct UefiDiskSet {
-    namespaces: Vec<UefiDiskBacking>,
+    /// Empty for a guest without a disk, such as the UEFI shell.
+    namespaces: Vec<GuestDisk>,
     budget: CowBudget,
 }
 
@@ -783,7 +920,7 @@ impl UefiDiskSet {
         let budget = CowBudget::for_host_heap(mem::heap_free_bytes());
         let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self {
-                namespaces: alloc::vec![UefiDiskBacking::Empty],
+                namespaces: Vec::new(),
                 budget,
             });
         };
@@ -796,14 +933,14 @@ impl UefiDiskSet {
                 "vol0:/cranos/win_boot_esp.img",
                 "vol0:/cranos/win_esp_test.img",
             ] {
-                if let Ok(esp) = UefiDiskBacking::open(Some(esp_cand)) {
+                if let Ok(esp) = GuestDisk::open(esp_cand) {
                     namespaces.push(esp);
                     break;
                 }
             }
             let count = crate::nvme::disk_count();
             for idx in 0..count {
-                if let Ok(disk) = UefiDiskBacking::open(Some(&format!("disk:{idx}"))) {
+                if let Ok(disk) = GuestDisk::open(&format!("disk:{idx}")) {
                     namespaces.push(disk);
                 }
             }
@@ -816,17 +953,27 @@ impl UefiDiskSet {
         if raw.contains(',') {
             let mut namespaces = Vec::new();
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                namespaces.push(UefiDiskBacking::open(Some(part))?);
-            }
-            if namespaces.is_empty() {
-                namespaces.push(UefiDiskBacking::Empty);
+                namespaces.push(GuestDisk::open(part)?);
             }
             return Ok(Self { namespaces, budget });
         }
         Ok(Self {
-            namespaces: alloc::vec![UefiDiskBacking::open(Some(raw))?],
+            namespaces: alloc::vec![GuestDisk::open(raw)?],
             budget,
         })
+    }
+
+    /// Lets the disks begin with the changes of a stored guest. New changes go above them.
+    fn begin_with(&mut self, changes: &[Arc<FrozenCowLayer>]) {
+        for (disk, changes) in self.namespaces.iter_mut().zip(changes) {
+            disk.cow = LayeredCowOverlay::new_shared(changes.clone());
+        }
+    }
+
+    /// Takes the changes out of the disks. The guest of these disks has ended.
+    fn take_changes(&mut self) -> Vec<Arc<FrozenCowLayer>> {
+        let take = |disk: &mut GuestDisk| core::mem::replace(&mut disk.cow, no_changes()).into_private().into_frozen();
+        self.namespaces.iter_mut().map(|disk| Arc::new(take(disk))).collect()
     }
 
     fn configure_budget(&mut self, budget: CowBudget) {
@@ -834,23 +981,21 @@ impl UefiDiskSet {
     }
 
     fn namespace_specs(&mut self) -> Vec<NvmeNamespaceSpec> {
-        self.namespaces
-            .iter_mut()
-            .map(UefiDiskBacking::namespace_spec)
-            .collect()
+        if self.namespaces.is_empty() {
+            return alloc::vec![NvmeNamespaceSpec::from_backing_and_gpt(0, b"cranos:uefi:empty", None)];
+        }
+        self.namespaces.iter_mut().map(GuestDisk::namespace_spec).collect()
     }
 
     fn stats(&self) -> (u64, u64) {
         self.namespaces.iter().fold((0u64, 0u64), |(r, w), ns| {
-            let (nr, nw) = ns.stats();
-            (r.saturating_add(nr), w.saturating_add(nw))
+            (r.saturating_add(ns.reads), w.saturating_add(ns.writes))
         })
     }
 
     fn io_timing_us(&self) -> (u64, u64) {
         let (r_ns, w_ns) = self.namespaces.iter().fold((0u64, 0u64), |(r, w), ns| {
-            let (nr, nw) = ns.io_timing_ns();
-            (r.saturating_add(nr), w.saturating_add(nw))
+            (r.saturating_add(ns.read_ns), w.saturating_add(ns.write_ns))
         });
         (r_ns / 1000, w_ns / 1000)
     }
@@ -882,8 +1027,8 @@ impl UefiDiskSet {
     /// Derives the exact reuse classification from the parsed and opened NVMe namespace set,
     /// including live image size + header revision fingerprint and agent capability.
     fn active_backing(&mut self, raw_spec: Option<&str>, agent_enabled: bool) -> ActiveWindowsBacking {
-        if self.namespaces.len() == 1
-            && let UefiDiskBacking::FileCow { path, file, .. } = &mut self.namespaces[0]
+        if let Some(GuestDisk { source: DiskSource::File { path, file }, .. }) = self.namespaces.first_mut()
+            && !raw_spec.is_some_and(|spec| spec.contains(','))
         {
             let rev_tag = managed_image_rev_tag(file);
             ActiveWindowsBacking::ManagedImage {
@@ -904,7 +1049,7 @@ impl UefiDiskSet {
 
 impl NvmeBackend for UefiDiskSet {
     fn total_sectors(&self) -> u64 {
-        self.namespaces.first().map_or(0, UefiDiskBacking::total_sectors)
+        self.namespaces.first().map_or(0, |disk| disk.total_sectors)
     }
 
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
@@ -921,7 +1066,7 @@ impl NvmeBackend for UefiDiskSet {
 
     fn namespace_sectors(&self, nsid: u32) -> u64 {
         if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
-            self.namespaces[(nsid - 1) as usize].total_sectors()
+            self.namespaces[(nsid - 1) as usize].total_sectors
         } else {
             0
         }
@@ -965,13 +1110,22 @@ impl NvmeBackend for UefiDiskSet {
             false
         }
     }
+
+    /// The guest dropped files. Their changed blocks go out of the memory of the computer.
+    fn deallocate_ns_sectors(&mut self, nsid: u32, lba: u64, sector_count: u32) -> bool {
+        let Some(disk) = (nsid as usize).checked_sub(1).and_then(|at| self.namespaces.get_mut(at)) else { return false };
+        let bytes = u64::from(sector_count) * NVME_SECTOR_BYTES;
+        disk.cow.drop_range(lba * NVME_SECTOR_BYTES, bytes, &mut self.budget);
+        true
+    }
 }
 
-impl UefiDiskBacking {
-    fn open(spec: Option<&str>) -> Result<Self, String> {
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Self::Empty);
-        };
+impl GuestDisk {
+    fn new(source: DiskSource, total_sectors: u64) -> Self {
+        Self { source, total_sectors, cow: no_changes(), reads: 0, writes: 0, read_ns: 0, write_ns: 0 }
+    }
+
+    fn open(raw: &str) -> Result<Self, String> {
         let disk_idx_str = raw
             .strip_prefix("disk:")
             .or_else(|| raw.strip_prefix("nvme").map(|s| s.strip_suffix(":cow").unwrap_or(s)));
@@ -992,60 +1146,23 @@ impl UefiDiskBacking {
                 info.nsid,
                 total_sectors
             );
-            return Ok(Self::RawDiskCow {
-                disk_idx,
-                hw_identity,
-                total_sectors,
-                cow: CowOverlay::new_shared(),
-                reads: 0,
-                writes: 0,
-                read_ns: 0,
-                write_ns: 0,
-            });
+            return Ok(Self::new(DiskSource::Raw { disk_idx, hw_identity }, total_sectors));
         }
         let file = crate::ext4::OpenFile::open(raw)
             .map_err(|e| format!("failed to open disk image '{raw}': {e}"))?;
         let total_sectors = file.size() / NVME_SECTOR_BYTES;
-        Ok(Self::FileCow {
-            path: String::from(raw),
-            file,
-            total_sectors,
-            cow: CowOverlay::new_shared(),
-            reads: 0,
-            writes: 0,
-            read_ns: 0,
-            write_ns: 0,
-        })
+        Ok(Self::new(DiskSource::File { path: String::from(raw), file }, total_sectors))
     }
 
     fn namespace_spec(&mut self) -> NvmeNamespaceSpec {
-        let sectors = self.total_sectors();
-        let backing_id = match self {
-            Self::Empty => String::from("cranos:uefi:empty"),
-            Self::FileCow { path, .. } => format!("cranos:uefi:file:{path}"),
-            Self::RawDiskCow { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
+        let backing_id = match &self.source {
+            DiskSource::File { path, .. } => format!("cranos:uefi:file:{path}"),
+            DiskSource::Raw { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
+            DiskSource::Memory { name, .. } => format!("cranos:uefi:{name}"),
         };
         let mut page0 = [0u8; 4096];
-        let gpt_lba1 = (sectors >= 2 && self.read_backing_page(0, &mut page0))
-            .then_some(&page0[512..1024]);
-        NvmeNamespaceSpec::from_backing_and_gpt(sectors, backing_id.as_bytes(), gpt_lba1)
-    }
-
-    fn stats(&self) -> (u64, u64) {
-        match self {
-            Self::Empty => (0, 0),
-            Self::FileCow { reads, writes, .. } | Self::RawDiskCow { reads, writes, .. } => {
-                (*reads, *writes)
-            }
-        }
-    }
-
-    fn io_timing_ns(&self) -> (u64, u64) {
-        match self {
-            Self::Empty => (0, 0),
-            Self::FileCow { read_ns, write_ns, .. }
-            | Self::RawDiskCow { read_ns, write_ns, .. } => (*read_ns, *write_ns),
-        }
+        let gpt_lba1 = (self.total_sectors >= 2 && self.source.read(0, &mut page0)).then_some(&page0[512..1024]);
+        NvmeNamespaceSpec::from_backing_and_gpt(self.total_sectors, backing_id.as_bytes(), gpt_lba1)
     }
 
     fn write_sectors_budgeted(
@@ -1054,62 +1171,36 @@ impl UefiDiskBacking {
         src: &[u8],
         budget: &mut CowBudget,
     ) -> Result<(), CowRejectReason> {
-        let total = self.total_sectors();
         let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
-        if total == 0 || lba.saturating_add(sectors) > total {
+        if lba.saturating_add(sectors) > self.total_sectors {
             return Err(CowRejectReason::InvalidRange);
         }
-        let Some(byte_off) = lba.checked_mul(NVME_SECTOR_BYTES) else {
-            return Err(CowRejectReason::InvalidRange);
-        };
         let t0 = cpu::now_nanos();
-        match self {
-            Self::Empty => Err(CowRejectReason::InvalidRange),
-            Self::FileCow { file, cow, writes, write_ns, .. } => {
-                let res = cow.write_range_budgeted(
-                    byte_off,
-                    src,
-                    budget,
-                    mem::heap_free_bytes,
-                    |off, buf| read_ext4_range(file, off, buf),
-                );
-                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if res.is_ok() {
-                    *writes = writes.saturating_add(1);
-                }
-                res
-            }
-            Self::RawDiskCow { disk_idx, cow, writes, write_ns, .. } => {
-                let idx = *disk_idx;
-                let res = cow.write_range_budgeted(
-                    byte_off,
-                    src,
-                    budget,
-                    mem::heap_free_bytes,
-                    |off, buf| crate::nvme::read_bytes(idx, off, buf).is_ok(),
-                );
-                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if res.is_ok() {
-                    *writes = writes.saturating_add(1);
-                }
-                res
-            }
-        }
+        let source = &mut self.source;
+        let res = self.cow.write_range_budgeted(lba * NVME_SECTOR_BYTES, src, budget, mem::heap_free_bytes, |off, buf| {
+            source.read(off, buf)
+        });
+        self.write_ns = self.write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+        self.writes = self.writes.saturating_add(u64::from(res.is_ok()));
+        res
     }
 
-    fn read_backing_page(&mut self, page_idx: u64, dst: &mut [u8; 4096]) -> bool {
-        let byte_off = page_idx.saturating_mul(4096);
-        match self {
-            Self::Empty => {
-                dst.fill(0);
-                false
-            }
-            Self::FileCow { file, .. } => read_ext4_range(file, byte_off, dst),
-            Self::RawDiskCow { disk_idx, .. } => {
-                crate::nvme::read_bytes(*disk_idx, byte_off, dst).is_ok()
-            }
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+        let sectors = (dst.len() as u64) / NVME_SECTOR_BYTES;
+        if lba.saturating_add(sectors) > self.total_sectors {
+            return false;
         }
+        let t0 = cpu::now_nanos();
+        let source = &mut self.source;
+        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| source.read(off, buf));
+        self.read_ns = self.read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+        self.reads = self.reads.saturating_add(u64::from(ok));
+        ok
     }
+}
+
+fn no_changes() -> LayeredCowOverlay {
+    LayeredCowOverlay::new_shared(Arc::new(FrozenCowLayer::empty()))
 }
 
 fn read_ext4_range(file: &mut crate::ext4::OpenFile, byte_off: u64, dst: &mut [u8]) -> bool {
@@ -1125,47 +1216,19 @@ fn read_ext4_range(file: &mut crate::ext4::OpenFile, byte_off: u64, dst: &mut [u
     true
 }
 
-impl UefiDiskBacking {
-    fn total_sectors(&self) -> u64 {
-        match self {
-            Self::Empty => 0,
-            Self::FileCow { total_sectors, .. } | Self::RawDiskCow { total_sectors, .. } => {
-                *total_sectors
-            }
-        }
-    }
-
-    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
-        let total = self.total_sectors();
-        let sectors = (dst.len() as u64) / NVME_SECTOR_BYTES;
-        if total == 0 || lba.saturating_add(sectors) > total {
-            return false;
-        }
-        let byte_off = lba * NVME_SECTOR_BYTES;
-        let t0 = cpu::now_nanos();
-        match self {
-            Self::Empty => false,
-            Self::FileCow { file, cow, reads, read_ns, .. } => {
-                let ok = cow.read_range(byte_off, dst, |off, buf| read_ext4_range(file, off, buf));
-                *read_ns = read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if ok {
-                    *reads = reads.saturating_add(1);
-                }
-                ok
-            }
-            Self::RawDiskCow { disk_idx, cow, reads, read_ns, .. } => {
-                let idx = *disk_idx;
-                let ok = cow.read_range(byte_off, dst, |off, buf| {
-                    crate::nvme::read_bytes(idx, off, buf).is_ok()
-                });
-                *read_ns = read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if ok {
-                    *reads = reads.saturating_add(1);
-                }
-                ok
-            }
-        }
-    }
+/// Writes into the memory of the guest. A container of a stored guest first gets a private piece here.
+/// Each write of CranOS into the RAM of a guest goes through this function. The loop flushes the TLB
+/// before the next entry when a piece moved.
+fn write_guest(
+    npt: &mut NptTable,
+    mem: &GuestMemTable,
+    vm_id: SparseVmId,
+    gpa: u64,
+    bytes: &[u8],
+) -> bool {
+    let frame = || mem::alloc_sparse_guest_frame(vm_id);
+    npt.ensure_ram_range_writable_with(gpa, bytes.len(), frame, || {}).is_ok()
+        && unsafe { mem.write_bytes(gpa, bytes) }
 }
 
 /// Demand-paging wrapper around `NptTable` + `GuestMemTable` so `NvmeGuestMem`
@@ -1205,14 +1268,7 @@ impl NvmeGuestMem for SharedNvmeMem<'_> {
         if self.mem.layout().gpa_to_offset(gpa, src.len()).is_none() {
             return false;
         }
-        if self
-            .npt
-            .ensure_ram_range_mapped_with(gpa, src.len(), || mem::alloc_sparse_guest_frame(self.vm_id))
-            .is_err()
-        {
-            return false;
-        }
-        unsafe { self.mem.write_bytes(gpa, src) }
+        write_guest(self.npt, self.mem, self.vm_id, gpa, src)
     }
 }
 
@@ -1264,6 +1320,28 @@ impl LegacyPcState {
             vga_crtc_idx: 0,
             vga_attr_flip: false,
         }
+    }
+
+    /// Everything except the keyboard and the mouse.
+    fn save(&self, out: &mut BinWriter) {
+        out.put_raw(&[self.pic_imr_master, self.pic_imr_slave, self.port61, self.a20_port92, self.cf9]);
+        out.put_raw(&[self.vga_misc, self.vga_seq_idx, self.vga_crtc_idx]);
+        out.put_bool(self.vga_attr_flip);
+        for (latch, toggle) in self.pit_latch.into_iter().zip(self.pit_toggle) {
+            out.put_u16(latch);
+            out.put_bool(toggle);
+        }
+    }
+
+    fn load(&mut self, from: &mut BinReader<'_>) -> Result<(), &'static str> {
+        [self.pic_imr_master, self.pic_imr_slave, self.port61, self.a20_port92, self.cf9] = from.take_array()?;
+        [self.vga_misc, self.vga_seq_idx, self.vga_crtc_idx] = from.take_array()?;
+        self.vga_attr_flip = from.take_bool()?;
+        for (latch, toggle) in self.pit_latch.iter_mut().zip(&mut self.pit_toggle) {
+            *latch = from.take_u16()?;
+            *toggle = from.take_bool()?;
+        }
+        Ok(())
     }
 
     fn has_reset_request(&self) -> bool {
@@ -1369,6 +1447,21 @@ impl ShadowMtrrs {
             var_mask: [0; 8],
             fixed: [0x0606_0606_0606_0606; 11],
         }
+    }
+
+    fn save(&self, out: &mut BinWriter) {
+        let ranges = self.var_base.iter().chain(&self.var_mask).chain(&self.fixed);
+        for &value in core::iter::once(&self.def_type).chain(ranges) {
+            out.put_u64(value);
+        }
+    }
+
+    fn load(&mut self, from: &mut BinReader<'_>) -> Result<(), &'static str> {
+        let ranges = self.var_base.iter_mut().chain(&mut self.var_mask).chain(&mut self.fixed);
+        for value in core::iter::once(&mut self.def_type).chain(ranges) {
+            *value = from.take_u64()?;
+        }
+        Ok(())
     }
 
     fn fixed_idx(msr: u32) -> Option<usize> {
@@ -1630,9 +1723,12 @@ where
             }
             if self
                 .npt
-                .ensure_ram_range_mapped_with(pa, chunk, || {
-                    mem::alloc_sparse_guest_frame(self.vm_id)
-                })
+                .ensure_ram_range_writable_with(
+                    pa,
+                    chunk,
+                    || mem::alloc_sparse_guest_frame(self.vm_id),
+                    || {},
+                )
                 .is_err()
             {
                 return false;
@@ -1919,6 +2015,7 @@ struct UefiScalarSnap {
     max_yield_gap_us: u64,
     warm_resets: u32,
     last_reset_source: Option<WarmResetSource>,
+    memory_copies: u64,
     last_exit_code: u64,
     last_rip: u64,
     net_lease_active: bool,
@@ -1990,6 +2087,7 @@ impl UefiDebugView<'_> {
         if let Some(src) = snap.last_reset_source {
             st.last_reset_source.push_str(src.as_str());
         }
+        st.memory_copies = snap.memory_copies;
         st.last_exit_code = snap.last_exit_code;
         st.last_rip = snap.last_rip;
     }
@@ -2157,9 +2255,9 @@ impl UefiDebugView<'_> {
 
 /// Boots an x86-64 UEFI (`OVMF.fd`) / Windows 11 guest VM under bare-metal AMD SVM.
 ///
-/// Called from `POST /vm/uefi/boot` on BSP via `cranos_runtime::drive(...)` so the desktop,
-/// HTTP API, audio, and CranVR remain responsive during boot and interactive execution.
-pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
+/// [`spawn_background`] starts it, and [`poll`] runs it beside the desktop.
+async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
+    let called_ns = cpu::now_nanos();
     let firmware_path = cfg.firmware_path.as_deref();
     let disk_spec = cfg.disk_spec.as_deref();
     let mem_mib = cfg.mem_mib;
@@ -2167,6 +2265,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let open_window = cfg.open_window;
     let title = cfg.title.as_deref();
     let agent_mode = cfg.agent_mode;
+    if agent_mode && cfg.network == GuestNetwork::NoCard {
+        return Err(String::from("the agent of CranOS needs the network card of the guest"));
+    }
 
     let _caps = require_svm_caps()?;
     if UEFI_RUNNING
@@ -2184,6 +2285,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     );
     UEFI_STOP_REQ.store(false, Ordering::Release);
     UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
+    UEFI_STORE_REQ.store(false, Ordering::Release);
 
     let fw_path: &str = firmware_path
         .map(str::trim)
@@ -2197,6 +2299,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         ));
     }
     let mut disk = UefiDiskSet::open(disk_spec)?;
+    if cfg.role != Role::Desktop {
+        disk.add_agent_disk()?;
+    }
     let active_backing = cfg
         .backing_override
         .clone()
@@ -2210,13 +2315,46 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         &active_backing,
         cfg.container_label.as_deref(),
     );
-    TEMP_DISK_TRACKER
-        .lock()
-        .begin_overlay(overlay_container, disk.cow_cap_pages());
+    if cfg.role != Role::Preparation {
+        TEMP_DISK_TRACKER
+            .lock()
+            .begin_overlay(overlay_container, disk.cow_cap_pages());
+    }
     let _overlay_guard = TempDiskOverlayGuard(overlay_id);
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
+    // The guest can use all its memory later. Then it would stand still in the middle of its work.
+    let firmware = fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize;
+    let own = firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
+    // A container shares the memory of the copy until it writes there.
+    let one_container = ram_bytes / 4 + own;
+    let need = match cfg.role {
+        Role::Desktop | Role::Container => ram_bytes + own,
+        Role::Preparation => ram_bytes + own + one_container,
+        Role::Programs => one_container,
+    };
+    // The copy for this guest does not leave the RAM.
+    let _copy = (cfg.role != Role::Desktop).then(stored::current).flatten();
+    // Nobody waits for a preparation in the background, so other programs keep their copies.
+    if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
+        crate::vm_snapshot_host::make_room("", need).await;
+    }
+    crate::vm_snapshot_host::has_room(need)?;
+    let (mut copy, copy_refused) = match stored::find(&fw_bytes, &disk, ram_bytes, &cfg) {
+        Ok(copy) => (copy, String::new()),
+        Err(why) => {
+            kprintln!("[uefi] starts the firmware, the stored guest does not fit: {why}");
+            (None, why)
+        }
+    };
+    if cfg.role == Role::Programs && copy.is_none() {
+        return Err(format!("{NO_COPY}{copy_refused}"));
+    }
+    let started_from = if copy.is_some() { "copy" } else { "firmware" };
+    if let Some(copy) = &copy {
+        disk.begin_with(copy.disks());
+    }
 
     let control = ControlPagesLease::acquire()?;
     let pages = control.pages;
@@ -2234,7 +2372,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let flash_gpa = 0x1_0000_0000u64 - fw_aligned_len;
     let fw_start_off = (fw_aligned_len as usize) - fw_bytes.len();
     let fw_varstore_len = ovmf_varstore_len(&fw_bytes);
-    let mut fw_varstore = fw_bytes[..fw_varstore_len].to_vec();
+    let mut fw_varstore = match &copy {
+        Some(copy) => copy.varstore().to_vec(),
+        None => fw_bytes[..fw_varstore_len].to_vec(),
+    };
 
     let start_ns = cpu::now_nanos();
     let tsc_hz = cpu::tsc_hz().max(1_000_000_000);
@@ -2255,7 +2396,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             .unwrap_or("UEFI / Windows 11"),
     );
     let mut window_sess = if open_window {
-        live_window::Lease::fixed_mode_group(session_id, win_title).ok()
+        live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs).ok()
     } else {
         None
     };
@@ -2264,9 +2405,17 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         surface: 0,
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
-    let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode);
-    let mut net_lease =
-        crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok();
+    let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
+    let mut preparation = Preparation::new(start_ns);
+    UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
+    UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
+    if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
+        agent_host.start_from_copy(tcp);
+    }
+    let may_leave = cfg.network == GuestNetwork::Full;
+    let mut net_lease = may_leave
+        .then(|| crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok())
+        .flatten();
     let mut net_recovery = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
     net_recovery.note_initial(start_ns, net_lease.is_some());
     let mut rx_ip_scratch = [0u8; GUEST_NET_MTU];
@@ -2290,6 +2439,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     let mut last_rip = 0xFFF0u64;
     let mut slice_start_ns = start_ns;
     let mut cow_budget_configured = false;
+    let mut memory_question = None;
     let mut warm_resets = WarmResetBudget::new(DEFAULT_MAX_WARM_RESETS);
 
     fn push_trace(log: &mut Vec<String>, line: String) {
@@ -2630,15 +2780,21 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     }
 
     'boot: loop {
+        // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
+        // The memory of the guest uses the copy, so the copy goes last.
+        let copy = copy.take();
         // Fresh sparse VM ID per boot generation; `_frames_guard` is declared BEFORE `npt`,
         // `guest_mem`, and `exec` so reverse-drop order always releases guest frames last.
         let vm_id = mem::next_sparse_vm_id();
         let _frames_guard = SparseVmFramesGuard(vm_id);
 
         // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
-        let mut npt = NptTable::new_guest_ram_sparse(ram_bytes, 16 << 20, || {
-            mem::alloc_sparse_guest_frame(vm_id)
-        })?;
+        let mut npt = match &copy {
+            Some(copy) => copy.memory()?,
+            None => NptTable::new_guest_ram_sparse(ram_bytes, 16 << 20, || {
+                mem::alloc_sparse_guest_frame(vm_id)
+            })?,
+        };
         let guest_mem: Arc<GuestMemTable> = npt.mem_table();
 
         // 2. Allocate 2 MiB-aligned frames for OVMF firmware flash aligned to end at 4 GiB.
@@ -2669,13 +2825,17 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         for slot in &mut fb_frames {
             let hpa = mem::alloc_sparse_guest_frame(vm_id)
                 .ok_or_else(|| String::from("out of 2 MiB frames for Bochs VBE framebuffer"))?;
-            unsafe {
-                crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
+            if copy.is_none() {
+                unsafe { crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize) };
             }
             *slot = hpa;
         }
+        if let Some(copy) = &copy {
+            unsafe { copy.draw_picture(&fb_frames) };
+        }
+        let mut bochs_fb_gpa = copy.as_ref().map_or(BOCHS_FB_GPA, |copy| copy.picture_gpa());
 
-        // Install OVMF flash + initial Bochs FB into NPT at clean default `BOCHS_FB_GPA`.
+        // Install OVMF flash + the Bochs FB into NPT.
         {
             let mut diff = NptDiff::default();
             for (i, &hpa) in flash_frames.iter().enumerate() {
@@ -2690,7 +2850,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             }
             for (i, &hpa) in fb_frames.iter().enumerate() {
                 diff.map_spans.push(NptSpan {
-                    guest_gpa: BOCHS_FB_GPA + (i as u64) * PAGE_2M,
+                    guest_gpa: bochs_fb_gpa + (i as u64) * PAGE_2M,
                     host_hpa: hpa,
                     page_size: NptPageSize::Page2M,
                     page_count: 1,
@@ -2707,14 +2867,14 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         if !cow_budget_configured {
             disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
             cow_budget_configured = true;
+            // The disk of a stored container has these settings already.
+            if cfg.role != Role::Desktop && copy.is_none() {
+                disk.write_settings()?;
+            }
         }
 
         // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE
         //    buffers on the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
-        // Seed the cached hardware clock epoch once on BSP so guest RTC reads never touch CMOS ports.
-        if crate::power::unix_secs_fast().is_none() {
-            let _ = crate::power::rtc_utc();
-        }
         let boot_start_ns = cpu::now_nanos();
         let mut fw_cfg_init = FwCfg::new(&acpi_cfg);
         // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
@@ -2734,7 +2894,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             eth_bridge: GuestEthBridge::new(GUEST_MAC),
             pointer_route: WinPointerRouter::new(),
             ioapic: VirtualIoapic::new(0),
-            lapic: VirtualLapic::new(0, tsc_hz),
+            lapic: VirtualLapic::for_pc_firmware(0, tsc_hz),
             hpet: VirtualHpet::new(boot_start_ns),
             acpi_pm: AcpiPm::new(boot_start_ns),
             cmos: VirtualCmos::new(ram_layout, 1),
@@ -2744,13 +2904,20 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             uart: Uart16550::default(),
             fw_cfg: fw_cfg_init,
         });
-        UEFI_ACPI_POWER_BUTTON_READY.store(false, Ordering::Release);
+        if cfg.network == GuestNetwork::NoCard {
+            exec.pci.remove_network_card();
+        }
+        // One reading of the clocks for all devices and for the processor.
+        let boot_start_tsc = unsafe { _rdtsc() };
+        if let Some(copy) = &copy {
+            copy.load_devices(&mut exec, boot_start_ns, boot_start_tsc)?;
+        }
+        UEFI_ACPI_POWER_BUTTON_READY.store(exec.acpi_pm.power_button_enabled(), Ordering::Release);
         if !((&exec.host_xs as *const XsaveState) as usize).is_multiple_of(64)
             || !((&exec.guest_xs as *const XsaveState) as usize).is_multiple_of(64)
         {
             return Err(String::from("internal error: XSAVE state buffer not 64-byte aligned"));
         }
-        let mut bochs_fb_gpa = exec.pci.bochs_fb_bar();
         let mut lapic_irr = [0u64; 4];
         let mut apic_base_msr: u64 = LAPIC_BASE | APIC_BASE_EN | (1 << 8);
         let mut fb_buf = BochsFbBuffer::new();
@@ -2778,11 +2945,13 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                     net_lease_active: net_lease.is_some(),
                     net_lease_recoveries: net_recovery.recoveries(),
                     cow_cap_pages: disk.cow_cap_pages(),
+                    started_from,
+                    copy_refused: copy_refused.clone(),
                     ..UefiStatus::default()
                 };
             }
             kprintln!(
-                "[uefi] starting AMD SVM UEFI VM (fw='{}' {} KiB [nvram={} KiB], disk='{}' {} sectors, ram={} MiB, cow_cap={} pages / {} MiB, net_lease={})",
+                "[uefi] starting AMD SVM UEFI VM from the {started_from} (fw='{}' {} KiB [nvram={} KiB], disk='{}' {} sectors, ram={} MiB, cow_cap={} pages / {} MiB, net_lease={})",
                 fw_path,
                 fw_bytes.len() / 1024,
                 fw_varstore_len / 1024,
@@ -2880,6 +3049,18 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         let mut guest_tsc_aux = 0u64;
         let mut guest_spec_ctrl = 0u64;
         let mut hlt_ctrl = VcpuHltController::new();
+        if let Some(copy) = &copy {
+            let registers = unsafe { copy.load_processor(vmcb, &mut exec, boot_start_tsc) };
+            guest_xcr0 = registers.xcr0;
+            guest_tsc_aux = registers.tsc_aux;
+            guest_spec_ctrl = registers.spec_ctrl;
+            apic_base_msr = registers.apic_base;
+            lapic_irr = registers.irr;
+            if registers.halted {
+                hlt_ctrl.on_vmexit_hlt();
+            }
+        }
+        let mut flushed_moves = 0u64;
         let mut shutdown_reason = String::new();
         let mut reset_req: Option<WarmResetSource> = None;
 
@@ -2908,6 +3089,25 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
         // queued launches, and Wire ABI v2 window events).
         agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
+        if cfg.role == Role::Preparation {
+            let (reads, writes) = disk.stats();
+            let wanted = crate::win_agent_host::is_waited_for();
+            // No program is open, so only the clock service reads this page.
+            let asked_ns = UEFI_CLOCK_READ_NS.load(Ordering::Relaxed);
+            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, hlt_ctrl.hlt_count()) {
+                Next::Wait => {}
+                Next::Store => {
+                    if !preparation.clock_works(now_ns, asked_ns) && !UEFI_STORE_REQ.load(Ordering::Acquire) {
+                        kprintln!("[windows-base] Windows did not start the clock service");
+                    }
+                    UEFI_STORE_REQ.store(true, Ordering::Release);
+                }
+                Next::GiveUp => {
+                    shutdown_reason = String::from("the sign-in of Windows did not end");
+                    break;
+                }
+            }
+        }
         for rel_key in agent_host.take_desktop_key_releases() {
             exec.legacy.ps2.push_evdev_key(rel_key, false);
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
@@ -3004,7 +3204,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             if agent_host.take_recovery_opened() {
                 fb_buf.invalidate();
             }
-            if (exec.vbe.enable & 1) == 0 {
+            // A person sees only the windows of the programs, and the whole screen for a repair.
+            let shows_screen = cfg.role != Role::Programs || agent_host.shows_desktop();
+            if (exec.vbe.enable & 1) == 0 || !shows_screen {
                 fb_buf.invalidate();
             } else if now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS {
                 match blit_bochs_fb_to_window(
@@ -3030,7 +3232,8 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
 
         // Bounded recovery of the session network lease after a cable change, airgap exit,
         // or late host network startup: re-acquires the same binding and raises `ICR_LSC`.
-        if net_lease.is_none()
+        if may_leave
+            && net_lease.is_none()
             && net_recovery.should_retry(now_ns, false)
             && crate::net::guest::can_open(true, None)
             && let Ok(lease) =
@@ -3104,13 +3307,64 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
         let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
         let eventinj_valid = (unsafe { rd_u64(vmcb, VMCB_EVENTINJ) } & (1 << 31)) != 0;
-        match hlt_ctrl.prepare_entry(
+        let entry = hlt_ctrl.prepare_entry(
             &mut exec.lapic,
             &mut lapic_irr,
             rflags,
             shadow,
             eventinj_valid,
-        ) {
+        );
+        // A guest without an event on its way is between two instructions, so CranOS can store it now.
+        let between = shadow & 1 == 0 && !eventinj_valid && !matches!(entry, VcpuEntryAction::Run { inject_vector: Some(_), .. });
+        if between && UEFI_STORE_REQ.swap(false, Ordering::AcqRel) {
+            let mut flash = alloc::vec![0u8; fw_bytes.len()];
+            unsafe { read_flash_slice(&flash_frames, fw_start_off, &mut flash) };
+            let done = if started_from != "firmware" {
+                Err(String::from("this guest came from a stored one"))
+            } else if flash[fw_varstore_len..] != fw_bytes[fw_varstore_len..] {
+                Err(String::from("the guest changed its firmware"))
+            } else {
+                flash.truncate(fw_varstore_len);
+                let stopped = stored::Stopped {
+                    vmcb,
+                    vm_id,
+                    npt: &npt,
+                    exec: &exec,
+                    picture: &fb_frames,
+                    picture_gpa: bochs_fb_gpa,
+                    varstore: flash,
+                    now_ns,
+                    now_tsc,
+                    registers: stored::Registers {
+                        xcr0: guest_xcr0,
+                        tsc_aux: guest_tsc_aux,
+                        spec_ctrl: guest_spec_ctrl,
+                        apic_base: apic_base_msr,
+                        irr: lapic_irr,
+                        halted: hlt_ctrl.is_halted(),
+                    },
+                    agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
+                };
+                stored::source_of(&fw_bytes, &disk, ram_bytes)
+                    .and_then(|source| stored::keep(stopped, &mut disk, source))
+            };
+            match done {
+                Ok(()) => {
+                    shutdown_reason = String::from("stored");
+                    break;
+                }
+                Err(why) => {
+                    kprintln!("[uefi] cannot store this guest: {why}");
+                    UEFI_STATUS.lock().store_error = why.clone();
+                    // No later moment helps. The programs that wait get this answer.
+                    if cfg.role == Role::Preparation {
+                        shutdown_reason = format!("CranOS cannot store it: {why}");
+                        break;
+                    }
+                }
+            }
+        }
+        match entry {
             VcpuEntryAction::StayHalted => {
                 let capture_debug =
                     now_ns.saturating_sub(last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS;
@@ -3129,6 +3383,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                     max_yield_gap_us: max_yield_gap_ns / 1000,
                     warm_resets: warm_resets.count(),
                     last_reset_source: warm_resets.last_source(),
+                    memory_copies: npt.cow_fault_count(),
                     last_exit_code,
                     last_rip,
                     net_lease_active: net_lease.is_some(),
@@ -3203,6 +3458,14 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             }
             wrmsr(MSR_VM_HSAVE_PA, hsave);
             wr_u32(vmcb, VMCB_CLEAN, 0);
+            // A piece of memory moved from the copy to this container. The old place must not stay in use.
+            if npt.cow_fault_count() != flushed_moves {
+                flushed_moves = npt.cow_fault_count();
+                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+            }
+            if exits == 0 {
+                UEFI_STATUS.lock().start_us = cpu::now_nanos().saturating_sub(called_ns) / 1000;
+            }
             run_vmrun_with_state(
                 vmcb,
                 host_vmcb,
@@ -3228,6 +3491,29 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         let next_rip = unsafe { rd_u64(vmcb, VMCB_NEXT_RIP) };
         last_exit_code = exit_code;
         last_rip = rip;
+
+        // The guest or one of its devices can need new memory now. Without memory the guest stands still
+        // before this step, so it loses nothing. The step runs again when another program gave memory back.
+        let takes_memory = matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO);
+        if takes_memory && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES && npt.can_grow() {
+            if cfg.role == Role::Preparation {
+                return Err(String::from("other programs use the memory"));
+            }
+            if memory_question.is_none() {
+                kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
+                memory_question = Some(MemoryQuestion::new(net_binding, &win_title));
+                UEFI_STATUS.lock().waits_for_memory = true;
+            }
+            hlt_ctrl.on_yield();
+            cranos_runtime::checkpoint().await;
+            slice_start_ns = cpu::now_nanos();
+            slice_exits = 0;
+            continue;
+        }
+        if takes_memory && memory_question.take().is_some() {
+            kprintln!("[uefi] the guest has memory and goes on");
+            UEFI_STATUS.lock().waits_for_memory = false;
+        }
 
         match exit_code {
             VMEXIT_INTR | VMEXIT_NMI => {
@@ -3278,6 +3564,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                 let sub = exec.regs.rcx as u32;
                 let (eax, ebx, ecx, edx) = if let Some(hv) = exec.hyperv.cpuid(leaf) {
                     hv
+                } else if leaf == CLOCK_PAGE {
+                    UEFI_CLOCK_READS.fetch_add(1, Ordering::Relaxed);
+                    UEFI_CLOCK_READ_NS.store(cpu::now_nanos(), Ordering::Relaxed);
+                    clock_page(crate::local_time::guest_ns())
                 } else {
                     let res = __cpuid_count(leaf, sub);
                     let (mut a, mut b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);
@@ -3376,7 +3666,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                         0x0010 => unsafe {
                             // Virtualize guest IA32_TSC writes via VMCB_TSC_OFFSET so host physical
                             // TSC stays monotonic and cpu::now_nanos() is never corrupted.
-                            wr_u64(vmcb, VMCB_TSC_OFFSET, val.wrapping_sub(now_tsc));
+                            let shown = crate::guest_clock::guest_tsc(vmcb, now_tsc);
+                            let offset = rd_u64(vmcb, VMCB_TSC_OFFSET);
+                            wr_u64(vmcb, VMCB_TSC_OFFSET, offset.wrapping_add(val.wrapping_sub(shown)));
                         },
                         0xC000_0103 => {
                             guest_tsc_aux = val & 0xFFFF_FFFF;
@@ -3434,35 +3726,34 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                             let _ = exec.hyperv.write_msr(msr, val);
                             if (val & 1) != 0 {
                                 let hc_gpa = val & !0xFFF;
-                                if npt
-                                    .ensure_ram_range_mapped_with(hc_gpa, 4096, || {
-                                        mem::alloc_sparse_guest_frame(vm_id)
-                                    })
-                                    .is_ok()
-                                {
-                                    // AMD SVM Hyper-V hypercall thunk: `vmmcall; ret` + INT3 padding.
-                                    let mut page = [0xCCu8; 4096];
-                                    page[0] = 0x0F;
-                                    page[1] = 0x01;
-                                    page[2] = 0xD9;
-                                    page[3] = 0xC3;
-                                    let _ = unsafe { guest_mem.write_bytes(hc_gpa, &page) };
-                                }
+                                // AMD SVM Hyper-V hypercall thunk: `vmmcall; ret` + INT3 padding.
+                                let mut page = [0xCCu8; 4096];
+                                page[..4].copy_from_slice(&[0x0F, 0x01, 0xD9, 0xC3]);
+                                write_guest(&mut npt, &guest_mem, vm_id, hc_gpa, &page);
                             }
                         }
                         HV_X64_MSR_VP_ASSIST_PAGE => {
                             let _ = exec.hyperv.write_msr(msr, val);
                             if (val & 1) != 0 {
-                                let pa = val & !0xFFF;
-                                if npt
-                                    .ensure_ram_range_mapped_with(pa, 4096, || {
-                                        mem::alloc_sparse_guest_frame(vm_id)
-                                    })
-                                    .is_ok()
-                                {
-                                    let zeros = [0u8; 4096];
-                                    let _ = unsafe { guest_mem.write_bytes(pa, &zeros) };
-                                }
+                                write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &[0u8; 4096]);
+                            }
+                        }
+                        HV_X64_MSR_REFERENCE_TSC => {
+                            let _ = exec.hyperv.write_msr(msr, val);
+                            if (val & 1) != 0 {
+                                let guest_tsc = unsafe { crate::guest_clock::guest_tsc(vmcb, now_tsc) };
+                                let page = exec.hyperv.reference_tsc_page(now_msr, guest_tsc);
+                                write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &page);
+                            }
+                        }
+                        HV_X64_MSR_CRASH_CTL if (val & CRASH_NOTIFY) != 0 => {
+                            let stop_error = exec.hyperv.stop_error().map(|part| format!("{part:#x}")).join(" ");
+                            kprintln!("[uefi] the guest stopped with the error {stop_error}");
+                            UEFI_STATUS.lock().stop_error = stop_error;
+                            // A new start of Windows brings no program back. The next click gets a new container.
+                            if cfg.role == Role::Programs {
+                                shutdown_reason = String::from("stop_error");
+                                break;
                             }
                         }
                         0x0048 => guest_spec_ctrl = val & 0x7,
@@ -3598,6 +3889,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                                     port,
                                     width,
                                     io_now,
+                                    clock_zone(cfg.role),
                                     &mut exec.uart,
                                     &mut exec.cmos,
                                     &mut exec.fw_cfg,
@@ -3616,13 +3908,8 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                             if let Some(gpa) =
                                 unsafe { translate_any_mode(&guest_mem, cr0, cr3, cr4, efer, gva) }
                             {
-                                let _ = npt.ensure_ram_range_mapped_with(gpa, usize::from(width), || {
-                                    mem::alloc_sparse_guest_frame(vm_id)
-                                });
-                                let bytes = val.to_le_bytes();
-                                let _ = unsafe {
-                                    guest_mem.write_bytes(gpa, &bytes[..usize::from(width)])
-                                };
+                                let bytes = &val.to_le_bytes()[..usize::from(width)];
+                                write_guest(&mut npt, &guest_mem, vm_id, gpa, bytes);
                             }
                             let next_idx = if dir_neg {
                                 idx.wrapping_sub(step)
@@ -3785,6 +4072,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                             port,
                             width,
                             io_now,
+                            clock_zone(cfg.role),
                             &mut exec.uart,
                             &mut exec.cmos,
                             &mut exec.fw_cfg,
@@ -3940,7 +4228,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                                 "Windows guest exceeded warm reset limit ({limit} resets; last={})",
                                 source.as_str()
                             );
-                            *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
+                            if cfg.role != Role::Programs {
+                                *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
+                            }
                             shutdown_reason = String::from("warm_reset_limit");
                             break;
                         }
@@ -3958,12 +4248,22 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             }
             VMEXIT_NPF => {
                 let gpa = exit_info2;
-                let demand_handled = (exit_info1 & 1) == 0
-                    && matches!(
-                        npt.fault_demand_ram_with(gpa, || mem::alloc_sparse_guest_frame(vm_id)),
-                        Ok(true)
-                    );
-                if demand_handled {
+                let frame = || mem::alloc_sparse_guest_frame(vm_id);
+                // Bit 0: the page is there. Bit 1: a write. The walk through the page tables of the
+                // guest also writes, and then `gpa` is the place of the table.
+                let handled = if (exit_info1 & 3) == 3 && npt.is_cow_gpa(gpa) {
+                    npt.fault_cow_write_with(gpa, frame, || {})
+                } else if (exit_info1 & 1) == 0 {
+                    npt.fault_demand_ram_with(gpa, frame)
+                } else {
+                    Ok(false)
+                };
+                if let Err(why) = &handled {
+                    last_error = format!("no memory for the guest at {gpa:#x}: {why}");
+                    shutdown_reason = String::from("guest_memory");
+                    break;
+                }
+                if handled == Ok(true) {
                     unsafe {
                         wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
                     }
@@ -4661,6 +4961,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                 max_yield_gap_us: max_yield_gap_ns / 1000,
                 warm_resets: warm_resets.count(),
                 last_reset_source: warm_resets.last_source(),
+                memory_copies: npt.cow_fault_count(),
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),
@@ -4783,6 +5084,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         let end_ns = cpu::now_nanos();
         if let Some(ref sess) = window_sess
             && (exec.vbe.enable & 1) != 0
+            && cfg.role != Role::Programs
             && blit_bochs_fb_to_window(
                 sess.0,
                 &exec.vbe,
@@ -4825,6 +5127,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                 max_yield_gap_us: max_yield_gap_ns / 1000,
                 warm_resets: warm_resets.count(),
                 last_reset_source: warm_resets.last_source(),
+                memory_copies: npt.cow_fault_count(),
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),
@@ -4982,11 +5285,18 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     }
 }
 
+/// The zone of the clock of the computer. Windows reads this clock as local time in its normal settings, and
+/// as UTC with the settings of a container (`windows_container::set_clock`).
+fn clock_zone(role: Role) -> Zone {
+    if role == Role::Desktop { crate::local_time::zone() } else { Zone::UTC }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn uefi_io_read(
     port: u16,
     width: u8,
     now_ns: u64,
+    clock_zone: Zone,
     uart: &mut Uart16550,
     cmos: &mut VirtualCmos,
     fw_cfg: &mut FwCfg,
@@ -4998,11 +5308,9 @@ fn uefi_io_read(
     match port {
         0x03F8..=0x03FF => uart.read_port(port) as u32,
         0x0402 => 0xE9, // QEMU/OVMF debugcon presence probe!
-        // Windows reads the hardware RTC as local wall-clock time in its default configuration.
-        0x0071 => u32::from(cmos.answer(
-            crate::local_time::unix_now_fast()
-                .map(|unix| RtcUtc::from_local(unix, crate::local_time::zone())),
-        )),
+        0x0071 => u32::from(
+            cmos.answer(crate::local_time::unix_now().map(|unix| RtcUtc::from_local(unix, clock_zone))),
+        ),
         0x0CF8 => pci.read_cf8(),
         0x0CFC..=0x0CFF => pci.read_cfc(port - 0x0CFC, width),
         p if p == VBE_DISPI_DATA_PORT => u32::from(vbe.read_data()),
@@ -5082,18 +5390,7 @@ fn uefi_io_write(
                     );
                     unsafe { guest_mem.read_bytes(gpa, dst) }
                 },
-                |gpa, src| {
-                    if npt_cell
-                        .borrow_mut()
-                        .ensure_ram_range_mapped_with(gpa, src.len(), || {
-                            mem::alloc_sparse_guest_frame(vm_id)
-                        })
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    unsafe { guest_mem.write_bytes(gpa, src) }
-                },
+                |gpa, src| write_guest(&mut npt_cell.borrow_mut(), guest_mem, vm_id, gpa, src),
             );
         }
         p if {

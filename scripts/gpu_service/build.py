@@ -9,6 +9,7 @@ import argparse
 import hashlib
 from http.client import HTTPException
 import io
+import os
 from pathlib import Path
 import platform
 import re
@@ -265,6 +266,21 @@ class ServiceImage(NvidiaImage):
                         HERE / "cranos_display_owner.c", *drm, "-o", exe], check=True)
         return exe
 
+    def build_compute_worker(self, build_dir: Path, *, driver_source: Path | None = None) -> Path:
+        exe = build_dir / "cranos_compute_worker"
+        cmd = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
+        if driver_source is not None:
+            cmd += [
+                "-DCRANOS_COMPUTE_NVIDIA",
+                "-Wno-missing-field-initializers",
+                f"-I{driver_source / 'src/common/sdk/nvidia/inc'}",
+                f"-I{driver_source / 'kernel-open/common/inc'}",
+                f"-I{driver_source / 'src/nvidia/arch/nvalloc/unix/include'}",
+            ]
+        cmd += [str(HERE / "cranos_compute_worker.c"), "-o", str(exe)]
+        subprocess.run(cmd, check=True)
+        return exe
+
     def install_renderer(self, build_dir: Path, *, archive: Path | None = None,
                          system: bool = False):
         prefix = None if system else build_virgl(build_dir, archive)
@@ -285,10 +301,10 @@ class ServiceImage(NvidiaImage):
         self.binary(daemon, "usr/bin/cranos_gpu_service", lib_dir=lib)
 
     def populate(self, build_dir: Path, release: str, *, archive: Path | None = None,
-                 system: bool = False):
+                 system: bool = False, driver_source: Path | None = None):
         self.install_renderer(build_dir, archive=archive, system=system)
         # Minimal base shell utilities + init script.
-        for prog in ("bash", "awk", "cat", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
+        for prog in ("bash", "awk", "cat", "chmod", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
             self.binary(Path("/usr/bin") / prog)
         self.put(Path("/usr/bin/bash"), "usr/bin/sh")
         self.put(HERE / "init.sh", "init.sh")
@@ -308,6 +324,16 @@ class ServiceImage(NvidiaImage):
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
                         HERE / "cranos_display_worker.c", "-lvulkan", "-o", display], check=True)
         self.binary(display, "usr/bin/cranos_display_worker")
+        if driver_source is None:
+            version = subprocess.check_output(
+                ["modinfo", "-k", release, "-F", "version", "nvidia"], text=True
+            ).strip()
+            candidate = Path(f"/usr/src/nvidia-{version}")
+            if candidate.is_dir():
+                driver_source = candidate
+        if driver_source is not None:
+            self.binary(self.build_compute_worker(build_dir, driver_source=driver_source),
+                        "usr/bin/cranos_compute_worker")
         if Path("/usr/include/ffnvcodec/nvEncodeAPI.h").is_file():
             self.nvenc_worker(build_dir)
 
@@ -318,6 +344,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="new output ext4 image path (must not exist)")
     parser.add_argument("--check-console", action="store_true",
                         help="check the render device's KMS return target at startup without a modeset")
+    parser.add_argument("--driver-source", type=Path,
+                        help="NVIDIA open-gpu-kernel-modules source directory for cranos_compute_worker")
     renderer = parser.add_mutually_exclusive_group()
     renderer.add_argument("--virgl-archive", type=Path, help=f"pinned {VIRGL_TAG} archive (.tar.gz or .tar.bz2)")
     renderer.add_argument("--system-virgl", action="store_true",
@@ -332,8 +360,10 @@ def main():
         tmp = Path(td)
         tree = tmp / "tree"
         tree.mkdir()
+        os.umask(0o022)  # The workers of the service are other users. They read the image too.
         img = ServiceImage(tree)
-        img.populate(tmp, args.kernel_release, archive=args.virgl_archive, system=args.system_virgl)
+        img.populate(tmp, args.kernel_release, archive=args.virgl_archive, system=args.system_virgl,
+                     driver_source=args.driver_source)
         if args.check_console:
             (tree / "etc/cranos-check-console").touch()
 

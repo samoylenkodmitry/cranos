@@ -474,8 +474,8 @@ pub fn stop_repeat() {
     with_queue(|queue| queue.repeat.stop());
 }
 
-pub fn start_layouts(layouts: Vec<Layout>, found: bool) {
-    with_queue(|queue| queue.keyboard.start(layouts, found));
+pub fn start_layouts(layouts: Vec<Layout>) {
+    with_queue(|queue| queue.keyboard.start(layouts));
 }
 
 pub fn set_layouts(layouts: Vec<Layout>) {

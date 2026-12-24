@@ -8,7 +8,9 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::future::Future;
 use cranos_llm::LoopCdMode;
+use cranos_runtime::sticks::{self, End};
 use cranos_runtime::tool_completion::{
     ContinuationAction, HubError, InvocationTicket, ToolCompletionEvent, ToolCompletionHub,
     ToolUiEffect, plan_continuation,
@@ -29,7 +31,7 @@ use crate::power::{self, PowerProfile};
 use crate::ring0;
 use crate::sandbox;
 use crate::smp;
-use crate::svm::OpenHandoff;
+use crate::svm::{OpenHandoff, StorageGuest};
 use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
@@ -221,7 +223,7 @@ impl BuildReceipt {
 type BuildSlot = crate::build_job::Slot<(String, String)>;
 // Interactive application slots leave space for a compiler and GPU service.
 // Compiler IDs and application instance IDs have independent namespaces.
-pub const APP_SLOTS: usize = cranos_runtime::guest_memory::SLOTS - 2;
+pub const APP_SLOTS: usize = cranos_runtime::guest_memory::SLOTS - 2 - sticks::OPEN;
 struct GuestJobs {
     build: BuildSlot,
     apps: [crate::build_job::Slot<()>; APP_SLOTS],
@@ -236,49 +238,27 @@ static GUESTS: std::sync::Mutex<GuestJobs> = std::sync::Mutex::new(GuestJobs {
 // GPU-service micro-VM during its poll slice without deadlocking `GUESTS`.
 static GPU_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
     std::sync::Mutex::new(crate::build_job::Slot::new());
-static STORAGE_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
-    std::sync::Mutex::new(crate::build_job::Slot::new());
+/// The service with the disks of the computer. After it, one service for each open USB stick.
+static STORAGE_SERVICE_SLOTS: [std::sync::Mutex<crate::build_job::Slot<()>>; 1 + sticks::OPEN] =
+    [const { std::sync::Mutex::new(crate::build_job::Slot::new()) }; 1 + sticks::OPEN];
 
 fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The template that the desktop makes again by itself, with the number of its job.
-static TEMPLATE_WORK: crate::sync::SpinMutex<Option<(u64, String)>> = crate::sync::SpinMutex::new(None);
-
-/// Makes one old template again. The desktop calls this while no program runs.
-pub fn renew_old_template() {
-    if crate::session_end::is_active() || guests().apps.iter().any(|slot| slot.busy()) {
-        return;
-    }
-    let Some(image) = crate::vm_snapshot_host::take_old_template() else {
-        return;
-    };
-    match make_template(&image, None) {
-        Ok(id) => {
-            crate::kprintln!("[base-pool] new template for {image}: the guest tools are other ones");
-            *TEMPLATE_WORK.lock() = Some((id, image));
-        }
-        Err(reason) => crate::kprintln!("[base-pool] no new template for {image}: {reason}"),
-    }
-}
-
-/// A program of the person needs the processor and the memory. The template waits for the next quiet
-/// moment.
-fn stop_template_work() {
-    let Some((id, image)) = TEMPLATE_WORK.lock().take() else {
-        return;
-    };
-    if guests().apps.iter_mut().any(|slot| slot.cancel(id, || ())) {
-        crate::kprintln!("[base-pool] the template of {image} waits");
-        crate::vm_snapshot_host::add_old_template(&image);
-    }
-}
-
 /// Returns a place for a new guest. No guest starts while the computer restarts or shuts down.
 fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
     crate::session_end::may_start()?;
-    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("all Linux application slots are in use")
+    empty_slot(jobs)
+}
+
+fn empty_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
+    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("too many programs are open. Close one and try again.")
+}
+
+/// So many programs can start now.
+pub fn free_places() -> usize {
+    guests().apps.iter().filter(|slot| !slot.busy()).count()
 }
 
 /// Returns true while the compiler works for the desktop.
@@ -295,11 +275,10 @@ pub fn stop_build() {
 
 /// Ends the guests that prepare an image in the background. They hold nothing for the person.
 pub fn stop_background_guests() {
-    // The person can cancel the restart. The old template is then still in the list.
-    stop_template_work();
     let shown: Vec<u64> = crate::live_window::running().iter().map(|g| g.id.instance).collect();
     for slot in &mut guests().apps {
-        if let Some(id) = slot.running_id().filter(|id| !shown.contains(id)) {
+        // [`crate::prepare`] ends its guest in order.
+        if let Some(id) = slot.running_id().filter(|id| !shown.contains(id) && !crate::live_window::is_hidden_instance(*id)) {
             slot.cancel(id, || ());
         }
     }
@@ -309,32 +288,57 @@ fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<(
     GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn storage_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
-    STORAGE_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
+fn storage_service_slot(index: usize) -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
+    STORAGE_SERVICE_SLOTS[index].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Returns `true` while the isolated `storage-service` VM job slot is active.
 pub fn is_storage_service_running() -> bool {
-    storage_service_slot().busy()
+    storage_service_slot(0).busy()
 }
 
 /// Spawns the single isolated multi-FS `storage-service` micro-VM on the shared AP pool.
 pub fn start_storage_service_vm() -> Result<(), String> {
-    let mut slot = storage_service_slot();
-    if slot.busy() {
+    if storage_service_slot(0).busy() {
         return Ok(());
     }
-    crate::session_end::may_use_disks()?;
-    let id = cranos_runtime::lifecycle::allocate_id();
-    slot.start(|| {
-        (id, async move {
-            if let Err(err) = crate::svm::run_storage_service_vm().await {
-                crate::kprintln!("[storage-service] failed: {err}");
-            }
-        })
+    start_storage_guest(0, async {
+        if let Err(err) = crate::svm::run_storage_service_vm(StorageGuest::Computer).await {
+            crate::kprintln!("[storage-service] failed: {err}");
+        }
     })
-    .map(|_| ())
-    .map_err(String::from)
+}
+
+/// Starts the service at this place for the USB disk with this number. `crate::sticks::ended` gets
+/// the end of the service.
+pub fn start_stick_service(place: usize, number: usize) -> Result<(), String> {
+    start_storage_guest(1 + place, async move {
+        let result = crate::svm::run_storage_service_vm(StorageGuest::Stick { place, number }).await;
+        if let Err(why) = &result {
+            crate::kprintln!("[storage-service] no service for usb disk {number}: {why}");
+        }
+        let not_started = |why: String| End::NotStarted(cranos_runtime::user_message::stick_not_opened(&why).into());
+        crate::sticks::ended(place, result.map_or_else(not_started, |()| End::Ran));
+    })
+}
+
+fn start_storage_guest(index: usize, work: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
+    crate::session_end::may_use_disks()?;
+    let mut slot = storage_service_slot(index);
+    let id = cranos_runtime::lifecycle::allocate_id();
+    slot.start(|| (id, work)).map(|_| ()).map_err(String::from)
+}
+
+/// Advances the GPU-service micro-VM by one scheduler step when a host RPC waits on BSP.
+pub fn tick_gpu_service_once() {
+    if !crate::gpu_bridge::is_service_dedicated_ap()
+        || crate::svm::gpu_service_ap_needs_bsp_tick()
+    {
+        let mut gpu = gpu_service_slot();
+        if gpu.busy() {
+            gpu.tick(cpu::now_nanos);
+        }
+    }
 }
 
 /// Spawns the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
@@ -376,11 +380,9 @@ pub fn poll_guest() -> bool {
             serviced_ap_bsp = true;
         }
     }
-    {
-        let mut storage = storage_service_slot();
-        if storage.busy()
-            && crate::storage_bridge::main_service().needs_poll()
-        {
+    for (index, service) in crate::storage_bridge::services().iter().enumerate() {
+        let mut storage = storage_service_slot(index);
+        if storage.busy() && service.needs_poll() {
             storage.tick(cpu::now_nanos);
             serviced_ap_bsp = true;
         }
@@ -2140,12 +2142,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             }
         }
         "get_time" => {
-            let rtc = power::rtc_utc();
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
-            let ts = format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-                rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second
-            );
+            let ts = crate::local_time::utc_text();
             let result = format!("utc={}; uptime_seconds={}", ts, uptime_s);
             let display = format!("[tool get_time -> {} (uptime {}s)]", ts, uptime_s);
             ToolOutcome::plain(resolved, display, result)
@@ -2728,7 +2726,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             };
             let kernel = extract_json_str(json_payload, "kernel")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
             let initrd = extract_json_str(json_payload, "initrd")
                 .or_else(|| def_initrd.map(String::from));
             let blk = extract_json_str(json_payload, "blk").or_else(|| def_blk.map(String::from));
@@ -2746,7 +2744,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                gpu_pt,
+                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                None,
             ) {
                 Ok(json_res) => {
                     let trimmed: String = json_res.chars().take(1800).collect();
@@ -3048,6 +3047,15 @@ fn rust_app(json: &str) -> ToolOutcome {
     out
 }
 
+/// The text for the person when `answer` of [`start_guest`] is an error.
+pub fn start_error(entry: Option<usize>, answer: &str) -> Option<String> {
+    let reason = answer.strip_prefix("error:")?;
+    let label = entry.and_then(|index| Some(crate::live_window::catalog().get(index)?.label.clone()));
+    let text = cranos_runtime::user_message::did_not_start(&label.unwrap_or_default(), reason);
+    crate::kprintln!("[guest-app] {text}");
+    Some(text)
+}
+
 pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
     start_guest_with_file(entry, temporary, None)
 }
@@ -3058,6 +3066,11 @@ pub fn start_guest_with_grant(
     grant: crate::vfs_ro::PendingGrant,
 ) -> String {
     start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant(grant)), Vec::new(), None)
+}
+
+/// Starts a closed program that must end now, also before a restart. See [`crate::kept_cards`].
+pub fn wake_guest(entry: usize) -> String {
+    start_guest_as(Some(entry), false, None, Vec::new(), None, true)
 }
 
 /// Starts a program that opens this address first.
@@ -3119,6 +3132,11 @@ pub fn start_custom_guest_entry_for_profile(
 /// its applications at the end.
 const GROUP_HOME_MARKER: &str = "cran-group-home-v1";
 
+async fn has_group_home(target: &cranos_runtime::linux_app::Entry) -> bool {
+    let disk = target.disk();
+    crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await
+}
+
 /// Starts an application that shares its saved home with others. All of them run in one guest: the
 /// first launch starts it and the last exit ends it. No failure starts a second guest.
 fn start_with_shared_home(
@@ -3135,6 +3153,9 @@ fn start_with_shared_home(
     }
     let mut jobs = guests();
     if let Some((host, running)) = crate::zygote_bridge::find_home_host(&target) {
+        if crate::live_window::is_closing(host) {
+            return Err("The container closes now. Try again in a few seconds.".into());
+        }
         if running && handoff.is_none() {
             let _ = crate::live_window::focus_surface(host.surface);
             return Ok(format!("focused surface_id={}", host.surface));
@@ -3168,6 +3189,7 @@ fn start_with_shared_home(
         binding,
         cranos_runtime::zygote::ZygoteHostCaps::from_entry(&host),
         true,
+        false,
     )?;
     let open_file = match &handoff {
         Some(OpenHandoff::LiveGrant(grant)) => Some(grant.guest_path()),
@@ -3185,8 +3207,7 @@ fn start_with_shared_home(
             let mut programs = alloc::vec![(target.label.clone(), Some(target.clone()))];
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
-                let disk = target.disk();
-                if crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await {
+                if has_group_home(&target).await {
                     // The command for the application holds the link. The supervisor must not
                     // give it to the next applications.
                     let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
@@ -3238,10 +3259,13 @@ fn start_entry(
     profile_id: Option<String>,
     builder: Option<crate::app_installer::BuilderRun>,
 ) -> String {
-    stop_template_work();
+    let ephemeral = cranos_runtime::app_model::is_ephemeral_session(&target, temporary);
     if temporary {
         target.home = None;
         target.home_dir = None;
+    }
+    if builder.is_none() {
+        crate::prepare::note_opened(&target);
     }
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, None, handoff, profile_id)
@@ -3294,7 +3318,12 @@ fn start_entry(
     let result = slot.start(|| {
         (id, async move {
             let mut builder = builder;
-            let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
+            let run = crate::svm::run_installed_with_handoff_mode(
+                &target,
+                lease.0,
+                handoff.as_ref(),
+                ephemeral,
+            );
             if let Err(reason) = run.await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
                 if builder.is_some() {
@@ -3314,74 +3343,50 @@ fn start_entry(
     }
 }
 
-/// Pre-warms an immutable, app-agnostic empty Linux base container snapshot (`base:{image}`)
-/// in the background so closing & relaunching ANY app in `image` starts in <150 ms with a fresh GPU.
-/// It waits for the disk, because the answer tells if the image has its template.
-pub fn warm_base_container(image: &str) -> Result<String, String> {
-    let snapshot_image = image_identity(image)?;
-    let (mem_mib, vcpus) = template_size();
-    if crate::vm_snapshot_host::base_in_ram(image, snapshot_image, mem_mib, vcpus) {
-        return Ok(format!("base:{image} already warm"));
+/// Older clients pass the image name. The common system has no app disk.
+pub fn warm_base_container(_image: &str) -> Result<String, String> {
+    if !crate::svm::is_supported() || crate::svm::GUEST_TOOLS.is_empty() || template_size().1 < 2 {
+        return Err(String::from("Linux checkpoints require SVM, two guest processors and guest tools"));
     }
-    make_template(image, Some(snapshot_image))?;
-    Ok(format!("warming base:{image} in background"))
-}
-
-fn image_identity(image: &str) -> Result<cranos_runtime::vm_snapshot::SnapshotImage, String> {
-    let disk = cranos_runtime::linux_app::image_disk(image);
-    crate::svm_mmio::GuestDiskFile::open(&disk)?
-        .snapshot_image()
-        .ok_or_else(|| format!("no snapshot identity for '{disk}'"))
+    if prepare_linux_base(true) {
+        Ok(format!("preparing {} in background", cranos_runtime::linux_base::KEY))
+    } else {
+        Err(String::from("no room to prepare Linux"))
+    }
 }
 
 /// The memory and the processors of a template.
-fn template_size() -> (usize, u8) {
+pub(crate) fn template_size() -> (usize, u8) {
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
-    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
-    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
+    let avail_aps = crate::smp::guest_aps();
+    // The checkpoint must cover explicit game profiles even when the default app
+    // would use fewer processors. Each clone sets its own initial affinity.
+    let max = cranos_runtime::mp_table::MAX_VM_VCPUS as u8;
+    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, max);
     (sized.virtual_ram_mib, sized.vcpus)
 }
 
-/// Makes the template of an image unless it is there. Returns the number of the job. The job reads the
-/// identity of the image when the caller does not know it.
-pub fn make_template(
-    image: &str,
-    identity: Option<cranos_runtime::vm_snapshot::SnapshotImage>,
-) -> Result<u64, String> {
+/// Uses an ordinary cancellable guest slot. A full machine retries once it has room.
+pub fn prepare_linux_base(asked: bool) -> bool {
     let (mem_mib, vcpus) = template_size();
+    if vcpus < 2 || !crate::svm::is_supported() || crate::svm::GUEST_TOOLS.is_empty() {
+        return true;
+    }
+    if crate::mem::free_guest_ram_bytes() < 1 << 30 {
+        return false;
+    }
     let mut jobs = guests();
-    let slot = free_slot(&mut jobs)?;
+    let Ok(slot) = free_slot(&mut jobs) else { return false };
+    let Some(preparation) = crate::svm::linux_base::Preparation::begin() else { return true };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let image_s = String::from(image);
-    slot.start(|| {
-        (id, async move {
-            let identity = match identity {
-                Some(identity) => Ok(identity),
-                None => crate::read_later::read_later(|| image_identity(&image_s)).await,
-            };
-            let snapshot_image = match identity {
-                Ok(identity) => identity,
-                Err(err) => {
-                    crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
-                    return;
-                }
-            };
-            if crate::vm_snapshot_host::base_in_ram(&image_s, snapshot_image, mem_mib, vcpus) {
-                return;
+    slot.start(|| (id, async move {
+        if let Err(reason) = preparation.run(mem_mib, vcpus).await {
+            crate::kprintln!("[linux-base] preparation skipped: {reason}");
+            if asked {
+                crate::cranpose_services_host::show_toast(format!("CranOS could not prepare Linux. {reason}"));
             }
-            let saved = crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
-                &image_s, snapshot_image, mem_mib, vcpus,
-            );
-            if saved.await.is_some() {
-                return;
-            }
-            if let Err(err) = crate::svm::capture_base_container_template(&image_s).await {
-                crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
-            }
-        })
-    })
-    .map_err(String::from)?;
-    Ok(id)
+        }
+    })).is_ok()
 }
 
 /// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.
@@ -3397,7 +3402,6 @@ pub fn start_zygote_group_vm(
     if let Some(existing) = crate::zygote_bridge::find_ready_group(group, image) {
         return Ok(existing.surface);
     }
-    stop_template_work();
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
@@ -3420,6 +3424,51 @@ pub fn start_zygote_group_vm(
     Ok(surface)
 }
 
+/// Starts a program that no person asked for. Returns its instance and its surface.
+pub fn prepare_guest(
+    index: usize,
+    target: cranos_runtime::linux_app::Entry,
+) -> Result<(u64, u64), String> {
+    let host = target.group_host().filter(|_| crate::app_registry::shares_home(&target));
+    let mut jobs = guests();
+    let slot = free_slot(&mut jobs)?;
+    let id = cranos_runtime::lifecycle::allocate_id();
+    let title = host.as_ref().map(|host| host.label.clone());
+    let mut lease = crate::live_window::Lease::hidden(id, index, target.has_persistent_home(), title)?;
+    let (binding, surface) = (lease.0, lease.0.surface);
+    let group = match &host {
+        Some(host) => {
+            let group = crate::zygote_bridge::register_group_vm(
+                host.share_group.as_deref().unwrap_or_default(),
+                host.image(),
+                binding,
+                cranos_runtime::zygote::ZygoteHostCaps::from_entry(host),
+                true,
+                true,
+            )?;
+            crate::zygote_bridge::enqueue_spawn_entry_on_binding(binding, Some(index), &target, None)?;
+            Some(group)
+        }
+        None => None,
+    };
+    slot.start(|| (id, async move {
+        let _group = group;
+        let result = async {
+            if host.is_some() && !has_group_home(&target).await {
+                return Err("The container image is too old for two applications.".into());
+            }
+            crate::svm::run_installed_with_handoff(host.as_ref().unwrap_or(&target), binding, None).await
+        };
+        if let Err(reason) = result.await {
+            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+            if !crate::live_window::is_hidden(surface) {
+                lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+            }
+        }
+    }))?;
+    Ok((id, surface))
+}
+
 fn start_guest_inner(
     entry: Option<usize>,
     temporary: bool,
@@ -3427,17 +3476,30 @@ fn start_guest_inner(
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
     profile_id: Option<String>,
 ) -> String {
+    start_guest_as(entry, temporary, handoff, extra_mounts, profile_id, false)
+}
+
+/// `wakes`: see [`wake_guest`].
+fn start_guest_as(
+    entry: Option<usize>,
+    temporary: bool,
+    handoff: Option<OpenHandoff>,
+    extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
+    profile_id: Option<String>,
+    wakes: bool,
+) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
     };
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
-    stop_template_work();
+    let ephemeral = cranos_runtime::app_model::is_ephemeral_session(&target, temporary);
     if temporary {
         target.home = None;
         target.home_dir = None;
     }
+    let catalog_target = extra_mounts.is_empty();
     for mount in extra_mounts {
         let already_mounted = target
             .mounts
@@ -3450,6 +3512,15 @@ fn start_guest_inner(
             target.mounts.push(mount);
         }
     }
+    if !ephemeral
+        && handoff.is_none()
+        && profile_id.is_none()
+        && catalog_target
+        && let Some(surface) = crate::prepare::click(index, &target)
+    {
+        return format!("surface_id={surface}");
+    }
+    crate::prepare::note_opened(&target);
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, Some(index), handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));
@@ -3488,7 +3559,8 @@ fn start_guest_inner(
         }
     }
     let mut jobs = guests();
-    let slot = match free_slot(&mut jobs) {
+    let slot = if wakes { empty_slot(&mut jobs) } else { free_slot(&mut jobs) };
+    let slot = match slot {
         Ok(slot) => slot,
         Err(reason) => return format!("error: {reason}"),
     };
@@ -3504,7 +3576,12 @@ fn start_guest_inner(
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
-        let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
+        let run = crate::svm::run_installed_with_handoff_mode(
+            &target,
+            lease.0,
+            handoff.as_ref(),
+            ephemeral,
+        );
         if let Err(reason) = run.await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);

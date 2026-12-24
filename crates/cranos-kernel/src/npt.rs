@@ -409,6 +409,13 @@ impl NptTable {
         self.cow_faults
     }
 
+    /// The guest can still ask CranOS for memory: a piece is new or belongs to a copy.
+    pub fn can_grow(&self) -> bool {
+        let pieces = (self.ram.total_bytes() / PAGE_2M) as usize;
+        let new = self.demand.as_ref().is_some_and(|bits| (0..pieces).any(|at| !bits.is_chunk_mapped(at)));
+        new || self.cow_shared.as_ref().is_some_and(|bits| (0..pieces).any(|at| bits.is_chunk_mapped(at)))
+    }
+
     /// Returns `true` when the 2 MiB chunk containing `gpa` is currently mapped read-only CoW.
     pub fn is_cow_gpa(&self, gpa: u64) -> bool {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {

@@ -11,14 +11,13 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_llm::{Model, ParallelRunner};
 
 use crate::cpu;
 use crate::kprintln;
-use crate::nvgpu::flush_dma_pub;
+use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 
@@ -38,14 +37,13 @@ struct NvGpuLlm {
     vram_used_mib: u64,
     // Pre-built hardware-chained QMD pipeline: CPU shadow in coherent sysmem, executed from VRAM
     // (fits inside TU106M's 4 MiB L2 cache so SM cbuf0 reads never cross PCIe).
-    graph_sys_va: u64,
-    graph_sys_pa: u64,
+    graph_sys: GpuSysBuf,
     graph_vram_va: u64,
     graph_bytes: usize,
     last_layer_down_slot: usize,
     output_norm_slot: usize,
     argmax_slot: usize,
-    // Byte offsets within `graph_sys_pa` for fast per-token patching.
+    // Byte offsets within `graph_sys` for fast per-token patching.
     tok_patch_off: usize,
     rope_pos_offs: Vec<usize>,
     attn_seq_offs: Vec<usize>,
@@ -53,7 +51,7 @@ struct NvGpuLlm {
     tail_with_logits: bool,
     // Output buffers.
     logits_va: u64,
-    argmax_sys_pa: u64,
+    argmax_sys: GpuSysBuf,
 }
 
 static GPU_LLM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -162,14 +160,15 @@ fn upload_and_repack_q8(
     Ok(Q8MatGpu { qs_va, ds_va })
 }
 
-struct GraphBuilder {
+struct GraphBuilder<'a> {
     base_va: u64,
-    base_pa: u64,
+    sys: &'a GpuSysBuf,
     count: usize,
     cap: usize,
+    err: Option<String>,
 }
 
-impl GraphBuilder {
+impl<'a> GraphBuilder<'a> {
     fn push(
         &mut self,
         kern: &NvKernelBlob,
@@ -191,25 +190,30 @@ impl GraphBuilder {
         cbuf[poff..poff + params.len()].copy_from_slice(params);
 
         let qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
-        let slot_pa = self.base_pa + slot_off as u64;
-        unsafe {
-            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), slot_pa as *mut u8, 256);
-            core::ptr::copy_nonoverlapping(cbuf.as_ptr(), (slot_pa + 256) as *mut u8, 512);
+        if self.err.is_none() {
+            if let Err(e) = self.sys.write_bytes(slot_off, &qmd.bytes)
+                .and_then(|()| self.sys.write_bytes(slot_off + 256, &cbuf))
+            {
+                self.err = Some(e);
+            }
         }
 
         // Chain previous QMD onto this one.
-        if idx > 0 {
-            let prev_pa = self.base_pa + ((idx - 1) * SLOT_STRIDE) as u64;
-            let mut prev = QmdV203::zeroed();
-            unsafe {
-                core::ptr::copy_nonoverlapping(prev_pa as *const u8, prev.bytes.as_mut_ptr(), 256);
-            }
-            prev.set_dependent(qmd_va);
-            unsafe {
-                core::ptr::copy_nonoverlapping(prev.bytes.as_ptr(), prev_pa as *mut u8, 256);
+        if idx > 0 && self.err.is_none() {
+            let prev_off = (idx - 1) * SLOT_STRIDE;
+            if let Err(e) = self.sys.patch_qmd(prev_off, |prev| prev.set_dependent(qmd_va)) {
+                self.err = Some(e);
             }
         }
         idx
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if let Some(ref e) = self.err {
+            Err(e.clone())
+        } else {
+            Ok(())
+        }
     }
 
     fn param_byte_off(&self, slot: usize, param_rel_off: usize) -> usize {
@@ -220,7 +224,7 @@ impl GraphBuilder {
 /// Uploads and compiles the hardware-chained QMD graph for a pure-`Q8_0` dense model.
 pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
     unload_active();
-    if !nvgpu_exec::is_compute_ready() {
+    if !nvgpu_exec::is_llm_compute_ready() {
         return Ok(false);
     }
     if let Some(q4) = model.qwen4exp() {
@@ -323,23 +327,25 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
         let (act_qs_va, _) = st.alloc_vram_mapped(max_act as u64, 4096)?;
         let (act_ds_va, _) = st.alloc_vram_mapped(((max_act / 32) * 4) as u64, 4096)?;
         let (logits_va, _) = st.alloc_vram_mapped((vocab * 4) as u64, 4096)?;
-        let (argmax_sys_va, argmax_sys_pa) = st.alloc_sysmem_mapped(4096, 4096)?;
+        let argmax_sys = st.alloc_sys_buf(4096, 4096)?;
+        let argmax_sys_va = argmax_sys.gpu_va();
 
         // Pre-build complete hardware-chained QMD pipeline: 1 + 13*n_layers + 3 slots.
         // Build into coherent sysmem shadow with internal VAs targeting `graph_vram_va` so all
         // QMD/cbuf0 fetches stay inside GDDR6/L2 instead of crossing PCIe Gen3.
         let total_slots = 1 + n_layers * 13 + 3;
         let graph_bytes = total_slots * SLOT_STRIDE;
-        let (graph_sys_va, graph_sys_pa) = st.alloc_sysmem_mapped(graph_bytes as u64, 4096)?;
+        let graph_sys = st.alloc_sys_buf(graph_bytes as u64, 4096)?;
         let (graph_vram_va, _) = st.alloc_vram_mapped(graph_bytes as u64, 4096)?;
         st.flush_tlb();
 
         let ks = st.kernels;
         let mut gb = GraphBuilder {
             base_va: graph_vram_va,
-            base_pa: graph_sys_pa,
+            sys: &graph_sys,
             count: 0,
             cap: total_slots,
+            err: None,
         };
 
         // Slot 0: embed_q8_0_f32
@@ -509,15 +515,17 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
         wr64_le(&mut amp, 8, argmax_sys_va);
         wr32_le(&mut amp, 16, vocab as u32);
         let argmax_slot = gb.push(&nvgpu_kernels::K_ARGMAX_F32, ks.argmax_f32, 1, 256, &amp);
+        gb.check()?;
+        let qmd_count = gb.count;
 
-        flush_dma_pub(graph_sys_pa, graph_bytes);
-        st.dma_copy_sync(graph_vram_va, graph_sys_va, graph_bytes)?;
+        graph_sys.flush(0, graph_bytes);
+        st.dma_copy_sync(graph_vram_va, graph_sys.gpu_va(), graph_bytes)?;
         let upload_ms = (cpu::now_nanos() - t0) / 1_000_000;
         let vram_used_mib = st.vram_used_mib();
         kprintln!(
             "[nvgpu-llm] READY on RTX 2070 in {} ms ({} QMDs chained in VRAM, {} MiB VRAM used, {} MiB free)",
             upload_ms,
-            gb.count,
+            qmd_count,
             vram_used_mib,
             st.vram_free_mib()
         );
@@ -528,8 +536,7 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             max_seq_len: max_seq,
             upload_ms,
             vram_used_mib,
-            graph_sys_va,
-            graph_sys_pa,
+            graph_sys,
             graph_vram_va,
             graph_bytes,
             last_layer_down_slot,
@@ -540,7 +547,7 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             attn_seq_offs,
             tail_with_logits: true,
             logits_va,
-            argmax_sys_pa,
+            argmax_sys,
         })
     })?;
 
@@ -597,71 +604,52 @@ pub fn forward_token(
 
     // Patch only `tok`, `pos` (x42), and `seq_len` (x42) in the sysmem shadow, then DMA the 412 KiB
     // QMD pipeline into VRAM/L2 (~32 us at 13 GB/s) before triggering the hardware chain.
-    unsafe {
-        write_volatile((llm.graph_sys_pa + llm.tok_patch_off as u64) as *mut u32, tok);
-    }
-    flush_dma_pub(llm.graph_sys_pa + llm.tok_patch_off as u64, 4);
+    llm.graph_sys.write_u32(llm.tok_patch_off, tok)?;
+    llm.graph_sys.flush(llm.tok_patch_off, 4);
     for &off in &llm.rope_pos_offs {
-        unsafe {
-            write_volatile((llm.graph_sys_pa + off as u64) as *mut u32, pos_u32);
-        }
-        flush_dma_pub(llm.graph_sys_pa + off as u64, 4);
+        llm.graph_sys.write_u32(off, pos_u32)?;
+        llm.graph_sys.flush(off, 4);
     }
     for &off in &llm.attn_seq_offs {
-        unsafe {
-            write_volatile((llm.graph_sys_pa + off as u64) as *mut u32, seq_u32);
-        }
-        flush_dma_pub(llm.graph_sys_pa + off as u64, 4);
+        llm.graph_sys.write_u32(off, seq_u32)?;
+        llm.graph_sys.flush(off, 4);
     }
 
     nvgpu_exec::with_compute(|st| {
         let (sem_va, target) = st.next_compute_sem();
-        let down_pa = llm.graph_sys_pa + (llm.last_layer_down_slot * SLOT_STRIDE) as u64;
-        let argmax_pa = llm.graph_sys_pa + (llm.argmax_slot * SLOT_STRIDE) as u64;
+        let down_off = llm.last_layer_down_slot * SLOT_STRIDE;
+        let argmax_off = llm.argmax_slot * SLOT_STRIDE;
         let out_norm_va = llm.graph_vram_va + (llm.output_norm_slot * SLOT_STRIDE) as u64;
-
-        fn patch_qmd(pa: u64, f: impl FnOnce(&mut QmdV203)) {
-            let mut q = QmdV203::zeroed();
-            unsafe {
-                core::ptr::copy_nonoverlapping(pa as *const u8, q.bytes.as_mut_ptr(), 256);
-            }
-            f(&mut q);
-            unsafe {
-                core::ptr::copy_nonoverlapping(q.bytes.as_ptr(), pa as *mut u8, 256);
-            }
-            flush_dma_pub(pa, 256);
-        }
 
         if compute_logits {
             if !llm.tail_with_logits {
-                patch_qmd(down_pa, |q| {
+                llm.graph_sys.patch_qmd(down_off, |q| {
                     q.clear_release0();
                     q.set_dependent(out_norm_va);
-                });
+                })?;
                 llm.tail_with_logits = true;
             }
-            patch_qmd(argmax_pa, |q| {
+            llm.graph_sys.patch_qmd(argmax_off, |q| {
                 q.set_release0(sem_va, target);
-            });
+            })?;
         } else {
             if llm.tail_with_logits {
                 llm.tail_with_logits = false;
             }
-            patch_qmd(down_pa, |q| {
+            llm.graph_sys.patch_qmd(down_off, |q| {
                 q.clear_dependent();
                 q.set_release0(sem_va, target);
-            });
+            })?;
         }
 
-        st.dma_copy_sync(llm.graph_vram_va, llm.graph_sys_va, llm.graph_bytes)?;
+        st.dma_copy_sync(llm.graph_vram_va, llm.graph_sys.gpu_va(), llm.graph_bytes)?;
         st.submit_qmd_chain_sync(llm.graph_vram_va, target, 4000, "llm_token")?;
 
         if !compute_logits {
             return Ok(None);
         }
 
-        fence(Ordering::Acquire);
-        let greedy = unsafe { read_volatile(llm.argmax_sys_pa as *const u32) };
+        let greedy = llm.argmax_sys.read_u32(0)?;
         if let Some(dst) = out_logits {
             let n = dst.len().min(llm.vocab_size);
             let dst_bytes =

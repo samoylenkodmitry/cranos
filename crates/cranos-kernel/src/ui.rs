@@ -153,6 +153,8 @@ pub enum UiAction {
     ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
     /// See [`crate::session_end::quit`].
     QuitGuest(u64),
+    /// Ends a closed program that keeps the graphics card. The text is the key of its memory.
+    EndKeptCard(String),
     /// Quits the program of this window. See [`crate::live_window::quit_programs`].
     QuitProgram(cranos_runtime::focus_contract::HostWindowId),
     /// Quits a guest and starts this entry of the catalog fresh.
@@ -309,6 +311,7 @@ pub struct ContainerEditorDraft {
     pub home_dir: Option<String>,
     pub extra: Option<cranos_runtime::guest_net::Ports>,
     pub vr_grant: Option<cranos_runtime::guest_net::VrPeerGrant>,
+    pub keep_memory: bool,
 }
 
 impl ContainerEditorDraft {
@@ -335,6 +338,7 @@ impl ContainerEditorDraft {
             home_dir: entry.home_dir.clone(),
             extra: entry.extra,
             vr_grant: entry.vr_grant,
+            keep_memory: entry.keep_memory,
         }
     }
 
@@ -381,6 +385,7 @@ impl ContainerEditorDraft {
             home_dir: None,
             extra: None,
             vr_grant: None,
+            keep_memory: true,
         }
     }
 
@@ -408,6 +413,7 @@ impl ContainerEditorDraft {
             self.share_group.clone(),
         )?
         .with_clipboard_policy(self.clipboard_policy)
+        .with_keep_memory(self.keep_memory)
         .with_home_dir(self.home_dir.clone())
     }
 }
@@ -935,7 +941,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 crate::ui_kit::counted(kw_ws.catalog.len(), "archive", "archives"),
                                 kw_sz_ws
                             ),
-                            AppId::Files => fs_ws.current_path.clone(),
+                            AppId::Files => crate::files_ui::title(&fs_ws, disks),
                             AppId::Editor => {
                                 format!("{}{}", ed_ws.filename, if ed_ws.dirty { " (changed)" } else { "" })
                             }

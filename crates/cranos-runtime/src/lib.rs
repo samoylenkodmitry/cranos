@@ -14,11 +14,14 @@ pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
 pub mod capture_storage;
+pub mod card_link;
+pub mod card_queue;
 pub mod clipboard;
 pub mod clock_rate;
 pub mod close_wait;
 pub mod compositor;
 pub mod desktop_look;
+pub mod disk_space;
 pub mod dock;
 pub mod dev_loop;
 pub mod document;
@@ -32,6 +35,7 @@ pub mod file_ops;
 pub mod files;
 pub mod focus_contract;
 pub mod window_protocol_v2;
+pub mod windows_container;
 pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
@@ -39,6 +43,7 @@ pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod host_desktop;
 pub mod host_nvenc;
+pub mod kept_close;
 pub mod nvenc_bridge;
 pub mod uefi_mmio;
 pub mod venus_bridge;
@@ -57,6 +62,7 @@ pub mod vr_presentation;
 pub mod guest;
 pub mod guest_acpi;
 pub mod guest_eth;
+pub mod guest_kernel;
 pub mod guest_keyboard;
 pub mod guest_mem;
 pub mod guest_memory;
@@ -77,9 +83,11 @@ pub mod interactive;
 pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_guest;
+pub mod kept_memory;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod linux_base;
 pub mod llm_worker;
 pub mod lock;
 #[cfg(all(
@@ -100,9 +108,13 @@ pub mod nvme_recovery;
 pub mod pci_passthrough;
 pub mod pit;
 pub mod power_policy;
+pub mod packed_chunk;
+pub mod prepare;
 pub mod process;
+pub mod program_note;
 pub mod program_types;
 pub mod read_later;
+pub mod registry;
 pub mod render;
 pub mod saved_apps;
 pub mod scheduler;
@@ -113,6 +125,8 @@ pub mod sleeping_linux;
 pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
+pub mod stick;
+pub mod sticks;
 pub mod storage_rpc;
 pub mod storage_service;
 pub mod surface;
@@ -126,6 +140,8 @@ pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;
 pub mod touchpad;
+pub mod unix_clock;
+pub mod unsaved_files;
 pub mod usb_adb;
 pub mod usb_generic;
 pub mod usb_hub;
@@ -141,6 +157,7 @@ pub mod wifi;
 pub mod win_agent_proto;
 pub mod win_lifecycle;
 pub mod win_platform;
+pub mod win_snapshot;
 pub mod windows_disk;
 pub mod worker;
 pub mod write_queue;
@@ -181,13 +198,16 @@ pub fn boot_model(
 
 /// Place both F16 banks after the GGUF and below a running guest's reservation.
 /// The range is in bytes relative to the page-aligned model arena.
+/// When weights occupy the arena, start on a 2 MiB boundary so an IOMMU
+/// [`iommu_domain::ReadWindow`] over weights never shares a 2 MiB page with dense KV.
 pub fn dense_kv_range(
     weights: usize,
     elements: usize,
     capacity: usize,
     guest_bytes: usize,
 ) -> Option<core::ops::Range<usize>> {
-    let start = weights.checked_next_multiple_of(4096)?;
+    let align = if weights > 0 { iommu_domain::PAGE_SIZE_2M } else { 4096 };
+    let start = weights.checked_next_multiple_of(align)?;
     let bytes = elements.checked_mul(core::mem::size_of::<u16>())?;
     let end = start.checked_add(bytes)?;
     (bytes > 0 && bytes <= isize::MAX as usize && end <= capacity.checked_sub(guest_bytes)?)

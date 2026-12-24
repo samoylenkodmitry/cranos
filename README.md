@@ -12,7 +12,7 @@ The design borrows the idea of Android's Zygote. CranOS should keep one booted L
 
 The design allows an installed Windows system to supply storage and serve as a prewarmed Windows container. CranOS must never mount the user's installed Arch Linux system as the runtime or enter it with `chroot`. The partition can still store CranOS files in its `cranos` folder. A disk supplies files. A container runs the app.
 
-The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). Windows 11 still boots cold today. An app from an image without a stored container still boots Linux.
+The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). CranOS prepares one Linux snapshot on NVMe for managed apps. The snapshot contains no app disk. A newly installed app can use it on its first launch. The host can release the cached pages under memory pressure. A fast fork still leaves work before the first window appears. CranOS does this work in quiet moments before the click. It starts each program without a window, waits for its first picture and keeps its memory on NVMe. CranOS prepares Windows 11 in the background after each power-on. Its copy is not on the disk yet.
 
 ```mermaid
 flowchart TB
@@ -47,6 +47,12 @@ flowchart TB
     APPS -->|"App windows"| UI
     GSVC <-->|"Venus for supported guests"| READY
 ```
+
+## The offline model and app windows
+
+The [shared GPU design](docs/architecture.md#shared-gpu) gives windows priority for the next frame. The offline model can use the remaining capacity. Launch order and the last session must never decide who gets the card.
+
+CranOS still uses separate drivers for native inference and Venus graphics. The model can rebuild its conversation cache on the CPU during a handoff. Simultaneous acceleration through the graphics service remains [open in point 117](https://github.com/samoylenkodmitry/cranos/issues/415).
 
 ## Desktop
 
@@ -125,7 +131,11 @@ Measured on bare-metal reference hardware: AMD Ryzen 9 3950X (`16c`, `64 GiB` DD
 
 The local EFI and user app builds default to `nightly`. CI pins both builds to the same dated nightly in [cranos.yml](.github/workflows/cranos.yml). You can reproduce that compiler selection locally by exporting `CRANOS_BUILD_TOOLCHAIN` with the workflow value. The toolchain needs `rust-src` and the `x86_64-unknown-uefi` target.
 
-On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon and Vulkan. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.
+On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon, Vulkan, D-Bus, libpng and GLib. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.
+
+The EFI also holds the [Linux kernel of the guests](docs/guest-kernel.md). The build makes it on x86-64 Linux. On another system set `CRANOS_GUEST_KERNEL` to the `bzImage` from the CI artifact `guest-kernel`.
+
+The EFI also holds the agent that shows the windows of a Windows guest. The build compiles it when MinGW-w64 (`x86_64-w64-mingw32-gcc`) and the Rust target `x86_64-pc-windows-gnu` are present. Without them the EFI has no agent. `CRANOS_WINDOWS_AGENT` can name `cranos-win-agent.exe` from the same CI artifact.
 
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)
@@ -144,6 +154,7 @@ python3 scripts/make_usb_image.py dist/cranos.efi dist/cranos-usb.img /path/to/m
 python3 scripts/audit_sass.py
 ```
 
+- **Guest tests**: A [workflow by hand](docs/linux-window.md#guest-tests-on-github) starts Linux programs in CranOS on a GitHub runner.
 - **Remote Control**: HTTP API & browser KVM (`:8080/kvm`), OpenAI-compatible SSE (`POST /v1/chat/completions`), VNC (`:5900`, optional `/EFI/cranos/no_vnc`), optional Bearer auth (`/EFI/cranos/token`), CLI (`scripts/cranos_ctl.py`), and MCP server (`scripts/cranos_mcp.py`).
   CranOS handles F10 and Shift+F10 as ordinary keys. The fullscreen desktop demo uses Shift+F10 to return to the shell. The browser KVM asks for confirmation when you click Reboot.
 - **Key Endpoints**: `GET /health`, `GET/POST /desktop`, `GET /desktop/controls`, `GET /screen.bmp`, `GET /triage`, `GET /models`, `POST /models/{load,unload}`, `GET /vm/{status,window,snapshots}`, `POST /vm/snapshot/app`, `DELETE /vm/snapshots`, `GET/POST /config/{system,containers}`, `GET/POST /wifi/{status,scan,connect}`, `GET /zim/{list,search,read}`, `POST /v1/chat/completions`, `GET/POST /reboot`, `POST /poweroff`.

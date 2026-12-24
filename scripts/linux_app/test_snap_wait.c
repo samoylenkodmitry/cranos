@@ -15,7 +15,10 @@ static struct {
     uint64_t order, answer, reason, flags;
     char name[9];
     int count_at_report, went_on, copied;
-    volatile sig_atomic_t detached, attached;
+    /* What CranOS answers to a guest that wants to leave its card, and how long the card works. */
+    uint64_t card_answer;
+    int asked_for_card, busy_turns, tries, moved;
+    volatile sig_atomic_t detached, attached, shown;
 } *g_seen;
 
 /* The program writes here how often it has worked. */
@@ -25,13 +28,38 @@ static int count(void) {
     return value;
 }
 
+/* The state of a process: 'T' is a stopped one. */
+static char state_of(pid_t pid) {
+    char state = '?';
+    assert(parse_proc_stat(pid, &state, NULL, NULL) == 0);
+    return state;
+}
+
 static uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     if (nr == HC_SNAPSHOT_READY) {
-        g_seen->copied = 1;
         g_seen->flags = rcx;
-        _exit(0);
+        if (!(rcx & SNAP_FLAG_CARD)) {
+            g_seen->copied = 1;
+            _exit(0);
+        }
+        /* Nothing can use the card after this moment. */
+        assert(state_of(read_pid_file("/tmp/cranos-wl.pid")) == 'T');
+        int before = count();
+        usleep(5000);
+        g_seen->moved |= count() != before;
+        if (g_seen->tries++ < g_seen->busy_turns) return SNAP_CARD_BUSY;
+        g_seen->copied = 1;
+        /* The next start wakes the guest here. */
+        ((struct cranos_snap_cookie *)(uintptr_t)rbx)->version = SNAPSHOT_COOKIE_VERSION;
+        g_seen->count_at_report = before;
+        g_seen->reason = SNAP_KEEPS_CARD;
+        return 1;
     }
     assert(nr == HC_SNAPSHOT_POLL);
+    if (rbx == SNAP_ASKS_FOR_CARD) {
+        g_seen->asked_for_card++;
+        return g_seen->card_answer;
+    }
     if (rbx) {
         assert(!g_seen->reason);
         g_seen->reason = rbx;
@@ -74,11 +102,19 @@ static int program(int holds_card) {
     return 0;
 }
 
+/* The display server draws with the card and gives it back. */
+static int g_display_card = -1;
+
 static void on_display(int number) {
+    if (number == SIGHUP) {
+        g_seen->shown = 1;
+        return;
+    }
     if (number == SIGUSR2) {
         g_seen->attached = 1;
         return;
     }
+    (void)close(g_display_card);
     g_seen->detached = 1;
     int fd = open("/tmp/cranos-venus-detached", O_WRONLY | O_CREAT, 0666);
     if (fd >= 0) close(fd);
@@ -90,8 +126,11 @@ static int has_text(const char *path) {
 }
 
 /* Closes the program. `drops_card`: the driver takes the card away when the guest wants this. */
-static void run(int holds_card, int drops_card, uint64_t order, uint64_t answer) {
+static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t answer, uint64_t card_answer,
+                     int busy_turns) {
     memset(g_seen, 0, sizeof(*g_seen));
+    g_seen->card_answer = card_answer;
+    g_seen->busy_turns = busy_turns;
     g_seen->order = order;
     g_seen->answer = answer;
     const char *old[] = {"/tmp/ended", "/tmp/cranos-venus-detached"};
@@ -100,10 +139,14 @@ static void run(int holds_card, int drops_card, uint64_t order, uint64_t answer)
                            "/sys/bus/virtio/drivers/virtio_gpu/unbind"};
     for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) put(files[i], "");
 
+    /* The real display server keeps its table of formats open too. */
+    int table = memfd_create("cranos-dmabuf-fmt", MFD_CLOEXEC);
     pid_t display = fork();
     if (display == 0) {
+        g_display_card = open(files[1], O_RDONLY);
         for (;;) pause();
     }
+    assert(table >= 0 && !close(table));
     char number[16];
     snprintf(number, sizeof(number), "%d\n", (int)display);
     put("/tmp/cranos-wl.pid", number);
@@ -125,7 +168,19 @@ static void run(int holds_card, int drops_card, uint64_t order, uint64_t answer)
     assert(getpid() == 1);
     kill(-1, SIGKILL);
     while (waitpid(-1, NULL, 0) > 0) {}
-    assert(g_seen->detached);
+}
+
+/* CranOS does not keep the card. */
+static void run(int holds_card, int drops_card, uint64_t order, uint64_t answer) {
+    run_with(holds_card, drops_card, order, answer, 0, 0);
+    assert(g_seen->detached && g_seen->asked_for_card == (holds_card && order == 2));
+}
+
+/* The guest left the card alone. */
+static void check_card_stayed(void) {
+    assert(!g_seen->detached && !g_seen->attached && !g_seen->moved && g_seen->went_on);
+    assert(access("/tmp/ended", F_OK) && !has_text("/sys/bus/virtio/drivers/virtio_gpu/unbind"));
+    assert(g_seen->flags == (SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE | SNAP_FLAG_CARD));
 }
 
 static int tests(void) {
@@ -140,6 +195,11 @@ static int tests(void) {
     assert(g_seen != MAP_FAILED);
     signal(SIGUSR1, on_display);
     signal(SIGUSR2, on_display);
+    signal(SIGHUP, on_display);
+
+    assert(is_card_file("/dev/dri/renderD128") && is_card_file("/dev/dri/card0"));
+    assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture"));
+    assert(!is_card_file("/memfd:cranos-dmabuf-fmt (deleted)") && !is_card_file("/home/person/dmabuf.txt"));
 
     /* The program holds the card at a close, and at a copy of an open program. */
     for (uint64_t order = 1; order <= 2; order++) {
@@ -160,7 +220,19 @@ static int tests(void) {
     run(0, 1, 2, NEW_DESKTOP);
     assert(g_seen->copied && !g_seen->reason && access("/tmp/ended", F_OK));
     assert(g_seen->flags == (SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE));
+
+    /* CranOS keeps the card. It works for some time first. Then the next start wakes the guest. */
+    for (int turns = 0; turns <= 7; turns += 7) {
+        run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, turns);
+        check_card_stayed();
+        assert(g_seen->copied && g_seen->shown && g_seen->tries == turns + 1);
+    }
+    /* The card never comes to an end. The program goes on, and the desktop asks it to close. */
+    run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 1 << 30);
+    check_card_stayed();
+    assert(!g_seen->copied && !g_seen->shown && g_seen->reason == SNAP_CANNOT_GRAPHICS);
     puts("test_snap_wait: a program goes on when CranOS cannot keep its memory");
+    puts("test_snap_wait: a program that holds the card stops and wakes with it");
     return 0;
 }
 

@@ -63,7 +63,24 @@ static void own_mounts(void) {
     assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL));
 }
 
+static void clock_steps(void) {
+    const int64_t second = CLOCK_SECOND, at = 1798079879;
+    struct timespec now = {.tv_sec = at, .tv_nsec = 200000000}, right = {0};
+    /* CranOS does not know the time, or it refuses. */
+    assert(!clock_is_wrong(0, now, &right) && !clock_is_wrong(UINT64_MAX, now, &right));
+    /* An answer in seconds has no part of a second. */
+    assert(!clock_is_wrong(at + 1, now, &right) && !clock_is_wrong(at - 1, now, &right) && !right.tv_sec);
+    assert(clock_is_wrong(at + 3, now, &right) && right.tv_sec == at + 3 && right.tv_nsec == 0);
+    assert(clock_is_wrong(at - 86400, now, &right) && right.tv_sec == at - 86400);
+    /* An exact answer corrects half a second. */
+    assert(!clock_is_wrong(at * second + 600000000, now, &right));
+    assert(!clock_is_wrong((at - 1) * second + 800000000, now, &right));
+    assert(clock_is_wrong(at * second + 700000000, now, &right) && right.tv_sec == at && right.tv_nsec == 700000000);
+    assert(clock_is_wrong((at + 157680000) * second + 5, now, &right) && right.tv_sec == at + 157680000 && right.tv_nsec == 5);
+}
+
 int main(void) {
+    clock_steps();
     own_mounts();
     assert(mkdtemp(g_root));
     const char *folders[] = {"image", "image/etc", "image/etc/fonts", "image/usr", "image/usr/bin", "image/apps",
@@ -88,9 +105,16 @@ int main(void) {
     file("tools/etc/cran-vfs-daemon-v1", "1");
     file("tools/etc/cran-guest", "2");
     file("tools/apps/shared.sh", "shared");
+    file("tools/new", "#!/bin/sh\n");
+    file("tools/etc/for-new", "1");
+    file("tools/etc/for-one", "2");
+    file("tools/etc/not-with-one", "3");
+    file("tools/etc/not-with-two", "4");
     file("tools/list",
          "launch.sh launch.sh\nkeeper keeper\nx11 x11 test\netc/cran-x11-v2 x11\nvfs_ro vfs_ro\n"
-         "etc/cran-vfs-daemon-v1 vfs_ro\nopen_again.sh -\napps/shared.sh launch.sh\netc/cran-guest etc/cran-guest\n");
+         "etc/cran-vfs-daemon-v1 vfs_ro\nopen_again.sh -\napps/shared.sh launch.sh\netc/cran-guest etc/cran-guest\n"
+         "new usr/bin/bash test\netc/for-new new\netc/for-one etc/fonts/two\n"
+         "etc/not-with-one new !etc/fonts/one\netc/not-with-two new !etc/fonts/two\n");
 
     /* A tool replaces the copy of the image. An image without vfs_ro gets neither it nor its marker. */
     assert(run() == 0);
@@ -101,6 +125,9 @@ int main(void) {
     assert(is("mnt/usr/bin/bash", "bash") && is("mnt/bin/bash", "bash"));
     assert(is("mnt/apps/chrome.sh", "chrome") && is("mnt/apps/shared.sh", "shared"));
     assert(is("image/launch.sh", "old launch") && is("image/x11", "old x11") && is("image/etc/cran-guest", "1"));
+    /* A file can need a tool that the image did not have. It can stay away from an image with another file. */
+    assert(is("mnt/new", "#!/bin/sh\n") && is("mnt/etc/for-new", "1") && is("mnt/etc/for-one", NULL));
+    assert(is("mnt/etc/not-with-one", NULL) && is("mnt/etc/not-with-two", "4"));
     /* A program finds itself below the old path. Its settings hold this path. */
     char real[PATH_MAX];
     assert(realpath(in("mnt/bin/bash"), real) && !strcmp(real, in("mnt/usr/bin/bash")));
@@ -115,6 +142,24 @@ int main(void) {
         assert(is("tools/kept", "CranOS keeps x11 of this image. The new one does not start.\n"));
         fresh();
     }
+
+    file("tools/new", "#!/bin/sh\nexit 1\n");
+    assert(run() == 0);
+    assert(is("mnt/new", NULL) && is("mnt/etc/for-new", NULL) && is("mnt/etc/not-with-two", NULL));
+    fresh();
+
+    /* The look of the desktop is one digit. An answer without a look and a known look write nothing. */
+    char shown = 0;
+    show_look(in("tools/look"), 1766600000, &shown);
+    assert(is("tools/look", NULL) && !shown);
+    show_look(in("tools/look"), 2, &shown);
+    assert(is("tools/look", "2") && shown == '2');
+    show_look(in("tools/look"), 1, &shown);
+    show_look(in("tools/look"), 0, &shown);
+    assert(is("tools/look", "1") && shown == '1');
+    file("tools/look", "x");
+    show_look(in("tools/look"), 1, &shown);
+    assert(is("tools/look", "x"));
 
     /* The package builder and a marked image keep their own tools. */
     const char *signs[] = {"image/arch_pkg.py", "image/etc/cran-own-tools"};

@@ -28,9 +28,8 @@ use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier;
 
 use crate::cpu;
+use crate::local_time;
 use crate::net::AsyncTcpStream;
-use crate::openai::rtc_to_unix_secs;
-use crate::power;
 
 /// The random source of the kernel, see [`cranos_runtime::entropy`].
 struct Random;
@@ -250,15 +249,11 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
             rest.iter().map(|&d| CertificateDer::from(d)).collect();
         let ee = EndEntityCert::try_from(&leaf_cert).map_err(|_| TlsError::InvalidCertificate)?;
 
-        let rtc = power::rtc_utc();
-        let unix_secs = rtc_to_unix_secs(
-            rtc.year,
-            rtc.month,
-            rtc.day,
-            rtc.hour,
-            rtc.minute,
-            rtc.second,
-        );
+        // Without a time nobody can tell a good certificate from an old one.
+        let Some(unix_secs) = local_time::unix_now().and_then(|now| u64::try_from(now).ok()) else {
+            crate::kprintln!("[tls] the time is unknown, so no certificate counts");
+            return Err(TlsError::InvalidCertificate);
+        };
         let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(unix_secs));
         ee.verify_for_usage(
             ALL_ALGS,

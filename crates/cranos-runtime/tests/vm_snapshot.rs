@@ -3,7 +3,7 @@ use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
     SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
     VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
-    encode_manifest, newest_store_index, sha256_chunk, verify_disk_chunk,
+    encode_manifest, kept_size, newest_store_index, sha256_chunk, verify_disk_chunk,
 };
 
 #[test]
@@ -166,6 +166,7 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
             app_key: String::new(),
             image: SnapshotImage::default(),
             home_write_seq: 0,
+            group: None,
         }),
     };
 
@@ -303,6 +304,7 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
                 vcpu_count: 6,
             },
         ],
+        ..Default::default()
     };
     let page = encode_store_index(&idx).unwrap();
     assert_eq!(page.len(), SNAPSHOT_STORE_INDEX_BYTES);
@@ -375,6 +377,14 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
             assert!(!candidate.matches_guest("other/editor", original, home, 2048, 1));
             assert!(!candidate.matches_guest(key, original, Some(home.unwrap_or(0) + 1), 2048, 1));
             assert!(!candidate.matches_guest(key, original, home, 1024, 1));
+            // An update changed the automatic size to 1984 MiB. The person chose no size, or 1984 or 2048.
+            for (configured, today, fits) in [(0, 1984, true), (1984, 1984, false), (2048, 2048, true)] {
+                let size = kept_size(configured, today);
+                assert_eq!(candidate.matches_guest(key, original, home, size, 1), fits, "{configured}");
+                assert!(!candidate.matches_guest(key, original, home, size, 2));
+            }
+            let huge = SnapshotManifest { mem_mib: 1 << 20, ..candidate.clone() };
+            assert!(!huge.matches_guest(key, original, home, kept_size(0, 1984), 1));
             assert!(!candidate.matches_guest(key, original, home, 2048, 2));
         }
 
@@ -571,12 +581,34 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
     assert_eq!(keys(&never), ["a", "c"]);
     // The index has a limited number of entries.
     let mut full = SnapshotStoreIndex::default();
-    for i in 0..MAX_SNAPSHOT_STORE_SLOTS as u64 {
+    let count = MAX_SNAPSHOT_STORE_SLOTS as u64;
+    for i in 0..count {
         full.add(slot(&i.to_string(), (2 + 2 * i) * MIB, MIB));
     }
     assert!(full.make_room(1 << 40, MIB, "new").is_some());
     assert_eq!(full.slots.len(), MAX_SNAPSHOT_STORE_SLOTS - 1);
     assert!(!keys(&full).contains(&"0".to_string()));
+}
+
+#[test]
+fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
+    use cranos_runtime::{linux_base, vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot}};
+    const MIB: u64 = 1 << 20;
+    let mut index = SnapshotStoreIndex::default();
+    for (key, offset, mib) in [(linux_base::KEY, 2, 4), ("base:desktop", 8, 4), ("a", 14, 8), ("b", 24, 6)] {
+        index.add(SnapshotStoreSlot {
+            app_key: key.into(),
+            offset: offset * MIB,
+            byte_len: mib * MIB,
+            ..Default::default()
+        });
+    }
+    let removed = |mib: u64| index.clone().make_room(32 * MIB, mib * MIB, "c").map(|(_, removed)| removed);
+    assert_eq!(removed(4), Some(vec!["base:desktop".to_string()]));
+    assert_eq!(removed(10), Some(vec!["base:@linux".to_string(), "base:desktop".into()]));
+    assert_eq!(removed(14), Some(vec!["base:desktop".to_string(), "a".into()]));
+    assert_eq!(removed(20), Some(vec!["base:desktop".to_string(), "a".into(), "b".into()]));
+    assert_eq!(removed(28).unwrap()[..2], ["base:@linux", "base:desktop"]);
 }
 
 #[test]
@@ -612,6 +644,105 @@ fn a_copy_on_the_disk_leaves_the_ram_first() {
     assert_eq!(choose(&[Some(1)], 0), Take(0));
 }
 
+fn rules(rows: &[(&str, bool)]) -> cranos_runtime::kept_memory::Rules {
+    cranos_runtime::kept_memory::Rules::new(rows.iter().map(|(name, keeps)| (String::from(*name), *keeps)).collect())
+}
+
+/// The bytes that a CranOS without the marks reads: the head and the entries.
+fn entries_of(page: &[u8], keys: &[&str]) -> usize {
+    let len = 24 + keys.iter().map(|key| 2 + key.len() + 49).sum::<usize>();
+    assert!(len < page.len() - 32);
+    len
+}
+
+#[test]
+fn an_older_version_reads_an_index_with_marks_as_before() {
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index};
+    let key = |i: usize| format!("{i:0>128}");
+    let slots = (0..16)
+        .map(|i| SnapshotStoreSlot { app_key: key(i), offset: i as u64, vcpu_count: 7, ..Default::default() })
+        .collect();
+    // The largest old index has 16 long names. Each row of the catalog can have two marks.
+    let mut index = SnapshotStoreIndex { seq: 9, slots, ..Default::default() };
+    let old = encode_store_index(&index).unwrap();
+    index.clean = (0..64).map(|i| u64::MAX - i).collect();
+    index.wiping = true;
+    let new = encode_store_index(&index).unwrap();
+    assert_eq!(decode_store_index(&new).unwrap(), index);
+
+    let keys: Vec<String> = (0..16).map(key).collect();
+    let len = entries_of(&old, &keys.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(old[..len], new[..len]);
+    assert!(old[len..old.len() - 32].iter().all(|byte| *byte == 0));
+    // The index of an older version has no marks.
+    let old = decode_store_index(&old).unwrap();
+    assert_eq!((old.slots, old.clean, old.wiping), (index.slots, vec![], false));
+}
+
+#[test]
+fn a_wipe_covers_each_free_block_and_no_block_of_a_copy() {
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot};
+    const MIB: u64 = 1 << 20;
+    let slot = |key: &str, offset: u64, byte_len: u64| SnapshotStoreSlot {
+        app_key: key.into(),
+        offset,
+        byte_len,
+        ..Default::default()
+    };
+    let slots = vec![
+        slot("a/late~1", 20 * MIB, 4 * MIB + 8192),
+        slot("a/first~1", 2 * MIB, 2 * MIB + 4096),
+        slot("a/next~1", 6 * MIB, 6 * MIB),
+        slot("a/off~1", 12 * MIB, 2 * MIB),
+    ];
+    let mut index = SnapshotStoreIndex { slots, ..Default::default() };
+    let off = rules(&[("a/off~1", false), ("a/next~1", true)]);
+    assert!(!index.needs_wipe(&rules(&[("a/off~1", true)])));
+    assert!(!index.needs_wipe(&cranos_runtime::kept_memory::Rules::unknown()));
+    assert!(index.needs_wipe(&off));
+    assert_eq!(index.begin_wipe(&off), Some(vec!["a/off~1".to_string()]));
+    // The same wipe goes on after a pause.
+    assert_eq!(index.begin_wipe(&off), None);
+
+    let (mut at, mut free) = (0, Vec::new());
+    while let Some((place, len)) = index.next_free(28 * MIB, at, MIB) {
+        assert!(place >= at && len > 0 && len <= MIB && place % 4096 == 0);
+        free.push((place, len));
+        at = place + len;
+    }
+    let is_free = |byte: u64| free.iter().any(|&(place, len)| (place..place + len).contains(&byte));
+    for block in 0..28 * MIB / 4096 {
+        let byte = block * 4096;
+        let used = byte < 2 * MIB
+            || index.slots.iter().any(|s| (s.offset..s.offset + s.byte_len).contains(&byte));
+        assert_eq!(is_free(byte), !used, "block at {byte}");
+    }
+    assert_eq!(index.next_free(28 * MIB, 28 * MIB, MIB), None);
+
+    // The end of the wipe.
+    index.wiping = false;
+    assert!(!index.needs_wipe(&off));
+    // A program without an older copy joins.
+    assert!(index.needs_wipe(&rules(&[("a/off~1", false), ("a/more~1", false)])));
+    // The person switches the copy on and later off again. The chunks of a copy can reach the disk
+    // without an entry.
+    assert!(index.make_room(28 * MIB, MIB, "a/off~1").is_some());
+    assert!(!index.needs_wipe(&rules(&[("a/off~1", true)])));
+    assert!(index.needs_wipe(&off));
+}
+
+#[test]
+fn a_copy_that_begins_during_a_wipe_needs_another_wipe_later() {
+    use cranos_runtime::vm_snapshot::SnapshotStoreIndex;
+    let (off, on) = (rules(&[("a/x~1", false)]), rules(&[("a/x~1", true)]));
+    let mut index = SnapshotStoreIndex::default();
+    assert_eq!(index.begin_wipe(&off), Some(vec![]));
+    assert!(index.make_room(1 << 30, 1 << 20, "a/x~1").is_some());
+    index.wiping = false;
+    assert!(!index.needs_wipe(&on));
+    assert!(index.needs_wipe(&off));
+}
+
 /// A boot test stores such memory. CranOS must read it like its own.
 #[test]
 fn the_memory_of_the_boot_test_has_the_right_format() {
@@ -634,4 +765,42 @@ fn the_memory_of_the_boot_test_has_the_right_format() {
             assert!(verify_disk_chunk(desc, &data[*at as usize..][..desc.byte_len as usize]).is_ok());
         }
     }
+}
+
+#[test]
+fn the_programs_of_a_shared_guest_are_a_part_of_its_copy() {
+    use cranos_runtime::zygote::{SavedApp, SavedGroup};
+    let app = |app_id, program: &str, label: &str| SavedApp {
+        app_id,
+        guest_pid: 40 + app_id,
+        program: program.into(),
+        label: label.into(),
+    };
+    let group = SavedGroup {
+        capabilities: 5,
+        next_app_id: 8,
+        apps: vec![app(2, "writer", "Schreiber \u{e4}\u{f6}"), app(7, "calc", "")],
+    };
+    let image = SnapshotImage { size: 1 << 20, superblock_sha256: [7; 32] };
+    let manifest = |group: Option<SavedGroup>| SnapshotManifest {
+        name: String::from("app:pkg_a/zygote"),
+        mem_mib: 2048,
+        tsc_hz: 3_500_000_000,
+        vcpus: vec![VcpuSnapshot::default()],
+        device: DeviceSnapshot::default(),
+        chunks: Vec::new(),
+        platform: Some(PlatformSnapshot { image, group, ..PlatformSnapshot::default() }),
+    };
+    let bytes = encode_manifest(&manifest(Some(group.clone()))).unwrap();
+    assert_eq!(bytes[8], 5);
+    assert_eq!(decode_manifest(&bytes).unwrap(), manifest(Some(group.clone())));
+    // An older CranOS still reads the copy of a program alone.
+    let alone = encode_manifest(&manifest(None)).unwrap();
+    assert_eq!(alone[8], 4);
+    assert_eq!(decode_manifest(&alone).unwrap(), manifest(None));
+
+    let many = SavedGroup { apps: vec![app(1, "x", "x"); 17], ..group.clone() };
+    assert!(encode_manifest(&manifest(Some(many))).is_err());
+    let long = SavedGroup { apps: vec![app(1, &"x".repeat(256), "x")], ..group };
+    assert!(encode_manifest(&manifest(Some(long))).is_err());
 }

@@ -130,9 +130,28 @@ fi
 if [[ -x /mnt/cranos/bin/xdg-open && ! -f /mnt/usr/share/applications/cranos-open.desktop ]]; then
     export PATH=/mnt/cranos/bin:$PATH XDG_DATA_DIRS=/mnt/cranos/share:/usr/share:/usr/local/share
 fi
+# The desktop draws the title bar with its buttons. These defaults tell a program that draws its own
+# title bar to put no buttons there. GTK reads the last folder last, then the home of the person.
+if [[ -d /mnt/cranos/window ]]; then
+    export XDG_CONFIG_DIRS=${XDG_CONFIG_DIRS:-/etc/xdg}:/mnt/cranos/window
+    # A portal of the image finds the service with the look of the desktop there.
+    export XDG_DATA_DIRS=${XDG_DATA_DIRS:-/usr/share:/usr/local/share}:/mnt/cranos/window
+    [[ -e /etc/dconf/profile/user ]] || export DCONF_PROFILE=/mnt/cranos/window/dconf-profile
+    if [[ ! -e /etc/glib-2.0/settings/defaults ]]; then
+        { mkdir -p /etc/glib-2.0/settings && ln -s /mnt/cranos/window/gsettings /etc/glib-2.0/settings/defaults; } \
+            2>/dev/null || true
+    fi
+fi
 fi
 if [[ $1 == base ]]; then
     exec /mnt/cranos_snap_wait --base-template
+fi
+# The fork has now attached its own image. The native helper can finish the
+# session or return to this script without repeating the root setup.
+if [[ ${CRANOS_LINUX_FORK:-0} == 1 && ${CRANOS_SKIP_BASE_INIT:-0} != 1 &&
+      -x /mnt/cranos_init && -f /mnt/etc/cran-init-v1 ]]; then
+    export CRANOS_SKIP_BASE_INIT=1
+    exec /mnt/cranos_init "$1"
 fi
 if [[ ${CRANOS_HOME:-0} == 1 ]]; then
     # The volume grant has its own VirtIO serial. Linux may reorder disks.
@@ -580,6 +599,9 @@ if [[ -s /tools/kept ]]; then
     printf '%s\n' "$(< /tools/kept)" >&2
 fi
 if [[ ${1:-} == zygote ]]; then
+    if [[ ${CRANOS_LIVE_SNAP:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then
+        exec /mnt/cranos_snap_wait --live-session -- /mnt/cranos_zygote
+    fi
     exec /mnt/cranos_zygote
 fi
 if [[ ${1:-} == pkgbuilder ]]; then

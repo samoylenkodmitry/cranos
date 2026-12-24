@@ -65,7 +65,7 @@ class Clock(Desktop):
 def without_a_zone(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
-    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
+    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h", "network": True}
     print("PASS A computer without a Linux system shows UTC and says so", flush=True)
 
     # A click on the question opens the settings and the regions.
@@ -81,10 +81,29 @@ def without_a_zone(port, capture):
     d.choose("Tokyo")
     d.shows(r"Fri Jul 2   0[678]:\d\d")
     wait(lambda: not d.question(), "the question stays after the answer")
+    print("PASS The desktop asks for the city and a click leads to the choice", flush=True)
+
+    # This computer has no installed program. The other message leads to the page that installs one.
+    d.press(tag="bar:notices")
+    hint = next(c for c in d.controls(window="__notices") if "Choose your first program" in c["label"])
+    assert not any("Choose your city" in c["label"] for c in d.controls(window="__notices"))
+    d.screen("first-program")
+    d.click(d.center(hint))
+    wait(lambda: d.controls(tag="installer:search"), "the App Installer is closed")
     d.press(tag="bar:notices")
     d.control(window="__notices", label="No Messages")
-    d.post("/input", dict(type="key", code="Escape"))
-    print("PASS The desktop asks for the city and a click leads to the choice", flush=True)
+    d.press(tag="bar:notices")
+    print("PASS A computer without programs names the way to the first one, until the person is there", flush=True)
+
+    # A new look at the disks does not bring the message back.
+    d.press(tag="settings:apps")
+    d.press(tag="apps:rescan")
+    time.sleep(10)
+    d.press(tag="bar:notices")
+    assert not any("Choose your first program" in c["label"] for c in d.controls(window="__notices"))
+    d.press(tag="bar:notices")
+    d.press(tag="settings:general")
+    print("PASS The message comes once after a start", flush=True)
 
     # The question comes once at each start.
     d.post("/config", {"time_zone": None})
@@ -112,7 +131,8 @@ def choose_a_city(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     # The disk has the old name of the zone, as many installations do.
     d.shows(r"Fri Jul 2   0[345]:\d\d")
-    assert d.get("/config")["time"] == {"zone": None, "found": "Asia/Kolkata", "clock": "24h"}
+    wait(lambda: d.get("/config")["time"] == {"zone": "Asia/Kolkata", "found": "Asia/Kolkata", "clock": "24h", "network": True},
+         lambda: d.get("/config")["time"])
     time.sleep(2)
     assert not d.question(), "the desktop asks for a city that it knows"
     print("PASS The clock follows the Linux system on the disk", flush=True)
@@ -144,7 +164,7 @@ def choose_a_city(port, capture):
     d.screen("cities")
     d.post("/input", dict(type="key", code="Escape"))
     wait(lambda: not d.choices(), "the menu stays open")
-    assert d.get("/config")["time"]["zone"] is None
+    assert d.get("/config")["time"]["zone"] == "Asia/Kolkata"
     d.press(tag="time:zone")
     d.choose("Asia…")
     d.choose("Tokyo")
@@ -181,7 +201,7 @@ def after_a_restart(port, capture):
 def two_systems(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
-    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
+    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h", "network": True}
     wait(d.question, "nothing asks for the city")
     print("PASS Two Linux systems with different zones give none and the desktop asks", flush=True)
 

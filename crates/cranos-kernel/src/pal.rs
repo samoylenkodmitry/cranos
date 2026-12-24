@@ -156,7 +156,10 @@ pub unsafe extern "C" fn sys_clock_gettime(clockid: i32, tp: *mut Timespec) -> i
     if clockid != CLOCK_MONOTONIC && clockid != CLOCK_REALTIME {
         return -EINVAL;
     }
-    let ns = cpu::now_nanos();
+    let since_boot = cpu::now_nanos();
+    // An unknown time stays the time since the boot.
+    let unix = (clockid == CLOCK_REALTIME).then(crate::local_time::unix_now_ns).flatten();
+    let ns = unix.and_then(|ns| u64::try_from(ns).ok()).unwrap_or(since_boot);
     unsafe {
         tp.write(Timespec {
             tv_sec: (ns / 1_000_000_000) as i64,
@@ -424,7 +427,7 @@ pub(crate) fn seed_random(firmware: &[u8]) {
 /// The time of an event that nobody can predict exactly.
 pub(crate) fn event_time() {
     let time = unsafe { core::arch::x86_64::_rdtsc() };
-    let _ = EVENTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.rotate_left(11) ^ time));
+    let _ = EVENTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.rotate_left(11) ^ time));
 }
 
 /// Fills `out`. The error means that these bytes make no key that stays on a disk.

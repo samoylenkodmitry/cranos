@@ -61,7 +61,7 @@ fn Icons() {
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Ethernet, Symbol::EthernetOff, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
         Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,
         Symbol::Power, Symbol::Restart, Symbol::Gear, Symbol::Grid, Symbol::Folder, Symbol::Document,
-        Symbol::Image, Symbol::Drive, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
+        Symbol::Image, Symbol::Drive, Symbol::Stick, Symbol::Eject, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
         Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
@@ -182,6 +182,7 @@ fn FilesWindow(width: f32, scene: Files) {
     Backdrop();
     let place = |name: &str, symbol, selected| Place {
         tag: name.into(), name: name.into(), symbol, selected, open: Action::new(none),
+        eject: (symbol == Symbol::Stick).then(|| Action::new(none)),
     };
     let item = |name: &str, kind, kind_name, bytes, selected| Item { name: name.into(), kind, kind_name, bytes, selected, edit: None };
     let mut items = vec![
@@ -200,7 +201,7 @@ fn FilesWindow(width: f32, scene: Files) {
         item("worker.elf", FileKind::Program, "Binary", Some(912_000), false),
         item("data.bin", FileKind::Other, "Binary", Some(12), false),
     ];
-    let (in_trash, closed) = (scene == Files::Trash, scene == Files::Closed);
+    let (in_trash, closed, on_stick) = (scene == Files::Trash, scene == Files::Closed, scene == Files::Copy);
     match scene {
         Files::Menu | Files::Closed => items[4].selected = true,
         Files::Rename => {
@@ -214,8 +215,9 @@ fn FilesWindow(width: f32, scene: Files) {
     let state = Browser {
         places: vec![
             ("Locations", vec![
-                place("Linux Disk", Symbol::Drive, !in_trash && !closed), place("Windows Disk", Symbol::Windows, closed),
-                place("Boot Volume", Symbol::Bolt, false), place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
+                place("Linux Disk", Symbol::Drive, !in_trash && !closed && !on_stick), place("Windows Disk", Symbol::Windows, closed),
+                place("Boot Volume", Symbol::Bolt, false), place("PHOTOS", Symbol::Stick, on_stick), place("USB Stick 16 GB", Symbol::Stick, false),
+                place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
             ]),
             ("Program Downloads", vec![place("Editor +2", Symbol::Download, false), place("Browser", Symbol::Download, false)]),
         ],
@@ -231,7 +233,7 @@ fn FilesWindow(width: f32, scene: Files) {
             app: "Files Preview".into(), open: Action::new(none), other_apps: Action::new(none),
         }),
         reading: false, stop_reading: Action::new(none), search: None, stop_search: Action::new(none),
-        path: [if closed { "Windows Disk" } else { "Linux Disk" }, if in_trash { "Trash" } else { "home" }].map(|name| (name.into(), Action::new(none))).into(),
+        path: [if closed { "Windows Disk" } else if on_stick { "PHOTOS" } else { "Linux Disk" }, if in_trash { "Trash" } else { "home" }].map(|name| (name.into(), Action::new(none))).into(),
         status,
     };
     crate::place(140.0, 70.0, move || {
@@ -590,11 +592,14 @@ fn Messages() {
     let picture = ImageBitmap::from_rgba8(64, 64, points).expect("picture");
     let notice = |id, name: &str, time: &str, title: &str, text: &str, picture, open: bool| NoticeText {
         id, name: name.into(), own: name == "CranOS", time: time.into(), title: title.into(), text: text.into(), picture,
-        open: open.then(|| Action::new(none)),
+        open: open.then(|| Action::new(none)), show_files: None,
     };
+    let mut full = notice(6, "CranOS", "now", "Firefox could not save", "Linux Disk is full. Delete files or empty the trash.", None, false);
+    full.show_files = Some(Action::new(none));
     let long = "The meeting starts one hour later. Bring the numbers of the last month and the list of open questions, please. \
                 The room is the same as before, and the door on the north side is closed.";
     let all = vec![
+        full,
         notice(5, "Google Chrome", "now", "Ann", long, Some(picture.clone()), true),
         notice(4, "Thunderbird", "2 min ago", "3 new mails", "Bob: Lunch\nEve: The files\nMallory: You won!", None, true),
         notice(3, "CranOS", "14 min ago", "", "The disk \"Backup\" is safe to remove.", None, false),
@@ -602,7 +607,7 @@ fn Messages() {
         notice(1, "Paint", "2 days ago", "", "The program ended.", None, false),
     ];
     let mut y = 60.0;
-    for one in all[..3].iter().cloned() {
+    for one in all[..4].iter().cloned() {
         let height = banner_height(&one);
         place(60.0, y, move || {
             let one = one.clone();

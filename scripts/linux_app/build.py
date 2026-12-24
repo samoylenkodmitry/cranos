@@ -72,6 +72,14 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
 
 # The bus starts this program for the first message.
 MESSAGE_SERVICE = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n"
+# The bus starts this program for the first question about the look of the desktop.
+LOOK_SERVICE = "[D-BUS Service]\nName=org.freedesktop.portal.Desktop\nExec=/mnt/cranos_look\n"
+# A portal in the image keeps its name. It takes the settings from this service.
+PORTAL_BACKEND = "org.freedesktop.impl.portal.desktop.cranos"
+BACKEND_SERVICE = f"[D-BUS Service]\nName={PORTAL_BACKEND}\nExec=/mnt/cranos_look --backend\n"
+PORTAL = f"[portal]\nDBusName={PORTAL_BACKEND}\nInterfaces=org.freedesktop.impl.portal.Settings;\n"
+# "gtk;*" is the choice of a portal without this file.
+PORTALS = "[preferred]\ndefault=gtk;*\norg.freedesktop.impl.portal.Settings=cranos;*\n"
 
 
 def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source=HERE / "wl_headless.c"):
@@ -81,6 +89,7 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
         ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
         ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
+        ("fractional-scale-v1", "/usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml"),
         ("xdg-decoration-unstable-v1", "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"),
     ):
         subprocess.run(["wayland-scanner", "server-header", xml,
@@ -94,6 +103,7 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         wl_dir / "xdg-shell-protocol.c",
         wl_dir / "linux-dmabuf-v1-protocol.c",
         wl_dir / "viewporter-protocol.c",
+        wl_dir / "fractional-scale-v1-protocol.c",
         wl_dir / "xdg-decoration-unstable-v1-protocol.c",
         "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
     ], check=True)
@@ -104,6 +114,13 @@ def build_notify(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     exe = build / "cranos_notify"
     libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
     subprocess.run(["cc", *flags, HERE / "cranos_notify.c", *libraries, "-o", exe], check=True)
+    return exe
+
+
+def build_look(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
+    exe = build / "cranos_look"
+    libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True).split()
+    subprocess.run(["cc", *flags, HERE / "cranos_look.c", *libraries, "-o", exe], check=True)
     return exe
 
 
@@ -120,6 +137,11 @@ LINK_TYPES = ("x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handl
 LINK_ENTRY = ("[Desktop Entry]\nType=Application\nName=CranOS\nNoDisplay=true\n"
               "Exec=xdg-open %u\nMimeType=" + ";".join(LINK_TYPES) + ";\n")
 LINK_DEFAULTS = "[Default Applications]\n" + "".join(f"{t}=cranos-open.desktop\n" for t in LINK_TYPES)
+# The layout of the title bar in the settings of GNOME: no button. "appmenu" keeps the menu of an older
+# GTK 3 program.
+NO_BUTTONS = ":appmenu"
+GTK3_NO_BUTTONS = "[Settings]\ngtk-decoration-layout=:menu\n"
+GTK4_NO_BUTTONS = "[Settings]\ngtk-decoration-layout=:\n"
 # The types that Chrome shows in a tab.
 CHROME_TYPES = (
     "x-scheme-handler/http", "x-scheme-handler/https", "text/html", "application/xhtml+xml",
@@ -336,26 +358,25 @@ class Image:
         )
 
     def window_buttons(self):
-        """Give the title bar that a program draws the same three buttons as the desktop.
+        """Tell a program that draws its own title bar to put no buttons there. The desktop has them.
 
-        The values are defaults of the image, so a value in the home of the user stays in effect.
+        The guest tools set the same defaults at the start of each guest (`guest_tools.py`). The
+        values are defaults of the image, so a value in the home of the user stays in effect.
         """
         schemas = self.root / "usr/share/glib-2.0/schemas"
         tool = shutil.which("glib-compile-schemas")
         if tool and (schemas / "org.gnome.desktop.wm.preferences.gschema.xml").is_file():
-            # Chrome and GTK 3 read this key. The GNOME default has only the close button.
-            # "appmenu" keeps the menu of an older GTK 3 program.
+            # Chrome and GTK 3 read this key.
             self.write("usr/share/glib-2.0/schemas/90_cranos.gschema.override",
                        "[org.gnome.desktop.wm.preferences]\n"
-                       "button-layout='close,minimize,maximize:appmenu'\n")
+                       f"button-layout='{NO_BUTTONS}'\n")
             subprocess.run([tool, schemas], check=False)
             if (compiled := schemas / "gschemas.compiled").is_file():
                 # The programs of the guest have another user than the builder.
                 compiled.chmod(0o644)
         if (self.root / "usr/lib/libgtk-4.so.1").exists():
             # GTK 4 reads the key only from a desktop portal. The guest has none.
-            self.write("etc/gtk-4.0/settings.ini",
-                       "[Settings]\ngtk-decoration-layout=close,minimize,maximize:\n")
+            self.write("etc/gtk-4.0/settings.ini", GTK4_NO_BUTTONS)
 
     def open_links(self, build):
         """Send a click on a web or a mail address to the desktop. Call it after all packages.

@@ -5,18 +5,20 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::task::Poll;
 
 use cranos_runtime::net_tasks::{BoundedTaskQueue, NetTaskSlot};
-use cranos_runtime::sntp::{self, NtpTarget, SntpSample, SntpSchedule};
+use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Verdict};
 use cranos_runtime::user_message::NetFailure;
 
 use crate::{
-    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, tools, ui::UiShared,
-    ui_kit, web,
+    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, system_config, tools,
+    ui::UiShared, ui_kit, web,
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
 const SNTP_QUERY_TIMEOUT_MS: u64 = 4_500;
+const SAME_SERVER_GAP_NS: u64 = 2_000_000_000;
 const NET_CFG_ESP_PATH: &str = "/esp/EFI/cranos/NET.CFG";
 
 enum WebReaderOutcome {
@@ -65,7 +67,8 @@ pub struct NetTasks {
     sntp: NetTaskSlot<SntpOutcome>,
     sntp_schedule: SntpSchedule,
     sntp_cfg_loaded: bool,
-    sntp_cfg: Option<NtpTarget>,
+    /// The time servers from `net.cfg`. An empty list means that the person wants none.
+    sntp_cfg: Option<Vec<NtpTarget>>,
 }
 
 impl NetTasks {
@@ -204,14 +207,7 @@ impl NetTasks {
         };
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
-            let body = format!("{}\n", app_installer::http_search_json("", &[], &[]));
-            net::finish_http_response_for(
-                conn_idx,
-                token,
-                "200 OK",
-                "application/json",
-                body.as_bytes(),
-            );
+            app_installer::answer_search(net::HttpClient { conn_idx, token }, String::new(), Vec::new(), Vec::new());
             return;
         }
         if trimmed.len() > 64 {
@@ -377,21 +373,12 @@ impl NetTasks {
                             body.as_bytes(),
                         );
                     } else {
-                        let body = format!(
-                            "{}\n",
-                            app_installer::http_search_json(&query, &hits, &errors)
-                        );
-                        net::finish_http_response_for(
-                            conn_idx,
-                            token,
-                            "200 OK",
-                            "application/json",
-                            body.as_bytes(),
-                        );
+                        app_installer::answer_search(net::HttpClient { conn_idx, token }, query, hits, errors);
                     }
                 }
             }
         }
+        local_time::follow_hardware_clock();
         self.poll_sntp(shared);
     }
 
@@ -400,26 +387,17 @@ impl NetTasks {
             let now = cpu::now_nanos();
             match outcome {
                 SntpOutcome::Synced { sample, server } => {
-                    let prev_rtc = local_time::rtc_unix_now();
-                    let synced_unix = sample.unix_secs();
-                    local_time::apply_network_sample(sample, server.clone());
+                    local_time::apply_network_sample(sample, server);
                     let clk = local_time::clock_text();
                     {
                         let mut s = shared.borrow_mut();
-                        if s.desktop.clock_text != clk {
+                        // The settings show the time of the last answer.
+                        if s.desktop.clock_text != clk || s.desktop.is_visible(desktop::AppId::Triage) {
                             s.desktop.clock_text = clk;
                             s.notify();
                         }
                     }
                     self.sntp_schedule.mark_succeeded(now);
-                    kprintln!(
-                        "[time] SNTP synced via {} (stratum {}, rtt {}ms, unix={}, rtc={:?})",
-                        server,
-                        sample.stratum,
-                        sample.delay_ns / 1_000_000,
-                        synced_unix,
-                        prev_rtc
-                    );
                 }
                 SntpOutcome::Failed { reason } => {
                     self.sntp_schedule.mark_failed(now);
@@ -440,19 +418,23 @@ impl NetTasks {
             {
                 match sntp::parse_net_cfg_ntp(text) {
                     None => {}
-                    Some(Ok(target)) => self.sntp_cfg = Some(target),
+                    Some(Ok(servers)) => self.sntp_cfg = Some(servers),
                     Some(Err(err)) => {
                         kprintln!(
                             "[time] invalid ntp= in {} ({}); network time disabled",
                             NET_CFG_ESP_PATH,
                             err
                         );
-                        self.sntp_cfg = Some(NtpTarget::Disabled);
+                        self.sntp_cfg = Some(Vec::new());
                     }
                 }
             }
         }
-        let disabled = matches!(self.sntp_cfg, Some(NtpTarget::Disabled));
+        let no_servers = self.sntp_cfg.as_ref().is_some_and(Vec::is_empty);
+        if no_servers {
+            local_time::set_no_servers();
+        }
+        let disabled = no_servers || !system_config::time().network;
         let now = cpu::now_nanos();
         let iface_rev = net::interfaces_revision();
         if self
@@ -460,9 +442,12 @@ impl NetTasks {
             .should_start(now, online, airgap, disabled, iface_rev)
         {
             self.sntp_schedule.mark_started(iface_rev);
-            let cfg = self.sntp_cfg.clone();
-            let dhcp_ntp = net::dhcp_ntp_server();
-            self.sntp.start(run_sntp_sync_async(cfg, dhcp_ntp));
+            let mut servers = self.sntp_cfg.clone().unwrap_or_else(default_time_servers);
+            let one_server = servers.len() == 1;
+            if one_server {
+                servers.push(servers[0].clone());
+            }
+            self.sntp.start(run_sntp_sync_async(servers, local_time::judge(one_server)));
         }
     }
 }
@@ -483,86 +468,63 @@ fn format_ntp_host(host: &str, port: u16) -> String {
     }
 }
 
-async fn run_sntp_sync_async(cfg: Option<NtpTarget>, dhcp_ntp: Option<[u8; 4]>) -> SntpOutcome {
-    match cfg {
-        Some(NtpTarget::Disabled) => SntpOutcome::Failed {
-            reason: String::from("disabled"),
-        },
-        Some(NtpTarget::Ip(ip, port)) => {
-            match net::sntp_query_async(ip, port, SNTP_QUERY_TIMEOUT_MS).await {
-                Ok(sample) => SntpOutcome::Synced {
-                    sample,
-                    server: format_ntp_endpoint(ip, port),
-                },
-                Err(err) => SntpOutcome::Failed {
-                    reason: String::from(err),
-                },
-            }
+/// The server of the local network, then the public ones.
+fn default_time_servers() -> Vec<NtpTarget> {
+    let local = net::dhcp_ntp_server().map(|ip| NtpTarget::Ip(ip, sntp::DEFAULT_PORT));
+    let public = sntp::DEFAULT_SERVERS.map(|host| NtpTarget::Host(String::from(host), sntp::DEFAULT_PORT));
+    local.into_iter().chain(public).collect()
+}
+
+/// Asks the servers in their order until an answer counts. [`Judge`] says when.
+async fn run_sntp_sync_async(servers: Vec<NtpTarget>, mut judge: Judge) -> SntpOutcome {
+    let mut last_err = String::from("no SNTP server reachable");
+    let mut asked = None;
+    for target in servers {
+        // A server can refuse a client that asks again at once.
+        if asked.as_ref() == Some(&target) {
+            let until = cpu::now_nanos() + SAME_SERVER_GAP_NS;
+            core::future::poll_fn(|_| if cpu::now_nanos() < until { Poll::Pending } else { Poll::Ready(()) }).await;
         }
-        Some(NtpTarget::Host(host, port)) => match net::dns_resolve_async(&host).await {
-            Ok(ip) => match net::sntp_query_async(ip, port, SNTP_QUERY_TIMEOUT_MS).await {
-                Ok(sample) => SntpOutcome::Synced {
-                    sample,
-                    server: format_ntp_host(&host, port),
-                },
-                Err(err) => SntpOutcome::Failed {
-                    reason: String::from(err),
-                },
-            },
-            Err(err) => SntpOutcome::Failed {
-                reason: String::from(err),
-            },
-        },
-        None => {
-            let mut last_err = "no SNTP server reachable";
-            if let Some(ip) = dhcp_ntp {
-                match net::sntp_query_async(ip, sntp::DEFAULT_PORT, SNTP_QUERY_TIMEOUT_MS).await {
-                    Ok(sample) => {
-                        return SntpOutcome::Synced {
-                            sample,
-                            server: format_ntp_endpoint(ip, sntp::DEFAULT_PORT),
-                        };
-                    }
-                    Err(err) => last_err = err,
-                }
-            }
-            for host in sntp::DEFAULT_SERVERS {
-                if net::is_airgap() {
-                    return SntpOutcome::Failed {
-                        reason: String::from("airgap mode active"),
-                    };
-                }
-                match net::dns_resolve_async(host).await {
-                    Ok(ip) => {
-                        match net::sntp_query_async(ip, sntp::DEFAULT_PORT, SNTP_QUERY_TIMEOUT_MS)
-                            .await
-                        {
-                            Ok(sample) => {
-                                return SntpOutcome::Synced {
-                                    sample,
-                                    server: String::from(host),
-                                };
-                            }
-                            Err(err) => last_err = err,
-                        }
-                    }
-                    Err(err) => {
-                        last_err = err;
-                        if matches!(
-                            err,
-                            "DNS query timed out"
-                                | "no Ethernet NIC ready"
-                                | "no IP/DNS configured (run DHCP first)"
-                                | "ARP resolve for DNS failed"
-                        ) {
-                            break;
-                        }
-                    }
-                }
-            }
-            SntpOutcome::Failed {
-                reason: String::from(last_err),
-            }
+        asked = Some(target.clone());
+        if net::is_airgap() {
+            return SntpOutcome::Failed { reason: String::from("airgap mode active") };
         }
+        let (ip, port, server) = match target {
+            NtpTarget::Disabled => continue,
+            NtpTarget::Ip(ip, port) => (ip, port, format_ntp_endpoint(ip, port)),
+            NtpTarget::Host(host, port) => match net::dns_resolve_async(&host).await {
+                Ok(ip) => (ip, port, format_ntp_host(&host, port)),
+                Err(err) => {
+                    last_err = String::from(err);
+                    if matches!(
+                        err,
+                        "DNS query timed out"
+                            | "no Ethernet NIC ready"
+                            | "no IP/DNS configured (run DHCP first)"
+                            | "ARP resolve for DNS failed"
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+            },
+        };
+        let sample = match net::sntp_query_async(ip, port, SNTP_QUERY_TIMEOUT_MS).await {
+            Ok(sample) => sample,
+            Err(err) => {
+                last_err = String::from(err);
+                continue;
+            }
+        };
+        last_err = match judge.hear((ip, port), &sample) {
+            Verdict::Good => return SntpOutcome::Synced { sample, server },
+            Verdict::Far => format!("{server} gives unix={}, far from the present time, and no second answer agrees", sample.unix_secs()),
+            Verdict::Old => {
+                local_time::record_sntp_rejection();
+                format!("{server} gives unix={}, before the build of this CranOS", sample.unix_secs())
+            }
+        };
+        kprintln!("[time] {last_err}");
     }
+    SntpOutcome::Failed { reason: last_err }
 }

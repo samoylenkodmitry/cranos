@@ -42,6 +42,9 @@ WAYLAND_DISPLAY=twins-0 /mnt/twins {arguments}
 
 # Both programs run in one guest. Its display server listens before they start.
 SHARED = """#!/bin/bash
+# A child of the program must die from SIGPIPE even though the supervisor ignores it.
+(kill -PIPE "$BASHPID")
+[[ $? == 141 ]] || exit 1
 exec /mnt/twins {arguments}
 """
 
@@ -69,8 +72,8 @@ exec /mnt/wl_headless.bin "$@" --no-vulkan --drm /dev/null
 WITH_CARD = """#!/bin/bash
 if [[ $1 == --live-session ]]; then
     mkdir -p /dev/dri
-    : >/dev/dri/renderD128
-    chmod 666 /dev/dri/renderD128
+    : >/dev/dri/card1
+    chmod 666 /dev/dri/card1
     mount -t tmpfs none /sys/bus/virtio/drivers
     mkdir -p /sys/bus/virtio/drivers/virtio_gpu/virtio9
 fi
@@ -78,7 +81,7 @@ exec /mnt/cranos_snap_wait.bin "$@"
 """
 
 
-def build_client(build):
+def build_client(build, source=HERE / "guest_windows" / "twins.c", libraries=("-lxkbcommon",)):
     protocols = {
         "xdg-shell": "stable/xdg-shell/xdg-shell.xml",
         "xdg-decoration-unstable-v1":
@@ -92,10 +95,9 @@ def build_client(build):
         subprocess.run(["wayland-scanner", "client-header", xml, header], check=True)
         subprocess.run(["wayland-scanner", "private-code", xml, code], check=True)
         sources.append(code)
-    client = build / "twins"
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
-                    HERE / "guest_windows" / "twins.c", *sources, "-o", client,
-                    "-lwayland-client", "-lxkbcommon"], check=True)
+    client = build / source.stem
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}", source, *sources, "-o", client,
+                    "-lwayland-client", *libraries], check=True)
     return client
 
 
@@ -132,6 +134,15 @@ def wait_windows(d, label, ready, timeout=60):
         assert time.monotonic() < end, (label, d.get("/vm/window"))
         time.sleep(0.05)
     return found
+
+
+# Height of the title bar that the desktop draws on each window of a program, with the line below it.
+BAR = 29
+
+
+def body(window):
+    """Size of the picture of the program in its window."""
+    return window["w"], window["h"] - (0 if window["fullscreen"] else BAR)
 
 
 def headset(d, press, label, ready):
@@ -261,8 +272,7 @@ def first_size(d):
         return session, host, window, time.monotonic() - began
 
     def size(host):
-        window = windows(d)[host]
-        return window["w"], window["h"]
+        return body(windows(d)[host])
 
     def stays(host, wanted):
         """The window has this size, and the program has it too."""
@@ -275,7 +285,7 @@ def first_size(d):
         wait_released(d)
 
     session, host, window, _ = start(6)
-    assert (window["w"], window["h"]) == (900, 600), window
+    assert body(window) == (900, 600), window
     stays(host, (900, 600))
     d.screen("late-picture")
     close(session)
@@ -296,20 +306,21 @@ def first_size(d):
     print("PASS Zoom in the menu bar changed the size of a Linux window", flush=True)
 
     session, host, window, seconds = start(8)
-    assert (window["w"], window["h"]) == (64, 64) and seconds > 3, (window, seconds)
+    assert body(window) == (160, 64) and seconds > 3, (window, seconds)
     assert numbers(windows(d)[host])[3:] == (40, 30), windows(d)
     close(session)
     print("PASS a very small program got its window later", flush=True)
 
     session, host, window, _ = start(9)
     assert window["w"] == 960 and window["h"] >= 480, window
-    stays(host, (window["w"], window["h"]))
+    stays(host, body(window))
     close(session)
     print("PASS a program that came back as a flat strip got the usual size", flush=True)
 
 
 def own_title_bar(d):
-    """Use the buttons of a title bar that the program draws. The desktop draws none for it."""
+    """A program can draw a title bar and buttons of its own. The desktop puts its bar above them, as
+    for each other program. The bar of the desktop and the buttons of the program both work."""
     def wait(label, ready):
         return wait_windows(d, label, ready)
 
@@ -330,11 +341,36 @@ def own_title_bar(d):
 
     session = start_entry(d, 1)
     [host] = wait("one window", lambda ws: len(ws) == 1 and ws)
-    assert windows(d)[host]["csd"], windows(d)
-    assert not d.controls(window_id=host, tag="window:minimize"), "the desktop draws a title bar"
-    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    buttons = [d.control(window_id=host, tag=f"window:{name}", reachable=True)
+               for name in ("close", "minimize", "zoom")]
+    assert [b["x"] for b in buttons] == sorted(b["x"] for b in buttons), buttons
+    view = d.control(window_id=host, tag="guest:view")
+    d.click(d.center(view))
     shows(host, 0, 1, 0)
     d.screen("own-bar")
+
+    # The bar of the desktop moves the window. The program gets no part of these clicks.
+    before = windows(d)[host]
+    assert body(before) == (480, 300) == (round(view["w"]), round(view["h"])), (before, view)
+    x, y = d.center(d.control(window_id=host, tag="window:title"))
+    for action, dx, dy in (("down", 0, 0), ("move", 60, 40), ("up", 60, 40)):
+        d.post("/input", {"type": "mouse", "action": action, "x": x + dx, "y": y + dy})
+        time.sleep(0.1)
+    # The mouse has 32768 steps over the screen, so its way is not exactly 60 and 40 points long.
+    wait("moved window", lambda ws: abs(ws[host]["x"] - before["x"] - 60) <= 1
+         and abs(ws[host]["y"] - before["y"] - 40) <= 1)
+
+    # A double click on the bar and the green button both fill the desktop and give the size back.
+    before = windows(d)[host]
+    for press in (lambda: [d.click((x + 60, y + 40)) for _ in range(2)],
+                  lambda: d.press(window_id=host, tag="window:zoom")):
+        press()
+        large = wait("maximized window", lambda ws: ws[host]["maximized"] and ws)[host]
+        shows(host, 0, 1, 1, *body(large))
+        d.press(window_id=host, tag="window:zoom")
+        shows(host, 0, 1, 0, *body(before))
+        after = windows(d)[host]
+        assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
 
     # The button of the program moves the window into the dock. The program learns that it lost
     # the focus. After the return it has the focus, draws again and gets the keys.
@@ -356,7 +392,7 @@ def own_title_bar(d):
     shows(host, 1, 1, 1)
     large = windows(d)[host]
     assert (large["x"], large["y"]) == (0, 0) and large["w"] > before["w"], (before, large)
-    wait("a large frame", lambda ws: state(host)[3:] == (large["w"], large["h"]))
+    wait("a large frame", lambda ws: state(host)[3:] == body(large))
     # The pointer left the dock. The label of its icon is gone too, also after the window came back
     # from there.
     end = time.monotonic() + 10
@@ -367,9 +403,9 @@ def own_title_bar(d):
     button(host, 2)
     wait("minimized large window", lambda ws: ws[host]["minimized"])
     d.press(tag=f"dock:minimized:window:{host}")
-    shows(host, 1, 1, 1, large["w"], large["h"])
+    shows(host, 1, 1, 1, *body(large))
     button(host, 1)
-    shows(host, 1, 1, 0, before["w"], before["h"])
+    shows(host, 1, 1, 0, *body(before))
     after = windows(d)[host]
     assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
 
@@ -387,7 +423,7 @@ def own_title_bar(d):
     key("Escape")
     wait("exited full screen on Escape",
          lambda ws: not ws[host]["fullscreen"] and " full" not in ws[host]["title"])
-    shows(host, 1, 1, 0, before["w"], before["h"])
+    shows(host, 1, 1, 0, *body(before))
     after = windows(d)[host]
     assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
     assert d.controls(tag="dock:launcher", reachable=True), "dock did not return after Escape"
@@ -395,7 +431,7 @@ def own_title_bar(d):
 
     # Full screen from maximized returns to maximized on the program's second (unset) request.
     button(host, 1)
-    shows(host, 1, 1, 1, large["w"], large["h"])
+    shows(host, 1, 1, 1, *body(large))
     key("f")
     wait("full screen from maximized",
          lambda ws: ws[host]["fullscreen"] and not ws[host]["maximized"] and " full" in ws[host]["title"])
@@ -404,10 +440,10 @@ def own_title_bar(d):
     key("f")
     wait("unset full screen returns to maximized",
          lambda ws: not ws[host]["fullscreen"] and ws[host]["maximized"] and " full" not in ws[host]["title"])
-    shows(host, 1, 1, 1, large["w"], large["h"])
+    shows(host, 1, 1, 1, *body(large))
     assert d.controls(tag="dock:launcher", reachable=True), "dock did not return after unset_fullscreen"
     button(host, 1)
-    shows(host, 1, 1, 0, before["w"], before["h"])
+    shows(host, 1, 1, 0, *body(before))
     after = windows(d)[host]
     assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
 
@@ -415,7 +451,7 @@ def own_title_bar(d):
     # moves to a dialog, although the last request of the desktop named the size before.
     key("g")
     shows(host, 1, 1, 0, 520, 340)
-    wait("a larger window", lambda ws: (ws[host]["w"], ws[host]["h"]) == (520, 340))
+    wait("a larger window", lambda ws: body(ws[host]) == (520, 340))
 
     # A dialog that blocks the window asks for the dock. Both go there and come back together.
     # The dialog has the focus before and after.
@@ -429,13 +465,13 @@ def own_title_bar(d):
     # The dialog keeps its size and its place. Its next key proves that the desktop handled the
     # request before it.
     small, owner = (windows(d)[one] for one in (dialog, host))
-    assert (small["w"], small["h"]) == (240, 160), small
+    assert body(small) == (240, 160), small
     assert abs(small["x"] - owner["x"] - (owner["w"] - 240) / 2) <= 1 and small["y"] > owner["y"], (small, owner)
     button(dialog, 1)
     key("f")
     for count in (1, 2):
         key("a")
-        shows(dialog, count, 1, 0, small["w"], small["h"])
+        shows(dialog, count, 1, 0, *body(small))
     after = windows(d)[dialog]
     assert [after[side] for side in "xywh"] == [small[side] for side in "xywh"], (small, after)
     assert not windows(d)[dialog]["fullscreen"], windows(d)
@@ -444,7 +480,7 @@ def own_title_bar(d):
 
     # The dialog takes a larger size on its own. Its window follows.
     key("g")
-    wait("a larger dialog", lambda ws: (ws[dialog]["w"], ws[dialog]["h"]) == (300, 220))
+    wait("a larger dialog", lambda ws: body(ws[dialog]) == (300, 220))
     shows(dialog, 2, 1, 0, 300, 220)
 
     button(dialog, 2)
@@ -467,6 +503,17 @@ def own_title_bar(d):
     shows(host, 1, 0)
     key("q")
     wait("the window after its dialog", lambda ws: dialog not in ws and ws[host]["focused"])
+
+    # The window fills the desktop while the program names a smallest size. The older size is smaller, so
+    # the window comes back in the smallest size.
+    d.press(window_id=host, tag="window:zoom")
+    shows(host, 1, 1, 1, *body(large))
+    key("m")
+    key("a")
+    shows(host, 2, 1, 1)
+    d.press(window_id=host, tag="window:zoom")
+    shows(host, 2, 1, 0, 640, 420)
+    assert body(windows(d)[host]) == (640, 420), windows(d)
     key("q")
     wait("no window", lambda ws: not ws)
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
@@ -929,7 +976,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
     `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
     the programs of a shared guest use X11. `x11_programs` names the C file and the arguments of a
     program for the X11 display. Such a program has no windows of its own. Without `own_tools` a guest
-    takes the tools of the EFI. With `card` a program can open `/dev/dri/renderD128`. `settings`: the
+    takes the tools of the EFI. With `card` a program can open `/dev/dri/card1`. `settings`: the
     bytes of the settings file."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
@@ -979,7 +1026,9 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         group = tmp / "cranos_zygote.bin"
-        subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
+        # NO_GPU_GROUP needs the supervisor under test, even with an older cached image.
+        subprocess.run(["cc", "-O2", "-static", HERE / "linux_app/cranos_zygote.c", "-ldl", "-o", group],
+                       check=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
             **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,

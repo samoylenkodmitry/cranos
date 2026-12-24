@@ -32,6 +32,7 @@ pub fn poll(shared: &Shared) -> bool {
         let mut s = shared.borrow_mut();
         let notices = &mut s.desktop.notices;
         match request {
+            Request::Show(message) if live_window::is_hidden(message.guest.surface) => continue,
             Request::Show(message) => {
                 let name = live_window::trusted_label(message.guest, message.launch_id);
                 let cfg = system_config::snapshot();
@@ -76,8 +77,18 @@ fn open(shared: &Shared, id: u64) {
     s.notify();
 }
 
+fn show_files(shared: &Shared, id: u64, folder: String) {
+    let mut s = shared.borrow_mut();
+    s.desktop.close_popovers();
+    s.desktop.notices.list.end_banner(id);
+    s.desktop.open_or_focus(AppId::Files);
+    s.actions.push(UiAction::FilesNavigate(folder));
+    s.notify();
+}
+
 fn text_of(shared: &Shared, notice: &Notice) -> NoticeText {
     let id = notice.id;
+    let folder = (!notice.folder.is_empty()).then(|| notice.folder.clone());
     let running = matches!(notice.source, Source::Program { guest, .. } if live_window::is_running(guest));
     NoticeText {
         id,
@@ -93,6 +104,10 @@ fn text_of(shared: &Shared, notice: &Notice) -> NoticeText {
         open: (running || notice.setting.is_some()).then(|| {
             let shared = shared.clone();
             Action::new(move || open(&shared, id))
+        }),
+        show_files: folder.map(|folder| {
+            let shared = shared.clone();
+            Action::new(move || show_files(&shared, id, folder.clone()))
         }),
     }
 }

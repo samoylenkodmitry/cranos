@@ -154,7 +154,8 @@ fn a_question_stays_until_its_setting_has_a_value() {
     // A second question for one setting replaces the first one.
     list.ask("Choose your city.", "time:zone", 2 * SECOND);
     assert_eq!(settings(&list), [Some("time:zone"), None, Some("printer")]);
-    list.answered("time:zone");
+    assert!(list.answered("time:zone"));
+    assert!(!list.answered("time:zone"));
     assert_eq!((settings(&list), list.banners().count()), (vec![None, Some("printer")], 1));
     list.see_all();
     assert_eq!((list.unseen(), list.banners().count(), list.recent().count()), (0, 0, 2));
@@ -179,6 +180,21 @@ fn a_banner_ends_and_the_message_stays() {
     let id = first.id;
     list.end_banner(id);
     assert!(list.banners().all(|n| n.id != id) && list.find(id).is_some());
+}
+
+#[test]
+fn a_message_about_a_disk_waits_for_the_person() {
+    let mut list = NoticeList::new();
+    list.add_disk("A disk is almost full".into(), "text".into(), "vol0:/".into(), 0);
+    list.add_own("Paint ended", 0, false);
+    assert_eq!((list.unseen(), list.banners().count()), (1, 1));
+    let disk = list.banners().next().unwrap();
+    assert_eq!((disk.folder.as_str(), disk.source), ("vol0:/", Source::Desktop));
+    assert!(!list.expire(2 * BANNER_NS) && list.expire(3 * BANNER_NS));
+    // The bell still counts the message when the person did not see the banner.
+    assert_eq!((list.unseen(), list.banners().count()), (1, 0));
+    list.see_all();
+    assert_eq!(list.unseen(), 0);
 }
 
 #[test]
@@ -221,4 +237,18 @@ fn the_age_has_simple_words() {
         assert_eq!(age(5, 5 + passed), words);
     }
     assert_eq!(age(9, 5), "now");
+}
+
+#[test]
+fn a_message_about_a_disk_is_above_the_newer_ones() {
+    let mut list = NoticeList::new();
+    list.add_disk("A disk is almost full".into(), "text".into(), "vol0:/".into(), 0);
+    list.ask("The memory has a fault.", "diagnostics", SECOND);
+    list.ask("Choose your city.", "time:zone", 2 * SECOND);
+    list.add(message(CHAT, 1, "Hello"), "Chat".into(), false, 3 * SECOND);
+    let shown: Vec<_> = list.banners().map(|n| if n.title.is_empty() { n.text.as_str() } else { n.title.as_str() }).collect();
+    assert_eq!(shown, ["A disk is almost full", "Hello", "Choose your city."]);
+    assert_eq!(list.unseen(), 4);
+    // The list keeps the order of the time.
+    assert_eq!(list.recent().last().unwrap().title, "A disk is almost full");
 }

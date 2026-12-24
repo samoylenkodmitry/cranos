@@ -115,6 +115,7 @@ def answers(d, few_cores):
         assert ends["core_needed"], "the storage service never waited for the core of the program"
     else:
         assert ends["answered"] * 2 > whole, "the desktop core does most requests"
+    assert ends["answered"], "the processor of the program got no answer"
     assert whole > ends["answered"], "no request went to the desktop core, so the test does not cover this way"
 
 
@@ -161,8 +162,12 @@ def main():
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--cycles", type=int, default=5)
-    parser.add_argument("--cpus", type=int, default=6, help="with 2 the programs share one core")
+    parser.add_argument("--cpus", type=int, default=6,
+                        help="with 3 the program and the storage service share two cores. With fewer the "
+                             "desktop core runs the program, and this way does not exist")
     args = parser.parse_args()
+    if args.cpus < 3:
+        parser.error("--cpus needs 3 or more")
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-requests-boot-") as directory:
         tmp = Path(directory)

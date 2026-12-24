@@ -140,6 +140,8 @@ pub enum UiAction {
     WifiDisconnect,
     WifiForget(String),
     WinOpen(AppId),
+    /// Opens the choice of a setting by its tag, above the open window of the settings.
+    OpenSetting(&'static str),
     WinDockClick(AppId),
     /// Shows the page with all containers. A click in the dock hides it when it is in front.
     ShowContainers { dock: bool },

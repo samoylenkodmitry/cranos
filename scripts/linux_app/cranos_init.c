@@ -7,7 +7,7 @@
  * optional `venus-output` DRM primary fd handoff):
  * - Decides eligibility BEFORE starting VFS, mounting anything, touching `/tmp/home`, staging
  *   `/tmp/open`, or spawning `/mnt/net`, falling back immediately to `/usr/bin/bash /mnt/launch.sh`
- *   for Wine, Steam, Audio, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
+ *   for images with a prepared folder, Audio, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
  *   legacy `.img` volumes, Venus+X11 fallback, or older prebuilt helpers.
  * - Executes scoped `vfs_ro --daemon`, direct `mount(MS_BIND)` syscalls, `~/Host/<alias>`
  *   symlinks, GTK/Qt bookmark seeding, atomic `CRANOS_OPEN_FILE` staging (preserving open inodes
@@ -407,10 +407,10 @@ static enum init_elig check_hot_path_eligibility(
     }
 
     if (!env_eq_one("CRANOS_SKIP_BASE_INIT")) return ELIG_FALLBACK_SHELL;
-    if (strcmp(prog, "shared") == 0 || strcmp(prog, "pkgbuilder") == 0 ||
-        strcmp(prog, "wine") == 0 || strcmp(prog, "steam") == 0) {
-        return ELIG_FALLBACK_SHELL;
-    }
+    if (strcmp(prog, "shared") == 0 || strcmp(prog, "pkgbuilder") == 0) return ELIG_FALLBACK_SHELL;
+    /* launch.sh puts the changes of the home on top of a folder that the image brings. */
+    snprintf(check, sizeof(check), "%s/prefix", cfg->mnt_dir);
+    if (access(check, F_OK) == 0) return ELIG_FALLBACK_SHELL;
 
     int mcnt = parse_mounts_csv(getenv("CRANOS_MOUNTS"), mounts, MAX_MOUNTS);
     if (mcnt < 0) return ELIG_BAD_MOUNT;

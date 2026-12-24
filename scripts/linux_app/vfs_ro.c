@@ -2214,7 +2214,10 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         /* The host has no request for a special file. EPERM tells a program that the file system has none.
          * Overlayfs makes normal files with this request too. */
         int is_file = S_ISREG(mk.mode);
-        int err = !st->rw_enabled ? -EROFS : is_file || (st->layers && S_ISCHR(mk.mode) && mk.rdev == 0) ? 0 : -EPERM;
+        int err = is_file || (st->layers && S_ISCHR(mk.mode) && mk.rdev == 0) ? 0 : -EPERM;
+        if (err == 0 && !st->rw_enabled) {
+            err = -EROFS;
+        }
         if (err == 0 && (!parent || !parent->is_dir || !memchr(body + sizeof(mk), '\0', body_len - sizeof(mk)))) {
             err = -ENOENT;
         }

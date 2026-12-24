@@ -589,6 +589,74 @@ sys.exit(4)
                 check("9999999", 1, 0)
 
 
+class PreparedFolderTests(unittest.TestCase):
+    """An image brings a folder of the home. The start script lays the changes of each home on top of it."""
+
+    def start(self, *, folder=True, mounts=True):
+        """Runs the part of the start script. Returns its exit status, the mount and the Wine folder."""
+        source = (HERE / "launch.sh").read_text()
+        part = source[source.index("if [[ -d /mnt/prefix && "):source.index("if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then")]
+        for old, new in {"/mnt/": "mnt/", "/tmp/": "tmp/"}.items():
+            part = part.replace(old, f"{self.root}/{new}")
+        result = subprocess.run(["bash", "-c", "\n".join((
+            "set -euo pipefail; chown() { :; }; has_fs() { :; }",
+            f"mount() {{ printf 'mount %s\\n' \"$*\"; return {int(not mounts)}; }}",
+            f"vfs_base={self.root}/vfs CRANOS_DIR_HOME={int(folder)} CRANOS_HOME={int(not folder)}",
+            part, "echo wine ${WINEPREFIX:-}"))],
+            text=True, capture_output=True, env={"PATH": "/usr/bin:/bin"}, timeout=5)
+        lines = dict(line.partition(" ")[::2] for line in result.stdout.replace(f"{self.root}/", "").splitlines())
+        return result.returncode, lines.get("mount", ""), lines.get("wine")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.home = self.root / "vfs/home"
+        for name in ("mnt/prefix", "tmp/volume", "vfs/home"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "tmp/home").symlink_to(self.home)
+        self.version = self.root / "mnt/prefix/.update-timestamp"
+        self.version.write_text("1\n")
+
+    def test_a_folder_home_holds_the_changes_itself(self):
+        status, mount, wine = self.start()
+        self.assertEqual((status, wine), (0, "tmp/home/prefix"))
+        self.assertIn("upperdir=vfs/home/prefix,workdir=vfs/home/.cran-overlay-work overlay tmp/home/prefix", mount)
+        self.assertIn("upperdir=tmp/volume/changes,workdir=tmp/volume/overlay-work", self.start(folder=False)[1])
+
+    def test_a_home_keeps_the_version_of_its_registry(self):
+        self.start()
+        self.assertFalse((self.home / "prefix/.update-timestamp").exists())
+        self.version.write_text("2\n")
+        self.start()
+        # Wine sees an old version, renews the registry and writes the new version.
+        self.assertEqual((self.home / "prefix/.update-timestamp").read_text(), "1\n")
+        (self.home / "prefix/.update-timestamp").write_text("2\n")
+        self.version.write_text("3\n")
+        self.start()
+        self.assertEqual((self.home / "prefix/.update-timestamp").read_text(), "2\n")
+
+    def test_a_home_with_another_place_for_the_folder_keeps_it(self):
+        (self.home / ".wine").mkdir()
+        self.assertEqual(self.start(), (0, "", ""))
+        (self.home / ".wine").rmdir()
+        (self.root / "other").mkdir()
+        (self.home / "prefix").symlink_to(self.root / "other")
+        self.assertEqual(self.start(), (0, "", "tmp/home/prefix"))
+        self.assertEqual(list((self.root / "other").iterdir()), [])
+
+    def test_a_program_starts_when_the_volume_refuses_the_layer(self):
+        self.assertEqual(self.start(mounts=False)[::2], (0, "tmp/home/prefix"))
+        self.assertFalse((self.home / ".cran-overlay-work").exists())
+        self.assertEqual(self.start(folder=False, mounts=False)[0], 75)
+
+    def test_an_image_without_the_folder_changes_nothing(self):
+        self.version.unlink()
+        (self.root / "mnt/prefix").rmdir()
+        self.assertEqual(self.start(), (0, "", ""))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+
 class X11BridgeSignalTests(unittest.TestCase):
     def test_a_memory_copy_from_before_the_display_keeps_the_bridge(self):
         with tempfile.TemporaryDirectory(prefix="cranos-x11-") as directory:
@@ -2317,8 +2385,6 @@ class CranosInitParityTests(unittest.TestCase):
                 ("base", {}),
                 ("shared", {}),
                 ("pkgbuilder", {}),
-                ("wine", {}),
-                ("steam", {}),
                 ("app_a", {"CRANOS_HOME": "1"}),
                 ("app_a", {"CRANOS_AUDIO": "1"}),
                 ("app_a", {"CRANOS_VR_PORT": "9950"}),
@@ -2340,6 +2406,12 @@ class CranosInitParityTests(unittest.TestCase):
                     rc, out = check(prog, extra)
                     self.assertEqual(rc, 1, (prog, extra, out))
                     self.assertIn("ELIG=FALLBACK", out)
+
+            # An image with a prepared folder for the home needs launch.sh for each of its programs.
+            (mnt / "prefix").mkdir()
+            self.assertEqual(check("app_a")[0], 1)
+            (mnt / "prefix").rmdir()
+            self.assertEqual(check("app_a")[0], 0)
 
             # Missing renderD128 or missing wl_headless falls back cleanly before any side effects.
             (mnt / "dri/renderD128").unlink()

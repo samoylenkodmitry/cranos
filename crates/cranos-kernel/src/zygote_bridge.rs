@@ -495,6 +495,7 @@ pub fn enqueue_kill(group: &str, app_id: u32) -> Result<(), String> {
     let pooled = slot.pooled_slot;
     slot.table.enqueue_kill(app_id).map_err(String::from)?;
     drop(guard);
+    CHANGED.store(true, Ordering::Relaxed);
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }
@@ -513,6 +514,8 @@ pub fn end_launch(binding: Binding, launch_id: u32) -> bool {
     }
     let pooled = slot.pooled_slot;
     drop(guard);
+    // A start that still waited is gone at once, without an event of the guest.
+    CHANGED.store(true, Ordering::Relaxed);
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }

@@ -437,6 +437,7 @@ fn is_missing_boot_assets(lower: &str) -> bool {
     lower.contains("vmlinuz")
         || lower.contains("cranosbl.cpo")
         || lower.contains("bzimage")
+        || lower.contains("without its linux kernel")
         || (lower.contains("fat32 read") && !lower.contains("storage.cpo"))
 }
 

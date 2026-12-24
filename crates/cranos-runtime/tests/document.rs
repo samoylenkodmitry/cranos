@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use cranos_runtime::document::{Document, HIDDEN, Plan, Step, grant_number, grant_place, hidden_start};
+use cranos_runtime::unsaved_files::Unsaved;
 use cranos_runtime::vfs_bridge::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
 };
@@ -90,7 +91,7 @@ impl Folder {
     }
 
     fn write(&mut self, name: &str, text: &str) -> Result<(), i16> {
-        let request = Vfs2Request::Write { path: String::new(), offset: 0, flags: 0, data: Vec::new() };
+        let request = Vfs2Request::Write { path: String::new(), offset: 0, flags: 0, data: Vec::new(), unsaved: Unsaved::NONE };
         let plan = self.doc.plan(name, &request);
         self.run(plan, |disk, real| disk.get_mut(real).unwrap().push_str(text))
     }
@@ -106,12 +107,12 @@ impl Folder {
     }
 
     fn flush(&mut self, name: &str) -> Result<(), i16> {
-        let plan = self.doc.plan(name, &Vfs2Request::Fsync { path: String::new() });
+        let plan = self.doc.plan(name, &Vfs2Request::Fsync { path: String::new(), unsaved: Unsaved::NONE });
         self.run(plan, |_, _| {})
     }
 
     fn read(&mut self, name: &str) -> Result<String, i16> {
-        let request = Vfs2Request::Read { path: String::new(), offset: 0, max_len: 9 };
+        let request = Vfs2Request::Read { path: String::new(), offset: 0, max_len: 9, unsaved: Unsaved::NONE };
         match self.doc.plan(name, &request)?.step {
             Step::Same(real) => Ok(self.disk[&real].clone()),
             step => panic!("{step:?}"),

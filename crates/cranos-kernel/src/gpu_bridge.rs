@@ -537,7 +537,7 @@ pub fn prewarm_service_if_idle() -> bool {
     if crate::iommu::is_quarantined()
         || !crate::smp::lapic_timer_ready()
         || crate::iommu::probe_ivrs().is_err()
-        || crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img").is_err()
+        || crate::ext4::OpenFile::open(crate::svm::GRAPHICS_IMAGE).is_err()
     {
         return false;
     }

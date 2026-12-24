@@ -3,7 +3,7 @@ use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
     SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
     VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
-    encode_manifest, newest_store_index, sha256_chunk, verify_disk_chunk,
+    encode_manifest, kept_size, newest_store_index, sha256_chunk, verify_disk_chunk,
 };
 
 #[test]
@@ -376,6 +376,14 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
             assert!(!candidate.matches_guest("other/editor", original, home, 2048, 1));
             assert!(!candidate.matches_guest(key, original, Some(home.unwrap_or(0) + 1), 2048, 1));
             assert!(!candidate.matches_guest(key, original, home, 1024, 1));
+            // An update changed the automatic size to 1984 MiB. The person chose no size, or 1984 or 2048.
+            for (configured, today, fits) in [(0, 1984, true), (1984, 1984, false), (2048, 2048, true)] {
+                let size = kept_size(configured, today);
+                assert_eq!(candidate.matches_guest(key, original, home, size, 1), fits, "{configured}");
+                assert!(!candidate.matches_guest(key, original, home, size, 2));
+            }
+            let huge = SnapshotManifest { mem_mib: 1 << 20, ..candidate.clone() };
+            assert!(!huge.matches_guest(key, original, home, kept_size(0, 1984), 1));
             assert!(!candidate.matches_guest(key, original, home, 2048, 2));
         }
 

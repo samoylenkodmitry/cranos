@@ -20,7 +20,7 @@ use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
 pub const TOP_BAR_H: f32 = 30.0;
 pub const DOCK_AREA_H: f32 = 74.0;
-pub const TITLE_BAR_H: f32 = 34.0;
+pub const TITLE_BAR_H: f32 = 28.0;
 pub const MIN_WIN_W: f32 = 460.0;
 pub const MIN_WIN_H: f32 = 300.0;
 pub const TILE_GAP: f32 = 10.0;
@@ -1394,6 +1394,7 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let take = raw.len().min(max_bytes);
         return Ok((raw[..take].to_vec(), total));
     }
+    crate::storage_bridge::may_read_direct(p)?;
     if volume_kind(p) == Some("ntfs") {
         if max_bytes <= 4 * 1024 * 1024 {
             return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);

@@ -660,10 +660,10 @@ pub fn status_json() -> String {
             format!("{{\"label\":{label:?},\"done_mib\":{done_mib},\"total_mib\":{total_mib}}}")
         })
         .collect();
+    let (used, sparse, kept) = mem::guest_memory_usage();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"prepare\":{},\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{sparse},\"vm_arena_used_bytes\":{used},\"snapshot_bytes\":{kept},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"prepare\":{},\"store\":{}}}",
         items.len(),
-        mem::sparse_guest_ram_bytes(),
         mem::free_guest_ram_bytes(),
         items.join(","),
         saving.join(","),

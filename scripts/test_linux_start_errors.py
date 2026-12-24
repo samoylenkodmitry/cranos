@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
-from linux_guest import arena_bytes, start_entry, surfaces, wait_released
+from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
@@ -115,8 +115,7 @@ def check(client, capture, log, vcpus):
     assert warm()
     output = fails(1, "Broken", broken, 60)
     assert "[guest-app-snap] 'Broken' restored from 'base:desktop'" in output, output
-    d.client.delete("/vm/snapshots")
-    assert arena_bytes(d) == 0
+    wait_released(d)
     print(f"PASS all starts with {vcpus} virtual processors", flush=True)
 
 

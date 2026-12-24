@@ -55,7 +55,7 @@ fn files_keep_their_order() {
 #[test]
 fn each_change_has_a_result() {
     let mut queue = WriteQueue::new();
-    let mut push = |queue: &mut WriteQueue, path| {
+    let push = |queue: &mut WriteQueue, path| {
         queue.push(change(path, "x")).unwrap();
         queue.number()
     };

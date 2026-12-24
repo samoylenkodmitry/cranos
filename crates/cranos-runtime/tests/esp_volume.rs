@@ -597,7 +597,10 @@ fn a_report_after_a_fault_waits_only_a_short_time() {
     for passes in 0..60 {
         drive(|d| d.flush_ns = 30_000 * MS);
         fat32::save("/esp/SETTINGS.CFG", &contents(b'f', 5000)).unwrap();
-        (0..passes).for_each(|_| drop((fat32::poll(), drive(|d| d.now += PASS_NS))));
+        for _ in 0..passes {
+            fat32::poll();
+            drive(|d| d.now += PASS_NS);
+        }
         let start = drive(|d| {
             d.flush_ns = d.flush_ns.min(20_000 * MS);
             d.now

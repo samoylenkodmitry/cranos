@@ -53,6 +53,7 @@ fn partition() -> PartitionDesc {
         fs_kind: FsKind::Ext4,
         is_esp: false,
         writable_backing: true,
+        volume_id: Vec::new(),
     }
 }
 

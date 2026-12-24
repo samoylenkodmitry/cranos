@@ -185,6 +185,7 @@ fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volu
             is_esp: false,
             // The driver for USB disks only reads.
             writable_backing: false,
+            volume_id: volume.id.clone(),
         });
     }
 }

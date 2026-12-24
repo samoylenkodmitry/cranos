@@ -5,7 +5,8 @@ The guest `scripts/uefi_stored_probe.rs` counts with a timer, writes the count i
 disk and prints one line for each step. The test does this in one run of CranOS:
 
 1. The guest starts from the firmware. CranOS stores it at a halt.
-2. The first container goes on at the next count. No firmware runs. Its clocks go on.
+2. The first container goes on at the next count. No firmware runs. Its clocks go on. CranOS refuses
+   to store this container, and the container keeps running.
 3. The second container starts at the same count. It must not see the block of the first one.
    A reset inside this container starts the firmware and keeps the disk of the container.
 4. The hashes of the stored copy stay the same.
@@ -200,6 +201,13 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     assert state["started_from"] == "copy", state["started_from"]
     print(f"first container: {state['start_us']} us to the first entry, "
           f"{state['memory_copies']} pieces of memory copied", flush=True)
+    # A container of a copy cannot become the copy, because its disk needs the layer of the old one.
+    cranos.call("/vm/uefi/store", {})
+    count = one.seen[-1]["n"]
+    state = one.until(lambda seen: seen[-1]["n"] >= count + 5)
+    print(f"store of a container: {state['store_error']!r}", flush=True)
+    assert "came from a stored one" in state["store_error"], state["store_error"]
+    check_steps(one.seen, "first container after the refused store")
     cranos.stop()
     memory = cranos.guest_memory()
 

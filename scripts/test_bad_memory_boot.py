@@ -247,12 +247,19 @@ def run(args, tmp, ram):
             else:
                 assert "the list of bad pages is damaged or belongs to other modules" in text, text[-3000:]
                 assert d.check()["bad_pages"] == 0, d.check()
+            if name == "damaged":
+                # Without the list the check writes into both pages, so the second start had to know it.
+                d.checked()
+                for page in pages:
+                    assert view[place(page):place(page) + PAGE] != mark, f"nothing wrote into {page:#x}"
         return body
 
     for name, content in lists.items():
         other = tmp / f"{name}.img"
         shutil.copyfile(image, other)
         change_list(other, state["file"], content)
+        for page in pages:
+            view[place(page):place(page) + PAGE] = mark
         boot(starts(name), other)
         print(f"PASS CranOS starts with a list of this kind: {name}", flush=True)
 

@@ -170,7 +170,10 @@ def host_runtime_libs(sample_bin: Path) -> list[tuple[str, bytes, int]]:
             Path("/usr/lib/ld-linux-x86-64.so.2"),
         ) if p.is_file()
     )
-    report = subprocess.check_output([str(rtld), "--list", str(sample_bin)], text=True)
+    report = subprocess.check_output(
+        [str(rtld), "--library-path", str(sample_bin.parent), "--list", str(sample_bin)],
+        text=True,
+    )
     files: dict[str, bytes] = {"usr/lib/ld-linux-x86-64.so.2": rtld.read_bytes()}
     for found in re.findall(r"(/[^\s()]+) \(0x", report):
         src = Path(found)

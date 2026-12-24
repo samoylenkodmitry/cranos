@@ -480,6 +480,8 @@ jobs:
           CRANOS_VR_PORT=9950 xvfb-run -a -s "-screen 0 320x200x24 -extension DAMAGE" "$RUNNER_TEMP/mirror"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_window_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-window"
           xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-window"
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_front_test.c -pthread -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-front"
+          timeout 120 xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-front"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_place_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-place"
           (cd "$RUNNER_TEMP" && xvfb-run -a -s "-screen 0 320x200x24" ./x11-place)
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_keyboard_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-keyboard"

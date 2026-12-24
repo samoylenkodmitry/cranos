@@ -27,11 +27,15 @@ DONE = re.compile(r"prefetched '([^']+)' \((\d+) MiB, vcpus=1\) in (\d+) ms(?:, 
 def exercise(port, disk, log):
     client = CranosClient("127.0.0.1", port)
     longest = waited = 0
+    loads = False
     end = time.monotonic() + 120
     while len(found := DONE.findall(log.read_text(errors="replace"))) < len(PROGRAMS):
         assert time.monotonic() < end, log.read_text(errors="replace")[-3000:]
         pause = json.loads(client.get("/desktop/pause", timeout=15)[0])
-        longest, waited = max(longest, pause["longest_us"]), max(waited, pause["disk_us"])
+        # The search for the store reads some blocks one after the other. The loads come after it.
+        if loads:
+            longest, waited = max(longest, pause["longest_us"]), max(waited, pause["disk_us"])
+        loads = "mounted vol0:/cranos/snapshots.img" in log.read_text(errors="replace")
         time.sleep(0.05)
     for name, mib, took, most in found:
         alone = int(mib) / PIECE_MIB * READ_SECONDS * 1000

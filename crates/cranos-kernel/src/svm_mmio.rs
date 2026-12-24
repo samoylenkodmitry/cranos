@@ -7,9 +7,13 @@
 //! - `0xD000_2000`: optional read-write `virtio-blk` workspace disk (device ID `2`, queue `0`)
 //! - `0xD000_4000`: optional writable block volume (IRQ 3)
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::ext4::OpenFile;
 use crate::npt::NptTable;
+use crate::nvme::{OpenDisk, Work};
+use crate::read_later::read_later;
 use crate::storage_bridge::Service;
 use crate::svm::GuestRegs;
 use crate::sync::SpinMutex;
@@ -82,7 +86,7 @@ const MAX_CONSOLE_BYTES: usize = 16 * 1024;
 /// Read-only guest disk image opened from either host `ext4` (`vol0:/cranos/*.img`)
 /// or an active `storage-service` filesystem (e.g. `/ntfs2/cranos/images/pkg_*.img`).
 pub enum GuestDiskFile {
-    Ext4(crate::ext4::OpenFile),
+    Ext4(Arc<SpinMutex<OpenFile>>),
     Storage {
         vol: alloc::string::String,
         image: OpenImage,
@@ -108,6 +112,27 @@ impl Drop for OpenImage {
     }
 }
 
+/// The file names the places. The data comes from the drive past the file system.
+async fn read_ext4(file: Arc<SpinMutex<OpenFile>>, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+    let (index, places) = read_later(|| file.lock().places(offset, len)).await?;
+    let mut data = Vec::new();
+    if index >= crate::nvme::disk_count() {
+        // The drivers of the other disks can only wait.
+        data.resize(len, 0);
+        let read = file.lock().read_at(offset, &mut data)?;
+        data.truncate(read);
+        return Ok(data);
+    }
+    let mut disk = OpenDisk::new(index)?;
+    for (place, len) in places {
+        match place {
+            None => data.resize(data.len() + len, 0),
+            Some(at) => disk.append_later(at, len, &mut data).await?,
+        }
+    }
+    Ok(data)
+}
+
 /// The right of one install to replace an image. No guest opens the image while this value lives.
 pub struct ImageReplacement(u64);
 
@@ -130,6 +155,10 @@ impl Drop for ImageReplacement {
 }
 
 impl GuestDiskFile {
+    pub fn ext4(file: OpenFile) -> Self {
+        Self::Ext4(Arc::new(SpinMutex::new(file)))
+    }
+
     /// Opens a guest container image path, falling back to `storage-service` `/<vol>/cranos/images/`.
     pub fn open(path: &str) -> Result<Self, alloc::string::String> {
         Self::open_checked(path, None)
@@ -137,7 +166,7 @@ impl GuestDiskFile {
 
     /// Opens an image while the desktop goes on. See [`Self::open`].
     pub async fn open_later(path: &str) -> Result<Self, alloc::string::String> {
-        crate::read_later::read_later(|| Self::open(path)).await
+        read_later(|| Self::open(path)).await
     }
 
     /// Opens a guest container image path while preserving ext4 I/O errors, `storage-service`
@@ -147,8 +176,8 @@ impl GuestDiskFile {
         path: &str,
         storage_err: Option<&str>,
     ) -> Result<Self, alloc::string::String> {
-        let ext4_err = match crate::ext4::OpenFile::open(path) {
-            Ok(file) => return Ok(Self::Ext4(file)),
+        let ext4_err = match OpenFile::open(path) {
+            Ok(file) => return Ok(Self::ext4(file)),
             Err(err) => err,
         };
         let ext4_confirmed_absent = matches!(
@@ -253,7 +282,7 @@ impl GuestDiskFile {
                         }
                     } else if valid_img_name {
                         let alt_path = alloc::format!("{}:/cranos/images/{img_name}.img", p.vol);
-                        match crate::ext4::OpenFile::open(&alt_path) {
+                        match OpenFile::open(&alt_path) {
                             Ok(_) => {
                                 if storage_uncertain.is_none() {
                                     storage_uncertain = Some(alloc::format!(
@@ -302,7 +331,7 @@ impl GuestDiskFile {
     /// storage service holds the volume. A guest needs [`Self::open`], because the service can take
     /// the volume while the guest runs.
     pub fn look(path: &str) -> Result<Self, alloc::string::String> {
-        Self::open(path).or_else(|reason| Self::look_itself(path).ok().map(Self::Ext4).ok_or(reason))
+        Self::open(path).or_else(|reason| Self::look_itself(path).ok().map(Self::ext4).ok_or(reason))
     }
 
     /// Returns `true` when only the storage service can tell if this image is there. A disk without a
@@ -313,7 +342,7 @@ impl GuestDiskFile {
 
     /// Reads `cranos/images` without the storage service. The error tells if there is a volume that the
     /// desktop cannot read itself.
-    fn look_itself(path: &str) -> Result<crate::ext4::OpenFile, bool> {
+    fn look_itself(path: &str) -> Result<OpenFile, bool> {
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut unread = false;
         for p in crate::storage_bridge::snapshot_status().partitions {
@@ -324,7 +353,7 @@ impl GuestDiskFile {
                 unread = true;
                 continue;
             }
-            match crate::ext4::OpenFile::open(&alloc::format!("{}:/cranos/images/{name}", p.vol)) {
+            match OpenFile::open(&alloc::format!("{}:/cranos/images/{name}", p.vol)) {
                 Ok(file) => return Ok(file),
                 Err(reason) => unread |= !reason.starts_with("path not found"),
             }
@@ -334,7 +363,7 @@ impl GuestDiskFile {
 
     pub fn size(&self) -> u64 {
         match self {
-            Self::Ext4(f) => f.size(),
+            Self::Ext4(file) => file.lock().size(),
             Self::Storage { len, .. } => *len,
         }
     }
@@ -350,12 +379,23 @@ impl GuestDiskFile {
 
     /// The storage service has its own requests to the disk. They wait for a recovery there.
     pub fn is_recovering(&self) -> bool {
-        matches!(self, Self::Ext4(file) if file.is_recovering())
+        matches!(self, Self::Ext4(file) if file.lock().is_recovering())
     }
 
+    /// Reads for a guest while the desktop goes on. The data ends at the end of the image.
+    pub fn read_later(&self, offset: u64, len: usize) -> Work<Result<Vec<u8>, &'static str>> {
+        match self {
+            Self::Ext4(file) => Work::new(read_ext4(file.clone(), offset, len)),
+            Self::Storage { vol, image, .. } => {
+                Work::new(crate::storage_bridge::read_file_later(vol.clone(), image.0.clone(), offset, len))
+            }
+        }
+    }
+
+    /// The caller waits for the disk.
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         match self {
-            Self::Ext4(f) => f.read_at(offset, dst),
+            Self::Ext4(file) => file.lock().read_at(offset, dst),
             Self::Storage { vol, image, .. } => {
                 crate::storage_bridge::read_file_range(vol, &image.0, offset, dst)
             }

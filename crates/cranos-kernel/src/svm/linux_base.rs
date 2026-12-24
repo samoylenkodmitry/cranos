@@ -22,7 +22,7 @@ pub(crate) fn poll() {
     if !REQUESTED.load(Ordering::Acquire) || crate::live_window::catalog().is_empty() {
         return;
     }
-    if REQUESTED.swap(false, Ordering::AcqRel) && !crate::tools::prepare_linux_base() {
+    if REQUESTED.swap(false, Ordering::AcqRel) && !crate::tools::prepare_linux_base(false) {
         request();
     }
 }

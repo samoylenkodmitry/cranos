@@ -3284,7 +3284,7 @@ pub fn warm_base_container(_image: &str) -> Result<String, String> {
     if !crate::svm::is_supported() || crate::svm::GUEST_TOOLS.is_empty() || template_size().1 < 2 {
         return Err(String::from("Linux checkpoints require SVM, two guest processors and guest tools"));
     }
-    if prepare_linux_base() {
+    if prepare_linux_base(true) {
         Ok(format!("preparing {} in background", cranos_runtime::linux_base::KEY))
     } else {
         Err(String::from("no room to prepare Linux"))
@@ -3303,7 +3303,7 @@ pub(crate) fn template_size() -> (usize, u8) {
 }
 
 /// Uses an ordinary cancellable guest slot. A full machine retries once it has room.
-pub fn prepare_linux_base() -> bool {
+pub fn prepare_linux_base(asked: bool) -> bool {
     let (mem_mib, vcpus) = template_size();
     if vcpus < 2 || !crate::svm::is_supported() || crate::svm::GUEST_TOOLS.is_empty() {
         return true;
@@ -3318,6 +3318,9 @@ pub fn prepare_linux_base() -> bool {
     slot.start(|| (id, async move {
         if let Err(reason) = preparation.run(mem_mib, vcpus).await {
             crate::kprintln!("[linux-base] preparation skipped: {reason}");
+            if asked {
+                crate::cranpose_services_host::show_toast(format!("CranOS could not prepare Linux. {reason}"));
+            }
         }
     })).is_ok()
 }

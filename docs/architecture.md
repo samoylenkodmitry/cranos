@@ -164,7 +164,7 @@ flowchart TD
 | State | Lifetime | Linux implementation |
 | --- | --- | --- |
 | Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
-| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | The managed Linux guest uses [`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs). Windows restore remains open. |
+| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | The managed Linux guest uses [`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs). The Windows guest uses [one copy in the RAM](windows.md#the-stored-windows). |
 | Prepared program | CranOS starts a program before a person opens it and keeps its memory. The first click continues it. | [`prepare.rs`](../crates/cranos-kernel/src/prepare.rs) |
 | Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
 
@@ -236,7 +236,7 @@ The [rules](../crates/cranos-runtime/src/prepare.rs) have host tests. The [boot 
 | --- | --- | --- |
 | The common Linux checkpoint removes the kernel boot. Each fork still has to attach devices and prepare the display. The disk read can delay an early click. The store needs free space to survive power-off. | 3, 4 | 112 |
 | Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
-| Windows 11 boots at each launch. A start on hardware took about seven minutes. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
+| CranOS prepares Windows 11 again after each power-on, because the copy lies only in the RAM. A click before the end of this work waits. The changes of a container are gone after its last program closes. Only one Windows container runs at a time. | 3, 4, 5 | 102 |
 | Apps with mounted folders skip app snapshots. An app with a home on btrfs, XFS or F2FS starts new after a restart. | 3 | 87 |
 | The store currently holds unencrypted app memory. | 5 | 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |

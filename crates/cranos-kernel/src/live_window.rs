@@ -653,6 +653,8 @@ struct Window {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    /// See [`Lease::fixed_mode_group`].
+    hides_screen: bool,
     fixed_fit: FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
@@ -835,6 +837,10 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
     layout_rev: 1,
     synced_layout_rev: 1,
 });
+
+pub fn has_v2_windows(binding: Binding) -> bool {
+    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.binding == binding)
+}
 
 /// Returns the non-zero `launch_id`s of currently mapped v2 windows belonging strictly to `binding`.
 pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
@@ -3185,7 +3191,8 @@ impl Window {
 
     /// The guest has no open windows of its own, or a person asked for its whole desktop.
     fn uses_common_window(&self, recovery: Option<Binding>) -> bool {
-        !self.v2.windows().iter().any(|window| window.is_open()) || recovery == Some(self.channel.id)
+        let without_window = !self.hides_screen && !self.v2.windows().iter().any(|window| window.is_open());
+        without_window || recovery == Some(self.channel.id)
     }
 
     /// Remembers a click or a key of the person. `window` is the host window that got it.
@@ -3503,6 +3510,7 @@ struct OpenSpec {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    hides_screen: bool,
     /// No person asked for it.
     hidden: bool,
 }
@@ -3519,6 +3527,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3538,6 +3547,7 @@ impl Lease {
             profile_id,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3552,13 +3562,15 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
 
     /// Opens a shared guest window for a fixed-mode scanout guest (such as UEFI Bochs VBE)
     /// that cannot resize to match the host viewport and auto-fits `AppId::Guest` 1:1 instead.
-    pub fn fixed_mode_group(instance: u64, title: String) -> Result<Self, &'static str> {
+    /// With `hides_screen` a person sees only the windows of its programs, and the screen for a repair.
+    pub fn fixed_mode_group(instance: u64, title: String, hides_screen: bool) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
@@ -3568,6 +3580,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: true,
+            hides_screen,
             hidden: false,
         })
     }
@@ -3588,6 +3601,7 @@ impl Lease {
             profile_id: Some(profile_id),
             profile_program: Some(program),
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3604,6 +3618,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: true,
         })
     }
@@ -3618,6 +3633,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hides_screen,
             hidden,
         } = spec;
         let mut slots = windows();
@@ -3705,6 +3721,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hides_screen,
             fixed_fit,
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),

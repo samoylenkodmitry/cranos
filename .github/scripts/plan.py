@@ -2,7 +2,7 @@
 """Choose the CI jobs of a pull request from its changed files.
 
 The kernel, the applications and the boot tests do not read the folders in GUEST. The kernel holds
-the guest tools and the Linux kernel of the guests, so their sources select its jobs too.
+the guest tools, the Linux kernel of the guests and the Windows agent, so their sources select its jobs too.
 An unknown file selects every job. A push to main always runs every job.
 """
 import ast
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/test_", "scripts/guest_windows/",
-         "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/", "tools/cranos-win-agent/")
+         "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/")
 # A person starts this workflow by hand, so a change of it needs as few jobs as a document.
 MANUAL = ".github/workflows/guest-test.yml"
 GPU = ("scripts/gpu_service/", "scripts/venus_test/", ".github/")
@@ -102,7 +102,7 @@ def self_test():
     cases = [
         ([], every), (["crates/cranos-kernel/src/ui.rs"], kernel), (["scripts/new_folder/x.c"], kernel),
         (["scripts/test_network_boot.py"], kernel), (["scripts/test_task_boot.py"], kernel),
-        (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
+        (["tools/cranos-win-agent/src/main.rs"], kernel), (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
         (["scripts/test_removed_boot.py"], kernel), (["scripts/test_base_template_boot.py", "scripts/test_old_name.py"], kernel),
         (["scripts/linux_app/arch_pkg.py", "scripts/test_base_template_boot.py"], {**host, "builder": True}),
         (["scripts/linux_app/build_pkgbuilder.py"], {**host, "builder": True}),

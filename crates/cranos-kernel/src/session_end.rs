@@ -472,6 +472,7 @@ fn run(steps: Vec<Step>) {
             Step::Stop(id) => stop(id),
             Step::Eject => {
                 tools::stop_background_guests();
+                svm_uefi::windows_base::stop();
                 SAVES_DISKS.store(true, Ordering::Release);
                 storage_bridge::begin_last_eject();
             }
@@ -529,7 +530,7 @@ fn programs() -> Vec<Program> {
         let name = format!("The install of {}", install.package);
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
-    if svm_uefi::is_running() {
+    if svm_uefi::is_running() && !svm_uefi::is_preparing() {
         let way = if svm_uefi::accepts_graceful_shutdown() { Way::Request } else { Way::Nothing };
         let (name, picture) = live_window::fixed_mode_guest()
             .map_or_else(|| (String::from("Windows"), None), |(_, name, frames)| (name, Some(frames)));

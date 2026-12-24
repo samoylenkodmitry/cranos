@@ -1387,6 +1387,7 @@ impl BootAutostart {
         // Check again after installation when the catalog was empty at startup.
         if self.prepare_linux {
             svm::linux_base::poll();
+            svm_uefi::windows_base::poll();
         }
         if self.pending.is_empty() {
             return false;
@@ -3822,10 +3823,6 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("window").and_then(|x| x.as_bool()))
                         .unwrap_or(true);
-                    let background = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("background").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
                     let title = parsed
                         .as_ref()
                         .and_then(|v| v.get("title").and_then(|x| x.as_str()))
@@ -3834,6 +3831,22 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
                         .unwrap_or(false);
+                    let container =
+                        parsed.as_ref().and_then(|v| v.get("container")?.as_bool()).unwrap_or(false);
+                    let role = if container { svm_uefi::Role::Container } else { svm_uefi::Role::Desktop };
+                    let network = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("network")?.as_str())
+                        .map_or(Some(svm_uefi::GuestNetwork::Full), svm_uefi::GuestNetwork::parse);
+                    let Some(network) = network else {
+                        net::finish_http_response(
+                            conn_idx,
+                            "400 Bad Request",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"network is full, agent or none\"}\n",
+                        );
+                        continue;
+                    };
                     let cfg = svm_uefi::UefiVmLaunchConfig {
                         firmware_path: firmware,
                         disk_spec: disk,
@@ -3841,26 +3854,16 @@ fn kernel_main(
                         max_ms,
                         open_window,
                         title,
-                        agent_mode,
+                        agent_mode: agent_mode || container,
+                        role,
+                        network,
                         backing_override: None,
                         container_label: None,
                     };
-                    let reply = if background {
-                        match svm_uefi::spawn_background(cfg) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
-                    } else {
-                        match cranos_runtime::drive(
-                            Box::pin(svm_uefi::boot_uefi_vm_http(cfg)),
-                            || {
-                                net::poll();
-                                Ok(())
-                            },
-                        ) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
+                    // The guest runs beside the desktop, and `/vm/uefi/status` tells how it goes.
+                    let reply = match svm_uefi::spawn_background(cfg) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
                     };
                     net::finish_http_response(
                         conn_idx,

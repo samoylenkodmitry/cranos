@@ -50,6 +50,21 @@ else
     export CRANOS_GUEST_KERNEL
 fi
 
+# The kernel holds the program that shows the windows of a Windows guest. MinGW links it.
+if [[ -z "${CRANOS_WINDOWS_AGENT:-}" ]] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    export CRANOS_WINDOWS_AGENT="$ROOT/target/cranos-win-agent.exe"
+    bash "$ROOT/scripts/build_win_agent.sh" "$CRANOS_WINDOWS_AGENT"
+elif [[ -z "${CRANOS_WINDOWS_AGENT:-}" ]]; then
+    echo "WARNING: this EFI has no agent for Windows. No Windows container can start with it." >&2
+    echo "         Install MinGW, or set CRANOS_WINDOWS_AGENT to cranos-win-agent.exe from CI." >&2
+elif [[ ! -s "$CRANOS_WINDOWS_AGENT" ]]; then
+    echo "CRANOS_WINDOWS_AGENT names no program: $CRANOS_WINDOWS_AGENT" >&2
+    exit 1
+else
+    CRANOS_WINDOWS_AGENT="$(cd "$(dirname "$CRANOS_WINDOWS_AGENT")" && pwd)/$(basename "$CRANOS_WINDOWS_AGENT")"
+    export CRANOS_WINDOWS_AGENT
+fi
+
 # A time server cannot set the clock to a time before this one.
 if [[ -z "${CRANOS_BUILD_TIME:-}" ]]; then
     CRANOS_BUILD_TIME="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || true)"

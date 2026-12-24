@@ -50,6 +50,7 @@ use crate::desktop::{ALL_APPS, AppId, InputTarget};
 use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
+use crate::svm_uefi::windows_base::State;
 use crate::system_config::{ConfigChange, StorageSnapshot};
 use crate::ui_kit::{Choice, NetworkHelp, PopUp, Shared, act, choice, edit, open_choices, type_into};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
@@ -663,11 +664,15 @@ fn hint(label: &str) {
 
 /// State of the Windows virtual machine and of its temporary disk.
 fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
-    let running = crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled();
-    let detail = match (running, ready) {
-        (true, _) => "Running",
-        (false, true) => "Ready to start",
-        (false, false) => "The OVMF firmware or the managed win11.img is missing.",
+    let state = crate::svm_uefi::windows_base::state();
+    let running = crate::svm_uefi::is_agent_mode_enabled() && state != State::Prepares;
+    let detail = match &state {
+        _ if running => "Running".into(),
+        _ if !ready => "The OVMF firmware or the managed win11.img is missing.".into(),
+        State::Ready => "Programs open from the stored Windows.".into(),
+        State::Prepares => "CranOS prepares Windows. This happens after each start of the computer.".into(),
+        State::Failed(why) => cranos_runtime::user_message::app_launch_failure("Windows", why),
+        State::Nothing => String::new(),
     };
     let sh = Rc::clone(shared);
     rows.row("Windows 11", detail, move || {
@@ -679,6 +684,9 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
         let label = if open { "Return to App Windows" } else { "Open Recovery Desktop" };
         button(&sh, "windows:recovery", label, ButtonKind::Normal, UiAction::SetWinRecoveryDesktop(!open));
     });
+    if ready {
+        rows.note(cranos_runtime::windows_container::CHANGES);
+    }
     if let Some((container, usage)) = crate::svm_uefi::active_temp_disk_usage()
         && usage.cap_pages > 0
     {

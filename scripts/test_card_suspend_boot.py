@@ -83,12 +83,13 @@ def main():
             full = run(client, log, "seconds=300", 2)
             assert "suspend-test: answer: [suspend, reset=no: ok]" in full and '"exit_code"' in full, full
             assert full.count("programs go on: yes") >= 4, full
-            # The limit falls between the start of the work and the answer. The clock of the guest can run at
-            # another speed than the clock of CranOS, so only the shares of the guest's time count.
             began, ended = (float(re.search(rf"\[ *([0-9.]+)\] suspend-test: {word}", full)[1])
                             for word in ("before", "answer"))
+            # The driver of a card counts its time limits with the clock of the guest.
             took = int(re.search(r"The test took (\d+) ms", full)[1]) / 1000
-            cut = run(client, log, f"seconds=300&limit={round(took * (began + ended) / 2 / ended)}", 3)
+            assert 0.8 * took - 1 < ended < took + 0.5, f"{ended} s in the guest, {took} s in CranOS"
+            # The limit falls between the start of the work and the answer.
+            cut = run(client, log, f"seconds=300&limit={round((began + ended) / 2) + 1}", 3)
             assert "suspend-test: before: programs work: yes" in cut, cut
             assert "answer:" not in cut and '"exit_code"' not in cut, cut
 

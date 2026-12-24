@@ -199,6 +199,9 @@ jobs:
       - name: Build and exercise the pinned Venus renderer and server
         run: |
           bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
+          # The software driver gives its memory to another process through this device.
+          sudo modprobe udmabuf || true
+          ls -l /dev/udmabuf && sudo chmod 666 /dev/udmabuf
           python3 scripts/gpu_service/test_virgl_image.py
 
   pkgbuilder:
@@ -484,6 +487,8 @@ jobs:
           python3 -m py_compile scripts/test_usb_stick_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
           "$RUNNER_TEMP/test-home-marks"
+          cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_file_table.c -o "$RUNNER_TEMP/test-file-table"
+          (cd "$RUNNER_TEMP" && ./test-file-table)
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"

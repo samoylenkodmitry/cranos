@@ -25,6 +25,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "file_table.h"
+
 struct sum_entry {
     uint64_t number;
     /* Below the home, for example `mail/inbox`. */
@@ -42,6 +44,8 @@ struct home_sum {
     /* The entries of one folder in the order of their numbers, because this is their order on the disk. */
     struct sum_entry *list;
     size_t list_count, list_room, list_at;
+    /* Only for NTFS. */
+    struct file_table table;
 };
 
 static inline uint64_t sum_bytes(uint64_t hash, const void *data, size_t len) {
@@ -70,7 +74,8 @@ static inline void sum_end(struct home_sum *work) {
     for (size_t i = work->list_at; i < work->list_count; i++) free(work->list[i].path);
     free(work->folders);
     free(work->list);
-    *work = (struct home_sum){.home = -1};
+    table_close(&work->table);
+    *work = (struct home_sum){.home = -1, .table.disk = -1};
 }
 
 /* Makes room for one more element. */
@@ -92,10 +97,10 @@ static inline int sum_add_folder(struct home_sum *work, const char *path) {
     return 0;
 }
 
-/* Returns 0 or a negative errno. */
-static inline int sum_begin(struct home_sum *work, const char *home) {
+/* `table` can have the disk -1. The sum closes it at its end. Returns 0 or a negative errno. */
+static inline int sum_begin(struct home_sum *work, const char *home, struct file_table table) {
     struct stat st;
-    *work = (struct home_sum){.home = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    *work = (struct home_sum){.home = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC), .table = table};
     int error = work->home >= 0 && fstat(work->home, &st) == 0 ? sum_add_folder(work, "") : -errno;
     if (error) sum_end(work);
     else work->sum = sum_of_entry("", &st, "", 0);
@@ -118,6 +123,7 @@ static inline int sum_read_folder(struct home_sum *work) {
         close(fd);
     }
     work->list_count = work->list_at = 0;
+    if (!error) read_folder_ahead(&work->table, fd);
     while (!error) {
         errno = 0;
         struct dirent *entry = readdir(dir);

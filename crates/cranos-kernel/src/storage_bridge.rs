@@ -526,6 +526,11 @@ pub fn writable_volumes() -> Vec<String> {
     volumes.into_iter().filter(|(disk, owner)| !disk.is_esp && can_write(*owner)).map(|(disk, _)| disk.vol_name).collect()
 }
 
+/// The service writes the last changes of this volume. Its files are on the disk after that.
+pub fn is_unmounting(vol_name: &str) -> bool {
+    LEASES.lock().is_unmounting(vol_name)
+}
+
 /// The volumes that the running service mounted, with their file systems.
 pub fn service_volumes() -> Vec<(String, FsKind)> {
     let mounted = |owner| matches!(owner, PartitionOwner::StorageService { mounted: true, .. });

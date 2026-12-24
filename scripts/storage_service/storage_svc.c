@@ -101,6 +101,7 @@
 struct mounted_part {
     char vol[32];
     char fs[16];
+    char device[300];
     char mp[96];
     int rw;
     /* The real path of `mp`. */
@@ -417,7 +418,7 @@ static int save_lost(unsigned lost, unsigned needed) {
 }
 
 /* The work on one sum, and the number of its mark. */
-static struct home_sum g_sum = {.home = -1};
+static struct home_sum g_sum = {.home = -1, .table.disk = -1};
 static uint64_t g_sum_number;
 static uint64_t g_sum_began;
 /* A program waits for the sum of this mark. */
@@ -452,7 +453,10 @@ static int work_on_sums(void) {
         sum_end(&g_sum);
         g_sum_number = mark->number;
         g_sum_began = now_ns();
-        rc = sum_begin(&g_sum, mark->folder);
+        struct file_table table = {.disk = -1};
+        const struct mounted_part *home = &g_parts[mark->part];
+        if (has_spellings(home->fs)) table_open(&table, home->device, home->mp);
+        rc = sum_begin(&g_sum, mark->folder, table);
     }
     if (rc == 0) rc = sum_step(&g_sum, SUM_ENTRIES);
     if (rc == 0) return 1;
@@ -595,6 +599,7 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         snprintf(p->vol, sizeof(p->vol), "%s", vol);
         snprintf(p->fs, sizeof(p->fs), "%s", fs);
         snprintf(p->mp, sizeof(p->mp), "%s", mp);
+        snprintf(p->device, sizeof(p->device), "%s", dev_path);
         p->rw = actual_rw;
         char *root = realpath(mp, NULL);
         snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);

@@ -253,6 +253,11 @@ fn empty_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &
     jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("too many programs are open. Close one and try again.")
 }
 
+/// So many programs can start now.
+pub fn free_places() -> usize {
+    guests().apps.iter().filter(|slot| !slot.busy()).count()
+}
+
 /// Returns true while the compiler works for the desktop.
 pub fn is_building() -> bool {
     guests().build.busy()
@@ -269,7 +274,8 @@ pub fn stop_build() {
 pub fn stop_background_guests() {
     let shown: Vec<u64> = crate::live_window::running().iter().map(|g| g.id.instance).collect();
     for slot in &mut guests().apps {
-        if let Some(id) = slot.running_id().filter(|id| !shown.contains(id)) {
+        // [`crate::prepare`] ends its guest in order.
+        if let Some(id) = slot.running_id().filter(|id| !shown.contains(id) && !crate::live_window::is_hidden_instance(*id)) {
             slot.cancel(id, || ());
         }
     }
@@ -2712,7 +2718,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                gpu_pt,
+                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                None,
             ) {
                 Ok(json_res) => {
                     let trimmed: String = json_res.chars().take(1800).collect();
@@ -3223,6 +3230,9 @@ fn start_entry(
         target.home = None;
         target.home_dir = None;
     }
+    if builder.is_none() {
+        crate::prepare::note_opened(&target);
+    }
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, None, handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));
@@ -3380,6 +3390,28 @@ pub fn start_zygote_group_vm(
     Ok(surface)
 }
 
+/// Starts a program that no person asked for. Returns its instance and its surface.
+pub fn prepare_guest(
+    index: usize,
+    target: cranos_runtime::linux_app::Entry,
+) -> Result<(u64, u64), String> {
+    let mut jobs = guests();
+    let slot = free_slot(&mut jobs)?;
+    let id = cranos_runtime::lifecycle::allocate_id();
+    let mut lease = crate::live_window::Lease::hidden(id, index, target.has_persistent_home())?;
+    let surface = lease.0.surface;
+    slot.start(|| (id, async move {
+        let run = crate::svm::run_installed_with_handoff(&target, lease.0, None);
+        if let Err(reason) = run.await {
+            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+            if !crate::live_window::is_hidden(surface) {
+                lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+            }
+        }
+    }))?;
+    Ok((id, surface))
+}
+
 fn start_guest_inner(
     entry: Option<usize>,
     temporary: bool,
@@ -3410,6 +3442,7 @@ fn start_guest_as(
         target.home = None;
         target.home_dir = None;
     }
+    let catalog_target = extra_mounts.is_empty();
     for mount in extra_mounts {
         let already_mounted = target
             .mounts
@@ -3422,6 +3455,15 @@ fn start_guest_as(
             target.mounts.push(mount);
         }
     }
+    if !ephemeral
+        && handoff.is_none()
+        && profile_id.is_none()
+        && catalog_target
+        && let Some(surface) = crate::prepare::click(&target)
+    {
+        return format!("surface_id={surface}");
+    }
+    crate::prepare::note_opened(&target);
     if crate::app_registry::shares_home(&target) {
         return start_with_shared_home(target, Some(index), handoff, profile_id)
             .unwrap_or_else(|reason| format!("error: {reason}"));

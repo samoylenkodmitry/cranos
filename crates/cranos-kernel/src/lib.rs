@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod card_test;
 mod chunk_reader;
 mod clipboard;
 mod launcher;
@@ -104,6 +105,7 @@ mod pci;
 mod pci_passthrough;
 mod persist;
 mod power;
+mod prepare;
 mod ps2;
 mod ring0;
 mod svm;
@@ -1367,6 +1369,11 @@ impl BootAutostart {
             prewarmed_gpu: false,
             prepare_linux: enabled,
         }
+    }
+
+    /// The programs of the person come before the prepared ones.
+    fn is_done(&self) -> bool {
+        self.prepare_linux && self.pending.is_empty()
     }
 
     fn poll(
@@ -2788,6 +2795,9 @@ fn kernel_main(
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
+            if boot_autostart.is_done() {
+                prepare::poll(idle.rests_ns(polled_ns));
+            }
         }
         if deferred.is_none() {
             vr_host::poll();
@@ -7262,6 +7272,7 @@ fn kernel_main(
             if session.take().is_some() {
                 mem::release_model_arena();
             }
+            card_test::run_before(goal);
             cpu::finish(goal);
         }
         if let Some(action) = session_end::take_show() {

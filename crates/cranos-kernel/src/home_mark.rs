@@ -149,10 +149,13 @@ pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, p
     }
     let Some(order) = order else { return 0 };
     if reason == SNAP_ASKS_FOR_CARD {
-        // The card does not survive the end of the session.
+        // The card does not survive the end of the session. A program that no person opened keeps no card,
+        // because the card would take a place of the graphics service.
         let stays = order.ends_with_copy()
             && !crate::session_end::is_active()
-            && id.is_some_and(crate::gpu_bridge::parking::may_keep);
+            && id.is_some_and(|id| {
+                !crate::live_window::is_hidden(id.surface) && crate::gpu_bridge::parking::may_keep(id)
+            });
         return if stays { SNAPSHOT_KEEPS_CARD } else { 0 };
     }
     if reason == 0 || !order.refuse() {
@@ -211,10 +214,11 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     let number = crate::vm_snapshot_host::saved_home_seq(slot);
     let answer = match number {
         None | Some(0) => None,
-        Some(number) => Some(ask(number, folder, label).await),
+        Some(number) => Some(ask(number, folder, Some(label)).await),
     };
     let start = Start::decide(number, answer);
-    if let Some(notice) = start.notice(label) {
+    // Nothing of the person is in a prepared copy.
+    if let Some(notice) = start.notice(label).filter(|_| !crate::vm_snapshot_host::is_prepared(slot)) {
         crate::kprintln!("[home-mark] {notice}");
         crate::zygote_bridge::set_notice(notice);
     }
@@ -224,7 +228,17 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     }
 }
 
-async fn ask(number: u64, folder: &Folder, label: &str) -> i16 {
+/// Returns false when somebody changed the home of a copy with this number. An unknown answer counts as
+/// no change.
+pub async fn may_continue(number: u64, home: Option<&str>) -> bool {
+    let path = home.and_then(|path| cranos_runtime::vfs_bridge::parse_host_path(path).ok());
+    let Some((vol, rel)) = path.and_then(|path| path.service_path()) else { return true };
+    let folder = Folder { path: alloc::format!("/{vol}{rel}"), vol };
+    number != 0 && Start::decide(Some(number), Some(ask(number, &folder, None).await)) != Start::Changed
+}
+
+/// `label`: the program of a person who waits. CranOS tells them about a long check.
+async fn ask(number: u64, folder: &Folder, label: Option<&str>) -> i16 {
     let mut question = Question::new(crate::cpu::now_nanos());
     loop {
         let ticket = match submit(request(STEP_ASK, number, folder)) {
@@ -236,13 +250,13 @@ async fn ask(number: u64, folder: &Folder, label: &str) -> i16 {
             Err(status) => return status,
         };
         if !Question::goes_on(reply.status) {
-            if let Some(line) = compared(label, &reply) {
+            if let Some(line) = compared(label.unwrap_or("A prepared program"), &reply) {
                 crate::kprintln!("[home-mark] {line}");
             }
             return reply.status;
         }
         let now = crate::cpu::now_nanos();
-        if let Some(notice) = question.notice(label, now) {
+        if let Some(notice) = label.and_then(|label| question.notice(label, now)) {
             crate::kprintln!("[home-mark] {notice}");
             crate::zygote_bridge::set_notice(notice);
         }

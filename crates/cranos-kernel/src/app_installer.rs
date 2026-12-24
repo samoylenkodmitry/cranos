@@ -755,6 +755,12 @@ fn compute_install_block_reason(
     )
 }
 
+/// Cheap enough for each pass of the desktop. [`snapshot`] looks for the image of the package builder.
+pub fn is_installing() -> bool {
+    let st = STATE.lock();
+    st.lifecycle.active().is_some() || st.storage_wait.is_some() || st.reads.is_some()
+}
+
 pub fn snapshot() -> InstallerSnapshot {
     let catalog = live_window::catalog();
     let (builder_caps, probe_epoch) = cached_builder_capabilities(&catalog);

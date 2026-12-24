@@ -378,7 +378,7 @@ jobs:
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager makepkg
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libxrandr2 libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager makepkg
           read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
           read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
@@ -397,6 +397,9 @@ jobs:
           (cd "$RUNNER_TEMP" && xvfb-run -a -s "-screen 0 320x200x24" ./x11-place)
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_keyboard_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-keyboard"
           xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-keyboard"
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_resize_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-resize"
+          xvfb-run -a -s "-screen 0 3840x2160x24 -noreset" "$RUNNER_TEMP/x11-resize"
+          CRANOS_XRANDR_LIB="" xvfb-run -a -s "-screen 0 320x200x24 -noreset" "$RUNNER_TEMP/x11-resize"
           cc -Wall -Wextra -Werror "${drm_cflags[@]}" scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/net_retry_test.c -o "$RUNNER_TEMP/net-retry-test"
@@ -566,6 +569,7 @@ jobs:
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
           python3 scripts/test_dock_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/dock"
+          python3 scripts/test_battery_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/battery"
       - name: Exercise private files with disposable NVMe storage
         if: matrix.suite == 'storage'
         run: |

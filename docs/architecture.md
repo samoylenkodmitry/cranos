@@ -88,7 +88,7 @@ flowchart TB
 
 ### Memory with a fault
 
-Ten seconds after the start, CranOS checks the free memory one time. The desktop loop gives one block of 2 MiB to a core without work. The core writes patterns past the cache and reads them back. It leaves the block when somebody needs this memory or this core. The check stands still while a guest, a disk, the sound or a VR game has work. The [rules](../crates/cranos-runtime/src/memory_check.rs) have no hardware access. The [kernel part](../crates/cranos-kernel/src/memory_check.rs) has the hand-over between the cores.
+Ten seconds after the start, CranOS checks the free memory one time. The desktop loop gives one block of 2 MiB to a core without work. The core writes patterns past the cache and reads them back. It leaves the block when somebody needs this memory or this core. The check stands still while a guest, a disk, the sound or a VR game has work. It also waits while a laptop runs on its battery. The [rules](../crates/cranos-runtime/src/memory_check.rs) have no hardware access. The [kernel part](../crates/cranos-kernel/src/memory_check.rs) has the hand-over between the cores.
 
 - A page with a wrong word in two passes is bad. CranOS never gives it out again. In the memory of the guests its whole frame of 2 MiB goes out of use until the next start.
 - The addresses go to `CRANMEM.DAT` on the EFI partition. The [file](../crates/cranos-boot-info/src/bad_memory.rs) has a checksum and at most 64 ranges with 4096 pages. It names the memory modules by a number from their SMBIOS records, so a list of other modules has no effect.
@@ -216,6 +216,14 @@ flowchart LR
   - The storage service writes and unmounts the volumes after the last guest has ended and the memory of each closed program is on the disk. The panel names these programs. **Restart Anyway** then drops only these copies. The panel also shows a slow disk.
   - `POST /reboot` and `POST /poweroff` do the same for a remote caller. The answer has the names in `waiting_for`. `GET /reboot` returns the state. The body `{"cancel":true}` stops the request. The computer keeps running when a program stays open for 75 seconds. The body `{"force":true}` does not wait for programs.
   - Shut Down uses the ACPI state S5. The [boot test](../scripts/test_shell_boot.py) proves it in QEMU.
+- **Battery**: The menu bar and Control Center show the battery of a laptop. CranOS warns at 10 and at 5 percent. The [reader](../crates/cranos-runtime/src/battery.rs) finds the registers by their names in the ACPI tables. It only reads them.
+  - CranOS knows the names of Clevo laptops. A computer without these names shows no battery.
+  - The [boot test](../scripts/test_battery_boot.py) gives QEMU an ACPI table with a battery in memory.
+- **Brightness**: Control Center has a slider for the brightness of a laptop display. The brightness keys do the same. The [mailbox](../crates/cranos-runtime/src/brightness.rs) in the PCI configuration of an NVIDIA GPU takes the value, as the firmware does it.
+  - CranOS uses the mailbox only when the ACPI tables name it and the GPU has it at the same place. It asks the GPU for the first time when a person looks at the slider or presses a key.
+  - The slider ends at 5 percent, because the display is black at 0.
+- **Buttons of the computer**: CranOS switches the computer to ACPI mode and takes the power button from the firmware. A press asks for a shutdown in the same panel as the menu. A long press still turns the computer off, because the hardware does that.
+  - The [events](../crates/cranos-runtime/src/acpi_events.rs) of the controller get their meaning from the ACPI tables of the computer. CranOS does nothing for the sleep key and the lid.
 
 ## 9. Crate & Module Map
 

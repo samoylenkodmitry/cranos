@@ -2755,8 +2755,10 @@ fn kernel_main(
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
             | triage_busy
+            | memory_check::poll()
             | tools_look::poll(&shared)
-            | app_installer::poll(&shared);
+            | app_installer::poll(&shared)
+            | vr_captures::poll();
         if let Some(report) = triage_for_llm {
             start_triage_llm_diagnosis(&shared, &mut session, &report);
         }
@@ -3155,6 +3157,11 @@ fn kernel_main(
                     max_mb,
                 } => {
                     tools_look::http_search_index(conn_idx, path, max_files, max_mb);
+                }
+                net::PendingHttpAction::SaveCaptures { conn_idx } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        vr_captures::retry_unsaved(client);
+                    }
                 }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     tools_look::http_zim_list(conn_idx, rescan);

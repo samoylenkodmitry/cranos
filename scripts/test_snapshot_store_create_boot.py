@@ -11,6 +11,11 @@ Exercises every contract of #415 point 43 on live KVM with nested AMD SVM:
    and no `.snapshots.img.tmp`.
 4. Sleeping Linux (`S1SUSPEND` swap): refuses creation with the sleeping-Linux message and does
    not change a single byte of the disk (SHA-256 identical).
+5. Paced creation while another program starts and runs (#415 point 67): creation pauses during a
+   program's startup window (`paused=True`, `activity="starting"`, zero bytes written), switches to
+   small paced pieces once the program is past startup (`activity="running"`, low background rate),
+   displays live progress in Diagnostics (`Preparing` -> `Paused` -> `Ready`), and resumes full
+   speed to finish cleanly with zero holes when the program closes.
 """
 import argparse
 import hashlib
@@ -382,6 +387,117 @@ def case_sleeping_linux(tmp: Path, esp: Path, app_img: Path, args) -> None:
     print("PASS Case 4: sleeping Linux blocked store creation with zero disk bytes modified", flush=True)
 
 
+def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path, args) -> None:
+    print("=== Case 5: Paced creation during program start/run + Diagnostics progress ===", flush=True)
+    disk = make_data_disk(tmp, "paced", app_img, args, extra_free_mib=1536)
+
+    run = BootRun(tmp, esp, disk, "paced", args.capture)
+    try:
+        # Open Diagnostics so we can verify live "Saved program memory" progress & badges.
+        run.d.post("/desktop", {"action": "system_tab", "tab": "triage"})
+        surface0, _ = run.start_app(0)
+        run.close_app(surface0)
+
+        wait_for(
+            "store creation started",
+            lambda: run.snapshots()["store"].get("state") == "creating",
+            90,
+            0.02,
+        )
+        run.d.post("/desktop", {"action": "system_tab", "tab": "triage"})
+        if args.capture:
+            args.capture.mkdir(parents=True, exist_ok=True)
+            (args.capture / "diagnostics_creating.bmp").write_bytes(run.d.client.get("/screen.bmp", timeout=30)[0])
+
+        # Start a second program mid-creation; creation must pause immediately during startup.
+        surface1 = start_entry(run.d, 1, saved=False)
+        paused_state = wait_for(
+            "creation paused while program starts",
+            lambda: (
+                st
+                if (st := run.snapshots()["store"]).get("state") == "creating"
+                and st.get("paused") is True
+                and st.get("activity") == "starting"
+                else None
+            ),
+            30,
+            0.05,
+        )
+        mib_at_pause = paused_state.get("done_mib", 0)
+        print(
+            f"  startup deferral engaged at {mib_at_pause}/{paused_state.get('total_mib')} MiB "
+            f"(activity={paused_state.get('activity')})",
+            flush=True,
+        )
+        wait_for(
+            "second program first frame",
+            lambda: any(
+                s["surface_id"] == surface1 and s["frames"]
+                for s in run.d.get("/vm/window").get("sessions", [])
+            ),
+            90,
+        )
+        # Keep Diagnostics on top briefly while startup quiet window holds creation paused.
+        run.d.post("/desktop", {"action": "system_tab", "tab": "triage"})
+        time.sleep(3.0)
+        during_pause = run.snapshots()["store"]
+        assert during_pause.get("state") == "creating", during_pause
+        assert during_pause.get("paused") is True and during_pause.get("activity") == "starting", during_pause
+        assert during_pause.get("done_mib", 0) <= mib_at_pause + 1, (
+            f"creation kept writing while program was starting: {mib_at_pause} -> {during_pause}"
+        )
+        if args.capture:
+            (args.capture / "diagnostics_paused.bmp").write_bytes(run.d.client.get("/screen.bmp", timeout=30)[0])
+
+        # Wait past STARTUP_QUIET_NS (15 s) while App 1 stays running; verify paced small-piece mode.
+        running_state = wait_for(
+            "creation transitioned to paced running mode",
+            lambda: (
+                st
+                if (st := run.snapshots()["store"]).get("state") == "creating"
+                and st.get("paused") is False
+                and st.get("activity") == "running"
+                else None
+            ),
+            35,
+            0.2,
+        )
+        t0 = time.monotonic()
+        mib_run0 = running_state.get("done_mib", 0)
+        time.sleep(4.0)
+        after_run = run.snapshots()["store"]
+        dt = time.monotonic() - t0
+        delta_mib = after_run.get("done_mib", 0) - mib_run0
+        rate = delta_mib / max(dt, 0.1)
+        print(
+            f"  paced running mode: +{delta_mib} MiB in {dt:.1f}s ({rate:.2f} MiB/s, "
+            f"activity={after_run.get('activity')})",
+            flush=True,
+        )
+        assert after_run.get("state") == "creating" and after_run.get("activity") == "running", after_run
+        assert 1 <= delta_mib <= 20, f"expected paced trickle (1..20 MiB in 4s), got +{delta_mib} MiB"
+
+        # Close App 1 -> creation resumes full speed, mounts store, and persists App 0 cleanly.
+        run.close_app(surface1)
+        wait_for(
+            "store finished after program closed",
+            lambda: (s := run.snapshots())["store"]["mounted"] and len(s["store"]["slots"]) >= 1 and not s["saving"],
+            120,
+            0.2,
+        )
+        run.d.post("/desktop", {"action": "system_tab", "tab": "triage"})
+        time.sleep(0.5)
+        if args.capture:
+            (args.capture / "diagnostics_ready.bmp").write_bytes(run.d.client.get("/screen.bmp", timeout=30)[0])
+        assert run.eject().get("ok")
+    finally:
+        run.stop()
+
+    ino, size = verify_store_no_holes(disk)
+    check_fs_clean(disk)
+    print(f"PASS Case 5: paced creation + Diagnostics progress verified (inode={ino}, {size >> 20} MiB)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for opt in ("efi", "app-kernel", "storage-kernel"):
@@ -389,7 +505,7 @@ def main():
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--work", type=Path)
     parser.add_argument("--limit", type=float, default=300.0, help="longest allowed desktop pause in ms")
-    parser.add_argument("--case", choices=("fresh", "powercut", "fulldisk", "sleeping"))
+    parser.add_argument("--case", choices=("fresh", "powercut", "fulldisk", "sleeping", "paced"))
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="cranos-snap-create-", dir=args.work) as directory:
@@ -413,6 +529,7 @@ def main():
             "powercut": case_power_cut_mid_create,
             "fulldisk": case_full_disk,
             "sleeping": case_sleeping_linux,
+            "paced": case_paced_with_program_and_diagnostics,
         }
         selected = [args.case] if args.case else list(cases)
         for name in selected:

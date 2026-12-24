@@ -46,15 +46,19 @@ struct cranos_pfnmap_resolve_req {
 #define CRANOS_PFNMAP_IOC_RESOLVE _IOWR(CRANOS_PFNMAP_IOC_MAGIC, 1, struct cranos_pfnmap_resolve_req)
 
 /* One sealed, fixed-size shmem object per open control fd. Closing the
- * last reference to the control fd releases the long-term page pins. */
+ * last reference to the control fd releases the long-term page pins.
+ * Default flags (0) require F_SEAL_FUTURE_WRITE (host pixel slots).
+ * CRANOS_PFNMAP_PIN_WRITABLE allows shared RW mappings (compute queues/staging)
+ * while still sealing size/seals against shrink or growth. */
 #define CRANOS_PFNMAP_MAX_SLOT_BYTES (64u * 1024u * 1024u)
+#define CRANOS_PFNMAP_PIN_WRITABLE   1u
 struct cranos_pfnmap_pin_req {
     __u64 size;
     __u64 runs_ptr;
     __s32 memfd;
     __u32 max_runs;
     __u32 out_runs;
-    __u32 reserved;
+    __u32 flags;
 };
 
 #define CRANOS_PFNMAP_IOC_PIN _IOWR(CRANOS_PFNMAP_IOC_MAGIC, 2, struct cranos_pfnmap_pin_req)

@@ -592,9 +592,11 @@ jobs:
           image = ServiceImage(tmp)
           image.build_daemon(tmp)
           image.build_display_owner(tmp)
+          image.build_compute_worker(tmp)
           PY
           python3 scripts/gpu_service/test_fenced_submit.py "$RUNNER_TEMP/cranos_gpu_service" --count 32
           python3 scripts/gpu_service/test_display_client.py "$RUNNER_TEMP/cranos_gpu_service"
+          python3 scripts/gpu_service/test_compute_worker.py "$RUNNER_TEMP/cranos_gpu_service" "$RUNNER_TEMP/cranos_compute_worker"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_kms.c "${drm_flags[@]}" -o "$RUNNER_TEMP/test-display-kms"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_fence_wakeup.c -o "$RUNNER_TEMP/test-fence-wakeup"
           "$RUNNER_TEMP/test-fence-wakeup"

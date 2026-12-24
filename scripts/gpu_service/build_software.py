@@ -41,6 +41,7 @@ def main():
             image.put_symlink(link, target)
         image.module(args.kernel_release, "virtio_mmio")
         image.build_kernel_module(tmp, args.kernel_release, "cranos_pfnmap", ("cranos_pfnmap_uapi.h",))
+        image.binary(image.build_compute_worker(tmp), "usr/bin/cranos_compute_worker")
         image.binary(Path("/usr/lib/libvulkan.so.1"))
         image.binary(args.driver, "usr/lib/libvulkan_lvp.so")
         manifest = tree / "usr/share/vulkan/icd.d/lvp_icd.json"

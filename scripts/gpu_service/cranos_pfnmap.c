@@ -106,18 +106,19 @@ static long pin_slot(struct file *filp, void __user *arg)
 	struct cranos_pfnmap_run *runs = NULL;
 	struct slot_pin *pin;
 	struct inode *inode;
-	unsigned int seals, required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL |
-				       F_SEAL_FUTURE_WRITE;
+	unsigned int seals, required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
 	unsigned long pages, done = 0;
 	pgoff_t offset = 0;
 	long n, ret = -EINVAL;
 
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
-	if (req.reserved || req.out_runs || !req.runs_ptr || !req.max_runs ||
+	if ((req.flags & ~CRANOS_PFNMAP_PIN_WRITABLE) || req.out_runs || !req.runs_ptr || !req.max_runs ||
 	    req.max_runs > CRANOS_PFNMAP_MAX_RUNS || req.memfd < 0 ||
 	    !req.size || (req.size & ~PAGE_MASK) || req.size > CRANOS_PFNMAP_MAX_SLOT_BYTES)
 		return -EINVAL;
+	if (!(req.flags & CRANOS_PFNMAP_PIN_WRITABLE))
+		required |= F_SEAL_FUTURE_WRITE;
 	pages = req.size >> PAGE_SHIFT;
 	pin = kzalloc(sizeof(*pin), GFP_KERNEL);
 	if (!pin)

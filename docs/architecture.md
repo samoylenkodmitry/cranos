@@ -1,6 +1,6 @@
 # CranOS Architecture
 
-CranOS is a bare-metal x86_64 Rust operating system designed for full software ownership: native Cranpose desktop and isolated processes, direct bare-metal GPU compute for local LLMs, hardware-accelerated isolated Linux/Wine/SteamVR containers with `<80 ms` persistent CoW snapshots, bare-metal CranVR headset streaming, and an offline self-hosting compiler/driver path.
+CranOS owns the x86_64 hardware from UEFI boot onward. The goal for the post-ASI era is to let each person write their own native software and run it with full hardware acceleration. Legacy Linux and Windows apps fill gaps until the person has a native app for the task. The [container model](#the-container-model) governs every legacy app.
 
 ## 1. System Layer Overview
 
@@ -24,7 +24,7 @@ flowchart LR
         USER["Native User Processes<br/>Ring-3 W^X+NX · Private Files"]
         LLM["Native GGUF LLM Engine<br/>GSP-RM 570.144 + sm_75 SASS<br/>40L MoE Cache + DFlash2 + 16c AVX2"]
         VR["Bare-Metal CranVR Host<br/>Proto v26 · Wi-Fi/USB<br/>Desktop + Stereo VR"]
-        CONT["Linux / Wine / SteamVR Containers<br/>Dynamic vCPUs & RAM · Mesa Venus<br/>Live Snapshots · Host VFS Grants"]
+        CONT["Legacy app containers<br/>Linux or Windows · Dedicated or shared<br/>Stored templates · App sessions"]
     end
 
     UEFI --> BOOT --> HW
@@ -132,62 +132,86 @@ flowchart TB
   - **Hardware constraint on Turing**: Once `gpu-service` owns the physical display GPU, tearing it down via PCIe FLR resets `PDISP` (blanking eDP/HDMI until reboot), so `gpu-service` stays resident for the rest of the session (LLMs loaded afterward fall back cleanly to 16-core AVX2 CPU).
   - **Target unification**: Replace the `gpu-service` Linux VM with a single native CranOS GPU/Vulkan driver owning display scanout, native Cranpose shaders, bare-metal LLM compute, and guest Venus queues simultaneously under one VRAM arbiter with zero mode switching.
 
-## 5. Isolated Containers & Instant (`<80 ms`) Live Snapshots
+## 5. Containers and app sessions
 
 ### The container model
 
-CranOS writes its own software for bare metal and runs it with full acceleration. A program for Linux or Windows is legacy software from somebody else. CranOS runs it only while its own program for this work does not exist. Each such program runs in a container. This model works like the zygote of Android.
+CranOS borrows the principle of Android's Zygote. The system prepares a runtime before a program needs it. CranOS stores that ready state on disk so the first launch after a complete power-off can be instant. **An empty container is a valid starting point.** The guest has initialized its operating system. No user app needs to have run yet.
 
 ```mermaid
-flowchart LR
-    IMG["Image<br/>one program or a group"] -->|"install or update"| STORED["Stored container<br/>started once, no program, no home"]
-    STORED -->|"kept on the disk<br/>over a power off"| STORED
-    STORED -->|"click: copy-on-write fork"| RUN["Running container"]
-    KEPT["Kept program<br/>memory of its container"] -->|"click: copy-on-write fork"| RUN
-    RUN -->|"close"| KEPT
-    RUN -->|"quit"| GONE["Container ends<br/>the home stays"]
+flowchart TD
+    IMG["Managed Linux or Windows image"] -->|"Install or update"| BASE["Stored prewarmed container<br/>No app or home attached"]
+    BASE -->|"Copy-on-write fork"| READY["Ready container"]
+    GROUP["Compatible running group"] -->|"Reuse"| READY
+    READY -->|"Start app"| APP["App with its own windows"]
+    KEPT["Stored container with a saved app session"] -->|"Resume"| APP
+    APP -->|"Close one app in a group"| OTHERS["Other apps keep running"]
+    APP -->|"Keep a session on close"| KEPT
+    APP -->|"Quit"| QUIT["App ends and its saved session is discarded"]
 ```
 
-| Word | Meaning | Name in the code |
+| State | Lifetime | Linux implementation |
 | --- | --- | --- |
-| Container | An AMD SVM guest with its own image, home and permissions. One program has it alone, or a group shares it. | `Entry`, `share_group` |
-| Stored container | The memory of a container that has started and waits for a program. It holds no program and no home. | `base:<image>` |
-| Kept program | The memory of a container at the close of its program. | `app:<key>` |
+| Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
+| Stored container | A reusable template survives power-off. A launch attaches the selected home and file grants to the new instance. | [`base:<image>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
+| Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
 
-These rules hold for each change:
+These rules define the target for every change.
 
-1. **Our own software comes first.** A container is for a program that CranOS does not have yet.
-2. **Each foreign program runs in a container.** It has its own container, or a person puts it into a shared one. No foreign program runs beside the kernel or in the desktop.
-3. **A click never waits for the start of an operating system.** The container comes from a stored container or from a kept program. This is also true for the first click after a cold power on. It is true for a program that nobody opened before. An empty container appears at once. The program then starts in it.
-4. **The stored container is there before the click.** The install of an image makes it. An update of the image or of the guest tools makes it again. It stays on the disk while the computer is off. A cold start is the work that makes a stored container. For a person it is a fault. The log must name the reason.
-5. **The life of a program is the life of its container.** A fork gives a clean container. It gets the home, the files and the permissions of this start. The program starts, or the kept program continues. The red button of its last window keeps it. Quit ends it and deletes its memory. A person can switch the keeping off for a container. The kept memory is on the disk, so it is encrypted. After the end of a container only its home stays.
-6. **An installed Linux system is legacy and no part of CranOS.** CranOS starts no program from its root folder. It makes no `chroot` into it and mounts no part of it into a container as the system. It takes no kernel, library or package from it while it runs. CranOS must work on a computer without a Linux system. The partition of such a system can still serve as plain storage. CranOS keeps its own files there in the folder `cranos`: images, stored containers and homes. It uses no other file of that system by itself. A person can open files there or grant a folder to a container.
-7. **An installed Windows can be a container and a storage.** As a container CranOS boots it in a guest. The guest only reads the real disks. Its changes go into a layer of the container, so the installed system stays as it is. As storage its volumes can hold a game library or a home folder. A container gets such a folder through a grant. The storage service does the reads and writes. CranOS starts no program of that Windows outside of a container.
-8. **The same rules hold for Linux and Windows.** A new kind of container gets a stored form before a person sees it in the launcher.
-9. **Each program behaves in the same way.** The desktop draws the same frame with the same buttons around each window. A button, a key and a menu entry do the same for each program. No code asks for the name of a program or guesses from its title what it is. CranOS uses what each program can say through a standard: the desktop entry with its name, icon and file types, the package, and the Wayland protocols. A program that needs help gets a change of the general rule, or a setting that each container has. The kind of a container, for example Wine, is a field of the image.
+1. **Native apps come first.** CranOS runs its own software directly on the machine. Users can choose a legacy app for a capability they still need.
+2. **Every legacy app runs in a container.** A person can give an app its own container or assign it to a shared group. A Windows executable can use Wine inside a Linux container or run inside a Windows container.
+3. **A launch begins with a ready container.** CranOS reuses a compatible running group or creates an instance from stored state. The app then starts or resumes its saved session. The first click after a cold power-on must follow the same path, even for a new app.
+4. **Installation prepares the template.** An image or guest tools update rebuilds it. A missing or incompatible template may force a cold guest boot today. CranOS must record the cause and rebuild from the managed image.
+5. **Each app has its own lifecycle.** The desktop tracks each launch and its windows. Closing the last normal window keeps the session when the container allows it. Quit ends the app and discards its saved memory. A persistent home survives either action. A cancelled launch must preserve the last usable saved session. An editor can close without interrupting a viewer in the same container. The target is one memory setting per container, on by default, with encryption for every session saved to disk.
+6. **CranOS must work without an installed Linux system.** CranOS must never mount the user's Arch Linux installation as a system root or enter it with `chroot`. The installation supplies no kernel or runtime libraries. Its partition can store CranOS images and homes under `cranos`, including the stored containers. A user can still open a document or grant a folder to an app.
+7. **An installed Windows system can provide a prewarmed container and storage.** The guest reads the installed system image and keeps its changes in a separate layer. The storage service can grant access to data folders on the volume. Mounting that volume gives access to files. The Windows app still needs a container.
+8. **Linux and Windows follow the same rules.** A new container type needs a stored form before the launcher offers it. A Windows firmware boot alone cannot demonstrate a ready app.
+9. **Window controls mean the same thing in every app.** CranOS draws the frame and buttons around each app window. A menu item, shortcut or button for the same action must give the same result. The desktop uses declared capabilities and standard metadata. It must never infer behavior from an app name, executable name or window title. A container profile can declare a runtime such as Wine. Any setting for that runtime must be available to every compatible app.
 
-The `chroot` in [`launch.sh`](../scripts/linux_app/launch.sh) is not against rule 6. The guest moves there from its start disk to the root of its own image.
+The [guest startup script](../scripts/linux_app/launch.sh) can use `chroot` inside a Linux guest to enter the root of its own managed image. This step never targets the installed Arch Linux system.
 
-#### What is not there yet
+### Application routing
 
-The rules are the goal for each change. The code does not reach them all today. The [list of faults](https://github.com/samoylenkodmitry/cranos/issues/415) has the state and the owner of each point.
+The desktop must handle legacy windows like native windows. The launcher and Files select the app. The desktop routes input to the focused window of that app. The dock shows the app's identity. The desktop must respect an app's request to discard a window. A restore must never reopen a window that the user discarded. The container remains visible in settings because it governs sharing and permissions.
+
+The [native application tool](../crates/cranos-kernel/src/applications.rs) lists app handles. A caller opens an app by handle and requests `metrics` with its handle and current run. A launch ID alone says nothing about the first usable frame. The [Linux bridge](../crates/cranos-kernel/src/zygote_bridge.rs) tracks each launch in a warm group. The [Windows agent adapter](../crates/cranos-kernel/src/win_agent_host.rs) waits for the matching guest desktop to be ready before it dispatches a launch.
+
+#### Cold power-on test
+
+A hardware test starts with the machine off and no guest in RAM. The test measures the time from the launch request to container readiness and to the first window that accepts input. It records background prefetch separately.
+
+| Case | Expected result |
+| --- | --- |
+| First launch after power-on | An empty stored template supplies the ready guest. The app opens without a guest OS boot. |
+| Restore after power-off | The app resumes with its saved draft. Cancelling the restore leaves that draft available at the next launch. |
+| Two dedicated containers from one template | A change to one app's private state leaves the other instance unchanged. |
+| Two apps in one shared container | The second launch reuses the running group. Closing the first app leaves the second window responsive. |
+| A guest cannot save a session with the GPU active | The app keeps its unsaved work available. The desktop offers a chance to save it or cancel the close. |
+
+Each guest system needs its own results. The [Linux template test](../scripts/test_base_template_boot.py) exercises separate groups from one template. The [Windows boot test](../scripts/test_uefi_vm_boot.py) exercises the guest platform.
+
+### Implementation gaps
+
+[Issue 415](https://github.com/samoylenkodmitry/cranos/issues/415) tracks the remaining work against these rules.
 
 | Gap | Rule | Point |
 | --- | --- | --- |
-| Only the first image of the catalog gets a stored container without a request of a person. | 3, 4 | 85 |
-| A Windows program that Wine starts from its own file, Steam VR, video encoding and a container with a graphics card of its own start cold. | 3, 8 | 101 |
+| The startup task tries only the first eligible image when no app is open. A template with default resources cannot serve a request for different RAM or CPU counts. | 3, 4 | 85 |
+| The base template excludes explicit Wine launches, SteamVR, video encoding and direct GPU use. It also excludes a file copied into the guest for this launch. | 3, 8 | 101 |
 | Windows 11 starts cold. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
-| A shared container and a program with a mounted folder do not become kept programs. A program with a home on NTFS always starts new. | 3 | 84, 87 |
-| Nobody can switch the keeping off for a container. The kept memory is not encrypted. | 5 | 88, 110 |
-| The red button ends a program that draws its own title bar. | 5, 9 | 108 |
-| Some code still asks for the name of a program, for example for its file types and its display name. | 9 | 109 |
-| The store has at most 8 GiB and never grows. It cannot hold the containers of many images. | 4 | 103 |
+| Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot preserve the proof of unchanged files across a restart. | 3 | 84, 87 |
+| The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
+| A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
+| Some paths still infer file types or display names from the program name. | 9 | 109 |
+| The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. A close on this path can lose unsaved work. | 5, 9 | 111 |
+| A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
+| Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
 | The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
 | `build.py` and `arch_pkg.py` copy programs from an Arch system. The App Installer in CranOS does not need them. | 6 | 105 |
 
 ### How the memory of a container is kept
 
-Every Linux/Wine/AUR container shares the same generic snapshot pipeline — zero per-app hardcoding.
+The sequence below shows how CranOS resumes a saved Linux app session. The [Chrome measurements](../README.md#system-boot-containers--snapshots) cover the first frame of that session. A fresh launch and a Windows restore need separate measurements.
 
 ```mermaid
 sequenceDiagram
@@ -204,11 +228,12 @@ sequenceDiagram
     H->>H: Quiesce all vCPUs (defer if VMCB_EVENTINJ armed), the snapshot takes over the populated 2 MiB chunks
     H-->>S: In steps of the main loop: remove the old entry, SHA-256 and write each chunk, flush, flip A/B CRANIDX1 bank
 
-    Note over U,G: Instant Restore — 60.8 ms warm / 64.7 ms post-reboot first click
+    Note over U,G: Chrome first frame in 60.8 ms warm or 64.7 ms after reboot
     U->>H: Click app in Launcher
     H->>H: Check the guest image fingerprint and home write sequence before restore
     H->>H: Fork read-only 2 MiB NPT leaves (8–28 us), restore all vCPUs/LAPIC/VirtIO, inject fresh cookie
-    H->>G: Resume vCPUs (rax = 1); re-inject VMCB_EXITINTINFO on CoW NPF stack faults
+    H->>G: Resume vCPUs (rax = 1)
+    H->>H: Re-inject VMCB_EXITINTINFO on CoW NPF stack faults
     G->>U: SIGHUP wl_headless/x11 -> immediate HC_PRESENT_XRGB cached frame (<20 ms)
     G->>G: Rebind virtio_gpu -> SIGUSR2 vk_init -> SIGCONT app -> dispatch open_file/open_url
 ```

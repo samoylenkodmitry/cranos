@@ -144,7 +144,8 @@ pub fn save_catalog_edit(
     *CATALOG.lock() = Some(Arc::clone(&next));
     if let Some(rm) = removed_index {
         let mut slots = windows();
-        for w in &mut slots.items {
+        let slots = &mut *slots;
+        for w in slots.items.iter_mut().chain(&mut slots.hidden) {
             if let Some(app_idx) = w.app
                 && app_idx > rm
             {
@@ -528,6 +529,9 @@ struct Windows {
     /// windows of its own. The other channels keep only their last displayed image and the newest
     /// pending frame.
     items: Vec<Window>,
+    /// Guests that CranOS started without a person. Only the guest itself and [`crate::prepare`] know
+    /// them. A click brings such a guest into `items`.
+    hidden: Vec<Window>,
     /// The common window shows the page with all containers in place of a guest.
     menu: bool,
     /// The guest in the common window at the last [`sync`].
@@ -536,8 +540,21 @@ struct Windows {
     last_tick: u64,
 }
 
+/// The surfaces of the hidden guests. Zero is no surface. The sound and the network of a guest look here.
+static HIDDEN: [AtomicU64; crate::tools::APP_SLOTS] = [const { AtomicU64::new(0) }; crate::tools::APP_SLOTS];
+
+/// No person has seen this guest yet.
+pub fn is_hidden(surface: u64) -> bool {
+    surface != 0 && HIDDEN.iter().any(|hidden| hidden.load(Ordering::Acquire) == surface)
+}
+
+pub fn is_hidden_instance(instance: u64) -> bool {
+    windows().hidden.iter().any(|w| w.channel.id.instance == instance)
+}
+
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     items: Vec::new(),
+    hidden: Vec::new(),
     menu: false,
     shown: None,
     closed: None,
@@ -2789,7 +2806,7 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
 /// False for a guest whose own windows come back twice from saved memory.
 pub fn comes_back_whole(surface: u64) -> bool {
     let slots = windows();
-    let window = slots.items.iter().find(|w| w.channel.id.surface == surface);
+    let window = slots.items.iter().chain(&slots.hidden).find(|w| w.channel.id.surface == surface);
     window.is_some_and(|w| w.restores || w.asks != Asks::EachWindow)
 }
 
@@ -3037,8 +3054,14 @@ impl Window {
 }
 
 impl Windows {
+    fn publish_hidden(&self) {
+        for (i, hidden) in HIDDEN.iter().enumerate() {
+            hidden.store(self.hidden.get(i).map_or(0, |w| w.channel.id.surface), Ordering::Release);
+        }
+    }
+
     fn find(&mut self, id: Binding) -> Option<&mut Window> {
-        self.items.iter_mut().find(|w| w.channel.id == id)
+        self.items.iter_mut().chain(&mut self.hidden).find(|w| w.channel.id == id)
     }
 
     /// Gives the keys of the common window to this guest only.
@@ -3296,6 +3319,8 @@ struct OpenSpec {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    /// No person asked for it.
+    hidden: bool,
 }
 
 impl Lease {
@@ -3310,6 +3335,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hidden: false,
         })
     }
 
@@ -3328,6 +3354,7 @@ impl Lease {
             profile_id,
             profile_program: None,
             fixed_mode: false,
+            hidden: false,
         })
     }
 
@@ -3341,6 +3368,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hidden: false,
         })
     }
 
@@ -3356,6 +3384,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: true,
+            hidden: false,
         })
     }
 
@@ -3375,6 +3404,22 @@ impl Lease {
             profile_id: Some(profile_id),
             profile_program: Some(program),
             fixed_mode: false,
+            hidden: false,
+        })
+    }
+
+    /// Opens a guest that no person asked for. See [`reveal`].
+    pub fn hidden(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
+        Self::open(OpenSpec {
+            instance,
+            origin: None,
+            app: Some(index),
+            saved,
+            shared_title: None,
+            profile_id: None,
+            profile_program: None,
+            fixed_mode: false,
+            hidden: true,
         })
     }
 
@@ -3388,11 +3433,12 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hidden,
         } = spec;
         let mut slots = windows();
         let is_multi = app.is_some() || shared_title.is_some();
-        if slots.items.iter().any(|w| !w.is_app_window() || !is_multi)
-            || slots.items.len() >= crate::tools::APP_SLOTS
+        if (!hidden && slots.items.iter().any(|w| !w.is_app_window() || !is_multi))
+            || slots.items.len() + slots.hidden.len() >= crate::tools::APP_SLOTS
         {
             return Err("guest window busy");
         }
@@ -3410,8 +3456,10 @@ impl Lease {
         {
             return Err("Saved session already running. Use Resume or Temporary.");
         }
-        slots.blur();
-        slots.menu = false;
+        if !hidden {
+            slots.blur();
+            slots.menu = false;
+        }
         let id = Binding {
             instance,
             surface: cranos_runtime::lifecycle::allocate_id(),
@@ -3433,7 +3481,7 @@ impl Lease {
         // Windows and other systems with an own start have their own layout setting.
         let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
         let fixed_fit = if slots.common().is_some() { FixedGuestFit::in_place() } else { FixedGuestFit::new() };
-        slots.items.push(Window {
+        let window = Window {
             saved,
             app,
             channel: Channel::new(id),
@@ -3492,7 +3540,13 @@ impl Lease {
             bridge_closes: false,
             ignores_end: false,
             pictures: 0,
-        });
+        };
+        if hidden {
+            slots.hidden.push(window);
+            slots.publish_hidden();
+            return Ok(Self(id, None));
+        }
+        slots.items.push(window);
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
         Ok(Self(id, None))
@@ -3537,6 +3591,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut slots = windows();
+        slots.hidden.retain(|w| w.channel.id != self.0);
+        slots.publish_hidden();
+        crate::prepare::look_again();
         let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else { return };
         slots.items.remove(i);
         slots.closed = Some(self.1.take().unwrap_or_default());
@@ -3544,6 +3601,43 @@ impl Drop for Lease {
         let _ = purge_v2_binding(self.0);
         crate::clipboard::unregister_container(self.0);
     }
+}
+
+/// A person wants a guest that started without one. Returns false when it ended before.
+pub fn reveal(surface: u64) -> bool {
+    let mut slots = windows();
+    let Some(at) = slots.hidden.iter().position(|w| w.channel.id.surface == surface) else { return false };
+    let mut window = slots.hidden.remove(at);
+    slots.publish_hidden();
+    window.alive_ns = cpu::now_nanos();
+    let (id, app) = (window.channel.id, window.app);
+    slots.items.push(window);
+    let last = slots.items.len() - 1;
+    slots.bring_to_front(last);
+    drop(slots);
+    let entry = app.and_then(|app| catalog().get(app).cloned());
+    if let Some(entry) = entry {
+        crate::clipboard::register_container(id, entry.label, entry.clipboard_policy);
+    }
+    true
+}
+
+/// The number of pictures of a guest without a person. `None`: it has ended, or a person has it now.
+pub fn hidden_pictures(surface: u64) -> Option<u64> {
+    let slots = windows();
+    let window = slots.hidden.iter().find(|w| w.channel.id.surface == surface)?;
+    Some(window.channel.frames + window.pictures)
+}
+
+/// Tells the program of a hidden guest to end. Returns false when it takes no such request.
+pub fn end_hidden(surface: u64) -> bool {
+    let id = windows().hidden.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+    id.is_some_and(end_display)
+}
+
+/// A program that a person started has no picture yet.
+pub fn is_starting() -> bool {
+    windows().items.iter().any(|w| w.is_app_window() && !w.fixed_mode && !w.leaves && !w.has_shown())
 }
 
 /// The last used guest.
@@ -3835,6 +3929,7 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
         let Some(w) = slots
             .items
             .iter()
+            .chain(&slots.hidden)
             .find(|w| w.channel.id.instance == instance && w.is_app_window() == app)
         else {
             return false;

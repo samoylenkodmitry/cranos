@@ -180,7 +180,8 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
         Some(number) => Some(ask(number, folder).await),
     };
     let start = Start::decide(number, answer);
-    if let Some(notice) = start.notice(label) {
+    // Nothing of the person is in a prepared copy.
+    if let Some(notice) = start.notice(label).filter(|_| !crate::vm_snapshot_host::is_prepared(slot)) {
         crate::kprintln!("[home-mark] {notice}");
         crate::zygote_bridge::set_notice(notice);
     }
@@ -188,6 +189,15 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
         Start::Continue(number) => number,
         _ => 0,
     }
+}
+
+/// Returns false when somebody changed the home of a copy with this number. An unknown answer counts as
+/// no change.
+pub async fn may_continue(number: u64, home: Option<&str>) -> bool {
+    let path = home.and_then(|path| cranos_runtime::vfs_bridge::parse_host_path(path).ok());
+    let Some((vol, rel)) = path.and_then(|path| path.service_path()) else { return true };
+    let folder = Folder { path: alloc::format!("/{vol}{rel}"), vol };
+    number != 0 && Start::decide(Some(number), Some(ask(number, &folder).await)) != Start::Changed
 }
 
 async fn ask(number: u64, folder: &Folder) -> i16 {

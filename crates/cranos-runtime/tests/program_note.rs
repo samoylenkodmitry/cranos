@@ -103,15 +103,32 @@ fn a_prepared_program_takes_only_the_place_of_an_older_prepared_one() {
     let mut index = full();
     let before = index.clone();
     // Nobody used it, so it takes no place. Free space is good for every program.
-    assert_eq!(index.make_room_for_prepared(7 * UNIT, UNIT, "fresh"), None);
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, UNIT, "fresh", 16), None);
     assert_eq!(index, before);
-    assert_eq!(index.make_room_for_prepared(8 * UNIT, UNIT, "fresh"), Some((7 * UNIT, vec![])));
+    assert_eq!(index.make_room_for_prepared(8 * UNIT, UNIT, "fresh", 16), Some((7 * UNIT, vec![])));
     use_now(&mut index.notes, "fresh");
-    let place = index.make_room_for_prepared(7 * UNIT, 2 * UNIT, "fresh");
+    let place = index.make_room_for_prepared(7 * UNIT, 2 * UNIT, "fresh", 16);
     assert_eq!(place, Some((2 * UNIT, vec!["new".into(), "older".into()])));
     // The program of the person and the system stay. A try without success changes nothing.
-    assert_eq!(index.make_room_for_prepared(7 * UNIT, 5 * UNIT, "fresh"), None);
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, 5 * UNIT, "fresh", 16), None);
     assert_eq!(keys(&index), ["closed", "base:@linux", "last"]);
+    // The next version of a prepared program takes its own place.
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, 2 * UNIT, "last", 15), Some((2 * UNIT, vec![])));
+}
+
+#[test]
+fn a_prepared_program_never_replaces_the_copy_of_a_person() {
+    let mut index = full();
+    use_now(&mut index.notes, "closed");
+    let before = index.clone();
+    assert_eq!(index.make_room_for_prepared(100 * UNIT, UNIT, "closed", 11), None);
+    assert_eq!(index, before);
+    // No start can use a copy of another version of the program.
+    let place = index.clone().make_room_for_prepared(7 * UNIT, UNIT, "closed", 12);
+    assert_eq!(place, Some((UNIT, vec![])));
+    // A try without a place keeps the older prepared copy.
+    assert_eq!(index.make_room_for_prepared(7 * UNIT, 6 * UNIT, "last", 15), None);
+    assert_eq!(index, before);
 }
 
 #[test]

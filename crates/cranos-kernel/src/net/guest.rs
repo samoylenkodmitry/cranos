@@ -201,13 +201,14 @@ impl Lease {
             .iter()
             .position(Option::is_none)
             .ok_or("no free network slot")?;
-        if let Some(bound) = bind_slot(st, id, web, extra, vr_grant, index) {
+        let hidden = crate::live_window::is_hidden(id.surface);
+        if !hidden && let Some(bound) = bind_slot(st, id, web, extra, vr_grant, index) {
             routers[index] = Some(bound);
             return Ok(Self(id));
         }
         // Physical link is already up while DHCP is completing: admit a pending lease so
         // Chrome / autostart VMs boot in parallel with DHCP and bind on the first packet.
-        if st.router.interfaces().iter().any(|i| i.link_up) {
+        if hidden || st.router.interfaces().iter().any(|i| i.link_up) {
             routers[index] = Some(GuestNetSlot::Pending {
                 id,
                 web,
@@ -379,6 +380,10 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
         slot_idx,
     }) = slot.as_ref()
     {
+        // Nobody opened this program yet, so its packets go nowhere.
+        if crate::live_window::is_hidden(id.surface) {
+            return Some(0);
+        }
         if let Some(bound) = bind_slot(st, *id, *web, *extra, *vr_grant, *slot_idx) {
             *slot = Some(bound);
         } else {

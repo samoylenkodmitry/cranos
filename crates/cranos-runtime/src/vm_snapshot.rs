@@ -1507,7 +1507,8 @@ pub struct SnapshotPrefetch {
 impl SnapshotPrefetch {
     pub fn new(index: &SnapshotStoreIndex) -> Self {
         let mut remaining = index.slots.clone();
-        remaining.sort_by_key(|s| s.generation);
+        // The last one comes first: the programs of the person, then the prepared ones by their use.
+        remaining.sort_by_key(|slot| index.rank(slot));
         Self { remaining }
     }
 
@@ -1594,7 +1595,7 @@ impl SnapshotStoreIndex {
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
         let mut next = self.clone();
-        next.slots.retain(|s| s.app_key != key);
+        next.remove(key);
         // The old per-image bases hold no user work. Retire them on upgrade only
         // when the new system actually fits. A failed attempt leaves the index intact.
         if key == crate::linux_base::KEY {
@@ -1622,16 +1623,21 @@ impl SnapshotStoreIndex {
     }
 
     /// Like [`Self::make_room`] for a prepared program. It gets free space or the place of prepared
-    /// programs with an earlier use. Everything else stays.
+    /// programs with an earlier use. Everything else stays, also the copy of a person of this `version`.
+    /// Without a place the index does not change.
     pub fn make_room_for_prepared(
         &mut self,
         capacity_bytes: u64,
         need_bytes: u64,
         key: &str,
+        version: u64,
     ) -> Option<(u64, Vec<String>)> {
-        self.remove(key);
+        if self.has_version(key, version) && !self.is_prepared(key) {
+            return None;
+        }
         let used = self.note(key).map_or(0, |note| note.used);
         let mut next = self.clone();
+        next.remove(key);
         let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
             index.is_prepared(&slot.app_key) && index.note(&slot.app_key).is_some_and(|note| note.used < used)
         })?;

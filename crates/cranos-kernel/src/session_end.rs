@@ -212,6 +212,11 @@ pub fn memory_name(entry: &Entry) -> String {
 }
 
 fn forget_memory(name: &str) {
+    crate::prepare::look_again();
+    // A program without a home starts from its prepared copy again.
+    if crate::vm_snapshot_host::is_prepared(name) {
+        return;
+    }
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }

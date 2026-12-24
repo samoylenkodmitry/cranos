@@ -3374,6 +3374,7 @@ impl VmExecState<'_> {
                                     key: cfg.app_key.clone(),
                                     image_size: cfg.image.size,
                                     home_write_seq,
+                                    prepared: false,
                                 });
                             } else {
                                 crate::vm_snapshot_host::insert_snapshot(snap);
@@ -5555,6 +5556,9 @@ pub async fn run_installed_with_handoff(
         }
     }
     let app_key = crate::session_end::memory_name(target);
+    if !crate::live_window::is_hidden(id.surface) {
+        crate::prepare::make_way(target, &app_key).await;
+    }
     let mut home_folder = None;
     let mut home_number = None;
     let dir_home_target = if let Some(ref home_path) = target.home_dir {

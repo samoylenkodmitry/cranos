@@ -37,8 +37,9 @@ from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_task_boot import probe
 
-# The desktop may wait this long for a disk in one pass.
-LONGEST_MS = 20
+# The desktop may wait this long for a disk in one pass. A full computer can stop the emulator for some
+# time. One read of the slow disk takes 100 ms.
+LONGEST_MS = 50
 NET_CFG = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
 BASIC_DATA_GUID = bytes([
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
@@ -292,7 +293,7 @@ def main() -> None:
             assert req_json("/vr/captures")["count"] == 2
             # The first picture takes longer in the encoder.
             req_json("/vr/captures/screenshot", {})
-            shots = []
+            shots, longest = [], []
             shoot = lambda: shots.append(req_json("/vr/captures/screenshot", {}, timeout=120))
             for name, slow in (("fast", {}), ("slow", {"read": 0.1, "flush": 2})):
                 disk.slow = slow
@@ -315,7 +316,8 @@ def main() -> None:
                 print(f"  {name} disk: saved after {took:.1f} s, longest wait for the disk {max(waits):.1f} ms, "
                       f"longest pass {max(passes):.1f} ms", flush=True)
                 assert not slow or took > 4, "the disk was too fast for this test"
-                assert max(waits) < LONGEST_MS, waits
+                longest.append(max(waits))
+            assert max(longest) < LONGEST_MS, f"the desktop waited for the disk: {longest} ms"
             disk.slow, disk.fail = {}, {"write"}
             refused = req_json("/vr/captures/screenshot", {})
             assert refused["ok"] and not refused["persisted"] and refused["persist_error"], refused

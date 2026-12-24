@@ -596,8 +596,8 @@ class PreparedFolderTests(unittest.TestCase):
         """Runs the part of the start script. Returns its exit status, the mount and the Wine folder."""
         source = (HERE / "launch.sh").read_text()
         part = source[source.index("if [[ -d /mnt/prefix && "):source.index("if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then")]
-        for old, new in {"/mnt/": "mnt/", "/tmp/": "tmp/"}.items():
-            part = part.replace(old, f"{self.root}/{new}")
+        # The test folder itself can lie in /tmp.
+        part = re.sub("/(mnt|tmp)/", lambda found: f"{self.root}{found[0]}", part)
         result = subprocess.run(["bash", "-c", "\n".join((
             "set -euo pipefail; chown() { :; }; has_fs() { :; }",
             f"mount() {{ printf 'mount %s\\n' \"$*\"; return {int(not mounts)}; }}",

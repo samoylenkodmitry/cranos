@@ -15,9 +15,9 @@ use cranos_runtime::linux_app::Entry;
 use crate::cpu::now_nanos;
 use crate::links::Question;
 use crate::shell_ui::Shared;
-use crate::storage_bridge;
 use crate::svm_mmio::GuestDiskFile;
 use crate::sync::SpinMutex;
+use crate::{live_window, storage_bridge};
 
 /// The storage service starts in this time.
 const LIMIT_NS: u64 = 25_000_000_000;
@@ -46,29 +46,26 @@ struct Waiting {
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
 static WAS_READY: AtomicBool = AtomicBool::new(false);
 
-/// Returns `false` when the desktop cannot read the image of this program now.
-pub fn can_read_image(entry: &Entry) -> bool {
-    GuestDiskFile::look(&entry.disk()).is_ok()
-}
-
-/// Tells the person why a file or a link did not open. No old image has this text.
-pub fn unread_image(entry: &Entry) -> String {
+/// Returns `true` when an open in this program has to wait, because the desktop cannot read the image
+/// yet. The error tells the person why a wait does not help. `waited` means that the open waited once.
+pub fn must_wait(index: usize, entry: &Entry, waited: bool) -> Result<bool, String> {
+    if live_window::is_in_use(index) || GuestDiskFile::look(&entry.disk()).is_ok() {
+        return Ok(false);
+    }
     let reason = if storage_bridge::is_service_ready() {
         "It is damaged or not there."
-    } else {
+    } else if waited {
         "The storage service did not start."
+    } else {
+        return Ok(true);
     };
-    format!("CranOS cannot read the image of {}. {reason}", entry.label)
+    Err(format!("CranOS cannot read the image of {}. {reason}", entry.label))
 }
 
 /// Starts the storage service and keeps the open until it runs. Returns a text for the person.
-/// `what` is the file or the link. A service that runs has no such image, so there is no wait.
+/// `what` is the file or the link.
 pub fn hold(entry: &Entry, open: Open, what: &str) -> Result<String, String> {
-    if storage_bridge::is_service_ready() {
-        return Err(unread_image(entry));
-    }
-    crate::tools::start_storage_service_vm()
-        .map_err(|reason| format!("CranOS cannot read the image of {}. {reason}", entry.label))?;
+    crate::tools::start_storage_service_vm()?;
     let mut waiting = WAITING.lock();
     // A person who opens the same file again while it waits wants it one time.
     waiting.retain(|w| !w.open.is_same(&open));

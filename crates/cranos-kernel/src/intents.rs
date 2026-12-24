@@ -304,10 +304,7 @@ fn dispatch(
             let is_dir = res.media == MediaType::Directory;
             let host_grantable = parse_host_path(p).is_ok();
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
-            if !live_window::is_in_use(idx) && !open_wait::can_read_image(entry) {
-                if waited {
-                    return Err(open_wait::unread_image(entry));
-                }
+            if open_wait::must_wait(idx, entry, waited)? {
                 let open = Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() };
                 let detail = open_wait::hold(entry, open, base)?;
                 let mut s = shared.borrow_mut();

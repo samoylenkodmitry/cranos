@@ -120,8 +120,8 @@ fn the_index_has_places_for_many_programs() {
             assert_eq!(read.is_prepared(&slot.app_key), index.is_prepared(&slot.app_key), "{}", slot.app_key);
         }
     };
-    // The switch "Keep programs after a close" is off for so many programs.
-    for marks in [0, 32] {
+    // The switch "Keep programs after a close" is off for the programs with so many names.
+    for marks in [0, 64] {
         let clean = (0..marks).map(|i| u64::MAX - i).collect();
         let mut index = SnapshotStoreIndex { clean, ..Default::default() };
         for i in 0..100 {
@@ -131,7 +131,7 @@ fn the_index_has_places_for_many_programs() {
         }
         assert!((20..=MAX_SNAPSHOT_STORE_SLOTS).contains(&index.slots.len()), "{}", index.slots.len());
         // The person switches the memory of more programs off while the index is full.
-        index.clean = (0..32).collect();
+        index.clean = (0..64).collect();
         index.wiping = true;
         check(&index);
     }

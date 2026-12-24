@@ -52,7 +52,7 @@ pub struct LiveVmSnapshot {
     pub chunk_frames: Vec<(usize, u64)>,
     pub created_ms: u64,
     /// No person used the program yet. See [`crate::prepare`].
-    prepared: AtomicBool,
+    pub prepared: AtomicBool,
     pub clones_spawned: AtomicU64,
     pub total_cow_faults: AtomicU64,
 }
@@ -521,8 +521,8 @@ fn follow_catalog() {
     if seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &catalog)) {
         return;
     }
-    let row = |entry: &Entry| (crate::session_end::memory_name(entry), entry.keep_memory);
-    let rules = Rules::new(catalog.iter().map(row).collect());
+    let rows = |entry: &Entry| crate::session_end::memory_names(entry).zip(core::iter::repeat(entry.keep_memory));
+    let rules = Rules::new(catalog.iter().flat_map(rows).collect());
     *seen = Some(catalog);
     drop(seen);
     SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
@@ -631,8 +631,9 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
-    Some(entry.label.clone())
+    let own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == key);
+    let labels: Vec<&str> = own.map(|entry| entry.label.as_str()).collect();
+    (!labels.is_empty()).then(|| labels.join(", "))
 }
 
 #[allow(dead_code)]

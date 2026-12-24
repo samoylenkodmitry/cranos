@@ -8,12 +8,15 @@ use sha2::{Digest, Sha256};
 use crate::kept_memory::Rules;
 use crate::program_note::{self, ProgramNote};
 use crate::time_zone::Zone;
+use crate::zygote::{MAX_ZYGOTE_APPS_PER_GROUP, SavedApp, SavedGroup};
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
 pub const SNAPSHOT_VERSION_V3: u32 = 3;
 pub const SNAPSHOT_VERSION_V4: u32 = 4;
+/// The memory of a shared guest. Its programs are a part of the manifest.
+pub const SNAPSHOT_VERSION_V5: u32 = 5;
 pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
 /// The chunks are packed, see [`crate::packed_chunk`]. The hash of a chunk is the hash of its packed form.
 pub const PACKED_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK3";
@@ -23,8 +26,8 @@ pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 32;
 /// An older CranOS knows only so many entries. It ignores the other ones and drops them with its next write.
 const OLD_STORE_SLOTS: usize = 16;
 const CLEAN_MAGIC: &[u8; 8] = b"CRANCLN1";
-/// The catalog has at most so many programs.
-const MAX_CLEAN_MARKS: usize = crate::linux_app::MAX_ENTRIES;
+/// Each program of the catalog has a name of its own and one with the other programs of its home.
+const MAX_CLEAN_MARKS: usize = 2 * crate::linux_app::MAX_ENTRIES;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
 pub const SNAPSHOT_COOKIE_VERSION_V2: u32 = 2;
@@ -404,6 +407,8 @@ pub struct PlatformSnapshot {
     pub app_key: String,
     pub image: SnapshotImage,
     pub home_write_seq: u64,
+    /// The programs of a shared guest.
+    pub group: Option<SavedGroup>,
 }
 
 /// Per-clone metadata injected by the hypervisor into the guest's `HC_SNAPSHOT_READY`
@@ -784,7 +789,13 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
             || p.image.size != 0
             || p.home_write_seq != 0
     });
-    let version = if has_image_id {
+    let group = m.platform.as_ref().and_then(|p| p.group.as_ref());
+    if group.is_some() && !has_image_id {
+        return Err("the copy of a shared guest needs its image");
+    }
+    let version = if group.is_some() {
+        SNAPSHOT_VERSION_V5
+    } else if has_image_id {
         SNAPSHOT_VERSION_V4
     } else if has_smp_state {
         SNAPSHOT_VERSION_V3
@@ -953,9 +964,56 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
             }
         }
     }
+    if let Some(group) = group {
+        push_group(&mut out, group)?;
+    }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);
     Ok(out)
+}
+
+fn push_group(out: &mut Vec<u8>, group: &SavedGroup) -> Result<(), &'static str> {
+    if group.apps.len() > MAX_ZYGOTE_APPS_PER_GROUP {
+        return Err("too many programs in the copy of a shared guest");
+    }
+    push_u32(out, group.capabilities);
+    push_u32(out, group.next_app_id);
+    out.push(group.apps.len() as u8);
+    for app in &group.apps {
+        push_u32(out, app.app_id);
+        push_u32(out, app.guest_pid);
+        for text in [&app.program, &app.label] {
+            let len = u8::try_from(text.len()).map_err(|_| "the name of a program is too long")?;
+            out.push(len);
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> {
+    const SHORT: &str = "truncated programs of a shared guest";
+    fn take<'a>(body: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], &'static str> {
+        let bytes = body.get(*pos..*pos + len).ok_or(SHORT)?;
+        *pos += len;
+        Ok(bytes)
+    }
+    let mut group =
+        SavedGroup { capabilities: rd_u32(body, pos)?, next_app_id: rd_u32(body, pos)?, ..SavedGroup::default() };
+    let count = take(body, pos, 1)?[0] as usize;
+    if count > MAX_ZYGOTE_APPS_PER_GROUP {
+        return Err("too many programs in the copy of a shared guest");
+    }
+    for _ in 0..count {
+        let (app_id, guest_pid) = (rd_u32(body, pos)?, rd_u32(body, pos)?);
+        let mut text = || {
+            let len = take(body, pos, 1)?[0] as usize;
+            let text = core::str::from_utf8(take(body, pos, len)?).map_err(|_| "a name is no text")?;
+            Ok::<_, &'static str>(String::from(text))
+        };
+        group.apps.push(SavedApp { app_id, guest_pid, program: text()?, label: text()? });
+    }
+    Ok(group)
 }
 
 /// Verifies the `CRANSNP1` magic, version (`1` or `2`), and trailing SHA-256 checksum,
@@ -974,7 +1032,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     }
     let mut pos = 8usize;
     let ver = rd_u32(body, &mut pos)?;
-    if !(SNAPSHOT_VERSION..=SNAPSHOT_VERSION_V4).contains(&ver) {
+    if !(SNAPSHOT_VERSION..=SNAPSHOT_VERSION_V5).contains(&ver) {
         return Err("unsupported snapshot version");
     }
     let mem_mib = rd_u32(body, &mut pos)?;
@@ -1291,6 +1349,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
         } else {
             (String::new(), SnapshotImage::default(), 0, Vec::new())
         };
+        let group = if ver >= SNAPSHOT_VERSION_V5 { Some(read_group(body, &mut pos)?) } else { None };
         Some(PlatformSnapshot {
             pic_icw_step,
             pic_has_icw4,
@@ -1319,6 +1378,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             app_key,
             image,
             home_write_seq,
+            group,
         })
     } else {
         None

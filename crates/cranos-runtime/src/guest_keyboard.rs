@@ -77,6 +77,8 @@ impl Layouts {
 pub struct GuestKey {
     /// USB usage of a key of a real keyboard. Text from another source has the number zero.
     pub usage: u8,
+    /// A repeat of a held key.
+    pub repeat: bool,
     pub modifiers: Modifiers,
     /// Character of text from another source.
     pub text: Option<char>,
@@ -162,9 +164,14 @@ impl GuestKeyboard {
         *self = Self::new(self.kind);
     }
 
+    /// A Linux guest repeats a held key by itself. The keyboard of a Windows guest is a PS/2 one, so its
+    /// repeats come from here.
     pub fn press(&mut self, key: &GuestKey) -> Vec<Event> {
         let mut events = Vec::new();
         let id = key.id();
+        if key.repeat && (self.kind != GuestLayouts::Own || !self.held.iter().any(|held| held.id == id)) {
+            return events;
+        }
         let Some((mut code, modifiers, mut layouts)) = self.translate(key) else {
             return events;
         };
@@ -189,6 +196,21 @@ impl GuestKeyboard {
             events.push((KEY, self.held.remove(at).code, 0));
             self.set_modifiers([false; 5], &mut events);
         }
+        events
+    }
+
+    /// Shift, Ctrl and Alt of the keyboard for the pointer. A guest gets them before a click, before a turn
+    /// of the wheel and during a drag. At other times (`pointer` is false) it gets only their release,
+    /// so Alt alone opens no menu in a guest. Super belongs to the desktop.
+    pub fn hold(&mut self, held: Modifiers, pointer: bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut next = [held.shift(), held.ctrl(), held.left_alt(), held.right_alt(), false];
+        if !pointer {
+            for (next, old) in next.iter_mut().zip(self.modifiers) {
+                *next &= old;
+            }
+        }
+        self.set_modifiers(next, &mut events);
         events
     }
 

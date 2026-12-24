@@ -149,8 +149,15 @@ def main():
                     typist.expect("ready")
                     time.sleep(0.5)
                     type_everything(typist)
-                    typist.close()
                     print("PASS an X11 program gets the letters of each layout", flush=True)
+                    # The desktop sends no repeats to a Linux program, because the X server makes them.
+                    typist.tap(1)
+                    typist.expect("")
+                    typist.send(KEY, A, 1)
+                    typist.expect("a", "aa", "aaa")
+                    typist.send(KEY, A, 0)
+                    typist.close()
+                    print("PASS an X11 program gets the repeats of a held key", flush=True)
                 finally:
                     server.terminate()
                     server.wait(10)

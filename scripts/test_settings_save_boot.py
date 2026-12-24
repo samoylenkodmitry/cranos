@@ -74,7 +74,7 @@ class Sound:
 
         def mouse(action, part):
             x = round(left + width * (0.05 + 0.9 * part))
-            self.d.post("/input", dict(type="mouse", button=1, action=action, x=x, y=y))
+            self.d.post("/input", dict(type="mouse", action=action, x=x, y=y))
 
         seen = set()
         for step in range(1, count + 1):

@@ -254,7 +254,7 @@ class Person:
 
         def drawn():
             text = self.message()
-            assert "could not" not in text, text
+            assert "could not" not in text and "closed unexpectedly" not in text, text
             state = self.d.get("/vm/window")
             if state.get("surface_id") in surfaces(state) - known:
                 return state["surface_id"] if state["presented"] else None

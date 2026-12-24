@@ -6,6 +6,8 @@ slow   Each request to the home of a guest takes a second. Another guest starts 
 close  The disk of the home gives no answer. The desktop closes the guest. Another guest starts in the
        free slot. Then the disk answers again. The next start of the first program finds its last
        confirmed save.
+launch The disk with the kernel and the images needs 100 ms for each read. The desktop goes on until the
+       guest runs.
 
 The test needs the same machine as test_home_faults_boot.py. It uses disk images only.
 """
@@ -17,6 +19,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from linux_guest import surfaces
 from make_guest_volume import HEADER as VOLUME_HEADER
 from test_disk_faults_boot import Watch
@@ -26,6 +29,8 @@ from test_task_boot import probe
 
 CPUS = 3
 DELAY = 1.0
+READ_DELAY = 0.1
+LONGEST_MS = 20
 # The time of a clock has steps of 10 ms.
 FILES = HEADER + rf"""
 clock() {{
@@ -106,16 +111,35 @@ def close(test, disk):
     assert newest - 1 <= disk.saves[0] - 1 <= newest, "a confirmed save is lost"
 
 
-CASES = {"slow": slow, "close": close}
+def launch(test, _):
+    ran = lambda: "[guest-smp] slot=" in test.log.read_text(errors="replace")
+    time.sleep(2)
+    test.get("/desktop/pause")
+    reads, began = test.images.count["read"], time.monotonic()
+    test.images.slow = {"read": READ_DELAY}
+    test.start(1)
+    test.wait("start of the guest", 60, ran)
+    pause = test.get("/desktop/pause")
+    test.images.slow = {}
+    print(f"  the guest ran after {time.monotonic() - began:.1f} s and {test.images.count['read'] - reads} reads. "
+          f"The desktop waited {pause['disk_us'] / 1000:.1f} ms for the disk in one pass. Its longest pass was "
+          f"{pause['longest_us'] / 1000:.1f} ms", flush=True)
+    assert test.finish() == "ready"
+    assert pause["disk_us"] < LONGEST_MS * 1000, pause
+
+
+CASES = {"slow": slow, "close": close, "launch": launch}
 
 
 def run(case, args, tmp):
     build_disks(args, tmp, FILES, COMMANDS, True, next=NEXT)
     disk = SaveDisk(tmp / "home.img", tmp / "disk")
+    images = FaultDisk(tmp / "data.img", tmp / "images")
     devices = ["-drive", f"id=saves,if=none,format=raw,file={disk.uri}", "-device", "nvme,drive=saves,serial=SAVES"]
 
     def exercise(port):
         test = Test(CranosClient("127.0.0.1", port), None, tmp / "serial.log", disk)
+        test.images = images
         test.post("/vr/desktop/grant", {})
         watch = Watch(port)
         CASES[case](test, disk)
@@ -124,13 +148,14 @@ def run(case, args, tmp):
         assert watch.error is None and watch.longest < 1, (watch.error, watch.longest)
 
     try:
-        probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", extra_devices=devices, exercise=exercise,
+        probe(tmp, tmp / "esp.img", model_disk=images.uri, extra_devices=devices, exercise=exercise,
               memory_mib=8192, cpus=8)
     finally:
         shutil.copyfile(tmp / "serial.log", args.capture / f"wait-{case}.log")
     disk.cut_power()
     check_filesystem(tmp / "home.img", VOLUME_HEADER)
     disk.close()
+    images.close()
 
 
 if __name__ == "__main__":

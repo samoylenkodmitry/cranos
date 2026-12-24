@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 
 HERE = Path(__file__).resolve().parent
@@ -61,6 +62,21 @@ class SrcinfoTests(unittest.TestCase):
                      "pkgbase = shop\npkgname = a/b", "pkgbase = shop\npkgname = --root"):
             with self.assertRaisesRegex(BuildError, "broken .SRCINFO"):
                 parse_srcinfo(text, "shop")
+
+
+class LoadTests(unittest.TestCase):
+    def load(self, *answers):
+        with (mock.patch.object(aur.urllib.request, "urlopen", side_effect=map(io.BytesIO, answers)) as asked,
+              mock.patch.object(aur.time, "sleep")):
+            try:
+                return aur.fetch_url("https://aur.example/x.tar.gz", 100), asked.call_count
+            except aur.BuildError as error:
+                return str(error), asked.call_count
+
+    def test_an_empty_answer_is_asked_again(self):
+        self.assertEqual(self.load(b"", b"", b"archive"), (b"archive", 3))
+        error = "cannot load https://aur.example/x.tar.gz: the answer is empty"
+        self.assertEqual(self.load(b"", b"", b"", b""), (error, 4))
 
 
 class PlanTests(unittest.TestCase):

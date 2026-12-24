@@ -10,11 +10,15 @@ use crate::system_config::{self, StorageSnapshot};
 use crate::ui::UiShared;
 use crate::ui_kit::counted;
 use crate::vr_games::{self, DiscoveredVrGame};
-use crate::{app_registry, cpu, fat32};
+use crate::{app_registry, cpu, fat32, lock_screen, system_ui};
 
 static LOOK: SpinMutex<Look<(app_registry::Found, Vec<DiscoveredVrGame>, StorageSnapshot)>> = SpinMutex::new(Look::new());
 /// The person asked for the programs and gets their number.
 static TELL: AtomicBool = AtomicBool::new(false);
+/// Only the programs of CranOS itself are there.
+static NO_PROGRAM: AtomicBool = AtomicBool::new(false);
+/// The desktop named the way to the first program since its start.
+static LED: AtomicBool = AtomicBool::new(false);
 
 /// Looks at the disks again. The windows show the last look until this one ends.
 pub fn start() {
@@ -45,12 +49,28 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         vr_games::show(games);
         crate::vr_captures::set_storage_root(storage.captures_root.clone());
         let programs = app_registry::show(found);
+        NO_PROGRAM.store(!app_registry::has_installed_programs(), Ordering::Relaxed);
         let mut s = shared.borrow_mut();
         s.storage_snapshot = storage;
         if TELL.swap(false, Ordering::Relaxed) {
             s.desktop.show_toast(format!("Found {}", counted(programs, "program", "programs")), cpu::now_nanos());
         }
+        if !NO_PROGRAM.load(Ordering::Relaxed) {
+            s.desktop.notices.list.answered(system_ui::INSTALLER);
+        }
         s.notify();
     }
+    lead_to_first_program(shared);
     look.is_running()
+}
+
+/// Names the first step on a computer without programs, once after each start. Nobody sees it behind the
+/// lock screen.
+fn lead_to_first_program(shared: &Rc<RefCell<UiShared>>) {
+    if NO_PROGRAM.load(Ordering::Relaxed) && !lock_screen::is_shown() && !LED.swap(true, Ordering::Relaxed) {
+        let mut s = shared.borrow_mut();
+        let text = "Choose your first program in App Installer.";
+        s.desktop.notices.list.ask(text, system_ui::INSTALLER, cpu::now_nanos());
+        s.notify();
+    }
 }

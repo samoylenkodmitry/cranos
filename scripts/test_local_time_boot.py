@@ -81,10 +81,17 @@ def without_a_zone(port, capture):
     d.choose("Tokyo")
     d.shows(r"Fri Jul 2   0[678]:\d\d")
     wait(lambda: not d.question(), "the question stays after the answer")
-    d.press(tag="bar:notices")
-    d.control(window="__notices", label="No Messages")
-    d.post("/input", dict(type="key", code="Escape"))
     print("PASS The desktop asks for the city and a click leads to the choice", flush=True)
+
+    # This computer has no installed program. The other message leads to the page that installs one.
+    d.press(tag="bar:notices")
+    hint = next(c for c in d.controls(window="__notices") if "Choose your first program" in c["label"])
+    assert not any("Choose your city" in c["label"] for c in d.controls(window="__notices"))
+    d.screen("first-program")
+    d.click(d.center(hint))
+    wait(lambda: d.controls(tag="installer:search"), "the App Installer is closed")
+    d.press(tag="settings:general")
+    print("PASS A computer without programs names the way to the first one", flush=True)
 
     # The question comes once at each start.
     d.post("/config", {"time_zone": None})

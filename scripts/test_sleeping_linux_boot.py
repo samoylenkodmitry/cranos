@@ -9,9 +9,9 @@ programs must stay closed and give the reason. After Linux woke up and shut down
 The host needs KVM with nested AMD SVM.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -50,9 +50,16 @@ def write_swap(path, at, name):
         file.write(page)
 
 
-def digest(disk):
-    with disk.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+def differences(before, after):
+    """Give the offset, the old value and the new value of each changed byte."""
+    found, at = [], 0
+    with before.open("rb") as old, after.open("rb") as new:
+        while part := old.read(1 << 20):
+            other = new.read(1 << 20)
+            if part != other:
+                found += [(at + n, a, b) for n, (a, b) in enumerate(zip(part, other, strict=True)) if a != b]
+            at += len(part)
+    return found
 
 
 def leave_open(test, disk, **options):
@@ -74,7 +81,8 @@ def leave_open(test, disk, **options):
 
 def sleep(test, disk, what, **options):
     print(f"Linux sleeps in {what}", flush=True)
-    before = digest(disk)
+    before = disk.with_name("before.img")
+    shutil.copyfile(disk, before)
     test.stores = False
     test.boot(**options)
     # The store of the saved memory starts it.
@@ -93,8 +101,11 @@ def sleep(test, disk, what, **options):
     test.check(reply.get("ok"), f"{what}: the files are not readable: {reply}")
     test.eject()
     test.lose_power()
-    changed = digest(disk) != before
-    print(f"  the disk {'changed' if changed else 'is the same'}", flush=True)
+    changed = differences(before, disk)
+    print(f"  {len(changed)} bytes of the disk changed", flush=True)
+    # A bad bit in the memory of the host changes one bit of one byte. A write by CranOS changes more.
+    for at, old, new in changed[:64]:
+        print(f"    byte {at:#x}: {old:#04x} became {new:#04x}", flush=True)
     test.check(not changed, f"{what}: CranOS changed the disk")
 
 

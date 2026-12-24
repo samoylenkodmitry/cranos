@@ -502,8 +502,8 @@ mod nvme {
     /// The first poll gives the command to the drive. The answer comes after a poll of the driver.
     pub struct Job(OpenDisk, super::Command, Option<Result<()>>);
     impl Job {
-        pub fn write(disk: OpenDisk, ranges: Vec<(u64, usize)>, mut data: &[u8]) -> Self {
-            let mut parts = Vec::new();
+        pub fn write(disk: OpenDisk, ranges: Vec<(u64, usize)>, data: Vec<u8>) -> Self {
+            let (mut data, mut parts) = (&data[..], Vec::new());
             for (at, len) in ranges {
                 let (part, rest) = data.split_at(len);
                 parts.push((at, part.to_vec()));

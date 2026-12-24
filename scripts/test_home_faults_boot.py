@@ -4,8 +4,9 @@
 own   The home is a volume on its own disk. The guest writes past its page cache and sends no flush.
       Then the controller reports a fatal status and the disk loses its write cache. The fsync of the
       guest must fail.
-boot  One disk holds the EFI system partition, the guest image and a folder home. The controller
-      reports a fatal status while the guest saves files.
+boot  One disk holds the EFI system partition, the guest image and a folder home. The guest saves
+      files. The controller reports a fatal status between a write and its flush. The disk loses its
+      write cache. The guest must get an error for its file. It must still read its image.
 
 After the reset a new guest must read the old file and each confirmed file. It must save a new file.
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels. It
@@ -62,14 +63,18 @@ FAULTS = {
     "own": """sync; sleep 7
 yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc status=none || report "no write"
 sleep 7; sync new && sleep 100; exit 3""",
-    "boot": """n=0
+    # The image is on the same disk. The loop reads it without the page cache. The guest did not start
+    # `cmp` before the error.
+    "boot": """while dd if=/usr/bin/bash of=/dev/null bs=64k iflag=direct; do :; done 2>/dev/null &
+n=0
 while [ $n -lt 200 ] && error=$({ yes "$n" | head -c 100000 > "save$n" && sync "save$n"; } 2>&1); do
   n=$((n+1)); sleep 0.1; done
-report "saved=$n $error\"""",
+{ cmp /dev/null /dev/null && start=ok; sleep 1; kill $! && image=ok; } 2>/dev/null
+report "saved=$n start=$start image=$image $error\"""",
 }
 
 
-def build_app_image(out, case):
+def build_app_image(out, programs, commands):
     with tempfile.TemporaryDirectory(prefix="cranos-home-", dir=out.parent) as directory:
         temp = Path(directory)
         tree = temp / "tree"
@@ -79,10 +84,11 @@ def build_app_image(out, case):
         subprocess.run(["cc", "-O2", str(source), "-o", temp / "vfs_ro"], check=True)
         image.binary(temp / "vfs_ro", "vfs_ro")
         image.write("etc/cran-vfs-ro-v1", "1\n")
-        for command in ("cmp", "dd", "head", "sleep", "sync", "tr", "yes"):
+        for command in commands:
             image.binary(f"/usr/bin/{command}")
-        image.write("apps/files.sh", PROGRAM % FAULTS[case])
-        (tree / "apps/files.sh").chmod(0o755)
+        for name, program in programs.items():
+            image.write(f"apps/{name}.sh", program)
+            (tree / f"apps/{name}.sh").chmod(0o755)
         files = sum(path.stat().st_size for path in tree.rglob("*") if path.is_file())
         with out.open("xb") as file:
             file.truncate((files + max(128 * MIB, files // 4)) // MIB * MIB + MIB)
@@ -145,16 +151,23 @@ class Test:
         return found
 
     def reports(self):
-        return re.findall(r"vm_log='REPORT (.*?) files ended with", self.log.read_text(errors="replace"))
+        return re.findall(r"vm_log='REPORT (.*?) \w+ ended with", self.log.read_text(errors="replace"))
 
-    def start(self):
+    def start(self, index=0):
         self.known = len(self.reports())
-        reply = self.post("/vr/menu/request", dict(action="run", id="cranos.open", subject="linux:0"))
+        # Only the first program has a saved home.
+        action = "cranos.open_temp" if index else "cranos.open"
+        reply = self.post("/vr/menu/request", dict(action="run", id=action, subject=f"linux:{index}"))
         assert "Starting" in reply["notice"], reply
 
-    def finish(self):
+    def report(self):
         line = self.wait("report of the guest", 60, lambda: self.reports()[self.known:])[0].strip()
+        self.known += 1
         print("  guest:", line, flush=True)
+        return line
+
+    def finish(self):
+        line = self.report()
         self.wait("end of the guest", 20, lambda: not self.get("/vm/window")["active"])
         return line
 
@@ -182,6 +195,10 @@ class Test:
         self.wait(f"{state} storage service", 60, lambda: self.get("/storage/service")["state"] == state)
 
 
+class NotTested(Exception):
+    """The state for the fault did not come up. The run says nothing about the system."""
+
+
 def own(test):
     test.start()
     test.wait("write without a flush", 60, lambda: len(test.home.cache) * SECTOR >= MIB)
@@ -199,7 +216,8 @@ def own(test):
     except HTTPError as error:
         assert error.code == 400, error
     print(f"  disk: {lost // 1024} KiB without a flush are lost", flush=True)
-    assert lost >= MIB, "the guest sent a flush before the fault"
+    if lost < MIB:
+        raise NotTested("a flush came before the fault")
     test.recovered()
     line = "'Files' failed: Linux home write failed"
     test.wait("error in the guest", 20, lambda: line in test.log.read_text(errors="replace"))
@@ -211,37 +229,57 @@ def boot(test):
     test.start()
     first = test.written()
     test.wait("saved files", 30, lambda: test.written() >= first + MIB)
+    # A fault between two saves loses nothing, so the guest rightly sees no error.
+    end = time.monotonic() + 30
+    while not (lost := test.home.lose_cache()):
+        assert time.monotonic() < end, "no write before a flush"
+        time.sleep(0.001)
     test.break_controller()
+    test.home.writable = True
+    print(f"  disk: {lost * SECTOR // 1024} KiB without a flush are lost", flush=True)
     test.recovered()
     report = test.finish()
     saved = int(re.search(r"saved=(\d+)", report)[1])
     assert 0 < saved < 200 and "rror" in report, report
+    assert "start=ok image=ok" in report, "the guest cannot read its image"
     # The storage guest keeps its volume read-only after the error. A restart mounts it again.
     test.storage("stop")
     test.storage("start")
     return saved
 
 
-def run(case, args, tmp):
+def build_disks(args, tmp, program, commands, own, **others):
+    """Builds the boot disk, the disk with the guest image and the optional disk of the home.
+
+    The other programs have no home.
+    """
     build_initrd(tmp / "CRANOSBL.CPO")
     build_storage_initrd(tmp / "STORAGE.CPO")
-    build_app_image(tmp / "homes.img", case)
+    build_app_image(tmp / "homes.img", {"files": program, **others}, commands)
     build_data_disk(tmp / "homes.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-    home = create(tmp / "home.img", 128) if case == "own" else f"dir:{FOLDER}"
-    (tmp / "LINUX.CFG").write_text(f"homes files+home={home} Files\n")
+    home = create(tmp / "home.img", 128) if own else f"dir:{FOLDER}"
+    rows = [f"files+home={home} Files", *(f"{name} {name.title()}" for name in others)]
+    (tmp / "LINUX.CFG").write_text("".join(f"homes {row}\n" for row in rows))
     files = {name: tmp / name for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")}
     build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG,
                 extra_esp_files=[(name, str(path)) for name, path in files.items()])
+    return [args.efi, *files.values()]
+
+
+def run(case, args, tmp):
+    commands = ("cmp", "dd", "head", "sleep", "sync", "tr", "yes")
+    files = build_disks(args, tmp, PROGRAM % FAULTS[case], commands, case == "own")
     endpoint = tmp / "monitor"
     devices = ["-qmp", f"unix:{endpoint},server=on,wait=off"]
-    disk = FaultDisk(tmp / "home.img", tmp / "home") if case == "own" else None
-    if disk:
+    if case == "own":
+        disk = FaultDisk(tmp / "home.img", tmp / "home")
         image, model, device = tmp / "esp.img", tmp / "data.img", "nvme"
         devices += ["-drive", f"id=home,if=none,format=raw,file={disk.uri}",
                     "-device", "nvme,id=disk,drive=home,serial=HOME"]
     else:
         image, model, device = tmp / "all.img", None, "nvme,id=disk"
         join(image, tmp / "esp.img", tmp / "data.img")
+        disk = FaultDisk(image, tmp / "home")
 
     def exercise(port):
         client = CranosClient("127.0.0.1", port)
@@ -266,11 +304,11 @@ def run(case, args, tmp):
                 assert watch.error is None and watch.longest < 1, (watch.error, watch.longest)
 
     try:
-        probe(tmp, image, model_disk=model, extra_devices=devices, esp_device=device, exercise=exercise,
-              memory_mib=8192, cpus=8)
+        probe(tmp, image if case == "own" else disk.uri, model_disk=model, extra_devices=devices,
+              esp_device=device, exercise=exercise, memory_mib=8192, cpus=8)
     finally:
         shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
-    check_system_partition(image, [args.efi, *files.values()])
+    check_system_partition(image, files)
 
 
 CASES = {"own": own, "boot": boot}
@@ -284,6 +322,13 @@ if __name__ == "__main__":
     args.capture.mkdir(parents=True, exist_ok=True)
     for case in args.case or CASES:
         print("case", case, flush=True)
-        with tempfile.TemporaryDirectory(prefix="cranos-home-") as directory:
-            run(case, args, Path(directory))
+        for again in reversed(range(4)):
+            try:
+                with tempfile.TemporaryDirectory(prefix="cranos-home-") as directory:
+                    run(case, args, Path(directory))
+                break
+            except NotTested as reason:
+                print("  not tested:", reason, flush=True)
+                if not again:
+                    raise
         print("PASS", case, flush=True)

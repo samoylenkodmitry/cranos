@@ -1,5 +1,5 @@
-//! The wait for a program after a person closed its window. The program saves its memory first. A
-//! program that cannot do this ends in the ordinary way. A program without an answer ends by force.
+//! The wait for a program after a person closed its window. CranOS keeps a copy of its memory. A
+//! program without a copy ends by the rules of [`crate::session_end`].
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -105,8 +105,6 @@ impl Default for SaveOrder {
 pub const TAKE_NS: u64 = 2_000_000_000;
 /// The guest writes its files to a disk that can be slow.
 pub const SAVE_NS: u64 = 30_000_000_000;
-/// A guest gives its programs 5 seconds. Then it writes its files.
-pub const END_NS: u64 = 15_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -114,7 +112,6 @@ enum Phase {
     Saving,
     /// The order is gone. A guest with a good copy ends now.
     Leaving,
-    Ending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,9 +119,8 @@ pub enum Step {
     Wait,
     /// The person learns that the program still saves.
     TellSlow,
-    /// The program ends in the ordinary way.
-    End,
-    Force,
+    /// There is no copy, so the unsaved work is only in the program. It ends in the ordinary way.
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,13 +131,8 @@ pub struct CloseWait {
 
 impl CloseWait {
     /// The guest has an order to save. `extra_ns`: the time until the order reaches it.
-    pub fn save(now_ns: u64, extra_ns: u64) -> Self {
+    pub fn new(now_ns: u64, extra_ns: u64) -> Self {
         Self { phase: Phase::Order, until_ns: now_ns + TAKE_NS + extra_ns }
-    }
-
-    /// The guest already ends its programs.
-    pub fn end(now_ns: u64, wait_ns: u64) -> Self {
-        Self { phase: Phase::Ending, until_ns: now_ns + wait_ns }
     }
 
     /// The order cannot reach the guest.
@@ -151,6 +142,7 @@ impl CloseWait {
         }
     }
 
+    /// The caller drops this value after [`Step::Quit`] or when the guest is gone.
     pub fn update(&mut self, now_ns: u64, order: Option<&SaveOrder>) -> Step {
         let late = now_ns >= self.until_ns;
         let gone = order.is_none_or(|order| order.progress() == Progress::Done);
@@ -160,20 +152,14 @@ impl CloseWait {
                     *self = Self { phase: Phase::Saving, until_ns: now_ns + SAVE_NS };
                     Step::TellSlow
                 }
-                Progress::Open | Progress::Done => self.end_now(now_ns),
+                Progress::Open | Progress::Done => Step::Quit,
             },
             Phase::Saving if gone => {
                 *self = Self { phase: Phase::Leaving, until_ns: now_ns + TAKE_NS };
                 Step::Wait
             }
-            Phase::Saving | Phase::Leaving if late => self.end_now(now_ns),
-            Phase::Ending if late => Step::Force,
+            Phase::Saving | Phase::Leaving if late => Step::Quit,
             _ => Step::Wait,
         }
-    }
-
-    fn end_now(&mut self, now_ns: u64) -> Step {
-        *self = Self::end(now_ns, END_NS);
-        Step::End
     }
 }

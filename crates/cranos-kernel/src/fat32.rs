@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::kprintln;
-use crate::nvme;
+use crate::nvme::{self, OpenDisk};
 use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_unique_short_name};
 
@@ -148,19 +148,17 @@ impl Fat32Volume {
         Ok(self.data_byte_start + ((cluster - 2) as u64) * (self.cluster_bytes as u64))
     }
 
-    fn write_fat_entry(&self, cluster: u32, val: u32) -> Result<(), &'static str> {
-        if cluster < 2 || cluster >= self.total_clusters + 2 {
+    /// Continues the chain that ends in `last` with `next`. The clusters of `next` are ready.
+    fn link(&self, disk: &mut OpenDisk, last: u32, next: u32) -> Result<(), &'static str> {
+        if last < 2 || last >= self.total_clusters + 2 {
             return Err("FAT32 cluster out of range");
         }
+        let at = self.fat_byte_start + last as u64 * 4;
         let mut cur = [0u8; 4];
-        nvme::read_bytes(self.disk_idx, self.fat_byte_start + (cluster as u64) * 4, &mut cur)?;
-        let merged = (u32::from_le_bytes(cur) & 0xF000_0000) | (val & FAT32_MASK);
-        let bytes = merged.to_le_bytes();
-        for f in 0..self.num_fats {
-            let off = self.fat_byte_start + (f as u64) * self.fat_bytes + (cluster as u64) * 4;
-            nvme::write_bytes(self.disk_idx, off, &bytes)?;
-        }
-        Ok(())
+        nvme::read_bytes(self.disk_idx, at, &mut cur)?;
+        let merged = (u32::from_le_bytes(cur) & !FAT32_MASK) | (next & FAT32_MASK);
+        let copies = (0..self.num_fats).map(|f| at + f as u64 * self.fat_bytes);
+        commit(disk, copies, &merged.to_le_bytes())
     }
 
     fn free_bytes(&self) -> Result<u64, &'static str> {
@@ -232,9 +230,8 @@ impl Fat32Volume {
         Err("ESP FAT32 volume out of free clusters")
     }
 
-    // Persist each changed FAT page once per copy. Per-link synchronous
-    // flushes for a kernel would block the desktop for tens of seconds.
-    fn set_chain(&self, chain: &[u32], allocate: bool) -> Result<(), &'static str> {
+    // Write each changed FAT page once per copy. The caller makes the change durable.
+    fn set_chain(&self, disk: &mut OpenDisk, chain: &[u32], allocate: bool) -> Result<(), &'static str> {
         let mut page = [0u8; 4096];
         let mut i = 0;
         while i < chain.len() {
@@ -257,16 +254,16 @@ impl Fat32Volume {
                 i += 1;
             }
             for f in 0..self.num_fats {
-                nvme::write_bytes(self.disk_idx, off + f as u64 * self.fat_bytes, &page[..len])?;
+                disk.write(off + f as u64 * self.fat_bytes, &page[..len])?;
             }
         }
         Ok(())
     }
 
-    fn free_chain(&self, start_cluster: u32, size: u32) -> Result<(), &'static str> {
+    fn free_chain(&self, disk: &mut OpenDisk, start_cluster: u32, size: u32) -> Result<(), &'static str> {
         let n = (size as usize).div_ceil(self.cluster_bytes);
         let chain = self.cluster_chain(start_cluster, n)?;
-        self.set_chain(&chain, false)
+        self.set_chain(disk, &chain, false)
     }
 
     fn cluster_chain(&self, start: u32, max_clusters: usize) -> Result<Vec<u32>, &'static str> {
@@ -428,7 +425,7 @@ impl Fat32Volume {
         Ok(out)
     }
 
-    fn write_chain_data(&self, data: &[u8]) -> Result<u32, &'static str> {
+    fn write_chain_data(&self, disk: &mut OpenDisk, data: &[u8]) -> Result<u32, &'static str> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -439,17 +436,17 @@ impl Fat32Volume {
             let base = self.cluster_disk_byte(run[0])?;
             let full = (end - start) / self.cluster_bytes * self.cluster_bytes;
             if full > 0 {
-                nvme::write_bytes(self.disk_idx, base, &data[start..start + full])?;
+                disk.write(base, &data[start..start + full])?;
                 start += full;
             }
             if start < end {
                 let mut tail = vec![0u8; self.cluster_bytes];
                 tail[..end - start].copy_from_slice(&data[start..end]);
-                nvme::write_bytes(self.disk_idx, base + full as u64, &tail)?;
+                disk.write(base + full as u64, &tail)?;
                 start = end;
             }
         }
-        self.set_chain(&chain, true)?;
+        self.set_chain(disk, &chain, true)?;
         Ok(chain[0])
     }
 
@@ -506,7 +503,14 @@ impl Fat32Volume {
         Ok(Place { entries, cluster, bytes, start: None, changed })
     }
 
-    fn add_entry(&self, place: Place, attr: u8, first_cluster: u32, size: u32) -> Result<(), &'static str> {
+    fn add_entry(
+        &self,
+        disk: &mut OpenDisk,
+        place: Place,
+        attr: u8,
+        first_cluster: u32,
+        size: u32,
+    ) -> Result<(), &'static str> {
         let Place { mut entries, cluster, mut bytes, start, changed } = place;
         let short_ent = entries.last_mut().ok_or("FAT32 name without an entry")?;
         short_ent[11] = attr;
@@ -521,28 +525,28 @@ impl Fat32Volume {
             entries.resize(entries.len().next_multiple_of(self.cluster_bytes), 0);
             let new = self.free_clusters(entries.len() / self.cluster_bytes)?;
             for (cluster, part) in new.iter().zip(entries.chunks(self.cluster_bytes)) {
-                nvme::write_bytes(self.disk_idx, self.cluster_disk_byte(*cluster)?, part)?;
+                disk.write(self.cluster_disk_byte(*cluster)?, part)?;
             }
-            self.set_chain(&new, true)?;
-            self.write_fat_entry(cluster, new[0])?;
+            self.set_chain(disk, &new, true)?;
+            self.link(disk, cluster, new[0])?;
         }
         if changed {
             // This write makes the name visible.
-            nvme::write_bytes(self.disk_idx, self.cluster_disk_byte(cluster)?, &bytes)?;
+            commit(disk, [self.cluster_disk_byte(cluster)?], &bytes)?;
         }
         Ok(())
     }
 
     /// The entries of a folder before a change. It shows hidden files again.
-    fn open_folder(&self, folder: u32) -> Result<Vec<FatDirEntry>, &'static str> {
-        self.show_hidden_files(folder)?;
+    fn open_folder(&self, disk: &mut OpenDisk, folder: u32) -> Result<Vec<FatDirEntry>, &'static str> {
+        self.show_hidden_files(disk, folder)?;
         self.list_dir_cluster(folder)
     }
 
     /// Older versions of CranOS left the end mark in place when a folder grew. Readers stop at this
     /// mark, so the files in the next clusters are hidden. A folder with other bytes after its end
     /// mark stays as it is.
-    fn show_hidden_files(&self, folder: u32) -> Result<(), &'static str> {
+    fn show_hidden_files(&self, disk: &mut OpenDisk, folder: u32) -> Result<(), &'static str> {
         let chain = self.cluster_chain(folder, MAX_FOLDER_CLUSTERS)?;
         let mut old = vec![0u8; self.cluster_bytes];
         for (i, &cluster) in chain.iter().enumerate() {
@@ -563,15 +567,16 @@ impl Fat32Volume {
             let Some(copies) = self.repair_hidden_entries(folder, &mut new, end)? else {
                 return Ok(());
             };
-            // The cluster with the end mark is the last one. The files are visible after its write.
             let parts = new.chunks(self.cluster_bytes).zip(old.chunks(self.cluster_bytes));
-            for (cluster, (new, old)) in chain.iter().zip(parts).rev() {
+            for (cluster, (new, old)) in chain.iter().zip(parts).skip(1) {
                 if new != old {
-                    nvme::write_bytes(self.disk_idx, self.cluster_disk_byte(*cluster)?, new)?;
+                    disk.write(self.cluster_disk_byte(*cluster)?, new)?;
                 }
             }
+            // The cluster with the end mark is the last one. The files are visible after its write.
+            commit(disk, [self.cluster_disk_byte(cluster)?], &new[..self.cluster_bytes])?;
             for file in copies {
-                self.free_chain(file.first_cluster, file.size)?;
+                self.free_chain(disk, file.first_cluster, file.size)?;
             }
             return Ok(());
         }
@@ -672,12 +677,17 @@ impl Fat32Volume {
         ends && if file.is_dir { file.size == 0 && !chain.is_empty() } else { chain.len() == len }
     }
 
-    fn ensure_subdir(&self, parent_cluster: u32, dir_name: &str) -> Result<u32, &'static str> {
+    fn ensure_subdir(
+        &self,
+        disk: &mut OpenDisk,
+        parent_cluster: u32,
+        dir_name: &str,
+    ) -> Result<u32, &'static str> {
         let find = |entries: Vec<FatDirEntry>| entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(dir_name));
         // A save goes through this folder. Change it only when the name is not there.
         let mut existing = find(self.list_dir_cluster(parent_cluster)?);
         if existing.is_none() {
-            existing = find(self.open_folder(parent_cluster)?);
+            existing = find(self.open_folder(disk, parent_cluster)?);
         }
         if let Some(existing) = existing {
             if !existing.is_dir {
@@ -707,42 +717,62 @@ impl Fat32Volume {
         cbuf[43] = 0x10;
         cbuf[52..54].copy_from_slice(&((dotdot_cl >> 16) as u16).to_le_bytes());
         cbuf[58..60].copy_from_slice(&((dotdot_cl & 0xFFFF) as u16).to_le_bytes());
-        let base = self.cluster_disk_byte(new_cl)?;
-        nvme::write_bytes(self.disk_idx, base, &cbuf)?;
-        self.set_chain(&[new_cl], true)?;
-        self.add_entry(place, 0x10, new_cl, 0)?;
+        disk.write(self.cluster_disk_byte(new_cl)?, &cbuf)?;
+        self.set_chain(disk, &[new_cl], true)?;
+        self.add_entry(disk, place, 0x10, new_cl, 0)?;
         Ok(new_cl)
     }
 
+    /// The new contents are durable at the end. After a power loss the name has the old contents or
+    /// the new ones as a whole.
     fn update_or_create_in_dir(
         &self,
+        disk: &mut OpenDisk,
         dir_cluster: u32,
         file_name: &str,
         data: &[u8],
     ) -> Result<(), &'static str> {
-        let entries = self.open_folder(dir_cluster)?;
+        let entries = self.open_folder(disk, dir_cluster)?;
         if let Some(existing) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(file_name)) {
             if existing.is_dir {
                 return Err("target path is a directory");
             }
             // Write new data into newly allocated clusters first (crash-safe copy-on-write!)
-            let new_first = self.write_chain_data(data)?;
+            let new_first = self.write_chain_data(disk, data)?;
             let mut raw = [0u8; 32];
             nvme::read_bytes(self.disk_idx, existing.entry_disk_byte, &mut raw)?;
             raw[20..22].copy_from_slice(&((new_first >> 16) as u16).to_le_bytes());
             raw[26..28].copy_from_slice(&((new_first & 0xFFFF) as u16).to_le_bytes());
             raw[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            nvme::write_bytes(self.disk_idx, existing.entry_disk_byte, &raw)?;
+            commit(disk, [existing.entry_disk_byte], &raw)?;
+            // No name uses the old clusters now. A power loss before the next flush of the drive
+            // can leave them allocated.
             if existing.first_cluster >= 2 && existing.first_cluster != new_first {
-                let _ = self.free_chain(existing.first_cluster, existing.size);
+                let _ = self.free_chain(disk, existing.first_cluster, existing.size);
             }
             return Ok(());
         }
 
         let place = self.find_place(dir_cluster, file_name)?;
-        let new_first = self.write_chain_data(data)?;
-        self.add_entry(place, 0x20, new_first, data.len() as u32)
+        let new_first = self.write_chain_data(disk, data)?;
+        self.add_entry(disk, place, 0x20, new_first, data.len() as u32)
     }
+}
+
+/// Writes the bytes that make earlier writes visible, such as a directory entry. The earlier
+/// writes are durable before it. It is durable at the end.
+fn commit(
+    disk: &mut OpenDisk,
+    places: impl IntoIterator<Item = u64>,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    if disk.needs_flush() {
+        disk.flush()?;
+    }
+    for place in places {
+        disk.write(place, bytes)?;
+    }
+    disk.flush()
 }
 
 /// The number of entries before the end mark of a folder.
@@ -998,12 +1028,13 @@ pub fn ensure_dir(path: &str) -> Result<(), &'static str> {
     if trimmed.is_empty() {
         return Ok(());
     }
+    let mut disk = OpenDisk::new(vol.disk_idx)?;
     let mut cur = vol.root_cluster;
     for part in trimmed.split('/').filter(|s| !s.is_empty()) {
         if part == "." || part == ".." {
             return Err("invalid directory component");
         }
-        cur = vol.ensure_subdir(cur, part)?;
+        cur = vol.ensure_subdir(&mut disk, cur, part)?;
     }
     Ok(())
 }
@@ -1039,11 +1070,12 @@ pub fn write_file_verified(
     if vol.free_bytes()? < needed {
         return Err("insufficient free space above safety reserve");
     }
+    let mut disk = OpenDisk::new(vol.disk_idx)?;
     let mut parent_cluster = vol.root_cluster;
     for part in parent_path.split('/').filter(|s| !s.is_empty()) {
-        parent_cluster = vol.ensure_subdir(parent_cluster, part)?;
+        parent_cluster = vol.ensure_subdir(&mut disk, parent_cluster, part)?;
     }
-    vol.update_or_create_in_dir(parent_cluster, file_name, data)?;
+    vol.update_or_create_in_dir(&mut disk, parent_cluster, file_name, data)?;
     let verify = read_complete(path, data.len())?;
     if verify.as_slice() != data {
         return Err("FAT32 write readback verification mismatch");
@@ -1105,10 +1137,11 @@ pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<
         if pe.first_cluster >= 2 { pe.first_cluster } else { vol.root_cluster }
     };
 
+    let mut disk = OpenDisk::new(vol.disk_idx)?;
     // Automatic `.BAK` backup whenever overwriting an existing file
     let mut backup_note = String::new();
     let existing = vol
-        .open_folder(parent_cluster)?
+        .open_folder(&mut disk, parent_cluster)?
         .into_iter()
         .find(|e| e.name.eq_ignore_ascii_case(file_name));
     if let Some(ex) = existing {
@@ -1119,13 +1152,13 @@ pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<
             let old_bytes = vol.read_entry_bytes(&ex, MAX_SAFE_WRITE_BYTES)?;
             let bak_name = make_backup_name(file_name);
             if !bak_name.eq_ignore_ascii_case(file_name) {
-                vol.update_or_create_in_dir(parent_cluster, &bak_name, &old_bytes)?;
+                vol.update_or_create_in_dir(&mut disk, parent_cluster, &bak_name, &old_bytes)?;
                 backup_note = format!(" (backup saved to {} [{} B])", bak_name, old_bytes.len());
             }
         }
     }
 
-    vol.update_or_create_in_dir(parent_cluster, file_name, data)?;
+    vol.update_or_create_in_dir(&mut disk, parent_cluster, file_name, data)?;
 
     // Readback verification to guarantee exact NVMe persistence
     let verify = read_complete(path, data.len())?;

@@ -145,7 +145,7 @@ def compile_v1_snap_wait(out_bin: Path, tmp: Path) -> None:
     c_path = tmp / "cranos_snap_wait_v1.c"
     c_path.write_text(src_v1, encoding="utf-8")
     subprocess.run(
-        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)],
+        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(SCRIPTS / "linux_app"), str(c_path), "-o", str(out_bin)],
         check=True,
     )
 
@@ -171,7 +171,7 @@ def compile_legacy_vfs_ro(out_bin: Path, tmp: Path) -> None:
     c_path = tmp / "vfs_ro_legacy.c"
     c_path.write_text(src_old, encoding="utf-8")
     subprocess.run(
-        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)],
+        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(SCRIPTS / "linux_app"), str(c_path), "-o", str(out_bin)],
         check=True,
     )
 

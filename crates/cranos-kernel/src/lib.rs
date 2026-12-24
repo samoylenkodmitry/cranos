@@ -45,6 +45,7 @@ mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
+mod guest_clock;
 mod vr_games;
 mod gpu_hal;
 mod gpu_status;
@@ -2099,6 +2100,7 @@ fn kernel_main(
     );
 
     acpi::register_rsdp(boot_info.acpi_rsdp_addr);
+    cpu::begin_rate(acpi::timer_port());
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
@@ -2600,6 +2602,7 @@ fn kernel_main(
         // Reap completions before every client gets its turn. In particular,
         // a later client must not consume the wakeup for an earlier one just
         // before idle. ready_before_idle checks any new transfers below.
+        cpu::poll_rate();
         nvme::background::poll();
         guest_volume::poll_closing();
         toolchain::poll();

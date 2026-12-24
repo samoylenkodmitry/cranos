@@ -195,7 +195,7 @@ fn FilesWindow(width: f32, scene: Files) {
         item("worker.elf", FileKind::Program, "Binary", Some(912_000), false),
         item("data.bin", FileKind::Other, "Binary", Some(12), false),
     ];
-    let (in_trash, closed) = (scene == Files::Trash, scene == Files::Closed);
+    let (in_trash, closed, on_stick) = (scene == Files::Trash, scene == Files::Closed, scene == Files::Copy);
     match scene {
         Files::Menu | Files::Closed => items[4].selected = true,
         Files::Rename => {
@@ -209,8 +209,9 @@ fn FilesWindow(width: f32, scene: Files) {
     let state = Browser {
         places: vec![
             ("Locations", vec![
-                place("Linux Disk", Symbol::Drive, !in_trash && !closed), place("Windows Disk", Symbol::Windows, closed),
-                place("Boot Volume", Symbol::Bolt, false), place("PHOTOS", Symbol::Stick, false), place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
+                place("Linux Disk", Symbol::Drive, !in_trash && !closed && !on_stick), place("Windows Disk", Symbol::Windows, closed),
+                place("Boot Volume", Symbol::Bolt, false), place("PHOTOS", Symbol::Stick, on_stick), place("USB Stick 16 GB", Symbol::Stick, false),
+                place("Memory", Symbol::Chip, false), place("Trash", Symbol::Trash, in_trash),
             ]),
             ("Program Downloads", vec![place("Editor +2", Symbol::Download, false), place("Browser", Symbol::Download, false)]),
         ],
@@ -226,7 +227,7 @@ fn FilesWindow(width: f32, scene: Files) {
             app: "Files Preview".into(), open: Action::new(none), other_apps: Action::new(none),
         }),
         reading: false, stop_reading: Action::new(none), search: None, stop_search: Action::new(none),
-        path: [if closed { "Windows Disk" } else { "Linux Disk" }, if in_trash { "Trash" } else { "home" }].map(|name| (name.into(), Action::new(none))).into(),
+        path: [if closed { "Windows Disk" } else if on_stick { "PHOTOS" } else { "Linux Disk" }, if in_trash { "Trash" } else { "home" }].map(|name| (name.into(), Action::new(none))).into(),
         status,
     };
     crate::place(140.0, 70.0, move || {

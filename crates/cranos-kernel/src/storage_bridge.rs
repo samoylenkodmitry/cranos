@@ -898,15 +898,27 @@ pub fn execute_vfs2_rpc(
     wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
 }
 
+/// The desktop core waits for a slow stick at most for this time.
+const STICK_WAIT_NS: u64 = 3_000_000_000;
+
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
     let _wait = crate::pass_time::disk_wait();
     let mut guard = PendingRpcTicket { ticket, completed: false };
-    let mut last_power_ns = crate::cpu::now_nanos();
+    let begin = crate::cpu::now_nanos();
+    let mut last_power_ns = begin;
+    // The guest of a stick waits for blocks, and only the desktop core reads them from USB.
+    let reads_usb = ticket.broker() != 0 && crate::core_tls::is_bsp();
     loop {
         if let Some(result) = poll_vfs2_rpc(guard.ticket) {
             guard.completed = true;
             return result;
+        }
+        if reads_usb {
+            if crate::cpu::now_nanos().saturating_sub(begin) > STICK_WAIT_NS {
+                return Err(STATUS_EIO);
+            }
+            crate::xhci::poll_transfers_only();
         }
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();

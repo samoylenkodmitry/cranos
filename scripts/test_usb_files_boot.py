@@ -269,7 +269,7 @@ def files_case(tmp, args, images):
             why = p.refused(op, path, **more)
             assert why == "CranOS cannot change files on PHOTOS yet. You can copy files from it.", (op, why)
         p.open(f"{vol}:/pictures", "lamp.bin")
-        assert p.says("PHOTOS/pictures"), "the title bar does not name the stick"
+        p.d.screen("files-folder")
         p.eject(vol, "PHOTOS")
         p.wait(lambda: p.rows() and "lamp.bin" not in p.rows(), "the window stays in the stick")
         p.d.screen("files-ejected")

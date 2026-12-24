@@ -5,19 +5,34 @@ use alloc::{string::String, vec::Vec};
 
 pub const MAX_DOCK_ITEMS: usize = 32;
 
-const USUAL: [&str; 3] = ["builtin:files", "builtin:chat", "builtin:models"];
+/// Dock of a new installation.
+const FIRST: [&str; 4] = ["builtin:files", "builtin:chat", "builtin:installer", "builtin:triage"];
+
+/// Dock of a settings file without a line for it. Such a file is older than `FIRST`.
+const EARLIER: [&str; 3] = ["builtin:files", "builtin:chat", "builtin:models"];
 
 /// The programs in their order. Each one is a [`BootApp`] in its text form. An entry of a newer
 /// version and an entry of a program that is not installed stay in the list, and no icon shows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DockItems {
-    /// `None` stands for the usual programs.
-    changed: Option<Vec<String>>,
+pub struct DockItems(Kept);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Kept {
+    #[default]
+    First,
+    Earlier,
+    Changed(Vec<String>),
 }
 
 impl DockItems {
-    pub const fn usual() -> Self {
-        Self { changed: None }
+    /// Dock of a new installation.
+    pub const fn first() -> Self {
+        Self(Kept::First)
+    }
+
+    /// Dock of a settings file without a line for it.
+    pub const fn earlier() -> Self {
+        Self(Kept::Earlier)
     }
 
     /// Reads the value of the settings file. An empty value is a dock without programs.
@@ -28,22 +43,32 @@ impl DockItems {
                 items.push(String::from(item));
             }
         }
-        let mut dock = Self::usual();
+        let mut dock = Self::first();
         dock.set(items);
         dock
     }
 
-    /// Value for the settings file. The usual programs need none.
+    /// Value for the settings file. The earlier dock needs none, so its file stays as it is.
     pub fn encode(&self) -> Option<String> {
-        self.changed.as_ref().map(|items| items.join(","))
+        (self.0 != Kept::Earlier).then(|| self.items().join(","))
     }
 
     fn items(&self) -> Vec<String> {
-        self.changed.clone().unwrap_or_else(|| USUAL.map(String::from).to_vec())
+        match &self.0 {
+            Kept::First => FIRST.map(String::from).to_vec(),
+            Kept::Earlier => EARLIER.map(String::from).to_vec(),
+            Kept::Changed(items) => items.clone(),
+        }
     }
 
     fn set(&mut self, items: Vec<String>) {
-        self.changed = (items != USUAL).then_some(items);
+        self.0 = if items == FIRST {
+            Kept::First
+        } else if items == EARLIER {
+            Kept::Earlier
+        } else {
+            Kept::Changed(items)
+        };
     }
 
     /// Programs that this version knows.

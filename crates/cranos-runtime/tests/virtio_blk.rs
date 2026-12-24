@@ -59,6 +59,15 @@ mod nvme {
 
     pub const RECOVERY_WAIT: u64 = 1;
 
+    /// It ends in its first turn.
+    pub struct Work<T>(pub Option<T>);
+
+    impl<T> Work<T> {
+        pub fn poll(&mut self) -> Option<T> {
+            self.0.take()
+        }
+    }
+
     pub struct Job {
         pub drive: Arc<Mutex<Drive>>,
         pub request: Request,
@@ -155,15 +164,16 @@ mod svm_mmio {
         pub fn is_recovering(&self) -> bool {
             self.1
         }
-        /// A file can give less than the request asked.
-        pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
-            if self.1 {
-                return Err("the controller is in recovery");
-            }
+        /// The data ends at the end of the file.
+        pub fn read_later(&self, at: u64, len: usize) -> nvme::Work<Result<Vec<u8>, &'static str>> {
             let rest = self.0.get(at as usize..).unwrap_or(&[]);
-            let len = dst.len().min(700).min(rest.len());
-            dst[..len].copy_from_slice(&rest[..len]);
-            Ok(len)
+            let data = rest[..len.min(rest.len())].to_vec();
+            nvme::Work(Some(if self.1 { Err("the controller is in recovery") } else { Ok(data) }))
+        }
+        pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
+            let data = self.read_later(at, dst.len()).poll().unwrap()?;
+            dst[..data.len()].copy_from_slice(&data);
+            Ok(data.len())
         }
     }
 
@@ -754,7 +764,6 @@ fn one_notification_runs_a_full_queue() {
     }
 }
 
-/// The reads of an image use one buffer again and again.
 #[test]
 fn a_read_gives_only_its_own_bytes() {
     let channel = ApBlkChannel::new();

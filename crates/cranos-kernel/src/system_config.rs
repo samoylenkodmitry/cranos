@@ -47,7 +47,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         appearance: Appearance::Dark,
         accent: Accent::Blue,
     },
-    dock: DockItems::usual(),
+    dock: DockItems::first(),
     time: TimeConfig::new(),
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,

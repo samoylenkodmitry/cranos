@@ -1019,38 +1019,19 @@ pub fn snapshot() -> PowerSnapshot {
     }
 }
 
+/// Heat and speed for the control center. It is empty when the computer has no sensor.
 pub fn format_header_pill() -> String {
     let s = snapshot();
     let smooth_cpu = SMOOTH_CPU_C.load(Ordering::Acquire);
     let smooth_gpu = SMOOTH_GPU_C.load(Ordering::Acquire);
     let display_cpu = if smooth_cpu > 0 { Some(smooth_cpu) } else { s.temp_c };
     let display_gpu = if smooth_gpu >= 25 { Some(smooth_gpu) } else { s.gpu_temp_c };
-    if let Some(t) = display_cpu {
-        let gpu_part = if let Some(gt) = display_gpu {
-            format!(" GPU {}C", gt)
-        } else {
-            String::new()
-        };
-        let fan_part = if let Some(d) = s.fan_duty {
-            let pct = ((d as u32) * 100) / 255;
-            format!(" F{}%", pct)
-        } else {
-            String::new()
-        };
-        if s.has_pstate {
-            let b = if s.boost_enabled { "+" } else { "" };
-            format!(
-                "CPU {}C{} P{}{} {}MHz{}",
-                t, gpu_part, s.pstate, b, s.pstate_mhz, fan_part
-            )
-        } else if s.pstate_mhz > 0 {
-            format!("CPU {}C{} {}MHz{}", t, gpu_part, s.pstate_mhz, fan_part)
-        } else {
-            format!("CPU {}C{}{}", t, gpu_part, fan_part)
-        }
-    } else if s.is_hypervisor {
-        String::from("VM Idle HLT")
-    } else {
-        String::from("Bare-Metal HLT")
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(display_cpu.map(|t| format!("{t} °C")));
+    parts.extend(display_gpu.map(|t| format!("graphics {t} °C")));
+    if s.pstate_mhz > 0 {
+        parts.push(format!("{}.{} GHz", s.pstate_mhz / 1000, s.pstate_mhz / 100 % 10));
     }
+    parts.extend(s.fan_duty.map(|duty| format!("fan {} %", u32::from(duty) * 100 / 255)));
+    parts.join(", ")
 }

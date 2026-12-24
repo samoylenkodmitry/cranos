@@ -148,7 +148,9 @@ class Test:
         end = time.monotonic() + 90
         while not (clock := self.d.get("/time"))["synced"]:
             assert time.monotonic() < end, clock
-            time.sleep(0.5)
+            # The service works all the time. Its next new file must have the new time.
+            must(vfs(self.d, "stat", "/vol0"))
+            time.sleep(0.1)
         self.check("clock of the desktop after the answer", clock["unix"])
         assert abs(clock["rtc_unix"] - time.time() - hardware) < ALLOWED, clock
         self.service("after the answer")

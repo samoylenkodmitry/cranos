@@ -29,7 +29,7 @@ pub fn record(summary: &str) {
     let report = format!(
         "slot={slot} uptime_ms={uptime_ms}\n{summary}\n--- serial tail ---\n{tail}\n"
     );
-    let _ = fat32::write_file_safe(CRASH_PATH, report.as_bytes());
+    let _ = fat32::write_after_fault(CRASH_PATH, report.as_bytes());
 }
 
 /// Reads the persisted crash report from the previous failed boot, if present.

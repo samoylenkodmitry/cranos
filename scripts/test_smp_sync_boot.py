@@ -69,6 +69,12 @@ def exercise(port: int, min_cores: int, require_svm: bool, has_worker: bool, has
         assert res["svm_tested"] and res["svm_tls_ok"], res
     else:
         assert res["svm_tls_ok"], res
+    # An emulator hides MWAIT, so each core without work must sleep until an interrupt.
+    wakes = res["wakes"]
+    others = res["ran_cores"] - 1
+    assert wakes["ok"] and wakes["by_interrupt"] and wakes["short_jobs"] == 0, wakes
+    assert wakes["asleep"] == wakes["device"] == wakes["spare"] == others, wakes
+    print(f"PASS wake of {others} sleeping cores: {wakes}", flush=True)
     print(
         f"PASS SMP selftest: ran_cores={res['ran_cores']} std_mutex={res['std_mutex_sum']} "
         f"spin_mutex={res['spin_mutex_sum']} cond_timeout={res['cond_timeout_ok']} "

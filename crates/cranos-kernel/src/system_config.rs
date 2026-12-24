@@ -452,12 +452,13 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
         Some(idx) if idx >= next.len() => return Err("container index out of range".into()),
         Some(idx) => {
             cranos_runtime::linux_app::replace_entry(&mut next, idx, entry);
-            // Focus and file delivery find the running guest by its index. Only the display label
-            // can change while a guest uses the row. A new home also changes the other rows of the
-            // group.
+            // Focus and file delivery find the running guest by its index. Only the display label and
+            // the switch for the memory can change while a guest uses the row, see
+            // [`live_window::keeps_memory`]. A new home also changes the other rows of the group.
             for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
                 let mut old = old.clone();
                 old.label.clone_from(&new.label);
+                old.keep_memory = new.keep_memory;
                 if old != *new && live_window::is_in_use(i) {
                     return Err(String::from(
                         "Stop the running container before changing its program or settings",
@@ -465,7 +466,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
                 }
             }
         }
-        None => next.push(entry),
+        None => cranos_runtime::linux_app::add_entry(&mut next, entry),
     }
     let next = live_window::save_catalog_edit(next, None)?;
     if let Some(index) = index {
@@ -635,6 +636,7 @@ pub fn status_json() -> String {
                 "vfs_ro": entry.vfs_ro,
                 "allow_grants": entry.allow_grants,
                 "clipboard_policy": entry.clipboard_policy.as_str(),
+                "keep_memory": entry.keep_memory,
                 "share_group": entry.share_group,
                 "mounts": entry.mounts.iter().map(|m| serde_json::json!({
                     "alias": m.alias,
@@ -1068,6 +1070,10 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 None => existing.as_ref().map_or(0, |e| e.vcpus),
                 Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
             };
+            let keep_memory = match obj.get("keep_memory") {
+                Some(v) => v.as_bool().ok_or("invalid 'keep_memory'")?,
+                None => existing.as_ref().is_none_or(|e| e.keep_memory),
+            };
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
             let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
@@ -1090,7 +1096,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
-            .map(|e| e.with_clipboard_policy(clipboard_policy))
+            .map(|e| e.with_clipboard_policy(clipboard_policy).with_keep_memory(keep_memory))
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;

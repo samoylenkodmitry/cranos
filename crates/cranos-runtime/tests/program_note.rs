@@ -109,20 +109,31 @@ fn a_full_index_of_an_older_system_keeps_its_entries_and_notes() {
 
 #[test]
 fn the_index_has_places_for_many_programs() {
-    let mut index = SnapshotStoreIndex::default();
     let name = |i: u64| format!("a-program/with-a-name~{i:016x}");
-    for i in 0..100 {
-        let (offset, _) = index.make_room(1 << 40, UNIT, &name(i)).unwrap();
-        index.add_copy(SnapshotStoreSlot { offset, ..slot(&name(i), 1, 1) }, i, i % 2 == 0);
-        let page = encode_store_index(&index).unwrap();
-        assert_eq!(decode_store_index(&page).unwrap().slots, index.slots, "{i}");
+    let check = |index: &SnapshotStoreIndex| {
+        let page = encode_store_index(index).unwrap();
+        let read = decode_store_index(&page).unwrap();
+        assert_eq!((&read.slots, &read.clean, read.wiping), (&index.slots, &index.clean, index.wiping));
         // An older CranOS reads the first entries.
         assert_eq!(page[12] as usize, index.slots.len().min(16));
-    }
-    assert!((20..=MAX_SNAPSHOT_STORE_SLOTS).contains(&index.slots.len()), "{}", index.slots.len());
-    let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
-    for slot in &index.slots {
-        assert_eq!(read.is_prepared(&slot.app_key), index.is_prepared(&slot.app_key), "{}", slot.app_key);
+        for slot in &index.slots {
+            assert_eq!(read.is_prepared(&slot.app_key), index.is_prepared(&slot.app_key), "{}", slot.app_key);
+        }
+    };
+    // The switch "Keep programs after a close" is off for the programs with so many names.
+    for marks in [0, 64] {
+        let clean = (0..marks).map(|i| u64::MAX - i).collect();
+        let mut index = SnapshotStoreIndex { clean, ..Default::default() };
+        for i in 0..100 {
+            let (offset, _) = index.make_room(1 << 40, UNIT, &name(i)).unwrap();
+            index.add_copy(SnapshotStoreSlot { offset, ..slot(&name(i), 1, 1) }, i, i % 2 == 0);
+            check(&index);
+        }
+        assert!((20..=MAX_SNAPSHOT_STORE_SLOTS).contains(&index.slots.len()), "{}", index.slots.len());
+        // The person switches the memory of more programs off while the index is full.
+        index.clean = (0..64).collect();
+        index.wiping = true;
+        check(&index);
     }
 }
 
@@ -208,4 +219,23 @@ fn a_copy_of_the_person_replaces_a_prepared_one() {
     assert!(index.note("other").unwrap().refuses(3, 5) && !index.note("other").unwrap().refuses(4, 5));
     index.add_copy(slot("other", 9, 1), 4, true);
     assert_eq!(index.note("other").unwrap().refused, 0);
+}
+
+#[test]
+fn a_program_without_saved_memory_loses_its_prepared_copy() {
+    use cranos_runtime::kept_memory::Rules;
+    let rules = |keeps| Rules::new(vec![("last".into(), keeps)]);
+    let mut index = full();
+    assert_eq!(index.begin_wipe(&rules(false)), Some(vec!["last".into()]));
+    index.wiping = false;
+    assert!(!index.is_prepared("last") && !index.needs_wipe(&rules(false)));
+    // The marks and the notes stand behind the entries.
+    let stored = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert_eq!((&stored.clean, stored.notes.len()), (&index.clean, index.notes.len()));
+    assert_eq!(stored.note("last"), index.note("last"));
+
+    // The switch goes on, and a preparation begins. Its first chunks can lie on the disk without an entry.
+    assert!(index.make_room_for_prepared(9 * UNIT, UNIT, "last", 15).is_some());
+    assert!(!index.needs_wipe(&rules(true)));
+    assert!(index.needs_wipe(&rules(false)));
 }

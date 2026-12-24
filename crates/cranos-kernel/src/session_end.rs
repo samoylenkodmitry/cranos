@@ -222,6 +222,13 @@ pub fn memory_name(entry: &Entry) -> String {
     own_name(entry)
 }
 
+/// All names that a copy of this program can have: alone and with the other programs of its home. The
+/// profiles and the catalog do not change at the same moment.
+pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> {
+    let host = entry.group_host().filter(|host| host.home_dir.is_some());
+    [Some(own_name(entry)), host.map(|host| own_name(&host))].into_iter().flatten()
+}
+
 /// The name of one program, also when it shares its guest with others.
 pub fn own_name(entry: &Entry) -> String {
     use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};

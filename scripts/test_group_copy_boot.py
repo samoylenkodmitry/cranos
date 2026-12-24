@@ -9,6 +9,8 @@
 4. Quit keeps nothing. The next start is new.
 5. CranOS then prepares the last used program. The next start continues it. Another program of the container
    starts there too, and the prepared one ends.
+6. A person switches the saved memory off for the second program. This counts for the whole container: its copy
+   goes away, a close keeps nothing, and CranOS prepares none of its programs.
 """
 import argparse
 from pathlib import Path
@@ -23,6 +25,7 @@ from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_close_copy_boot import wait_for
+from test_guest_notices_boot import press_setting
 from test_linux_base_boot import KEY
 from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd, start_qemu, vfs, wait_present, wait_storage_ready
 from test_rust_app import Desktop
@@ -141,6 +144,27 @@ def second_boot(s, limit, before):
         wait_for("only one program", lambda: list(s.programs()) == [name], 20)
         assert ms < limit, f"{ms:.0f} ms"
         print(f"PASS {name} starts from the program that CranOS prepared, {ms:.0f} ms", flush=True)
+
+    s.close(surface)
+    s.d.post("/desktop", dict(action="open", app="triage"))
+    s.d.press(tag="settings:storage")
+    time.sleep(0.5)
+    press_setting(s.d, "container:edit:1")
+    press_setting(s.d, "container:keep-memory")
+    press_setting(s.d, "container:save")
+    s.d.post("/desktop", dict(action="close", app="triage"))
+    wait_for("switch", lambda: not any(row["keep_memory"] for row in s.d.get("/config")["catalog"]), 10)
+    wait_for("end of the wipe", lambda: not s.copies() and not s.d.get("/vm/snapshots")["store"]["wipes"], 60)
+    surface, _, lines = s.start("alpha")
+    s.runs("alpha")
+    assert "forked 'app:" not in lines and list(s.programs()) == ["alpha"], (lines[-3000:], s.programs())
+    s.end(surface, "close")
+    # A preparation begins 10 seconds after the last request.
+    time.sleep(25)
+    state = s.d.get("/vm/snapshots")
+    assert not s.copies() and not state["saving"] and state["prepare"]["now"] is None, state
+    assert not any("pkg_alpha" in snap["name"] for snap in state["snapshots"]), state
+    print("PASS the switch of one program counts for the whole container", flush=True)
 
 
 def main():

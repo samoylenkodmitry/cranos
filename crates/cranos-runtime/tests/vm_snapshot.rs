@@ -304,7 +304,7 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
                 vcpu_count: 6,
             },
         ],
-        notes: Vec::new(),
+        ..Default::default()
     };
     let page = encode_store_index(&idx).unwrap();
     assert_eq!(page.len(), SNAPSHOT_STORE_INDEX_BYTES);
@@ -642,6 +642,105 @@ fn a_copy_on_the_disk_leaves_the_ram_first() {
     assert_eq!(choose(&[None, None], 100), Take(0));
     // A running guest cannot wait.
     assert_eq!(choose(&[Some(1)], 0), Take(0));
+}
+
+fn rules(rows: &[(&str, bool)]) -> cranos_runtime::kept_memory::Rules {
+    cranos_runtime::kept_memory::Rules::new(rows.iter().map(|(name, keeps)| (String::from(*name), *keeps)).collect())
+}
+
+/// The bytes that a CranOS without the marks reads: the head and the entries.
+fn entries_of(page: &[u8], keys: &[&str]) -> usize {
+    let len = 24 + keys.iter().map(|key| 2 + key.len() + 49).sum::<usize>();
+    assert!(len < page.len() - 32);
+    len
+}
+
+#[test]
+fn an_older_version_reads_an_index_with_marks_as_before() {
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index};
+    let key = |i: usize| format!("{i:0>128}");
+    let slots = (0..16)
+        .map(|i| SnapshotStoreSlot { app_key: key(i), offset: i as u64, vcpu_count: 7, ..Default::default() })
+        .collect();
+    // The largest old index has 16 long names. Each row of the catalog can have two marks.
+    let mut index = SnapshotStoreIndex { seq: 9, slots, ..Default::default() };
+    let old = encode_store_index(&index).unwrap();
+    index.clean = (0..64).map(|i| u64::MAX - i).collect();
+    index.wiping = true;
+    let new = encode_store_index(&index).unwrap();
+    assert_eq!(decode_store_index(&new).unwrap(), index);
+
+    let keys: Vec<String> = (0..16).map(key).collect();
+    let len = entries_of(&old, &keys.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(old[..len], new[..len]);
+    assert!(old[len..old.len() - 32].iter().all(|byte| *byte == 0));
+    // The index of an older version has no marks.
+    let old = decode_store_index(&old).unwrap();
+    assert_eq!((old.slots, old.clean, old.wiping), (index.slots, vec![], false));
+}
+
+#[test]
+fn a_wipe_covers_each_free_block_and_no_block_of_a_copy() {
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot};
+    const MIB: u64 = 1 << 20;
+    let slot = |key: &str, offset: u64, byte_len: u64| SnapshotStoreSlot {
+        app_key: key.into(),
+        offset,
+        byte_len,
+        ..Default::default()
+    };
+    let slots = vec![
+        slot("a/late~1", 20 * MIB, 4 * MIB + 8192),
+        slot("a/first~1", 2 * MIB, 2 * MIB + 4096),
+        slot("a/next~1", 6 * MIB, 6 * MIB),
+        slot("a/off~1", 12 * MIB, 2 * MIB),
+    ];
+    let mut index = SnapshotStoreIndex { slots, ..Default::default() };
+    let off = rules(&[("a/off~1", false), ("a/next~1", true)]);
+    assert!(!index.needs_wipe(&rules(&[("a/off~1", true)])));
+    assert!(!index.needs_wipe(&cranos_runtime::kept_memory::Rules::unknown()));
+    assert!(index.needs_wipe(&off));
+    assert_eq!(index.begin_wipe(&off), Some(vec!["a/off~1".to_string()]));
+    // The same wipe goes on after a pause.
+    assert_eq!(index.begin_wipe(&off), None);
+
+    let (mut at, mut free) = (0, Vec::new());
+    while let Some((place, len)) = index.next_free(28 * MIB, at, MIB) {
+        assert!(place >= at && len > 0 && len <= MIB && place % 4096 == 0);
+        free.push((place, len));
+        at = place + len;
+    }
+    let is_free = |byte: u64| free.iter().any(|&(place, len)| (place..place + len).contains(&byte));
+    for block in 0..28 * MIB / 4096 {
+        let byte = block * 4096;
+        let used = byte < 2 * MIB
+            || index.slots.iter().any(|s| (s.offset..s.offset + s.byte_len).contains(&byte));
+        assert_eq!(is_free(byte), !used, "block at {byte}");
+    }
+    assert_eq!(index.next_free(28 * MIB, 28 * MIB, MIB), None);
+
+    // The end of the wipe.
+    index.wiping = false;
+    assert!(!index.needs_wipe(&off));
+    // A program without an older copy joins.
+    assert!(index.needs_wipe(&rules(&[("a/off~1", false), ("a/more~1", false)])));
+    // The person switches the copy on and later off again. The chunks of a copy can reach the disk
+    // without an entry.
+    assert!(index.make_room(28 * MIB, MIB, "a/off~1").is_some());
+    assert!(!index.needs_wipe(&rules(&[("a/off~1", true)])));
+    assert!(index.needs_wipe(&off));
+}
+
+#[test]
+fn a_copy_that_begins_during_a_wipe_needs_another_wipe_later() {
+    use cranos_runtime::vm_snapshot::SnapshotStoreIndex;
+    let (off, on) = (rules(&[("a/x~1", false)]), rules(&[("a/x~1", true)]));
+    let mut index = SnapshotStoreIndex::default();
+    assert_eq!(index.begin_wipe(&off), Some(vec![]));
+    assert!(index.make_room(1 << 30, 1 << 20, "a/x~1").is_some());
+    index.wiping = false;
+    assert!(!index.needs_wipe(&on));
+    assert!(index.needs_wipe(&off));
 }
 
 /// A boot test stores such memory. CranOS must read it like its own.

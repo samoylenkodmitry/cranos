@@ -169,6 +169,17 @@ pub(crate) fn saved(binding: Binding) -> Result<Option<SavedGroup>, &'static str
     group.table.saved().map(Some).ok_or("a program of the container starts or ends")
 }
 
+/// A program of the catalog that belongs to the shared container `surface`.
+pub(crate) fn member(catalog: &[Entry], surface: u64) -> Option<&Entry> {
+    let groups = GROUPS.lock();
+    let group = groups.iter().find(|g| g.binding.surface == surface)?;
+    let is_member = |entry: &&Entry| {
+        let name = entry.share_group.as_deref();
+        name.is_some_and(|name| group.is_host(name, entry.image(), entry.home_dir.as_deref()))
+    };
+    catalog.iter().find(is_member)
+}
+
 /// The guest `binding` continues from its saved memory with these programs. Returns the state before for
 /// [`start_again`].
 pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup, prepared: bool) -> Option<ZygoteGroupTable> {

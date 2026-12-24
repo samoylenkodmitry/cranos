@@ -5618,7 +5618,11 @@ pub async fn run_installed_with_handoff_mode(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
+        // A program that keeps no memory has no old one to miss.
+        home_number = Some(match target.keep_memory {
+            true => crate::home_mark::start(&app_key, &folder, &target.label).await,
+            false => 0,
+        });
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5760,11 +5764,13 @@ pub async fn run_installed_with_handoff_mode(
     let is_zygote = target.program() == "zygote";
     let is_group = is_zygote && crate::zygote_bridge::has_own_programs(id);
     let saves = !is_zygote || is_group;
-    // Mount grants and ephemeral Temporary overrides of persistent-home apps skip app close-snapshots so
-    // they always start fresh and never clobber Saved state. A copy of one processor has no table of the
-    // programs of a group.
-    let allow_app_snap =
-        !ephemeral && target.mounts.is_empty() && (!is_zygote || is_group && requested_vcpus >= 2);
+    // Mount grants can change between launches. A Temporary start of a program with a saved home always
+    // starts new and never replaces the saved state. The memory of a program with the switch off never
+    // becomes a copy. A copy of one processor has no table of the programs of a group.
+    let allow_app_snap = !ephemeral
+        && target.mounts.is_empty()
+        && target.keep_memory
+        && (!is_zygote || is_group && requested_vcpus >= 2);
     let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
     crate::vm_snapshot_host::make_room(&keep_snap, guest_mem_mib.min(2048) << 20).await;
     // A kept program continues with the size that it has, unless the person chose another one.

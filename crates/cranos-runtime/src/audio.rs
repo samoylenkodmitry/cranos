@@ -7,6 +7,7 @@ pub mod mic;
 pub mod mixer;
 pub mod player;
 pub mod retry;
+pub mod spare_core;
 
 /// Target audio output route managed centrally by CranOS (shared by native apps, containers, and CranVR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

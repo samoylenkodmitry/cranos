@@ -4,6 +4,8 @@
 files   test_home_files.c runs in a folder home and in a mounted folder. Every check must pass. The
         folder with the hidden files must be gone at the end. A file that an earlier guest left there
         must go at the start. A new one in the mounted folder must stay, because another guest can use it.
+        The guest asks for a name until CranOS makes the file. It must see the file after one second at
+        the latest, because it keeps the answer for a missing name for one second.
 memory  A program has a deleted file open. A click closes its window and CranOS keeps its memory. After
         the next start the program must still read the file. Its end must delete the file.
 
@@ -26,6 +28,9 @@ from test_pooled_vfs_boot import (
 HIDDEN = ".cran-save-open"
 HOME, DOCS = "/vol0/homes/files", "/vol0/docs"
 FILES = """#!/bin/bash
+cd "$HOME" && echo yes >asked
+while [[ ! -e from-files ]]; do sleep .02; done
+echo yes >seen
 cd "$HOME" && /mnt/home_files 2>in-home
 cd /host/docs && /mnt/home_files 2>"$HOME/in-mount"
 echo done >"$HOME/done"
@@ -96,14 +101,21 @@ def files(d):
         must(vfs(d, "mkdir", f"{folder}/{HIDDEN}"))
         must(vfs(d, "write", f"{folder}/{HIDDEN}/{now:x}-1f-1", "left by another guest"))
     start_entry(d, 0, saved=True)
+    wait("question of the guest", 30, lambda: text(d, f"{HOME}/asked"))
+    time.sleep(0.5)
+    must(vfs(d, "write", f"{HOME}/from-files", "a new file"))
+    began = time.monotonic()
+    wait("answer of the guest", 20, lambda: text(d, f"{HOME}/seen"))
+    seen = time.monotonic() - began
+    print(f"  the guest sees a new file of CranOS after {seen:.1f} s", flush=True)
     wait("end of the checks", 90, lambda: text(d, f"{HOME}/done"))
     wait("end of the guest", 20, lambda: not d.get("/vm/window")["active"])
-    faults = []
+    faults = [] if seen < 2 else [f"the guest sees a new file only after {seen:.1f} s"]
     for place in ("in-home", "in-mount"):
         results = re.findall(r"REPORT ([a-z-]+)=([^\n]*)", text(d, f"{HOME}/{place}"))
         print(f"  {place}: " + ", ".join(f"{name} {result}" for name, result in results), flush=True)
-        assert len(results) == 9, text(d, f"{HOME}/{place}")
-        faults += [f"{place} {name}: {result}" for name, result in results if result != "ok"]
+        assert len(results) == 10, text(d, f"{HOME}/{place}")
+        faults += [f"{place} {name}: {result}" for name, result in results if not result.endswith("ok")]
     if names(d, f"{HOME}/{HIDDEN}") is not None:
         faults.append(f"hidden files in the home: {names(d, f'{HOME}/{HIDDEN}')}")
     if names(d, f"{DOCS}/{HIDDEN}") != [f"{now:x}-1f-1"]:

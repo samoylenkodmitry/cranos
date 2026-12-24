@@ -915,10 +915,44 @@ fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHa
         .collect()
 }
 
-fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
-    let here = full_path(&state.current_path);
+/// The disk of a path.
+fn volume_of<'a>(volumes: &'a [Volume], path: &str) -> Option<&'a Volume> {
+    let here = format!("{}/", full_path(path).trim_end_matches('/'));
+    volumes.iter().find(|volume| here.starts_with(&format!("{}/", volume.root.trim_end_matches('/'))))
+}
+
+/// The disk and the folders down to the folder of the window, each with its path.
+fn steps(state: &FilesUiState, volume: Option<&Volume>) -> Vec<(String, String)> {
+    let (root, name) = volume.map_or(("/", "Files"), |v| (v.root.as_str(), v.name.as_str()));
+    let mut steps = crumbs(&full_path(&state.current_path), root);
+    if state.level != Level::Folder && steps.len() > 2 {
+        // The person sees one folder in place of the two folders of the Trash.
+        steps.remove(1);
+        steps[1].0 = "Trash".into();
+    }
+    steps[0].0 = name.into();
+    steps
+}
+
+/// Text in the title bar, like `PHOTOS/pictures`.
+pub fn title(state: &FilesUiState, disks: Disks) -> String {
     let volumes = volumes(disks, sticks::rows());
-    let volume = volumes.iter().find(|v| format!("{}/", here.trim_end_matches('/')).starts_with(&format!("{}/", v.root.trim_end_matches('/'))));
+    let names: Vec<String> = steps(state, volume_of(&volumes, &state.current_path)).into_iter().map(|(name, _)| name).collect();
+    names.join("/")
+}
+
+/// The Trash behind the last row of the sidebar: the one of this disk, or else the one of the first
+/// Linux disk. So the row stays in its place when a person looks at a disk without a Trash.
+fn trash_place(state: &FilesUiState, here: Option<&DiskPlace>, disks: Disks) -> Option<DiskPlace> {
+    match here {
+        Some(here) if state.closed.is_none() || state.level != Level::Folder => Some(trash_files(here.vol())),
+        _ => (disks.inside[0] > 0).then(|| trash_files("vol0")),
+    }
+}
+
+fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
+    let volumes = volumes(disks, sticks::rows());
+    let volume = volume_of(&volumes, &state.current_path);
     let place = state.place();
     let downloads = download_places(state, place.as_ref(), shared);
     let in_downloads = downloads.iter().any(|place| place.selected);
@@ -933,8 +967,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             eject: v.eject.clone().map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
         })
         .collect();
-    let trash = place.as_ref().map(|place| trash_files(place.vol()));
-    if let Some(trash) = trash.as_ref().filter(|_| state.closed.is_none() || state.level != Level::Folder) {
+    if let Some(trash) = trash_place(state, place.as_ref(), disks) {
         places.push(Place {
             tag: "files:trash".into(),
             name: "Trash".into(),
@@ -945,20 +978,8 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
         });
     }
 
-    let (root, root_name) = volume.map_or(("/", "Files"), |v| (v.root.as_str(), v.name.as_str()));
-    let mut steps = crumbs(&here, root);
-    if state.level != Level::Folder && steps.len() > 2 {
-        // The person sees one folder in place of the two folders of the Trash.
-        steps.remove(1);
-        steps[1].0 = "Trash".into();
-    }
-    let path: Vec<(String, Action)> = steps
-        .into_iter()
-        .map(|(name, full)| {
-            let name = if name.is_empty() { String::from(root_name) } else { name };
-            (name, act(shared, UiAction::FilesNavigate(full)))
-        })
-        .collect();
+    let path: Vec<(String, Action)> =
+        steps(state, volume).into_iter().map(|(name, full)| (name, act(shared, UiAction::FilesNavigate(full)))).collect();
 
     let items: Vec<Item> = state
         .visible()
@@ -1224,22 +1245,24 @@ pub fn sticks_changed(shared: &UiHandle) {
     }
 }
 
-/// Shows a folder. The Trash is empty before its first item, and a program without a download has no
+/// Reads a folder. The Trash is empty before its first item, and a program without a download has no
 /// folder for them.
+fn read_folder(path: &str) -> Result<Vec<FsDirEntry>, Bar> {
+    crate::desktop::list_any_dir(path).or_else(|error| {
+        let place = DiskPlace::parse(&full_path(path)).ok();
+        match place {
+            Some(place) if trash_files(place.vol()) == place && is_missing(path) => Ok(Vec::new()),
+            Some(place) if place.name() == DOWNLOADS && is_missing(path) => Err(Bar::Said("This program has saved no downloads yet.".into())),
+            _ => Err(Bar::Said(format!("The folder did not open: {error}"))),
+        }
+    })
+}
+
+/// Shows a folder.
 pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
-    let read = |path: &str| {
-        crate::desktop::list_any_dir(path).or_else(|error| {
-            let place = DiskPlace::parse(&full_path(path)).ok();
-            match place {
-                Some(place) if trash_files(place.vol()) == place && is_missing(path) => Ok(Vec::new()),
-                Some(place) if place.name() == DOWNLOADS && is_missing(path) => Err(Bar::Said("This program has saved no downloads yet.".into())),
-                _ => Err(Bar::Said(format!("The folder did not open: {error}"))),
-            }
-        })
-    };
     ask(&mut shared.borrow_mut(), async move {
         let listing = match open_stick(&path).await {
-            Ok(()) => read_later(|| read(&path)).await,
+            Ok(()) => read_later(|| read_folder(&path)).await,
             Err(why) => Err(why),
         };
         Found::Folder { path, step: None, listing }
@@ -1252,10 +1275,7 @@ pub fn step(shared: &UiHandle, step: Step) {
     let Some(path) = s.files.step_target(step).cloned() else { return };
     ask(&mut s, async move {
         let listing = match open_stick(&path).await {
-            Ok(()) => {
-                let listing = read_later(|| crate::desktop::list_any_dir(&path)).await;
-                listing.map_err(|error| Bar::Said(format!("The folder did not open: {error}")))
-            }
+            Ok(()) => read_later(|| read_folder(&path)).await,
             Err(why) => Err(why),
         };
         Found::Folder { path, step: Some(step), listing }

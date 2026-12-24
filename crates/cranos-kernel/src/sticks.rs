@@ -166,13 +166,13 @@ fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volu
     }
     let disk = crate::block::usb_disk(number);
     let sector_size = xhci::disk_info(number).map_or(512, |info| info.sector_size);
-    let stick = sticks.add(number, product, volumes);
+    let stick = sticks.add(number, volumes);
     let mut leases = LEASES.lock();
     for named in &stick.volumes {
         let volume = &named.volume;
         crate::kprintln!(
             "[sticks] {} is '{}' ({}, {} MiB) on usb disk {number}, partition {}",
-            named.name, volume.label, volume.fs.label(), volume.len >> 20, volume.part
+            named.name, named.title, volume.fs.label(), volume.len >> 20, volume.part
         );
         let _ = leases.register_partition(PartitionDesc {
             vol_name: named.name.clone(),
@@ -199,9 +199,19 @@ pub fn open_volumes() -> Vec<String> {
     rows().into_iter().filter(|row| row.open && bridge::active_service_vol(&row.vol).is_some()).map(|row| row.vol).collect()
 }
 
+/// Reason why nobody can change files on this volume of a stick.
+pub fn read_only(vol: &str) -> Option<String> {
+    WORK.lock().sticks.find(vol)?.read_only(vol)
+}
+
 /// Returns the place of the storage guest that has this volume.
 pub fn place(vol: &str) -> Option<usize> {
     WORK.lock().sticks.place(vol).ok()
+}
+
+/// Says why this volume has no storage guest. `None` means that it has one.
+pub fn why_gone(vol: &str) -> Option<String> {
+    WORK.lock().sticks.place(vol).err()
 }
 
 /// Opens the stick with this volume. The desktop goes on meanwhile.
@@ -264,7 +274,7 @@ pub async fn eject(vol: &str) -> Result<(), String> {
 
 /// Ejects the stick with this volume and tells the person when it is safe to pull it out.
 pub fn start_eject(vol: &str) {
-    let Some(title) = rows().into_iter().find(|row| row.vol == vol).map(|row| row.title) else { return };
+    let Some(title) = WORK.lock().sticks.find(vol).map(|stick| stick.title()) else { return };
     let vol = String::from(vol);
     JOBS.lock().push(Box::pin(async move {
         say(match eject(&vol).await {
@@ -304,7 +314,7 @@ pub fn status_json() -> String {
         .map(|row| {
             let part = parts.iter().find(|part| part.vol == row.vol);
             let ready = bridge::active_service_vol(&row.vol);
-            let why = if ready.is_some() { None } else { WORK.lock().sticks.place(&row.vol).err() };
+            let why = if ready.is_some() { None } else { why_gone(&row.vol) };
             serde_json::json!({
                 "vol": row.vol, "title": row.title, "fs": part.map(|part| part.fs.as_str()), "mib": part.map(|part| part.mib),
                 "open": row.open, "ends": row.ends, "ready": ready.is_some(), "rw": ready.is_some_and(|(_, rw)| rw), "why": why,

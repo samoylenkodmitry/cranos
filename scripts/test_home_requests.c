@@ -3,7 +3,8 @@
 //
 // Two threads write a file with a new number, give it its name and read it again. The argument is the
 // folder. A wrong text goes to the file "broken". An error of the system is no fault here, because the
-// test takes the disk away. The thread then starts its round again.
+// test takes the disk away. The thread then starts its round again. A third thread asks for the free
+// space all the time. The kernel of the guest keeps no answer to that, so nearly always a request waits.
 #include <X11/Xlib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -70,6 +72,14 @@ static void *use_files(void *which) {
     return NULL;
 }
 
+static void *ask(void *folder) {
+    struct statvfs space;
+    for (;;)
+        if (statvfs(folder, &space))
+            rest(50);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     pthread_t thread;
     if (argc != 2 || chdir(argv[1]))
@@ -77,6 +87,7 @@ int main(int argc, char **argv) {
     note("starts", "start\n");
     for (int i = 0; i < 2; i++)
         pthread_create(&thread, NULL, use_files, &"ab"[i]);
+    pthread_create(&thread, NULL, ask, ".");
     Display *display = XOpenDisplay(NULL);
     if (!display)
         return 4;

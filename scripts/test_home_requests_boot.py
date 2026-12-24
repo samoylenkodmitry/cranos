@@ -151,7 +151,9 @@ def exercise(d, cycles, few_cores):
         close(d, surface, idle)
         rounds(d, PLAIN)
     print(f"  {cycles} closes without kept memory: the files are whole", flush=True)
-    print(f"  all requests: {counts(d)}", flush=True)
+    ends = counts(d)
+    print(f"  all requests: {ends}", flush=True)
+    assert few_cores or ends["stopped"], "no close came during the wait of a request"
 
 
 def main():

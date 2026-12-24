@@ -163,7 +163,12 @@ def shortcuts_with_one_letter(d):
     """R reads the state of the computer again and shows the top of the page."""
     d.layouts("us,ru")
     d.post("/desktop", {"action": "system_tab", "tab": "keyboard"})
-    place = lambda: d.controls(tag="keyboard:add")[0]["y"]
+    # The page is longer than a small window.
+    d.post("/desktop", {"action": "snap", "app": "system", "zone": "top_left"})
+    d.control(tag="keyboard:add")
+    time.sleep(1)
+    # A control outside of the window has no place.
+    place = lambda: next((c["y"] for c in d.controls(tag="keyboard:add")), -1)
     top = place()
     for layout in ("us", "ru"):
         d.state(keyboard_layout=layout)

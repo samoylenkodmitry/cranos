@@ -2,6 +2,7 @@
 """Turn CranOS off with "Save and Shut Down" or restart it. The open programs must come back.
 
 Two programs show the typed text in the title of their window. A program that starts new has no text.
+Notes has a home folder on another disk and writes a line there at each new start. Letters has no home.
 Each case starts CranOS again with the same disks.
 
 normal: both programs and a window of CranOS come back at their places, after a shutdown and after a
@@ -14,8 +15,10 @@ full: the disk has no place for the memory. "Cancel" brings the programs back fr
   Anyway" starts them new.
 image: another image of the programs lies on the disk.
 missing: the disk with the memory is not there, with both answers of the person.
-layout: another CranOS has another number for the devices of a guest. Give it with --other-layout.
-older: the memory comes from an older CranOS. Give it with --older.
+layout: another CranOS has another GUEST_LAYOUT. It must run no copy. Give it with --other-layout.
+older: the copies come from a CranOS without this number. The next one starts the closed programs new and
+  leaves the home as it was. Give the old one with --older.
+newer: another CranOS with the same number goes on with the copies. Give it with --newer.
 
 It needs the same tools as test_guest_windows_boot.py."""
 import argparse
@@ -32,16 +35,19 @@ from fault_disk import FaultDisk
 from linux_guest import start_entry
 from make_usb_image import build_image
 from test_close_boot import Person
+from test_pooled_vfs_boot import build_storage_initrd
 from test_ext4_boot import build_gpt_ext4_disk
 from test_guest_windows_boot import START, build_desktop, wait_windows, windows
 from test_shell_boot import turns_off
 from test_task_boot import probe
+from test_uefi_vm_boot import build_ext4_with_files
 
 MIB = 1 << 20
 BLOCK = 4096
 # The first partition of the test disk begins here.
 PARTITION = MIB
 NAMES = {"notes": "Notes", "letters": "Letters"}
+HOME = "/vol1/notes"
 IN_PLACES = {"Typed abc": (40, 60), "Typed xy": (420, 200)}
 EMPTIED = "[reopen] the list has 0 program(s)"
 LISTED = re.compile(r"\[reopen\] the list has [1-9]")
@@ -110,6 +116,12 @@ class Desk(Person):
     def turns_off(self):
         turns_off(self.client, self.log_path, lambda: None)
 
+    def new_starts(self):
+        """The number of the new starts of Notes, from its home."""
+        reply = self.post("/storage/vfs", dict(action="read", path=f"{HOME}/starts"))
+        assert reply["ok"], reply
+        return reply["text"].count("start")
+
     def question(self, text):
         self.wait(text, lambda: any(text in c["label"] for c in self.controls()), 90)
 
@@ -117,19 +129,24 @@ class Desk(Person):
 class Computer:
     def __init__(self, tmp, args):
         self.tmp, self.args = tmp, args
-        self.esp, self.disk, self.cfg = tmp / "esp.img", tmp / "disk.img", tmp / "LINUX.CFG"
+        self.esp, self.disk, self.homes = tmp / "esp.img", tmp / "disk.img", tmp / "homes.img"
         self.starts = 0
-        self.cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in NAMES.items()))
+        (tmp / "LINUX.CFG").write_text(f"desktop notes+home=dir:{HOME} Notes\ndesktop letters Letters\n")
+        build_storage_initrd(tmp / "STORAGE.CPO")
         typing = START.replace("{arguments}", "typing")
-        self.image = build_desktop(tmp, args.bundle, [], scripts=dict.fromkeys(NAMES, typing), own_tools=False)
+        note = typing.replace("set -euo pipefail\n", 'set -euo pipefail\necho start >>"$HOME/starts"\n')
+        assert note != typing
+        self.image = build_desktop(tmp, args.bundle, [], scripts={"notes": note, "letters": typing}, own_tools=False)
+        (tmp / "diary").write_text("a file from before\n")
+        build_ext4_with_files(self.homes, {"notes/diary": tmp / "diary"})
         # Every image of CranOS gets the same size, so one can take the place of another.
-        self.size = max(efi.stat().st_size for efi in (args.efi, args.older, args.other_layout) if efi)
+        self.size = max(efi.stat().st_size for efi in (args.efi, args.older, args.newer, args.other_layout) if efi)
         self.new_boot_disk(args.efi)
         self.build_disk(self.disk, 4096)
 
     def build_disk(self, disk, store_mib):
         store = self.tmp / "snapshots.img"
-        others = {}
+        others = {"cranos/vmlinuz-cranos-storage": self.args.storage_kernel}
         if store_mib:
             with store.open("wb") as file:
                 for _ in range(store_mib):
@@ -148,7 +165,8 @@ class Computer:
         padded = self.tmp / "cranos.efi"
         padded.write_bytes(self.padded(efi))
         build_image(str(padded), str(self.esp), None, extra_esp_files=[
-            ("CRANOSBL.CPO", str(self.args.initrd)), ("LINUX.CFG", str(self.cfg))])
+            ("CRANOSBL.CPO", str(self.args.initrd)),
+            *((name, str(self.tmp / name)) for name in ("LINUX.CFG", "STORAGE.CPO"))])
         self.efi_at = self.esp.read_bytes().index(padded.read_bytes())
 
     def install(self, efi):
@@ -174,7 +192,8 @@ class Computer:
         disk = self.disk if disk is None else disk
         capture = self.args.capture
         try:
-            result = probe(self.tmp, esp or self.esp, model_disk=disk or None, **machine,
+            result = probe(self.tmp, esp or self.esp, model_disk=disk or None, volumes=[self.homes], cpus=4,
+                           memory_mib=8192, **machine,
                            exercise=lambda port: case(Desk(CranosClient("127.0.0.1", port), log, capture)))
         finally:
             shutil.copyfile(log, capture / f"{self.starts:02}-{label}.log")
@@ -411,41 +430,65 @@ def layout(pc):
     pc.save()
     pc.install(pc.args.other_layout)
     pc.start("layout", starts_new)
-    pc.install(pc.args.efi)
-    print("PASS a copy for other devices of a guest does not run", flush=True)
+    print("PASS a copy with another number does not run", flush=True)
+
+
+def closes(d):
+    """Close both programs. Their copies go to the disk."""
+    d.two_programs()
+    for host in list(windows(d)):
+        d.press(tag="window:close", window_id=host)
+    d.shows()
+    d.wait("the copies", lambda: len(d.get("/vm/snapshots")["store"]["slots"]) == 2
+           and not d.get("/vm/snapshots")["saving"], 60)
+    assert d.new_starts() == 1
+    d.post("/storage/service/stop", {})
 
 
 def older(pc):
     pc.install(pc.args.older)
-
-    def closes(d):
-        d.two_programs()
-        for host in list(windows(d)):
-            d.press(tag="window:close", window_id=host)
-        d.shows()
-        d.wait("the copies", lambda: d.log().count("persisted") >= 2 and not d.get("/vm/snapshots")["saving"], 60)
-
     pc.start("older", closes)
     pc.install(pc.args.efi)
+
+    def refuses(d):
+        d.stays()
+        for name, others in (("notes", []), ("letters", ["Typed "])):
+            d.open(name)
+            d.shows("Typed ", *others)
+        # Nobody waits for the open work of a closed program.
+        assert "changed after its memory was saved" not in d.log(), d.log()[-3000:]
+        assert not d.get("/vm/snapshots")["store"]["slots"], d.get("/vm/snapshots")
+        assert d.new_starts() == 2
+        diary = d.post("/storage/vfs", dict(action="read", path=f"{HOME}/diary"))
+        assert diary["text"] == "a file from before\n", diary
+
+    pc.start("this", refuses)
+    print("PASS a copy without a number does not run, and the home stays", flush=True)
+
+
+def newer(pc):
+    pc.start("this", closes)
+    pc.install(pc.args.newer)
     pc.start("newer", lambda d: (by_hand(d, "notes", "Typed abc"), by_hand(d, "letters", "Typed xy", ["Typed abc"]),
                                  d.type("Typed abc", "d")))
-    print("PASS a copy of an older CranOS goes on in this one", flush=True)
+    print("PASS a copy goes on under another CranOS with the same number", flush=True)
 
 
-CASES = {case.__name__: case for case in (normal, power, stale, full, image, missing, layout, older)}
+CASES = {case.__name__: case for case in (normal, power, stale, full, image, missing, layout, older, newer)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for key in ("efi", "kernel", "initrd", "bundle", "capture"):
+    for key in ("efi", "kernel", "storage-kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--other-layout", type=Path, help="this CranOS with another GUEST_LAYOUT")
-    parser.add_argument("--older", type=Path, help="an older CranOS")
+    parser.add_argument("--older", type=Path, help="a CranOS from before GUEST_LAYOUT")
+    parser.add_argument("--newer", type=Path, help="another CranOS with the same GUEST_LAYOUT")
     parser.add_argument("--case", action="append", choices=CASES, help="without it all cases run")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
-    cases = args.case or [name for name in CASES
-                          if (name != "layout" or args.other_layout) and (name != "older" or args.older)]
+    given = dict(layout=args.other_layout, older=args.older, newer=args.newer)
+    cases = args.case or [name for name in CASES if given.get(name, True)]
     for name in cases:
         print(f"--- {name}", flush=True)
         with tempfile.TemporaryDirectory(prefix="cranos-reopen-") as directory:

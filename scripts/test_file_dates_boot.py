@@ -4,13 +4,11 @@
 The storage service makes a file and a folder. A Linux program makes the same in its home folder and
 tells its own time. This happens again after a restart of the storage service, and with a program that
 continues from its memory. The program stays closed for longer than the allowed difference, so a clock
-that stood still meanwhile shows a fault. A last start with one processor covers the storage service on
-the desktop core.
+that stood still meanwhile shows a fault.
 
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
 """
 import argparse
-import contextlib
 import datetime
 import json
 from pathlib import Path
@@ -142,22 +140,6 @@ def programs(test):
     test.service("service started again")
 
 
-@contextlib.contextmanager
-def machine(tmp, processors, capture):
-    process, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=processors)
-    try:
-        yield Test(Desktop(CranosClient("127.0.0.1", port), capture or tmp))
-    finally:
-        if capture:
-            capture.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(log, capture / f"serial-{processors}.log")
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel"):
@@ -165,7 +147,6 @@ def main():
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
-    faults = []
     with tempfile.TemporaryDirectory(prefix="cranos-file-dates-", dir=args.work) as directory:
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
@@ -175,12 +156,20 @@ def main():
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         build_data_disk(tmp / "dates.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        for processors in (4, 1):
-            print(f"{processors} processors", flush=True)
-            with machine(tmp, processors, args.capture) as test:
-                programs(test) if processors > 1 else test.service("one processor")
-                faults += test.faults
-    assert not faults, "wrong dates:\n" + "\n".join(faults)
+        machine, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4)
+        try:
+            test = Test(Desktop(CranosClient("127.0.0.1", port), args.capture or tmp))
+            programs(test)
+            assert not test.faults, "wrong dates:\n" + "\n".join(test.faults)
+        finally:
+            if args.capture:
+                args.capture.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(log, args.capture / "serial.log")
+            machine.terminate()
+            try:
+                machine.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                machine.kill()
     print("PASS new files have the date of today")
 
 

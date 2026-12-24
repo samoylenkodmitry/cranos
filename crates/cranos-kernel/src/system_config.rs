@@ -1,6 +1,6 @@
 //! Persistent CranOS system configuration, storage inventory, and live sync.
 //!
-//! Backs `/esp/CRANCFG.DAT` via `fat32::write_file_safe` (CoW + `.BAK` + readback verify)
+//! Backs `/esp/CRANCFG.DAT` via `fat32::save` (CoW + `.BAK` + readback verify, in the background)
 //! and bridges container persistence defaults, verified `CRANVOL1` home volumes, and CranVR
 //! streaming/floor settings between the desktop UI, `/config` HTTP API, and `vr_host`.
 
@@ -229,7 +229,7 @@ pub fn apply_vr_floor(raw_y: f32) -> f32 {
 
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
-    fat32::write_file_safe(STORE_PATH, &bytes)
+    fat32::save(STORE_PATH, &bytes)
         .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
     *CONFIG.lock() = next.clone();
     Ok(next)

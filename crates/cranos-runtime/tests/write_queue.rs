@@ -1,0 +1,108 @@
+use cranos_runtime::write_queue::{Change, FULL, WriteQueue};
+
+fn change(path: &str, data: &str) -> Change {
+    Change { path: path.into(), data: data.as_bytes().into() }
+}
+
+fn write(queue: &mut WriteQueue) -> Option<String> {
+    let change = queue.begin()?;
+    assert!(queue.begin().is_none(), "one change at a time");
+    assert_eq!(queue.end(Ok(())), Some(change.clone()));
+    Some(format!("{}={}", change.path, String::from_utf8_lossy(&change.data)))
+}
+
+fn newest(queue: &WriteQueue, path: &str) -> Option<String> {
+    queue.newest(path).map(|data| String::from_utf8_lossy(data).into_owned())
+}
+
+#[test]
+fn changes_of_one_file_in_a_row_become_one_write() {
+    let mut queue = WriteQueue::new();
+    for volume in 0..50 {
+        queue.push(change("/esp0/SOUND.CFG", &volume.to_string())).unwrap();
+    }
+    assert_eq!(newest(&queue, "/esp0/sound.cfg").as_deref(), Some("49"));
+    assert_eq!(write(&mut queue).as_deref(), Some("/esp0/SOUND.CFG=49"));
+    assert!(queue.is_empty() && queue.begin().is_none());
+    assert_eq!(newest(&queue, "/esp0/SOUND.CFG"), None);
+}
+
+#[test]
+fn a_change_never_joins_a_write_that_has_begun() {
+    let mut queue = WriteQueue::new();
+    queue.push(change("A", "1")).unwrap();
+    assert_eq!(queue.begin(), Some(change("A", "1")));
+    queue.push(change("A", "2")).unwrap();
+    queue.push(change("A", "3")).unwrap();
+    assert_eq!(newest(&queue, "A").as_deref(), Some("3"));
+    assert_eq!(queue.end(Ok(())), Some(change("A", "1")));
+    assert_eq!(newest(&queue, "A").as_deref(), Some("3"));
+    assert_eq!(write(&mut queue).as_deref(), Some("A=3"));
+    assert!(queue.is_empty());
+}
+
+/// A record names an image. It must not reach the disk before the image.
+#[test]
+fn files_keep_their_order() {
+    let mut queue = WriteQueue::new();
+    for (path, data) in [("RECORD", "0"), ("IMAGE", "1"), ("RECORD", "1"), ("IMAGE", "2"), ("RECORD", "2")] {
+        queue.push(change(path, data)).unwrap();
+    }
+    let order: Vec<_> = std::iter::from_fn(|| write(&mut queue)).collect();
+    assert_eq!(order, ["RECORD=0", "IMAGE=1", "RECORD=1", "IMAGE=2", "RECORD=2"]);
+}
+
+#[test]
+fn each_change_has_a_result() {
+    let mut queue = WriteQueue::new();
+    let mut push = |queue: &mut WriteQueue, path| {
+        queue.push(change(path, "x")).unwrap();
+        queue.number()
+    };
+    let (one, two, joined) = (push(&mut queue, "A"), push(&mut queue, "B"), push(&mut queue, "B"));
+    let last = push(&mut queue, "C");
+    assert_eq!([one, two, joined, last].map(|n| queue.result(n)), [None; 4]);
+    write(&mut queue);
+    assert_eq!([one, two, joined].map(|n| queue.result(n)), [Some(Ok(())), None, None]);
+    queue.begin();
+    assert_eq!(queue.end(Err("no answer")), Some(change("B", "x")));
+    assert_eq!([one, two, joined].map(|n| queue.result(n)), [Some(Ok(())), Some(Err("no answer")), Some(Err("no answer"))]);
+    // The next file still goes to the disk.
+    assert_eq!(queue.result(last), None);
+    write(&mut queue);
+    assert_eq!(queue.result(last), Some(Ok(())));
+}
+
+#[test]
+fn a_full_queue_refuses_a_change_and_keeps_the_others() {
+    let mut queue = WriteQueue::new();
+    let mut taken = 0;
+    while queue.push(change(&format!("F{taken}"), "x")).is_ok() {
+        taken += 1;
+        assert!(taken < 1000);
+    }
+    assert_eq!(queue.push(change("G", "x")), Err(FULL));
+    // The last file can still change. It takes no new place.
+    let last = format!("F{}", taken - 1);
+    queue.push(change(&last, "y")).unwrap();
+    assert_eq!(newest(&queue, &last).as_deref(), Some("y"));
+    let big = Change { path: "BIG".into(), data: vec![0; 17 << 20].into() };
+    let mut queue = WriteQueue::new();
+    queue.push(change("A", "1")).unwrap();
+    assert_eq!(queue.push(big), Err(FULL));
+    assert_eq!(write(&mut queue).as_deref(), Some("A=1"));
+}
+
+#[test]
+fn a_cleared_queue_starts_again() {
+    let mut queue = WriteQueue::new();
+    queue.push(change("A", "1")).unwrap();
+    queue.begin();
+    queue.push(change("B", "1")).unwrap();
+    queue.clear();
+    assert!(queue.is_empty() && queue.end(Ok(())).is_none());
+    queue.push(change("C", "1")).unwrap();
+    assert_eq!(queue.result(queue.number()), None);
+    assert_eq!(write(&mut queue).as_deref(), Some("C=1"));
+    assert_eq!(queue.result(queue.number()), Some(Ok(())));
+}

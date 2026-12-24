@@ -76,14 +76,13 @@ pub fn load_vr_settings(sys_vr: &VrConfig) -> AppSettings {
     settings
 }
 
-/// Crash-safely persists `settings` to `/esp/CRANVR.JSN` preserving unknown/unreadable entries.
+/// Persists `settings` to `/esp/CRANVR.JSN` in the background and keeps unknown and unreadable entries.
 pub fn save_vr_settings(settings: &AppSettings) -> Result<(), String> {
     let existing = fat32::read_file(VR_SETTINGS_ESP_PATH, MAX_VR_SETTINGS_BYTES)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok());
     let text = settings.file_text(existing.as_deref())?;
-    fat32::write_file_safe(VR_SETTINGS_ESP_PATH, text.as_bytes())
-        .map(|_| ())
+    fat32::save(VR_SETTINGS_ESP_PATH, text.as_bytes())
         .map_err(|e| format!("ESP CranVR settings write failed: {e}"))
 }
 

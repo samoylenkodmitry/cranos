@@ -2638,6 +2638,12 @@ fn kernel_main(
         // before idle. ready_before_idle checks any new transfers below.
         cpu::poll_rate();
         nvme::background::poll();
+        fat32::poll();
+        while let Some((path, why)) = fat32::take_failure() {
+            let mut s = shared.borrow_mut();
+            s.desktop.show_toast(cranos_runtime::user_message::file_not_saved(&path, why), cpu::now_nanos());
+            s.notify();
+        }
         guest_volume::poll_closing();
         toolchain::poll();
 

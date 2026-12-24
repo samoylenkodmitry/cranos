@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Change settings on a boot disk that needs two seconds for each flush.
+
+A person drags the volume with the pointer. The desktop must go on while the disk writes, and the disk gets the
+last volume. A restart directly after a change waits for the disk. A power cut in the middle of a change leaves
+the old settings or the new ones. A disk that takes no file gives a message on the screen.
+
+The test uses KVM and a disk image. The disk is a program on this machine.
+"""
+import argparse
+from pathlib import Path
+import tempfile
+import time
+
+from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
+from make_usb_image import build_image
+from test_esp_power_boot import check_image
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+FLUSH_SECONDS = 2
+STEPS = 50
+
+
+def wait(check, message, timeout=60):
+    end = time.monotonic() + timeout
+    while not (value := check()):
+        assert time.monotonic() < end, message() if callable(message) else message
+        time.sleep(0.05)
+    return value
+
+
+class Sound:
+    """The page Sound of System Settings."""
+
+    def __init__(self, port):
+        self.d = Desktop(CranosClient("127.0.0.1", port), None)
+        self.d.post("/desktop", dict(action="open", app="audio"))
+        self.slider = self.d.control(tag="sound:volume")
+        self.longest = 0
+
+    def volume(self):
+        return self.d.get("/audio")["volume_pct"]
+
+    def saving(self):
+        """Some settings are not on the disk yet."""
+        reply = self.d.get("/desktop/pause")
+        self.longest = max(self.longest, reply["longest_us"] / 1000)
+        return reply["saving"]
+
+    def pause(self):
+        """The longest time between two passes of the desktop core since the last call, in ms."""
+        self.saving()
+        longest, self.longest = self.longest, 0
+        return longest
+
+    def drag(self, start, end, steps):
+        """Drag the knob between two places. 0 is the left end of the slider and 1 the right one."""
+        left, width, y = self.slider["x"], self.slider["w"], round(self.slider["y"] + self.slider["h"] / 2)
+
+        def mouse(action, part):
+            x = round(left + width * (0.05 + 0.9 * part))
+            self.d.post("/input", dict(type="mouse", button=1, action=action, x=x, y=y))
+
+        seen = set()
+        mouse("down", start)
+        for step in range(1, steps + 1):
+            mouse("move", start + (end - start) * step / steps)
+            seen.add(self.volume())
+        mouse("up", end)
+        time.sleep(0.2)
+        return seen | {self.volume()}
+
+
+def run(efi, tmp):
+    image = tmp / "esp.img"
+    build_image(str(efi), str(image), None)
+    disk = FaultDisk(image, tmp / "disk")
+    log = tmp / "serial.log"
+    last = None
+
+    def boot(exercise, **options):
+        disk.powered, disk.writable, disk.fail, disk.slow = True, True, set(), {}
+        probe(tmp, disk.uri, exercise=lambda port: exercise(Sound(port)), **options)
+        disk.cut_power()
+        check_image(image, tmp)
+
+    def drag(sound):
+        nonlocal last
+        sound.drag(0.9, 0.2, STEPS)
+        wait(lambda: not sound.saving(), "the fast disk still saves")
+        time.sleep(1)
+        # The picture of the desktop takes this time without a slow disk.
+        sound.pause()
+        sound.drag(0.2, 0.9, STEPS)
+        usual = sound.pause()
+        wait(lambda: not sound.saving(), "the fast disk still saves")
+        disk.slow = {"flush": FLUSH_SECONDS}
+        flushes = disk.count["flush"]
+        sound.pause()
+        start = time.monotonic()
+        seen = sound.drag(0.9, 0.1, STEPS)
+        dragged = time.monotonic() - start
+        assert sound.saving(), "the disk was too fast for this test"
+        wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
+        saved, longest = time.monotonic() - start, sound.pause()
+        print(f"  {len(seen)} volumes in {dragged:.1f} s, on the disk after {saved:.1f} s with "
+              f"{disk.count['flush'] - flushes} flushes of {FLUSH_SECONDS} s", flush=True)
+        print(f"  longest pause of the desktop: {longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
+        assert len(seen) > STEPS // 2, seen
+        assert longest < max(20, usual + 10), (longest, usual)
+        # The first volume and the last one. Each change of a file with its backup needs four flushes.
+        assert disk.count["flush"] - flushes <= 12, disk.count
+        # The change and then the restart, without a pause.
+        sound.drag(0.1, 0.6, 3)
+        last = sound.volume()
+        assert sound.saving()
+        start = time.monotonic()
+        done = sound.d.client.end_session("/reboot", {})
+        assert done["done"], done
+        wait(lambda: "[reboot] DMA quiesced" in log.read_text(errors="replace"), "no restart")
+        print(f"  the restart began {time.monotonic() - start:.1f} s after the last change", flush=True)
+
+    def cut(sound):
+        nonlocal last
+        assert sound.volume() == last, (sound.volume(), last)
+        print(f"  the next start has the last volume, {last} %", flush=True)
+        disk.slow = {"flush": FLUSH_SECONDS}
+        sound.drag(0.6, 0.3, 3)
+        last = {last, sound.volume()}
+        assert len(last) == 2 and sound.saving()
+        # The backup or the file is on its way.
+        time.sleep(FLUSH_SECONDS * 2.5)
+        assert sound.saving()
+        disk.cut_power()
+
+    def fail(sound):
+        assert sound.volume() in last, (sound.volume(), last)
+        print(f"  a power cut in a change left {sound.volume()} % of {sorted(last)}", flush=True)
+        old = sound.volume()
+        disk.fail = {"write"}
+        sound.drag(0.3, 0.8, 3)
+        new = sound.volume()
+        labels = lambda: [c["label"] for c in sound.d.controls()]
+        text = wait(lambda: next((t for t in labels() if "will be lost" in t), None), lambda: f"no message: {labels()}")
+        print(f"  the disk takes no file: {text!r}", flush=True)
+        assert sound.volume() == new != old and not sound.saving()
+        # The next change brings all settings to the disk again.
+        disk.fail = set()
+        code, reply = sound.d.client.post_json("/audio", {"volume_pct": 42})
+        assert code == 200 and not sound.saving(), (code, reply)
+        disk.fail = {"write"}
+        code, reply = sound.d.client.post_json("/audio", {"volume_pct": 43})
+        assert code == 500 and "did not take" in reply, (code, reply)
+
+    def end(sound):
+        assert sound.volume() == 42, sound.volume()
+
+    for exercise in (drag, cut, fail, end):
+        boot(exercise)
+        print(f"  [{exercise.__name__}] done", flush=True)
+    disk.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--efi", required=True, type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="cranos-settings-save-") as directory:
+        run(args.efi, Path(directory))
+    print("PASS the desktop goes on while a slow boot disk takes the settings", flush=True)

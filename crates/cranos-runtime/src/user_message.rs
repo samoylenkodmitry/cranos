@@ -120,6 +120,24 @@ pub fn network_refresh_failure(raw_reason: &str) -> String {
     cap_single_line(&msg, MAX_TOAST_CHARS)
 }
 
+/// The boot disk did not take a file with settings. They work until the next start.
+pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let what = match file.to_ascii_uppercase().as_str() {
+        "CRANCFG.DAT" => String::from("The settings"),
+        "LINUX.CFG" => String::from("The list of programs"),
+        "CRANVR.JSN" => String::from("The settings of CranVR"),
+        "WIFI.KEY" | "WIFI.BAK" => String::from("The Wi-Fi networks"),
+        _ => format!("The file {}", sanitize_short(file, MAX_FILE_CHARS, "of a program")),
+    };
+    let why = if raw_reason.contains("free cluster") || raw_reason.contains("full") {
+        "The boot partition is full."
+    } else {
+        "The boot disk does not work."
+    };
+    cap_single_line(&format!("{what} will be lost at a restart. {why}"), MAX_TOAST_CHARS)
+}
+
 /// Plain-language toast when local GPU activation is blocked by a running graphics app.
 pub fn gpu_busy_notice() -> String {
     String::from("The graphics card is in use by a running program. Close it to use the GPU here.")

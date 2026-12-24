@@ -2,7 +2,7 @@
 //! recording, and non-ADB Quest capture receiver.
 //!
 //! - Host Ed25519 identity (`CRANVR.ID`) and paired headset keys (`CRANVR.KEY`) persist across
-//!   reboots on the EFI System Partition via `fat32::write_file_safe`.
+//!   reboots on the EFI System Partition via `fat32::save`.
 //! - Screenshots, polygon cutouts, MP4 recordings, and synced Quest captures stay in a bounded
 //!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>` without touching or
 //!   risking exhaustion of the boot ESP filesystem.
@@ -63,8 +63,8 @@ pub fn load_or_create_identity() -> Identity {
         }
         Identity::from_seed(seed)
     });
-    match fat32::write_file_safe(IDENTITY_ESP_PATH, &identity.seed()) {
-        Ok(msg) => kprintln!("[vr] persisted host identity: {msg}"),
+    match fat32::save(IDENTITY_ESP_PATH, &identity.seed()) {
+        Ok(()) => kprintln!("[vr] saves the new host identity"),
         Err(err) => kprintln!("[vr] host identity ephemeral (ESP write skipped: {err})"),
     }
     identity
@@ -100,8 +100,8 @@ pub fn save_paired_keys(keys: &[[u8; KEY_LEN]]) {
         text.push_str(&to_hex(key));
         text.push('\n');
     }
-    match fat32::write_file_safe(PAIRED_ESP_PATH, text.as_bytes()) {
-        Ok(msg) => kprintln!("[vr] saved {} paired key(s): {msg}", keys.len()),
+    match fat32::save(PAIRED_ESP_PATH, text.as_bytes()) {
+        Ok(()) => kprintln!("[vr] saves {} paired key(s)", keys.len()),
         Err(err) => kprintln!("[vr] paired key persistence skipped ({err})"),
     }
 }

@@ -703,10 +703,13 @@ impl PoolScheduler {
         self.next_deadline = earliest_deadline;
 
         // Mild cache affinity: prefer an item in `runq` that last ran on `ap_idx`, without starving
-        // the head item beyond 1 turn.
+        // the head item beyond 1 turn. An idle worker takes the head at once. Without one, only the
+        // second item can pass the head, so each vCPU gets the same time.
         let last_ran_here =
             |k: VcpuKey| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx == ap_idx as u8;
-        let warm = self.runq.iter().position(|key| last_ran_here(*key)).unwrap_or(0);
+        let others_idle = self.workers.iter().enumerate().any(|(i, w)| i != ap_idx && w.is_idle());
+        let reach = if others_idle { self.runq.len() } else { 2 };
+        let warm = self.runq.iter().take(reach).position(|key| last_ran_here(*key)).unwrap_or(0);
         let picked = match self.runq.front() {
             Some(&head) if warm != 0 && self.passed_over != Some(head) => {
                 self.passed_over = Some(head);

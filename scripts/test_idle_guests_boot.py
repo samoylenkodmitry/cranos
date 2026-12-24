@@ -6,12 +6,16 @@ needs KVM with nested AMD SVM. The image comes from scripts/linux_app/build.py w
 --web and --audio.
 """
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 from cranos_ctl import CranosClient
@@ -22,7 +26,7 @@ from test_rust_app import Desktop
 from test_task_boot import probe
 
 IDLE = 5
-SERVER = "9.9.9.5"  # A public address for the guest. It exists in the emulator only.
+SERVER = "9.9.9.5"  # A guest can reach a public address only. The test runs in a network of its own.
 CALCULATOR = "exec /usr/bin/xcalc -geometry 540x580+285+60"
 APPS = {"calc": CALCULATOR, "pages": f"/mnt/pages {SERVER} &\n{CALCULATOR}"}
 # Each page after a pause of three seconds, then a series of pages. The next request names the result.
@@ -70,37 +74,41 @@ int main(int argc, char **argv) {
     }
 }
 """
-# The emulator starts this program for each connection.
-REPLY = r"""
-#include <fcntl.h>
-#include <string.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    char text[512];
-    ssize_t n = read(0, text, sizeof(text) - 1);
-    if (argc != 2 || n <= 0) return 1;
-    text[n] = 0;
-    int log = open(argv[1], O_WRONLY | O_APPEND | O_CREAT, 0600);
-    size_t line = strcspn(text, "\r\n");
-    text[line] = '\n';
-    if (write(log, text, line + 1) < 0) return 1;
-    static const char page[] = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    return write(1, page, sizeof(page) - 1) < 0;
-}
-"""
+def enter_network():
+    """Start this script again in a network of its own. The address of the server exists only there."""
+    if os.environ.get("CRANOS_TEST_NETWORK") != "1":
+        os.environ["CRANOS_TEST_NETWORK"] = "1"
+        os.execvp("unshare", ["unshare", "--map-current-user", "--net", "--keep-caps", sys.executable, *sys.argv])
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    subprocess.run(["ip", "address", "add", f"{SERVER}/32", "dev", "lo"], check=True)
 
 
-def compile_c(source, target, *options):
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", *options, "-o", target],
-                   input=source, text=True, check=True)
+def serve():
+    """Answer each page and return the list of the requested paths."""
+    paths = []
+
+    class Pages(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    server = ThreadingHTTPServer((SERVER, 80), Pages)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return paths
 
 
 def fixture(tmp, source):
     # Never edit the original installation.
     image = tmp / "desktop.img"
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
-    compile_c(PAGES, tmp / "pages", "-static")
-    compile_c(REPLY, tmp / "reply", "-static")
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", "-x", "c", "-", "-o", tmp / "pages"],
+                   input=PAGES, text=True, check=True)
     commands = ["write pages /pages", "sif /pages mode 0100755"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")
@@ -130,12 +138,12 @@ def rates(d, seconds):
             if value != before.get(key, 0)}
 
 
-def times(log, name):
-    lines = log.read_text().splitlines() if log.exists() else []
-    return [float(line.split("?")[1].split()[0]) for line in lines if f"/{name}?" in line]
+def times(paths, name):
+    return [float(path.split("?")[1]) for path in paths if path.startswith(f"/{name}?")]
 
 
 def exercise(port, tmp, seconds):
+    paths = serve()
     d = Desktop(CranosClient("127.0.0.1", port), tmp)
     for _ in range(IDLE):
         start_entry(d, 0)
@@ -144,11 +152,11 @@ def exercise(port, tmp, seconds):
     idle = rates(d, seconds)
     print(f"{IDLE} idle programs, changes per second: {json.dumps(idle)}", flush=True)
     start_entry(d, 1)
-    log, end = tmp / "pages.log", time.monotonic() + 100
-    while len(times(log, "twenty")) < 3:
+    end = time.monotonic() + 100
+    while len(times(paths, "twenty")) < 3:
         assert time.monotonic() < end, "the guest gets no pages"
         time.sleep(1)
-    return idle, times(log, "pause"), times(log, "twenty")
+    return idle, times(paths, "pause"), times(paths, "twenty")
 
 
 def main():
@@ -161,6 +169,7 @@ def main():
     p.add_argument("--seconds", type=int, default=20)
     p.add_argument("--only-measure", action="store_true", help="print the numbers of an older system")
     args = p.parse_args()
+    enter_network()
     with tempfile.TemporaryDirectory(dir=args.work) as directory:
         tmp = Path(directory)
         image = fixture(tmp, args.image)
@@ -168,13 +177,10 @@ def main():
         (tmp / "LINUX.CFG").write_text("desktop calc+audio+web Calculator\ndesktop pages+audio+web Pages\n")
         build_image(str(args.efi), str(tmp / "esp.img"), None,
                     extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(args.initrd))],
-                    net_cfg="ip=9.1.1.15 mask=255.255.255.0 gw=9.1.1.2 dns=9.1.1.3")
-        network = ("user,id=n,restrict=on,net=9.0.0.0/8,host=9.1.1.2,dns=9.1.1.3,dhcpstart=9.1.1.15,"
-                   "hostfwd=tcp:127.0.0.1:{port}-9.1.1.15:8080,"
-                   f"guestfwd=tcp:{SERVER}:80-cmd:{tmp}/reply {tmp}/pages.log")
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         try:
             idle, pauses, series = probe(
-                tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8, netdev=network,
+                tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8, allow_web=True,
                 audio_capture=tmp / "sound.wav", exercise=lambda port: exercise(port, tmp, args.seconds))
         finally:
             if args.log:

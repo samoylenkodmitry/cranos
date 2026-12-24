@@ -1,7 +1,7 @@
 use cranos_runtime::sntp::{
     DEFAULT_PORT, Judge, NetworkClock, NtpTarget, PACKET_LEN, RESYNC_INTERVAL_NS, SntpError,
     SntpSample, SntpSchedule, Verdict, build_request, ntp_to_unix_ns, parse_net_cfg_ntp,
-    parse_ntp_endpoint, parse_reply, unix_to_ntp,
+    parse_ntp_endpoint, parse_reply, source_text, unix_to_ntp,
 };
 use cranos_runtime::unix_clock::UnixClock;
 
@@ -84,6 +84,16 @@ fn answer(after: i64, wrong: i64) -> SntpSample {
 /// A judge for a computer whose clock is `wrong` seconds ahead.
 fn judge(wrong: i64) -> Judge {
     Judge::new(Some((BOOT + wrong) * SECOND), BUILT, false)
+}
+
+#[test]
+fn the_settings_name_the_source_of_the_time() {
+    let text = |on, servers, answer| source_text(on, servers, answer);
+    assert_eq!(text(true, true, Some("08:20")), "Time from the network, last at 08:20");
+    assert_eq!(text(true, true, None), "Time from the clock of the computer, no answer yet");
+    assert_eq!(text(false, true, None), "Time from the clock of the computer");
+    assert_eq!(text(false, true, Some("08:20")), "CranOS asks no time server. The last answer came at 08:20.");
+    assert!(text(true, false, None).contains("NET.CFG"));
 }
 
 #[test]

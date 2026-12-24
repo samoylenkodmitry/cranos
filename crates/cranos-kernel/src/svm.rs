@@ -46,6 +46,7 @@ pub(crate) const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 pub(crate) const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 pub(crate) const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 pub(crate) const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
+/// The time of CranOS. With 1 in RCX the answer is in nanoseconds, else in seconds.
 pub(crate) const HC_CLOCK: u64 = 0xC4A0_0005;
 pub(crate) const HC_NET_SEND: u64 = 0xC4A0_0006;
 pub(crate) const HC_NET_RECV: u64 = 0xC4A0_0007;
@@ -2812,7 +2813,7 @@ impl VmExecState<'_> {
                 };
                 match hc {
                     HC_CLOCK => unsafe {
-                        wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
+                        wr_u64(v, SAVE_RAX, crate::local_time::guest_answer(self.regs.rcx));
                         wr_u64(v, SAVE_RIP, next_pc);
                     },
                     HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {

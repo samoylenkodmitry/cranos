@@ -592,6 +592,8 @@ struct Window {
     notices_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
+    /// The launches that had a window. A window outside a shared guest has the launch 0.
+    shown_launches: Vec<u32>,
     pending_v2_move: Option<HostWindowId>,
     /// Requests of the programs for the dock or for a new size, the newest last.
     pending_v2_state: Vec<MetaResultV2>,
@@ -603,6 +605,10 @@ struct Window {
     restores: bool,
     /// The display program ends at its next poll.
     ending: bool,
+    /// The X11 bridge of the session knows the event `CLOSE`.
+    bridge_closes: bool,
+    /// The X11 bridge of an older image goes on after the order to end.
+    ignores_end: bool,
     /// The number of new pictures of its own windows.
     pictures: u64,
 }
@@ -823,6 +829,9 @@ pub struct V2WindowSnapshot {
     pub front: Option<Arc<FrameV2>>,
 }
 
+/// A guest chooses the numbers of its launches, so the list has a limit.
+const MAX_SHOWN_LAUNCHES: usize = 256;
+
 /// Processes a parsed [`WindowMetaV2`] descriptor for session `id` and returns the detailed
 /// [`MetaResultV2`] (including both `host_id` and `host_token` on `OP_MAP`).
 pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
@@ -836,6 +845,12 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
     let res = w.v2.handle_meta(meta, || {
         HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
     });
+    if matches!(res, MetaResultV2::Mapped { .. })
+        && w.shown_launches.len() < MAX_SHOWN_LAUNCHES
+        && !w.shown_launches.contains(&meta.launch_id)
+    {
+        w.shown_launches.push(meta.launch_id);
+    }
     match res {
         MetaResultV2::Mapped { .. }
         | MetaResultV2::Updated(_)
@@ -2729,6 +2744,7 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
         }
         if (flags & SURFACE_META_ASKS) != 0 {
             w.asks = Asks::AllAtOnce { windows: active_windows };
+            w.bridge_closes = true;
         }
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
     }
@@ -2814,6 +2830,8 @@ pub struct Running {
     /// See [`ask_to_close`].
     pub asks_windows: bool,
     pub open: bool,
+    /// See [`cranos_runtime::session_end::Program::ignores_end`].
+    pub ignores_end: bool,
     pub alive_ns: u64,
     /// A number that changes with each new picture.
     pub picture: u64,
@@ -2836,6 +2854,7 @@ pub fn running() -> Vec<Running> {
                 Asks::EachWindow => w.asked_windows().next().is_some(),
                 Asks::AllAtOnce { windows } => windows > 0,
             },
+            ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.channel.frames + w.pictures,
         })
@@ -3417,6 +3436,7 @@ impl Lease {
             notices_supported: false,
             person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
+            shown_launches: Vec::new(),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
@@ -3424,6 +3444,8 @@ impl Lease {
             asks: Asks::Nothing,
             restores: false,
             ending: false,
+            bridge_closes: false,
+            ignores_end: false,
             pictures: 0,
         });
         drop(slots);
@@ -3444,6 +3466,13 @@ impl Lease {
             w.shared_title = index.is_none().then(|| entry.label.clone());
             w.profile_program = index.is_none().then(|| String::from(entry.program()));
             w.profile_id = profile_id;
+        }
+    }
+
+    /// The guest ended with an error. `programs` ran in it.
+    pub fn ended(&mut self, programs: Vec<(String, Option<linux_app::Entry>)>, reason: &str) {
+        if let Some(text) = crate::ended_programs::guest_ended(self.0, programs, reason) {
+            self.failed(&text);
         }
     }
 
@@ -3493,6 +3522,20 @@ pub fn active_binding() -> Option<Binding> {
 
 static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, CloseWait)>> =
     crate::sync::SpinMutex::new(Vec::new());
+
+/// Returns true after a person closed the window of this guest.
+pub fn is_closing(id: Binding) -> bool {
+    PENDING_CLOSES.lock().iter().any(|(closed, _)| *closed == id) || windows().find(id).is_some_and(|w| w.leaves)
+}
+
+/// Returns true when a program of this guest, or this launch in it, had a window. The common picture
+/// of an X11 display does not name its launch, so it counts for each of them.
+pub fn has_shown(id: Binding, launch: Option<u32>) -> bool {
+    windows().find(id).is_some_and(|w| match launch {
+        Some(launch) if !w.shown_launches.is_empty() => w.shown_launches.contains(&launch),
+        _ => w.channel.frames > 0 || !w.shown_launches.is_empty(),
+    })
+}
 
 /// Works on the windows that a person closed. See [`cranos_runtime::close_wait`]. Returns the surfaces
 /// of programs without a copy. Such a program needs its window again, because it can show a question.
@@ -3716,7 +3759,12 @@ pub fn poll(id: Binding) -> Option<u64> {
     w.alive_ns = now;
     // A program can bring its own display program. The one of the session ends too.
     if w.ending && w.channel.queued() == 0 {
-        w.channel.push(id, CLOSE, 1, 0, now);
+        if w.bridge_closes {
+            w.channel.push(id, CLOSE, 1, 0, now);
+        } else {
+            // It cannot tell how many windows it has. Without a picture it has none.
+            w.ignores_end = w.channel.frames == 0;
+        }
     }
     let ev = w.channel.poll(id, now);
     // Polling an empty input queue only means the bridge is idle. Give

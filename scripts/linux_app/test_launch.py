@@ -2096,7 +2096,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             sock_path.unlink()
 
-            # 3. Early-exiting child (alive at start, then exits into unreaped zombie)
+            # 4. Early-exiting child (alive at start, then exits into unreaped zombie)
             #    must fail promptly well before the 2000 ms timeout.
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.05)"])
             t0 = time.monotonic()
@@ -2568,7 +2568,9 @@ class CranosInitParityTests(unittest.TestCase):
                     rc, _, errors, root = future.result()
                     self.assertEqual((rc, (root / "order").read_text().split()), (0, expected), errors)
 
-    def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str], extra_env: dict[str, str] | None = None):
+    def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str],
+                                 extra_env: dict[str, str] | None = None, others: tuple[str, ...] = ()):
+        """`others` are the processes outside the groups of the clients."""
         server = f"#!{sys.executable}\n" + """
 import os, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
@@ -2588,6 +2590,9 @@ sys.exit(4)
         for name, text in clients.items():
             (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
             (root / f"apps/{name}.sh").chmod(0o755)
+        for number, name in enumerate(others, 700):
+            (root / f"proc/{number}").mkdir(parents=True)
+            (root / f"proc/{number}/stat").write_text(f"{number} ({name}) S 1 {number} {number} 0 -1\n", encoding="utf-8")
 
         first_name = next(iter(clients))
         env = {
@@ -2609,6 +2614,8 @@ sys.exit(4)
                 .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
+                # The first list of processes is the one of any_program_runs().
+                .replace("/proc/[0-9]*", f"{td}/proc/[0-9]*", 1)
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
                 .replace("/sys/class/block", td)
             )
@@ -2669,6 +2676,29 @@ sys.exit(4)
                         "20" if expected is failed else "2.5",
                         clients,
                         {"CRANOS_CTL_APPS": [*clients][-1]},
+                    ),
+                ))
+
+        # 3. The session ends with its last program when no window is there. The display process tells
+        # it about the windows.
+        empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
+        crashed = [134, ["bye", "client ended with status 134"]]
+        stays = [13, ["bye", "X server ended with status 4"]]
+        for label, expected, others, client in (
+            ("crash", crashed, ("editor",), f"{empty} exit 134"),
+            ("clean end", [0, ["bye"]], ("dbus-daemon", "cranos_notify"), empty),
+            ("the program outlives its start script", stays, ("editor",), empty),
+            ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
+            ("a window comes back", stays, (),
+             f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),
+        ):
+            for runner in ("session.sh", "cranos_init"):
+                cases.append((
+                    f"{label} ({runner})",
+                    expected,
+                    self._prepare_dual_keep_alive(
+                        runner, "exec sleep 25", "2.5" if expected is stays else "20", {"client": client},
+                        others=others,
                     ),
                 ))
 

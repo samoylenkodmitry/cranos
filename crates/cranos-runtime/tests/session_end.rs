@@ -23,7 +23,7 @@ impl Desk {
 
     fn start(&mut self, id: u64, name: &str, way: Way) {
         let (name, alive_ns) = (name.into(), self.now);
-        self.programs.push(Program { id, name, way, alive_ns, open: true, picture: None });
+        self.programs.push(Program { id, name, way, alive_ns, open: true, ignores_end: false, picture: None });
     }
 
     fn program(&mut self, id: u64) -> &mut Program {
@@ -128,6 +128,25 @@ fn a_program_that_writes_for_long_ends_only_with_a_click() {
     assert_eq!(desk.wait(600, 1), []);
     desk.end.anyway(desk.now);
     assert_eq!(desk.wait(600, 1), [Step::Stop(1)]);
+}
+
+#[test]
+fn a_guest_with_an_older_bridge_ends_after_its_last_window() {
+    let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(2, 0), [Step::End(1)]);
+    assert_eq!(desk.wait(10, 0), [], "a program can need time after its window is gone");
+    // The bridge has seen the order and goes on.
+    desk.program(1).ignores_end = true;
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+    assert_eq!(desk.wait(28, 0), []);
+    assert_eq!(desk.wait(2, 0), [Step::Stop(1)], "nothing in the guest took the order to write");
+
+    let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.program(1).ignores_end = true;
+    assert_eq!(desk.wait(50, 0), [], "it can have a question in its window");
 }
 
 #[test]

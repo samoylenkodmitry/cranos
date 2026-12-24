@@ -200,12 +200,18 @@ def measure(person, test, kind, data):
     person.launcher(entry["label"], f"launcher:container:{person.index(entry)}")
     clicked = time.monotonic()
 
+    last = {}
+
     def ended():
-        reply = d.post("/storage/vfs", {"action": "read", "path": place})
-        return reply["text"] if reply["ok"] and "\nend " in reply["text"] else None
+        last.update(d.post("/storage/vfs", {"action": "read", "path": place}))
+        return last["text"] if last["ok"] and "\nend " in last["text"] else None
 
     try:
-        text = wait_for("result of the program", ended, 240, 0.1)
+        try:
+            text = wait_for("result of the program", ended, 240, 0.1)
+        except AssertionError:
+            person.steps.note(f"the result so far: {last}")
+            raise
         spent = time.monotonic() - clicked
         rows = [line.split(" ", 1) for line in text.splitlines()]
         for word, rest in rows:
@@ -317,8 +323,12 @@ def used_profile(args, out):
                 f"+mount=results=/vol0/cranos/{NAME}:rw First\n")
 
         def first(person):
-            measure(person, "page", "folder", "/vol0/cranos")
-            time.sleep(15)  # The end of the emulator is a power cut for the disk.
+            with person.steps("first start of the browser"):
+                measure(person, "page", "folder", "/vol0/cranos")
+            assert not person.steps.failed(), "the browser made no profile"
+            # The end of the emulator is a power cut for the disk.
+            person.d.client.post_json("/storage/service/stop", {}, timeout=60)
+            wait_for("end of the storage service", lambda: person.d.get("/storage/service")["state"] == "stopped", 60)
 
         boot(tmp, args, disk, rows, first)
         subprocess.run(["debugfs", "-R", f"rdump /cranos/homes/{NAME}-page-folder {tmp}", f"{disk}?offset={START}"],

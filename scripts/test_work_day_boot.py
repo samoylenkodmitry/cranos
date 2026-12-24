@@ -905,14 +905,42 @@ def after_power_on(p):
     steps.numbers["first starts after the power on"] = starts
 
 
+def emulator_seconds():
+    """The processor time of the emulator. A real computer has no such number."""
+    ticks = 0
+    for pid in subprocess.run(["pgrep", "-P", str(os.getpid()), "qemu"], capture_output=True, text=True).stdout.split():
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        ticks += int(fields[11]) + int(fields[12])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def waiting(p, number, seconds=60):
+    """Nobody touches the computer. Measure what the open programs cost."""
+    d = p.d
+    time.sleep(20)
+    d.get("/desktop/pause")
+    exits, used, began = d.get("/vm/status")["smp_exits"], emulator_seconds(), time.monotonic()
+    time.sleep(seconds)
+    passed, used = time.monotonic() - began, emulator_seconds() - used
+    after = d.get("/vm/status")
+    name = f"{number} waiting programs"
+    if used:
+        p.steps.number(f"{name}, processor time", round(100 * used / passed, 1), "% of one core")
+    p.steps.number(f"{name}, longest pause of the desktop", d.get("/desktop/pause")["longest_us"] / 1000, "ms")
+    p.steps.number(f"{name}, memory", after["vm_arena_used_bytes"] >> 20, "MiB")
+    rates = {key: round((value - exits[key]) / passed) for key, value in after["smp_exits"].items()}
+    p.steps.note(f"{name}, exits of the guests in a second: {({k: v for k, v in rates.items() if v})}")
+
+
 def many_programs(p):
     """Start one program after the other. The first click without a window must give a message."""
     steps, d = p.steps, p.d
     entries = [e for e in p.catalog() if e["program"].startswith("many")]
     refused = None
     with steps("start more programs than CranOS can run"):
+        waiting(p, 0)
         for number, entry in enumerate(entries, 1):
-            known, p.said = p.sessions(), []
+            known, p.said, began = p.sessions(), [], time.monotonic()
             p.launcher(entry["label"], f"launcher:container:{p.index(entry)}")
 
             def seen():
@@ -928,7 +956,11 @@ def many_programs(p):
                 steps.picture(f"message for program {number}")
                 refused = entry
                 break
+            steps.note(f"program {number}: window after {time.monotonic() - began:.1f} s")
+            if number in (1, 3):
+                waiting(p, number)
             time.sleep(1)
+        waiting(p, number - 1)
         assert refused, f"all {len(entries)} programs run. Give this case more of them"
         steps.number("programs at one time", number - 1)
         assert any("too many programs" in text for text in p.said), p.said

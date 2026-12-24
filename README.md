@@ -21,7 +21,7 @@ flowchart TB
     KERN["CranOS Ring-0 Kernel (cranos-kernel + cranos-runtime)<br/>FramePool 2 MiB · SMP vcpu_pool · AMD SVM/NPT · AMD-Vi IOMMU · NVMe/ext4/NTFS · TCP/TLS 1.3/Wi-Fi"]
 
     subgraph NATIVE["Native Execution"]
-        UI["Cranpose Desktop & Built-in Apps<br/>AI Chat · Files · Kiwix · Models · CranVR · System"]
+        UI["Cranpose Desktop & Built-in Apps<br/>AI Chat · Files · Kiwix · Models · CranVR · System Settings"]
         PROC["Isolated User Processes<br/>Ring-3 W^X+NX · Preemptive Scheduler · Private Storage"]
         LLM["Native GGUF LLM Engine<br/>Bare-Metal GSP-RM 570.144 · sm_75 SASS · DFlash2 · 16c AVX2"]
         VR["Bare-Metal CranVR Host<br/>UDP/Wi-Fi/USB · Virtual Desktop · Stereo Stream"]

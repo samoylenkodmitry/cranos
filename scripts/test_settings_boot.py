@@ -104,6 +104,13 @@ def exercise(port, capture):
     wait(lambda: config()["desktop"]["appearance"] == "light", "the look is not stored")
     wait(lambda: sidebar() > 200, "the sidebar stays dark")
     wait(lambda: wallpaper() > dark + 60, lambda: ("the wallpaper stays dark", dark, wallpaper()))
+    # A new look stops the drawing of the one before.
+    light = wallpaper()
+    for look in ("look:dark", "look:light"):
+        d.press(tag=look)
+    time.sleep(2)
+    assert config()["desktop"]["appearance"] == "light" and sidebar() > 200, config()["desktop"]
+    assert wallpaper() == light, ("the wallpaper of the wrong look", light, wallpaper())
     d.press(tag="accent:green")
     wait(lambda: config()["desktop"]["accent"] == "green", "the accent is not stored")
     d.screen("settings-light")

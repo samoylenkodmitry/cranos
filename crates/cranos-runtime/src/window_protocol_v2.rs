@@ -493,27 +493,42 @@ pub struct FrameV2 {
     pub pixels: Vec<u8>,
 }
 
+/// The visible part of a frame. The size counts pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CroppedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 impl FrameV2 {
     /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
-    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin.
-    pub fn crop_visible_geometry(&self) -> Option<Vec<u8>> {
-        if self.logical_buffer_w != self.raster_w || self.logical_buffer_h != self.raster_h {
-            return None;
-        }
+    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin. The geometry is in
+    /// points. A program can draw more pixels than points for a large screen, so the picture has its
+    /// own size in pixels.
+    pub fn crop_visible_geometry(&self) -> Option<CroppedFrame> {
+        let pixels_of = |points: u32, raster: u32, logical: u32| {
+            ((u64::from(points) * u64::from(raster) * 2 + u64::from(logical)) / (u64::from(logical) * 2)) as u32
+        };
+        let across = |points| pixels_of(points, self.raster_w, self.logical_buffer_w).min(self.raster_w);
+        let down = |points| pixels_of(points, self.raster_h, self.logical_buffer_h).min(self.raster_h);
+        let (left, top) = (across(self.geom_x), down(self.geom_y));
+        let width = across(self.geom_x + self.geom_w).checked_sub(left).filter(|&w| w > 0)?;
+        let height = down(self.geom_y + self.geom_h).checked_sub(top).filter(|&h| h > 0)?;
         let expected = (self.raster_w as usize)
             .checked_mul(self.raster_h as usize)?
             .checked_mul(4)?;
         if self.pixels.len() != expected {
             return None;
         }
-        let dst_row = (self.geom_w as usize).checked_mul(4)?;
+        let dst_row = (width as usize).checked_mul(4)?;
         let src_row = (self.raster_w as usize).checked_mul(4)?;
-        let mut out = Vec::with_capacity(dst_row.checked_mul(self.geom_h as usize)?);
-        for row in 0..self.geom_h as usize {
-            let sy = (self.geom_y as usize + row) * src_row + (self.geom_x as usize) * 4;
-            out.extend_from_slice(&self.pixels[sy..sy + dst_row]);
+        let mut pixels = Vec::with_capacity(dst_row.checked_mul(height as usize)?);
+        for row in 0..height as usize {
+            let sy = (top as usize + row) * src_row + (left as usize) * 4;
+            pixels.extend_from_slice(&self.pixels[sy..sy + dst_row]);
         }
-        Some(out)
+        Some(CroppedFrame { width, height, pixels })
     }
 
     pub fn retained_bytes(&self) -> usize {

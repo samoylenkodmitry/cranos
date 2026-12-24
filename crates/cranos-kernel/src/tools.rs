@@ -249,6 +249,10 @@ fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
 /// Returns a place for a new guest. No guest starts while the computer restarts or shuts down.
 fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
     crate::session_end::may_start()?;
+    empty_slot(jobs)
+}
+
+fn empty_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
     jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("too many programs are open. Close one and try again.")
 }
 
@@ -323,6 +327,18 @@ fn start_storage_guest(index: usize, work: impl Future<Output = ()> + Send + 'st
     let mut slot = storage_service_slot(index);
     let id = cranos_runtime::lifecycle::allocate_id();
     slot.start(|| (id, work)).map(|_| ()).map_err(String::from)
+}
+
+/// Advances the GPU-service micro-VM by one scheduler step when a host RPC waits on BSP.
+pub fn tick_gpu_service_once() {
+    if !crate::gpu_bridge::is_service_dedicated_ap()
+        || crate::svm::gpu_service_ap_needs_bsp_tick()
+    {
+        let mut gpu = gpu_service_slot();
+        if gpu.busy() {
+            gpu.tick(cpu::now_nanos);
+        }
+    }
 }
 
 /// Spawns the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
@@ -3052,6 +3068,11 @@ pub fn start_guest_with_grant(
     start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant(grant)), Vec::new(), None)
 }
 
+/// Starts a closed program that must end now, also before a restart. See [`crate::kept_cards`].
+pub fn wake_guest(entry: usize) -> String {
+    start_guest_as(Some(entry), false, None, Vec::new(), None, true)
+}
+
 /// Starts a program that opens this address first.
 pub fn start_guest_with_link(entry: usize, temporary: bool, address: String) -> String {
     start_guest_inner(Some(entry), temporary, Some(OpenHandoff::Link(address)), Vec::new(), None)
@@ -3455,6 +3476,18 @@ fn start_guest_inner(
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
     profile_id: Option<String>,
 ) -> String {
+    start_guest_as(entry, temporary, handoff, extra_mounts, profile_id, false)
+}
+
+/// `wakes`: see [`wake_guest`].
+fn start_guest_as(
+    entry: Option<usize>,
+    temporary: bool,
+    handoff: Option<OpenHandoff>,
+    extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
+    profile_id: Option<String>,
+    wakes: bool,
+) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
     };
@@ -3526,7 +3559,8 @@ fn start_guest_inner(
         }
     }
     let mut jobs = guests();
-    let slot = match free_slot(&mut jobs) {
+    let slot = if wakes { empty_slot(&mut jobs) } else { free_slot(&mut jobs) };
+    let slot = match slot {
         Ok(slot) => slot,
         Err(reason) => return format!("error: {reason}"),
     };

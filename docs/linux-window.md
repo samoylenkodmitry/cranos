@@ -38,7 +38,7 @@ python3 scripts/linux_app/arch_pkg.py \
 
 The packager reads the package's `.desktop` metadata for the default display name and executable (overridable via `--label` and `--exec`), walks the transitive `pacman` runtime closure (including virtual `Provides` providers), strips host state (`/etc`, `/home`, `/root`, `/var`, docs, locales, and any symlink chain resolving outside allowed paths), and writes an isolated per-app ext4 image. Pass `--web <kernel-release>`, `--venus <mesa-dir>`, `--home <32-hex-uuid>`, `--ram <MiB>`, `--vcpus <1..8>`, or `--x11` to grant explicit capabilities per container. Use `--replace` to update an existing entry with the same `(image, program, render, vrbus, openvr)` identity; an existing `+home=<id>` binding is preserved on `--replace` unless explicitly changed with `--home` or removed with `--clear-home`.
 
-The desktop draws the title bar with its three buttons for each program, also for one that draws a bar of its own. The guest gives each program the default "no buttons" for its own bar. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 takes `gtk-decoration-layout` from its file `settings.ini`. [launch.sh](../scripts/linux_app/launch.sh) sets both defaults at the start of each guest, so an image from an older builder has them too. The files come with the [guest tools](#guest-tools). Both builders also put the defaults into a new image. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
+The desktop draws the title bar with its three buttons for each program, also for one that draws a bar of its own. The guest gives each program the default "no buttons" for its own bar. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. It gets the same value from the [service for the look](#light-and-dark). Without a portal GTK 4 takes `gtk-decoration-layout` from its file `settings.ini`. [launch.sh](../scripts/linux_app/launch.sh) sets both defaults at the start of each guest, so an image from an older builder has them too. The files come with the [guest tools](#guest-tools). Both builders also put the defaults into a new image. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
 
 Both builders write the picture of each program to `apps/<program>.icon` in the image. The picture comes from the `Icon=` line of the `.desktop` file. The builder prefers a PNG of 128 pixels, then a larger PNG, then an SVG, then a smaller PNG. The file holds the text `CRANICO1`, the width and the height as two 32-bit little-endian numbers, then 128 rows of 128 pixels with four bytes for red, green, blue and alpha. A picture with another shape keeps its shape and gets clear borders. A small picture keeps its size. `rsvg-convert` from the librsvg package draws the picture. It gets the file through its input, so the file cannot name other files. It has a limit of 10 seconds and 1 GiB. A missing tool or a bad picture gives an image without this file. The build goes on.
 
@@ -123,7 +123,7 @@ CranOS runs a few programs of its own in each Linux guest: the start scripts, th
 
 The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
 
-- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
+- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`. The service for the look goes into each image with the GIO library.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
 - The start scripts can call a command that an image from an early builder lacks, for example `chroot`. The archive has [these commands](../scripts/linux_app/cranos_commands.c), and `launch.sh` looks for a command in the image first. A [host test](../scripts/linux_app/test_script_commands.py) reads the scripts. It fails for a command that neither the first images nor the archive have. A new command for a script goes into the archive.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
@@ -234,6 +234,19 @@ A program sends a message with `org.freedesktop.Notifications`, for example with
 
 The service is one of the [guest tools](#guest-tools). An installed program from an older builder gets it when its image has `dbus-daemon`. An image without this program has no bus, as before. An older desktop refuses the request. The service then ends, so a program that can show its own message does this. The [boot test](../scripts/test_guest_notices_boot.py) covers both. It needs KVM with nested AMD SVM.
 
+## Light and dark
+
+A program follows the look of the desktop, also while it runs. The first process of a guest asks CranOS for the look in the same wake in which it [corrects the clock](../scripts/linux_app/guest_tools.c). It writes one digit to `/tools/look` when the look changes, so a change takes up to one second. A program from its kept memory gets the look of now in the same way.
+
+The service [`cranos_look`](../scripts/linux_app/cranos_look.c) starts with the first question of a program. It waits for a change of the file and has no timer. It answers `org.freedesktop.portal.Settings` on the session bus and sends `SettingChanged`. GTK 4.20, Qt 6, Firefox and Chromium read the color scheme there.
+
+- GTK 4 takes all its settings from a portal when one answers. The service gives it the values that it would have without a portal: those of GSettings and those of the person in `gtk-4.0/settings.ini`.
+- A choice of the person stays. A `color-scheme` in the GSettings of the home comes before the look of the desktop. A theme chosen in a program is a matter of this program.
+- An image can have the real `xdg-desktop-portal`. It keeps its name on the bus. `cranos_look --backend` then gives it the settings through `org.freedesktop.impl.portal.Settings`. The portal finds it through `XDG_DATA_DIRS` and `XDG_CONFIG_DIRS`. Versions before 1.20 look only into their own folder and do not find it.
+- GTK 3 and GTK 4 before 4.20 do not know the color scheme. Their programs stay light. A program that does not read the portal stays light too. This holds for Wine and Windows.
+
+[test_cranos_look.py](../scripts/linux_app/test_cranos_look.py) tests the service with a real bus. [test_program_look_boot.py](../scripts/test_program_look_boot.py) changes the look while a GTK 4 and a Qt program, Firefox and Chromium run, and compares the color of their windows.
+
 ## Public web access
 
 A catalog row can grant web access to one application. A row without the suffix retains loopback access only. The label has no effect on permissions.
@@ -336,6 +349,18 @@ A Wayland program can also have buttons of its own or a bar that moves its windo
 The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner. The desktop tells each program the size of the work area and the place of its windows. The program then opens its menus inside of the work area.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
+
+### Scale of the screen
+
+The desktop counts in points. A screen with at least 3000 pixels in a row has 1.75 pixels for one point. Every other screen has one. The loader takes the mode 1920 by 1080 when the firmware offers it, so most screens have one pixel for one point.
+
+A Wayland program learns this scale and draws its text with the pixels of the screen. The display server asks CranOS with the operation `0xc4a00005` and 3 in RCX. The answer counts in parts of 120, so 210 stands for 1.75. The server asks at its start, when a program looks for the screen and when a window gets a new place. A program from saved memory therefore learns the scale of another screen.
+
+- A program with the protocol `fractional-scale-v1` draws with 1.75. The desktop copies its picture to the screen without a change.
+- A program that knows whole numbers only, for example one with GTK 3, draws with 2. The display server makes this picture smaller. The text gets a little softer.
+- A program that knows no scale keeps one pixel for one point. This is also true for X11 programs and Windows programs. The desktop makes their picture larger and mixes the pixels next to each other.
+
+A picture names its size in pixels and in points. The places of windows, menus and the mouse always count in points. With 1.75 a picture needs three times the memory. The limit for the pictures of one guest grows by the same factor, from 128 to 392 MiB.
 
 ## Verification
 

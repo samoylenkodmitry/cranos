@@ -1,4 +1,4 @@
-//! The stored guest. CranOS stops a started Windows at a halt and keeps its memory, its processor,
+//! The stored guest. CranOS stops a started Windows between two instructions and keeps its memory, its processor,
 //! its devices and its changed disk blocks. Each new container goes on from this copy.
 //!
 //! A container reads the memory and the disk blocks of the copy. A write makes a private piece first,
@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
 use cranos_runtime::win_platform::{AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet};
@@ -24,6 +25,8 @@ use cranos_runtime::win_snapshot::{
     BinReader, BinWriter, TemplateOrigin, WIN_GUEST_LAYOUT_VERSION, WIN_VMCB_SAVE_BYTES, WinChunkDesc,
     WinClockAnchor, WinSnapshotError, WinSnapshotManifest, WinSourceFingerprint, WinVcpuState, sha256_bytes,
 };
+
+use cranos_runtime::windows_container::partitions;
 
 use super::*;
 use crate::svm::SAVE_ES;
@@ -34,7 +37,10 @@ pub(super) struct StoredGuest {
     manifest: WinSnapshotManifest,
     ram: Vec<(usize, u64)>,
     picture: Vec<(usize, u64)>,
-    disk: Arc<FrozenCowLayer>,
+    disks: Vec<Arc<FrozenCowLayer>>,
+    network_card: bool,
+    /// The connection of the agent, for a guest with the agent of CranOS.
+    agent: Option<LocalTcpServer>,
     starts: AtomicU64,
 }
 
@@ -45,8 +51,8 @@ impl Drop for StoredGuest {
     }
 }
 
-/// The parts of a halted guest that its loop owns.
-pub(super) struct Halted<'a> {
+/// The parts of a stopped guest that its loop owns.
+pub(super) struct Stopped<'a> {
     pub vmcb: u64,
     pub vm_id: SparseVmId,
     pub npt: &'a NptTable,
@@ -57,6 +63,7 @@ pub(super) struct Halted<'a> {
     pub now_ns: u64,
     pub now_tsc: u64,
     pub registers: Registers,
+    pub agent: Option<LocalTcpServer>,
 }
 
 /// Registers that live outside the control block of the processor.
@@ -67,6 +74,7 @@ pub(super) struct Registers {
     pub spec_ctrl: u64,
     pub apic_base: u64,
     pub irr: [u64; 4],
+    pub halted: bool,
 }
 
 /// Names everything on which the memory of a guest depends.
@@ -75,13 +83,27 @@ pub(super) fn source_of(
     disk: &UefiDiskSet,
     ram_bytes: usize,
 ) -> Result<WinSourceFingerprint, String> {
-    let [UefiDiskBacking::FileCow { path, file, total_sectors, .. }] = disk.namespaces.as_slice() else {
-        return Err(String::from("only a guest with one disk image can be stored"));
+    // A disk that CranOS makes itself can stand behind the disk image.
+    let [GuestDisk { source, total_sectors, .. }, own @ ..] = disk.namespaces.as_slice() else {
+        return Err(String::from("the guest has no disk"));
     };
-    let stamp = file.stamp().map_err(|err| format!("the disk image {path} has no stamp: {err}"))?;
+    let (path, stamp) = match source {
+        DiskSource::File { path, file } => (path.as_str(), file.stamp().map_err(String::from)),
+        DiskSource::Raw { disk_idx, hw_identity } => (hw_identity.as_str(), disk_stamp(*disk_idx)),
+        DiskSource::Memory { .. } => return Err(String::from("the guest has only disks of CranOS")),
+    };
+    let mut own_disks = String::new();
+    for disk in own {
+        let DiskSource::Memory { name, bytes } = &disk.source else {
+            return Err(String::from("only a guest with one own disk can be stored"));
+        };
+        let sum = sha256_bytes(bytes);
+        own_disks += &format!("{name} {:016x} ", u64::from_be_bytes(core::array::from_fn(|i| sum[i])));
+    }
+    let stamp = stamp.map_err(|err| format!("the disk {path} has no stamp: {err}"))?;
     Ok(WinSourceFingerprint {
         firmware_sha256: sha256_bytes(firmware),
-        disk_rev_tag: format!("{path} {stamp}"),
+        disk_rev_tag: format!("{own_disks}{path} {stamp}"),
         total_sectors: *total_sectors,
         mem_mib: (ram_bytes >> 20) as u32,
         guest_layout_version: WIN_GUEST_LAYOUT_VERSION,
@@ -90,18 +112,42 @@ pub(super) fn source_of(
     })
 }
 
+/// Names the content of a whole disk with Windows. Windows changes it when it works with one of its volumes.
+/// CranOS must give the disk no other writer, because the drivers of other systems do not use these pages.
+fn disk_stamp(disk: usize) -> Result<String, String> {
+    let mut table = [0; 512];
+    let mut first = |sector: u64, to: &mut [u8; 512]| {
+        let read = crate::nvme::read_bytes(disk, sector * 512, to).is_ok();
+        if sector == 1 {
+            table = *to;
+        }
+        read
+    };
+    let starts = partitions(&mut first)?;
+    let mut sums = table.to_vec();
+    for start in starts {
+        sums.extend(crate::ntfs::restart_pages(disk, start).unwrap_or_default());
+    }
+    let sum = sha256_bytes(&sums);
+    Ok(format!("{:032x}", u128::from_be_bytes(core::array::from_fn(|i| sum[i]))))
+}
+
 /// Returns the copy when it fits the wanted guest, or the reason why it does not fit.
 pub(super) fn find(
     firmware: &[u8],
     disk: &UefiDiskSet,
     ram_bytes: usize,
-    agent: bool,
+    wish: &UefiVmLaunchConfig,
 ) -> Result<Option<Arc<StoredGuest>>, String> {
     let Some(copy) = STORED.lock().clone() else {
         return Ok(None);
     };
-    if agent {
-        return Err(String::from("the copy has no connection to the agent of CranOS"));
+    if copy.agent.is_some() != wish.agent_mode {
+        return Err(String::from("only one of them has the agent of CranOS"));
+    }
+    // The system in the memory has drivers for its cards. A card cannot appear or go.
+    if copy.network_card != (wish.network != GuestNetwork::NoCard) {
+        return Err(String::from("only one of them has a network card"));
     }
     let wanted = source_of(firmware, disk, ram_bytes)?;
     match copy.manifest.source.validate_for_restore(&wanted, false) {
@@ -127,14 +173,14 @@ pub(super) fn find(
 /// Makes the copy from a guest that never runs again. Nothing is copied: the memory and the disk layer
 /// change their owner. After an error the guest is unchanged and can go on.
 ///
-/// The guest is halted and the caller has no event for it, so no instruction and no request of a
+/// The guest is between two instructions and has no event on its way, so no request of a
 /// device is half done. The devices work inside the loop of the guest, and nobody else writes there.
 pub(super) fn keep(
-    guest: Halted<'_>,
+    guest: Stopped<'_>,
     disk: &mut UefiDiskSet,
     source: WinSourceFingerprint,
 ) -> Result<(), String> {
-    let Halted { vmcb, exec, now_ns, now_tsc, registers, .. } = guest;
+    let Stopped { vmcb, exec, now_ns, now_tsc, registers, .. } = guest;
     let kernel_devices = {
         let mut blob = BinWriter::new();
         exec.legacy.save(&mut blob);
@@ -184,7 +230,7 @@ pub(super) fn keep(
             spec_ctrl: registers.spec_ctrl,
             apic_base_msr: registers.apic_base,
             lapic_irr: registers.irr,
-            halted: true,
+            halted: registers.halted,
         },
         lapic: exec.lapic.snapshot_state(now_tsc),
         bochs_fb_gpa: guest.picture_gpa,
@@ -217,10 +263,12 @@ pub(super) fn keep(
         manifest,
         ram,
         picture,
-        disk: Arc::new(disk.take_changes()),
+        disks: disk.take_changes(),
+        network_card: exec.pci.has_network_card(),
+        agent: guest.agent,
         starts: AtomicU64::new(0),
     });
-    kprintln!("[uefi] stored the halted guest: {}", copy.describe());
+    kprintln!("[uefi] stored the guest: {}", copy.describe());
     // The old copy gives its memory back after the lock is free.
     let old = STORED.lock().replace(copy);
     drop(old);
@@ -228,9 +276,18 @@ pub(super) fn keep(
 }
 
 impl StoredGuest {
-    /// The changed blocks of the stored guest. A container writes above them.
-    pub(super) fn disk(&self) -> Arc<FrozenCowLayer> {
-        self.disk.clone()
+    /// The changed blocks of the stored guest, for each disk. A container writes above them.
+    pub(super) fn disks(&self) -> &[Arc<FrozenCowLayer>] {
+        &self.disks
+    }
+
+    fn changed_pages(&self) -> usize {
+        self.disks.iter().map(|disk| disk.page_count()).sum()
+    }
+
+    /// The connection of the agent at the end of the stored guest.
+    pub(super) fn agent(&self) -> Option<LocalTcpServer> {
+        self.agent.clone()
     }
 
     pub(super) fn varstore(&self) -> &[u8] {
@@ -290,7 +347,7 @@ impl StoredGuest {
         Ok(())
     }
 
-    /// Puts the processor back, halted as it was.
+    /// Puts the processor back as it was.
     ///
     /// # Safety
     /// `vmcb` is the control block of a guest that has not run yet. Its control fields are set.
@@ -327,6 +384,7 @@ impl StoredGuest {
             spec_ctrl: cpu.spec_ctrl,
             apic_base: cpu.apic_base_msr,
             irr: cpu.lapic_irr,
+            halted: cpu.halted,
         }
     }
 
@@ -335,7 +393,7 @@ impl StoredGuest {
             "{} MiB of {} MiB RAM, {} MiB changed on the disk {}",
             self.ram.len() * 2,
             self.manifest.source.mem_mib,
-            self.disk.page_count() / 256,
+            self.changed_pages() / 256,
             self.manifest.source.disk_rev_tag,
         )
     }
@@ -347,7 +405,7 @@ impl StoredGuest {
             let bytes = unsafe { core::slice::from_raw_parts(frame as *const u8, PAGE_2M as usize) };
             sums.extend_from_slice(&sha256_bytes(bytes));
         }
-        for (index, page) in self.disk.pages() {
+        for (index, page) in self.disks.iter().flat_map(|disk| disk.pages()) {
             sums.extend_from_slice(&index.to_le_bytes());
             sums.extend_from_slice(&sha256_bytes(page));
         }
@@ -358,6 +416,22 @@ impl StoredGuest {
 /// The part of a control block that holds the registers of the guest.
 unsafe fn save_area<'a>(vmcb: u64) -> &'a mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((vmcb as usize + SAVE_ES) as *mut u8, WIN_VMCB_SAVE_BYTES) }
+}
+
+pub fn is_there() -> bool {
+    STORED.lock().is_some()
+}
+
+pub(super) fn current() -> Option<Arc<StoredGuest>> {
+    STORED.lock().clone()
+}
+
+/// Gives the memory of the copy to another program, but not while a container runs from it.
+pub fn forget_unused() -> bool {
+    let mut stored = STORED.lock();
+    let unused = stored.take_if(|copy| Arc::strong_count(copy) == 1);
+    drop(stored);
+    unused.is_some()
 }
 
 /// Drops the copy. A container that runs from it keeps its memory until its end.
@@ -372,7 +446,7 @@ pub fn status_json(with_hash: bool) -> String {
     if let (Some(copy), Some(out)) = (copy, out.as_object_mut()) {
         out.insert(String::from("about"), serde_json::json!(copy.describe()));
         out.insert(String::from("ram_bytes"), serde_json::json!(copy.ram.len() as u64 * PAGE_2M));
-        out.insert(String::from("disk_bytes"), serde_json::json!(copy.disk.page_count() as u64 * 4096));
+        out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
         out.insert(String::from("starts"), serde_json::json!(copy.starts.load(Ordering::Relaxed)));
         if with_hash {
             let hash = copy.hash().iter().map(|byte| format!("{byte:02x}")).collect::<String>();

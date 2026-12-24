@@ -17,8 +17,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use cranos_llm::quant::{SimdCaps, dequantize_row, f32_to_f16_slice};
 use cranos_llm::{
@@ -29,7 +28,7 @@ use cranos_llm::{
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
-use crate::nvgpu::flush_dma_pub;
+use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_dflash2::NvGpuDFlash2;
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
@@ -223,7 +222,15 @@ pub fn set_config(u: Qwen4ConfigUpdate) {
             CFG_MAX_INFLIGHT_CE.load(Ordering::Relaxed),
         );
         if u.cache_mib.is_some() {
-            g.cache.set_limit(CFG_CACHE_MIB.load(Ordering::Relaxed) as u64);
+            let lim = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
+            if nvgpu_exec::with_compute(|st| {
+                g.cache.set_limit_reclaim(st, lim);
+                Ok(())
+            })
+            .is_err()
+            {
+                g.cache.set_limit(lim);
+            }
         }
     }
 }
@@ -750,33 +757,35 @@ pub(crate) fn upload_dense_mat(
 
 pub(crate) struct ChainBuilder {
     pub(crate) base_va: u64,
-    pub(crate) base_pa: u64,
+    pub(crate) sys: GpuSysBuf,
     pub(crate) count: usize,
     pub(crate) cap: usize,
     pub(crate) chain_open: bool,
     ts_base_va: u64,
     ts_tag_base: u32,
     names: Vec<&'static str>,
+    err: Option<String>,
 }
 
 impl ChainBuilder {
-    pub(crate) fn new(base_va: u64, base_pa: u64, cap: usize) -> Self {
+    pub(crate) fn new(base_va: u64, sys: GpuSysBuf, cap: usize) -> Self {
         Self {
             base_va,
-            base_pa,
+            sys,
             count: 0,
             cap,
             chain_open: false,
             ts_base_va: 0,
             ts_tag_base: 0,
             names: Vec::new(),
+            err: None,
         }
     }
 
-    fn with_prof(base_va: u64, base_pa: u64, cap: usize, ts_base_va: u64, ts_tag_base: u32) -> Self {
+    fn with_prof(base_va: u64, sys: GpuSysBuf, cap: usize, ts_base_va: u64, ts_tag_base: u32) -> Self {
         Self {
             base_va,
-            base_pa,
+            sys,
             count: 0,
             cap,
             chain_open: false,
@@ -787,6 +796,15 @@ impl ChainBuilder {
             } else {
                 Vec::new()
             },
+            err: None,
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if let Some(ref e) = self.err {
+            Err(e.clone())
+        } else {
+            Ok(())
         }
     }
 
@@ -816,14 +834,19 @@ impl ChainBuilder {
             );
             self.names.push(kern.name);
         }
-        let pa = self.base_pa + off as u64;
-        unsafe {
-            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), pa as *mut u8, 256);
-            core::ptr::copy_nonoverlapping(cbuf.as_ptr(), (pa + 256) as *mut u8, 512);
+        if self.err.is_none()
+            && let Err(e) = self
+                .sys
+                .write_bytes(off, &qmd.bytes)
+                .and_then(|()| self.sys.write_bytes(off + 256, &cbuf))
+        {
+            self.err = Some(e);
         }
-        if self.chain_open && idx > 0 {
-            let prev_pa = self.base_pa + ((idx - 1) * SLOT_STRIDE) as u64;
-            patch_qmd_raw(prev_pa, |q| q.set_dependent(qmd_va));
+        if self.chain_open && idx > 0 && self.err.is_none() {
+            let prev_off = (idx - 1) * SLOT_STRIDE;
+            if let Err(e) = self.sys.patch_qmd(prev_off, |q| q.set_dependent(qmd_va)) {
+                self.err = Some(e);
+            }
         }
         self.chain_open = true;
         idx
@@ -841,23 +864,9 @@ impl ChainBuilder {
 }
 
 #[inline]
-pub(crate) fn patch_qmd_raw(pa: u64, f: impl FnOnce(&mut QmdV203)) {
-    let mut q = QmdV203::zeroed();
-    unsafe {
-        core::ptr::copy_nonoverlapping(pa as *const u8, q.bytes.as_mut_ptr(), 256);
-    }
-    f(&mut q);
-    unsafe {
-        core::ptr::copy_nonoverlapping(q.bytes.as_ptr(), pa as *mut u8, 256);
-    }
-}
-
-#[inline]
-fn set_slot_grid_x(pa: u64, gx: u32) {
-    patch_qmd_raw(pa, |q| q.set_grid_x(gx));
-    unsafe {
-        write_volatile((pa + CBUF_GRID_X_OFF as u64) as *mut u32, gx);
-    }
+fn set_slot_grid_x(buf: &GpuSysBuf, off: usize, gx: u32) -> Result<(), String> {
+    buf.patch_qmd(off, |q| q.set_grid_x(gx))?;
+    buf.write_u32(off + CBUF_GRID_X_OFF, gx)
 }
 
 #[derive(Clone, Copy)]
@@ -1196,15 +1205,13 @@ struct NvGpuQwen4 {
     graph_lru_tick: u64,
     graphs: Vec<CachedGraph>,
     // Optional 4-word RELEASE1 hardware GPU nanosecond timestamp buffer (24 KiB host RAM, zero overhead when off).
-    ts_sys_va: u64,
-    ts_sys_pa: u64,
+    ts_sys: GpuSysBuf,
     ts_cap: usize,
     qmd_prof_batches: u64,
     qmd_prof_tokens: u64,
     qmd_prof_stats: Vec<(&'static str, u64, u64)>,
     // Small 72-QMD selective state commit pipeline (`commit_batch(k_acc)`), cached after first build.
-    commit_sys_va: u64,
-    commit_sys_pa: u64,
+    commit_sys: GpuSysBuf,
     commit_vram_va: u64,
     commit_cap: usize,
     commit_built: bool,
@@ -1212,20 +1219,15 @@ struct NvGpuQwen4 {
     commit_ple_hpos_off: Option<usize>,
     commit_ku_offs: Vec<usize>,
     commit_qsa_offs: Vec<usize>,
-    // Coherent sysmem handoff PAs.
-    emb_sys_pa: u64,
-    ple_sys_pa: u64,
-    cur_sys_pa: u64,
-    moe_out_sys_pa: u64,
-    top_idx_sys_pa: u64,
-    top_w_sys_pa: u64,
-    argmax_sys_pa: u64,
-    exp_desc_sys_pa: u64,
-    slot_g_sys_pa: u64,
-    slot_u_sys_pa: u64,
-    slot_d_sys_pa: u64,
-    slot_mask_sys_pa: u64,
-    slot_tokw_sys_pa: u64,
+    // Coherent sysmem handoff buffers.
+    emb_sys: GpuSysBuf,
+    ple_sys: GpuSysBuf,
+    cur_sys: GpuSysBuf,
+    moe_out_sys: GpuSysBuf,
+    top_idx_sys: GpuSysBuf,
+    top_w_sys: GpuSysBuf,
+    argmax_sys: GpuSysBuf,
+    exp_desc_sys: GpuSysBuf,
     // Reusable CPU scratch (zero per-token alloc!).
     patch_copies: Vec<(u64, u64, usize)>,
     moe_scratch: Qwen4MoeScratch,
@@ -1574,10 +1576,8 @@ pub(crate) fn f32_aligned(n: usize) -> u64 {
 
 struct CachedGraph {
     vram_va: u64,
-    sys_va: u64,
-    sys_pa: u64,
-    moe_sys_va: u64,
-    moe_sys_pa: u64,
+    sys: GpuSysBuf,
+    moe_sys: GpuSysBuf,
     btok: usize,
     commit: bool,
     head: HeadMode,
@@ -1607,8 +1607,8 @@ fn add_prof_ns(stats: &mut Vec<(&'static str, u64, u64)>, name: &'static str, de
 }
 
 #[inline]
-fn read_ts_ns(ts_sys_pa: u64, idx: usize) -> u64 {
-    unsafe { read_volatile((ts_sys_pa + (idx as u64) * 16 + 8) as *const u64) }
+fn read_ts_ns(ts_sys: &GpuSysBuf, idx: usize) -> u64 {
+    ts_sys.read_u64(idx * 16 + 8).unwrap_or(0)
 }
 
 impl NvGpuQwen4 {
@@ -1642,14 +1642,13 @@ impl NvGpuQwen4 {
     }
 
     fn record_qmd_prof(&mut self, slot: usize, layer_added: &[bool], tail_added: bool, b_tok: usize) {
-        fence(Ordering::Acquire);
-        let ts_pa = self.ts_sys_pa;
+        let ts_sys = &self.ts_sys;
         let gcap = self.graph_cap;
         let cg = &self.graphs[slot];
         let stats = &mut self.qmd_prof_stats;
         let mut accum_range = |prev: &mut u64, start: usize, end_incl: usize, names: &[&'static str], ts_off: usize| {
             for s in start..=end_incl {
-                let ts = read_ts_ns(ts_pa, ts_off + s);
+                let ts = read_ts_ns(ts_sys, ts_off + s);
                 if ts == 0 {
                     continue;
                 }
@@ -1708,13 +1707,11 @@ impl NvGpuQwen4 {
         let sem_va = self.sem_va;
         let dense_q4 = self.dense_q4;
         let gv = self.graphs[slot].vram_va;
-        let gsv = self.graphs[slot].sys_va;
-        let gsp = self.graphs[slot].sys_pa;
-        let msv = self.graphs[slot].moe_sys_va;
-        let msp = self.graphs[slot].moe_sys_pa;
-        let ts_va = if qmd_prof { self.ts_sys_va } else { 0 };
+        let gsys = self.graphs[slot].sys.clone();
+        let msys = self.graphs[slot].moe_sys.clone();
+        let ts_va = if qmd_prof { self.ts_sys.gpu_va() } else { 0 };
 
-        let mut cb = ChainBuilder::with_prof(gv, gsp, self.graph_cap, ts_va, 0);
+        let mut cb = ChainBuilder::with_prof(gv, gsys.clone(), self.graph_cap, ts_va, 0);
 
         let push_quant = |cb: &mut ChainBuilder, src: u64, dsum: u64, nblk: u32| -> usize {
             let mut p = [0u8; 36];
@@ -1923,9 +1920,9 @@ impl NvGpuQwen4 {
             if let Some(add_slot) = prev_fused_add.take() {
                 let di_slot = push_hc_mix_tail(&mut cb, &lg.hc_attn, tap_va, tap_stride);
                 let di_va = gv + (di_slot * SLOT_STRIDE) as u64;
-                patch_qmd_raw(gsp + (add_slot * SLOT_STRIDE) as u64, |q| {
+                gsys.patch_qmd(add_slot * SLOT_STRIDE, |q| {
                     q.set_dependent(di_va);
-                });
+                })?;
             } else {
                 push_hc_mix(&mut cb, &lg.hc_attn, tap_va, tap_stride);
             }
@@ -2075,13 +2072,13 @@ impl NvGpuQwen4 {
                     // Wire initially dense + single-CTA (nr_slot -> att_slot -> wo_slot).
                     let att_va = gv + (att_slot * SLOT_STRIDE) as u64;
                     let wo_va = gv + (wo_slot * SLOT_STRIDE) as u64;
-                    patch_qmd_raw(gsp + (nr_slot * SLOT_STRIDE) as u64, |q| {
+                    gsys.patch_qmd(nr_slot * SLOT_STRIDE, |q| {
                         q.set_dependent(att_va);
-                    });
+                    })?;
                     if sk_part_slot.is_some() {
-                        patch_qmd_raw(gsp + (att_slot * SLOT_STRIDE) as u64, |q| {
+                        gsys.patch_qmd(att_slot * SLOT_STRIDE, |q| {
                             q.set_dependent(wo_va);
-                        });
+                        })?;
                     }
                     qsa_patches.push(QsaPatch {
                         norm_rope_slot: nr_slot,
@@ -2123,9 +2120,9 @@ impl NvGpuQwen4 {
             wr32(&mut rp, 24, bt);
             cb.push(&qkb::K_Q4_ROUTER_TOP8_SOFTMAX_B, q4k.router_top8_b, bt, 256, &rp);
             let pre_last = cb.end_segment();
-            patch_qmd_raw(gsp + (pre_last * SLOT_STRIDE) as u64, |q| {
+            gsys.patch_qmd(pre_last * SLOT_STRIDE, |q| {
                 q.set_release0(sem_va, 0);
-            });
+            })?;
 
             // ASYNC shared-expert segment (chains directly into 4 dynamic sysmem MoE QMDs if cached!).
             let shexp_first =
@@ -2146,15 +2143,16 @@ impl NvGpuQwen4 {
 
             let (mut g_cta, mut u_cta, mut d_cta) = (0u32, 0u32, 0u32);
             if lg.has_gpu_cache {
-                let moff = (il * 4 * SLOT_STRIDE) as u64;
+                let moff = il * 4 * SLOT_STRIDE;
+                let mslice = msys.slice(moff, 4 * SLOT_STRIDE);
                 let mts_va = if qmd_prof {
                     ts_va + ((self.graph_cap + il * 4) * 16) as u64
                 } else {
                     0
                 };
                 let mut mcb = ChainBuilder::with_prof(
-                    msv + moff,
-                    msp + moff,
+                    mslice.gpu_va(),
+                    mslice.clone(),
                     4,
                     mts_va,
                     (self.graph_cap + il * 4) as u32,
@@ -2208,21 +2206,22 @@ impl NvGpuQwen4 {
                 wr32(&mut dnp, 52, dnsb);
                 wr32(&mut dnp, 56, bt);
                 mcb.push(db, dp, d_cta, 128, &dnp);
+                mcb.check()?;
                 let last_idx = if merged_gu { 2 } else { 3 };
                 if qmd_prof {
                     moe_names[il * 4..il * 4 + last_idx + 1]
                         .copy_from_slice(&mcb.names[..=last_idx]);
                 }
-                patch_qmd_raw(msp + moff + (last_idx * SLOT_STRIDE) as u64, |q| {
+                mslice.patch_qmd(last_idx * SLOT_STRIDE, |q| {
                     q.set_release0(sem_va, 0);
-                });
-                patch_qmd_raw(gsp + (shexp_last * SLOT_STRIDE) as u64, |q| {
-                    q.set_dependent(msv + moff);
-                });
+                })?;
+                gsys.patch_qmd(shexp_last * SLOT_STRIDE, |q| {
+                    q.set_dependent(mslice.gpu_va());
+                })?;
             } else {
-                patch_qmd_raw(gsp + (shexp_last * SLOT_STRIDE) as u64, |q| {
+                gsys.patch_qmd(shexp_last * SLOT_STRIDE, |q| {
                     q.set_release0(sem_va, 0);
-                });
+                })?;
             }
 
             handoffs.push(LayerHandoff {
@@ -2296,9 +2295,9 @@ impl NvGpuQwen4 {
                 if let Some(add_slot) = prev_fused_add.take() {
                     let down_slot = push_mm_bf16(&mut cb, a.out_hc_down, a.hc_xn, a.hc_lo, lr, hc_dim, b_head);
                     let down_va = gv + (down_slot * SLOT_STRIDE) as u64;
-                    patch_qmd_raw(gsp + (add_slot * SLOT_STRIDE) as u64, |q| {
+                    gsys.patch_qmd(add_slot * SLOT_STRIDE, |q| {
                         q.set_dependent(down_va);
-                    });
+                    })?;
                 } else {
                     let mut onp = [0u8; 60];
                     wr64(&mut onp, 0, a.res_hc + res_off);
@@ -2348,14 +2347,15 @@ impl NvGpuQwen4 {
                 cb.push(&qkb::K_Q4_ARGMAX_F32_B, q4k.argmax_b, b_head, 256, &amp)
             }
         };
-        patch_qmd_raw(gsp + (tail_last_slot * SLOT_STRIDE) as u64, |q| {
+        cb.check()?;
+        gsys.patch_qmd(tail_last_slot * SLOT_STRIDE, |q| {
             q.set_release0(sem_va, 0);
-        });
+        })?;
 
         let gbytes = cb.count * SLOT_STRIDE;
-        flush_dma_pub(gsp, gbytes);
-        flush_dma_pub(msp, self.n_layers * 4 * SLOT_STRIDE);
-        st.dma_copy_sync(gv, gsv, gbytes)?;
+        gsys.flush(0, gbytes);
+        msys.flush(0, self.n_layers * 4 * SLOT_STRIDE);
+        st.dma_copy_sync(gv, gsys.gpu_va(), gbytes)?;
 
         let cg = &mut self.graphs[slot];
         cg.btok = b_tok;
@@ -2379,7 +2379,7 @@ impl NvGpuQwen4 {
 
 pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
     unload_active();
-    if !nvgpu_exec::is_compute_ready() {
+    if !nvgpu_exec::is_llm_compute_ready() {
         return Ok(false);
     }
     if let Some(reason) = check_compat(m) {
@@ -2398,7 +2398,11 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
     let max_pools = (max_seq / kpool).max(1);
     let sel_stride = c.idx_top_k + kpool + 4;
     let t0 = cpu::now_nanos();
-    let (arena_pa, arena_cap) = mem::model_arena_cap_range();
+    let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
+        (w.hpa(), w.bytes() as usize)
+    } else {
+        mem::model_arena_cap_range()
+    };
 
     let engine = nvgpu_exec::with_compute(|st| {
         st.reset_model_arena();
@@ -2559,21 +2563,17 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         let graph_cap = 1200usize;
         let graph_bytes_cap = (graph_cap * SLOT_STRIDE) as u64;
         let moe_qmd_bytes = (c.n_layers * 4 * SLOT_STRIDE) as u64;
-        let (all_g_sys_va, all_g_sys_pa) =
-            st.alloc_sysmem_mapped(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 4096)?;
+        let all_g_sys = st.alloc_sys_buf(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 4096)?;
         let all_g_vram_va = act.alloc(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 256)?;
-        let (all_m_sys_va, all_m_sys_pa) =
-            st.alloc_sysmem_mapped(moe_qmd_bytes * GRAPH_CACHE_SLOTS as u64, 4096)?;
+        let all_m_sys = st.alloc_sys_buf(moe_qmd_bytes * GRAPH_CACHE_SLOTS as u64, 4096)?;
         let mut graphs = Vec::with_capacity(GRAPH_CACHE_SLOTS);
         for s in 0..GRAPH_CACHE_SLOTS {
-            let goff = graph_bytes_cap * s as u64;
-            let moff = moe_qmd_bytes * s as u64;
+            let goff = (graph_bytes_cap as usize) * s;
+            let moff = (moe_qmd_bytes as usize) * s;
             graphs.push(CachedGraph {
-                vram_va: all_g_vram_va + goff,
-                sys_va: all_g_sys_va + goff,
-                sys_pa: all_g_sys_pa + goff,
-                moe_sys_va: all_m_sys_va + moff,
-                moe_sys_pa: all_m_sys_pa + moff,
+                vram_va: all_g_vram_va + goff as u64,
+                sys: all_g_sys.slice(goff, graph_bytes_cap as usize),
+                moe_sys: all_m_sys.slice(moff, moe_qmd_bytes as usize),
                 btok: 0,
                 commit: false,
                 head: HeadMode::None,
@@ -2592,41 +2592,36 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             });
         }
         let ts_cap = graph_cap + c.n_layers * 4;
-        let (ts_sys_va, ts_sys_pa) = st.alloc_sysmem_mapped((ts_cap * 16) as u64, 4096)?;
+        let ts_sys = st.alloc_sys_buf((ts_cap * 16) as u64, 4096)?;
 
         let commit_cap = 80usize;
         let commit_bytes_cap = (commit_cap * SLOT_STRIDE) as u64;
-        let (commit_sys_va, commit_sys_pa) = st.alloc_sysmem_mapped(commit_bytes_cap, 4096)?;
+        let commit_sys = st.alloc_sys_buf(commit_bytes_cap, 4096)?;
         let commit_vram_va = act.alloc(commit_bytes_cap, 256)?;
 
         // 288 KiB coherent sysmem handoff cluster (256B-aligned sub-buffers).
-        let (sys_va, sys_pa) = st.alloc_sysmem_mapped(294_912, 4096)?;
-        let emb_sys_va = sys_va;
-        let emb_sys_pa = sys_pa;
-        let ple_sys_va = sys_va + 65_536;
-        let ple_sys_pa = sys_pa + 65_536;
-        let cur_sys_va = sys_va + 131_072;
-        let cur_sys_pa = sys_pa + 131_072;
-        let moe_out_sys_va = sys_va + 196_608;
-        let moe_out_sys_pa = sys_pa + 196_608;
-        let top_idx_sys_va = sys_va + 262_144;
-        let top_idx_sys_pa = sys_pa + 262_144;
-        let top_w_sys_va = sys_va + 262_400;
-        let top_w_sys_pa = sys_pa + 262_400;
-        let argmax_sys_va = sys_va + 262_656;
-        let argmax_sys_pa = sys_pa + 262_656;
-        let exp_desc_sys_va = sys_va + 266_240; // 4096 B block for up to 64 unique experts
-        let exp_desc_sys_pa = sys_pa + 266_240;
+        let sys = st.alloc_sys_buf(294_912, 4096)?;
+        let emb_sys = sys.slice(0, 65_536);
+        let ple_sys = sys.slice(65_536, 65_536);
+        let cur_sys = sys.slice(131_072, 65_536);
+        let moe_out_sys = sys.slice(196_608, 65_536);
+        let top_idx_sys = sys.slice(262_144, 256);
+        let top_w_sys = sys.slice(262_400, 256);
+        let argmax_sys = sys.slice(262_656, 256);
+        let exp_desc_sys = sys.slice(266_240, 4096); // 4096 B block for up to 64 unique experts
+        let emb_sys_va = emb_sys.gpu_va();
+        let ple_sys_va = ple_sys.gpu_va();
+        let cur_sys_va = cur_sys.gpu_va();
+        let moe_out_sys_va = moe_out_sys.gpu_va();
+        let top_idx_sys_va = top_idx_sys.gpu_va();
+        let top_w_sys_va = top_w_sys.gpu_va();
+        let argmax_sys_va = argmax_sys.gpu_va();
+        let exp_desc_sys_va = exp_desc_sys.gpu_va();
         let slot_g_sys_va = exp_desc_sys_va; // 512 B
-        let slot_g_sys_pa = exp_desc_sys_pa;
         let slot_u_sys_va = exp_desc_sys_va + 512; // 512 B
-        let slot_u_sys_pa = exp_desc_sys_pa + 512;
         let slot_d_sys_va = exp_desc_sys_va + 1024; // 512 B
-        let slot_d_sys_pa = exp_desc_sys_pa + 1024;
         let slot_mask_sys_va = exp_desc_sys_va + 1536; // 512 B (up to 128 merged gate+up masks)
-        let slot_mask_sys_pa = exp_desc_sys_pa + 1536;
         let slot_tokw_sys_va = exp_desc_sys_va + 2048; // 2048 B ([64][8] f32)
-        let slot_tokw_sys_pa = exp_desc_sys_pa + 2048;
 
         // Temporary upload staging reclaimed before ExpertVramCache fills remaining VRAM!
         let stage_vram_mark = st.vram_cursor();
@@ -2798,13 +2793,13 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             arena_gpu_va,
         )?;
         cache.set_tuning(cfg.promote_min_freq, cfg.max_promote_per_layer, cfg.max_inflight_ce);
-        cache.set_limit(cfg.cache_mib as u64);
+        cache.set_limit_reclaim(st, cfg.cache_mib as u64);
         cache.last_ce_sem = 0;
         for (il, lg) in lgpus.iter_mut().enumerate() {
             lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
         }
 
-        let sem_va = st.next_compute_sem().0;
+        let sem_va = st.compute_sem_va();
         let mut eng = NvGpuQwen4 {
             n_layers: c.n_layers,
             dense_q4,
@@ -2891,14 +2886,12 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             graph_cap,
             graph_lru_tick: 0,
             graphs,
-            ts_sys_va,
-            ts_sys_pa,
+            ts_sys,
             ts_cap,
             qmd_prof_batches: 0,
             qmd_prof_tokens: 0,
             qmd_prof_stats: Vec::with_capacity(48),
-            commit_sys_va,
-            commit_sys_pa,
+            commit_sys,
             commit_vram_va,
             commit_cap,
             commit_built: false,
@@ -2906,19 +2899,14 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             commit_ple_hpos_off: None,
             commit_ku_offs: Vec::with_capacity(64),
             commit_qsa_offs: Vec::with_capacity(c.n_attn_layers),
-            emb_sys_pa,
-            ple_sys_pa,
-            cur_sys_pa,
-            moe_out_sys_pa,
-            top_idx_sys_pa,
-            top_w_sys_pa,
-            argmax_sys_pa,
-            exp_desc_sys_pa,
-            slot_g_sys_pa,
-            slot_u_sys_pa,
-            slot_d_sys_pa,
-            slot_mask_sys_pa,
-            slot_tokw_sys_pa,
+            emb_sys,
+            ple_sys,
+            cur_sys,
+            moe_out_sys,
+            top_idx_sys,
+            top_w_sys,
+            argmax_sys,
+            exp_desc_sys,
             patch_copies: Vec::with_capacity(224),
             moe_scratch: Qwen4MoeScratch::new(dim, c.ff_exp, c.n_experts_used),
             grouped_scratch: Qwen4GroupedMoeScratch::new(dim, c.ff_exp, crate::smp::online_cores().max(1)),
@@ -2955,15 +2943,15 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
 pub(crate) fn record_patch(
     copies: &mut Vec<(u64, u64, usize)>,
     vram_base: u64,
-    sys_va_base: u64,
-    sys_pa_base: u64,
+    sys: &GpuSysBuf,
     off: usize,
     len: usize,
 ) {
-    flush_dma_pub(sys_pa_base + off as u64, len);
-    copies.push((vram_base + off as u64, sys_va_base + off as u64, len));
+    sys.flush(off, len);
+    copies.push((vram_base + off as u64, sys.gpu_va() + off as u64, len));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_mtp_argmax(
     st: &mut ComputeState,
     a: &ActAddrs,
@@ -2971,25 +2959,21 @@ fn project_mtp_argmax(
     embed_dim: usize,
     vocab_size: usize,
     commit_vram_va: u64,
-    commit_sys_va: u64,
-    commit_sys_pa: u64,
+    commit_sys: &GpuSysBuf,
     commit_cap: usize,
-    moe_out_sys_pa: u64,
-    argmax_sys_pa: u64,
+    moe_out_sys: &GpuSysBuf,
+    argmax_sys: &GpuSysBuf,
     cur: &[f32],
     head_built: &mut bool,
 ) -> Result<u32, String> {
-    unsafe {
-        core::ptr::copy_nonoverlapping(cur.as_ptr(), moe_out_sys_pa as *mut f32, embed_dim);
-    }
-    flush_dma_pub(moe_out_sys_pa, embed_dim * 4);
-    let base_off = (MTP_HEAD_SLOT * SLOT_STRIDE) as u64;
-    let hv = commit_vram_va + base_off;
-    let hsv = commit_sys_va + base_off;
-    let hsp = commit_sys_pa + base_off;
+    moe_out_sys.write_f32_slice(0, &cur[..embed_dim])?;
+    moe_out_sys.flush(0, embed_dim * 4);
+    let base_off = MTP_HEAD_SLOT * SLOT_STRIDE;
+    let hv = commit_vram_va + base_off as u64;
+    let hsys = commit_sys.slice(base_off, (commit_cap - MTP_HEAD_SLOT) * SLOT_STRIDE);
     let (sva, sem_t) = st.next_compute_sem();
     if !*head_built {
-        let mut cb = ChainBuilder::new(hv, hsp, commit_cap - MTP_HEAD_SLOT);
+        let mut cb = ChainBuilder::new(hv, hsys.clone(), commit_cap - MTP_HEAD_SLOT);
         let dim = embed_dim as u32;
         let nblk = dim / 32;
         let mut qp = [0u8; 36];
@@ -3017,22 +3001,22 @@ fn project_mtp_argmax(
         wr32(&mut amp, 16, vocab_size as u32);
         wr32(&mut amp, 20, 1);
         let last = cb.push(&qkb::K_Q4_ARGMAX_F32_B, q4k.argmax_b, 1, 256, &amp);
-        patch_qmd_raw(hsp + (last * SLOT_STRIDE) as u64, |q| {
+        cb.check()?;
+        hsys.patch_qmd(last * SLOT_STRIDE, |q| {
             q.set_release0(sva, sem_t);
-        });
+        })?;
         let bytes = cb.count * SLOT_STRIDE;
-        flush_dma_pub(hsp, bytes);
-        st.dma_copy_sync(hv, hsv, bytes)?;
+        hsys.flush(0, bytes);
+        st.dma_copy_sync(hv, hsys.gpu_va(), bytes)?;
         *head_built = true;
     } else {
         let rel_off = 2 * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-        unsafe { write_volatile((hsp + rel_off as u64) as *mut u32, sem_t) };
-        flush_dma_pub(hsp + rel_off as u64, 4);
-        st.dma_copy_sync(hv + rel_off as u64, hsv + rel_off as u64, 4)?;
+        hsys.write_u32(rel_off, sem_t)?;
+        hsys.flush(rel_off, 4);
+        st.dma_copy_sync(hv + rel_off as u64, hsys.gpu_va() + rel_off as u64, 4)?;
     }
     st.submit_qmd_chain_sync(hv, sem_t, 4000, "q4_mtp_head")?;
-    fence(Ordering::Acquire);
-    Ok(unsafe { read_volatile(argmax_sys_pa as *const u32) })
+    argmax_sys.read_u32(0)
 }
 
 /// Runs the companion DFlash2 GPU block-diffusion drafter (or built-in `blk.40` MTP fallback)
@@ -3081,11 +3065,10 @@ pub fn draft_tokens(
     let dim = g.embed_dim;
     let vocab = g.vocab_size;
     let cv = g.commit_vram_va;
-    let csv = g.commit_sys_va;
-    let csp = g.commit_sys_pa;
+    let csys = g.commit_sys.clone();
     let ccap = g.commit_cap;
-    let moe_pa = g.moe_out_sys_pa;
-    let arg_pa = g.argmax_sys_pa;
+    let moe_sys = g.moe_out_sys.clone();
+    let arg_sys = g.argmax_sys.clone();
     nvgpu_exec::with_compute(|st| {
         model
             .mtp_step_hidden(anchor_tok, &mtp.h_prev, mtp.pos, &mut mtp.state, &runner, Some(&mut mtp.cur))
@@ -3093,7 +3076,7 @@ pub fn draft_tokens(
         mtp.pos += 1;
         mtp.has_prev = false;
         let first_tok = project_mtp_argmax(
-            st, a, q4k, dim, vocab, cv, csv, csp, ccap, moe_pa, arg_pa, &mtp.cur, &mut mtp.head_built,
+            st, a, q4k, dim, vocab, cv, &csys, ccap, &moe_sys, &arg_sys, &mtp.cur, &mut mtp.head_built,
         )?;
         out_tokens.push(first_tok);
         if n_draft > 1 {
@@ -3112,7 +3095,7 @@ pub fn draft_tokens(
                     )
                     .map_err(String::from)?;
                 cur_tok = project_mtp_argmax(
-                    st, a, q4k, dim, vocab, cv, csv, csp, ccap, moe_pa, arg_pa, &mtp.cur, &mut mtp.head_built,
+                    st, a, q4k, dim, vocab, cv, &csys, ccap, &moe_sys, &arg_sys, &mtp.cur, &mut mtp.head_built,
                 )?;
                 out_tokens.push(cur_tok);
                 mtp.h_tmp.copy_from_slice(mtp.state.res_hc());
@@ -3179,20 +3162,20 @@ pub fn forward_batch(
 
     let t_emb = cpu::now_nanos();
     let dim = g.embed_dim;
-    let emb_dst = unsafe { core::slice::from_raw_parts_mut(g.emb_sys_pa as *mut f32, b_tok * dim) };
     let has_ple = model.config.ple_layer.is_some();
-    let ple_dst = unsafe { core::slice::from_raw_parts_mut(g.ple_sys_pa as *mut f32, b_tok * dim) };
     g.token_history.truncate(pos0);
     for (t, &tok) in tokens.iter().enumerate() {
-        model.lookup_token_embd(tok, &mut emb_dst[t * dim..(t + 1) * dim]);
+        model.lookup_token_embd(tok, &mut g.cur_host[t * dim..(t + 1) * dim]);
         if has_ple {
-            model.lookup_ple_embd(&g.token_history, tok, &mut ple_dst[t * dim..(t + 1) * dim]);
+            model.lookup_ple_embd(&g.token_history, tok, &mut g.moe_host[t * dim..(t + 1) * dim]);
         }
         g.token_history.push(tok);
     }
-    flush_dma_pub(g.emb_sys_pa, b_tok * dim * 4);
+    g.emb_sys.write_f32_slice(0, &g.cur_host[..b_tok * dim])?;
+    g.emb_sys.flush(0, b_tok * dim * 4);
     if has_ple {
-        flush_dma_pub(g.ple_sys_pa, b_tok * dim * 4);
+        g.ple_sys.write_f32_slice(0, &g.moe_host[..b_tok * dim])?;
+        g.ple_sys.flush(0, b_tok * dim * 4);
     }
     g.cache.begin_step();
 
@@ -3233,23 +3216,20 @@ pub fn forward_batch(
         let qmd_prof = CFG_QMD_PROF.load(Ordering::Relaxed);
         let g_slot = g.select_graph(st, b_tok, commit, head, qmd_prof)?;
         if qmd_prof {
-            unsafe {
-                core::ptr::write_bytes(g.ts_sys_pa as *mut u8, 0, g.ts_cap * 16);
-            }
-            flush_dma_pub(g.ts_sys_pa, g.ts_cap * 16);
+            g.ts_sys.zero(0, g.ts_cap * 16)?;
+            g.ts_sys.flush(0, g.ts_cap * 16);
         }
 
-        let (gv, gsv, gsp, msp, tail_first_add, tail_first_skip, tail_last_slot, n_handoffs) = {
+        let (gv, gsys, msys, tail_first_add, tail_first_skip, tail_last_slot, n_handoffs) = {
             let cg = &mut g.graphs[g_slot];
             let gv = cg.vram_va;
-            let gsv = cg.sys_va;
-            let gsp = cg.sys_pa;
+            let gsys = cg.sys.clone();
             let pc = &mut g.patch_copies;
             pc.clear();
 
             if let Some(off) = cg.ple_hpos_off {
-                unsafe { write_volatile((gsp + off as u64) as *mut u32, hpos_start as u32) };
-                record_patch(pc, gv, gsv, gsp, off, 4);
+                gsys.write_u32(off, hpos_start as u32)?;
+                record_patch(pc, gv, &gsys, off, 4);
             }
 
             let use_sk = b_tok == 1 && (pos0 + 1) >= 512;
@@ -3263,32 +3243,25 @@ pub fn forward_batch(
                 } else {
                     (qp.attn_sel_off, qp.attn_pos_off)
                 };
-                unsafe {
-                    write_volatile((gsp + qp.idx_pos_off as u64) as *mut u32, pos0_u32);
-                    write_volatile((gsp + qp.norm_pos_off as u64) as *mut u32, pos0_u32);
-                    write_volatile((gsp + sel_off as u64) as *mut u64, sel_va);
-                    write_volatile((gsp + pos_off as u64) as *mut u32, pos0_u32);
-                }
-                record_patch(pc, gv, gsv, gsp, qp.idx_pos_off, 4);
-                record_patch(pc, gv, gsv, gsp, qp.norm_pos_off, 4);
-                record_patch(pc, gv, gsv, gsp, sel_off, 8);
-                record_patch(pc, gv, gsv, gsp, pos_off, 4);
+                gsys.write_u32(qp.idx_pos_off, pos0_u32)?;
+                gsys.write_u32(qp.norm_pos_off, pos0_u32)?;
+                gsys.write_u64(sel_off, sel_va)?;
+                gsys.write_u32(pos_off, pos0_u32)?;
+                record_patch(pc, gv, &gsys, qp.idx_pos_off, 4);
+                record_patch(pc, gv, &gsys, qp.norm_pos_off, 4);
+                record_patch(pc, gv, &gsys, sel_off, 8);
+                record_patch(pc, gv, &gsys, pos_off, 4);
 
                 if any_sparse {
                     let sc_base = qp.idx_sc_slot * SLOT_STRIDE;
-                    set_slot_grid_x(gsp + sc_base as u64, sc_gx);
-                    unsafe {
-                        write_volatile((gsp + qp.idx_sc_pos_off as u64) as *mut u32, pos0_u32);
-                        write_volatile(
-                            (gsp + (qp.idx_sc_pos_off + 4) as u64) as *mut u32,
-                            n_pool_max as u32,
-                        );
-                        write_volatile((gsp + qp.idx_top_pos_off as u64) as *mut u32, pos0_u32);
-                    }
-                    record_patch(pc, gv, gsv, gsp, sc_base + QMD_GRID_X_OFF, 4);
-                    record_patch(pc, gv, gsv, gsp, sc_base + CBUF_GRID_X_OFF, 4);
-                    record_patch(pc, gv, gsv, gsp, qp.idx_sc_pos_off, 8);
-                    record_patch(pc, gv, gsv, gsp, qp.idx_top_pos_off, 4);
+                    set_slot_grid_x(&gsys, sc_base, sc_gx)?;
+                    gsys.write_u32(qp.idx_sc_pos_off, pos0_u32)?;
+                    gsys.write_u32(qp.idx_sc_pos_off + 4, n_pool_max as u32)?;
+                    gsys.write_u32(qp.idx_top_pos_off, pos0_u32)?;
+                    record_patch(pc, gv, &gsys, sc_base + QMD_GRID_X_OFF, 4);
+                    record_patch(pc, gv, &gsys, sc_base + CBUF_GRID_X_OFF, 4);
+                    record_patch(pc, gv, &gsys, qp.idx_sc_pos_off, 8);
+                    record_patch(pc, gv, &gsys, qp.idx_top_pos_off, 4);
                 }
                 if flip_sparse || flip_sk {
                     let attn_entry = if use_sk {
@@ -3299,13 +3272,13 @@ pub fn forward_batch(
                     let nr_off = qp.norm_rope_slot * SLOT_STRIDE;
                     let nr_target = if any_sparse { qp.idx_q_slot } else { attn_entry };
                     let nr_va = gv + (nr_target * SLOT_STRIDE) as u64;
-                    patch_qmd_raw(gsp + nr_off as u64, |q| q.set_dependent(nr_va));
-                    record_patch(pc, gv, gsv, gsp, nr_off, 256);
+                    gsys.patch_qmd(nr_off, |q| q.set_dependent(nr_va))?;
+                    record_patch(pc, gv, &gsys, nr_off, 256);
                     if flip_sk && qp.sk_part_slot.is_some() {
                         let top_off = qp.idx_top_slot * SLOT_STRIDE;
                         let att_va = gv + (attn_entry * SLOT_STRIDE) as u64;
-                        patch_qmd_raw(gsp + top_off as u64, |q| q.set_dependent(att_va));
-                        record_patch(pc, gv, gsv, gsp, top_off, 256);
+                        gsys.patch_qmd(top_off, |q| q.set_dependent(att_va))?;
+                        record_patch(pc, gv, &gsys, top_off, 256);
                     }
                 }
             }
@@ -3313,9 +3286,8 @@ pub fn forward_batch(
             cg.qsa_sk_armed = use_sk;
             (
                 gv,
-                gsv,
-                gsp,
-                cg.moe_sys_pa,
+                gsys,
+                cg.moe_sys.clone(),
                 cg.tail_first_add,
                 cg.tail_first_skip,
                 cg.tail_last_slot,
@@ -3329,21 +3301,21 @@ pub fn forward_batch(
             let (_, pt) = st.next_compute_sem();
             pre_targets[i] = pt;
             let poff = h.pre_last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-            unsafe { write_volatile((gsp + poff as u64) as *mut u32, pt) };
-            record_patch(&mut g.patch_copies, gv, gsv, gsp, poff, 4);
+            gsys.write_u32(poff, pt)?;
+            record_patch(&mut g.patch_copies, gv, &gsys, poff, 4);
 
             let (_, shtt) = st.next_compute_sem();
             sh_targets[i] = shtt;
             if !h.has_gpu_cache {
                 let soff = h.shexp_last_nocache * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-                unsafe { write_volatile((gsp + soff as u64) as *mut u32, shtt) };
-                record_patch(&mut g.patch_copies, gv, gsv, gsp, soff, 4);
+                gsys.write_u32(soff, shtt)?;
+                record_patch(&mut g.patch_copies, gv, &gsys, soff, 4);
             }
         }
         let (_, tail_target) = st.next_compute_sem();
         let toff = tail_last_slot * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-        unsafe { write_volatile((gsp + toff as u64) as *mut u32, tail_target) };
-        record_patch(&mut g.patch_copies, gv, gsv, gsp, toff, 4);
+        gsys.write_u32(toff, tail_target)?;
+        record_patch(&mut g.patch_copies, gv, &gsys, toff, 4);
 
         st.dma_copy_batch_sync(&g.patch_copies)?;
         g.prof.patch_dma_ns += cpu::now_nanos().saturating_sub(t_patch);
@@ -3379,7 +3351,6 @@ pub fn forward_batch(
             let t1 = cpu::now_nanos();
             g.prof.gpu_pre_ns += t1.saturating_sub(t0);
 
-            fence(Ordering::Acquire);
             let mut eid_to_u = [-1i8; 256];
             let mut u_eid = [0usize; MAX_UNIQ_EXP];
             let mut u_mask = [0u32; MAX_UNIQ_EXP];
@@ -3388,26 +3359,31 @@ pub fn forward_batch(
             let mut u_hit: [Option<(u64, u64, u64)>; MAX_UNIQ_EXP] = [None; MAX_UNIQ_EXP];
             let mut n_uniq = 0usize;
 
-            unsafe {
-                for t in 0..b_tok {
-                    let row = t * 8;
-                    for s in 0..8 {
-                        let eid = read_volatile((g.top_idx_sys_pa as *const u32).add(row + s)) as usize;
-                        let w = read_volatile((g.top_w_sys_pa as *const f32).add(row + s));
-                        let slot = eid_to_u[eid];
-                        let u = if slot >= 0 {
-                            slot as usize
-                        } else {
-                            let nu = n_uniq;
-                            eid_to_u[eid] = nu as i8;
-                            u_eid[nu] = eid;
-                            n_uniq += 1;
-                            nu
-                        };
-                        u_mask[u] |= 1u32 << t;
-                        u_w[u][t] = w;
-                        u_wsum[u] += w;
-                    }
+            let mut top_idx_buf = [0u32; MAX_BATCH * 8];
+            let mut top_w_buf = [0.0f32; MAX_BATCH * 8];
+            let idx_bytes = unsafe {
+                core::slice::from_raw_parts_mut(top_idx_buf.as_mut_ptr() as *mut u8, b_tok * 8 * 4)
+            };
+            g.top_idx_sys.read_bytes(0, idx_bytes)?;
+            g.top_w_sys.read_f32_slice(0, &mut top_w_buf[..b_tok * 8])?;
+            for t in 0..b_tok {
+                let row = t * 8;
+                for s in 0..8 {
+                    let eid = (top_idx_buf[row + s] as usize).min(255);
+                    let w = top_w_buf[row + s];
+                    let slot = eid_to_u[eid];
+                    let u = if slot >= 0 {
+                        slot as usize
+                    } else {
+                        let nu = n_uniq;
+                        eid_to_u[eid] = nu as i8;
+                        u_eid[nu] = eid;
+                        n_uniq += 1;
+                        nu
+                    };
+                    u_mask[u] |= 1u32 << t;
+                    u_w[u][t] = w;
+                    u_wsum[u] += w;
                 }
             }
 
@@ -3478,95 +3454,84 @@ pub fn forward_batch(
             let mut miss_w = [[0.0f32; MAX_BATCH]; MAX_UNIQ_EXP];
             let mut miss_cnt = 0usize;
 
-            unsafe {
-                for u in 0..n_uniq {
-                    if !keep[u] {
-                        continue;
-                    }
-                    if let Some((gva, uva, dva)) = u_hit[u] {
-                        write_volatile((g.slot_g_sys_pa as *mut u64).add(hit_cnt), gva);
-                        if h_merged_gu {
-                            uva_tmp[hit_cnt] = uva;
-                            msk_tmp[hit_cnt] = u_mask[u];
-                        } else {
-                            write_volatile((g.slot_u_sys_pa as *mut u64).add(hit_cnt), uva);
-                        }
-                        write_volatile((g.slot_d_sys_pa as *mut u64).add(hit_cnt), dva);
-                        write_volatile((g.slot_mask_sys_pa as *mut u32).add(hit_cnt), u_mask[u]);
-                        let tw_dst = (g.slot_tokw_sys_pa as *mut f32).add(hit_cnt * MAX_BATCH);
-                        for t in 0..b_tok {
-                            write_volatile(tw_dst.add(t), u_w[u][t]);
-                        }
-                        hit_cnt += 1;
-                    } else {
-                        miss_eids[miss_cnt] = u_eid[u];
-                        miss_masks[miss_cnt] = u_mask[u];
-                        miss_w[miss_cnt] = u_w[u];
-                        miss_cnt += 1;
-                    }
+            let mut exp_desc_stage = [0u8; 4096];
+            for u in 0..n_uniq {
+                if !keep[u] {
+                    continue;
                 }
-                if h_has_gpu_cache {
-                    let launch_e = (hit_cnt.max(1)) as u32;
-                    let mpa = msp + (h_layer_idx * 4 * SLOT_STRIDE) as u64;
+                if let Some((gva, uva, dva)) = u_hit[u] {
+                    wr64(&mut exp_desc_stage, hit_cnt * 8, gva);
                     if h_merged_gu {
-                        if hit_cnt == 0 {
-                            write_volatile(g.slot_mask_sys_pa as *mut u32, 0u32);
-                            write_volatile((g.slot_mask_sys_pa as *mut u32).add(1), 0u32);
-                        } else {
-                            for k in 0..hit_cnt {
-                                write_volatile(
-                                    (g.slot_g_sys_pa as *mut u64).add(hit_cnt + k),
-                                    uva_tmp[k],
-                                );
-                                write_volatile(
-                                    (g.slot_mask_sys_pa as *mut u32).add(hit_cnt + k),
-                                    msk_tmp[k],
-                                );
-                            }
-                        }
-                        flush_dma_pub(g.exp_desc_sys_pa, 4096);
-                        set_slot_grid_x(mpa, h_g_cta * launch_e * 2);
-                        let silu_pa = mpa + SLOT_STRIDE as u64;
-                        set_slot_grid_x(silu_pa, (launch_e * bt_u * 16).div_ceil(4));
-                        let up_va = g.a.moe_gate + (launch_e as u64) * (bt_u as u64) * 512 * 4;
-                        write_volatile((silu_pa + (256 + 0x160 + 8) as u64) as *mut u64, up_va);
-                        write_volatile((silu_pa + (256 + 0x160 + 48) as u64) as *mut u32, launch_e);
-                        let dn_pa = mpa + (2 * SLOT_STRIDE) as u64;
-                        set_slot_grid_x(dn_pa, h_d_cta * launch_e);
-                        write_volatile((dn_pa + QMD_REL0_PAYLOAD_OFF as u64) as *mut u32, sh_targets[i]);
-                        flush_dma_pub(mpa, 3 * SLOT_STRIDE);
+                        uva_tmp[hit_cnt] = uva;
+                        msk_tmp[hit_cnt] = u_mask[u];
                     } else {
-                        if hit_cnt == 0 {
-                            write_volatile(g.slot_mask_sys_pa as *mut u32, 0u32);
-                        }
-                        flush_dma_pub(g.exp_desc_sys_pa, 4096);
-                        set_slot_grid_x(mpa, h_g_cta * launch_e);
-                        set_slot_grid_x(mpa + SLOT_STRIDE as u64, h_u_cta * launch_e);
-                        let silu_pa = mpa + (2 * SLOT_STRIDE) as u64;
-                        set_slot_grid_x(silu_pa, (launch_e * bt_u * 16).div_ceil(4));
-                        write_volatile((silu_pa + (256 + 0x160 + 48) as u64) as *mut u32, launch_e);
-                        let dn_pa = mpa + (3 * SLOT_STRIDE) as u64;
-                        set_slot_grid_x(dn_pa, h_d_cta * launch_e);
-                        write_volatile((dn_pa + QMD_REL0_PAYLOAD_OFF as u64) as *mut u32, sh_targets[i]);
-                        flush_dma_pub(mpa, 4 * SLOT_STRIDE);
+                        wr64(&mut exp_desc_stage, 512 + hit_cnt * 8, uva);
                     }
+                    wr64(&mut exp_desc_stage, 1024 + hit_cnt * 8, dva);
+                    wr32(&mut exp_desc_stage, 1536 + hit_cnt * 4, u_mask[u]);
+                    let tw_base = 2048 + hit_cnt * MAX_BATCH * 4;
+                    for t in 0..b_tok {
+                        wrf32(&mut exp_desc_stage, tw_base + t * 4, u_w[u][t]);
+                    }
+                    hit_cnt += 1;
+                } else {
+                    miss_eids[miss_cnt] = u_eid[u];
+                    miss_masks[miss_cnt] = u_mask[u];
+                    miss_w[miss_cnt] = u_w[u];
+                    miss_cnt += 1;
+                }
+            }
+            if h_has_gpu_cache {
+                let launch_e = (hit_cnt.max(1)) as u32;
+                let moff = h_layer_idx * 4 * SLOT_STRIDE;
+                if h_merged_gu {
+                    if hit_cnt == 0 {
+                        wr32(&mut exp_desc_stage, 1536, 0u32);
+                        wr32(&mut exp_desc_stage, 1540, 0u32);
+                    } else {
+                        for k in 0..hit_cnt {
+                            wr64(&mut exp_desc_stage, (hit_cnt + k) * 8, uva_tmp[k]);
+                            wr32(&mut exp_desc_stage, 1536 + (hit_cnt + k) * 4, msk_tmp[k]);
+                        }
+                    }
+                    g.exp_desc_sys.write_bytes(0, &exp_desc_stage)?;
+                    g.exp_desc_sys.flush(0, 4096);
+                    set_slot_grid_x(&msys, moff, h_g_cta * launch_e * 2)?;
+                    let silu_off = moff + SLOT_STRIDE;
+                    set_slot_grid_x(&msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
+                    let up_va = g.a.moe_gate + (launch_e as u64) * (bt_u as u64) * 512 * 4;
+                    msys.write_u64(silu_off + 256 + 0x160 + 8, up_va)?;
+                    msys.write_u32(silu_off + 256 + 0x160 + 48, launch_e)?;
+                    let dn_off = moff + 2 * SLOT_STRIDE;
+                    set_slot_grid_x(&msys, dn_off, h_d_cta * launch_e)?;
+                    msys.write_u32(dn_off + QMD_REL0_PAYLOAD_OFF, sh_targets[i])?;
+                    msys.flush(moff, 3 * SLOT_STRIDE);
+                } else {
+                    if hit_cnt == 0 {
+                        wr32(&mut exp_desc_stage, 1536, 0u32);
+                    }
+                    g.exp_desc_sys.write_bytes(0, &exp_desc_stage)?;
+                    g.exp_desc_sys.flush(0, 4096);
+                    set_slot_grid_x(&msys, moff, h_g_cta * launch_e)?;
+                    set_slot_grid_x(&msys, moff + SLOT_STRIDE, h_u_cta * launch_e)?;
+                    let silu_off = moff + 2 * SLOT_STRIDE;
+                    set_slot_grid_x(&msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
+                    msys.write_u32(silu_off + 256 + 0x160 + 48, launch_e)?;
+                    let dn_off = moff + 3 * SLOT_STRIDE;
+                    set_slot_grid_x(&msys, dn_off, h_d_cta * launch_e)?;
+                    msys.write_u32(dn_off + QMD_REL0_PAYLOAD_OFF, sh_targets[i])?;
+                    msys.flush(moff, 4 * SLOT_STRIDE);
                 }
             }
 
             // Launch GPU shared expert + exact `hit_cnt` cached routed experts ASYNC!
-            st.submit_qmd_chain_async(gv + (h_shexp_first * SLOT_STRIDE) as u64);
+            st.submit_qmd_chain_async(gv + (h_shexp_first * SLOT_STRIDE) as u64)?;
 
             g.prof.total_layers += 1;
             let t2 = cpu::now_nanos();
             if miss_cnt > 0 {
                 let n_elem = b_tok * dim;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        g.cur_sys_pa as *const f32,
-                        g.cur_host.as_mut_ptr(),
-                        n_elem,
-                    );
-                }
+                g.cur_sys.read_f32_slice(0, &mut g.cur_host[..n_elem])?;
                 if b_tok == 1 {
                     let mut mw1 = [0.0f32; 8];
                     for m_i in 0..miss_cnt {
@@ -3595,14 +3560,8 @@ pub fn forward_batch(
                         &mut g.grouped_scratch,
                     );
                 }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        g.moe_host.as_ptr(),
-                        g.moe_out_sys_pa as *mut f32,
-                        n_elem,
-                    );
-                }
-                flush_dma_pub(g.moe_out_sys_pa, n_elem * 4);
+                g.moe_out_sys.write_f32_slice(0, &g.moe_host[..n_elem])?;
+                g.moe_out_sys.flush(0, n_elem * 4);
                 g.cache.maybe_promote_missed(st, h_layer_idx, &miss_eids[..miss_cnt], b_tok);
                 prev_had_cpu_miss = true;
             } else {
@@ -3662,8 +3621,7 @@ pub fn forward_batch(
         match mode {
             BatchLogitsMode::None => Ok(()),
             BatchLogitsMode::Last => {
-                fence(Ordering::Acquire);
-                out_greedy[0] = unsafe { read_volatile(g.argmax_sys_pa as *const u32) };
+                out_greedy[0] = g.argmax_sys.read_u32(0)?;
                 if let Some(dst) = out_logits {
                     let n = dst.len().min(g.vocab_size);
                     let bytes = unsafe {
@@ -3674,20 +3632,14 @@ pub fn forward_batch(
                 Ok(())
             }
             BatchLogitsMode::AllGreedy => {
-                fence(Ordering::Acquire);
-                unsafe {
-                    for t in 0..b_tok {
-                        out_greedy[t] = read_volatile((g.argmax_sys_pa as *const u32).add(t));
-                    }
+                for t in 0..b_tok {
+                    out_greedy[t] = g.argmax_sys.read_u32(t * 4)?;
                 }
                 Ok(())
             }
             BatchLogitsMode::AllLogits => {
-                fence(Ordering::Acquire);
-                unsafe {
-                    for t in 0..b_tok {
-                        out_greedy[t] = read_volatile((g.argmax_sys_pa as *const u32).add(t));
-                    }
+                for t in 0..b_tok {
+                    out_greedy[t] = g.argmax_sys.read_u32(t * 4)?;
                 }
                 if let Some(dst) = out_logits {
                     let n = dst.len().min(b_tok * g.vocab_size);
@@ -3728,7 +3680,7 @@ pub fn commit_batch(k_acc: usize) -> Result<(), String> {
             g.commit_ple_hpos_off = None;
             g.commit_ku_offs.clear();
             g.commit_qsa_offs.clear();
-            let mut cb = ChainBuilder::new(g.commit_vram_va, g.commit_sys_pa, MTP_HEAD_SLOT);
+            let mut cb = ChainBuilder::new(g.commit_vram_va, g.commit_sys.clone(), MTP_HEAD_SLOT);
             for lg in &g.lgpus {
                 if lg.ple.is_some() {
                     let mut pp = [0u8; 92];
@@ -3798,46 +3750,40 @@ pub fn commit_batch(k_acc: usize) -> Result<(), String> {
                     }
                 }
             }
+            cb.check()?;
             let last = cb.end_segment();
             g.commit_last_slot = last;
-            patch_qmd_raw(g.commit_sys_pa + (last * SLOT_STRIDE) as u64, |q| {
+            g.commit_sys.patch_qmd(last * SLOT_STRIDE, |q| {
                 q.set_release0(sva, sem_t);
-            });
+            })?;
             let cbytes = cb.count * SLOT_STRIDE;
-            flush_dma_pub(g.commit_sys_pa, cbytes);
-            st.dma_copy_sync(g.commit_vram_va, g.commit_sys_va, cbytes)?;
+            g.commit_sys.flush(0, cbytes);
+            st.dma_copy_sync(g.commit_vram_va, g.commit_sys.gpu_va(), cbytes)?;
             g.commit_built = true;
         } else {
             let cv = g.commit_vram_va;
-            let csv = g.commit_sys_va;
-            let csp = g.commit_sys_pa;
+            let csys = &g.commit_sys;
             let pc = &mut g.patch_copies;
             pc.clear();
             if let Some(off) = g.commit_ple_hpos_off {
-                unsafe { write_volatile((csp + off as u64) as *mut u32, hpos as u32) };
-                record_patch(pc, cv, csv, csp, off, 4);
+                csys.write_u32(off, hpos as u32)?;
+                record_patch(pc, cv, csys, off, 4);
             }
             for &off in &g.commit_ku_offs {
-                unsafe {
-                    let p = (csp + off as u64) as *mut u32;
-                    write_volatile(p, k_u);
-                    write_volatile(p.add(1), k_u);
-                }
-                record_patch(pc, cv, csv, csp, off, 8);
+                csys.write_u32(off, k_u)?;
+                csys.write_u32(off + 4, k_u)?;
+                record_patch(pc, cv, csys, off, 8);
             }
             let pos_u = pos0 as u32;
             for &off in &g.commit_qsa_offs {
-                unsafe {
-                    let p = (csp + off as u64) as *mut u32;
-                    write_volatile(p, pos_u);
-                    write_volatile(p.add(1), k_u);
-                    write_volatile(p.add(2), k_u);
-                }
-                record_patch(pc, cv, csv, csp, off, 12);
+                csys.write_u32(off, pos_u)?;
+                csys.write_u32(off + 4, k_u)?;
+                csys.write_u32(off + 8, k_u)?;
+                record_patch(pc, cv, csys, off, 12);
             }
             let soff = g.commit_last_slot * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-            unsafe { write_volatile((csp + soff as u64) as *mut u32, sem_t) };
-            record_patch(pc, cv, csv, csp, soff, 4);
+            csys.write_u32(soff, sem_t)?;
+            record_patch(pc, cv, csys, soff, 4);
             st.dma_copy_batch_sync(pc)?;
         }
         st.submit_qmd_chain_sync(g.commit_vram_va, sem_t, 4000, "q4_commit")?;

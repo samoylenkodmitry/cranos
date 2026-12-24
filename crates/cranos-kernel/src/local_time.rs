@@ -235,9 +235,15 @@ pub fn guest_ns() -> u64 {
     unix_now_ns().and_then(|now| u64::try_from(now).ok()).unwrap_or(0)
 }
 
-/// The answer to `HC_CLOCK`: nanoseconds when the guest asks with `exact`, else seconds.
-pub fn guest_answer(exact: u64) -> u64 {
-    if exact == 1 { guest_ns() } else { unix_or_built() }
+/// The answer to `HC_CLOCK`. The guest asks for the exact time with 1, for the look of the desktop with 2
+/// and for its scale with 3. It gets the seconds else.
+pub fn guest_answer(question: u64) -> u64 {
+    match question {
+        1 => guest_ns(),
+        2 => cranos_shell::theme::guest_answer(),
+        3 => crate::fb::scale_120(),
+        _ => unix_or_built(),
+    }
 }
 
 /// Text of the settings about the source of the time.

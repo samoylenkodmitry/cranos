@@ -28,7 +28,7 @@ use crate::gpu_protocol::{
     Frame, MAX_NVENC_SLOTS, MAX_PAYLOAD, NvencBindReq, NvencEncodeResp, NvencInitReq, Opcode,
     WireStatus,
 };
-use crate::gpu_service::{ClientGrant, HOST_NVENC_GEN_MIN, is_host_nvenc_generation};
+use crate::gpu_service::{ClientGrant, HOST_CARD_GEN, is_host_nvenc_generation};
 
 /// Wire magic `"CNVG"` (`0x434E_5647`) shared with `cranvr-nvenc-host::cranos_nvenc`.
 pub const GUEST_NVENC_MAGIC: u32 = 0x434E_5647;
@@ -393,7 +393,7 @@ impl NvencBridge {
     /// Registers an opt-in VR app guest for the `0xD000_5000` NVENC side channel.
     pub fn register_client(&mut self, grant: ClientGrant) -> Result<(), String> {
         if grant.client_generation == 0
-            || grant.client_generation >= HOST_NVENC_GEN_MIN as u64
+            || grant.client_generation >= HOST_CARD_GEN as u64
             || u32::try_from(grant.client_generation).is_err()
         {
             return Err(String::from("invalid NVENC client_generation"));
@@ -403,6 +403,10 @@ impl NvencBridge {
         }
         self.clients.push(GuestNvencClient::new(grant));
         Ok(())
+    }
+
+    pub fn has_client(&self, grant: ClientGrant) -> bool {
+        self.clients.iter().any(|client| client.grant == grant)
     }
 
     /// Only the host authorizes delivery after it accepts GameAttach.

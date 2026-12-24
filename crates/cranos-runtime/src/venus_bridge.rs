@@ -38,7 +38,7 @@ use crate::gpu_protocol::{
     WireStatus, validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::{
-    BLOB_PAGE_SIZE, ClientGrant, HOST_NVENC_GEN_MIN, MAX_BLOBS_PER_CLIENT,
+    BLOB_PAGE_SIZE, ClientGrant, HOST_CARD_GEN, MAX_BLOBS_PER_CLIENT,
     MAX_CONTEXTS_PER_CLIENT, RevocationId, ShmWindow, VIRTIO_GPU_CAPSET_VENUS,
     host_nvenc_channel_gen,
 };
@@ -967,9 +967,9 @@ impl VenusBridge {
             return Err(String::from("client blob quota must be non-zero and 4 KiB aligned"));
         }
         let client_gen = self.next_client_generation;
-        if client_gen >= HOST_NVENC_GEN_MIN {
+        if client_gen >= HOST_CARD_GEN {
             return Err(String::from(
-                "client_generation reached reserved host NVENC range",
+                "client_generation reached the reserved range of the host",
             ));
         }
         self.next_client_generation = self
@@ -1898,6 +1898,22 @@ impl VenusBridge {
         };
         self.page_table
             .release_host_spans(grant, slot_id, slot_generation)
+    }
+
+    /// Keeps other programs away from the pages that `card_link.rs` shares with the card. `None` for `host_ranges`
+    /// frees the pages of this memory.
+    pub fn card_spans(&mut self, id: u32, host_ranges: Option<&[Range<u64>]>) -> Result<(), String> {
+        let grant = ClientGrant {
+            service_generation: self.service_generation,
+            client_generation: HOST_CARD_GEN as u64,
+        };
+        match host_ranges {
+            Some(ranges) => self.page_table.reserve_host_spans(grant, id, 1, ranges),
+            None => {
+                self.page_table.release_host_spans(grant, id, 1);
+                Ok(())
+            }
+        }
     }
 
     /// Releases every reserved host NVENC span on GPU-service VM loss before memory reclamation.

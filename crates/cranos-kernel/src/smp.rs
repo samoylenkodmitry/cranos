@@ -12,6 +12,7 @@ use crate::gdt;
 use crate::idt;
 use crate::kprintln;
 use crate::mem;
+use cranos_runtime::audio::spare_core;
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
 const IA32_X2APIC_ID_MSR: u32 = 0x802;

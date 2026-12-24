@@ -146,9 +146,9 @@ class Test:
         assert reply["ok"], reply
         return reply["detail"]
 
-    def report(self, name):
+    def report(self, name, seconds=60):
         found = lambda: re.findall(rf"REPORT {re.escape(name)} (.*?) ?\w+ ended with", self.log.read_text(errors="replace"))
-        text = self.wait(f"report of {name}", found)[-1].strip()
+        text = self.wait(f"report of {name}", found, seconds)[-1].strip()
         print(f"  {name}: {text}", flush=True)
         self.wait("end of the guest", lambda: not self.d.get("/vm/window")["active"], 30)
         return text
@@ -178,7 +178,9 @@ def first_boot(t, disk):
     assert report == "names=neighbour other.txt", report
     print("PASS programs saved the document in three ways and saw no other file", flush=True)
 
-    _, report = t.save("full.txt")
+    t.open("full.txt")
+    # The program writes until the volume has no space.
+    report = t.report("full.txt", 400)
     assert re.match(rf"full=[1-9]\d* still={OLD} code=0", report), report
     assert "No space left" in report, report
     t.wait("empty folder", lambda: not t.hidden())

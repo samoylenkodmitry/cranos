@@ -62,9 +62,11 @@ def build_guest(out):
             image.binary(f"/usr/bin/{command}")
         for marker in ("cran-vfs-ro-v1", "cran-vfs-daemon-v1"):
             image.write(f"etc/{marker}", "1\n")
-        image.write("apps/dates.sh", PROGRAM)
-        (tree / "apps/dates.sh").chmod(0o755)
-        shutil.copyfile(tree / "apps/calc.x11", tree / "apps/dates.x11")
+        # A list with the same program twice does not count.
+        for name in ("dates", "late"):
+            image.write(f"apps/{name}.sh", PROGRAM)
+            (tree / f"apps/{name}.sh").chmod(0o755)
+            shutil.copyfile(tree / "apps/calc.x11", tree / f"apps/{name}.x11")
         size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file()) + (128 << 20)
         with out.open("xb") as file:
             file.truncate(size >> 20 << 20)
@@ -201,7 +203,7 @@ def main():
         build_storage_initrd(tmp / "STORAGE.CPO")
         build_guest(tmp / "dates.img")
         (tmp / "LINUX.CFG").write_text("dates dates+home=dir:/vol0/homes/dates Dates\n"
-                                       "dates dates+home=dir:/vol0/homes/late Late\n")
+                                       "dates late+home=dir:/vol0/homes/late Late\n")
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=network, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         build_data_disk(tmp / "dates.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)

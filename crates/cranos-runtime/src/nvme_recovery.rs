@@ -1,8 +1,8 @@
 //! Recovery of an NVMe controller that stops answering or leaves the bus.
 //!
-//! A queue has one command in flight. The controller owns the transfer buffer and both rings until
-//! one of these events: the completion of that command, `CSTS.RDY = 0` after a disable, or a config
-//! space without the device. The driver never reuses this memory earlier.
+//! The controller owns the transfer buffer of a command and both rings until one of these events: the
+//! completion of that command or `CSTS.RDY = 0` after a disable. The driver never reuses this memory
+//! earlier, also when the device left the bus.
 //!
 //! No call waits. The caller polls [`Recovery::step`] and passes the time.
 
@@ -40,13 +40,13 @@ pub enum Fault {
     Broken,
 }
 
-/// The state of the command that a caller gave up.
+/// The state of the commands that their callers gave up. A stall with many commands is one fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lost {
     Pending,
-    /// Its completion arrived. The controller no longer uses its memory.
+    /// The completion of each one arrived. The controller no longer uses their memory.
     Finished,
-    /// The queue shows a completion of another command.
+    /// A queue shows a completion of another command.
     Unknown,
 }
 
@@ -214,6 +214,11 @@ impl Recovery {
 
     pub fn is_ready(&self) -> bool {
         self.state == State::Ready
+    }
+
+    /// The controller can still answer commands from before the fault.
+    pub fn keeps_commands(&self) -> bool {
+        matches!(self.state, State::Ready | State::Aborting { .. })
     }
 
     pub fn epoch(&self) -> Epoch {

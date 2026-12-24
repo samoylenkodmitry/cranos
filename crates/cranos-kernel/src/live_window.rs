@@ -202,6 +202,17 @@ pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Op
         .map(|w| w.channel.id)
 }
 
+/// A person starts a program again while its last run still ends after a Quit. The kept memory goes with
+/// this run, so the new run starts after it. Returns false when the program is not in this state, and for
+/// a temporary session beside the saved home of the program.
+pub fn open_after_quit(app: usize, temporary: bool) -> bool {
+    if temporary && catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home) {
+        return false;
+    }
+    let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.is_open()));
+    matches!(last, Some((id, false)) if crate::session_end::start_after_quit(id.surface, app))
+}
+
 /// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
 pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
     windows()
@@ -2847,6 +2858,15 @@ impl Window {
         self.channel.frames > 0 || self.asked_windows().next().is_some()
     }
 
+    /// The program has a window for the person.
+    fn is_open(&self) -> bool {
+        match self.asks {
+            Asks::Nothing => self.channel.frames > 0,
+            Asks::EachWindow => self.asked_windows().next().is_some(),
+            Asks::AllAtOnce { windows } => windows > 0,
+        }
+    }
+
     /// The windows that take a request. A popup closes with its window.
     fn asked_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ {
         self.v2
@@ -2895,11 +2915,7 @@ pub fn running() -> Vec<Running> {
             name: w.label(&cat),
             app: w.is_app_window(),
             asks_windows: w.asks != Asks::Nothing,
-            open: match w.asks {
-                Asks::Nothing => w.channel.frames > 0,
-                Asks::EachWindow => w.asked_windows().next().is_some(),
-                Asks::AllAtOnce { windows } => windows > 0,
-            },
+            open: w.is_open(),
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.channel.frames + w.pictures,
@@ -3619,7 +3635,12 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
 /// without a copy quits. Returns true when the window can go away now.
 pub fn close(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let save = crate::home_mark::can_keep(surface) && crate::home_mark::save(surface, true);
+        let mut why = crate::home_mark::why_not(surface);
+        let save = why.is_none() && crate::home_mark::save(surface, true);
+        if !save {
+            let why = why.get_or_insert("the order did not reach it");
+            crate::kprintln!("[close] {}: CranOS keeps no memory, because {why}", guest_label(id));
+        }
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();
@@ -3633,7 +3654,10 @@ pub fn close(surface: u64) -> bool {
 
 /// See [`crate::session_end::quit`]. Returns true when the window can go away now.
 pub fn quit(surface: u64) -> bool {
-    end_guest(surface, |_| false)
+    end_guest(surface, |id| {
+        crate::kprintln!("[close] {}: CranOS keeps no memory after Quit", guest_label(id));
+        false
+    })
 }
 
 /// The name of the program or of the container in the log.
@@ -3685,7 +3709,7 @@ fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     } else if fixed_mode {
         crate::session_end::quit_windows();
         return false;
-    } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
+    } else if !app || !shown && crate::zygote_bridge::cancel_before_ready(id) {
         // A build, or a program without any work yet.
         crate::tools::close_guest(id.instance, app);
     } else if !closes(id) {

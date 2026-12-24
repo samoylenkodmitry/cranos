@@ -30,7 +30,9 @@ FILE, BACKUP = f"{FOLDER}/POWER.CFG", f"{FOLDER}/POWER.BAK"
 HARMLESS = re.compile(r"fsck\.fat |Reclaimed|unused cluster|Free cluster summary|Dirty bit|differences between boot"
                       r"|Not automatically|Auto-correcting|Leaving filesystem unchanged|files, \d+/\d+ clusters|FATs differ but appear"
                       r"|^\s*$|^  ?(\d+:|\d\) |Automatically|No action)|Using first FAT"
-                      r"|Orphaned long file name part|^  Auto-deleting\.$")
+                      r"|Orphaned long file name part|^  Auto-deleting\.$"
+                      # The next name can follow such a rest. Each reader starts again at its first part.
+                      r"|A new long file name starts within an old one|^  Not auto-correcting this\.$")
 
 
 class StepDisk(FaultDisk):

@@ -264,7 +264,7 @@ def boot(args, exercise, devices=(), files=(), **options):
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         record = args.capture / "guests.wav"
         try:
-            return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8,
+            return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=args.cpus,
                          audio_capture=record, extra_devices=[item.format(tmp=tmp) for item in devices],
                          exercise=lambda port: exercise(port, tmp, record), **options)
         finally:
@@ -279,6 +279,8 @@ def arguments(description):
     p.add_argument("--bridge", type=Path, default=Path(__file__).with_name("linux_app") / "vr_audio.c",
                    help="source of the sound bridge in the guests")
     p.add_argument("--work", type=Path, help="folder for the temporary disks")
+    p.add_argument("--cpus", type=int, default=8,
+                   help="cores of the computer. A Linux program takes all of 4 cores, so none is idle for the sound")
     return p
 
 

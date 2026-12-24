@@ -69,7 +69,8 @@ const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
 const HWCR_CPB_DIS: u64 = 1 << 25;
 const AP_IDLE_SPINS: u32 = 16_000;
 /// This core refills the sound device for a late desktop core while it has no other work. Virtual
-/// machines reserve the cores from the top down, so it is the last one that they take.
+/// machines reserve the cores from the top down, so it is the last one that they take. Then the cores of
+/// the machines do this work, see [`between_guests`].
 const SOUND_SLOT: usize = 1;
 
 /// Ensures an AP or SMT sibling matches BSP's AMD Zen C-state MSRs so every core
@@ -464,6 +465,14 @@ fn cares_for_sound(slot: usize) -> bool {
 /// job and no core is idle, so this worker looks after the sound.
 pub fn between_pieces(worker: usize) {
     if cares_for_sound(worker) {
+        crate::hda::stream::spare_core_looks(false);
+    }
+}
+
+/// A core of a virtual machine calls this every few milliseconds. Three Linux programs and the graphics
+/// service can take all cores, so no idle one is left for the sound.
+pub fn between_guests() {
+    if crate::hda::stream::needs_spare_core() {
         crate::hda::stream::spare_core_looks(false);
     }
 }

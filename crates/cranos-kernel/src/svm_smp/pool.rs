@@ -636,6 +636,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
         wrmsr(MSR_VM_HSAVE_PA, ap.hsave_pa);
 
         loop {
+            crate::smp::between_guests();
             let now = core::arch::x86_64::_rdtsc();
             let (pick, extra_wake): (
                 (

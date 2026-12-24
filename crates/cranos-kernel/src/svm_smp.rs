@@ -1955,6 +1955,7 @@ pub(super) unsafe fn run_vcpu_slice(
             }
             if now.wrapping_sub(slice_start) >= slice_cycles {
                 crate::power::sync_current_core_policy(&mut policy_epoch);
+                crate::smp::between_guests();
                 if !halted
                     && (!shared.gpu_service_ctrl || crate::gpu_bridge::has_active_clients())
                 {

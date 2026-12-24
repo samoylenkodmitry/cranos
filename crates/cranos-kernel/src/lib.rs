@@ -4363,6 +4363,9 @@ fn kernel_main(
             watchdog_activity_ns = cpu::now_nanos();
             // The first key or click only turns the display on.
             let presses = matches!(ev, InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. });
+            if presses {
+                session_end::attended();
+            }
             if idle.used(cpu::now_nanos()) && presses {
                 input::stop_repeat();
                 continue;

@@ -43,6 +43,10 @@ pub const QUIET_NS: u64 = 8 * SECOND;
 pub const QUIT_NS: u64 = 60 * SECOND;
 /// A program without a window for this time has closed. A shorter gap can be a change of windows.
 pub const CLOSED_NS: u64 = SECOND;
+/// The requests for windows that came after the first request. A program can hide its window and show a
+/// question about the request. With an even number the last request goes to its window again, so the
+/// question stays.
+const MOST_LATE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goal {
@@ -101,6 +105,8 @@ pub struct Program {
     pub alive_ns: u64,
     /// A window is open. The guest can run on after the last one.
     pub open: bool,
+    /// The numbers of the windows that take a request.
+    pub windows: Vec<u64>,
     /// The person wants the program back at the next start, and CranOS can keep its memory.
     pub returns: bool,
     /// It drew nothing after the last key or click of the person.
@@ -217,24 +223,70 @@ struct Member {
     /// The time in which only the person can decide, and the picture at its begin.
     waits_ns: u64,
     seen: Option<u64>,
-    /// The program had no window when it got the request.
-    asked_early: bool,
+    /// The windows that got the request and are still open.
+    asked: Vec<u64>,
+    /// The time since the request missed a window, see [`Member::look_for_missed`].
+    missed_ns: Option<u64>,
+    /// See [`MOST_LATE`].
+    late: u8,
 }
 
 impl Member {
     fn new(program: Program) -> Self {
         let seen = program.picture;
-        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0, waits_ns: 0, seen, asked_early: false }
+        Self {
+            program,
+            stage: Stage::New,
+            consent: false,
+            silent_ns: 0,
+            closed_ns: 0,
+            waits_ns: 0,
+            seen,
+            asked: Vec::new(),
+            missed_ns: None,
+            late: 0,
+        }
     }
 
-    fn take(&mut self, now: u64, passed: u64, program: Program) {
+    /// Returns true when a window closed after its request.
+    fn take(&mut self, now: u64, passed: u64, program: Program) -> bool {
         if program.alive_ns > self.program.alive_ns {
             self.silent_ns = 0;
         }
         self.silent_ns = (self.silent_ns + passed).min(now.saturating_sub(program.alive_ns));
         self.closed_ns = if program.open { 0 } else { self.closed_ns + passed };
         self.waits_ns += passed;
+        let closed = self.stage == Stage::Asked && self.look_for_missed(passed, &program);
         self.program = program;
+        closed
+    }
+
+    /// Finds windows without a request. Returns true when a window closed after its request.
+    ///
+    /// A window with a question in front of it takes no request, so the windows that are left get a second
+    /// one. A program that still starts, or that waits for a first answer, shows its window later. A new
+    /// window beside one with a request can be the question about this request. Nothing may close it.
+    fn look_for_missed(&mut self, passed: u64, program: &Program) -> bool {
+        let before = self.asked.len();
+        self.asked.retain(|window| program.windows.contains(window));
+        let closed = self.asked.len() < before;
+        self.missed_ns = if program.windows.len() > self.asked.len() {
+            (self.asked.is_empty() && self.late < MOST_LATE).then_some(CLOSED_NS)
+        } else if closed {
+            Some(0)
+        } else {
+            self.missed_ns.map(|time| time + passed)
+        };
+        closed
+    }
+
+    fn ask(&mut self) -> (Stage, Step) {
+        if self.stage == Stage::Asked && self.asked.is_empty() {
+            self.late += 1;
+        }
+        (self.waits_ns, self.seen, self.missed_ns) = (0, self.program.picture, None);
+        self.asked.clone_from(&self.program.windows);
+        (Stage::Asked, Step::Ask(self.program.id))
     }
 
     /// The program has closed, and nothing in its guest ends the guest.
@@ -302,20 +354,15 @@ impl Member {
                 self.silent_ns = 0;
                 (Stage::Waking { since: now }, Step::Write(id))
             }
-            // Its first window came after the request, so the program knows nothing about it.
-            (Stage::Asked, Way::Request) if self.asked_early && self.program.open && !consent => {
-                (self.waits_ns, self.seen, self.asked_early) = (0, self.program.picture, false);
-                (Stage::Asked, Step::Ask(id))
+            (Stage::Asked, Way::Request)
+                if !consent && self.program.open && self.missed_ns.is_some_and(|time| time >= CLOSED_NS) =>
+            {
+                self.ask()
             }
             (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
             (_, Way::Signal) if consent => (Stage::Ending { since: now }, Step::End(id)),
             (Stage::New, _) if self.keeps_memory(now) => (Stage::Keeping { since: now }, Step::Save(id)),
-            (Stage::New, Way::Request) => {
-                self.waits_ns = 0;
-                self.seen = self.program.picture;
-                self.asked_early = !self.program.open;
-                (Stage::Asked, Step::Ask(id))
-            }
+            (Stage::New, Way::Request) => self.ask(),
             (_, Way::Snapshot { kept: true }) => (Stage::Keeping { since: now }, Step::Save(id)),
             (_, Way::Snapshot { .. }) if consent => (Stage::Saving { since: now }, Step::Write(id)),
             _ => return None,
@@ -403,6 +450,9 @@ struct Run {
     returns: bool,
     origin: Origin,
     began: u64,
+    /// The time of the request, or of the last sign of a person after it: a key, a click or a closed
+    /// window. The time limit starts here.
+    attended: u64,
     /// The time of the last pass.
     seen: u64,
     phase: Phase,
@@ -469,11 +519,12 @@ pub fn panel_corner(desk: Area, (w, h): (f32, f32), window: Option<Area>) -> (f3
 pub struct SessionEnd {
     run: Option<Run>,
     outcome: Outcome,
+    notice: Option<String>,
 }
 
 impl SessionEnd {
     pub const fn new() -> Self {
-        Self { run: None, outcome: Outcome::None }
+        Self { run: None, outcome: Outcome::None, notice: None }
     }
 
     /// No program and no service may start while this is true.
@@ -520,6 +571,7 @@ impl SessionEnd {
             returns: false,
             origin,
             began: now,
+            attended: now,
             seen: now,
             phase: Phase::Programs,
             members: Vec::new(),
@@ -563,6 +615,24 @@ impl SessionEnd {
         run.accept(now);
     }
 
+    /// A person used a key or a mouse button. The time limit of a request without a person starts again.
+    pub fn attended(&mut self, now: u64) {
+        if let Some(run) = &mut self.run {
+            run.attended = now;
+        }
+    }
+
+    /// The time in which the open programs of a request without a person can still end.
+    pub fn time_left_ns(&self, now: u64) -> Option<u64> {
+        let run = self.run.as_ref().filter(|run| run.origin == Origin::Remote && run.can_cancel())?;
+        Some((run.attended + UNATTENDED_NS).saturating_sub(now))
+    }
+
+    /// Returns once why a request without a person did nothing.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     /// Returns the next program that waits for the person. The caller brings it to the front.
     pub fn show_next(&mut self) -> Option<u64> {
         let run = self.run.as_mut()?;
@@ -582,6 +652,7 @@ impl SessionEnd {
         run.disks = disks;
         run.take(now, programs);
         let elapsed = now.saturating_sub(run.began);
+        let alone = now.saturating_sub(run.attended);
         if run.goal == Goal::Quit
             && elapsed >= QUIT_NS
             && !run.members.is_empty()
@@ -590,8 +661,9 @@ impl SessionEnd {
             return self.leave(Outcome::OutOfTime(Vec::new()));
         }
         match run.origin {
-            Origin::Remote if elapsed >= UNATTENDED_NS && run.can_cancel() => {
+            Origin::Remote if alone >= UNATTENDED_NS && run.can_cancel() => {
                 let open = run.open();
+                self.notice = Some(run.refusal());
                 return self.leave(Outcome::OutOfTime(open));
             }
             Origin::Watchdog if elapsed >= UNATTENDED_NS => {
@@ -622,7 +694,11 @@ impl Run {
         self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
         for program in programs {
             match self.members.iter_mut().find(|member| member.program.id == program.id) {
-                Some(member) => member.take(now, passed, program),
+                Some(member) => {
+                    if member.take(now, passed, program) {
+                        self.attended = now;
+                    }
+                }
                 None => self.members.push(Member::new(program)),
             }
         }
@@ -670,6 +746,25 @@ impl Run {
             _ => {}
         }
         self.members.iter().map(|member| member.program.name.clone()).collect()
+    }
+
+    fn refusal(&self) -> String {
+        let what = if self.goal == Goal::PowerOff { "shut down" } else { "restart" };
+        let open = self.open();
+        let names = match open.split_last() {
+            Some((last, others)) if !others.is_empty() => format!("{} and {last}", others.join(", ")),
+            _ => open.join(""),
+        };
+        let why = match (&self.phase, &self.disks) {
+            (Phase::Disks { .. }, Disks::Failed(why)) => return format!("The computer did not {what}. {why}"),
+            (Phase::Disks { .. }, Disks::Copying(_) | Disks::Lost { .. }) if !open.is_empty() => {
+                format!("the disk did not take the memory of {names}")
+            }
+            (Phase::Disks { .. }, _) => "a disk did not finish".into(),
+            _ if open.len() == 1 => format!("{names} was open"),
+            _ => format!("{names} were open"),
+        };
+        format!("The computer did not {what}, because {why}.")
     }
 
     fn advance(&mut self, now: u64, last_moment: bool) -> Vec<Step> {

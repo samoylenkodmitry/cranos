@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
-    Area, Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
+    Area, Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, UNATTENDED_NS, View, Way,
 };
 use cranos_runtime::surface::Binding;
 
@@ -35,6 +35,7 @@ static SHOW: SpinMutex<Option<u64>> = SpinMutex::new(None);
 /// The surfaces of the programs that start fresh the next time.
 static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
+const SECOND: u64 = 1_000_000_000;
 /// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
 const READ_NS: u64 = 5_000_000_000;
@@ -281,10 +282,12 @@ fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
     let own = |program: &(u32, String, Option<usize>)| program.0 == launch;
     let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
     let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
+    let windows = live_window::windows_of_program(guest, launch);
     let picture = Some(live_window::program_picture(guest, launch));
     let way = Way::Request;
     let alive_ns = now_nanos();
-    Some(Program { id, name, way, alive_ns, open, returns: false, hangs: false, ignores_end: false, picture })
+    let (returns, hangs, ignores_end) = (false, false, false);
+    Some(Program { id, name, way, alive_ns, open, windows, returns, hangs, ignores_end, picture })
 }
 
 fn end_one_of(guest: Binding, launch: u32, step: Step) {
@@ -391,6 +394,13 @@ pub fn anyway(panel: u64) {
     }
 }
 
+/// A person used a key or a mouse button.
+pub fn attended() {
+    if is_active() {
+        STATE.lock().attended(now_nanos());
+    }
+}
+
 /// Works on the end of the session. Returns the goal when nothing holds the computer any more.
 pub fn poll() -> Option<Goal> {
     if !is_active() {
@@ -423,8 +433,12 @@ fn leave() {
     }
     SAVES_DISKS.store(false, Ordering::Release);
     storage_bridge::forget_last_eject();
-    if let Outcome::OutOfTime(names) = STATE.lock().outcome() {
+    let mut state = STATE.lock();
+    if let Outcome::OutOfTime(names) = state.outcome() {
         crate::kprintln!("[session] no restart. Still open: {}", names.join(", "));
+    }
+    if let Some(text) = state.take_notice() {
+        zygote_bridge::set_notice(text);
     }
 }
 
@@ -511,6 +525,7 @@ fn programs() -> Vec<Program> {
         way,
         alive_ns: now,
         open: true,
+        windows: Vec::new(),
         returns: false,
         hangs: false,
         ignores_end: false,
@@ -556,8 +571,8 @@ fn program(guest: Running) -> Program {
     let name = shared_name(guest.id).unwrap_or(guest.name);
     let picture = guest.app.then_some(guest.picture);
     let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
-    let Running { open, hangs, ignores_end, .. } = guest;
-    Program { id, name, way, alive_ns, open, returns, hangs, ignores_end, picture }
+    let Running { open, windows, hangs, ignores_end, .. } = guest;
+    Program { id, name, way, alive_ns, open, windows, returns, hangs, ignores_end, picture }
 }
 
 /// Names all programs of a shared guest, because they end together.
@@ -589,6 +604,7 @@ pub fn status_json() -> String {
             "active": state.is_active(),
             "outcome": outcome,
             "waiting_for": names,
+            "seconds_left": state.time_left_ns(now_nanos()).map(|time| time / SECOND),
             "lines": lines,
         })
     )
@@ -617,6 +633,7 @@ pub fn remote_answer(goal: Goal, names: Vec<String>) -> String {
     }
     if !names.is_empty() {
         answer["waiting_for"] = names.into();
+        answer["seconds_left"] = (UNATTENDED_NS / SECOND).into();
         answer["status"] = "GET /reboot".into();
     }
     format!("{answer}\n")

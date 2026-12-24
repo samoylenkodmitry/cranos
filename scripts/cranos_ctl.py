@@ -45,18 +45,28 @@ class CranosClient:
     def end_session(self, path: str, payload: dict, seconds: float = 90) -> dict:
         """Restart the computer with /reboot or turn it off with /poweroff.
 
-        CranOS asks the open programs to end first. Without an end in 75 seconds it keeps running.
+        CranOS asks the open programs to end first. Without an end in 75 seconds it keeps running. A key or
+        a click at the computer starts this time again. A new line on stderr names the open programs.
         The result has `done` and the names in `waiting_for`.
         """
         _, body = self.post_json(path, payload)
         state = json.loads(body)
         if not state.get("waiting_for"):
             return state | {"done": bool(state.get("ok"))}
-        deadline, silent = time.monotonic() + seconds, 0
+        deadline, silent, told = time.monotonic() + seconds, 0, None
         while time.monotonic() < deadline:
+            names, left = state.get("waiting_for"), state.get("seconds_left")
+            if names and left is not None:
+                deadline = max(deadline, time.monotonic() + left + 15)
+            if names and names != told:
+                limit = "" if left is None else f" It keeps running if they are still open in {left} s."
+                print(f"CranOS waits for: {', '.join(names)}.{limit}", file=sys.stderr, flush=True)
+                told = names
             try:
                 state, silent = json.loads(self.get("/reboot", timeout=5)[0]), 0
-            except (OSError, ValueError):
+            except (urllib.error.HTTPError, ValueError):
+                silent = 0  # It still answers.
+            except OSError:
                 silent += 1
                 if silent == 3:
                     return {"ok": True, "done": True}

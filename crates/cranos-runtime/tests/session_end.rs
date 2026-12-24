@@ -23,7 +23,18 @@ impl Desk {
 
     fn start(&mut self, id: u64, name: &str, way: Way) {
         let (name, alive_ns) = (name.into(), self.now);
-        self.programs.push(Program { id, name, way, alive_ns, open: true, returns: false, hangs: false, ignores_end: false, picture: None });
+        self.programs.push(Program {
+            id,
+            name,
+            way,
+            alive_ns,
+            open: true,
+            windows: Vec::new(),
+            returns: false,
+            hangs: false,
+            ignores_end: false,
+            picture: None,
+        });
     }
 
     fn program(&mut self, id: u64) -> &mut Program {
@@ -183,11 +194,54 @@ fn a_program_whose_first_window_comes_after_the_request_is_asked_again() {
     let mut desk = quit(ASKS);
     desk.program(1).open = false;
     assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
-    desk.program(1).open = true;
-    assert_eq!(desk.pass(), [Step::Ask(1)]);
-    assert_eq!(desk.wait(2, 0), [], "one request is enough");
-    desk.program(1).open = false;
+    // A first question, then the window behind it.
+    for window in [1, 2] {
+        (desk.program(1).open, desk.program(1).windows) = (true, vec![window]);
+        assert_eq!(desk.pass(), [Step::Ask(1)]);
+        assert_eq!(desk.wait(2, 0), [], "one request is enough");
+    }
+    (desk.program(1).open, desk.program(1).windows) = (false, vec![]);
     assert_eq!(desk.wait(2, 0), [Step::End(1)]);
+}
+
+#[test]
+fn a_question_of_a_program_that_hides_its_window_stays() {
+    let mut desk = quit(ASKS);
+    let (window, question) = (vec![1], vec![2]);
+    desk.program(1).windows = window.clone();
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    // A request to the question means "Cancel" there, so the window comes back.
+    for (windows, step) in [(&question, true), (&window, true), (&question, false)] {
+        desk.program(1).windows.clone_from(windows);
+        assert_eq!(desk.wait(2, 0), if step { vec![Step::Ask(1)] } else { vec![] });
+    }
+}
+
+#[test]
+fn the_windows_behind_a_question_get_a_second_request() {
+    let mut desk = quit(ASKS);
+    // The question 2 was there before the request.
+    desk.program(1).windows = vec![1, 2];
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    assert_eq!(desk.wait(3, 0), []);
+    desk.program(1).windows = vec![1];
+    assert_eq!(desk.wait(2, 0), [Step::Ask(1)]);
+    assert_eq!(desk.wait(9, 0), [], "one more request is enough");
+}
+
+#[test]
+fn an_answer_to_the_request_stays_open() {
+    let mut desk = quit(ASKS);
+    desk.program(1).windows = vec![1, 2];
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    // Window 2 closes. Window 1 shows the question 3 a moment later.
+    desk.program(1).windows = vec![1];
+    assert_eq!(desk.pass(), []);
+    desk.program(1).windows = vec![1, 3];
+    assert_eq!(desk.wait(9, 0), []);
+    // The person clicks "Cancel" there. The question must not come again.
+    desk.program(1).windows = vec![1];
+    assert_eq!(desk.wait(9, 0), []);
 }
 
 #[test]
@@ -405,6 +459,8 @@ fn a_remote_request_stops_and_names_the_program() {
     assert_eq!(desk.wait(1, 0), [Step::GoOn(1)]);
     assert!(!desk.end.is_active());
     assert_eq!(desk.end.outcome(), &Outcome::OutOfTime(vec!["Editor".into()]));
+    let text = "The computer did not restart, because Editor was open.";
+    assert_eq!((desk.end.take_notice(), desk.end.take_notice()), (Some(text.into()), None));
     // A new request forgets the old result.
     desk.begin(RESTART, Origin::Remote);
     assert_eq!(desk.end.outcome(), &Outcome::None);
@@ -482,6 +538,32 @@ fn consent_for_a_program_is_no_consent_for_a_disk() {
 }
 
 #[test]
+fn a_person_at_the_computer_starts_the_time_limit_again() {
+    let mut desk = Desk::new(&[(1, "Editor", ASKS), (2, "Browser", ASKS), (3, "Mail", ASKS)]);
+    desk.begin(Goal::PowerOff, Origin::Remote);
+    desk.wait(60, 0);
+    assert_eq!(desk.end.time_left_ns(desk.now), Some(UNATTENDED_NS - 60 * S));
+    desk.end.attended(desk.now);
+    assert_eq!(desk.wait(UNATTENDED_NS / S - 1, 0), []);
+    assert_eq!(desk.wait(1, 0).len(), 3);
+    let text = "The computer did not shut down, because Editor, Browser and Mail were open.";
+    assert_eq!(desk.end.take_notice().as_deref(), Some(text));
+    assert_eq!(desk.end.time_left_ns(desk.now), None);
+}
+
+#[test]
+fn a_window_that_closes_late_starts_the_time_limit_again() {
+    let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
+    desk.program(1).windows = vec![1];
+    desk.begin(RESTART, Origin::Remote);
+    desk.wait(UNATTENDED_NS / S - 1, 0);
+    (desk.program(1).open, desk.program(1).windows) = (false, vec![]);
+    assert_eq!(desk.wait(3, 0), [Step::End(1)]);
+    desk.ends(1);
+    assert_eq!(desk.pass(), [Step::Eject]);
+}
+
+#[test]
 fn a_remote_request_reports_a_failed_disk() {
     let mut desk = Desk::new(&[]);
     desk.begin(RESTART, Origin::Remote);
@@ -491,6 +573,8 @@ fn a_remote_request_reports_a_failed_disk() {
         desk.end.outcome(),
         &Outcome::OutOfTime(vec!["The volume Data did not save every change.".into()])
     );
+    let text = "The computer did not restart. The volume Data did not save every change.";
+    assert_eq!(desk.end.take_notice().as_deref(), Some(text));
 }
 
 /// One program that a person quits.

@@ -4,7 +4,7 @@
 A close keeps the memory of a program, so all its windows come back. "Quit" forgets this memory. A
 program that hangs ends after "Force Quit", also one of two programs in a guest. A program whose
 memory CranOS cannot keep gets the close request and stays open while it asks. An X11 program that takes
-no close request ends at once. A guest of an older image ends after its last window. It needs the same
+no close request ends at once. The windows behind a question get a second request. A guest of an older image ends after its last window. It needs the same
 tools as test_guest_windows_boot.py."""
 import time
 
@@ -15,7 +15,7 @@ from test_rust_app import Desktop
 from test_shell_boot import turns_off
 
 THREE, KEEPS, OLD = range(3)
-MUTE, ASKS = range(2)
+MUTE, ASKS, BEHIND, FIRST = range(4)
 FLAG = "#define SURFACE_META_RESTORES 16ULL"
 
 
@@ -232,6 +232,13 @@ def without_request(client, log_path, capture):
     d.wait("the end of the program", lambda: session not in sessions())
     print("PASS an X11 program with one window that takes the request stays open", flush=True)
 
+    for program, label in ((BEHIND, "behind a question"), (FIRST, "after a first question")):
+        session = starts(program)
+        d.quit_menu()
+        d.wait(f"the end of a program with a window {label}", lambda: session not in sessions(), timeout=15)
+        assert "Force Quit" not in str(d.controls()), d.controls()
+        print(f"PASS a window {label} gets a request too", flush=True)
+
     starts(MUTE)
     d.press(tag="bar:system")
     d.press(tag="menu:shutdown")
@@ -268,5 +275,6 @@ if __name__ == "__main__":
     run(__doc__, [("fine+share=pair", "Fine"), ("stuck+share=pair", "Stuck")], shared_guest,
         {"fine": SHARED.replace("{arguments}", "own"), "stuck": SHARED.replace("{arguments}", "keep")}, cpus=4)
     paint = "guest_windows/paint.c"
-    run(__doc__, [("mute", "Mute"), ("asks", "Asks")], without_request, allow_reboot=True,
-        x11_programs={"mute": (paint, "1", "mute"), "asks": (paint, "2", "asks")})
+    modes = ("mute", "asks", "behind", "first")
+    run(__doc__, [(mode, mode.title()) for mode in modes], without_request, allow_reboot=True,
+        x11_programs={mode: (paint, str(at), mode) for at, mode in enumerate(modes, 1)})

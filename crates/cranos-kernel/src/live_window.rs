@@ -2861,6 +2861,8 @@ pub struct Running {
     /// See [`ask_to_close`].
     pub asks_windows: bool,
     pub open: bool,
+    /// See [`cranos_runtime::session_end::Program::windows`].
+    pub windows: Vec<u64>,
     /// See [`cranos_runtime::session_end::Program::ignores_end`].
     pub ignores_end: bool,
     pub alive_ns: u64,
@@ -2889,6 +2891,11 @@ pub fn running() -> Vec<Running> {
                 Asks::EachWindow => w.asked_windows().next().is_some(),
                 Asks::AllAtOnce { windows } => windows > 0,
             },
+            windows: match w.asks {
+                // One picture has all windows, so only their number is known.
+                Asks::AllAtOnce { windows } => (0..windows.into()).collect(),
+                _ => w.asked_windows().map(|window| window.0).collect(),
+            },
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.picture(),
@@ -2903,6 +2910,11 @@ fn windows_of(st: &V2HostWindowsState, id: Binding, launch: Option<u32>) -> impl
         .iter()
         .filter(move |w| w.binding == id && launch.is_none_or(|launch| w.launch_id == launch))
         .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+}
+
+/// The numbers of the windows of one program that take a request.
+pub fn windows_of_program(id: Binding, launch: u32) -> Vec<u64> {
+    windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id.0).collect()
 }
 
 /// A number that changes with each new window and each new picture of one program.

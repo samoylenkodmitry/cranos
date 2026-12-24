@@ -2,9 +2,12 @@
 """Boot two Linux programs and end the session.
 
 One program ends after a request. The other one stays open, like a program that asks about unsaved
-work. A restart must name it, and Cancel must keep it. The power goes off only after a click on the
+work. A restart must name it, on the computer and in `cranos_ctl.py`, and Cancel must keep it. The power goes off only after a click on the
 panel. It needs the same tools as test_guest_windows_boot.py."""
 import json
+from pathlib import Path
+import subprocess
+import sys
 import time
 
 from linux_guest import close_programs, start_entry
@@ -48,17 +51,23 @@ def exercise(client, log_path, capture):
     wait_windows(d, "both programs", lambda ws: len(ws) == 4)
 
     # 1. A remote caller learns the names. It can cancel.
-    reply = d.post("/reboot", {"entry": "0007"})
-    assert reply["rebooting"] is False and set(reply["waiting_for"]) == {ENDS, KEEPS}, reply
+    tool = subprocess.Popen(
+        [sys.executable, "-B", Path(__file__).with_name("cranos_ctl.py"), "--host", client.host, "--port",
+         str(client.port), "reboot", "--entry", "0007"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    said = tool.stderr.readline()
+    assert said.startswith("CranOS waits for: ") and ENDS in said and KEEPS in said, said
     state = wait("the first program ends", lambda: (
         (s := d.get("/reboot"))["waiting_for"] == [KEEPS] and s))
-    assert state["active"], state
+    assert state["active"] and 0 < state["seconds_left"] <= 75, state
+    said = tool.stderr.readline()
+    assert said.startswith(f"CranOS waits for: {KEEPS}. It keeps running if"), said
     print("PASS the program without work ended and the restart waits for the other one:", state["lines"], flush=True)
     panel(KEEPS)
     d.screen("remote")
     status, text = client.post_json("/reboot", {"cancel": True})
     state = json.loads(text)
     assert status == 200 and not state["active"] and state["outcome"] == "cancelled", state
+    assert tool.wait(10) == 1 and "CranOS still runs" in tool.stderr.read(), tool.returncode
     wait("the panel is gone", lambda: not d.controls(tag="session-end:cancel"))
     takes_a_key()
     no_restart()

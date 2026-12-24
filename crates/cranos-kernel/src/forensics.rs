@@ -16,7 +16,7 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
-use cranos_boot_info::{BootInfo, UefiBootEntry};
+use cranos_boot_info::{BootInfo, MemoryKind, UefiBootEntry};
 
 use crate::acpi;
 use crate::cpu;
@@ -46,6 +46,15 @@ pub fn smbios_phys() -> u64 {
 /// Returns `(start, len, kind)` entries captured from the UEFI memory map at boot.
 pub fn memory_map_snapshot() -> Vec<(u64, u64, u32)> {
     unsafe { (*(&raw const MEMORY_MAP_SNAPSHOT)).clone() }
+}
+
+/// Tells if the loader took this page for CranOS. An older loader does not tell its own pages from the
+/// reserved ones of the firmware.
+pub fn is_from_loader(page: u64) -> bool {
+    let map = unsafe { &*(&raw const MEMORY_MAP_SNAPSHOT) };
+    let of = |wanted: MemoryKind| map.iter().filter(move |region| region.2 == wanted as u32);
+    let kind = if of(MemoryKind::Kernel).next().is_some() { MemoryKind::Kernel } else { MemoryKind::Reserved };
+    of(kind).any(|&(start, len, _)| (start..start + len).contains(&page))
 }
 
 /// Returns `(phys_addr, size, width, height, stride_pixels, format)` of the boot GOP framebuffer.
@@ -832,8 +841,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Runs a complete non-destructive bare-metal health sweep and returns a prioritized triage report.
-pub fn triage_report() -> String {
+fn build_triage_report(nvme_health: &[nvme::ControllerHealth], nvme_gpt: &str) -> String {
     let mut findings: Vec<String> = Vec::new();
 
     let pwr = power::snapshot();
@@ -852,9 +860,8 @@ pub fn triage_report() -> String {
         }
     }
 
-    let nvme_smart = nvme::smart_and_gpt_report();
-    let nvme_alerts = nvme::smart_alerts();
-    for a in nvme_alerts {
+    let nvme_smart = nvme::format_smart_and_gpt(nvme_health, nvme_gpt);
+    for a in nvme::format_smart_alerts(nvme_health) {
         findings.push(a);
     }
 
@@ -904,7 +911,7 @@ pub fn triage_report() -> String {
     out.push('\n');
     out.push_str(&crate::ahci::smart_report());
     out.push('\n');
-    out.push_str(&nvme::error_log_report(None));
+    out.push_str(&nvme::format_error_log(nvme_health));
     out.push('\n');
     out.push_str(&mca_txt);
     out.push('\n');
@@ -920,16 +927,32 @@ pub fn triage_report() -> String {
     out
 }
 
-/// Builds a single structured JSON archive containing live hardware telemetry, triage, logs, and storage state.
-pub fn bundle_json() -> String {
+/// Runs a complete non-destructive bare-metal health sweep and returns a prioritized triage report.
+pub fn triage_report() -> String {
+    let nvme_health = nvme::collect_health(true, None);
+    let nvme_gpt = if nvme_health.is_empty() { String::new() } else { nvme::gpt_report() };
+    build_triage_report(&nvme_health, &nvme_gpt)
+}
+
+/// Runs the bare-metal health sweep cooperatively without blocking the desktop core on NVMe admin
+/// health commands or GPT partition reads.
+pub async fn triage_report_later() -> String {
+    let nvme_health = nvme::health_later().await;
+    let nvme_gpt = if nvme_health.is_empty() {
+        String::new()
+    } else {
+        crate::read_later::read_later(nvme::gpt_report).await
+    };
+    build_triage_report(&nvme_health, &nvme_gpt)
+}
+
+fn format_bundle_json(triage: &str, models: &[ext4::DiscoveredModel]) -> String {
     let pwr = power::snapshot();
     let mst = mem::stats();
-    let triage = triage_report();
     let logs = serial::recent_logs(24576);
     let net_info = net::info_report();
     let esp_list = crate::fat32::summary_line();
     let ntfs_list = crate::ntfs::summary_line();
-    let models = ext4::discover_models();
     let mut models_json = String::from("[");
     for (i, m) in models.iter().enumerate() {
         if i > 0 {
@@ -960,7 +983,23 @@ pub fn bundle_json() -> String {
         json_escape(&net_info),
         models_json,
         uefi_boot_entries_json().trim(),
-        json_escape(&triage),
+        json_escape(triage),
         json_escape(&logs)
     )
+}
+
+/// Builds a single structured JSON archive containing live hardware telemetry, triage, logs, and storage state.
+#[allow(dead_code)]
+pub fn bundle_json() -> String {
+    let triage = triage_report();
+    let models = ext4::discover_models();
+    format_bundle_json(&triage, &models)
+}
+
+/// Cooperative variant of [`bundle_json`] that keeps the desktop responsive while querying NVMe
+/// health, GPT tables, and discovered models.
+pub async fn bundle_json_later() -> String {
+    let triage = triage_report_later().await;
+    let models = crate::read_later::read_later(ext4::discover_models).await;
+    format_bundle_json(&triage, &models)
 }

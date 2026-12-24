@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Host-side integration tests for scripts/linux_app/arch_pkg.py."""
+import ast
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -737,6 +739,58 @@ def test_messages_go_to_the_desktop():
         assert conf.index("<servicedir>/mnt/cranos/bus<") < conf.index("<standard_session_servicedirs/>")
 
 
+def test_the_builder_has_all_files_of_an_install():
+    """An install in CranOS runs these scripts in the builder, which has no other files of this folder."""
+    import build_pkgbuilder
+
+    def tree(name):
+        return ast.parse((HERE / name).read_text(encoding="utf-8"))
+
+    def calls(node, method):
+        return [c for c in ast.walk(node) if isinstance(c, ast.Call) and ast.unparse(c.func).endswith("." + method)]
+
+    def copied(node):
+        """The names in `put(HERE / name)`. The names can come from a loop."""
+        loops = {ast.unparse(loop.target): loop.iter for loop in ast.walk(node) if isinstance(loop, ast.For)}
+        for source in (call.args[0] for call in calls(node, "put")):
+            if isinstance(source, ast.BinOp) and ast.unparse(source.left) == "HERE":
+                names = loops.get(ast.unparse(source.right), source.right)
+                yield from [names.value] if isinstance(names, ast.Constant) else ast.literal_eval(names)
+
+    def imported(nodes):
+        for node in nodes:
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [getattr(node, "module", None)]
+            yield from (f"{name}.py" for name in names if name and (HERE / f"{name}.py").is_file())
+
+    methods = {node.name: node for node in ast.walk(tree("build.py")) if isinstance(node, ast.FunctionDef)}
+    used, left = {}, [tree("arch_pkg.py")]
+    while left:
+        node = left.pop()
+        for name in methods.keys() - used.keys():
+            if calls(node, name):
+                used[name] = methods[name]
+                left.append(methods[name])
+    needed = {"arch_pkg.py", "aur.py", "image_packages.py"}  # pkgbuilder.sh starts them.
+    for node in used.values():
+        needed |= {*copied(node), *imported(ast.walk(node))}
+    for script in build_pkgbuilder.SCRIPTS:
+        if script.endswith(".py"):
+            needed |= {*imported(tree(script).body)}
+    assert {"launch.sh", "bus.conf", "build.py"} <= needed, needed
+    # The builder is a guest too, so `base` gives it the scripts of a guest.
+    there = {*build_pkgbuilder.SCRIPTS, "launch.sh", "session.sh", "open_again.sh"}
+    assert needed <= there, f"the builder has no {sorted(needed - there)}"
+
+    # The builder has no compiler, so it needs each helper as a finished program.
+    helpers = {call.args[0].value for node in used.values() for call in calls(node, "_prebuilt")
+               if isinstance(call.args[0], ast.Constant)}
+    source = tree("build_pkgbuilder.py")
+    made = {node.right.value for node in ast.walk(source)
+            if isinstance(node, ast.BinOp) and ast.unparse(node.left) == "prebuilt"}
+    made |= {"cranos_notify"} if calls(source, "build_notify") else set()
+    assert {"x11", "cranos_notify"} <= helpers <= made, f"the builder has no {sorted(helpers - made)}"
+
+
 def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
     import os
     import shutil
@@ -1014,25 +1068,9 @@ def test_a_library_of_a_package_root_comes_from_its_private_folder():
 
 
 def main():
-    test_a_library_of_a_package_root_comes_from_its_private_folder()
-    test_desktop_discovery_and_exec_parsing()
-    test_path_and_symlink_isolation()
-    test_pacman_closure_with_virtual_provides()
-    test_catalog_merge_and_runtime_roundtrip()
-    test_merge_catalog_hardening_and_cli_validation()
-    test_audio_shared_group_and_terminal_wrapper()
-    test_builtin_kernel_module_is_skipped_cleanly()
-    test_keepassxc_native_messaging_manifest()
-    test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
-    test_an_image_shows_all_window_buttons_until_the_user_chooses()
-    test_finalize_runtime_caches_builds_the_mime_cache_from_every_package()
-    test_start_script_puts_the_file_at_its_place()
-    test_every_package_of_a_container_starts_its_own_application()
-    test_a_click_on_a_link_goes_to_the_desktop()
-    test_image_base_installs_executable_cranos_zygote_from_prebuilt()
-    test_xkbcomp_cache_two_stage_build_and_old_prebuilt_fallback()
-    test_an_image_names_a_display_server_that_restores_each_window_once()
-    test_each_general_font_name_gives_a_font_of_its_kind()
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            test()
     print("PASS test_arch_pkg")
 
 

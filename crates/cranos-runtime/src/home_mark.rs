@@ -229,6 +229,8 @@ impl Start {
     pub fn decide(number: Option<u64>, answer: Option<i16>) -> Self {
         match (number, answer) {
             (None, _) => Self::New,
+            // No service gave this number, so it proves nothing.
+            (Some(0), _) => Self::Unknown,
             (Some(number), Some(STATUS_OK)) => Self::Continue(number),
             (_, Some(STATUS_ENOENT)) => Self::Changed,
             _ => Self::Unknown,

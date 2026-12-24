@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
+use cranos_runtime::program_note::{self, ProgramNote};
 use cranos_runtime::vm_snapshot::{
     SNAPSHOT_STORE_INDEX_BYTES, SnapshotManifest, SnapshotPrefetch, SnapshotStoreIndex,
     SnapshotStoreSlot, cache_name, encode_store_index, newest_store_index,
@@ -47,7 +48,6 @@ const BANK_B_OFF: u64 = SNAPSHOT_STORE_INDEX_BYTES as u64;
 const STEP_NS: u64 = 2_000_000;
 /// A start waits this long for the storage service. It gives the store its file.
 const OPEN_WAIT_NS: u64 = 15_000_000_000;
-const MAX_PREFETCH_RAM_MIB: u64 = 2048;
 struct StoreBacking {
     number: u64,
     disk: nvme::OpenDisk,
@@ -152,9 +152,7 @@ impl StoreBacking {
 
     /// Removes the entry of a program in the RAM. Returns false when it has none.
     fn remove(&mut self, app_key: &str) -> bool {
-        let before = self.index.slots.len();
-        self.index.slots.retain(|slot| slot.app_key != app_key);
-        let removed = self.index.slots.len() < before;
+        let removed = self.index.remove(app_key);
         self.changes += u64::from(removed);
         removed
     }
@@ -327,12 +325,14 @@ pub fn step_prefetch() -> Option<String> {
             PREFETCH_DONE.store(!STORE_COMES.load(Ordering::Acquire), Ordering::Release);
             return None;
         };
-        let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
+        // The copies take at most half of the free memory. A guest that needs more gets it from them.
+        let used = PREFETCH_BYTES_USED.load(Ordering::Relaxed);
+        let room = ((used + crate::mem::free_guest_ram_bytes() as u64) / 2).saturating_sub(used);
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
             // Linux preparation checks the system itself. Older bases contain app disks.
             if slot.app_key.starts_with("base:")
-                || used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
+                || slot.byte_len > room
                 || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
             {
                 continue;
@@ -371,6 +371,7 @@ pub fn step_prefetch() -> Option<String> {
         "[vm-snapshot-store] prefetched '{app_key}' ({mib} MiB, vcpus={}) in {total_ms} ms, {most} requests at one time",
         snap.manifest.vcpus.len(),
     );
+    snap.set_prepared(is_prepared(&app_key));
     crate::vm_snapshot_host::insert_snapshot(snap);
     Some(app_key)
 }
@@ -581,6 +582,7 @@ pub fn clear_slots() -> usize {
     };
     let removed = store.index.slots.len();
     store.index.slots.clear();
+    store.index.notes.iter_mut().for_each(|note| note.prepared = false);
     store.changes += u64::from(removed > 0);
     save::remove_later(save_index(store.number));
     removed
@@ -589,6 +591,44 @@ pub fn clear_slots() -> usize {
 /// Returns whether a copy of a program can go to the disk now.
 pub fn is_open() -> bool {
     ensure_store_open(&mut STORE.lock()).is_some()
+}
+
+/// Asks the open store. `None` without one.
+fn ask<T>(question: impl FnOnce(&SnapshotStoreIndex) -> T) -> Option<T> {
+    ensure_store_open(&mut STORE.lock()).map(|store| question(&store.index))
+}
+
+/// See [`SnapshotStoreIndex::is_prepared`].
+pub fn is_prepared(app_key: &str) -> bool {
+    ask(|index| index.is_prepared(app_key)).unwrap_or(false)
+}
+
+/// See [`SnapshotStoreIndex::has_version`].
+pub fn has_version(app_key: &str, version: u64) -> bool {
+    ask(|index| index.has_version(app_key, version)).unwrap_or(false)
+}
+
+/// See [`SnapshotStoreIndex::can_prepare`].
+pub fn can_prepare(app_key: &str, version: u64) -> bool {
+    ensure_store_open(&mut STORE.lock()).is_some_and(|store| store.index.can_prepare(store.capacity, app_key, version))
+}
+
+/// What CranOS knows about the use of the programs.
+pub fn notes() -> Vec<ProgramNote> {
+    ask(|index| index.notes.clone()).unwrap_or_default()
+}
+
+/// Changes the notes and starts their way to the disk.
+pub fn change_notes(change: impl FnOnce(&mut Vec<ProgramNote>)) {
+    let mut guard = STORE.lock();
+    let Some(store) = ensure_store_open(&mut guard) else { return };
+    change(&mut store.index.notes);
+    store.changes += 1;
+    save::remove_later(save_index(store.number));
+}
+
+pub fn change_note(app_key: &str, change: impl FnOnce(&mut ProgramNote)) {
+    change_notes(|notes| program_note::change(notes, app_key, change));
 }
 
 /// Returns whether `app_key` has a persisted slot in `vol0:/cranos/snapshots.img`.
@@ -612,8 +652,9 @@ pub fn status_json() -> String {
     let mut items = Vec::with_capacity(store.index.slots.len());
     for s in &store.index.slots {
         items.push(format!(
-            "{{\"app_key\":{:?},\"mib\":{},\"chunks\":{},\"vcpus\":{},\"image_size\":{},\"home_write_seq\":{},\"generation\":{}}}",
+            "{{\"app_key\":{:?},\"prepared\":{},\"mib\":{},\"chunks\":{},\"vcpus\":{},\"image_size\":{},\"home_write_seq\":{},\"generation\":{}}}",
             s.app_key,
+            store.index.is_prepared(&s.app_key),
             s.byte_len >> 20,
             s.chunk_count,
             s.vcpu_count,

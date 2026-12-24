@@ -149,6 +149,8 @@ pub struct PoolScheduler {
     vm_active: [bool; MAX_POOL_SLOTS],
     vm_active_mask: u64,
     vm_frozen: [bool; MAX_POOL_SLOTS],
+    /// The processors of these guests run only when no other one waits.
+    vm_background: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
     /// The queue head that already waited for a vCPU with a warm cache.
@@ -176,6 +178,7 @@ impl PoolScheduler {
             vm_active: [false; MAX_POOL_SLOTS],
             vm_active_mask: 0,
             vm_frozen: [false; MAX_POOL_SLOTS],
+            vm_background: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             passed_over: None,
@@ -354,6 +357,13 @@ impl PoolScheduler {
             preemptions: self.preemptions,
             wakeups: self.wakeups,
             migrations: self.migrations,
+        }
+    }
+
+    /// A guest that nobody waits for runs after all others.
+    pub fn set_vm_background(&mut self, slot: usize, background: bool) {
+        if let Some(state) = self.vm_background.get_mut(slot) {
+            *state = background;
         }
     }
 
@@ -695,7 +705,13 @@ impl PoolScheduler {
         // without starving the head item beyond 1 turn.
         let last_ran_here =
             |k: VcpuKey| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx == ap_idx as u8;
+        let first = |k: &VcpuKey| !self.vm_background[k.slot as usize];
+        let ahead = match self.runq.front() {
+            Some(head) if !first(head) => self.runq.iter().position(first),
+            _ => None,
+        };
         let picked = match (self.runq.front(), self.runq.get(1)) {
+            _ if ahead.is_some() => ahead.and_then(|at| self.runq.remove(at)),
             (Some(&head), Some(&second))
                 if self.passed_over != Some(head) && !last_ran_here(head) && last_ran_here(second) =>
             {

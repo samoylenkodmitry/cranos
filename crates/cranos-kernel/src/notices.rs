@@ -32,6 +32,7 @@ pub fn poll(shared: &Shared) -> bool {
         let mut s = shared.borrow_mut();
         let notices = &mut s.desktop.notices;
         match request {
+            Request::Show(message) if live_window::is_hidden(message.guest.surface) => continue,
             Request::Show(message) => {
                 let name = live_window::trusted_label(message.guest, message.launch_id);
                 let cfg = system_config::snapshot();

@@ -103,6 +103,7 @@ mod pci;
 mod pci_passthrough;
 mod persist;
 mod power;
+mod prepare;
 mod ps2;
 mod ring0;
 mod svm;
@@ -1280,6 +1281,28 @@ fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::Ui
     let _ = raise_builtin_window(ui, desktop::AppId::Guest);
 }
 
+fn focus_running_program(
+    ui: &mut CranposeHost,
+    shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+    idx: usize,
+    saved: bool,
+) -> bool {
+    if let Some(window) = live_window::window_of_program_mode(idx, saved) {
+        let mut s = shared.borrow_mut();
+        s.desktop.launcher = None;
+        s.actions.push(UiAction::FocusV2Window(window));
+        s.notify();
+        return true;
+    }
+    if let Some(binding) = live_window::running_binding_for_app_mode(idx, saved)
+        && live_window::focus_live_surface(binding)
+    {
+        open_builtin_window(ui, shared, desktop::AppId::Guest);
+        return true;
+    }
+    false
+}
+
 fn start_triage_llm_diagnosis(
     shared: &Rc<core::cell::RefCell<ui::UiShared>>,
     session: &mut Option<LlmSession>,
@@ -1344,6 +1367,11 @@ impl BootAutostart {
             prewarmed_gpu: false,
             prepare_linux: enabled,
         }
+    }
+
+    /// The programs of the person come before the prepared ones.
+    fn is_done(&self) -> bool {
+        self.prepare_linux && self.pending.is_empty()
     }
 
     fn poll(
@@ -2766,6 +2794,9 @@ fn kernel_main(
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
+            if boot_autostart.is_done() {
+                prepare::poll(idle.rests_ns(polled_ns));
+            }
         }
         if deferred.is_none() {
             vr_host::poll();
@@ -5913,15 +5944,17 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary, None)) {
                         continue;
                     }
-                    if !temporary
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::ExplicitGuestStart,
+                            temporary,
+                        )
                         && let Some(idx) = entry
-                        && let Some(binding) = live_window::running_binding_for_app(idx)
-                        && live_window::focus_live_surface(binding)
+                        && focus_running_program(&mut ui, &shared, idx, saved)
                     {
-                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
                     if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
@@ -5936,29 +5969,29 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenOrResumeContainer(idx) => {
-                    if let Some(window) = live_window::window_of_program(idx) {
-                        let mut s = shared.borrow_mut();
-                        s.actions.push(UiAction::FocusV2Window(window));
-                        s.notify();
-                    } else if live_window::open_after_quit(idx, false) {
+                    let catalog = live_window::catalog();
+                    let temporary = catalog
+                        .get(idx)
+                        .is_some_and(system_config::default_temporary);
+                    if live_window::open_after_quit(idx, temporary, None) {
                         continue;
-                    } else if let Some(binding) = live_window::running_binding_for_app(idx)
-                        && live_window::focus_live_surface(binding)
+                    }
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::ContainerIcon,
+                            temporary,
+                        )
+                        && focus_running_program(&mut ui, &shared, idx, saved)
                     {
-                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
+                        continue;
+                    }
+                    let answer = tools::start_guest(Some(idx), temporary);
+                    if let Some(text) = tools::start_error(Some(idx), &answer) {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(text, cpu::now_nanos());
+                        s.notify();
                     } else {
-                        let catalog = live_window::catalog();
-                        let temporary = catalog
-                            .get(idx)
-                            .is_some_and(system_config::default_temporary);
-                        let answer = tools::start_guest(Some(idx), temporary);
-                        if let Some(text) = tools::start_error(Some(idx), &answer) {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(text, cpu::now_nanos());
-                            s.notify();
-                        } else {
-                            open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
-                        }
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                     }
                 }
                 UiAction::SelectGuest(from, to) => {

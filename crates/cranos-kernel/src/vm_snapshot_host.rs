@@ -49,6 +49,8 @@ pub struct LiveVmSnapshot {
     /// Two snapshots can use the same frame.
     pub chunk_frames: Vec<(usize, u64)>,
     pub created_ms: u64,
+    /// No person used the program yet. See [`crate::prepare`].
+    prepared: AtomicBool,
     pub clones_spawned: AtomicU64,
     pub total_cow_faults: AtomicU64,
 }
@@ -352,9 +354,14 @@ impl LiveVmSnapshot {
             manifest_bytes,
             chunk_frames,
             created_ms: crate::cpu::now_nanos() / 1_000_000,
+            prepared: AtomicBool::new(false),
             clones_spawned: AtomicU64::new(0),
             total_cow_faults: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_prepared(&self, prepared: bool) {
+        self.prepared.store(prepared, Ordering::Release);
     }
 
     /// The name of this snapshot in the store. See [`cache_name`].
@@ -431,6 +438,7 @@ pub async fn load_or_get_app_snapshot_checked(
     if let Some(inner) = Arc::get_mut(&mut snap) {
         inner.name = cache_name(slot);
     }
+    snap.set_prepared(crate::vm_snapshot_store::is_prepared(slot));
     insert_snapshot(Arc::clone(&snap));
     Some(snap)
 }
@@ -467,6 +475,21 @@ const RESERVE: usize = 128 << 20;
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// No person used this program since CranOS made its copy.
+pub fn is_prepared(slot: &str) -> bool {
+    match get_snapshot(&cache_name(slot)) {
+        Some(snap) => snap.prepared.load(Ordering::Acquire),
+        None => crate::vm_snapshot_store::is_prepared(slot),
+    }
+}
+
+/// A guest can get this memory at once, because the disk has the same copies.
+pub fn spare_bytes() -> u64 {
+    let list = SNAPSHOTS.lock();
+    let spare = |snap: &&Arc<LiveVmSnapshot>| Arc::strong_count(snap) == 1 && save::is_saved(snap.store_key());
+    list.iter().filter(spare).map(|snap| snap.chunk_frames.len() as u64 * PAGE_2M).sum()
+}
+
 pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
     let mut list = SNAPSHOTS.lock();
     list.retain(|s| s.name != snap.name);
@@ -475,6 +498,7 @@ pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
 
 /// Keeps the memory of a program in the RAM and starts its way to the disk.
 pub fn keep(copy: save::Copy) {
+    copy.snap.set_prepared(copy.prepared);
     insert_snapshot(Arc::clone(&copy.snap));
     save::start(copy);
 }
@@ -519,8 +543,9 @@ fn take_memory(patience_ns: u64) -> bool {
         let saving = save::time_left_ns(snap.store_key()).is_some();
         Arc::strong_count(snap) == 1 + saving as usize
     };
-    let copies: Vec<_> =
+    let mut copies: Vec<_> =
         list.iter().filter(|snap| snap.name.starts_with("app:")).filter(unused).cloned().collect();
+    copies.sort_by_key(|snap| !snap.prepared.load(Ordering::Acquire));
     drop(list);
     let left = |snap: &Arc<LiveVmSnapshot>| {
         let key = snap.store_key();
@@ -545,7 +570,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         // The disk can have an older copy. The program must not go back to it.
         crate::vm_snapshot_store::delete_slot(snap.store_key());
-        if let Some(label) = program_label(snap.store_key()) {
+        if let Some(label) = program_label(snap.store_key()).filter(|_| !snap.prepared.load(Ordering::Acquire)) {
             tell(format!("The memory was not enough to keep {label}. It starts new next time."));
         }
     }
@@ -555,6 +580,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
 pub fn only_in_ram() -> Vec<String> {
     let list = SNAPSHOTS.lock();
     list.iter()
+        .filter(|snap| !snap.prepared.load(Ordering::Acquire))
         .map(|snap| snap.store_key())
         .filter(|key| !save::is_saved(key) && save::time_left_ns(key).is_none())
         .filter_map(program_label)
@@ -621,7 +647,7 @@ pub fn status_json() -> String {
         })
         .collect();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"prepare\":{},\"store\":{}}}",
         items.len(),
         mem::sparse_guest_ram_bytes(),
         mem::free_guest_ram_bytes(),
@@ -629,6 +655,7 @@ pub fn status_json() -> String {
         saving.join(","),
         crate::vm_snapshot_store::load_percent().map_or("null".into(), |percent| percent.to_string()),
         only_in_ram(),
+        crate::prepare::status_json(),
         store,
     )
 }

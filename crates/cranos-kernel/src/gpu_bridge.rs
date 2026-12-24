@@ -3100,8 +3100,17 @@ pub fn status_json() -> String {
             let host_nvenc_pins = svc.host_nvenc.pinned_span_count();
             let host_nvenc_frames = svc.host_nvenc.total_completed_frames();
             let resident_idle = svc.service_vm_alive && !svc.stopping && svc.refcount == 0;
+            let now = crate::cpu::now_nanos();
+            let kept = svc.bridge.as_ref().map(VenusBridge::parked).unwrap_or_default().iter().map(|card| {
+                format!(
+                    r#"{{"program":"{}","seconds":{},"blob_bytes":{}}}"#,
+                    crate::tools::json_escape(&card.program),
+                    now.saturating_sub(card.since_ns) / 1_000_000_000,
+                    card.blob_bytes
+                )
+            }).collect::<Vec<_>>().join(",");
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"refcount":{},"clients":{},"kept":[{kept}],"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

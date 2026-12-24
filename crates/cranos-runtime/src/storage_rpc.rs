@@ -288,11 +288,12 @@ pub enum PooledVfsSubmit {
 }
 
 /// How long the processor of a guest waits for the answer of the storage service. The service
-/// answers from its memory in 0.05 to 0.3 ms. After a pause it first sleeps up to 2 ms. A request
-/// that needs a disk takes longer. A freeze or a close ends the wait at once.
+/// answers from its memory in 0.05 to 0.3 ms. After a pause it first sleeps up to 2 ms. A freeze or a
+/// close ends the wait at once.
 pub const DIRECT_WAIT_NS: u64 = 3_000_000;
 /// The service itself needs a core. A free core takes its virtual processor in less time than this.
-/// After this time no core is free, so the waiting processor must give its own core away.
+/// After this time no core is free, so the waiting processor must give its own core away. The service
+/// can also wait for its disk. A wait of this length needs the desktop core.
 pub const DIRECT_CORE_NS: u64 = 100_000;
 
 /// Why the processor of a guest stops to wait for the storage service.
@@ -311,38 +312,48 @@ pub enum DirectEnd {
     Locked,
     /// The request needs a disk of the kernel. Only the desktop core reads these.
     Local,
+    /// The service waits for its disk. The desktop core does that work. It works on the disk again and
+    /// again while it has an open request, and once in each turn without one.
+    Disk,
 }
 
 impl DirectEnd {
-    pub const COUNT: usize = 6;
-    pub const NAMES: [&str; Self::COUNT] = ["answered", "late", "core_needed", "stopped", "locked", "local"];
+    pub const COUNT: usize = 7;
+    pub const NAMES: [&str; Self::COUNT] =
+        ["answered", "late", "core_needed", "stopped", "locked", "local", "disk"];
 }
 
 /// The wait of one request. It holds no lock and sends nothing.
 pub struct DirectWait {
     until_ns: u64,
-    core_needed_ns: Option<u64>,
+    /// The start of the time in which a core or the disk was needed without a break.
+    needed_ns: Option<u64>,
 }
 
 impl DirectWait {
     pub const fn new(now_ns: u64) -> Self {
-        Self { until_ns: now_ns.saturating_add(DIRECT_WAIT_NS), core_needed_ns: None }
+        Self { until_ns: now_ns.saturating_add(DIRECT_WAIT_NS), needed_ns: None }
     }
 
     /// Returns the reason to end the wait. `core_needed`: a virtual processor waits for a core now.
-    pub fn end(&mut self, now_ns: u64, stopped: bool, core_needed: bool) -> Option<DirectEnd> {
+    /// `disk_needed`: the service waits for its disk now.
+    pub fn end(&mut self, now_ns: u64, stopped: bool, core_needed: bool, disk_needed: bool) -> Option<DirectEnd> {
         if stopped {
             return Some(DirectEnd::Stopped);
         }
         if now_ns >= self.until_ns {
             return Some(DirectEnd::Late);
         }
-        if !core_needed {
-            self.core_needed_ns = None;
-            return None;
-        }
-        let since = *self.core_needed_ns.get_or_insert(now_ns);
-        (now_ns.saturating_sub(since) >= DIRECT_CORE_NS).then_some(DirectEnd::CoreNeeded)
+        let reason = match (core_needed, disk_needed) {
+            (true, _) => DirectEnd::CoreNeeded,
+            (_, true) => DirectEnd::Disk,
+            _ => {
+                self.needed_ns = None;
+                return None;
+            }
+        };
+        let since = *self.needed_ns.get_or_insert(now_ns);
+        (now_ns.saturating_sub(since) >= DIRECT_CORE_NS).then_some(reason)
     }
 }
 

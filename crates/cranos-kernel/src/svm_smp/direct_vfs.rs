@@ -26,16 +26,15 @@ pub(super) enum Direct {
 }
 
 static ENDS: [AtomicU64; DirectEnd::COUNT] = [const { AtomicU64::new(0) }; DirectEnd::COUNT];
-/// The late requests for which the service still waited for a disk.
-static LATE_DISK: AtomicU64 = AtomicU64::new(0);
 
 /// How many file requests ended in which way since the start of CranOS.
 pub(crate) fn counts_json() -> alloc::string::String {
     let mut out = alloc::string::String::from("{");
     for (name, count) in DirectEnd::NAMES.iter().zip(&ENDS) {
-        out.push_str(&alloc::format!("\"{name}\":{},", count.load(Ordering::Relaxed)));
+        let comma = if out.len() > 1 { "," } else { "" };
+        out.push_str(&alloc::format!("{comma}\"{name}\":{}", count.load(Ordering::Relaxed)));
     }
-    out.push_str(&alloc::format!("\"late_for_disk\":{}}}", LATE_DISK.load(Ordering::Relaxed)));
+    out.push('}');
     out
 }
 
@@ -49,7 +48,8 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
     let mut go_on = || {
         let stopped = shared.is_stopping_or_frozen() || pool::is_worker_draining_fast(ap);
         let core_needed = pool::needs_worker(unsafe { core::arch::x86_64::_rdtsc() });
-        match wait.end(now_nanos(), stopped, core_needed) {
+        let disk_needed = STORAGE_PART_BLK_CHANNEL.has_pending();
+        match wait.end(now_nanos(), stopped, core_needed, disk_needed) {
             Some(reason) => {
                 end = reason;
                 false
@@ -106,9 +106,6 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
         }
     }
     count(end);
-    if end == DirectEnd::Late && STORAGE_PART_BLK_CHANNEL.has_pending() {
-        LATE_DISK.fetch_add(1, Ordering::Relaxed);
-    }
     let mut channel = shared.pooled_vfs.lock();
     if !channel.hand_over() {
         return Direct::Ended;

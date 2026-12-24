@@ -626,16 +626,23 @@ fn a_left_request_keeps_no_answer() {
 #[test]
 fn guest_processor_waits_for_a_short_time() {
     let mut wait = DirectWait::new(100);
-    assert_eq!(wait.end(100 + DIRECT_WAIT_NS - 1, false, false), None);
-    assert_eq!(wait.end(100 + DIRECT_WAIT_NS, false, false), Some(DirectEnd::Late));
-    assert_eq!(wait.end(101, true, false), Some(DirectEnd::Stopped));
+    assert_eq!(wait.end(100 + DIRECT_WAIT_NS - 1, false, false, false), None);
+    assert_eq!(wait.end(100 + DIRECT_WAIT_NS, false, false, false), Some(DirectEnd::Late));
+    assert_eq!(wait.end(101, true, false, false), Some(DirectEnd::Stopped));
 
     // The storage service waits for a core for a moment. A free core takes it.
     let mut wait = DirectWait::new(0);
-    assert_eq!(wait.end(10, false, true), None);
-    assert_eq!(wait.end(DIRECT_CORE_NS, false, false), None);
-    assert_eq!(wait.end(DIRECT_CORE_NS + 10, false, true), None);
-    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 9, false, true), None);
+    assert_eq!(wait.end(10, false, true, false), None);
+    assert_eq!(wait.end(DIRECT_CORE_NS, false, false, false), None);
+    assert_eq!(wait.end(DIRECT_CORE_NS + 10, false, true, false), None);
+    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 9, false, true, false), None);
     // No core is free, so the service needs this one.
-    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 10, false, true), Some(DirectEnd::CoreNeeded));
+    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 10, false, true, false), Some(DirectEnd::CoreNeeded));
+
+    // The desktop core does the disk work of the service, so it gets a request that needs the disk.
+    let mut wait = DirectWait::new(0);
+    assert_eq!(wait.end(10, false, false, true), None);
+    assert_eq!(wait.end(DIRECT_CORE_NS, false, false, false), None);
+    assert_eq!(wait.end(DIRECT_CORE_NS + 10, false, false, true), None);
+    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 10, false, false, true), Some(DirectEnd::Disk));
 }

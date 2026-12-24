@@ -14,7 +14,7 @@ use core::cell::RefCell;
 use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
-use cranos_runtime::session_end::{Goal, View};
+use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
@@ -90,7 +90,7 @@ pub fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
 
 /// Panel that shows a message and never takes the keyboard.
 #[composable]
-fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
+pub fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
     let level = WindowLevel::Overlay;
     let config = WindowConfig::borderless(name.clone(), place.width, place.height)
         .with_position(place.x, place.y)
@@ -385,6 +385,11 @@ fn BarStatus(shared: &Shared) {
     let open = s.desktop.clipboard_open;
     status("bar:clipboard", "Clipboard", Symbol::Clipboard, tint, value, open, run);
 
+    let open = s.desktop.notices.open;
+    let value = crate::notices::unseen(&s.desktop);
+    let run = Rc::new(change(shared, move |d| crate::notices::toggle(d, open)));
+    status("bar:notices", "Messages", Symbol::Bell, None, value, open, run);
+
     let audio = crate::audio::config();
     let muted = audio.muted || audio.volume_pct == 0;
     let symbol = if muted { Symbol::SpeakerOff } else { Symbol::Speaker };
@@ -532,6 +537,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
             let turn = move |to| change(&turn, move |d| d.calendar = Some(to))();
             calendar::Calendar(now, crate::local_time::zone_text(), page, turn, open_settings(&shared, SystemTab::General));
         });
+    }
+    if d.notices.open {
+        crate::notices::Panel(&shared, d);
     }
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);
@@ -1415,6 +1423,8 @@ fn ClipboardRow(
 }
 
 const BANNER_W: f32 = 344.0;
+/// The space for the name of a program on a button, beside "Cancel" and "Shut Down Anyway".
+const SHOW_W: f32 = 80.0;
 
 /// Messages at the top right: the toast, waiting Windows apps and the temporary disk.
 #[composable(no_skip)]
@@ -1426,12 +1436,26 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         y += height + 2.0 * GAP;
         rect
     };
-    // This panel stays beside each window, so a program can still show its own question.
-    for (panel, view) in crate::session_end::panels() {
-        let lines = end_lines(&view.lines);
-        let rows: usize = lines.iter().map(|line| banner_rows(line)).sum();
+    // A program can still show its own question, so these panels stay beside its window.
+    let ends: Vec<_> = crate::session_end::panels()
+        .into_iter()
+        .map(|(panel, view)| {
+            let lines = end_lines(&view.lines);
+            let rows: usize = lines.iter().map(|line| banner_rows(line)).sum();
+            (panel, view, lines, 64.0 + 17.0 * rows as f32 + 34.0)
+        })
+        .collect();
+    let height: f32 = ends.iter().map(|end| end.3 + 2.0 * GAP).sum();
+    let (ends_x, mut ends_y) = ends_corner(&s.desktop, height - 2.0 * GAP);
+    let usual = (ends_x, ends_y) == (x, TOP_BAR_H + 2.0 * GAP);
+    for (panel, view, lines, height) in ends {
         let shared = Rc::clone(shared);
-        let rect = place(64.0 + 17.0 * rows as f32 + 34.0);
+        let rect = if usual {
+            place(height)
+        } else {
+            Rect { x: ends_x, y: ends_y, width: BANNER_W, height }
+        };
+        ends_y += height + 2.0 * GAP;
         cranpose::key(panel, move || {
             let shared = Rc::clone(&shared);
             let (view, lines) = (view.clone(), lines.clone());
@@ -1483,6 +1507,21 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
+    crate::notices::Banners(shared, &s.desktop, y);
+}
+
+/// The corner that leaves the window with the question free.
+fn ends_corner(d: &DesktopState, height: f32) -> (f32, f32) {
+    let common = d.visible_rects().into_iter().find(|window| window.0 == AppId::Guest);
+    let common = common.map(|(_, r)| Area { x: r.x, y: TOP_BAR_H + r.y, w: r.w, h: r.h });
+    let gap = 2.0 * GAP;
+    let desk = Area {
+        x: gap,
+        y: TOP_BAR_H + gap,
+        w: d.screen_w - 2.0 * gap,
+        h: d.screen_h - TOP_BAR_H - DOCK_AREA_H - gap,
+    };
+    panel_corner(desk, (BANNER_W, height), crate::session_end::question_place(common))
 }
 
 fn banner_rows(line: &str) -> usize {
@@ -1515,12 +1554,19 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
             Message(symbol, title.clone(), text.clone());
         });
         let shared = Rc::clone(&shared);
-        let (cancel, anyway) = (view.cancel, view.anyway);
+        let (show, cancel, anyway) = (view.show.clone(), view.cancel, view.anyway);
         Row(
             Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
             RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
             move || {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                if let Some(name) = &show {
+                    let show = act(&shared, UiAction::ShowWaiting(panel));
+                    let label = format!("Show {name}");
+                    let fits = parts::text_width(&label, size::BODY) <= SHOW_W;
+                    let label = if fits { label } else { "Show".into() };
+                    PushButton(end_tag(panel, "session-end:show"), label, ButtonKind::Normal, true, show);
+                }
                 if cancel {
                     let cancel = act(&shared, UiAction::CancelEnd(panel));
                     let tag = end_tag(panel, "session-end:cancel");

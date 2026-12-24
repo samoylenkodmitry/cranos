@@ -195,3 +195,83 @@ fn commands_have_the_words_of_the_dry_run() {
     assert_eq!(words[13..], [head(4, 0x300, 1), 0x18E]);
     assert!(is_token(0x0003_0011) && !is_token(0x0003_1011) && !is_token(1 << 23) && !is_token(u32::MAX));
 }
+
+#[test]
+fn refused_submission_stays_unended_then_retries_same_number_after_drain() {
+    let (mut queue, card) = pair();
+    // Before any submit, next_number() is not ended.
+    let first = queue.next_number();
+    assert_eq!(first, 1);
+    assert_eq!(queue.has_ended(first), Ok(false));
+    assert_eq!(queue.submit(&[], || panic!("a doorbell")), Ok(false));
+    assert_eq!(queue.has_ended(first), Ok(false));
+
+    // Fill the queue completely.
+    for i in 1..=SLOTS {
+        let n = queue.next_number();
+        assert_eq!(n, i);
+        assert_eq!(queue.has_ended(n), Ok(false));
+        assert_eq!(queue.submit(&[n], || ()), Ok(true));
+    }
+    let next = queue.next_number();
+    assert_eq!(next, SLOTS + 1);
+    // Refused because the queue is full: next must not report ended.
+    assert_eq!(queue.submit(&[next], || panic!("a doorbell")), Ok(false));
+    assert_eq!(queue.has_ended(next), Ok(false));
+    assert_eq!(queue.next_number(), next);
+
+    // Drain all in-flight entries; refused next is still not submitted and still false.
+    for expected in 1..=SLOTS {
+        assert_eq!(card.read(), Some(vec![expected]));
+    }
+    card.ends(SLOTS);
+    assert_eq!(queue.in_flight(), Ok(0));
+    assert_eq!(queue.has_ended(SLOTS), Ok(true));
+    assert_eq!(queue.has_ended(next), Ok(false));
+    assert_eq!(queue.next_number(), next);
+
+    // Retry with the exact same number after draining.
+    assert_eq!(queue.submit(&[next], || ()), Ok(true));
+    assert_eq!(queue.has_ended(next), Ok(false));
+    assert_eq!(card.read(), Some(vec![next]));
+    card.ends(next);
+    assert_eq!(queue.has_ended(next), Ok(true));
+}
+
+#[test]
+fn pausing_same_queue_differs_from_recovery_after_lost_queue() {
+    // 1. Pause and resume on the same queue: drain in-flight work, keep memory alive, resume with next_number().
+    let (mut queue, card) = pair();
+    for i in 1..=3 {
+        assert_eq!(queue.submit(&[i], || ()), Ok(true));
+    }
+    // Pause stops new submissions and waits for the batch boundary to drain.
+    while card.read().is_some() {}
+    card.ends(3);
+    assert_eq!(queue.in_flight(), Ok(0));
+    assert!(!card.memory.is_free(), "pausing keeps the queue memory live");
+    let resumed = queue.next_number();
+    assert_eq!(resumed, 4);
+    assert_eq!(queue.has_ended(resumed), Ok(false));
+    // Resume on the same queue continues without losing sequence or reopening.
+    assert_eq!(queue.submit(&[resumed], || ()), Ok(true));
+    assert_eq!(card.read(), Some(vec![resumed]));
+    card.ends(resumed);
+    assert_eq!(queue.has_ended(resumed), Ok(true));
+
+    // 2. Lost queue: memory ends, in-flight and future operations fail with Gone, recovery needs a fresh queue.
+    let lost_num = queue.next_number();
+    assert_eq!(queue.submit(&[lost_num], || ()), Ok(true));
+    card.memory.end();
+    assert!(card.memory.is_free());
+    assert_eq!(queue.has_ended(lost_num), Err(QueueError::Gone));
+    assert_eq!(queue.submit(&[lost_num + 1], || panic!("doorbell after loss")), Err(QueueError::Gone));
+
+    let (mut fresh_queue, fresh_card) = pair();
+    assert_eq!(fresh_queue.next_number(), 1);
+    assert_eq!(fresh_queue.has_ended(1), Ok(false));
+    assert_eq!(fresh_queue.submit(&[1], || ()), Ok(true));
+    assert_eq!(fresh_card.read(), Some(vec![1]));
+    fresh_card.ends(1);
+    assert_eq!(fresh_queue.has_ended(1), Ok(true));
+}

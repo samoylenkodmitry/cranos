@@ -1228,6 +1228,30 @@ fn raise_builtin_window(ui: &mut CranposeHost, id: desktop::AppId) -> bool {
     ui.raise_window_matching(|title, state| is_builtin_window(id, title, state))
 }
 
+/// Opens the window of a built-in app and brings it to the front.
+fn open_builtin_window(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
+    let opened = {
+        let mut s = shared.borrow_mut();
+        let opened = s.desktop.open_or_focus(id);
+        s.notify();
+        opened
+    };
+    if opened {
+        let _ = raise_builtin_window(ui, id);
+    }
+}
+
+/// Opens the page with all containers in the common window of the guests.
+fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::UiShared>>) {
+    live_window::show_containers();
+    {
+        let mut s = shared.borrow_mut();
+        s.desktop.bring_to_front(desktop::AppId::Guest);
+        s.notify();
+    }
+    let _ = raise_builtin_window(ui, desktop::AppId::Guest);
+}
+
 fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
     if id == desktop::AppId::Triage {
         let tab = shared.borrow().system_tab;
@@ -1405,12 +1429,7 @@ impl BootAutostart {
                             res,
                             now / 1_000_000
                         );
-                        {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.open_or_focus(desktop::AppId::Guest);
-                            s.notify();
-                        }
-                        let _ = raise_builtin_window(ui, desktop::AppId::Guest);
+                        open_builtin_window(ui, shared, desktop::AppId::Guest);
                         triggered_render = true;
                     }
                 }
@@ -3182,9 +3201,10 @@ fn kernel_main(
                             .and_then(|a| desktop::AppId::parse(&a));
                         let surface = tools::extract_json_u64(&payload, "surface_id").unwrap_or(0);
                         if app_opt == Some(desktop::AppId::Guest)
-                            && surface != live_window::surface()
                             // Only a focus request may name a guest behind the current one.
-                            && !(act == "focus" && live_window::focus_surface(surface))
+                            && !(act == "focus" && live_window::focus_session(surface))
+                            && surface != live_window::surface()
+                            && surface != live_window::common_surface()
                         {
                             net::finish_http_response(conn_idx, "409 Conflict", "application/json",
                                 br#"{"error":"missing or expired surface_id"}"#);
@@ -3194,9 +3214,12 @@ fn kernel_main(
                             "open" | "focus" => {
                                 if let Some(id) = app_opt {
                                     refresh_app_open_state(&shared, id);
+                                    if id == desktop::AppId::Guest && surface == 0 {
+                                        open_containers(&mut ui, &shared);
+                                    } else {
+                                        open_builtin_window(&mut ui, &shared, id);
+                                    }
                                     let mut s = shared.borrow_mut();
-                                    s.desktop.open_or_focus(id);
-                                    let _ = raise_builtin_window(&mut ui, id);
                                     if let (Some(x), Some(y), Some(w), Some(h)) = (
                                         tools::extract_json_u64(&payload, "x"),
                                         tools::extract_json_u64(&payload, "y"),
@@ -3211,10 +3234,10 @@ fn kernel_main(
                             "close" | "quit" => {
                                 if let Some(id) = app_opt {
                                     let close = if act == "quit" { live_window::quit } else { live_window::close };
-                                    let stays = id == desktop::AppId::Guest
-                                        && live_window::close_and_show_next(live_window::surface(), close);
                                     let mut s = shared.borrow_mut();
-                                    if !stays {
+                                    if id == desktop::AppId::Guest && surface != 0 {
+                                        live_window::close_and_show_next(surface, close);
+                                    } else {
                                         s.desktop.close(id);
                                     }
                                     s.notify();
@@ -5831,31 +5854,31 @@ fn kernel_main(
                 }
                 UiAction::WinOpen(id) => {
                     refresh_app_open_state(&shared, id);
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.open_or_focus(id);
-                        s.notify();
+                    open_builtin_window(&mut ui, &shared, id);
+                }
+                UiAction::ShowContainers { dock } => {
+                    let id = desktop::AppId::Guest;
+                    let top = ui
+                        .top_normal_window()
+                        .is_some_and(|(title, state)| is_builtin_window(id, title, state));
+                    if live_window::shows_guest() || !(dock && top && shared.borrow().desktop.is_focused(id)) {
+                        open_containers(&mut ui, &shared);
+                    } else {
+                        shared.borrow_mut().actions.push(UiAction::WinMinimize(id));
                     }
-                    let _ = raise_builtin_window(&mut ui, id);
                 }
                 UiAction::WinDockClick(id) => {
                     refresh_app_open_state(&shared, id);
                     let top_builtin = ui
                         .top_normal_window()
                         .is_some_and(|(title, state)| is_builtin_window(id, title, state));
-                    let now_focused = {
+                    if shared.borrow().desktop.is_focused(id) && top_builtin {
                         let mut s = shared.borrow_mut();
-                        if s.desktop.is_focused(id) && top_builtin {
-                            s.desktop.minimize(id);
-                            s.desktop.close_popovers();
-                        } else {
-                            s.desktop.open_or_focus(id);
-                        }
+                        s.desktop.minimize(id);
+                        s.desktop.close_popovers();
                         s.notify();
-                        s.desktop.is_focused(id)
-                    };
-                    if now_focused {
-                        let _ = raise_builtin_window(&mut ui, id);
+                    } else {
+                        open_builtin_window(&mut ui, &shared, id);
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
@@ -5864,13 +5887,7 @@ fn kernel_main(
                         && let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
-                        {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.launcher = None;
-                            s.desktop.open_or_focus(desktop::AppId::Guest);
-                            s.notify();
-                        }
-                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
                     let result = tools::start_guest(entry, temporary);
@@ -5893,13 +5910,7 @@ fn kernel_main(
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
-                        {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.launcher = None;
-                            s.desktop.open_or_focus(desktop::AppId::Guest);
-                            s.notify();
-                        }
-                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                     } else {
                         let catalog = live_window::catalog();
                         let temporary = catalog
@@ -5911,13 +5922,7 @@ fn kernel_main(
                             s.desktop.show_toast(result, cpu::now_nanos());
                             s.notify();
                         } else {
-                            {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.launcher = None;
-                                s.desktop.open_or_focus(desktop::AppId::Guest);
-                                s.notify();
-                            }
-                            let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                            open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         }
                     }
                 }
@@ -5928,20 +5933,15 @@ fn kernel_main(
                 }
                 action @ (UiAction::CloseGuest(surface) | UiAction::QuitGuest(surface)) => {
                     let quits = matches!(action, UiAction::QuitGuest(_));
-                    let close = if quits { live_window::quit } else { live_window::close };
-                    let front = surface == live_window::surface();
-                    let stays = live_window::close_and_show_next(surface, close);
-                    let mut s = shared.borrow_mut();
-                    if front && !stays {
-                        s.desktop.close(desktop::AppId::Guest);
-                    }
-                    s.notify();
+                    live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
+                    shared.borrow_mut().notify();
                 }
                 UiAction::ShowGuest { binding, dock } => {
                     let shown = live_window::common_guests()
                         .iter()
                         .any(|guest| guest.binding == binding && guest.shown);
                     let next = if dock && shown {
+                        live_window::use_guest(binding);
                         UiAction::WinDockClick(desktop::AppId::Guest)
                     } else if live_window::focus_live_surface(binding) {
                         UiAction::WinOpen(desktop::AppId::Guest)

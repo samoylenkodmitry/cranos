@@ -8,10 +8,10 @@ use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSet
 use cranos_shell::controls::{Action, IconButton};
 use cranos_shell::icons::Symbol;
 use cranos_shell::theme::palette;
-use cranpose::{WindowModifierExt, prelude::*, rememberWindowStateAt};
-use cranpose_foundation::PointerButton;
+use cranpose::{WindowModifierExt, key, prelude::*, rememberWindowStateAt};
 use cranpose_ui::{Point, Size};
 
+use crate::app_window::on_double_press;
 use crate::desktop::{APP_COUNT, AppId, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
 use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiShared};
@@ -70,30 +70,12 @@ fn title_drag(
     }
     if floating {
         let shared = Rc::clone(shared);
-        drag = drag.pointer_input(id, move |scope| {
-            let shared = Rc::clone(&shared);
-            async move {
-                scope
-                    .await_pointer_event_scope(|events| async move {
-                        loop {
-                            let ev = events.await_pointer_event().await;
-                            if ev.kind == PointerEventKind::Down
-                                && ev.buttons.contains(PointerButton::Primary)
-                            {
-                                if !current() {
-                                    break;
-                                }
-                                let now = crate::cpu::now_nanos();
-                                let mut s = shared.borrow_mut();
-                                if s.desktop.record_title_click_is_double(id, now) {
-                                    s.actions.push(UiAction::WinMaximize(id));
-                                }
-                            }
-                        }
-                    })
-                    .await;
+        let zoom = move || {
+            if current() {
+                shared.borrow_mut().actions.push(UiAction::WinMaximize(id));
             }
-        });
+        };
+        drag = on_double_press(drag, id.index() as u64, Rc::new(zoom));
     }
     drag
 }
@@ -124,7 +106,7 @@ pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: i
 #[composable(no_skip)]
 fn GuestControls(surface: Option<u64>, shared: &Rc<RefCell<UiShared>>) {
     // Another session can be active before this title bar draws again.
-    let binding = crate::live_window::active_binding().filter(|binding| Some(binding.surface) == surface);
+    let binding = crate::live_window::common_binding().filter(|binding| Some(binding.surface) == surface);
     if let Some(binding) = binding {
         let clip = crate::clipboard::ui_snapshot(Some(binding));
         let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
@@ -134,7 +116,7 @@ fn GuestControls(surface: Option<u64>, shared: &Rc<RefCell<UiShared>>) {
         });
     }
     if let Some(from) = surface
-        && crate::live_window::has_apps()
+        && crate::live_window::has_common_app()
     {
         let shared = Rc::clone(shared);
         IconButton("guest:apps".into(), "Apps".into(), Symbol::Grid, false, true, move || {
@@ -170,8 +152,8 @@ pub fn WindowFrame(
     }
     let dragging = cranpose::rememberMutableStateOf(|| false);
 
-    let surface = (id == AppId::Guest).then(crate::live_window::surface);
-    let current = move || surface.is_none_or(|old| old == crate::live_window::surface());
+    let surface = (id == AppId::Guest).then(crate::live_window::common_surface);
+    let current = move || surface.is_none_or(|old| old == crate::live_window::common_surface());
     let page = id == AppId::Guest && crate::live_window::common_window_name().is_none();
     let close =
         move || surface.filter(|_| !page).map_or(UiAction::WinClose(id), UiAction::CloseGuest);
@@ -249,21 +231,25 @@ pub fn WindowFrame(
         });
         let controls = Rc::clone(&shared);
         let content = Rc::clone(&content);
-        FramedBody(
-            TITLE_BAR_H,
-            bar.clone(),
-            fill,
-            focus,
-            move || {
-                if id == AppId::Guest {
-                    GuestControls(surface, &controls);
-                }
-            },
-            move || {
-                let content = Rc::clone(&content);
-                cranpose_ui::widgets::PopupHost(move || content());
-            },
-        );
+        let bar = bar.clone();
+        // The common window stays when another guest takes it over. Its handlers belong to one guest.
+        key(surface, move || {
+            FramedBody(
+                TITLE_BAR_H,
+                bar,
+                fill,
+                focus,
+                move || {
+                    if id == AppId::Guest {
+                        GuestControls(surface, &controls);
+                    }
+                },
+                move || {
+                    let content = Rc::clone(&content);
+                    cranpose_ui::widgets::PopupHost(move || content());
+                },
+            );
+        });
         if movable {
             ResizeEdges(win_state);
         }

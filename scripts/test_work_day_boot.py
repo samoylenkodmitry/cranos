@@ -709,16 +709,19 @@ def full_disk(p):
         p.said, began, before = [], time.monotonic(), room
         for count in range(1, 20):
             p.page.click("big")
-            end = time.monotonic() + 120
-            while time.monotonic() < end and before - free() < 250 and free() > 32:
+            low, moved = free(), time.monotonic()
+            # A save can be slow. It stands still when the free space stays the same for a minute.
+            while time.monotonic() - moved < 60 and before - low < 250 and low > 32:
                 time.sleep(1)
                 p.message()
+                if (now := free()) < low:
+                    low, moved = now, time.monotonic()
             if count == 1:
                 steps.number("a file of 256 MiB takes", round(time.monotonic() - began, 1), "s")
                 steps.picture("first file")
-            if free() <= 32 or before - free() < 250:
+            if low <= 32 or before - low < 250:
                 break
-            before = free()
+            before = low
         time.sleep(10)
         steps.note(f"free after {count} files: {free()} MiB")
         steps.picture("full")
@@ -855,7 +858,7 @@ def boot(case, args):
             clean(disk)
             add_files(disk, {"/docs/work-day.html": HERE / "work_day_page.html"}, [])
         if case == "full":
-            fill(disk, 700)
+            fill(disk, 450)
         (tmp / "LINUX.CFG").write_text(catalog)
         extra = [("CRANOSBL.CPO", str(args.initrd)), ("STORAGE.CPO", str(args.storage_initrd))]
         if catalog:

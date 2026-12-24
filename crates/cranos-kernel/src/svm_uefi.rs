@@ -2864,7 +2864,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             eth_bridge: GuestEthBridge::new(GUEST_MAC),
             pointer_route: WinPointerRouter::new(),
             ioapic: VirtualIoapic::new(0),
-            lapic: VirtualLapic::new(0, tsc_hz),
+            lapic: VirtualLapic::for_pc_firmware(0, tsc_hz),
             hpet: VirtualHpet::new(boot_start_ns),
             acpi_pm: AcpiPm::new(boot_start_ns),
             cmos: VirtualCmos::new(ram_layout, 1),

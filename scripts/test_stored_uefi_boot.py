@@ -180,7 +180,6 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     base.until(lambda seen: seen[-1]["n"] >= 8)
     state = base.take(cranos.store())
     last = base.seen[-1]
-    check_steps(base.seen, "stored guest")
     print(f"stored guest: first line after {base.first_line_after:.3f} s, last count {last['n']}, "
           f"it ended with {state['shutdown_reason']!r}", flush=True)
     time.sleep(5)
@@ -188,6 +187,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     one = Run(cranos)
     one.until(lambda seen: len(seen) >= 1)
     check_goes_on(last, one, "first container")
+    check_steps(base.seen, "stored guest")
     stored = cranos.call("/vm/uefi/stored?hash=1")
     print(f"stored copy: {stored}", flush=True)
     state = one.until(lambda seen: seen[-1]["n"] >= last["n"] + 25)

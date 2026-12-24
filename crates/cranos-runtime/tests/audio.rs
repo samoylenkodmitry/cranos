@@ -103,7 +103,7 @@ fn output_sink_routing_and_scaled_mixer_obey_volume_and_mute() {
         pcm.extend_from_slice(&20_000i16.to_le_bytes());
         pcm.extend_from_slice(&(-10_000i16).to_le_bytes());
     }
-    assert_eq!(m.write(src, &pcm), Some(16));
+    assert_eq!(m.write(0, src, &pcm), Some(16));
 
     let mut out = [[0i16; 2]; 2];
     m.admit(0, 0);

@@ -41,6 +41,7 @@ mod fat32;
 mod fb;
 mod fields;
 mod file_claim;
+mod file_ops;
 mod files_ui;
 mod forensics;
 mod gdt;
@@ -65,6 +66,7 @@ mod iso9660;
 mod kvm;
 mod llm_session;
 mod mem;
+mod memory_check;
 mod net;
 mod net_tasks;
 mod npt;
@@ -122,6 +124,7 @@ mod guest_volume;
 mod services;
 mod session_end;
 mod process;
+mod program_icons;
 mod worker;
 mod dev_loop;
 mod driver_host;
@@ -417,7 +420,7 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"reachable\":{}}}",
+            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"focused\":{},\"reachable\":{}}}",
             tools::json_escape(&c.window),
             c.window_id,
             c.owner,
@@ -431,6 +434,7 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             c.enabled,
             flag(c.selected),
             flag(c.toggled),
+            c.focused,
             c.reachable,
         ));
     }
@@ -1128,22 +1132,46 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
-/// True when the built-in window in front reads `key` for its text field or for the list of Files.
-/// Cranpose would move its own focus with an arrow key. It would press the control of the last
-/// click with Enter or Space.
-/// A control that shows the ring of the keyboard focus still gets its keys.
-fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
+/// Who gets a key that a person pressed.
+#[derive(PartialEq)]
+enum KeyReader {
+    /// The built-in window in front, for its text field or for the list of Files.
+    Window,
+    /// The control or the window that has the focus of Cranpose.
+    Cranpose,
+    Nobody,
+}
+
+/// Finds the reader of `key`.
+///
+/// Cranpose would move its own focus with an arrow key. It would press the control that the Tab key
+/// reached last with Return or Space. A click hides the ring of that control, but the control keeps
+/// the focus. So these keys press a control only while it shows the ring.
+fn key_reader(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> KeyReader {
+    if cranpose_ui::keyboard_focus_visible() {
+        return KeyReader::Cranpose;
+    }
     let input = s.desktop.active_input;
+    let typing = input != desktop::InputTarget::None;
+    let presses = matches!(key, KeyCode::Enter | KeyCode::Char(' '));
+    if s.desktop.has_popover() {
+        return match (presses, typing) {
+            (false, _) => KeyReader::Cranpose,
+            (true, true) => KeyReader::Window,
+            (true, false) => KeyReader::Nobody,
+        };
+    }
+    // Programs of the person draw in this window. They read their own keys.
+    if s.desktop.is_focused(desktop::AppId::ComposeApp) {
+        return KeyReader::Cranpose;
+    }
     let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
     let reads = match key {
         KeyCode::Tab => input == desktop::InputTarget::EditorBody,
-        KeyCode::Up | KeyCode::Down | KeyCode::Enter if s.desktop.is_focused(desktop::AppId::Files) => true,
-        _ => input != desktop::InputTarget::None,
+        KeyCode::Up | KeyCode::Down if s.desktop.is_focused(desktop::AppId::Files) => true,
+        _ => presses || typing,
     };
-    reads
-        && !s.desktop.has_popover()
-        && !cranpose_ui::keyboard_focus_visible()
-        && s.desktop.focused().is_some_and(in_front)
+    if reads && s.desktop.focused().is_some_and(in_front) { KeyReader::Window } else { KeyReader::Cranpose }
 }
 
 fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
@@ -2386,6 +2414,7 @@ fn kernel_main(
     let mut cursor_x = (boot_info.fb.width as f32) * 0.5;
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
+    let mut ring_field = desktop::InputTarget::None;
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
@@ -2585,6 +2614,7 @@ fn kernel_main(
                 s.notify();
             }
             if let Some(msg) = app_installer::poll_install_completion() {
+                program_icons::look_again();
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
@@ -2620,12 +2650,15 @@ fn kernel_main(
         } else {
             false
         };
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy;
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared);
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
+            if program_icons::step() {
+                shared.borrow_mut().notify();
+            }
         }
         // The copies of closed programs go to the disk in short steps.
         let saving = vm_snapshot_host::step();
@@ -3261,6 +3294,14 @@ fn kernel_main(
                                 s.desktop.open_or_focus(desktop::AppId::Files);
                                 s.actions.push(UiAction::FilesNavigate(path));
                                 s.notify();
+                            }
+                            "files_change" => {
+                                let (status, body) = match file_ops::api(&payload) {
+                                    Ok(body) => ("200 OK", body),
+                                    Err(why) => ("400 Bad Request", serde_json::json!({ "ok": false, "error": why })),
+                                };
+                                net::finish_http_response(conn_idx, status, "application/json", format!("{body}\n").as_bytes());
+                                continue;
                             }
                             "editor_open" => {
                                 let name = tools::extract_json_str(&payload, "name")
@@ -4609,11 +4650,31 @@ fn kernel_main(
                     continue;
                 }
             }
+            // Return and Space go to the newest of both, the ring or a text field.
+            let field = shared.borrow().desktop.active_input;
+            let new_field = field != ring_field && field != desktop::InputTarget::None;
+            if new_field || matches!(ev, InputEvent::MouseButton { pressed: true, .. }) {
+                ui.hide_ring();
+            }
+            ring_field = field;
+            let reader = match ev {
+                InputEvent::KeyDown { key, .. } => key_reader(&ui, &shared.borrow(), key),
+                _ => KeyReader::Cranpose,
+            };
+            if let InputEvent::KeyDown { .. } | InputEvent::MouseButton { .. } = ev {
+                // The key can open the menu of this control. The pointer can be far away from it.
+                let presses = matches!(ev, InputEvent::KeyDown { key: KeyCode::Enter | KeyCode::Char(' '), .. })
+                    && reader == KeyReader::Cranpose
+                    && cranpose_ui::keyboard_focus_visible();
+                let ring = if presses { ui.controls().into_iter().find(|control| control.focused) } else { None };
+                shared.borrow_mut().ring_place = ring.map(|control| (control.x, control.y + control.h));
+            }
             let routed = match ev {
-                InputEvent::KeyDown { key, shift, ctrl, alt } if window_reads_key(&ui, &shared.borrow(), key) => {
+                InputEvent::KeyDown { key, shift, ctrl, alt } if reader == KeyReader::Window => {
                     ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });
                     RoutedInput::UnhandledKeyDown { key, ctrl, alt }
                 }
+                InputEvent::KeyDown { .. } if reader == KeyReader::Nobody => RoutedInput::Consumed(false),
                 _ => route_host_input(
                     &mut ui,
                     ev,
@@ -4666,6 +4727,8 @@ fn kernel_main(
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
                     match key {
+                        // Files knows Enter and Escape for a name.
+                        _ if files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
                         // The field with the focus comes first. The page gets Home and End only without one.
                         _ if fields::key(&shared, key, ui.modifiers().shift, ctrl, alt) => {}
                         KeyCode::F9 => {
@@ -4751,14 +4814,10 @@ fn kernel_main(
                             }
                         }
                         KeyCode::Up => {
-                            if !files_ui::arrow(&shared, false) {
-                                shared.borrow_mut().scroll_by(-90.0);
-                            }
+                            shared.borrow_mut().scroll_by(-90.0);
                         }
                         KeyCode::Down => {
-                            if !files_ui::arrow(&shared, true) {
-                                shared.borrow_mut().scroll_by(90.0);
-                            }
+                            shared.borrow_mut().scroll_by(90.0);
                         }
                         KeyCode::Home => {
                             shared.borrow_mut().scroll_to_top();
@@ -4782,7 +4841,7 @@ fn kernel_main(
                             desktop::InputTarget::FilesSearch => {
                                 shared.borrow_mut().actions.push(UiAction::FilesQuery);
                             }
-                            desktop::InputTarget::EditorBody => {}
+                            desktop::InputTarget::FilesName | desktop::InputTarget::EditorBody => {}
                             desktop::InputTarget::EditorName => {
                                 shared.borrow_mut().actions.push(UiAction::EditorSave);
                             }
@@ -5254,6 +5313,10 @@ fn kernel_main(
                     s.triage_report = rep;
                     s.scroll_app_to_top(desktop::AppId::Triage);
                     s.notify();
+                }
+                UiAction::CheckMemory => {
+                    memory_check::again();
+                    shared.borrow_mut().notify();
                 }
                 UiAction::RefreshStorage => {
                     let storage = system_config::discover_storage_snapshot();
@@ -5969,19 +6032,7 @@ fn kernel_main(
                         s.notify();
                     }
                 },
-                UiAction::FilesNavigate(path) => match desktop::list_any_dir(&path) {
-                    Ok(ents) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.enter(path, ents);
-                        s.scroll_app_to_top(desktop::AppId::Files);
-                        s.notify();
-                    }
-                    Err(e) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.status = format!("Error: {}", e);
-                        s.notify();
-                    }
-                },
+                UiAction::FilesNavigate(path) => files_ui::navigate(&shared, path),
                 UiAction::FilesToggleHidden => {
                     let mut s = shared.borrow_mut();
                     s.files.show_hidden = !s.files.show_hidden;
@@ -5990,10 +6041,6 @@ fn kernel_main(
                 }
                 UiAction::FilesStep(step) => files_ui::step(&ui::UiHandle(Rc::clone(&shared)), step),
                 UiAction::FilesSelect(path) => files_ui::select(&path, &shared),
-                UiAction::FilesUp => {
-                    let parent = desktop::parent_dir(&shared.borrow().files.current_path);
-                    shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));
-                }
                 UiAction::FilesOpen(path) => {
                     if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
                         let mut s = shared.borrow_mut();
@@ -7057,6 +7104,7 @@ fn kernel_main(
                 }
                 startup::Startup::load_root(&mut s);
                 local_time::find_zone();
+                program_icons::look_again();
                 keyboard::find_layouts();
                 s.notify();
             }
@@ -7105,6 +7153,8 @@ fn kernel_main(
             && !saving
             && !nvme::background::ready_before_idle()
         {
+            memory_check::turn();
+            memory_check::tell(&shared);
             smp::idle_wait_tick();
         }
     }

@@ -449,6 +449,23 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
+/// Returns `true` when the latest scan detected a hibernated Linux system on disk.
+pub fn linux_is_asleep() -> bool {
+    LEASES.lock().linux_is_asleep
+}
+
+/// Returns the registered partition descriptor and current [`cranos_runtime::storage_service::FileMap`]
+/// for `vol_name`, refreshing partition discovery once if needed.
+pub fn vol_file_map(
+    vol_name: &str,
+) -> Option<(PartitionDesc, cranos_runtime::storage_service::FileMap)> {
+    let find = || LEASES.lock().file_map_by_vol(vol_name);
+    find().or_else(|| {
+        refresh_partitions();
+        find()
+    })
+}
+
 /// Says why the service cannot write to this volume.
 pub fn why_read_only(vol: &str) -> String {
     if LEASES.lock().linux_is_asleep {
@@ -861,6 +878,11 @@ static LAST_EJECT: SpinMutex<Option<LastEject>> = SpinMutex::new(None);
 pub fn begin_last_eject() {
     *LAST_EJECT.lock() =
         Some(LastEject { generation: ACTIVE_GEN.load(Ordering::Acquire), ticket: None, fault: None });
+}
+
+/// Returns true while the shutdown/restart last-eject sequence is active.
+pub fn is_last_eject_active() -> bool {
+    LAST_EJECT.lock().is_some()
 }
 
 /// Returns the state of the disks for [`cranos_runtime::session_end`].

@@ -125,6 +125,9 @@ impl Player {
     ///
     /// `position` is None while the device stands still. Only the owner of the
     /// device carries out the action. A repeated step returns the action again.
+    ///
+    /// A core that waits for the player waits for one step at most. With speakers a step mixes up to
+    /// [`super::mixer::LEAD`] frames and clears up to one lap of the buffer. It allocates nothing and writes no log line.
     pub fn step(
         &mut self,
         now: u64,

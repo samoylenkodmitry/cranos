@@ -14,7 +14,7 @@ use cranos_runtime::{
         FRAME_BYTES, PACKET_BYTES,
         gaps::{Causes, Gap, KEPT},
         mixer::{ActiveSource, Source},
-        player::{Action, Frame, Player},
+        player::{Action, Frame, Player, Route},
         spare_core::{Counts, SpareCore},
     },
     surface::Binding,
@@ -55,7 +55,8 @@ pub unsafe fn packet(id: Binding, host: u64, len: usize) -> Option<u64> {
     let now = crate::cpu::now_nanos();
     let owner = Source::Guest(id);
     let written = player.mixer.write_or_drop(now, owner, &buf[..len])?;
-    service(&mut player, now, false);
+    service(&mut player, crate::audio::route(), now, false);
+    SPARE.packet(crate::cpu::now_nanos().saturating_sub(now));
     Some(written as u64)
 }
 
@@ -122,13 +123,14 @@ pub fn needs_spare_core() -> bool {
     RUNNING.load(Ordering::SeqCst) && super::is_ready()
 }
 
-/// The idle core looks at the clock after a sleep or after its share of a job. It never waits for a
-/// lock.
+/// The idle core looks at the clock after a sleep, between two pieces of its share of a job and after
+/// this share. It never waits for a lock.
 pub fn spare_core_looks(woke_up: bool) {
     let refill = || {
         let mut player = PLAYER.try_lock()?;
         let now = crate::cpu::now_nanos();
-        service(&mut player, now, false).then(|| crate::cpu::now_nanos().saturating_sub(now))
+        let route = crate::audio::try_route()?;
+        service(&mut player, route, now, false).then(|| crate::cpu::now_nanos().saturating_sub(now))
     };
     let now = crate::cpu::now_nanos();
     if woke_up {
@@ -142,7 +144,7 @@ pub(super) fn poll() {
     let Some(mut player) = PLAYER.try_lock() else {
         return;
     };
-    service(&mut player, crate::cpu::now_nanos(), true);
+    service(&mut player, crate::audio::route(), crate::cpu::now_nanos(), true);
     let mut packet = [0u8; PACKET_BYTES];
     let now = crate::cpu::now_nanos();
     loop {
@@ -156,11 +158,10 @@ pub(super) fn poll() {
 
 /// Move the playback clock. Only the desktop core changes the state of the device.
 /// Returns false when another core holds the device.
-fn service(player: &mut Player, now: u64, desktop: bool) -> bool {
+fn service(player: &mut Player, route: Route, now: u64, desktop: bool) -> bool {
     let Some(mut device) = DEVICE.try_lock() else {
         return false;
     };
-    let route = crate::audio::route();
     let Some(c) = device.as_mut().filter(|c| c.dma_verified) else {
         if desktop {
             player.step(now, route, None, &mut []);

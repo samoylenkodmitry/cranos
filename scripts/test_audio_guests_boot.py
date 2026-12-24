@@ -27,6 +27,7 @@ APPS = {
     "low": f"/mnt/tone {LOW} left &\n{CALCULATOR}",
     "high": f"/mnt/tone {HIGH} right &\n{CALCULATOR}",
     "crash": f"/mnt/tone {HIGH} right crash 6 &\n{CALCULATOR}",
+    "memory": 'cd "$HOME"\nexec /mnt/close_memory 1024',
     "web": "export CRANOS_OPEN_URL=file:///mnt/tone.html\nexec bash /mnt/apps/chrome.sh",
 }
 PAGE = f"""<title>Tone</title><body style="background:#246">
@@ -53,9 +54,12 @@ def fixture(tmp, source, bridge):
                     "-lasound", "-lm", "-o", tmp / "tone"], check=True)
     # The image can contain an older sound bridge than the source tree.
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", bridge, "-lasound", "-o", tmp / "bridge"], check=True)
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).with_name("test_close_memory.c"),
+                    "-lX11", "-o", tmp / "close_memory"], check=True)
     (tmp / "tone.html").write_text(PAGE)
     commands = ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755",
                 "write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
+                "write close_memory /close_memory", "sif /close_memory mode 0100755",
                 "write tone.html /tone.html", "sif /tone.html mode 0100644"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")
@@ -172,7 +176,8 @@ def check(path, survivor):
 
 
 def native(port, args, record, log):
-    """A native program plays while a Linux program starts and closes.
+    """A native program plays while a Linux program starts and closes four times. Then a program with
+    1 GiB of memory starts, CranOS copies this memory with all idle cores, and the program closes.
 
     Return the end of the recorded part and the turns of the idle core before, with and after the sound."""
     d = Desktop(CranosClient("127.0.0.1", port), args.capture)
@@ -195,9 +200,21 @@ def native(port, args, record, log):
     run = app("open", program)
     time.sleep(3)
     loud = turns(5)
-    for number in range(4):
-        surface = start_entry(d, list(APPS).index("low"))
-        time.sleep(6)
+    for name in ["low"] * 4 + ["memory"]:
+        surface = start_entry(d, list(APPS).index(name))
+        end = time.monotonic() + 60
+        while not (window := d.get("/vm/window"))["presented"] or window["surface_id"] != surface:
+            assert time.monotonic() < end, ("no picture", window)
+            time.sleep(.2)
+        time.sleep(5)
+        if name == "memory":
+            assert d.post("/vm/snapshot/app", {"surface_id": surface, "exit": False})["ok"]
+            while not (copies := [s["footprint_mib"] for s in d.get("/vm/snapshots")["snapshots"] if name in s["name"]]):
+                assert time.monotonic() < end, "no copy of the memory"
+                time.sleep(.2)
+            print(f"a copy of the running program with {copies} MiB", flush=True)
+            assert max(copies) >= 1024
+            time.sleep(2)
         d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
         end = time.monotonic() + 20
         while surface in surfaces(d.get("/vm/window")):
@@ -205,7 +222,7 @@ def native(port, args, record, log):
             time.sleep(.2)
         time.sleep(2)
         state = d.get("/audio")
-        print(f"start {number}: causes {state['causes']}, idle core {state['spare_core']}", flush=True)
+        print(f"{name}: longest pause {d.get('/desktop/pause')['longest_us'] / 1000:.0f} ms, causes {state['causes']}, idle core {state['spare_core']}", flush=True)
     for gap in state["gaps"]:
         print(f"gap {json.dumps(gap)}", flush=True)
     last = record.stat().st_size // 4 - RATE
@@ -229,7 +246,7 @@ def boot(args, exercise, devices=(), files=(), **options):
         tmp = Path(directory)
         image = fixture(tmp, args.image, args.bridge)
         build_gpt_ext4_disk(str(image), str(tmp / "data.img"), str(tmp / "root"), kernel=args.kernel)
-        rows = "".join(f"desktop {name}+audio {name.title()} tone\n" for name in APPS)
+        rows = "".join(f"desktop {name}+audio{'+ram=2048' * (name == 'memory')} {name.title()} tone\n" for name in APPS)
         (tmp / "LINUX.CFG").write_text(rows)
         build_image(str(args.efi), str(tmp / "esp.img"), None,
                     extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(args.initrd)), *files],
@@ -278,7 +295,7 @@ if __name__ == "__main__":
         print("turns of the idle core in 5 s: {} before the sound, {} with it, {} after it".format(*turns))
         assert not gaps, "the native program has gaps"
         assert turns[0] == turns[2] == 0 and turns[1] > 100, "the idle core works only while sound plays"
-        print("PASS a native program during four starts of a Linux program, and a restart during a tone")
+        print("PASS a native program during five starts of a Linux program, a copy of 1 GiB, and a restart during a tone")
         raise SystemExit
     survivor = boot(args, lambda port, tmp, record: exercise(port, args, record))
     if not args.busy_host:

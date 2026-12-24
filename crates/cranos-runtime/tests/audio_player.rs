@@ -676,3 +676,22 @@ fn an_idle_core_tries_again_after_a_lock() {
     let expected = Counts { turns: 3, refills: 1, locked: 2, longest_ns: 5, ..Counts::default() };
     assert_eq!(spare.counts(), expected);
 }
+
+#[test]
+fn a_step_moves_at_most_one_lead() {
+    // The desktop core waits for one step of the idle core at most.
+    let mut m = Machine::new(route(OutputSink::Speakers, false, false, true));
+    for _ in 0..32 {
+        m.period();
+    }
+    m.poll();
+    for late in [5, 15, 60, 2_000] {
+        m.wait(late * MS);
+        while m.player.mixer.pending() < LEAD {
+            m.period();
+        }
+        let before = m.player.mixer.pending();
+        m.packet_step();
+        assert!(before - m.player.mixer.pending() <= LEAD, "{late}");
+    }
+}

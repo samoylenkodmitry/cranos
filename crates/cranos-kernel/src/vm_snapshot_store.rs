@@ -302,6 +302,7 @@ fn verify_chunks_sha256(
                     break;
                 }
                 i += total;
+                crate::smp::between_pieces(worker);
             }
         });
     } else {

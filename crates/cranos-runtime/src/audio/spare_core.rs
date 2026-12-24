@@ -24,6 +24,8 @@ pub struct Counts {
     pub missed: u64,
     /// The longest time for which the idle core held the locks.
     pub longest_ns: u64,
+    /// The same for the packet of a Linux guest. It does the same step on the core of the guest.
+    pub longest_packet_ns: u64,
 }
 
 pub struct SpareCore {
@@ -34,6 +36,7 @@ pub struct SpareCore {
     locked: AtomicU64,
     missed: AtomicU64,
     longest_ns: AtomicU64,
+    longest_packet_ns: AtomicU64,
 }
 
 impl SpareCore {
@@ -45,6 +48,7 @@ impl SpareCore {
             locked: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             longest_ns: AtomicU64::new(0),
+            longest_packet_ns: AtomicU64::new(0),
         }
     }
 
@@ -59,6 +63,11 @@ impl SpareCore {
         if desktop && now.saturating_sub(last) > 2 * LATE_NS {
             self.missed.fetch_add(1, Relaxed);
         }
+    }
+
+    /// A packet of a guest held the lock of the player for this time.
+    pub fn packet(&self, held: u64) {
+        self.longest_packet_ns.fetch_max(held, Relaxed);
     }
 
     /// The timer woke the idle core.
@@ -91,6 +100,7 @@ impl SpareCore {
             locked: self.locked.load(Relaxed),
             missed: self.missed.load(Relaxed),
             longest_ns: self.longest_ns.load(Relaxed),
+            longest_packet_ns: self.longest_packet_ns.load(Relaxed),
         }
     }
 }

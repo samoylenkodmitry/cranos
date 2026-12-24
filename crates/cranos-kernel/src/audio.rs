@@ -85,7 +85,16 @@ pub fn config() -> AudioConfig {
 }
 
 pub fn route() -> Route {
-    Route::new(&config(), vr_runtime::is_connected(), hda::is_usable())
+    route_with(&config())
+}
+
+/// The route for a core that must not wait for the settings.
+pub fn try_route() -> Option<Route> {
+    AUDIO.try_lock().map(|state| route_with(&state.cfg))
+}
+
+fn route_with(cfg: &AudioConfig) -> Route {
+    Route::new(cfg, vr_runtime::is_connected(), hda::is_usable())
 }
 
 pub fn effective_sinks() -> (bool, bool) {
@@ -344,6 +353,7 @@ pub fn status_json() -> String {
             "locked": spare.locked,
             "missed": spare.missed,
             "longest_us": spare.longest_ns / 1_000,
+            "longest_packet_us": spare.longest_packet_ns / 1_000,
         },
         "now_us": crate::cpu::now_nanos() / 1_000,
         "dropped_frames": snap.dropped_frames,

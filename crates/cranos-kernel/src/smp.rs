@@ -434,9 +434,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             }
             DONE.count.fetch_add(1, Ordering::Release);
             // Many short jobs in a row leave no time for a sleep, so the timer does not come.
-            if primary_slot == SOUND_SLOT && needs_sound_core() {
-                crate::hda::stream::spare_core_looks(false);
-            }
+            between_pieces(primary_slot);
         } else if cc6_port != 0 || use_mwait {
             // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
             // return straight to CC6/MWAIT sleep so it burns ~0 W instead of spinning.
@@ -448,6 +446,14 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
 /// Without a timer the core cannot wake up in time.
 fn needs_sound_core() -> bool {
     LAPIC_TICKS_PER_MS.load(Ordering::Acquire) != 0 && crate::hda::stream::needs_spare_core()
+}
+
+/// Each worker of a long job calls this between two pieces of its share. The desktop core waits for the
+/// job and no core is idle, so this worker looks after the sound.
+pub fn between_pieces(worker: usize) {
+    if worker == SOUND_SLOT && needs_sound_core() {
+        crate::hda::stream::spare_core_looks(false);
+    }
 }
 
 /// Looks after the sound device once and sleeps until the next turn or until new work comes.

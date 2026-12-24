@@ -68,6 +68,7 @@ updates() {
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group compatibility
   boot files "${efi[@]}" --capture "$tmp/files"
   boot files_slow_disk "${efi[@]}"
+  boot tools_slow_disk "${efi[@]}"
   boot key_press "${efi[@]}" --capture "$tmp/keys"
   boot wifi_input "${efi[@]}"
   boot persistent_captures "${efi[@]}"
@@ -78,6 +79,8 @@ updates() {
 
 toolchain() {
   local volume=$tmp/toolchain.img worker=$tmp/toolchain.elf pin
+  # Run the long EFI upgrade test independently of compiler setup.
+  check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --ten-gen-only
   # check_toolchain runs its Cargo example offline on a fresh runner.
   rustup toolchain install nightly --profile minimal --component rust-src \
     && cargo +nightly fetch --locked \
@@ -98,7 +101,6 @@ programs() {
     --capture "$tmp/frames"
   boot input "${efi[@]}" --app dist/input.elf --capture "$tmp/input"
   boot scheduler "${efi[@]}" --app dist/schedule.elf --stalled dist/stalled.elf --capture "$tmp/scheduling"
-  check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --ten-gen-only
 }
 
 workers() {

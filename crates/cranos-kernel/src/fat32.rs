@@ -22,7 +22,7 @@ mod queue;
 #[path = "fat32/snapshot.rs"]
 mod snapshot;
 pub(crate) use queue::{finish, is_saving, number, poll, result, save, settled, take_failure, write_after_fault};
-pub(crate) use snapshot::Snapshot;
+pub(crate) use snapshot::{Snapshot, read_complete_later};
 
 type Result<T> = core::result::Result<T, &'static str>;
 

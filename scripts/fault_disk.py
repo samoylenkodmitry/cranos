@@ -29,6 +29,9 @@ class FaultDisk:
         self.newest = {}
         self.fail = set()
         self.delay = 0  # Seconds before each request.
+        # The next request of a kind waits for these seconds. None waits until `release`.
+        self.hold = {}
+        self.release = threading.Event()
         self.powered = True
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(str(endpoint))
@@ -118,6 +121,8 @@ class FaultDisk:
                 data = take(length) if kind == WRITE else b""
                 if self.delay:
                     time.sleep(self.delay)
+                if NAMES[kind] in self.hold:
+                    self.release.wait(self.hold.pop(NAMES[kind]))
                 error, payload = self._serve(kind, offset, length, data)
                 sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
         except (EOFError, OSError, ValueError):

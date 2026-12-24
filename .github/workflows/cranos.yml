@@ -321,6 +321,8 @@ jobs:
               export CARGO_PROFILE_TEST_OPT_LEVEL=0
             fi
           fi
+          # A test of FAT32 folders uses fsck.fat.
+          command -v fsck.fat || bash .github/scripts/install-ubuntu.sh dosfstools
           cargo +nightly test --locked "${args[@]}"
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address

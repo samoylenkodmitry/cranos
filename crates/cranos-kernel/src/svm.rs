@@ -1707,7 +1707,7 @@ pub(crate) unsafe fn run_vmrun_with_state(
     host_xsave: Option<HostXsaveCaps>,
     guest_xcr0: u64,
 ) {
-    unsafe {
+    let run = || unsafe {
         if let Some(caps) = host_xsave {
             if (caps.host_sub1_eax & 1) != 0 {
                 execute_vmrun_regs_xsaveopt(
@@ -1733,7 +1733,8 @@ pub(crate) unsafe fn run_vmrun_with_state(
         } else {
             execute_vmrun_regs(vmcb_pa, host_vmcb_pa, regs, host_xs, guest_xs);
         }
-    }
+    };
+    unsafe { crate::guest_clock::with_rate(vmcb_pa, run) }
 }
 
 /// Reusable physical control structures (`HSAVE`, `VMCB`, host save `VMCB`, `IOPM`, `MSRPM`, `NPT`).
@@ -3283,8 +3284,8 @@ impl VmExecState<'_> {
                                 uart_lcr,
                             };
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
-                            let capture_tsc = unsafe { core::arch::x86_64::_rdtsc() }
-                                .wrapping_add(unsafe { rd_u64(v, VMCB_TSC_OFFSET) });
+                            let capture_tsc =
+                                unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
                             let exit_after = flags
                                 & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
                                 != 0;
@@ -3331,7 +3332,7 @@ impl VmExecState<'_> {
                             let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
                                 snap_name,
                                 npt,
-                                tsc_hz,
+                                unsafe { crate::guest_clock::guest_hz(v) },
                                 alloc::vec![vcpu_snap],
                                 dev_snap,
                                 Some(platform_snap),
@@ -4357,7 +4358,7 @@ async unsafe fn run_guest_sliced_ex(
                 mmio_bus.restore_virtio(&non_venus_devs);
                 restored_pit.restore_state(p.pit_access, p.pit_periodic, p.pit_period, now_tsc);
                 // Keep guest TSC monotonic and continuous across capture -> restore (even after reboot).
-                wr_u64(v, VMCB_TSC_OFFSET, p.capture_tsc.wrapping_sub(now_tsc));
+                crate::guest_clock::resume(v, p.capture_tsc, snap.manifest.tsc_hz, now_tsc);
                 if let Some(npt) = dynamic_npt.as_mut() {
                     crate::vm_snapshot_host::inject_cookie(
                         npt,
@@ -5499,6 +5500,7 @@ pub async fn run_installed_with_handoff(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
+    crate::cpu::final_rate().await;
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
     } else {
@@ -6095,6 +6097,8 @@ fn is_cacheable_boot_asset(path: &str) -> bool {
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
+    // The guest gets the rate of the TSC on its command line and keeps it.
+    crate::cpu::final_rate().await;
     let cacheable = is_cacheable_boot_asset(path);
     if cacheable {
         let guard = BOOT_ASSET_CACHE.lock();

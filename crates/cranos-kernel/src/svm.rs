@@ -787,7 +787,7 @@ pub struct VmExecOutput {
     pub out_files: Vec<(String, Vec<u8>)>,
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
-const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]

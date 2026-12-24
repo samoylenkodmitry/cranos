@@ -13,7 +13,7 @@ use cranos_runtime::session_end::{Goal, Origin};
 
 use crate::cpu::{self, now_nanos};
 use crate::gpu_status::GpuStatus;
-use crate::svm::{self, GRAPHICS_KERNEL_PATH, TestCard};
+use crate::svm::{self, GPU_SERVICE_LINUX_CMDLINE, GRAPHICS_KERNEL_PATH, TestCard};
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, fb, gpu_bridge, iommu, power, session_end, smp};
 
@@ -80,6 +80,8 @@ pub fn run_before(goal: Goal) {
     power::restore_auto_fans();
     // The emulator has no card for a guest. The test then shows only its own steps.
     let card = if iommu::probe_ivrs().is_ok() { TestCard::WithReset } else { TestCard::None };
+    // The start of the graphics service, also without a card.
+    let command_line = format!("{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={}", cpu::tsc_hz() / 1000);
     let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
     let result = svm::boot_linux_bzimage_from_ext4(
@@ -88,7 +90,7 @@ pub fn run_before(goal: Goal) {
         Some(&request.image),
         2048,
         40_000_000,
-        None,
+        Some(&command_line),
         card,
         Some(request.seconds),
     );

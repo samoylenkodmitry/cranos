@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
+use crate::{pass_time, read_later};
 use crate::pci::{Device, pci_disable_bus_master, pci_read32, pci_write32};
 pub(crate) mod background;
 mod controller;
@@ -24,7 +25,7 @@ use cranos_runtime::nvme_recovery::{
 };
 pub use background::WAIT as RECOVERY_WAIT;
 pub use disk::{OpenDisk, is_recovering, read_bytes, read_bytes_phys};
-pub use job::Job;
+pub use job::{Job, poll_for};
 use queue::{NvmeCmd, NvmeQueue};
 
 #[derive(Clone, Debug)]
@@ -444,223 +445,372 @@ fn decode_gpt_type_guid(g: &[u8]) -> &'static str {
     }
 }
 
-/// Sends NVMe Admin Command `0x02` (`Get Log Page`, LID `0x02` SMART / Health Information)
-/// directly to every NVMe controller and reads GPT partition tables across all namespaces.
-pub fn smart_and_gpt_report() -> String {
-    let mut out = String::new();
-    unsafe {
-        let ctrls = &mut *(&raw mut NVME_CTRLS);
-        let disks = &*(&raw const NVME_DISKS);
-        if ctrls.is_empty() {
-            return String::from("no NVMe controllers present");
-        }
-        out.push_str(&format!("NVMe SMART & Storage Audit ({} ctrl / {} ns):\n", ctrls.len(), disks.len()));
-        for (ci, c) in ctrls.iter_mut().enumerate() {
-            if !c.admin_ready() {
-                let state = c.recovery.health().label();
-                out.push_str(&format!("  [nvme{ci}] '{}' sn='{}' state={state}\n", c.model, c.serial));
-                continue;
-            }
-            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
-            let mut cmd = NvmeCmd::ZERO;
-            cmd.cdw0 = 0x02; // Admin Get Log Page
-            cmd.nsid = 0xFFFF_FFFF; // Controller-level SMART log
-            cmd.prp1 = c.admin_buf_phys;
-            cmd.cdw10 = (127u32 << 16) | 0x02; // NUMDL=127 (128 dwords = 512 B), LID=0x02 (SMART)
-            let smart_res = c.admin_q.submit_and_wait(cmd, 2_000);
-            out.push_str(&format!(
-                "  [nvme{}] {:02x}:{:02x}.{} '{}' fw='{}' sn='{}'\n",
-                ci, c.pci_loc.0, c.pci_loc.1, c.pci_loc.2, c.model, c.firmware, c.serial
-            ));
-            if smart_res.is_ok() {
-                let b = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 512);
-                let crit = b[0];
-                let temp_k = u16::from_le_bytes([b[1], b[2]]);
-                let temp_c = (temp_k as i32) - 273;
-                let spare = b[3];
-                let spare_th = b[4];
-                let used_pct = b[5];
-                // NVMe Data Units = 512,000 bytes per unit -> GiB = units * 512000 / 1073741824
-                let read_gib = (le_u128_lo(&b[32..48]) as u128 * 512_000) / (1024 * 1024 * 1024);
-                let write_gib = (le_u128_lo(&b[48..64]) as u128 * 512_000) / (1024 * 1024 * 1024);
-                let power_cycles = le_u128_lo(&b[112..128]);
-                let power_hrs = le_u128_lo(&b[128..144]);
-                let unsafe_sd = le_u128_lo(&b[144..160]);
-                let media_err = le_u128_lo(&b[160..176]);
-                let err_logs = le_u128_lo(&b[176..192]);
-                out.push_str(&format!(
-                    "    SMART: crit={:#x} temp={}C spare={}% (thr {}%) wear={}% | read={}GiB written={}GiB | hrs={} cyc={} unsafe={} media_err={} err_log={}\n",
-                    crit, temp_c, spare, spare_th, used_pct, read_gib, write_gib, power_hrs, power_cycles, unsafe_sd, media_err, err_logs
-                ));
-            } else {
-                out.push_str("    SMART: unavailable\n");
-            }
-        }
-        // Read GPT partition tables on each namespace
-        for (di, d) in disks.iter().enumerate() {
-            let total_gib = (d.total_sectors as u128 * d.sector_size as u128) / (1024 * 1024 * 1024);
-            out.push_str(&format!(
-                "  Disk {} (nvme{}n{}, {} GiB, {}B/sec):\n",
-                di, d.ctrl_idx, d.nsid, total_gib, d.sector_size
-            ));
-            let mut hdr = vec![0u8; d.sector_size];
-            if read_bytes(di, d.sector_size as u64, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
-                let part_lba = le_u128_lo(&hdr[72..80]);
-                let num_parts = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(32) as usize;
-                let entry_sz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]).clamp(128, 512) as usize;
-                let mut entries = vec![0u8; num_parts * entry_sz];
-                if read_bytes(di, part_lba * d.sector_size as u64, &mut entries).is_ok() {
-                    for p in 0..num_parts {
-                        let e = &entries[p * entry_sz..(p + 1) * entry_sz];
-                        if e[0..16].iter().all(|&x| x == 0) {
-                            continue;
-                        }
-                        let kind = decode_gpt_type_guid(&e[0..16]);
-                        let s_lba = le_u128_lo(&e[32..40]);
-                        let e_lba = le_u128_lo(&e[40..48]);
-                        let mib = ((e_lba.saturating_sub(s_lba) + 1) as u128 * d.sector_size as u128) / (1024 * 1024);
-                        let mut name = String::new();
-                        for ch_i in 0..36 {
-                            let off = 56 + ch_i * 2;
-                            if off + 1 >= e.len() {
-                                break;
-                            }
-                            let code = u16::from_le_bytes([e[off], e[off + 1]]);
-                            if code == 0 {
-                                break;
-                            }
-                            if (0x20..=0x7E).contains(&code) {
-                                name.push(code as u8 as char);
-                            }
-                        }
-                        out.push_str(&format!(
-                            "    p{}: {:12} {:>7} MiB (LBA {}..{}) '{}'\n",
-                            p + 1,
-                            kind,
-                            mib,
-                            s_lba,
-                            e_lba,
-                            name
-                        ));
-                    }
-                }
-            } else {
-                out.push_str("    (no GPT header at LBA 1)\n");
-            }
-        }
-    }
-    out
+/// Health and error-log snapshot for one NVMe controller, shared by sync and async triage paths.
+pub struct ControllerHealth {
+    index: usize,
+    pci_loc: (u8, u8, u8),
+    model: String,
+    firmware: String,
+    serial: String,
+    /// `Some((state_label, recovery_is_ready))` when the controller could not accept admin commands.
+    unavailable_state: Option<(&'static str, bool)>,
+    smart: Option<[u8; 512]>,
+    error_log: Option<Vec<u8>>,
 }
 
-/// Returns concise prioritized SMART triage alerts for every NVMe controller.
-pub fn smart_alerts() -> Vec<String> {
-    let mut alerts = Vec::new();
+/// Reads one controller-level NVMe Admin `Get Log Page` synchronously after preparing the queue.
+fn read_sync_admin_log(c: &mut NvmeController, lid: u8, len: usize) -> Option<Vec<u8>> {
+    if !c.admin_ready() {
+        return None;
+    }
     unsafe {
-        let ctrls = &mut *(&raw mut NVME_CTRLS);
-        for (ci, c) in ctrls.iter_mut().enumerate() {
-            if !c.admin_ready() {
-                let level = if c.recovery.is_ready() { "WARN" } else { "CRITICAL" };
-                let state = c.recovery.health().label();
-                alerts.push(format!("[{level}] nvme{ci} '{}': state={state}, no SMART log", c.model));
-                continue;
-            }
-            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
-            let mut cmd = NvmeCmd::ZERO;
-            cmd.cdw0 = 0x02;
-            cmd.nsid = 0xFFFF_FFFF;
-            cmd.prp1 = c.admin_buf_phys;
-            cmd.cdw10 = (127u32 << 16) | 0x02;
-            if c.admin_q.submit_and_wait(cmd, 2_000).is_err() {
-                alerts.push(format!("[WARN] nvme{} '{}': SMART log unavailable", ci, c.model));
-                continue;
-            }
-            let b = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 512);
-            let crit = b[0];
-            let temp_c = (u16::from_le_bytes([b[1], b[2]]) as i32) - 273;
-            let spare = b[3];
-            let spare_th = b[4];
-            let wear = b[5];
-            let media_err = le_u128_lo(&b[160..176]);
-            let err_logs = le_u128_lo(&b[176..192]);
-            if crit != 0 || media_err > 0 || spare <= spare_th {
-                alerts.push(format!(
-                    "[CRITICAL] nvme{} '{}': crit={:#x} media_err={} err_log={} spare={}% (thr {}%) wear={}% temp={}C",
-                    ci, c.model, crit, media_err, err_logs, spare, spare_th, wear, temp_c
-                ));
-            } else if err_logs > 0 || temp_c >= 70 || wear >= 80 {
-                alerts.push(format!(
-                    "[WARN] nvme{} '{}': err_log={} wear={}% temp={}C spare={}%",
-                    ci, c.model, err_logs, wear, temp_c, spare
-                ));
-            } else {
-                alerts.push(format!(
-                    "[OK] nvme{} '{}': healthy (temp={}C spare={}% wear={}% media_err=0)",
-                    ci, c.model, temp_c, spare, wear
-                ));
-            }
+        core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, len);
+        let mut cmd = NvmeCmd::ZERO;
+        cmd.cdw0 = 0x02; // Admin Get Log Page
+        cmd.nsid = 0xFFFF_FFFF;
+        cmd.prp1 = c.admin_buf_phys;
+        cmd.cdw10 = (((len / 4 - 1) as u32) << 16) | lid as u32;
+        if c.admin_q.submit_and_wait(cmd, 2_000).is_ok() {
+            Some(core::slice::from_raw_parts(c.admin_buf_phys as *const u8, len).to_vec())
+        } else {
+            None
         }
     }
-    alerts
 }
 
-/// Reads NVMe Admin Log Page `0x01` (Error Information Log) across one or all controllers,
-/// decoding exact failing LBAs, command IDs, namespaces, and NVMe status codes.
-pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
-    let mut out = String::from("NVMe Error Information Log (Admin Log Page 0x01):\n");
+/// Collects NVMe SMART (`LID 0x02`) and optionally Error Information Log (`LID 0x01`) synchronously.
+pub fn collect_health(include_error_log: bool, ctrl_filter: Option<usize>) -> Vec<ControllerHealth> {
+    let mut entries = Vec::new();
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
-        if ctrls.is_empty() {
-            return String::from("no NVMe controllers present");
-        }
         for (ci, c) in ctrls.iter_mut().enumerate() {
             if let Some(f) = ctrl_filter
                 && f != ci
             {
                 continue;
             }
-            // Read up to 16 entries * 64 bytes = 1024 bytes (256 dwords -> NUMDL = 255)
-            if !c.admin_ready() {
+            if c.prepare_sync_admin().is_err() {
+                entries.push(ControllerHealth {
+                    index: ci,
+                    pci_loc: c.pci_loc,
+                    model: c.model.clone(),
+                    firmware: c.firmware.clone(),
+                    serial: c.serial.clone(),
+                    unavailable_state: Some((c.recovery.health().label(), c.recovery.is_ready())),
+                    smart: None,
+                    error_log: None,
+                });
                 continue;
             }
-            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 1024);
-            let mut cmd = NvmeCmd::ZERO;
-            cmd.cdw0 = 0x02; // Get Log Page
-            cmd.nsid = 0xFFFF_FFFF;
-            cmd.prp1 = c.admin_buf_phys;
-            cmd.cdw10 = (255u32 << 16) | 0x01; // 256 dwords, LID=0x01
-            out.push_str(&format!("  [nvme{}] '{}':\n", ci, c.model));
-            if c.admin_q.submit_and_wait(cmd, 2_000).is_err() {
-                out.push_str("    error log page 0x01 unavailable\n");
+            let smart = read_sync_admin_log(c, 0x02, 512)
+                .and_then(|bytes| <[u8; 512]>::try_from(bytes).ok());
+            let error_log = if include_error_log {
+                read_sync_admin_log(c, 0x01, 1024)
+            } else {
+                None
+            };
+            entries.push(ControllerHealth {
+                index: ci,
+                pci_loc: c.pci_loc,
+                model: c.model.clone(),
+                firmware: c.firmware.clone(),
+                serial: c.serial.clone(),
+                unavailable_state: None,
+                smart,
+                error_log,
+            });
+        }
+    }
+    entries
+}
+
+/// Collects NVMe SMART (`LID 0x02`) and Error Information Log (`LID 0x01`) across all controllers
+/// cooperatively without blocking the desktop core.
+pub async fn health_later() -> Vec<ControllerHealth> {
+    let count = unsafe { (*(&raw const NVME_CTRLS)).len() };
+    let mut entries = Vec::with_capacity(count);
+    for ci in 0..count {
+        let (pci_loc, model, firmware, serial, ready_now, state_label, can_try) = unsafe {
+            let ctrls = &mut *(&raw mut NVME_CTRLS);
+            let Some(c) = ctrls.get_mut(ci) else {
                 continue;
-            }
-            let raw = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 1024);
-            let mut shown = 0usize;
-            for idx in 0..16usize {
-                let e = &raw[idx * 64..(idx + 1) * 64];
-                let err_cnt = le_u128_lo(&e[0..8]);
-                if err_cnt == 0 {
-                    continue;
+            };
+            let ready = c.recovery.is_ready();
+            let can_try = ready
+                && !c.is_recovering()
+                && (c.background.has_admin() || c.admin_q.prepare().is_ok());
+            (
+                c.pci_loc,
+                c.model.clone(),
+                c.firmware.clone(),
+                c.serial.clone(),
+                ready,
+                c.recovery.health().label(),
+                can_try,
+            )
+        };
+        if !can_try {
+            entries.push(ControllerHealth {
+                index: ci,
+                pci_loc,
+                model,
+                firmware,
+                serial,
+                unavailable_state: Some((state_label, ready_now)),
+                smart: None,
+                error_log: None,
+            });
+            continue;
+        }
+        let smart = background::admin_log(ci, 0x02, 512)
+            .await
+            .ok()
+            .and_then(|bytes| <[u8; 512]>::try_from(bytes).ok());
+        let error_log = background::admin_log(ci, 0x01, 1024).await.ok();
+        entries.push(ControllerHealth {
+            index: ci,
+            pci_loc,
+            model,
+            firmware,
+            serial,
+            unavailable_state: None,
+            smart,
+            error_log,
+        });
+    }
+    entries
+}
+
+/// Reads GPT partition tables across all NVMe namespaces. Safe to run inside `read_later::read_later`.
+pub fn gpt_report() -> String {
+    let mut out = String::new();
+    let disks = unsafe { &*(&raw const NVME_DISKS) };
+    for (di, d) in disks.iter().enumerate() {
+        let total_gib = (d.total_sectors as u128 * d.sector_size as u128) / (1024 * 1024 * 1024);
+        out.push_str(&format!(
+            "  Disk {} (nvme{}n{}, {} GiB, {}B/sec):\n",
+            di, d.ctrl_idx, d.nsid, total_gib, d.sector_size
+        ));
+        let mut hdr = vec![0u8; d.sector_size];
+        if read_bytes(di, d.sector_size as u64, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
+            let part_lba = le_u128_lo(&hdr[72..80]);
+            let num_parts = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(32) as usize;
+            let entry_sz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]).clamp(128, 512) as usize;
+            let mut entries = vec![0u8; num_parts * entry_sz];
+            if read_bytes(di, part_lba * d.sector_size as u64, &mut entries).is_ok() {
+                for p in 0..num_parts {
+                    let e = &entries[p * entry_sz..(p + 1) * entry_sz];
+                    if e[0..16].iter().all(|&x| x == 0) {
+                        continue;
+                    }
+                    let kind = decode_gpt_type_guid(&e[0..16]);
+                    let s_lba = le_u128_lo(&e[32..40]);
+                    let e_lba = le_u128_lo(&e[40..48]);
+                    let mib = ((e_lba.saturating_sub(s_lba) + 1) as u128 * d.sector_size as u128) / (1024 * 1024);
+                    let mut name = String::new();
+                    for ch_i in 0..36 {
+                        let off = 56 + ch_i * 2;
+                        if off + 1 >= e.len() {
+                            break;
+                        }
+                        let code = u16::from_le_bytes([e[off], e[off + 1]]);
+                        if code == 0 {
+                            break;
+                        }
+                        if (0x20..=0x7E).contains(&code) {
+                            name.push(code as u8 as char);
+                        }
+                    }
+                    out.push_str(&format!(
+                        "    p{}: {:12} {:>7} MiB (LBA {}..{}) '{}'\n",
+                        p + 1,
+                        kind,
+                        mib,
+                        s_lba,
+                        e_lba,
+                        name
+                    ));
                 }
-                let sqid = u16::from_le_bytes([e[8], e[9]]);
-                let cmdid = u16::from_le_bytes([e[10], e[11]]);
-                let status = u16::from_le_bytes([e[12], e[13]]) >> 1; // strip phase bit
-                let sc = status & 0xFF;
-                let sct = (status >> 8) & 0x7;
-                let param_loc = u16::from_le_bytes([e[14], e[15]]);
-                let lba = le_u128_lo(&e[16..24]);
-                let nsid = u32::from_le_bytes([e[24], e[25], e[26], e[27]]);
-                out.push_str(&format!(
-                    "    #{} cnt={} ns={} lba={:#x} ({}) sct={} sc={:#04x} sq={} cid={} loc={:#x}\n",
-                    idx, err_cnt, nsid, lba, lba, sct, sc, sqid, cmdid, param_loc
-                ));
-                shown += 1;
             }
-            if shown == 0 {
-                out.push_str("    0 logged error entries\n");
-            }
+        } else {
+            out.push_str("    (no GPT header at LBA 1)\n");
         }
     }
     out
+}
+
+/// Formats the NVMe SMART & Storage Audit section from a pre-fetched health snapshot and GPT text.
+pub fn format_smart_and_gpt(entries: &[ControllerHealth], gpt: &str) -> String {
+    if entries.is_empty() {
+        return String::from("no NVMe controllers present");
+    }
+    let disk_count = unsafe { (*(&raw const NVME_DISKS)).len() };
+    let mut out = format!("NVMe SMART & Storage Audit ({} ctrl / {} ns):\n", entries.len(), disk_count);
+    for c in entries {
+        if let Some((state, _)) = c.unavailable_state {
+            out.push_str(&format!("  [nvme{}] '{}' sn='{}' state={state}\n", c.index, c.model, c.serial));
+            continue;
+        }
+        out.push_str(&format!(
+            "  [nvme{}] {:02x}:{:02x}.{} '{}' fw='{}' sn='{}'\n",
+            c.index, c.pci_loc.0, c.pci_loc.1, c.pci_loc.2, c.model, c.firmware, c.serial
+        ));
+        if let Some(b) = &c.smart {
+            let crit = b[0];
+            let temp_k = u16::from_le_bytes([b[1], b[2]]);
+            let temp_c = (temp_k as i32) - 273;
+            let spare = b[3];
+            let spare_th = b[4];
+            let used_pct = b[5];
+            // NVMe Data Units = 512,000 bytes per unit -> GiB = units * 512000 / 1073741824
+            let read_gib = (le_u128_lo(&b[32..48]) as u128 * 512_000) / (1024 * 1024 * 1024);
+            let write_gib = (le_u128_lo(&b[48..64]) as u128 * 512_000) / (1024 * 1024 * 1024);
+            let power_cycles = le_u128_lo(&b[112..128]);
+            let power_hrs = le_u128_lo(&b[128..144]);
+            let unsafe_sd = le_u128_lo(&b[144..160]);
+            let media_err = le_u128_lo(&b[160..176]);
+            let err_logs = le_u128_lo(&b[176..192]);
+            out.push_str(&format!(
+                "    SMART: crit={:#x} temp={}C spare={}% (thr {}%) wear={}% | read={}GiB written={}GiB | hrs={} cyc={} unsafe={} media_err={} err_log={}\n",
+                crit, temp_c, spare, spare_th, used_pct, read_gib, write_gib, power_hrs, power_cycles, unsafe_sd, media_err, err_logs
+            ));
+        } else {
+            out.push_str("    SMART: unavailable\n");
+        }
+    }
+    out.push_str(gpt);
+    out
+}
+
+/// Formats concise prioritized SMART triage alerts from a pre-fetched health snapshot.
+pub fn format_smart_alerts(entries: &[ControllerHealth]) -> Vec<String> {
+    let mut alerts = Vec::with_capacity(entries.len());
+    for c in entries {
+        if let Some((state, ready)) = c.unavailable_state {
+            let level = if ready { "WARN" } else { "CRITICAL" };
+            alerts.push(format!("[{level}] nvme{} '{}': state={state}, no SMART log", c.index, c.model));
+            continue;
+        }
+        let Some(b) = &c.smart else {
+            alerts.push(format!("[WARN] nvme{} '{}': SMART log unavailable", c.index, c.model));
+            continue;
+        };
+        let crit = b[0];
+        let temp_c = (u16::from_le_bytes([b[1], b[2]]) as i32) - 273;
+        let spare = b[3];
+        let spare_th = b[4];
+        let wear = b[5];
+        let media_err = le_u128_lo(&b[160..176]);
+        let err_logs = le_u128_lo(&b[176..192]);
+        if crit != 0 || media_err > 0 || (spare_th > 0 && spare <= spare_th) {
+            alerts.push(format!(
+                "[CRITICAL] nvme{} '{}': crit={:#x} media_err={} err_log={} spare={}% (thr {}%) wear={}% temp={}C",
+                c.index, c.model, crit, media_err, err_logs, spare, spare_th, wear, temp_c
+            ));
+        } else if err_logs > 0 || temp_c >= 70 || wear >= 80 {
+            alerts.push(format!(
+                "[WARN] nvme{} '{}': err_log={} wear={}% temp={}C spare={}%",
+                c.index, c.model, err_logs, wear, temp_c, spare
+            ));
+        } else {
+            alerts.push(format!(
+                "[OK] nvme{} '{}': healthy (temp={}C spare={}% wear={}% media_err=0)",
+                c.index, c.model, temp_c, spare, wear
+            ));
+        }
+    }
+    alerts
+}
+
+/// Formats NVMe Admin Log Page `0x01` (Error Information Log) from a pre-fetched health snapshot.
+pub fn format_error_log(entries: &[ControllerHealth]) -> String {
+    if entries.is_empty() {
+        return String::from("no NVMe controllers present");
+    }
+    let mut out = String::from("NVMe Error Information Log (Admin Log Page 0x01):\n");
+    for c in entries {
+        if c.unavailable_state.is_some() {
+            continue;
+        }
+        out.push_str(&format!("  [nvme{}] '{}':\n", c.index, c.model));
+        let Some(raw) = &c.error_log else {
+            out.push_str("    error log page 0x01 unavailable\n");
+            continue;
+        };
+        let mut shown = 0usize;
+        for idx in 0..16usize {
+            let e = &raw[idx * 64..(idx + 1) * 64];
+            let err_cnt = le_u128_lo(&e[0..8]);
+            if err_cnt == 0 {
+                continue;
+            }
+            let sqid = u16::from_le_bytes([e[8], e[9]]);
+            let cmdid = u16::from_le_bytes([e[10], e[11]]);
+            let status = u16::from_le_bytes([e[12], e[13]]) >> 1; // strip phase bit
+            let sc = status & 0xFF;
+            let sct = (status >> 8) & 0x7;
+            let param_loc = u16::from_le_bytes([e[14], e[15]]);
+            let lba = le_u128_lo(&e[16..24]);
+            let nsid = u32::from_le_bytes([e[24], e[25], e[26], e[27]]);
+            out.push_str(&format!(
+                "    #{} cnt={} ns={} lba={:#x} ({}) sct={} sc={:#04x} sq={} cid={} loc={:#x}\n",
+                idx, err_cnt, nsid, lba, lba, sct, sc, sqid, cmdid, param_loc
+            ));
+            shown += 1;
+        }
+        if shown == 0 {
+            out.push_str("    0 logged error entries\n");
+        }
+    }
+    out
+}
+
+/// Sends NVMe Admin Command `0x02` (`Get Log Page`, LID `0x02` SMART / Health Information)
+/// directly to every NVMe controller and reads GPT partition tables across all namespaces.
+pub fn smart_and_gpt_report() -> String {
+    let health = collect_health(false, None);
+    if health.is_empty() {
+        return String::from("no NVMe controllers present");
+    }
+    let gpt = gpt_report();
+    format_smart_and_gpt(&health, &gpt)
+}
+
+/// Reads NVMe Admin Log Page `0x01` (Error Information Log) across one or all controllers,
+/// decoding exact failing LBAs, command IDs, namespaces, and NVMe status codes.
+pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
+    if unsafe { (*(&raw const NVME_CTRLS)).is_empty() } {
+        return String::from("no NVMe controllers present");
+    }
+    let mut entries = Vec::new();
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        for (ci, c) in ctrls.iter_mut().enumerate() {
+            if let Some(f) = ctrl_filter
+                && f != ci
+            {
+                continue;
+            }
+            if c.prepare_sync_admin().is_err() {
+                continue;
+            }
+            let error_log = read_sync_admin_log(c, 0x01, 1024);
+            entries.push(ControllerHealth {
+                index: ci,
+                pci_loc: c.pci_loc,
+                model: c.model.clone(),
+                firmware: c.firmware.clone(),
+                serial: c.serial.clone(),
+                unavailable_state: None,
+                smart: None,
+                error_log,
+            });
+        }
+    }
+    if entries.is_empty() {
+        return String::from("NVMe Error Information Log (Admin Log Page 0x01):\n");
+    }
+    format_error_log(&entries)
 }
 
 /// Triggers an NVMe Admin `Device Self-Test` command (`0x14`, Short=1 or Extended=2).
@@ -668,9 +818,7 @@ pub fn run_device_self_test(ctrl_idx: usize, extended: bool) -> Result<String, &
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
         let c = ctrls.get_mut(ctrl_idx).ok_or("invalid NVMe controller index")?;
-        if !c.admin_ready() {
-            return Err("the NVMe controller accepts no admin command");
-        }
+        c.prepare_sync_admin()?;
         let mut cmd = NvmeCmd::ZERO;
         cmd.cdw0 = 0x14; // Device Self-Test
         cmd.nsid = 0xFFFF_FFFF;
@@ -700,21 +848,14 @@ pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
                 continue;
             }
             // Device Self-Test Log is 564 bytes (141 dwords -> NUMDL = 140)
-            if !c.admin_ready() {
+            if c.prepare_sync_admin().is_err() {
                 continue;
             }
-            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 564);
-            let mut cmd = NvmeCmd::ZERO;
-            cmd.cdw0 = 0x02;
-            cmd.nsid = 0xFFFF_FFFF;
-            cmd.prp1 = c.admin_buf_phys;
-            cmd.cdw10 = (140u32 << 16) | 0x06;
             out.push_str(&format!("  [nvme{}] '{}':\n", ci, c.model));
-            if c.admin_q.submit_and_wait(cmd, 2_000).is_err() {
+            let Some(b) = read_sync_admin_log(c, 0x06, 564) else {
                 out.push_str("    self-test log page 0x06 unsupported or unavailable\n");
                 continue;
-            }
-            let b = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 564);
+            };
             let cur_op = b[0] & 0x0F;
             let cur_pct = b[1] & 0x7F;
             let op_s = match cur_op {

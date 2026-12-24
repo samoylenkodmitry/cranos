@@ -29,7 +29,7 @@ fn registry() -> MutexGuard<'static, Registry> {
 fn save(data: &str) -> Result<(), &'static str> {
     let mut bytes = persist::crc32_ieee(data.as_bytes()).to_le_bytes().to_vec();
     bytes.extend_from_slice(data.as_bytes());
-    fat32::write_file_safe(FILE, &bytes).map(|_| ())
+    fat32::save(FILE, &bytes)
 }
 
 pub fn restore() {

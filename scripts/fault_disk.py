@@ -36,6 +36,8 @@ class FaultDisk:
         # Seconds before the answer to each request. The disk counts these requests.
         self.delay = 0
         self.delayed = 0
+        # Seconds before the answer to each request of one kind.
+        self.slow = {}
         # The request that waits for this delay.
         self.busy = None
         # No request gets an answer while this event is clear.
@@ -140,9 +142,9 @@ class FaultDisk:
                 if kind == DISC:
                     return
                 data = take(length) if kind == WRITE else b""
-                if self.delay:
+                if delay := self.slow.get(NAMES[kind], self.delay):
                     self.busy = NAMES[kind]
-                    time.sleep(self.delay)
+                    time.sleep(delay)
                     self.busy = None
                     self.delayed += 1
                 if NAMES[kind] in self.hold:

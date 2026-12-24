@@ -53,7 +53,6 @@
 __attribute__((used)) static const char CRANOS_INIT_MARKER[] = "cran-init-v1";
 
 #define MAX_MOUNTS 32
-#define MAX_STARTING 32
 #define MAX_SPAWNED_PIDS 256
 
 enum init_elig {
@@ -95,6 +94,8 @@ struct cranos_init_cfg {
     const char *x11_randr_lib;
     const char *ctl_fifo_path;
     const char *first_present_path;
+    const char *no_window_path;
+    const char *proc_dir;
     const char *output_path;
     const char *x11_pid_path;
     const char *wl_pid_path;
@@ -136,6 +137,8 @@ static const struct cranos_init_cfg PROD_CFG = {
     .x11_randr_lib = NULL,
     .ctl_fifo_path = "/tmp/cranos-ctl.fifo",
     .first_present_path = "/tmp/cranos-first-present",
+    .no_window_path = "/tmp/cranos-no-window",
+    .proc_dir = "/proc",
     .output_path = "/tmp/output",
     .x11_pid_path = "/tmp/cranos-x11.pid",
     .wl_pid_path = "/tmp/cranos-wl.pid",
@@ -947,7 +950,7 @@ static int open_dri_card_fd197(const char *card_path) {
     return 0;
 }
 
-struct starting_entry {
+struct running_entry {
     pid_t pid;
     char name[64];
 };
@@ -1067,10 +1070,15 @@ struct session_supervisor {
     size_t line_len;
     pid_t all_clients[MAX_SPAWNED_PIDS];
     size_t all_clients_cnt;
-    struct starting_entry starting[MAX_STARTING];
-    size_t starting_cnt;
+    /* The clients whose first process still runs. */
+    struct running_entry running[MAX_SPAWNED_PIDS];
+    size_t running_cnt;
+    /* The last client that failed. */
     char failed_msg[160];
+    int failed_status;
     int seen_first_present;
+    /* Since this time no window is there and no program runs. */
+    int64_t quiet_since_ms;
 };
 
 static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct session_supervisor *st) {
@@ -1106,6 +1114,15 @@ static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct se
     (void)wait_for_display_inproc(xp, cfg->x11_sock_path, 2500, NULL);
 }
 
+static void add_client(struct session_supervisor *st, pid_t pid, const char *name) {
+    if (st->all_clients_cnt < MAX_SPAWNED_PIDS) st->all_clients[st->all_clients_cnt++] = pid;
+    if (st->running_cnt < MAX_SPAWNED_PIDS) {
+        struct running_entry *entry = &st->running[st->running_cnt++];
+        entry->pid = pid;
+        snprintf(entry->name, sizeof(entry->name), "%s", name);
+    }
+}
+
 static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct session_supervisor *st) {
     if (st->ctl_fd < 0) return;
     char rbuf[64];
@@ -1130,18 +1147,7 @@ static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct session_sup
                         }
                     }
                     pid_t cp = spawn_client_app(cfg, target, 1, force_x11);
-                    if (cp > 0) {
-                        if (st->all_clients_cnt < MAX_SPAWNED_PIDS) {
-                            st->all_clients[st->all_clients_cnt++] = cp;
-                        }
-                        if (!st->seen_first_present && st->starting_cnt < MAX_STARTING) {
-                            st->starting[st->starting_cnt].pid = cp;
-                            snprintf(st->starting[st->starting_cnt].name,
-                                     sizeof(st->starting[st->starting_cnt].name),
-                                     "%s", target);
-                            st->starting_cnt++;
-                        }
-                    }
+                    if (cp > 0) add_client(st, cp, target);
                 }
                 st->line_len = 0;
             } else if (rbuf[i] != '\r' && st->line_len + 1 < sizeof(st->line_buf)) {
@@ -1149,6 +1155,15 @@ static void drain_ctl_fifo(const struct cranos_init_cfg *cfg, struct session_sup
             }
         }
     }
+}
+
+/* Call this before the children are reaped. A client that failed before the frame of another client
+ * does not count. */
+static void look_for_first_frame(const struct cranos_init_cfg *cfg, struct session_supervisor *sess) {
+    if (sess->seen_first_present || access(cfg->first_present_path, F_OK) != 0) return;
+    sess->seen_first_present = 1;
+    sess->failed_msg[0] = '\0';
+    sess->failed_status = 0;
 }
 
 static void record_reaped_child(
@@ -1174,14 +1189,18 @@ static void record_reaped_child(
         sess->xwl_pid = -1;
         return;
     }
-    for (size_t k = 0; k < sess->starting_cnt; k++) {
-        if (sess->starting[k].pid == w) {
+    for (size_t k = 0; k < sess->running_cnt; k++) {
+        if (sess->running[k].pid == w) {
             int c = status_to_code(wst);
             if (c != 0) {
                 snprintf(sess->failed_msg, sizeof(sess->failed_msg),
-                         "%s ended with status %d before a frame", sess->starting[k].name, c);
+                         "%s ended with status %d", sess->running[k].name, c);
+                sess->failed_status = c;
+            } else if (sess->seen_first_present) {
+                sess->failed_msg[0] = '\0';
+                sess->failed_status = 0;
             }
-            sess->starting[k] = sess->starting[--sess->starting_cnt];
+            sess->running[k] = sess->running[--sess->running_cnt];
             break;
         }
     }
@@ -1191,6 +1210,55 @@ static void record_reaped_child(
             sess->all_clients[k] = sess->all_clients[--sess->all_clients_cnt];
         }
     }
+}
+
+/* See any_program_runs() in session.sh. */
+static int any_program_runs(const char *proc_dir) {
+    static const char *const services[] = {
+        "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
+        "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker", "kglobalaccel",
+    };
+    DIR *proc = opendir(proc_dir);
+    if (!proc) return 0;
+    int found = 0;
+    struct dirent *entry;
+    while (!found && (entry = readdir(proc))) {
+        if (!isdigit((unsigned char)entry->d_name[0])) continue;
+        char path[640], line[512];
+        struct stat owner;
+        snprintf(path, sizeof(path), "%s/%s/stat", proc_dir, entry->d_name);
+        if (stat(path, &owner) != 0 || owner.st_uid != geteuid()) continue;
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, line, sizeof(line) - 1);
+        close(fd);
+        line[n > 0 ? n : 0] = '\0';
+        const char *name = strchr(line, '('), *rest = strrchr(line, ')');
+        char state;
+        int group;
+        if (!name || !rest || sscanf(rest + 1, " %c %*d %d", &state, &group) != 2) continue;
+        found = state != 'Z' && group != (int)getpgrp();
+        for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
+            found = strncmp(name + 1, services[i], strlen(services[i])) != 0;
+        }
+    }
+    closedir(proc);
+    return found;
+}
+
+/* The session ends after this time without a window and without a program. A program can have such a
+ * moment between two windows. */
+#define EMPTY_SESSION_MS 1000
+
+static int is_empty_session(const struct cranos_init_cfg *cfg, struct session_supervisor *sess) {
+    if (!sess->seen_first_present || sess->running_cnt > 0 || access(cfg->no_window_path, F_OK) != 0 ||
+        (sess->failed_status == 0 && any_program_runs(cfg->proc_dir))) {
+        sess->quiet_since_ms = 0;
+        return 0;
+    }
+    int64_t now = init_mono_ms();
+    if (sess->quiet_since_ms == 0) sess->quiet_since_ms = now;
+    return now - sess->quiet_since_ms >= EMPTY_SESSION_MS;
 }
 
 /* Shared session supervisor for both X11 and Venus Wayland sessions. */
@@ -1203,11 +1271,7 @@ static int run_session_supervisor(
         kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid, NULL, 0);
         return 127;
     }
-    sess->all_clients[sess->all_clients_cnt++] = first_client;
-    sess->starting[sess->starting_cnt].pid = first_client;
-    snprintf(sess->starting[sess->starting_cnt].name,
-             sizeof(sess->starting[sess->starting_cnt].name), "%s", sess->prog);
-    sess->starting_cnt++;
+    add_client(sess, first_client, sess->prog);
 
     if (!env_eq_one("CRANOS_KEEP_ALIVE")) {
         int rc = 0;
@@ -1236,6 +1300,7 @@ static int run_session_supervisor(
     for (int i = 0; i < 50 && !g_init_stop; i++) {
         struct stat st;
         if (stat(cfg->ctl_fifo_path, &st) == 0 && S_ISFIFO(st.st_mode)) break;
+        look_for_first_frame(cfg, sess);
         int wst = 0;
         pid_t w;
         while ((w = waitpid(-1, &wst, WNOHANG)) > 0) {
@@ -1259,6 +1324,7 @@ static int run_session_supervisor(
     (void)collect_ctl_apps(cfg, &sess->ctl_apps, &sess->n_ctl_apps);
 
     while (!g_init_stop && !primary_exited && !bridge_exited) {
+        look_for_first_frame(cfg, sess);
         int wst = 0;
         pid_t w;
         while ((w = waitpid(-1, &wst, WNOHANG)) > 0) {
@@ -1269,20 +1335,18 @@ static int run_session_supervisor(
 
         drain_ctl_fifo(cfg, sess);
 
-        if (!sess->seen_first_present && access(cfg->first_present_path, F_OK) == 0) {
-            sess->seen_first_present = 1;
-            sess->starting_cnt = 0;
-            sess->failed_msg[0] = '\0';
-        } else if (!sess->seen_first_present && sess->failed_msg[0] != '\0' &&
-                   sess->starting_cnt == 0) {
+        int no_frame = !sess->seen_first_present && sess->failed_status != 0 && sess->running_cnt == 0;
+        if (no_frame || is_empty_session(cfg, sess)) {
             if (sess->ctl_fd >= 0) close(sess->ctl_fd);
             free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
             kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                                    sess->all_clients, sess->all_clients_cnt);
             dump_output_tail(cfg->output_path);
-            printf("%s\n", sess->failed_msg);
+            if (sess->failed_status != 0) {
+                printf("%s%s\n", sess->failed_msg, no_frame ? " before a frame" : "");
+            }
             fflush(stdout);
-            return 14;
+            return no_frame ? 14 : sess->failed_status;
         }
 
         if (sess->ctl_fd >= 0) {
@@ -1342,6 +1406,7 @@ static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     setenv("CRANOS_SESSION_PID", pid, 1);
     (void)unlink(cfg->programs_path);
+    (void)unlink(cfg->no_window_path);
 #ifdef __linux__
     /* Reap the processes that outlive the first process of a program. */
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);

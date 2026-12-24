@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open folders and files of a disk that needs a long time for each read.
+"""Open folders, files and the settings while a disk needs a long time for each read.
 
 The desktop must go on while the Files window waits. The window says that it reads the disk. The last click of
 the person counts. A folder that the disk cannot read gives a message, and the window stays where it is.
@@ -53,6 +53,26 @@ class Files:
         return self.d.get("/desktop/pause")["disk_us"] / 1000
 
 
+def settings(files, disk):
+    """Open the pages that look at all disks and at the installed images."""
+    time.sleep(1)
+    files.waited()
+    reads = disk.count["read"]
+    disk.slow = {"read": READ_SECONDS}
+    files.d.post("/desktop", dict(action="open", app="triage"))
+    for page in ("storage", "apps"):
+        files.d.press(tag=f"settings:{page}")
+    last = -1
+    while last != (last := disk.count["read"]):
+        time.sleep(4 * READ_SECONDS)
+    disk.slow = {}
+    waited, reads = files.waited(), last - reads
+    print(f"  the settings: {reads} reads. The longest wait of the desktop was {waited:.1f} ms", flush=True)
+    assert reads > 3, "the settings did not look at the disk"
+    files.d.post("/desktop", dict(action="close", app="triage"))
+    return waited
+
+
 def exercise(port, disk):
     files = Files(port)
     files.d.press(tag="files:place:vol0")
@@ -85,6 +105,7 @@ def exercise(port, disk):
         files.click("one", 2)
 
     check("two folders", two, lambda: "only.txt" in files.names())
+    results.append(("settings", settings(files, disk)))
     time.sleep(3)
     assert "only.txt" in files.names(), files.names()
     assert max(waited for _, waited in results) < LONGEST_MS, results
@@ -111,10 +132,16 @@ def main():
         (tmp / "tree/one").mkdir()
         (tmp / "tree/note.txt").write_text("The walrus reads slowly.\n")
         (tmp / "tree/one/only.txt").write_text("one\n")
+        # An installed image. The settings read its list of programs.
+        (tmp / "image/apps").mkdir(parents=True)
+        (tmp / "image/apps/demo.sh").write_text("#!/bin/sh\n")
+        (tmp / "tree/cranos").mkdir()
+        mke2fs = ("mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d")
+        subprocess.run([*mke2fs, tmp / "image", tmp / "tree/cranos/demo.img", "8M"], check=True)
         for index in range(400):
             (tmp / f"tree/many/file-{index:03}.txt").write_text(f"{index}\n")
         # A disk of a person has blocks of 4 KiB.
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", tmp / "tree", tmp / "linux.img", "64M"], check=True)
+        subprocess.run([*mke2fs, tmp / "tree", tmp / "linux.img", "64M"], check=True)
         build_image(str(args.efi), str(tmp / "esp.img"), None)
         disk = FaultDisk(tmp / "linux.img", tmp / "disk")
         probe(tmp, tmp / "esp.img", volumes=[disk.uri], exercise=lambda port: exercise(port, disk))

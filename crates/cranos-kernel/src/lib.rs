@@ -3544,15 +3544,7 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::VrSetStream { conn_idx, payload } => {
                     match vr_host::update_stream_config(&payload) {
-                        Ok(json_body) => {
-                            let body = format!("{json_body}\n");
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
-                        }
+                        Ok([saved, not_saved]) => net::finish_http_change(conn_idx, &saved, not_saved),
                         Err(err) => {
                             let body = format!(
                                 "{{\"ok\":false,\"error\":\"{}\"}}\n",

@@ -69,7 +69,7 @@ mod nvme {
         Ok(())
     }
 
-    pub fn write_bytes(_: usize, offset: u64, data: &[u8]) -> Result<()> {
+    fn write_bytes(_: usize, offset: u64, data: &[u8]) -> Result<()> {
         disk(|d| {
             let offset = offset as usize;
             match d.cut {
@@ -119,6 +119,15 @@ mod nvme {
     impl OpenDisk {
         pub fn new(_: usize) -> Result<Self> {
             Ok(Self)
+        }
+        pub fn needs_flush(&self) -> bool {
+            true
+        }
+        pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            write_bytes(0, offset, data)
+        }
+        pub fn flush(&mut self) -> Result<()> {
+            Ok(())
         }
     }
 

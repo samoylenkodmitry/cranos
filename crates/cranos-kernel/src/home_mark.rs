@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::home_mark::{
     Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
+    Watched,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::surface::Binding;
@@ -44,8 +45,8 @@ fn send(request: Request) {
 pub struct Lease(Binding);
 
 impl Lease {
-    pub fn open(id: Binding, folder: Folder, label: &str) -> Self {
-        HOMES.lock().open(id, folder, label);
+    pub fn open(id: Binding, folder: Folder) -> Self {
+        HOMES.lock().open(id, folder);
         Self(id)
     }
 }
@@ -60,8 +61,16 @@ impl Drop for Lease {
     }
 }
 
+/// CranOS can keep a copy of the memory of this program now, and the program comes back from it.
+pub fn can_keep(surface: u64) -> bool {
+    save_order(surface).is_some_and(|order| order.copies())
+        && crate::live_window::comes_back_whole(surface)
+        && HOMES.lock().can_watch(surface)
+}
+
 /// Tells the program to save its memory. A program with a home folder gets the order after the
-/// service watches the folder. Returns false for a program that cannot save.
+/// service watches the folder. Returns false for a program that cannot save. A program that should end
+/// runs on in this case.
 pub fn save(surface: u64, exit_after: bool) -> bool {
     if exit_after && save_order(surface).is_some_and(|order| !order.copies()) {
         return write_files(surface);
@@ -70,16 +79,19 @@ pub fn save(surface: u64, exit_after: bool) -> bool {
     let number = getrandom::u64().unwrap_or(0);
     let step = HOMES.lock().watch(save, number);
     match step {
-        Watch::Send(request) if number != 0 => {
-            if let Ok(ticket) = submit(request) {
+        Watch::Send(request) => {
+            if number != 0
+                && let Ok(ticket) = submit(request)
+            {
                 HOMES.lock().sent(save, number, ticket, crate::cpu::now_nanos());
                 return true;
             }
+            HOMES.lock().refused(surface);
+            !exit_after && order(save)
         }
-        Watch::Wait => return true,
-        _ => {}
+        Watch::Wait => true,
+        Watch::Ready => order(save),
     }
-    order(save)
 }
 
 /// The time that a program can still wait for its order to save.
@@ -104,22 +116,25 @@ pub fn save_order(surface: u64) -> Option<&'static SaveOrder> {
     crate::svm_smp::save_order(surface).or_else(|| crate::svm::save_order(surface))
 }
 
-/// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save.
+/// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save. A copy
+/// without a watch is worthless, so such a program gets no order.
 pub fn poll(now_ns: u64) -> Vec<u64> {
     storage_bridge::pump_left_rpcs();
     if !HOMES.lock().is_waiting() {
         return Vec::new();
     }
-    let orders = HOMES.lock().poll(now_ns, |ticket| {
+    let ends = HOMES.lock().poll(now_ns, |ticket| {
         Some(storage_bridge::poll_vfs2_rpc(ticket)?.map_or_else(|status| status, |reply| reply.status))
     });
     let mut stuck = Vec::new();
-    for (save, ticket) in orders {
-        if let Some(ticket) = ticket {
+    for Watched { save, ok, left } in ends {
+        if let Some(ticket) = left {
             storage_bridge::leave_rpc(ticket);
         }
-        if !order(save) && save.exit_after {
+        if save.exit_after && !(ok && order(save)) {
             stuck.push(save.surface);
+        } else if !save.exit_after {
+            order(save);
         }
     }
     stuck
@@ -127,7 +142,7 @@ pub fn poll(now_ns: u64) -> Vec<u64> {
 
 /// The program on this surface stands still and the desktop copies its memory. Returns the number for
 /// the copy, `None` for a program without a home folder and 0 for a worthless copy.
-pub fn keep(surface: u64, exit_after: bool) -> Option<u64> {
+pub fn keep(surface: u64) -> Option<u64> {
     let kept = HOMES.lock().keep(surface)?;
     match kept {
         Kept::Valid(request) => {
@@ -135,13 +150,7 @@ pub fn keep(surface: u64, exit_after: bool) -> Option<u64> {
             send(request);
             Some(number)
         }
-        Kept::Worthless(notice) => {
-            crate::kprintln!("[home-mark] surface {surface}: {notice}");
-            if exit_after {
-                crate::zygote_bridge::set_notice(notice);
-            }
-            Some(0)
-        }
+        Kept::Worthless => Some(0),
     }
 }
 

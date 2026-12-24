@@ -15,31 +15,31 @@ fn folder(path: &str) -> Folder {
 
 fn homes() -> Homes {
     let mut homes = Homes::new();
-    homes.open(EDITOR, folder("/vol0/homes/editor"), "Text Editor");
-    homes.open(MAIL, folder("/vol0/homes/mail"), "Mail");
+    homes.open(EDITOR, folder("/vol0/homes/editor"));
+    homes.open(MAIL, folder("/vol0/homes/mail"));
     homes
 }
 
 /// A close whose watch got this answer at this time.
-fn closed(answer: Option<i16>, now_ns: u64) -> (Homes, Vec<(Save, Option<RpcTicket>)>) {
+fn closed(answer: Option<i16>, now_ns: u64) -> (Homes, Vec<Watched>) {
     let mut homes = homes();
     let Watch::Send(watch) = homes.watch(CLOSE, 42) else { panic!() };
     assert_eq!((watch.step, watch.number, watch.origin), (STEP_WATCH, 42, origin(EDITOR)));
     assert_eq!(watch.folder.path, "/vol0/homes/editor");
     homes.sent(CLOSE, 42, TICKET, 0);
-    let orders = homes.poll(now_ns, |ticket| if ticket == TICKET { answer } else { None });
-    (homes, orders)
+    let ends = homes.poll(now_ns, |ticket| if ticket == TICKET { answer } else { None });
+    (homes, ends)
 }
 
-fn is_worthless(kept: Option<Kept>) -> bool {
-    matches!(kept, Some(Kept::Worthless(text)) if text.starts_with("Text Editor starts fresh next time."))
+fn watched(save: Save) -> Watched {
+    Watched { save, ok: true, left: None }
 }
 
 #[test]
 fn the_program_saves_its_memory_after_the_watch() {
-    let (mut homes, orders) = closed(None, WATCH_NS - 1);
-    assert!(orders.is_empty() && homes.is_waiting());
-    assert_eq!(homes.poll(WATCH_NS - 1, |_| Some(0)), [(CLOSE, None)]);
+    let (mut homes, ends) = closed(None, WATCH_NS - 1);
+    assert!(ends.is_empty() && homes.is_waiting());
+    assert_eq!(homes.poll(WATCH_NS - 1, |_| Some(0)), [watched(CLOSE)]);
     assert!(!homes.is_waiting() && homes.poll(WATCH_NS, |_| Some(0)).is_empty());
 
     let Some(Kept::Valid(keep)) = homes.keep(70) else { panic!() };
@@ -55,9 +55,9 @@ fn a_checkpoint_uses_its_number_once() {
     let checkpoint = Save { exit_after: false, ..CLOSE };
     assert!(matches!(homes.watch(checkpoint, 42), Watch::Send(_)));
     homes.sent(checkpoint, 42, TICKET, 0);
-    assert_eq!(homes.poll(1, |_| Some(0)), [(checkpoint, None)]);
+    assert_eq!(homes.poll(1, |_| Some(0)), [watched(checkpoint)]);
     assert!(matches!(homes.keep(70), Some(Kept::Valid(_))));
-    assert!(is_worthless(homes.keep(70)));
+    assert_eq!(homes.keep(70), Some(Kept::Worthless));
     assert!(matches!(homes.watch(CLOSE, 43), Watch::Send(request) if request.number == 43));
 }
 
@@ -70,23 +70,32 @@ fn a_second_click_changes_nothing() {
     // The person closes the window while the watch for a checkpoint is on its way.
     assert_eq!(homes.watch(CLOSE, 43), Watch::Wait);
     assert_eq!(homes.watch(checkpoint, 44), Watch::Wait);
-    assert_eq!(homes.poll(1, |_| Some(0)), [(CLOSE, None)]);
+    assert_eq!(homes.poll(1, |_| Some(0)), [watched(CLOSE)]);
     assert_eq!(homes.watch(CLOSE, 45), Watch::Ready);
     assert!(matches!(homes.keep(70), Some(Kept::Valid(keep)) if keep.number == 42));
 }
 
 #[test]
-fn a_program_without_an_answer_ends_without_a_number() {
+fn a_program_without_a_watch_cannot_keep_its_memory() {
     let answers = [(None, WATCH_NS), (Some(STATUS_EIO), 1), (Some(STATUS_ENOSYS), 1), (Some(-95), 1)];
     for (answer, now) in answers {
-        let (mut homes, orders) = closed(answer, now);
-        assert_eq!(orders, [(CLOSE, answer.is_none().then_some(TICKET))]);
-        assert!(is_worthless(homes.keep(70)));
-        assert_eq!(homes.close(EDITOR), None);
+        let (mut homes, ends) = closed(answer, now);
+        let left = answer.is_none().then_some(TICKET);
+        assert_eq!(ends, [Watched { save: CLOSE, ok: false, left }]);
+        assert!(!homes.can_watch(70) && homes.can_watch(80) && homes.can_watch(90));
+        assert_eq!(homes.keep(70), Some(Kept::Worthless));
+        // The person clicks again, and now the service answers.
+        assert!(matches!(homes.watch(CLOSE, 43), Watch::Send(request) if request.number == 43));
+        homes.sent(CLOSE, 43, TICKET, 0);
+        assert_eq!(homes.poll(1, |_| Some(0)), [watched(CLOSE)]);
+        assert!(homes.can_watch(70));
     }
     // The watch never left.
     let mut homes = homes();
-    assert!(matches!(homes.watch(CLOSE, 42), Watch::Send(_)) && is_worthless(homes.keep(70)));
+    assert!(matches!(homes.watch(CLOSE, 42), Watch::Send(_)) && homes.can_watch(70));
+    homes.refused(70);
+    assert!(!homes.can_watch(70));
+    assert_eq!((homes.keep(70), homes.close(EDITOR)), (Some(Kept::Worthless), None));
 }
 
 #[test]

@@ -238,7 +238,7 @@ jobs:
             target/x86_64-cranos/release/build
       - run: python3 scripts/check_kernel_atomics.py --self-test
       - name: Install the libraries of the guest tools
-        run: bash .github/scripts/install-ubuntu.sh libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev
+        run: bash .github/scripts/install-ubuntu.sh libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev
       - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py
       # Keep the full feature switch on one runner to exercise Cargo's cached default.
@@ -378,7 +378,7 @@ jobs:
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libxrandr2 libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager makepkg
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libxrandr2 libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev dbus-daemon fakeroot pacman-package-manager makepkg
           read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
           read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
@@ -464,6 +464,9 @@ jobs:
             cc -O2 -Wall -Wextra -Werror "scripts/linux_app/$test.c" -o "$RUNNER_TEMP/$test"
             "$RUNNER_TEMP/$test"
           done
+          read -r -a bus_flags <<< "$(pkg-config --cflags --libs dbus-1 libpng)"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_cranos_notify.c "${bus_flags[@]}" -o "$RUNNER_TEMP/test-cranos-notify"
+          "$RUNNER_TEMP/test-cranos-notify"
           python3 -m py_compile scripts/test_cranvr_displays_boot.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"

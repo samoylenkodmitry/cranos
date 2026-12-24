@@ -335,6 +335,12 @@ impl DateTime {
         }
     }
 
+    /// Unix time of a date in UTC.
+    pub fn to_unix(&self) -> i64 {
+        let time = i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        days(self.year, self.month, self.day) * DAY + time
+    }
+
     /// Local time of a zone at a Unix time.
     pub fn local(seconds: i64, zone: Zone) -> Self {
         Self::from_unix(seconds + i64::from(zone.offset(seconds)))

@@ -905,15 +905,8 @@ pub(crate) fn make_fresh_cookie(
     open_url: &str,
     open_file: &str,
 ) -> SnapshotCookie {
-    let rtc = crate::power::rtc_utc();
-    let epoch_secs = crate::openai::rtc_to_unix_secs(
-        rtc.year,
-        rtc.month,
-        rtc.day,
-        rtc.hour,
-        rtc.minute,
-        rtc.second,
-    );
+    // The guest keeps its own clock when it gets zero.
+    let epoch_secs = crate::local_time::unix_now().and_then(|now| u64::try_from(now).ok()).unwrap_or(0);
     let tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let mut seed = tsc
         ^ restore_gen.wrapping_mul(0xD1B5_4A32_D192_ED03)

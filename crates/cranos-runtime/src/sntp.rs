@@ -1,9 +1,10 @@
-//! RFC 4330 SNTPv4 wire codec, network-time clock state, and non-blocking sync scheduler.
+//! RFC 4330 SNTPv4 wire codec, the check of an answer, and non-blocking sync scheduler.
 //!
-//! Hardware RTC stays untouched in UTC; once synced, [`NetworkClock`] projects current Unix time
-//! from the monotonic counter (`cpu::now_nanos`) using the latest validated SNTP sample.
+//! Hardware RTC stays untouched in UTC. A good answer sets [`crate::unix_clock::UnixClock`].
+//! [`NetworkClock`] keeps the facts about that answer.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Standard UDP port for SNTP / NTP servers.
 pub const DEFAULT_PORT: u16 = 123;
@@ -72,6 +73,60 @@ pub enum SntpError {
     ZeroTransmitTimestamp,
     ExcessiveDelay,
     ImplausibleTime,
+}
+
+/// A time server that differs more than this from the present time needs a second one that agrees.
+const FAR_NS: u64 = 3_600 * 1_000_000_000;
+/// Two good servers differ less than this.
+const AGREE_NS: u64 = 5 * 1_000_000_000;
+
+/// The result of one answer. See [`Judge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Good,
+    /// The answer is far from the present time. The next server decides.
+    Far,
+    /// The time is before the build of this CranOS.
+    Old,
+}
+
+/// Decides if the answer of a time server counts. The check of certificates depends on the clock, and
+/// one wrong server must not move it far. A computer with an empty battery needs two servers.
+#[derive(Clone, Debug)]
+pub struct Judge {
+    /// The present time, as the Unix time at the boot in nanoseconds.
+    present: Option<i64>,
+    built: i64,
+    /// The person named one server only, so its second answer counts.
+    one_server: bool,
+    /// The servers with far answers, and the Unix time at the boot after each one.
+    far: Vec<(Address, i64)>,
+}
+
+/// IPv4 address and port of a server.
+type Address = ([u8; 4], u16);
+
+impl Judge {
+    /// `present` is the Unix time at the boot in nanoseconds. `built` is the Unix time of the build.
+    pub const fn new(present: Option<i64>, built: i64, one_server: bool) -> Self {
+        Self { present, built, one_server, far: Vec::new() }
+    }
+
+    pub fn hear(&mut self, server: Address, sample: &SntpSample) -> Verdict {
+        if sample.unix_secs() < self.built {
+            return Verdict::Old;
+        }
+        let at_boot = sample.unix_ns.saturating_sub_unsigned(sample.mono_ns);
+        let near = self.present.is_some_and(|present| present.abs_diff(at_boot) <= FAR_NS);
+        let agrees = |(other, time): &(Address, i64)| {
+            (self.one_server || *other != server) && time.abs_diff(at_boot) <= AGREE_NS
+        };
+        if near || self.far.iter().any(agrees) {
+            return Verdict::Good;
+        }
+        self.far.push((server, at_boot));
+        Verdict::Far
+    }
 }
 
 /// Optional `ntp=` configuration override parsed from `/EFI/cranos/net.cfg`.
@@ -293,20 +348,26 @@ pub fn parse_ntp_endpoint(spec: &str) -> Result<NtpTarget, &'static str> {
     Err("invalid NTP server host")
 }
 
-/// Extracts the optional `ntp=...` override from `/EFI/cranos/net.cfg`.
-pub fn parse_net_cfg_ntp(cfg_text: &str) -> Option<Result<NtpTarget, &'static str>> {
-    let mut found = None;
+/// Reads the servers of each `ntp=...` in `/EFI/cranos/net.cfg`. The word `off` removes the servers
+/// before it. The result is `None` without any entry and an empty list for no time server.
+pub fn parse_net_cfg_ntp(cfg_text: &str) -> Option<Result<Vec<NtpTarget>, &'static str>> {
+    let mut found: Option<Vec<NtpTarget>> = None;
     for part in cfg_text.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
         if let Some((k, v)) = part.split_once('=')
             && k.eq_ignore_ascii_case("ntp")
         {
-            found = Some(parse_ntp_endpoint(v));
+            let servers = found.get_or_insert_default();
+            match parse_ntp_endpoint(v) {
+                Ok(NtpTarget::Disabled) => servers.clear(),
+                Ok(server) => servers.push(server),
+                Err(why) => return Some(Err(why)),
+            }
         }
     }
-    found
+    found.map(Ok)
 }
 
-/// Monotonic-projected Unix clock backed by validated SNTP samples.
+/// The last good answer of a time server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkClock {
     sample: Option<SntpSample>,
@@ -335,14 +396,6 @@ impl NetworkClock {
         self.sample = Some(sample);
         self.syncs = self.syncs.saturating_add(1);
         self.server = server;
-    }
-
-    /// Returns the projected Unix timestamp in seconds at `now_mono_ns`, or `None` if unsynced.
-    pub fn unix_secs(&self, now_mono_ns: u64) -> Option<i64> {
-        let sample = self.sample?;
-        let elapsed_ns = now_mono_ns.saturating_sub(sample.mono_ns) as i128;
-        let now_ns = (sample.unix_ns as i128) + elapsed_ns;
-        Some(now_ns.div_euclid(NANOS_PER_SEC) as i64)
     }
 
     /// Returns the most recently accepted sample, if any.

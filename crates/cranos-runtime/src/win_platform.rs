@@ -384,8 +384,8 @@ impl VirtualRtc {
 
     /// The answer for a guest without other registers behind these ports. `unix` is the time of CranOS
     /// in seconds. All registers are zero while CranOS does not know the time.
-    pub fn answer(&self, unix: Option<u64>) -> u8 {
-        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now as i64))).unwrap_or(0)
+    pub fn answer(&self, unix: Option<i64>) -> u8 {
+        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now))).unwrap_or(0)
     }
 }
 

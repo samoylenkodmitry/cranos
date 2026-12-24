@@ -2143,12 +2143,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             }
         }
         "get_time" => {
-            let rtc = power::rtc_utc();
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
-            let ts = format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-                rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second
-            );
+            let ts = crate::local_time::utc_text();
             let result = format!("utc={}; uptime_seconds={}", ts, uptime_s);
             let display = format!("[tool get_time -> {} (uptime {}s)]", ts, uptime_s);
             ToolOutcome::plain(resolved, display, result)

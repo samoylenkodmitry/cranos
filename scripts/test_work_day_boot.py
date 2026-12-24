@@ -90,6 +90,10 @@ class Person:
     def key(self, code, **held):
         self.d.post("/input", dict(type="key", code=code, **held))
 
+    def with_ctrl(self, key):
+        """Hold Ctrl on the emulated keyboard and press a key, like a person."""
+        self.monitor.call("send-key", keys=[{"type": "qcode", "data": name} for name in ("ctrl", key)])
+
     def keyboard(self, text):
         """Press the keys of a US keyboard on the emulated hardware."""
         for char in text:
@@ -469,7 +473,7 @@ def day(p, record):
         steps.note(f"clipboard: {entry['preview']} from {entry['source']}")
         p.launcher("install", "launcher:installer")
         d.press(tag="installer:query")
-        p.key("v", ctrl=True)
+        p.with_ctrl("v")
         shown = wait_for("pasted text",
                          lambda: "Copied in the browser" in d.control(tag="installer:query")["label"], 10)
         assert shown
@@ -483,7 +487,7 @@ def day(p, record):
         d.press(tag="guest:paste")
         steps.note("one click on Paste Clip in the title bar allows it")
         p.page.click("text")
-        p.key("v", ctrl=True)
+        p.with_ctrl("v")
         p.page.wait("pasted text", lambda s: "From CranOS: 100% & more" in s["text"], 15)
     with steps("sign in", needs=page):
         steps.ready()
@@ -525,7 +529,7 @@ def day(p, record):
         assert not refused, refused
         wait_for("second file", lambda: not p.page.look(), 30)
         p.front()
-        p.key("w", ctrl=True)  # The next steps need the first page in front.
+        p.with_ctrl("w")  # The next steps need the first page in front.
         p.page.wait("first page after the end of the second one")
 
     with steps("close the browser and open a file with it", needs=["type with Shift and punctuation"]):
@@ -620,7 +624,7 @@ def day(p, record):
         steps.ready()
         p.show_page()
         surface = d.get("/vm/window")["surface_id"]
-        p.key("q", ctrl=True)
+        p.with_ctrl("q")
         began = time.monotonic()
         time.sleep(3)
         steps.picture("after Ctrl and Q")

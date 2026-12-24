@@ -372,7 +372,7 @@ impl Process {
     pub async fn launch(file: String) -> Result<Self, String> {
         use crate::fat32;
         for attempt in 0..3 {
-            let revision = fat32::revision();
+            let revision = fat32::settled().await;
             let result = async {
                 let mut directory = fat32::Snapshot::open("/esp/EFI/cranos").await?;
                 let data = directory.file(&file, abi::IMAGE_LIMIT).await?;

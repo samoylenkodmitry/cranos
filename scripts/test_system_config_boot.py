@@ -505,7 +505,7 @@ def main():
         )
         serial3 = (b3 / "serial.log").read_text(errors="replace")
         assert "CRC32 mismatch" in serial3, serial3[-1200:]
-        assert "Stream config applied for session only" in serial3, serial3[-1200:]
+        assert "is not on the disk: " in serial3, serial3[-1200:]
 
 
 if __name__ == "__main__":

@@ -48,9 +48,7 @@ class Clock(Desktop):
 
     def question(self):
         """The banner that asks for the city."""
-        texts = [c for c in self.controls() if c["window"].startswith("__notice_") and "Choose your city" in c["label"]]
-        return [c["tag"] for c in self.controls(clickable=True) if texts and c["tag"].startswith("notice:banner:")
-                and c["window"] == texts[0]["window"]]
+        return self.banner("Choose your city")
 
     def to(self, tag):
         """Scroll the page of the settings down to a control."""

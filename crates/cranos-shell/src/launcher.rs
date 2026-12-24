@@ -12,6 +12,7 @@ use cranpose::text::TextAlign;
 
 use crate::controls::{Action, FieldText, Label, hover};
 use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use crate::text_mouse::OnEdit;
 use crate::theme::{palette, radius, size, space, strong, text};
 
 pub const COLUMNS: usize = 6;
@@ -206,11 +207,12 @@ pub struct Launcher {
     /// Height of the window.
     pub height: f32,
     pub on_menu: MenuSink,
+    pub on_edit: OnEdit,
 }
 
 #[composable]
 pub fn LauncherPanel(state: Launcher) {
-    let Launcher { query, edit, items, board, selected, keys, height, on_menu } = state;
+    let Launcher { query, edit, items, board, selected, keys, height, on_menu, on_edit } = state;
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let seen = remember(|| std::cell::Cell::new(None::<usize>));
     seen.with(|seen| {
@@ -229,7 +231,7 @@ pub fn LauncherPanel(state: Launcher) {
         }
     });
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        SearchField(query.clone(), edit, keys.clone());
+        SearchField(query.clone(), edit, keys.clone(), on_edit.clone());
         let (items, lines, on_menu) = (items.clone(), board.lines.clone(), on_menu.clone());
         if lines.is_empty() {
             return;
@@ -272,7 +274,7 @@ pub fn LauncherPanel(state: Launcher) {
 /// The typed text with its cursor. The keyboard belongs to the panel while it is open,
 /// so the field needs no focus and no blinking caret.
 #[composable]
-fn SearchField(query: String, edit: TextEdit, keys: String) {
+fn SearchField(query: String, edit: TextEdit, keys: String, on_edit: OnEdit) {
     let p = palette();
     Row(
         Modifier::empty()
@@ -295,7 +297,8 @@ fn SearchField(query: String, edit: TextEdit, keys: String) {
                 Label("Search".into(), hint, Modifier::empty().weight(1.0));
                 Text(keys.clone(), Modifier::empty(), text(p.label_tertiary, size::CAPTION));
             } else {
-                FieldText(query.clone(), edit, size::TITLE);
+                let place = Modifier::empty().weight(1.0);
+                FieldText(query.clone(), String::new(), Some(edit), size::TITLE, on_edit.clone(), place);
             }
         },
     );

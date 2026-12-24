@@ -48,7 +48,7 @@ use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui_kit::{Choice, PopUp, Shared, act, choice, edit, open_choices};
+use crate::ui_kit::{Choice, PopUp, Shared, act, choice, edit, open_choices, type_into};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -423,11 +423,14 @@ fn lock_page(shared: &Shared) {
 
 /// The tag of the choice of the city.
 pub const TIME_ZONE: &str = "time:zone";
+/// Tag of the page that shows the state of the computer.
+pub const DIAGNOSTICS: &str = "settings:triage";
 
 /// Shows the page with a setting and then its choice. `tag` is the tag of its control.
 pub fn show_setting(s: &mut UiShared, tag: &'static str) {
     let page = match tag {
         TIME_ZONE => SystemTab::General,
+        DIAGNOSTICS => SystemTab::Triage,
         _ => return,
     };
     select_tab(s, page);
@@ -1042,7 +1045,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         let rows = Rows::default();
         let (label, sh2) = (dr.label.clone(), Rc::clone(&sh));
         rows.row("Name", "", move || {
-            let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::ContainerLabel);
+            let focus = type_into(&sh2, InputTarget::ContainerLabel);
             TextField("container:label".into(), None, label.clone(), "Name in the launcher".into(), typing, Modifier::empty().width(280.0), focus);
         });
         rows.value("Program", format!("{} in {}.img", dr.program, dr.image));
@@ -1390,13 +1393,13 @@ fn wifi_join(props: &SystemViewProps, shared: &Shared) {
         let rows = Rows::default();
         let (sh2, ssid) = (Rc::clone(&sh), form.ssid_input.clone());
         rows.row("Network name", "", move || {
-            let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiSsid);
+            let focus = type_into(&sh2, InputTarget::WifiSsid);
             TextField("wifi:ssid".into(), None, ssid.clone(), "Name".into(), name, Modifier::empty().width(260.0), focus);
         });
         if !form.open_network {
             let (sh2, dots) = (Rc::clone(&sh), "•".repeat(form.passphrase_len));
             rows.row("Password", "", move || {
-                let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiPassphrase);
+                let focus = type_into(&sh2, InputTarget::WifiPassphrase);
                 TextField("wifi:password".into(), None, dots.clone(), "Password".into(), password, Modifier::empty().width(260.0), focus);
             });
         }
@@ -1477,7 +1480,7 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            let focus = edit(&sh, |s| s.desktop.active_input = InputTarget::InstallerQuery);
+            let focus = type_into(&sh, InputTarget::InstallerQuery);
             let field = Modifier::empty().weight(1.0);
             TextField("installer:query".into(), Some(Symbol::Search), query.clone(), "Search Arch packages and the AUR".into(), focused, field, focus);
             let label = if searching { "Searching" } else { "Search" };

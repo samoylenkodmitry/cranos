@@ -396,5 +396,5 @@ pub fn steam_container_status() -> (bool, bool) {
 
 /// Clears any staged direct-launch env file so plain Steam UI opens normally when desired.
 pub fn clear_staged_launch() {
-    let _ = fat32::write_file_safe(VR_LAUNCH_ESP_PATH, b"");
+    let _ = fat32::save(VR_LAUNCH_ESP_PATH, b"");
 }

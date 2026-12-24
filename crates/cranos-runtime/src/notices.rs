@@ -291,8 +291,8 @@ impl NoticeList {
         }
     }
 
-    /// Asks the person for a setting. The question has a banner and a click opens the setting. It counts
-    /// as new until the person opens the list.
+    /// Asks the person to look at a setting. The banner stays longer than one of a program. A click opens
+    /// the setting. The message counts as new until the person opens the list.
     pub fn ask(&mut self, text: &str, setting: &'static str, now_ns: u64) {
         self.answered(setting);
         self.make_room(|n| n.source == Source::Desktop);

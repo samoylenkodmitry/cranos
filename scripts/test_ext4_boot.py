@@ -874,13 +874,17 @@ def main() -> None:
         assert cfg_raw.get("df_q4") is True, f"expected df_q4 default true: {cfg_raw}"
         assert cfg_raw.get("df_adapt") is True, f"expected df_adapt default true: {cfg_raw}"
         assert cfg_raw.get("qmd_prof") is False, f"expected qmd_prof default false: {cfg_raw}"
+        assert cfg_raw.get("cache_mib") == 0, f"expected the whole expert cache by default: {cfg_raw}"
         st_cf, raw_cf = post_json("/gpu/config?df_q4=0&df_adapt=0&qmd_prof=1", {})
         j_cf = json.loads(raw_cf)
         assert st_cf == 200 and j_cf.get("df_q4") is False and j_cf.get("df_adapt") is False and j_cf.get("qmd_prof") is True, f"toggle failed: {raw_cf}"
         qp = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/gpu/qmd_prof", timeout=10).read())
         assert qp.get("ok") is True and qp.get("enabled") is True and isinstance(qp.get("kernels"), list), f"bad /gpu/qmd_prof: {qp}"
-        st_cf, raw_cf = post_json("/gpu/config?df_q4=1&df_adapt=1&qmd_prof=0", {})
+        st_cf, raw_cf = post_json("/gpu/config?cache_mib=3825", {})
+        assert st_cf == 200 and json.loads(raw_cf).get("cache_mib") == 3825, f"cache size failed: {raw_cf}"
+        st_cf, raw_cf = post_json("/gpu/config?df_q4=1&df_adapt=1&qmd_prof=0&cache_mib=0", {})
         j_cf = json.loads(raw_cf)
+        assert j_cf.get("cache_mib") == 0, f"cache size restore failed: {raw_cf}"
         assert st_cf == 200 and j_cf.get("df_q4") is True and j_cf.get("df_adapt") is True and j_cf.get("qmd_prof") is False, f"toggle restore failed: {raw_cf}"
         print(
             f"[v0.22-verify] UI present mode={uip['mode']} scalar={ub['scalar_us']}us avx2={ub['avx2_us']}us df_q4=ok df_adapt=ok qmd_prof=ok",

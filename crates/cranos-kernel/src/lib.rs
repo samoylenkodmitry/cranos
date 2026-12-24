@@ -143,6 +143,7 @@ mod worker;
 mod dev_loop;
 mod disk_look;
 mod tools_look;
+mod unsaved_files;
 mod triage_look;
 mod driver_host;
 mod driver_service;
@@ -1278,6 +1279,28 @@ fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::Ui
         s.notify();
     }
     let _ = raise_builtin_window(ui, desktop::AppId::Guest);
+}
+
+fn focus_running_program(
+    ui: &mut CranposeHost,
+    shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+    idx: usize,
+    saved: bool,
+) -> bool {
+    if let Some(window) = live_window::window_of_program_mode(idx, saved) {
+        let mut s = shared.borrow_mut();
+        s.desktop.launcher = None;
+        s.actions.push(UiAction::FocusV2Window(window));
+        s.notify();
+        return true;
+    }
+    if let Some(binding) = live_window::running_binding_for_app_mode(idx, saved)
+        && live_window::focus_live_surface(binding)
+    {
+        open_builtin_window(ui, shared, desktop::AppId::Guest);
+        return true;
+    }
+    false
 }
 
 fn start_triage_llm_diagnosis(
@@ -2430,7 +2453,7 @@ fn kernel_main(
         let (pcie_s, _) = forensics::pcie_audit_report();
         let smbios_s = forensics::smbios_report();
         let acpi_s = acpi::audit_tables_report();
-        let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
+        let grep_ok = ext4::grep_dir("/home", "utf8-test", 5)
             .map(|r| r.contains("utf8-test"))
             .unwrap_or(false);
         if smart_s.contains("SMART:")
@@ -2822,6 +2845,7 @@ fn kernel_main(
             s.notify();
         }
         guest_volume::poll_closing();
+        storage_bridge::poll_restart();
         let storage_ui_changed = storage_bridge::take_ui_changed();
         if let Some(done) = storage_bridge::poll_user_eject() {
             let mut s = shared.borrow_mut();
@@ -5980,15 +6004,17 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary, None)) {
                         continue;
                     }
-                    if !temporary
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::ExplicitGuestStart,
+                            temporary,
+                        )
                         && let Some(idx) = entry
-                        && let Some(binding) = live_window::running_binding_for_app(idx)
-                        && live_window::focus_live_surface(binding)
+                        && focus_running_program(&mut ui, &shared, idx, saved)
                     {
-                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
                     if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
@@ -6003,29 +6029,29 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenOrResumeContainer(idx) => {
-                    if let Some(window) = live_window::window_of_program(idx) {
-                        let mut s = shared.borrow_mut();
-                        s.actions.push(UiAction::FocusV2Window(window));
-                        s.notify();
-                    } else if live_window::open_after_quit(idx, false) {
+                    let catalog = live_window::catalog();
+                    let temporary = catalog
+                        .get(idx)
+                        .is_some_and(system_config::default_temporary);
+                    if live_window::open_after_quit(idx, temporary, None) {
                         continue;
-                    } else if let Some(binding) = live_window::running_binding_for_app(idx)
-                        && live_window::focus_live_surface(binding)
+                    }
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::ContainerIcon,
+                            temporary,
+                        )
+                        && focus_running_program(&mut ui, &shared, idx, saved)
                     {
-                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
+                        continue;
+                    }
+                    let answer = tools::start_guest(Some(idx), temporary);
+                    if let Some(text) = tools::start_error(Some(idx), &answer) {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(text, cpu::now_nanos());
+                        s.notify();
                     } else {
-                        let catalog = live_window::catalog();
-                        let temporary = catalog
-                            .get(idx)
-                            .is_some_and(system_config::default_temporary);
-                        let answer = tools::start_guest(Some(idx), temporary);
-                        if let Some(text) = tools::start_error(Some(idx), &answer) {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(text, cpu::now_nanos());
-                            s.notify();
-                        } else {
-                            open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
-                        }
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                     }
                 }
                 UiAction::SelectGuest(from, to) => {
@@ -6897,7 +6923,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
-        force_render |= disk_space::poll(&shared);
+        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

@@ -189,6 +189,24 @@ def run_config(
         )
 
 
+def cache_curve(base: str, sizes: list[int]) -> None:
+    """Runs the same questions with several sizes of the expert cache, with the model that is loaded."""
+    questions = (
+        "Write a clean, idiomatic Rust ring buffer RingBuf<T, const N: usize> with push and pop methods.",
+        "Explain in one clear technical paragraph how PCIe BAR2 write-combining differs from coherent DMA system memory on x86_64.",
+        "A train travels 180 km at 60 km/h and then 240 km at 80 km/h. Compute the average speed for the entire trip step by step.",
+    )
+    for mib in sizes:
+        req_json(base, "POST", f"/gpu/config?cache_mib={mib}", timeout=15.0)
+        # The first round fills the cache. Only the second one counts.
+        for turn in ("fill", "count"):
+            req_json(base, "POST", "/gpu/config?reset_prof=1", timeout=15.0)
+            for number, question in enumerate(questions):
+                run_chat(base, f"cache={mib} MiB | {turn} {number}", question, max_tokens=256, greedy=True, clear=True)
+            print(f"CACHE {mib} MiB {turn}:", req_json(base, "GET", "/gpu/config", timeout=15.0).get("prof"))
+    req_json(base, "POST", "/gpu/config?cache_mib=0", timeout=15.0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ip", default="192.168.50.28")
@@ -202,6 +220,7 @@ def main() -> None:
     ap.add_argument("--moe-spec", type=int, default=0)
     ap.add_argument("--sweep", action="store_true")
     ap.add_argument("--sampled", action="store_true")
+    ap.add_argument("--cache-mib", default="", help="sizes for the expert cache, 0 is all: 0,4849,3825,1777")
     ap.add_argument("--unload-reboot", action="store_true")
     args = ap.parse_args()
     base = f"http://{args.ip}:{args.port}"
@@ -239,6 +258,9 @@ def main() -> None:
             do_sweep=args.sweep and (i == len(matrix) - 1 or args.only in ("q4q8", "q4q4", "q2q8", "q2q4")),
             do_sampled=args.sampled,
         )
+
+    if args.cache_mib:
+        cache_curve(base, [int(x) for x in args.cache_mib.split(",")])
 
     print("\nFINAL HEALTH:", json.dumps(req_json(base, "GET", "/health")))
     if args.unload_reboot:

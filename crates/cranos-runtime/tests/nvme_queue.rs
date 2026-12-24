@@ -128,3 +128,27 @@ fn recovery_consumes_the_correct_phase_at_ring_wrap() {
     assert_eq!(q.submit_and_wait(read(), 5000), Ok(17));
     assert_eq!((rings.tail, rings.head), (1, 1));
 }
+
+#[test]
+fn the_drive_can_publish_an_answer_between_two_cpu_loads() {
+    for phase in [true, false] {
+        let status = 7 | ((phase as u32) << 16);
+        let mut entry = [0, 0, 2 << 16, status ^ (1 << 16)];
+        let mut loads = Vec::new();
+        let first = queue::read_completion(phase, |index| {
+            let value = entry[index];
+            loads.push(index);
+            // The drive answers Set Features (Number of Queues) after
+            // the first load. Both counts are zero-based.
+            entry = [0x0001_0001, 0, 0, status];
+            value
+        });
+        assert!(first.is_none(), "mixed an old queue count with a new phase");
+        assert_eq!(loads, [3]);
+
+        let second = queue::read_completion(phase, |index| entry[index]).unwrap();
+        assert_eq!(second.result, Ok(0x0001_0001));
+        assert_eq!(second.queue, 0);
+        assert_eq!(second.cid, 7);
+    }
+}

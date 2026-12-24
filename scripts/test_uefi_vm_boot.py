@@ -110,6 +110,11 @@ def main() -> int:
     ap.add_argument("--disk", type=Path, default=None)
     ap.add_argument("--max-ms", type=int, default=8000)
     ap.add_argument("--screenshot", type=Path, default=None)
+    ap.add_argument(
+        "--test-close",
+        action="store_true",
+        help="close the running UEFI window via POST /desktop and Force Quit panel",
+    )
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory() as d:
@@ -145,6 +150,8 @@ def main() -> int:
             deadline = time.monotonic() + (args.max_ms / 1000.0) + 10.0
             last = {}
             captured = False
+            close_sent = False
+            force_clicked = False
             while time.monotonic() < deadline:
                 time.sleep(0.5)
                 try:
@@ -157,6 +164,49 @@ def main() -> int:
                         f"rip={st.get('last_rip')} err={st.get('last_error')!r}",
                         flush=True,
                     )
+                    if (
+                        args.test_close
+                        and not close_sent
+                        and st.get("running")
+                        and st.get("frames_presented", 0) >= 1
+                    ):
+                        vw = http_json(port, "/vm/window", timeout=3.0)
+                        sessions = vw.get("sessions") or []
+                        if sessions:
+                            sid = sessions[-1]["surface_id"]
+                            http_json(
+                                port,
+                                "/desktop",
+                                {"action": "close", "app": "guest", "surface_id": sid},
+                                timeout=5.0,
+                            )
+                            close_sent = True
+                            print(f"[test] sent POST /desktop close for surface {sid}", flush=True)
+                    if args.test_close and close_sent and not force_clicked and st.get("running"):
+                        ctrls = http_json(port, "/desktop/controls", timeout=5.0).get("controls", [])
+                        btn = next(
+                            (
+                                c
+                                for c in ctrls
+                                if (c.get("tag") or "").startswith("session-end:anyway:")
+                                and c.get("clickable")
+                            ),
+                            None,
+                        )
+                        if btn:
+                            http_json(
+                                port,
+                                "/input",
+                                {
+                                    "type": "mouse",
+                                    "action": "click",
+                                    "x": int(btn["x"] + btn["w"] / 2),
+                                    "y": int(btn["y"] + btn["h"] / 2),
+                                },
+                                timeout=5.0,
+                            )
+                            force_clicked = True
+                            print(f"[test] clicked {btn.get('label')!r} ({btn.get('tag')})", flush=True)
                     if (
                         args.screenshot
                         and not captured
@@ -175,6 +225,11 @@ def main() -> int:
                     print(f"[test] status poll error: {exc}", flush=True)
                     break
             result_holder["status"] = last
+            if args.test_close:
+                vw_after = http_json(port, "/vm/window", timeout=3.0)
+                result_holder["close_sent"] = close_sent
+                result_holder["force_clicked"] = force_clicked
+                result_holder["sessions_after"] = vw_after.get("sessions", [])
 
         try:
             probe(tmp, esp_img, model_disk=ext4_img, exercise=exercise, memory_mib=4096, cpus=2)
@@ -200,6 +255,21 @@ def main() -> int:
         )
         if args.disk and args.disk.exists():
             ok = ok and st.get("nvme_reads", 0) > 0 and "CranOS Virtual NVMe Disk" in st.get("serial_tail", "")
+        if args.test_close:
+            ok = (
+                ok
+                and result_holder.get("close_sent") is True
+                and result_holder.get("force_clicked") is True
+                and st.get("running") is False
+                and st.get("shutdown_reason") == "stopped by user"
+                and not result_holder.get("sessions_after")
+            )
+            print(
+                f"[test] desktop close check: close_sent={result_holder.get('close_sent')} "
+                f"force_clicked={result_holder.get('force_clicked')} running={st.get('running')} "
+                f"reason={st.get('shutdown_reason')!r} sessions_after={result_holder.get('sessions_after')}",
+                flush=True,
+            )
         return 0 if ok else 1
 
 

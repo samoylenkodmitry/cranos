@@ -19,9 +19,9 @@ use core::task::{Context, Poll, Waker};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, DiskSnapshotHeader, MAX_SNAPSHOT_STORE_SLOTS, SNAPSHOT_STORE_INDEX_BYTES,
-    SnapshotManifest, SnapshotPrefetch, SnapshotStoreIndex, SnapshotStoreSlot, cache_name,
-    decode_disk_header, encode_disk_header, encode_store_index, newest_store_index, sha256_chunk,
+    DiskSnapshotHeader, SNAPSHOT_STORE_INDEX_BYTES, SnapshotManifest, SnapshotPrefetch,
+    SnapshotStoreIndex, SnapshotStoreSlot, cache_name, decode_disk_header, encode_store_index,
+    newest_store_index, sha256_chunk,
 };
 
 use crate::ext4;
@@ -30,6 +30,10 @@ use crate::mem;
 use crate::nvme;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::LiveVmSnapshot;
+
+// The host tests also load this file, from another folder.
+#[path = "vm_snapshot_store/save.rs"]
+pub mod save;
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
 const MIN_STORE_BYTES: u64 = 64 * 1024 * 1024;
@@ -66,13 +70,18 @@ struct StoreBacking {
     capacity: u64,
     claim: FileClaim,
     index: SnapshotStoreIndex,
+    /// A power cut can bring an older index back. A job writes the index without a wait for the flush.
+    unflushed: bool,
     prefetch: SnapshotPrefetch,
 }
 
 static STORE: SpinMutex<Option<StoreBacking>> = SpinMutex::new(None);
 /// The time of the next look for the store file.
 static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
-static OPENED: AtomicU64 = AtomicU64::new(0);
+/// The number of the next open store. A number never comes back.
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+/// This boot found the store on a disk.
+static OPENED: AtomicBool = AtomicBool::new(false);
 /// This boot never found a file for the store.
 static NO_FILE: AtomicBool = AtomicBool::new(false);
 /// The store starts the storage service at most once.
@@ -160,6 +169,14 @@ impl StoreBacking {
     }
 
     fn commit_index(&mut self) -> Result<(), &'static str> {
+        self.write_index()?;
+        self.flush()?;
+        self.unflushed = false;
+        Ok(())
+    }
+
+    fn write_index(&mut self) -> Result<(), &'static str> {
+        self.unflushed = true;
         self.index.seq = self.index.seq.saturating_add(1);
         let page = encode_store_index(&self.index)?;
         let bank_off = if (self.index.seq & 1) == 0 {
@@ -167,8 +184,7 @@ impl StoreBacking {
         } else {
             BANK_B_OFF
         };
-        self.write_bytes_noflush(bank_off, &page)?;
-        self.flush()
+        self.write_bytes_noflush(bank_off, &page)
     }
 }
 
@@ -194,7 +210,7 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
         let next = match result {
             Ok(store) => {
                 // A store of this boot is still on its disk, also when a later look finds no file.
-                let never_opened = OPENED.load(Ordering::Relaxed) == 0;
+                let never_opened = !OPENED.load(Ordering::Relaxed);
                 NO_FILE.store(store.is_none() && never_opened, Ordering::Release);
                 *guard = store;
                 NEVER
@@ -230,12 +246,14 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
     }
     // An error drops the claim.
     let claim = FileClaim::take(STORE_FILE_PATH, cap).await?;
+    OPENED.store(true, Ordering::Relaxed);
     let mut backing = StoreBacking {
-        number: OPENED.fetch_add(1, Ordering::Relaxed),
+        number: NUMBER.fetch_add(1, Ordering::Relaxed),
         disk: nvme::OpenDisk::new(claim.disk)?,
         capacity: cap,
         claim,
         index: SnapshotStoreIndex::default(),
+        unflushed: false,
         prefetch: SnapshotPrefetch::default(),
     };
     let mut banks = [[0u8; SNAPSHOT_STORE_INDEX_BYTES]; 2];
@@ -353,7 +371,7 @@ fn begin_slot_load(
 }
 
 /// Incrementally warms persisted snapshots from `vol0:/cranos/snapshots.img` into `FramePool`
-/// after boot in small slices (~8 MiB / ~2.5 ms per idle tick) so even the first app click
+/// after boot. An idle tick reads 8 MiB and checks their hashes, so even the first app click
 /// after a cold power-off reboot hits RAM CoW restore (`<40–80 ms`) with zero boot delay.
 pub fn step_prefetch() -> Option<String> {
     if PREFETCH_DONE.load(Ordering::Acquire) {
@@ -414,6 +432,13 @@ pub fn step_prefetch() -> Option<String> {
                     return None;
                 }
             }
+            drop(store_guard);
+            let new = state.next_chunk..end;
+            if !verify_chunks_sha256(&hdr.manifest.chunks[new.clone()], &state.chunk_frames[new]) {
+                crate::kprintln!("[vm-snapshot-store] prefetch SHA-256 mismatch for '{}'", state.app_key);
+                *pf_guard = None;
+                return None;
+            }
             state.next_chunk = end;
             if state.next_chunk >= state.chunk_frames.len() {
                 completed = pf_guard.take();
@@ -422,15 +447,6 @@ pub fn step_prefetch() -> Option<String> {
     }
     if let Some(mut state) = completed {
         let hdr = state.hdr.take()?;
-        let t_hash0 = crate::cpu::now_nanos();
-        if !verify_chunks_sha256(&hdr.manifest.chunks, &state.chunk_frames) {
-            crate::kprintln!(
-                "[vm-snapshot-store] prefetch SHA-256 mismatch for '{}'",
-                state.app_key
-            );
-            return None;
-        }
-        let hash_us = crate::cpu::now_nanos().saturating_sub(t_hash0) / 1_000;
         let total_ms = crate::cpu::now_nanos().saturating_sub(state.started_ns) / 1_000_000;
         let chunks = state.chunk_frames.len();
         let vcpus = hdr.manifest.vcpus.len();
@@ -451,13 +467,12 @@ pub fn step_prefetch() -> Option<String> {
         ));
         crate::vm_snapshot_host::insert_snapshot(snap);
         crate::kprintln!(
-            "[vm-snapshot-store] prefetched '{}' ({} chunks = {} MiB, vcpus={}) in {} ms (sha256={} us)",
+            "[vm-snapshot-store] prefetched '{}' ({} chunks = {} MiB, vcpus={}) in {} ms",
             app_key,
             chunks,
             chunks * 2,
             vcpus,
             total_ms,
-            hash_us,
         );
         return Some(app_key);
     }
@@ -474,149 +489,9 @@ pub fn reset_probe() {
     *OPENING.lock() = None;
     STORE_COMES.store(false, Ordering::Release);
     NO_FILE.store(false, Ordering::Release);
-    OPENED.store(0, Ordering::Relaxed);
+    OPENED.store(false, Ordering::Relaxed);
     ASKED_SERVICE.store(false, Ordering::Release);
     NEXT_PROBE.store(0, Ordering::Release);
-}
-
-/// Persists `snap` into `vol0:/cranos/snapshots.img` under `app_key` with atomic A/B index flip.
-pub fn save_snapshot(
-    snap: &LiveVmSnapshot,
-    app_key: &str,
-    image_size: u64,
-    home_write_seq: u64,
-) -> Result<(u64, u64), String> {
-    let t0 = crate::cpu::now_nanos();
-    let (hdr_bytes, chunk_offsets) =
-        encode_disk_header(&snap.manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))?;
-    if chunk_offsets.len() != snap.chunk_frames.len() {
-        return Err(String::from("snapshot chunk count mismatch"));
-    }
-    let total_bytes = chunk_offsets
-        .last()
-        .and_then(|&off| {
-            let last_len = snap.manifest.chunks.last()?.byte_len as u64;
-            let padded = last_len.div_ceil(DISK_SNAPSHOT_ALIGN as u64) * (DISK_SNAPSHOT_ALIGN as u64);
-            off.checked_add(padded)
-        })
-        .unwrap_or(hdr_bytes.len() as u64);
-
-    cancel_prefetch_for(app_key);
-    let mut guard = STORE.lock();
-    let Some(store) = ensure_store_open(&mut guard) else {
-        return Err(format!("{STORE_FILE_PATH} unavailable"));
-    };
-
-    // Prefer a non-overlapping region for full A/B power-loss atomicity; fall back to
-    // reusing the existing slot for `app_key` or evicting the oldest slot if tight on space.
-    let target_off = if let Some(off) = store.index.find_free_region(store.capacity, total_bytes, None) {
-        off
-    } else if let Some(off) = store
-        .index
-        .find_free_region(store.capacity, total_bytes, Some(app_key))
-    {
-        off
-    } else {
-        // Evict oldest non-matching slots until space opens up.
-        while store.index.slots.len() > 1 {
-            if let Some(oldest_pos) = store
-                .index
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.app_key != app_key)
-                .min_by_key(|(_, s)| s.generation)
-                .map(|(i, _)| i)
-            {
-                store.index.slots.remove(oldest_pos);
-            } else {
-                break;
-            }
-            if let Some(off) = store
-                .index
-                .find_free_region(store.capacity, total_bytes, Some(app_key))
-            {
-                // Found enough space after eviction.
-                let _ = off;
-                break;
-            }
-        }
-        store
-            .index
-            .find_free_region(store.capacity, total_bytes, Some(app_key))
-            .ok_or_else(|| {
-                format!(
-                    "{STORE_FILE_PATH} ({} MiB) too small for {} MiB snapshot",
-                    store.capacity >> 20,
-                    total_bytes.div_ceil(1 << 20)
-                )
-            })?
-    };
-
-    // 1. Write CRANDSK2 header + every 2 MiB chunk payload without per-write flush.
-    store
-        .write_bytes_noflush(target_off, &hdr_bytes)
-        .map_err(|e| format!("write CRANDSK2 header: {e}"))?;
-    for (i, &(_, hpa)) in snap.chunk_frames.iter().enumerate() {
-        let len = snap.manifest.chunks[i].byte_len as usize;
-        let slice = unsafe { core::slice::from_raw_parts(hpa as *const u8, len) };
-        store
-            .write_bytes_noflush(target_off + chunk_offsets[i], slice)
-            .map_err(|e| format!("write CRANDSK2 chunk {i}: {e}"))?;
-    }
-    // 2. Barrier: flush ALL snapshot payload bytes to NVMe before flipping the A/B index!
-    store
-        .flush()
-        .map_err(|e| format!("flush CRANDSK2 payload: {e}"))?;
-
-    // 3. Atomically update and flush alternating CRANIDX1 bank.
-    let next_gen = store
-        .index
-        .slots
-        .iter()
-        .map(|s| s.generation)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    store.index.slots.retain(|s| s.app_key != app_key);
-    if store.index.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
-        if let Some(oldest) = store
-            .index
-            .slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| s.generation)
-            .map(|(i, _)| i)
-        {
-            store.index.slots.remove(oldest);
-        }
-    }
-    store.index.slots.push(SnapshotStoreSlot {
-        app_key: String::from(app_key),
-        offset: target_off,
-        byte_len: total_bytes,
-        image_size,
-        home_write_seq,
-        generation: next_gen,
-        mem_mib: snap.manifest.mem_mib,
-        chunk_count: snap.chunk_frames.len() as u32,
-        vcpu_count: snap.manifest.vcpus.len() as u8,
-    });
-    store
-        .commit_index()
-        .map_err(|e| format!("commit CRANIDX1 bank: {e}"))?;
-
-    let elapsed_us = crate::cpu::now_nanos().saturating_sub(t0) / 1_000;
-    crate::kprintln!(
-        "[vm-snapshot-store] persisted '{}' ({} MiB, {} chunks, vcpus={}, home_seq={}) in {} us",
-        app_key,
-        total_bytes >> 20,
-        snap.chunk_frames.len(),
-        snap.manifest.vcpus.len(),
-        home_write_seq,
-        elapsed_us,
-    );
-    Ok((total_bytes, elapsed_us))
 }
 
 /// Loads and 16-core SHA-256-verifies a persisted snapshot for `app_key` from
@@ -760,11 +635,13 @@ pub fn load_snapshot(
 
 /// Removes `app_key` from `vol0:/cranos/snapshots.img`. Returns true after a change.
 pub fn delete_slot(app_key: &str) -> bool {
-    has_slot(app_key) && forget(app_key)
+    let had = has_slot(app_key);
+    forget(app_key) && had
 }
 
 /// Removes `app_key` like [`delete_slot`]. Returns true when no later boot can load it.
 pub fn forget(app_key: &str) -> bool {
+    save::cancel(app_key);
     cancel_prefetch_for(app_key);
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
@@ -773,7 +650,7 @@ pub fn forget(app_key: &str) -> bool {
     };
     let before = store.index.slots.len();
     store.index.slots.retain(|s| s.app_key != app_key);
-    if store.index.slots.len() == before || store.commit_index().is_ok() {
+    if store.index.slots.len() == before && !store.unflushed || store.commit_index().is_ok() {
         return true;
     }
     // The disk can have either index. The store reads it again.
@@ -784,13 +661,14 @@ pub fn forget(app_key: &str) -> bool {
 
 /// Clears all persisted slots from `vol0:/cranos/snapshots.img` via an atomic A/B index commit.
 pub fn clear_slots() -> usize {
+    save::abandon();
     *PREFETCH.lock() = None;
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
         return 0;
     };
     let removed = store.index.slots.len();
-    if removed > 0 {
+    if removed > 0 || store.unflushed {
         store.index.slots.clear();
         let _ = store.commit_index();
     }

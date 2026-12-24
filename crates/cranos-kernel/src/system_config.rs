@@ -8,7 +8,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::app_model::{AppRecord, ContainerProfile};
+use cranos_runtime::app_model::{
+    AddedToContainer, AppRecord, ContainerProfile, add_app_to_container,
+    reconcile_promoted_container_config,
+};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
@@ -427,6 +430,40 @@ pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> 
         live_window::save_catalog_edit(next, None)?;
     }
     Ok(result)
+}
+
+/// Records a package installed into an existing container, promoting an unshared container to
+/// share one session and one folder home and updating saved config overrides if needed.
+pub fn register_installed_in_container(
+    target: &ContainerProfile,
+    program: &str,
+    label: &str,
+) -> Result<AddedToContainer, String> {
+    let catalog = live_window::catalog();
+    let saved = snapshot();
+    let mut next: Vec<Entry> = catalog.to_vec();
+    let added = add_app_to_container(&mut next, &saved, target, program, label)?;
+    if added.catalog_changed {
+        for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
+            if old != new && live_window::is_in_use(i) {
+                return Err(String::from(
+                    "Stop the running container before changing its program or settings",
+                ));
+            }
+        }
+        live_window::save_catalog_edit(next, None)?;
+    }
+    let mut probe_cfg = snapshot();
+    if reconcile_promoted_container_config(&mut probe_cfg, &target.id, &added) {
+        let old_id = target.id.clone();
+        let added_for_cfg = added.clone();
+        update_and_save(move |cfg| {
+            let _ = reconcile_promoted_container_config(cfg, &old_id, &added_for_cfg);
+            Ok(())
+        })?;
+        let _ = crate::app_registry::refresh();
+    }
+    Ok(added)
 }
 
 /// Removes an existing container entry from `/esp/EFI/cranos/LINUX.CFG` and reloads live.

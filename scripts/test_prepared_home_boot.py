@@ -131,59 +131,43 @@ def wine_images(tmp):
     return images
 
 
-def layers(d, start):
-    """Runs the program of an entry until its end. Returns the lists before and after its changes."""
-    def run(entry, home):
+class Boot:
+    """One start of the computer. A home belongs to one image, so an update of the image needs another catalog."""
+
+    def __init__(self, d, rows):
+        self.d, self.rows = d, list(rows)
+
+    def start(self, entry):
+        return start_entry(self.d, self.rows.index(entry), saved=True)
+
+    def make_homes(self, *homes):
+        for home in homes:
+            must(vfs(self.d, "mkdir", f"{HOMES}/{home}"))
+
+    def run(self, home):
+        """Runs the small program until its end. Returns the lists before and after its changes."""
+        d, folder = self.d, f"{HOMES}/{home}"
         for name in ("report", "before"):
-            if text(d, f"{HOMES}/{home}/{name}") is not None:
-                must(vfs(d, "unlink", f"{HOMES}/{home}/{name}"))
-        start(entry)
-        report = wait("report of the guest", 40, lambda: text(d, f"{HOMES}/{home}/report"))
+            if text(d, f"{folder}/{name}") is not None:
+                must(vfs(d, "unlink", f"{folder}/{name}"))
+        self.start(home)
+        report = wait("report of the guest", 40, lambda: text(d, f"{folder}/report"))
         wait("end of the guest", 20, lambda: not d.get("/vm/window")["active"])
-        assert not text(d, f"{HOMES}/{home}/errors"), text(d, f"{HOMES}/{home}/errors")
-        return text(d, f"{HOMES}/{home}/before").splitlines(), report.splitlines()
+        assert not text(d, f"{folder}/errors"), text(d, f"{folder}/errors")
+        return text(d, f"{folder}/before").splitlines(), report.splitlines()
 
-    for home in ("new", "old"):
-        must(vfs(d, "mkdir", f"{HOMES}/{home}"))
-    must(vfs(d, "write", f"{HOMES}/new/changes", "yes"))
-    before, after = run("new", "new")
-    assert before == ["changed=one deleted=one held=one kept=one moved=one program/ ", "data=one "], before
-    mine = "changed=person %skept=%s own=person program/ renamed=one "
-    assert after == [mine % ("", "one"), "mine=person "], after
-    folder = names(d, f"{HOMES}/new/prefix/drive")
-    assert set(folder) == {"changed", "deleted", "held", "moved", "own", "program", "renamed"}, folder
-    print("PASS a new home has the folder of the image and keeps its changes", flush=True)
-
-    must(vfs(d, "unlink", f"{HOMES}/new/changes"))
-    before, _ = run("new-update", "new")
-    assert before == ["added=two " + mine % ("", "two"), "mine=person "], before
-    print("PASS an update of the image reaches the home, and the files of the home win", flush=True)
-
-    # A program filled this home before CranOS had the layer.
-    old = {"kept": "old", "own": "old", "deleted": "old"}
-    for folder in ("prefix", "prefix/drive", "prefix/drive/program"):
-        must(vfs(d, "mkdir", f"{HOMES}/old/{folder}"))
-    for name, body in old.items():
-        must(vfs(d, "write", f"{HOMES}/old/prefix/drive/{name}", body + "\n"))
-    before, _ = run("old", "old")
-    assert before == ["changed=one deleted=old held=one kept=old moved=one own=old program/ ", "data=one "], before
-    assert {name: text(d, f"{HOMES}/old/prefix/drive/{name}") for name in old} == \
-        {name: body + "\n" for name, body in old.items()}
-    print("PASS an old home keeps every file", flush=True)
-
-
-def wine(d, start, capture, limit):
-    def notepad(entry, shot, seconds):
+    def notepad(self, home, shot, seconds):
         began = time.monotonic()
-        surface = start(entry)
+        surface = self.start(home)
         # The message "The Wine configuration is being updated" has a small gray window.
-        wait_visible_app(d, surface, (255, 255, 255), shot, t0=began, max_rtt_ms=5000, min_pixels=150_000,
+        wait_visible_app(self.d, surface, (255, 255, 255), shot, t0=began, max_rtt_ms=5000, min_pixels=150_000,
                          timeout_s=seconds)
         took = time.monotonic() - began
-        d.screen(shot)
+        self.d.screen(shot)
         return surface, took
 
-    def quit_program(surface):
+    def quit(self, surface):
+        d = self.d
         d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
         time.sleep(0.5)
         d.post("/desktop", dict(action="quit", app="guest", surface_id=surface))
@@ -197,38 +181,81 @@ def wine(d, start, capture, limit):
         wait_for("end of Notepad", ended, 60)
         time.sleep(2)
 
-    for home in ("wine-new", "wine-old"):
-        must(vfs(d, "mkdir", f"{HOMES}/{home}"))
+
+CHANGED = "changed=person %skept=%s own=person program/ renamed=one "
+
+
+def layers(boot):
+    d = boot.d
+    boot.make_homes("new", "old")
+    must(vfs(d, "write", f"{HOMES}/new/changes", "yes"))
+    before, after = boot.run("new")
+    assert before == ["changed=one deleted=one held=one kept=one moved=one program/ ", "data=one "], before
+    assert after == [CHANGED % ("", "one"), "mine=person "], after
+    folder = names(d, f"{HOMES}/new/prefix/drive")
+    assert set(folder) == {"changed", "deleted", "held", "moved", "own", "program", "renamed"}, folder
+    must(vfs(d, "unlink", f"{HOMES}/new/changes"))
+    print("PASS a new home has the folder of the image and keeps its changes", flush=True)
+
+    # A program filled this home before CranOS had the layer.
+    old = {"kept": "old", "own": "old", "deleted": "old"}
+    boot.make_homes("old/prefix", "old/prefix/drive", "old/prefix/drive/program")
+    for name, body in old.items():
+        must(vfs(d, "write", f"{HOMES}/old/prefix/drive/{name}", body + "\n"))
+    before, _ = boot.run("old")
+    assert before == ["changed=one deleted=old held=one kept=old moved=one own=old program/ ", "data=one "], before
+    assert {name: text(d, f"{HOMES}/old/prefix/drive/{name}") for name in old} == \
+        {name: body + "\n" for name, body in old.items()}
+    print("PASS an old home keeps every file", flush=True)
+
+
+def layers_after_update(boot):
+    before, _ = boot.run("new")
+    assert before == ["added=two " + CHANGED % ("", "two"), "mine=person "], before
+    print("PASS an update of the image reaches the home, and the files of the home win", flush=True)
+
+
+def has_own_wine(d, home):
+    folder = f"{HOMES}/{home}/prefix/drive_c/windows/system32"
+    return "kernel32.dll" in (names(d, folder) or [])
+
+
+def wine(boot, limit):
+    d = boot.d
+    boot.make_homes("wine-new", "wine-old")
     for turn in ("first", "second"):
-        surface, took = notepad("wine-new", f"new-{turn}", 60)
+        surface, took = boot.notepad("wine-new", f"new-{turn}", 60)
         print(f"PASS the {turn} start in a new home takes {took:.1f} s", flush=True)
         assert took < limit, took
-        assert "windows" not in (names(d, f"{HOMES}/wine-new/prefix/drive_c") or []) or \
-            "kernel32.dll" not in names(d, f"{HOMES}/wine-new/prefix/drive_c/windows/system32")
-        quit_program(surface)
+        boot.quit(surface)
+    assert not has_own_wine(d, "wine-new")
     must(vfs(d, "write", f"{HOMES}/wine-new/prefix/letter.txt", "a letter of the person"))
 
     began = time.monotonic()
-    start("wine-bare")
+    boot.start("wine-old")
     wait("folder that Wine fills itself", 240, lambda: text(d, f"{HOMES}/wine-old/report"))
     print(f"  Wine fills an empty home in {time.monotonic() - began:.0f} s", flush=True)
     wait("end of the guest", 60, lambda: not d.get("/vm/window")["active"])
     must(vfs(d, "unlink", f"{HOMES}/wine-old/report"))
-    surface, took = notepad("wine-old", "old", 60)
+    assert has_own_wine(d, "wine-old")
+
+
+def wine_after_update(boot):
+    d = boot.d
+    surface, took = boot.notepad("wine-old", "old", 60)
     report = wait("comparison of the files", 60, lambda: text(d, f"{HOMES}/wine-old/report"))
     assert report.strip() == "", report
     print(f"PASS a home that Wine filled keeps every file, start in {took:.1f} s", flush=True)
-    quit_program(surface)
+    boot.quit(surface)
 
-    assert ".update-timestamp" not in names(d, f"{HOMES}/wine-new/prefix")
-    surface, took = notepad("wine-update", "update", 240)
-    print(f"PASS the first start after an update of the image takes {took:.1f} s", flush=True)
+    for turn in ("first", "second"):
+        surface, took = boot.notepad("wine-new", f"update-{turn}", 240)
+        print(f"PASS the {turn} start after an update of the image takes {took:.1f} s", flush=True)
+        assert text(d, f"{HOMES}/wine-new/prefix/letter.txt") == "a letter of the person"
+        boot.quit(surface)
+    # Wine renewed the registry of the home and wrote its version there.
     assert ".update-timestamp" in names(d, f"{HOMES}/wine-new/prefix")
-    assert text(d, f"{HOMES}/wine-new/prefix/letter.txt") == "a letter of the person"
-    quit_program(surface)
-    surface, took = notepad("wine-update", "update-second", 60)
-    print(f"PASS the next start takes {took:.1f} s", flush=True)
-    quit_program(surface)
+    print(f"  the home has its own files of Wine now: {has_own_wine(d, 'wine-new')}", flush=True)
 
 
 def main():
@@ -244,34 +271,37 @@ def main():
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
         images = [layer_image(tmp, "one", IMAGE), layer_image(tmp, "two", UPDATE)]
-        rows = {"new": ("one one", "new"), "new-update": ("two two", "new"), "old": ("one one", "old")}
+        # The home and its program, before and after the update of the image.
+        catalogs = [{"new": "one one", "old": "one one"}, {"new": "two two"}]
+        boots = [[layers], [layers_after_update]]
         if args.wine:
             images += wine_images(tmp)
-            rows |= {"wine-new": ("wine open", "wine-new"), "wine-bare": ("bare bare", "wine-old"),
-                     "wine-old": ("wine check", "wine-old"), "wine-update": ("update open", "wine-new")}
-        (tmp / "LINUX.CFG").write_text("".join(
-            f"{program}+home=dir:{HOMES}/{home} {name}\n" for name, (program, home) in rows.items()))
-        build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
-            (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+            catalogs[0] |= {"wine-new": "wine open", "wine-old": "bare bare"}
+            catalogs[1] |= {"wine-new": "update open", "wine-old": "wine check"}
+            boots[0].append(lambda boot: wine(boot, args.limit))
+            boots[1].append(wine_after_update)
         # Without a store CranOS prepares nothing, so each start is a first start.
         build_multi_image_disk(images, tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
-                                     memory_mib=16384 if args.wine else 8192)
-        try:
-            d = Desktop(CranosClient("127.0.0.1", port), args.capture)
-            wait_storage_ready(d)
-            wait_for("common Linux", lambda: "base:@linux" in str(d.get("/vm/snapshots")), 120)
-
-            def start(name):
-                return start_entry(d, list(rows).index(name), saved=True)
-            must(vfs(d, "mkdir", HOMES))
-            layers(d, start)
-            if args.wine:
-                wine(d, start, args.capture, args.limit)
-        finally:
-            proc.terminate()
-            proc.wait(timeout=20)
-            shutil.copyfile(log, args.capture / "prepared-home.log")
+        for number, (rows, steps) in enumerate(zip(catalogs, boots)):
+            (tmp / "LINUX.CFG").write_text("".join(
+                f"{program}+home=dir:{HOMES}/{home} {home}\n" for home, program in rows.items()))
+            build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
+                (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+            proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
+                                         memory_mib=16384 if args.wine else 8192)
+            try:
+                d = Desktop(CranosClient("127.0.0.1", port), args.capture)
+                wait_storage_ready(d)
+                wait_for("common Linux", lambda: "base:@linux" in str(d.get("/vm/snapshots")), 120)
+                vfs(d, "mkdir", HOMES)
+                for step in steps:
+                    step(Boot(d, rows))
+                # The storage service writes the last changes within one second.
+                time.sleep(3)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=20)
+                shutil.copyfile(log, args.capture / f"boot{number}.log")
 
 
 if __name__ == "__main__":

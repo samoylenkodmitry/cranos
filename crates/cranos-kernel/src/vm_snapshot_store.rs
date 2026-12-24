@@ -549,7 +549,9 @@ pub fn step_prefetch() -> Option<String> {
         let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
-            if !wipe::allows(&slot.app_key)
+            // Linux preparation checks the system itself. Older bases contain app disks.
+            if slot.app_key.starts_with("base:")
+                || !wipe::allows(&slot.app_key)
                 || used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
                 || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
             {
@@ -609,11 +611,12 @@ pub fn reset_probe() {
     create::reset();
 }
 
-/// Waits until the store is open or nothing can open it soon. A start in the first seconds after a boot
-/// would not see its saved memory.
+/// A first launch needs the index of an existing store. An empty disk has no saved memory.
+/// Creation of a new store pauses during launch, so waiting for it would stall both jobs.
 pub async fn opened() {
     let limit = crate::cpu::now_nanos() + OPEN_WAIT_NS;
-    while ensure_store_open(&mut STORE.lock()).is_none()
+    while !NO_FILE.load(Ordering::Acquire)
+        && ensure_store_open(&mut STORE.lock()).is_none()
         && STORE_COMES.load(Ordering::Acquire)
         && crate::cpu::now_nanos() < limit
     {

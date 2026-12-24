@@ -7,8 +7,8 @@ program replaces a file, the settings give the program another home. The storage
 and starts between two starts.
 A program with an own volume and a temporary start keep their behavior. Every case runs with two
 processors and with one, because CranOS copies the memory in two ways. A program with its home on an NTFS
-disk continues too. After each start of the storage service a sum over the files proves such a home. This
-part needs mkntfs.
+disk continues too. After each start of the storage service a sum over the files proves such a home.
+Without mkntfs the test fails at once.
 
 --old-storage takes a STORAGE.CPO from before the marks. The program must start fresh then.
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
@@ -213,11 +213,7 @@ def leave_dirty(part):
 
 
 def ntfs_disk(tmp):
-    """Make a disk with two NTFS file systems. Nobody unmounted the second one. Return nothing when this
-    computer has no mkntfs."""
-    if not shutil.which("mkntfs"):
-        print("SKIP NTFS: this computer has no mkntfs", flush=True)
-        return None
+    """Make a disk with two NTFS file systems. Nobody unmounted the second one."""
     parts, disk = (tmp / "ntfs.part", tmp / "dirty.part"), tmp / "ntfs.img"
     for part in parts:
         subprocess.run(["truncate", "-s", "64M", part], check=True)
@@ -248,6 +244,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cranos-home-mark-", dir=args.work) as directory:
         tmp = Path(directory)
+        windows = ntfs_disk(tmp) if not args.old_storage else None
         build_initrd(tmp / "CRANOSBL.CPO")
         if args.old_storage:
             shutil.copyfile(args.old_storage, tmp / "STORAGE.CPO")
@@ -255,7 +252,6 @@ def main():
             build_storage_initrd(tmp / "STORAGE.CPO")
         build_test_image(tmp / "pvfs.img")
         volume = tmp / "volume.img"
-        windows = ntfs_disk(tmp) if not args.old_storage else None
         (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=create(volume, 256)) + (ON_NTFS if windows else ""))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])

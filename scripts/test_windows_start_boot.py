@@ -13,6 +13,7 @@ the picture of the start nor the sign-in screen does that.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -286,13 +287,21 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
         else:
             with_desktop(guest, disk, args.network, args.seconds)
     finally:
-        guest.call("/vm/uefi/stop", {})
+        with contextlib.suppress(OSError):
+            guest.call("/vm/uefi/stop", {})
         say(f"{len(packets_of_guest(heads)) - others} packets of the guest left CranOS")
         if args.network == "none":
             # This guest has no card, so the packets come from CranOS. Their kind shows the part that sends.
             for head in packets_of_guest(heads)[others:]:
                 say(f"packet kind={head[12:14].hex()} protocol={head[23]} ports={head[34:38].hex()}")
     assert len(packets_of_guest(heads)) == others, "a packet of the guest left CranOS"
+
+
+def panic(log: Path) -> list[str]:
+    """The place in the source of CranOS and the reason, when CranOS ended by a fault."""
+    lines = log.read_text(errors="replace").splitlines()
+    at = next((i for i, line in enumerate(lines) if "CRANOS RUST PANIC" in line), len(lines))
+    return lines[at:at + 4]
 
 
 def run(args: argparse.Namespace) -> None:
@@ -317,6 +326,8 @@ def run(args: argparse.Namespace) -> None:
             # Another error can hold a text of the guest.
             places = [f"{Path(at.filename).name}:{at.lineno}" for at in traceback.extract_tb(err.__traceback__)]
             say(f"FAIL {type(err).__name__} at {' '.join(places)}")
+            for line in panic(tmp / "serial.log"):
+                say(line)
             raise
     say("PASS")
 

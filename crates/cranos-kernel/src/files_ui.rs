@@ -425,7 +425,8 @@ fn volumes([linux, windows, data, boot]: Disks) -> Vec<Volume> {
 
 /// Shows the first disk that has a readable folder. The window opens there after the start.
 pub fn load_first(s: &mut UiShared) {
-    if !s.files.is_new() {
+    // The person can open a folder before this.
+    if !s.files.is_new() || REQUEST.lock().look.is_running() {
         return;
     }
     let volumes = volumes(disks(s));

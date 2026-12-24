@@ -928,7 +928,7 @@ fn a_job_without_a_wait_takes_no_time_of_any_turn() {
             device().now - before
         })
     };
-    let write = || Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], &[9; 4096]);
+    let write = || Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], vec![9; 4096]);
     assert!(time(write().without_wait()).iter().all(|turn| *turn < 10_000));
     assert!(time(write()).iter().all(|turn| *turn >= 50_000));
 }

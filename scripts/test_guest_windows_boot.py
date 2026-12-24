@@ -882,13 +882,15 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, **m
         if text := old_server((HERE / "linux_app/wl_headless.c").read_text()):
             (tmp / "old").mkdir()
             (tmp / "old/wl_headless.c").write_text(text)
-            servers["/wl_old"] = build_compositor(tmp / "old", tmp / "old/wl_headless.c")
+            servers["/wl_old"] = build_compositor(tmp / "old", source=tmp / "old/wl_headless.c")
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         group = tmp / "cranos_zygote.bin"
         subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
+            # With this file the guest keeps the programs of its image and takes none from the EFI.
+            "/etc/cran-own-tools": HERE / "linux_app/session.sh",
             **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })

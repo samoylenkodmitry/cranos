@@ -17,6 +17,22 @@ if [[ -n "${CRANOS_FEATURES:-}" ]]; then
     KERNEL_ARGS+=(--features "$CRANOS_FEATURES")
 fi
 
+# The kernel holds the tools that run in each Linux guest. Only Linux can compile them. Another
+# machine can name an archive from CI in CRANOS_GUEST_TOOLS.
+if [[ -z "${CRANOS_GUEST_TOOLS:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
+    export CRANOS_GUEST_TOOLS="$ROOT/target/guest-tools.cpio.gz"
+    python3 -B "$ROOT/scripts/linux_app/guest_tools.py" "$CRANOS_GUEST_TOOLS"
+elif [[ -z "${CRANOS_GUEST_TOOLS:-}" ]]; then
+    echo "WARNING: this EFI has no guest tools. Linux programs run with the tools of their image." >&2
+    echo "         Set CRANOS_GUEST_TOOLS to guest-tools.cpio.gz from CI before you install it." >&2
+elif [[ ! -s "$CRANOS_GUEST_TOOLS" ]]; then
+    echo "CRANOS_GUEST_TOOLS names no archive: $CRANOS_GUEST_TOOLS" >&2
+    exit 1
+else
+    CRANOS_GUEST_TOOLS="$(cd "$(dirname "$CRANOS_GUEST_TOOLS")" && pwd)/$(basename "$CRANOS_GUEST_TOOLS")"
+    export CRANOS_GUEST_TOOLS
+fi
+
 echo "==> [1/2] Building cranos-kernel (x86_64-cranos.json, $PROFILE${CRANOS_FEATURES:+, features=$CRANOS_FEATURES})..."
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-kernel/linker.ld --cfg getrandom_backend=\"custom\"" \
     cargo "+$TOOLCHAIN" build \

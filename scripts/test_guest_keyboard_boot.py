@@ -156,7 +156,7 @@ def main():
         cfg.write_text("desktop letters Letters\n")
         monitor = tmp / "monitor"
 
-        def run(name, server, bridge, check):
+        def run(name, server, bridge, check, more=None):
             folder = tmp / name
             folder.mkdir()
             # The disk keeps the name of the image. The program looks for this name.
@@ -165,7 +165,7 @@ def main():
             add_files(image, {
                 "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge, "/wl_headless": server,
                 "/twins": client, "/apps/letters.sh": start,
-                **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+                **libraries(server, ("libwayland-server.so", "libvulkan.so")), **(more or {}),
             })
             build_image(str(args.efi), str(esp), None,
                         extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
@@ -175,7 +175,8 @@ def main():
 
         run("new", server, bridge, lambda d: (new_image if "keyboard" in d.get("/config") else old_desktop)(d))
         if args.old:
-            run("old", args.old / "wl_headless", args.old / "x11", old_image)
+            run("old", args.old / "wl_headless", args.old / "x11", old_image,
+                {"/etc/cran-own-tools": args.old / "x11"})
 
 
 if __name__ == "__main__":

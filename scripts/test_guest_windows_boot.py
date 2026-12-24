@@ -17,7 +17,7 @@ import time
 from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
-from test_dock_boot import USUAL, Dock
+from test_dock_boot import USUAL, Dock, tag as dock_tag
 from test_dock_boot import wait as wait_until
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
@@ -482,7 +482,7 @@ def kept_in_dock(d, twins):
     """Keep a running program in the dock. Its three windows then have one icon together."""
     dock, program = Dock(d), "dock:container:desktop/twins"
     first, second, third = hosts = sorted(twins)
-    usual = ["dock:launcher", *(item.replace("builtin", "dock") for item in USUAL)]
+    usual = ["dock:launcher", *map(dock_tag, USUAL)]
     alone = usual + [f"dock:window:{host}" for host in hosts]
 
     def shows(*tags):

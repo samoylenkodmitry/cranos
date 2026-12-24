@@ -3734,6 +3734,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             let stop_error = exec.hyperv.stop_error().map(|part| format!("{part:#x}")).join(" ");
                             kprintln!("[uefi] the guest stopped with the error {stop_error}");
                             UEFI_STATUS.lock().stop_error = stop_error;
+                            // A new start of Windows brings no program back. The next click gets a new container.
+                            if cfg.role == Role::Programs {
+                                shutdown_reason = String::from("stop_error");
+                                break;
+                            }
                         }
                         0x0048 => guest_spec_ctrl = val & 0x7,
                         0x0049 => {}
@@ -5128,6 +5133,14 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             dbg_view.apply_scalars(&mut st, &snap);
             dbg_view.apply_debug(&mut st, last_rip);
             st.shutdown_reason = shutdown_reason.clone();
+            // CranOS has other messages for a full disk layer and for too many restarts.
+            let told = matches!(
+                shutdown_reason.as_str(),
+                "stopped by user" | "timeout" | "stored" | "ACPI S5 shutdown" | "warm_reset_limit"
+            ) || disk.fatal_cow_reject().is_some();
+            if cfg.role == Role::Programs && !told {
+                *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
+            }
             st.last_error = last_error.clone();
             st.debug_tail = debug_tail.clone();
             st.serial_tail = serial_tail.clone();

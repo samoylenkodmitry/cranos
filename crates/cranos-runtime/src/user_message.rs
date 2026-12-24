@@ -146,6 +146,9 @@ pub fn home_closed(app_label: &str) -> String {
     format!("{} cannot open its saved files", sanitize_short(app_label, MAX_LABEL_CHARS, "The program"))
 }
 
+/// A container of Windows ended in the middle of the work of its programs.
+pub const WINDOWS_ENDED: &str = "Windows ended because of an error. Its programs are closed without their last changes.";
+
 /// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
 pub fn windows_vm_failure(raw_reason: &str) -> String {
     app_launch_failure("Windows 11", raw_reason)

@@ -136,6 +136,7 @@ mod program_icons;
 mod worker;
 mod dev_loop;
 mod disk_look;
+mod model_look;
 mod tools_look;
 mod triage_look;
 mod driver_host;
@@ -2754,6 +2755,7 @@ fn kernel_main(
         let (triage_busy, triage_for_llm) = triage_look::poll(&shared);
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
+            | model_look::poll(&shared)
             | triage_busy
             | tools_look::poll(&shared)
             | app_installer::poll(&shared);
@@ -2898,6 +2900,7 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::Models { conn_idx } => model_look::start_for_list(conn_idx),
                 net::PendingHttpAction::Sandbox {
                     conn_idx,
                     code,
@@ -2924,6 +2927,16 @@ fn kernel_main(
                     fallback,
                     open_chat,
                 } => {
+                    if !shared.borrow().models_scanned {
+                        model_look::start_for_load(net::PendingHttpAction::LoadModel {
+                            conn_idx,
+                            selector,
+                            backend,
+                            fallback,
+                            open_chat,
+                        });
+                        continue;
+                    }
                     let mut profile = cranos_runtime::boot_profile::BootProfile::headless();
                     profile.open_chat = open_chat;
                     if let Some(b) = backend.as_deref() {
@@ -2950,13 +2963,6 @@ fn kernel_main(
                         && sess.is_busy()
                     {
                         sess.stop();
-                    }
-                    if !shared.borrow().models_scanned {
-                        let refreshed = ext4::discover_models();
-                        let mut s = shared.borrow_mut();
-                        s.discovered_models = refreshed;
-                        s.models_scanned = true;
-                        s.notify();
                     }
                     let chosen_idx = {
                         let s = shared.borrow();
@@ -5278,10 +5284,8 @@ fn kernel_main(
                     }
                 }
                 UiAction::RescanModels => {
-                    let refreshed = ext4::discover_models();
+                    model_look::start_for_window();
                     let mut s = shared.borrow_mut();
-                    s.discovered_models = refreshed;
-                    s.models_scanned = true;
                     s.load_error = None;
                     s.notify();
                 }

@@ -1124,6 +1124,7 @@ pub fn CranosApp(handle: UiHandle) {
                                                 loading: lp.clone(),
                                                 error: er.clone(),
                                                 scanned: sh.borrow().models_scanned,
+                                                searching: crate::model_look::is_searching(),
                                             },
                                             sc,
                                             Rc::clone(&sh),

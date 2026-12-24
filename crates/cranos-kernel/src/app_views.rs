@@ -549,6 +549,7 @@ pub struct ModelsState {
     pub loading: Option<ModelLoadProgress>,
     pub error: Option<String>,
     pub scanned: bool,
+    pub searching: bool,
 }
 
 /// Models on the disks and the computer that runs them.
@@ -560,8 +561,12 @@ pub fn ModelsView(state: ModelsState, scroll: ScrollState, shared: Shared) {
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
         PageTitle("Models".into(), move || {
             Badge(st.gpu_status.clone(), if st.gpu_ready { palette().green } else { palette().gray });
-            let label = if st.scanned { "Scan Again" } else { "Scan Disks" };
-            PushButton("models:scan".into(), label.into(), ButtonKind::Primary, true, act(&sh, UiAction::RescanModels));
+            let label = match (st.searching, st.scanned) {
+                (true, _) => "Scanning Disks",
+                (false, true) => "Scan Again",
+                (false, false) => "Scan Disks",
+            };
+            PushButton("models:scan".into(), label.into(), ButtonKind::Primary, !st.searching, act(&sh, UiAction::RescanModels));
         });
         if let Some(loading) = &state.loading {
             progress(loading);

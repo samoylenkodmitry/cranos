@@ -752,6 +752,16 @@ fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredM
 /// Discovers `.gguf` models across all mounted ext4 NVMe volumes (scanning `/cranos`,
 /// `/models`, `/`, and `/home/*/{models,Downloads,cranos}`).
 pub fn discover_models() -> Vec<DiscoveredModel> {
+    keep_models(find_models())
+}
+
+/// Like [`discover_models`], but the desktop goes on.
+pub async fn discover_models_later() -> Vec<DiscoveredModel> {
+    keep_models(crate::read_later::read_later(find_models).await)
+}
+
+/// The chat models and the drafters. It only reads, so it can run many times.
+fn find_models() -> (Vec<DiscoveredModel>, Vec<DiscoveredModel>) {
     let mut found = Vec::new();
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     for vol in vols {
@@ -784,10 +794,6 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             chat_models.push(m);
         }
     }
-    unsafe {
-        *(&raw mut DFLASH_DRAFTERS) = drafters;
-    }
-    let d_ref = unsafe { &*(&raw const DFLASH_DRAFTERS) };
     // Sort `/cranos/` models first, then larger models first.
     chat_models.sort_by(|a, b| {
         let a_cranos = a.path.starts_with("/cranos/");
@@ -796,11 +802,15 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             .cmp(&a_cranos)
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
     });
+    (chat_models, drafters)
+}
+
+fn keep_models((chat_models, drafters): (Vec<DiscoveredModel>, Vec<DiscoveredModel>)) -> Vec<DiscoveredModel> {
     kprintln!(
         "[ext4] Discovered {} .gguf model(s) + {} drafter(s) across {} volume(s)",
         chat_models.len(),
-        d_ref.len(),
-        vols.len()
+        drafters.len(),
+        volume_count()
     );
     for m in &chat_models {
         kprintln!(
@@ -812,7 +822,7 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             m.title
         );
     }
-    for d in d_ref {
+    for d in &drafters {
         kprintln!(
             "[ext4]   [drafter] vol{}:{} ({} MiB, arch='{}')",
             d.vol_idx,
@@ -820,6 +830,9 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             d.size_bytes / (1024 * 1024),
             d.arch
         );
+    }
+    unsafe {
+        *(&raw mut DFLASH_DRAFTERS) = drafters;
     }
     chat_models
 }

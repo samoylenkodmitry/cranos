@@ -999,6 +999,9 @@ pub enum PendingHttpAction {
     Bundle {
         conn_idx: usize,
     },
+    Models {
+        conn_idx: usize,
+    },
     LoadModel {
         conn_idx: usize,
         selector: String,
@@ -2332,27 +2335,8 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "GET" && path_base == "/models" {
-            let models = crate::ext4::discover_models();
-            let mut body = format!(
-                "{{\"active\":\"{}\",\"inference\":{},\"models\":[",
-                json_escape(&self.active_model_name), inference_json(self.inference)
-            );
-            for (i, m) in models.iter().enumerate() {
-                if i > 0 {
-                    body.push(',');
-                }
-                body.push_str(&format!(
-                    "{{\"index\":{},\"title\":\"{}\",\"filename\":\"{}\",\"path\":\"{}\",\"arch\":\"{}\",\"size_mib\":{}}}",
-                    i,
-                    json_escape(&m.title),
-                    json_escape(&m.filename),
-                    json_escape(&m.display_path()),
-                    json_escape(&m.arch),
-                    m.size_bytes / (1024 * 1024)
-                ));
-            }
-            body.push_str("]}\n");
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Models { conn_idx });
         } else if method == "POST" && path_base == "/models/load" {
             let selector = query_param(path, "index")
                 .or_else(|| query_param(path, "name"))
@@ -5993,6 +5977,38 @@ pub fn take_pending_http_action() -> Option<PendingHttpAction> {
             Some(st.pending_http_actions.remove(0))
         }
     })
+}
+
+/// The desktop handles this request again in a later pass.
+pub fn put_back_http_action(action: PendingHttpAction) {
+    if let Some(net) = NET_STATE.lock().as_mut() {
+        net.pending_http_actions.push(action);
+    }
+}
+
+/// Answers `GET /models`.
+pub fn finish_model_list(conn_idx: usize, models: &[crate::ext4::DiscoveredModel]) {
+    let Some((active, inference)) =
+        NET_STATE.lock().as_ref().map(|net| (json_escape(&net.active_model_name), inference_json(net.inference)))
+    else {
+        return;
+    };
+    let models: Vec<String> = models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            format!(
+                "{{\"index\":{i},\"title\":\"{}\",\"filename\":\"{}\",\"path\":\"{}\",\"arch\":\"{}\",\"size_mib\":{}}}",
+                json_escape(&m.title),
+                json_escape(&m.filename),
+                json_escape(&m.display_path()),
+                json_escape(&m.arch),
+                m.size_bytes / (1024 * 1024)
+            )
+        })
+        .collect();
+    let body = format!("{{\"active\":\"{active}\",\"inference\":{inference},\"models\":[{}]}}\n", models.join(","));
+    finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
 }
 
 pub fn http_conn_token(conn_idx: usize) -> Option<u64> {

@@ -1000,6 +1000,6 @@ pub fn bundle_json() -> String {
 /// health, GPT tables, and discovered models.
 pub async fn bundle_json_later() -> String {
     let triage = triage_report_later().await;
-    let models = crate::read_later::read_later(ext4::discover_models).await;
+    let models = ext4::discover_models_later().await;
     format_bundle_json(&triage, &models)
 }

@@ -4,14 +4,15 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppState,
+    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppRecord,
+    ZygoteAppState,
     ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
 
@@ -33,6 +34,12 @@ struct GroupSlot {
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static GROUPS: SpinMutex<Vec<GroupSlot>> = SpinMutex::new(Vec::new());
 static NOTICE: SpinMutex<Option<String>> = SpinMutex::new(None);
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once after a program started or ended in a group. The dock shows each of them.
+pub fn take_change() -> bool {
+    CHANGED.swap(false, Ordering::Relaxed)
+}
 
 /// Returns and clears the message about an application that did not start in its group.
 pub fn take_notice() -> Option<String> {
@@ -191,6 +198,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     }
     let _ = slot.table.apply_event(&event);
     drop(guard);
+    CHANGED.store(true, Ordering::Relaxed);
     match event {
         ZygoteEvent::Spawned {
             app_id,
@@ -282,6 +290,35 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
         .find(|g| g.binding == binding)
         .and_then(|g| g.table.app_label(launch_id))
         .map(String::from)
+}
+
+/// Catalog entry of the program that runs as `launch_id` in the shared guest `binding`. The entry
+/// can have another index than at the launch.
+pub fn entry_of_launch(catalog: &[Entry], binding: Binding, launch_id: u32) -> Option<usize> {
+    let guard = GROUPS.lock();
+    let table = &guard.iter().find(|g| g.binding == binding)?.table;
+    entry_of(catalog, table, table.apps().iter().find(|app| app.app_id == launch_id)?)
+}
+
+fn entry_of(catalog: &[Entry], table: &ZygoteGroupTable, app: &ZygoteAppRecord) -> Option<usize> {
+    let same = |entry: &Entry| {
+        entry.share_group.as_deref() == Some(table.group.as_str())
+            && entry.image() == table.image
+            && entry.program() == app.program
+    };
+    app.catalog_index
+        .filter(|&index| catalog.get(index).is_some_and(same))
+        .or_else(|| catalog.iter().position(same))
+}
+
+/// Programs that run in the shared guest `binding`: the launch, the name and the catalog entry.
+pub fn programs_of(catalog: &[Entry], binding: Binding) -> Vec<(u32, String, Option<usize>)> {
+    let guard = GROUPS.lock();
+    let Some(table) = guard.iter().find(|g| g.binding == binding).map(|g| &g.table) else {
+        return Vec::new();
+    };
+    let program = |app: &ZygoteAppRecord| (app.app_id, app.label.clone(), entry_of(catalog, table, app));
+    table.active_apps().map(program).collect()
 }
 
 /// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
@@ -448,6 +485,24 @@ pub fn enqueue_kill(group: &str, app_id: u32) -> Result<(), String> {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }
     Ok(())
+}
+
+/// Ends one program of the shared guest `binding`. Returns `false` when no other program runs in
+/// it. The guest itself has to end then.
+pub fn end_launch(binding: Binding, launch_id: u32) -> bool {
+    let mut guard = GROUPS.lock();
+    let Some(slot) = guard.iter_mut().find(|g| g.binding == binding) else {
+        return false;
+    };
+    if slot.table.active_app_count() < 2 || slot.table.enqueue_kill(launch_id).is_err() {
+        return false;
+    }
+    let pooled = slot.pooled_slot;
+    drop(guard);
+    if let Some(p) = pooled {
+        let _ = crate::svm_smp::wake_app_vcpu0(p);
+    }
+    true
 }
 
 /// Gracefully shuts down a shared Zygote host VM.

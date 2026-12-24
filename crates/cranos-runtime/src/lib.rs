@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod close_wait;
 pub mod compositor;
 pub mod desktop_look;
+pub mod dock;
 pub mod dev_loop;
 pub mod driver_sdk;
 pub mod driver_service;

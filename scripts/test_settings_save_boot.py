@@ -36,7 +36,8 @@ class Sound:
 
     def __init__(self, port):
         self.d = Desktop(CranosClient("127.0.0.1", port), None)
-        self.d.post("/desktop", dict(action="open", app="audio"))
+        self.d.post("/desktop", dict(action="open", app="triage"))
+        self.d.press(tag="settings:audio")
         self.slider = self.d.control(tag="sound:volume")
         self.longest = 0
 

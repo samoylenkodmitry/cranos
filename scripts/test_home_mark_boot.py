@@ -2,8 +2,9 @@
 """A closed program continues from its memory only when nobody changed its folder home.
 
 The program notes each new start in its home. A program that continues adds no note. The home changes
-in each way that a person can use: the desktop writes a file, another program replaces a file, the
-settings give the program another home. The storage service also stops and starts between two starts.
+in each way that a person can use: the desktop writes a file, Files moves a file to the Trash, another
+program replaces a file, the settings give the program another home. The storage service also stops
+and starts between two starts.
 A program with an own volume and a temporary start keep their behavior. Every case runs with two
 processors and with one, because CranOS copies the memory in two ways.
 
@@ -25,6 +26,7 @@ from cranos_ctl import CranosClient
 from linux_guest import live_bytes, start_entry
 from make_guest_volume import create
 from make_usb_image import build_image
+from test_file_ops_boot import Files
 from test_pooled_vfs_boot import (NET_CFG, build_data_disk, build_initrd, build_storage_initrd, build_test_image,
                                   read_launches, start_qemu, vfs, wait_app_released, wait_present, wait_storage_ready)
 from test_rust_app import Desktop
@@ -112,6 +114,7 @@ def copies(text, program):
 
 def marks(test):
     d = test.d
+    files = Files(d)
     for processors in (2, 1):
         print(f"{processors} processors", flush=True)
         test.set_up(vcpus=processors)
@@ -129,6 +132,12 @@ def marks(test):
         text = test.expect("the desktop writes a file", "one", False, test.toast)
         test.check(f"[home-mark] {CHANGED}" in text, "the log has no message")
         test.expect("no change", "one", True)
+        # Files leaves a home alone while its program runs.
+        note = "/vol0/homes/one/note"
+        refused = lambda: "Keeps" in files.refused("trash", note) and vfs(d, "read", note).get("ok")
+        test.expect("Files refuses a file of a running program", "one", True, refused)
+        files.change("trash", note)
+        test.expect("Files moves a file to the Trash", "one", False)
         test.use(1, saved=False)
         test.expect("another program replaces a file", "one", False)
         test.restart_storage()

@@ -39,13 +39,23 @@ pub fn type_into(shared: &Shared, field: InputTarget) -> impl Fn() + 'static {
     edit(shared, move |s| s.desktop.active_input = field)
 }
 
-/// Opens a menu at the pointer. The desktop draws it, so the menu can leave the window.
+/// Opens a menu at the pointer, or under the control that a key pressed. The desktop draws it, so the
+/// menu can leave the window.
 pub fn open_menu(shared: &Shared, items: Vec<MenuItem>) {
-    let at = crate::fb::cursor_snapshot();
     let mut s = shared.borrow_mut();
+    let (x, y) = s.ring_place.unwrap_or_else(pointer);
     s.desktop.close_popovers();
-    s.desktop.choices = Some(ChoiceMenu { x: at.x as f32, y: at.y as f32, items });
+    s.desktop.choices = Some(ChoiceMenu { x, y, items });
     s.notify();
+}
+
+/// Place of the pointer in desktop units. The last painted frame can show an older place.
+fn pointer() -> (f32, f32) {
+    let (x, y) = crate::fb::live_cursor_pos();
+    let (width, _) = crate::cranpose_services_host::screen_size();
+    let (pixels, _) = crate::cranpose_services_host::screen_pixels();
+    let scale = pixels as f32 / width;
+    (x as f32 / scale, y as f32 / scale)
 }
 
 /// One line of a pop-up menu: its label, whether it is the present value, and its effect.

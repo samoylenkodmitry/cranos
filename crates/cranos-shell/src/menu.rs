@@ -13,6 +13,8 @@ pub enum MenuItem {
     Command(Command),
     /// Gray name above a block of commands.
     Title(String),
+    /// Text that says why commands are gray. A long text gets more lines.
+    Note(String),
     Separator,
 }
 
@@ -78,11 +80,35 @@ const SEPARATOR_H: f32 = 11.0;
 const PAD: f32 = 5.0;
 /// Side of the check mark or the symbol.
 const MARK: f32 = 14.0;
+/// A menu does not grow wider than this for a note.
+const NOTE_W: f32 = 260.0;
+const NOTE_LINE_H: f32 = 16.0;
+
+/// Splits a note into the lines of a menu with this width.
+fn note_lines(note: &str, menu: f32) -> Vec<String> {
+    split_lines(note, menu - 2.0 * (PAD + space::S), |line| text_width(line, size::SMALL))
+}
+
+fn split_lines(note: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in note.split_whitespace() {
+        if let Some(line) = lines.last_mut() {
+            let longer = format!("{line} {word}");
+            if width(&longer) <= room {
+                *line = longer;
+                continue;
+            }
+        }
+        lines.push(word.into());
+    }
+    lines
+}
 
 impl MenuItem {
-    const fn height(&self) -> f32 {
+    fn height(&self, menu: f32) -> f32 {
         match self {
             Self::Command(_) | Self::Title(_) => metric::CONTROL_H,
+            Self::Note(note) => note_lines(note, menu).len() as f32 * NOTE_LINE_H + 2.0 * space::XS,
             Self::Separator => SEPARATOR_H,
         }
     }
@@ -94,7 +120,8 @@ impl MenuItem {
 
 /// Height of a menu with these lines. The window of a menu needs it before the layout.
 pub fn menu_height(items: &[MenuItem]) -> f32 {
-    items.iter().map(MenuItem::height).sum::<f32>() + 2.0 * PAD
+    let width = if items.iter().any(|item| matches!(item, MenuItem::Note(_))) { menu_width(items) } else { 0.0 };
+    items.iter().map(|item| item.height(width)).sum::<f32>() + 2.0 * PAD
 }
 
 /// Width that shows each label and its hint in full, within limits.
@@ -105,6 +132,7 @@ pub fn menu_width(items: &[MenuItem]) -> f32 {
             w.max(text_width(&c.label, size::BODY) + hint)
         }
         MenuItem::Title(label) => w.max(text_width(label, size::BODY)),
+        MenuItem::Note(note) => w.max(text_width(note, size::SMALL).min(NOTE_W)),
         MenuItem::Separator => w,
     });
     let gutter = if items.iter().any(MenuItem::marked) { MARK + space::S } else { 0.0 };
@@ -117,6 +145,7 @@ pub fn Menu(items: Vec<MenuItem>) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     // Check marks and symbols stand in one column, so all labels start at one line.
     let gutter = items.iter().any(MenuItem::marked);
+    let width = menu_width(&items);
     Column(
         Modifier::empty().fill_max_size().padding(PAD).vertical_scroll(scroll, false),
         ColumnSpec::default(),
@@ -125,6 +154,7 @@ pub fn Menu(items: Vec<MenuItem>) {
                 match item {
                     MenuItem::Command(command) => MenuRow(command.clone(), gutter),
                     MenuItem::Title(label) => MenuTitle(label.clone()),
+                    MenuItem::Note(note) => MenuNote(note_lines(note, width)),
                     MenuItem::Separator => MenuSeparator(),
                 }
             }
@@ -163,6 +193,7 @@ fn MenuRow(command: Command, gutter: bool) {
                     run.run();
                 }
             })
+            .semantics(move |c| c.enabled = enabled)
             .padding_symmetric(space::S, 0.0),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
@@ -190,6 +221,19 @@ fn MenuTitle(label: String) {
         Modifier::empty().fill_max_width().height(metric::CONTROL_H).padding_symmetric(space::S, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || Label(label.clone(), strong(palette().label_secondary, size::SMALL), Modifier::empty()),
+    );
+}
+
+#[composable]
+fn MenuNote(lines: Vec<String>) {
+    Column(
+        Modifier::empty().fill_max_width().padding_symmetric(space::S, space::XS),
+        ColumnSpec::default(),
+        move || {
+            for line in &lines {
+                Label(line.clone(), text(palette().label_secondary, size::SMALL), Modifier::empty().height(NOTE_LINE_H));
+            }
+        },
     );
 }
 
@@ -221,5 +265,14 @@ mod tests {
         ];
         assert_eq!(menu_height(&items), 3.0 * metric::CONTROL_H + SEPARATOR_H + 2.0 * PAD);
         assert!(!items[1].marked() && items[3].marked());
+    }
+
+    #[test]
+    fn a_note_gets_the_lines_that_it_needs() {
+        let of = |text: &str, room| split_lines(text, room, |line| line.len() as f32);
+        assert_eq!(of("Read only.", 20.0), ["Read only."]);
+        assert_eq!(of("Start Windows and shut it down completely", 14.0), ["Start Windows", "and shut it", "down", "completely"]);
+        assert_eq!(of("unbreakable word", 5.0), ["unbreakable", "word"]);
+        assert!(of("", 5.0).is_empty());
     }
 }

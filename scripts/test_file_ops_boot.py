@@ -733,7 +733,9 @@ class Offline:
         return self.ask(f'cat "{path}"')
 
     def names(self, path):
-        return [line.split("/")[5] for line in self.ask(f'ls -p "{path}"').decode().splitlines() if line.count("/") > 5]
+        lines = self.ask(f'ls -p "{path}"').decode().splitlines()
+        names = [line.split("/")[5] for line in lines if line.count("/") > 5]
+        return [name for name in names if name not in (".", "..")]
 
 
 def two_volumes(tmp):

@@ -42,6 +42,8 @@ enum Trouble {
     Cancel,
     /// From this request on the disk gives errors only.
     Broken,
+    /// From this request on the disk refuses changes. Linux does this with ext4 after an error.
+    ReadOnly,
     /// Another program writes to the file `EDITED` before this request.
     Edit,
 }
@@ -58,6 +60,7 @@ struct State {
     cancelled: bool,
     lost: bool,
     broken: bool,
+    read_only: bool,
     late: Option<Request>,
     /// Number of bytes that the volumes can still take.
     free: Option<u64>,
@@ -315,6 +318,10 @@ impl Storage for Fake {
         if state.broken {
             return Err(Fault::Status(STATUS_EIO));
         }
+        state.read_only |= trouble == Some(Trouble::ReadOnly);
+        if state.read_only && request.write {
+            return Err(Fault::Status(STATUS_EROFS));
+        }
         let late = state.late.take();
         let answer = match trouble {
             Some(Trouble::Status(status)) => Err(Fault::Status(status)),
@@ -343,7 +350,7 @@ impl Storage for Fake {
                 state.cancelled = true;
                 state.answer(&request).map_err(Fault::Status)
             }
-            Some(Trouble::Broken) | None => state.answer(&request).map_err(Fault::Status),
+            Some(Trouble::Broken | Trouble::ReadOnly) | None => state.answer(&request).map_err(Fault::Status),
         };
         let tree = state.tree.clone();
         state.history.push(tree);
@@ -1236,6 +1243,7 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     Trouble::Late,
                     Trouble::Cancel,
                     Trouble::Broken,
+                    Trouble::ReadOnly,
                     Trouble::Edit,
                 ] {
                     let fake = Fake::new(&files).trouble(at, trouble);
@@ -1270,7 +1278,7 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     if trouble == Trouble::Cancel && result.is_err() || way == Way::Copy && trouble != Trouble::Edit {
                         assert_eq!(inside(&state.tree, "/vol0/from"), inside(&before, "/vol0/from"), "{context}");
                     }
-                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late | Trouble::Broken) {
+                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late | Trouble::Broken | Trouble::ReadOnly) {
                         assert!(state.tree.contains_key("/vol1/to/from"), "{context}: the old item did not come back");
                     }
                     if way == Way::Copy && !copies(&state.tree, "edited").is_empty() && copies(&state.tree, EDITED).is_empty() {
@@ -1279,7 +1287,7 @@ fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
                     }
                     let rest = state.tree.keys().any(|path| path.contains(".cran-copy-"));
                     assert!(!rest || (result.is_err() && trouble != Trouble::Cancel), "{context}: a rest stays");
-                    if rest && trouble == Trouble::Broken {
+                    if rest && matches!(trouble, Trouble::Broken | Trouble::ReadOnly) {
                         rests += 1;
                         assert!(result.unwrap_err().contains(". The folder has the unfinished copy .cran-copy-1 now."), "{context}");
                     }

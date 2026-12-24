@@ -15,10 +15,12 @@ const DEVICES: &str = " virtio_mmio.device=4K@0xd0001000:5 virtio_mmio.device=4K
 pub const MAX_COMMAND_LINE: usize = 1023;
 
 /// The command line for the kernel with the name `kernel`. CranOS adds the devices for its own one.
+/// Text after ` -- ` belongs to the first program, so the devices come before it.
 /// A line that is too long is an error, because a cut would take away the last devices.
 pub fn command_line(kernel: &str, text: &str) -> Result<String, String> {
     let devices = if kernel == OWN && !text.contains("virtio_mmio.device=") { DEVICES } else { "" };
-    let line = format!("{text}{devices}");
+    let end = text.find(" -- ").unwrap_or(text.len());
+    let line = format!("{}{devices}{}", &text[..end], &text[end..]);
     if line.len() > MAX_COMMAND_LINE {
         return Err(format!("The command line of the Linux guest has {} bytes. It has room for {MAX_COMMAND_LINE}.", line.len()));
     }

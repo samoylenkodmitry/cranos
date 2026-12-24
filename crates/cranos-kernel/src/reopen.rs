@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::copy_loss::Loss;
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::reopen::{
@@ -35,6 +36,8 @@ static PLACED: SpinMutex<Vec<HostWindowId>> = SpinMutex::new(Vec::new());
 static ONCE: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 /// The programs that wait for the person, because the disk with their memory is missing.
 static QUESTIONS: SpinMutex<Vec<Question>> = SpinMutex::new(Vec::new());
+/// The closed programs that lose their memory in this end of the session.
+static LOST: SpinMutex<Vec<(String, Loss)>> = SpinMutex::new(Vec::new());
 /// The boot volume can still have an old list.
 static STALE: AtomicBool = AtomicBool::new(false);
 
@@ -171,9 +174,11 @@ pub fn copies() -> Vec<String> {
 /// Writes the list after the last copy. Returns what holds the last eject.
 pub fn before_eject() -> Option<Disks> {
     let mut guard = PLAN.lock();
+    let notes = notes();
     let Some(plan) = guard.as_mut() else {
-        if STALE.swap(false, Ordering::AcqRel) {
-            let _ = write(&[]);
+        LOST.lock().clear();
+        if STALE.swap(false, Ordering::AcqRel) || !notes.is_empty() {
+            let _ = write(&[], &notes);
         }
         return None;
     };
@@ -185,9 +190,24 @@ pub fn before_eject() -> Option<Disks> {
                 let full = plan.keys().iter().any(|key| vm_snapshot_store::found_no_place(key));
                 return Some(Disks::Lost { names, full });
             }
-            Gate::Write(items) => plan.written(write(&items)),
+            Gate::Write(items) => plan.written(write(&items, &notes)),
         }
     }
+}
+
+/// A closed program loses its memory, and the computer turns off before a person can read about it. The
+/// next start says it. The panel names the programs of the list itself.
+pub fn note_lost(key: &str, loss: Loss) {
+    let listed = copies().iter().any(|own| own == key);
+    let mut lost = LOST.lock();
+    if !listed && !lost.iter().any(|(other, _)| other == key) {
+        lost.push((key.into(), loss));
+    }
+}
+
+fn notes() -> Vec<String> {
+    let label = |key: &str| crate::vm_snapshot_host::program_label(key);
+    LOST.lock().iter().filter_map(|(key, loss)| Some(loss.text(&label(key)?))).collect()
 }
 
 pub fn go_without() {
@@ -198,8 +218,13 @@ pub fn go_without() {
 
 /// The end was cancelled. The programs that closed without a question open again.
 pub fn cancel() {
-    let Some(plan) = PLAN.lock().take() else { return };
-    if plan.has_written() && !write(&[]) {
+    let plan = PLAN.lock().take();
+    // The computer stays on, so the desktop can say it now.
+    for (key, loss) in core::mem::take(&mut *LOST.lock()) {
+        crate::vm_snapshot_host::tell_kept(&key, loss);
+    }
+    let Some(plan) = plan else { return };
+    if plan.has_written() && !write(&[], &[]) {
         STALE.store(true, Ordering::Release);
     }
     // A program that still ends would hold the others.
@@ -209,8 +234,8 @@ pub fn cancel() {
     items.into_iter().for_each(|item| queue.add(item));
 }
 
-fn write(items: &[Item]) -> bool {
-    let written = fat32::write_file_verified(PATH, &reopen::encode(items), MAX_FILE, 0);
+fn write(items: &[Item], notes: &[String]) -> bool {
+    let written = fat32::write_file_verified(PATH, &reopen::encode(items, notes), MAX_FILE, 0);
     match &written {
         Ok(_) => crate::kprintln!("[reopen] the list has {} program(s)", items.len()),
         Err(why) => crate::kprintln!("[reopen] the list is not on the disk: {why}"),
@@ -222,11 +247,12 @@ fn write(items: &[Item]) -> bool {
 /// does not repeat.
 pub fn take_list() {
     let Ok(file) = fat32::read_file(PATH, MAX_FILE) else { return };
-    let items = reopen::decode(&file).unwrap_or_default();
-    if items.is_empty() {
+    let (items, notes) = reopen::decode(&file).unwrap_or_default();
+    if items.is_empty() && notes.is_empty() {
         return;
     }
-    if !write(&[]) {
+    notes.iter().for_each(|note| tell(note));
+    if !write(&[], &[]) && !items.is_empty() {
         STALE.store(true, Ordering::Release);
         tell("CranOS cannot write to its boot disk, so it did not reopen your programs. Their memory is still saved.");
         return;

@@ -613,21 +613,27 @@ pub fn tell_loss(slot: &str, loss: Loss) {
     }
 }
 
-/// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
+/// The copy of `slot` left the disk for a newer one.
 pub fn tell_removed(slot: &str) {
-    if get_snapshot(&cache_name(slot)).is_some() {
-        tell_unsaved(slot, true);
+    tell_unsaved(slot, true);
+}
+
+/// The disk has no copy of `slot`. `full`: it has no place. Otherwise it gave an error.
+pub fn tell_unsaved(slot: &str, full: bool) {
+    let loss = if full { Loss::DiskFull } else { Loss::NotWritten };
+    if crate::session_end::is_active() {
+        crate::reopen::note_lost(slot, loss);
     } else {
-        tell_loss(slot, Loss::DiskFull);
+        tell_kept(slot, loss);
     }
 }
 
-/// The memory of `slot` stays in the RAM only. The panel of a restart has a text of its own.
-pub fn tell_unsaved(slot: &str, full: bool) {
-    if !crate::session_end::is_active()
-        && let Some(label) = program_label(slot)
-    {
-        tell(only_in_ram_text(&label, full));
+/// The disk has no copy of `slot`. A copy in the RAM still exists until a restart.
+pub fn tell_kept(slot: &str, loss: Loss) {
+    if get_snapshot(&cache_name(slot)).is_none() {
+        tell_loss(slot, loss);
+    } else if let Some(label) = program_label(slot) {
+        tell(only_in_ram_text(&label, matches!(loss, Loss::DiskFull)));
     }
 }
 

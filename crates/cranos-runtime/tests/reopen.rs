@@ -26,18 +26,20 @@ fn the_list_comes_back_as_it_was() {
     ];
     let files = Item { app: BootApp::Builtin(BuiltinBootApp::Files), ..item("Files", Memory::Usual) };
     let list = vec![files, editor, item("calc", Memory::New)];
-    assert_eq!(decode(&encode(&list)), Some(list));
-    assert_eq!(decode(&encode(&[])), Some(vec![]));
+    let notes = vec!["Notes starts new next time.".to_string(), "a = b".into()];
+    assert_eq!(decode(&encode(&list, &notes)), Some((list, notes.clone())));
+    assert_eq!(decode(&encode(&[], &notes)), Some((vec![], notes)));
+    assert_eq!(decode(&encode(&[], &[])), Some((vec![], vec![])));
 
     let mut wild = item("calc", Memory::New);
     wild.label = "Calc\nprogram=builtin:files".into();
-    let read = decode(&encode(&[wild])).unwrap();
-    assert_eq!(read.len(), 1, "a name cannot add a program: {read:?}");
+    let (read, notes) = decode(&encode(&[wild], &["a\nprogram=builtin:files".into()])).unwrap();
+    assert_eq!((read.len(), notes.len()), (1, 1), "a text cannot add a program: {read:?}");
 }
 
 #[test]
 fn a_damaged_list_opens_nothing() {
-    let file = encode(&[item("editor", Memory::Copy(7))]);
+    let file = encode(&[item("editor", Memory::Copy(7))], &[]);
     for len in 0..file.len() {
         assert_eq!(decode(&file[..len]), None, "{len} bytes");
     }

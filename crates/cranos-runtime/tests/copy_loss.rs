@@ -9,6 +9,7 @@ fn each_reason_names_the_program_and_the_lost_text() {
         (Loss::Unreadable, "Notes started new, because CranOS cannot read its saved memory."),
         (Loss::Stuck, "Notes started new, because CranOS cannot write to the disk with its saved memory."),
         (Loss::DiskFull, "Notes starts new next time, because the disk has no place for its memory."),
+        (Loss::NotWritten, "Notes starts new next time, because CranOS could not write its memory."),
         (Loss::RamFull, "Notes starts new next time, because the computer needed its memory."),
     ];
     for (loss, why) in reasons {

@@ -1,6 +1,7 @@
 //! Kernel host coordinator for opt-in Shared Container Hosts (`+share=<group>`) backed by
 //! the Android-Zygote-style warm Linux runtime (`cranos_zygote`).
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -33,7 +34,8 @@ struct GroupSlot {
 
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static GROUPS: SpinMutex<Vec<GroupSlot>> = SpinMutex::new(Vec::new());
-static NOTICE: SpinMutex<Option<String>> = SpinMutex::new(None);
+static NOTICES: SpinMutex<VecDeque<String>> = SpinMutex::new(VecDeque::new());
+const MAX_NOTICES: usize = 32;
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` once after a program started or ended in a group. The dock shows each of them.
@@ -43,12 +45,15 @@ pub fn take_change() -> bool {
 
 /// Returns and clears the message about an application that did not start in its group.
 pub fn take_notice() -> Option<String> {
-    NOTICE.lock().take()
+    NOTICES.lock().pop_front()
 }
 
-/// The desktop shows this text once.
+/// The desktop shows each text once, in their order.
 pub(crate) fn set_notice(text: String) {
-    *NOTICE.lock() = Some(text);
+    let mut notices = NOTICES.lock();
+    if notices.len() < MAX_NOTICES {
+        notices.push_back(text);
+    }
 }
 
 /// RAII guard unregistering a shared Zygote host VM when its VM exits.
@@ -75,7 +80,7 @@ impl ZygoteHostGuard {
             .map(|a| a.label.as_str())
             .collect();
         if !waiting.is_empty() {
-            *NOTICE.lock() = Some(format!(
+            set_notice(format!(
                 "{} did not start. The container image is too old for two applications. Close {label} first.",
                 waiting.join(", ")
             ));
@@ -194,7 +199,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     if let ZygoteEvent::Error { app_id, message, .. } = &event
         && let Some(label) = slot.table.app_label(*app_id)
     {
-        *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
+        set_notice(format!("{label} did not start: {message}"));
     }
     let _ = slot.table.apply_event(&event);
     drop(guard);

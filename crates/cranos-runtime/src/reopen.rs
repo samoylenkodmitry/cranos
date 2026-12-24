@@ -18,7 +18,8 @@ const MAGIC: &str = "CRNOPEN 1";
 pub const MAX_FILE: usize = 64 * 1024;
 const MAX_ITEMS: usize = 64;
 const MAX_PLACES: usize = 16;
-const MAX_TEXT: usize = 200;
+const MAX_TEXT: usize = 300;
+const MAX_NOTES: usize = 16;
 const SECOND: u64 = 1_000_000_000;
 /// The next program starts after this time, also when the last one shows no window yet.
 pub const TURN_NS: u64 = 5 * SECOND;
@@ -77,8 +78,12 @@ fn line(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
 }
 
-pub fn encode(items: &[Item]) -> Vec<u8> {
+/// `notes`: what the person must read after the start, because the computer turned off too early.
+pub fn encode(items: &[Item], notes: &[String]) -> Vec<u8> {
     let mut out = format!("{MAGIC}\n");
+    for note in notes.iter().take(MAX_NOTES) {
+        out += &format!("note={}\n", line(note));
+    }
     for item in items.iter().take(MAX_ITEMS) {
         let Ok(app) = item.app.encode() else { continue };
         let memory = match item.memory {
@@ -104,7 +109,7 @@ pub fn encode(items: &[Item]) -> Vec<u8> {
 }
 
 /// `None`: a write broke off, or another version of CranOS wrote the file.
-pub fn decode(file: &[u8]) -> Option<Vec<Item>> {
+pub fn decode(file: &[u8]) -> Option<(Vec<Item>, Vec<String>)> {
     let text = core::str::from_utf8(file).ok()?;
     let (body, end) = text.split_at_checked(text.rfind("end=")?)?;
     if end != format!("end={:08x}\n", crc32_ieee(body.as_bytes())) {
@@ -114,11 +119,15 @@ pub fn decode(file: &[u8]) -> Option<Vec<Item>> {
     if lines.next() != Some(MAGIC) {
         return None;
     }
-    let mut items: Vec<Item> = Vec::new();
+    let (mut items, mut notes): (Vec<Item>, Vec<String>) = Default::default();
     for line in lines {
         let (key, value) = line.split_once('=')?;
         if key == "program" {
             items.push(Item::usual(BootApp::parse(value).ok()?));
+            continue;
+        }
+        if key == "note" {
+            notes.push(value.into());
             continue;
         }
         let item = items.last_mut()?;
@@ -136,7 +145,7 @@ pub fn decode(file: &[u8]) -> Option<Vec<Item>> {
             _ => {}
         }
     }
-    Some(items)
+    Some((items, notes))
 }
 
 fn place(text: &str) -> Option<Place> {

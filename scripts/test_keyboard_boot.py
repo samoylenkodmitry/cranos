@@ -118,6 +118,7 @@ def held_keys(d):
     d.tap("alt", "spc")
     d.state(launcher=True)
     d.type("x")
+    wait(lambda: query() == "x", query)
     d.key("a", True)
     wait(lambda: len(query()) > 4, query)
     d.key("a", False)

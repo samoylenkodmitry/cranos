@@ -1108,6 +1108,16 @@ impl WindowRouter {
         }
     }
 
+    /// Tells if the window shows the picture of a guest.
+    fn is_guest(&self, root: RootId) -> bool {
+        let RootId::Window(id) = root else { return false };
+        let state = self.window_index(id).and_then(|index| self.windows[index].window.state());
+        state.is_some_and(|state| {
+            crate::live_window::v2_host_id_for_state(state).is_some()
+                || crate::desktop_apps::is_builtin_window_state(crate::desktop::AppId::Guest, state)
+        })
+    }
+
     pub fn pointer_wheel<R: Renderer<Error: core::fmt::Debug>>(
         &mut self,
         shell: &mut AppShell<R>,
@@ -1120,7 +1130,11 @@ impl WindowRouter {
             return false;
         };
         let mods = self.modifiers;
-        let wheel = WheelScroll::new(Point::new(dx, dy), uptime_ms).with_modifiers(mods);
+        let mut wheel = WheelScroll::new(Point::new(dx, dy), uptime_ms).with_modifiers(mods);
+        // Ctrl makes a zoom of the wheel and Alt a turn to the side. A guest decides this itself.
+        if self.is_guest(target) {
+            wheel.modifiers = Modifiers::default();
+        }
         self.window_host.in_scope(|| {
             shell.set_modifiers(mods);
             let Some(mut surface) = shell.surface(target) else {

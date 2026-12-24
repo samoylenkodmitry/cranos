@@ -241,6 +241,8 @@ static void type_key(uint32_t code) {
     char name[64] = "", letter[8] = "";
     size_t used = strlen(text);
     xkb_keysym_get_name(xkb_state_key_get_one_sym(letters, code + 8), name, sizeof name);
+    if (strstr(name, "Shift_") || strstr(name, "Control_"))
+        return;
     if (code == KEY_ESC)
         text[0] = 0;
     else if (is_held(XKB_MOD_NAME_CTRL))

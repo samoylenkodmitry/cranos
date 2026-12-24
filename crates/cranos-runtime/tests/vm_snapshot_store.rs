@@ -275,6 +275,7 @@ mod storage_bridge {
             fs_kind: FsKind::Ext4,
             is_esp: false,
             writable_backing: true,
+            volume_id: Vec::new(),
         };
         let map = if d.svc_running {
             if d.svc_rw && !d.svc_linux_asleep {

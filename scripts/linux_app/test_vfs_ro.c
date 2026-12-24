@@ -53,6 +53,8 @@ static int g_rw_created = 0;
 static int g_rw_renamed = 0;
 static int g_rw_mkdir_ok = 0;
 static int g_rw_unlinked = 0;
+static int g_flushes = 0;
+static int16_t g_flush_status = 0;
 
 static size_t append_wire_dirent(unsigned char *dst, int is_dir, uint64_t size,
                                  const char *name) {
@@ -85,7 +87,8 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
             assert(plen <= VFS_MAX_PATH);
             memcpy(path, page + VFS_HEADER_BYTES, plen);
             path[plen] = '\0';
-            if (strcmp(path, "/home") == 0) {
+            if (strcmp(path, "/home") == 0 || strcmp(path, "/grants") == 0 ||
+                strcmp(path, "/grants/1") == 0) {
                 write_mock_reply_v2(page, magic, op, 0, 0,
                                     VFS_FLAG_IS_DIR | VFS_FLAG_WRITABLE,
                                     (uint32_t)(S_IFDIR | 0755), 1700000000u, NULL, 0);
@@ -102,6 +105,11 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
                 return 0;
             }
             write_mock_reply_v2(page, magic, op, -ENOENT, 0, 0, 0, 0, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_FSYNC) {
+            g_flushes++;
+            write_mock_reply_v2(page, magic, op, g_flush_status, 0, 0, 0, 0, NULL, 0);
             return 0;
         }
         if (op == VFS_OP_CREATE) {
@@ -245,7 +253,80 @@ static size_t send_msg(VfsState *st, uint32_t opcode, uint64_t unique,
     return resp_len;
 }
 
+static int error_of(const uint8_t *resp) {
+    struct fuse_out_header out;
+    memcpy(&out, resp, sizeof(out));
+    return out.error;
+}
+
+static uint64_t create_in(VfsState *st, const char *const *folders, const char *name) {
+    static uint8_t resp[4096];
+    struct fuse_entry_out ent;
+    uint64_t at = FUSE_ROOT_ID;
+    for (; *folders; ++folders) {
+        send_msg(st, FUSE_LOOKUP, 1, at, *folders, strlen(*folders) + 1, resp, sizeof(resp));
+        assert(error_of(resp) == 0);
+        memcpy(&ent, resp + sizeof(struct fuse_out_header), sizeof(ent));
+        at = ent.nodeid;
+    }
+    uint8_t body[sizeof(struct fuse_create_in) + 64];
+    struct fuse_create_in cr = {O_WRONLY, 0600, 0, 0};
+    memcpy(body, &cr, sizeof(cr));
+    memcpy(body + sizeof(cr), name, strlen(name) + 1);
+    send_msg(st, FUSE_CREATE, 1, at, body, sizeof(cr) + strlen(name) + 1, resp, sizeof(resp));
+    assert(error_of(resp) == 0);
+    memcpy(&ent, resp + sizeof(struct fuse_out_header), sizeof(ent));
+    return ent.nodeid;
+}
+
+/* A program that saves a document learns at the close if the disk took it. */
+static void test_close_flushes_a_document(void) {
+    static uint8_t resp[4096];
+    uint8_t release[24] = {0};
+    VfsState st;
+    assert(vfs_state_init(&st) == 0);
+    st.rw_enabled = 1;
+
+    const char *grant[] = {"grants", "1", NULL}, *home[] = {"home", NULL};
+    uint64_t document = create_in(&st, grant, "letter.txt");
+    /* A shell closes a copy of the descriptor before the command writes. The old text must stay. */
+    send_msg(&st, FUSE_FLUSH, 2, document, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 0);
+    uint8_t text[sizeof(struct fuse_write_in) + 4] = {0};
+    struct fuse_write_in wr = {.size = 4};
+    memcpy(text, &wr, sizeof(wr));
+    memcpy(text + sizeof(wr), "text", 4);
+    send_msg(&st, FUSE_WRITE, 2, document, text, sizeof(text), resp, sizeof(resp));
+    assert(error_of(resp) == 0);
+    g_flush_status = -ENOSPC;
+    send_msg(&st, FUSE_FLUSH, 2, document, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == -ENOSPC && g_flushes == 1);
+    g_flush_status = 0;
+    send_msg(&st, FUSE_RELEASE, 3, document, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 2);
+    /* A close without a change has nothing to flush. */
+    send_msg(&st, FUSE_FLUSH, 4, document, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 2);
+    struct fuse_setattr_in cut = {.valid = FATTR_SIZE};
+    send_msg(&st, FUSE_SETATTR, 5, document, &cut, sizeof(cut), resp, sizeof(resp));
+    send_msg(&st, FUSE_FLUSH, 6, document, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 3);
+    /* An empty new document reaches the disk with its last close. */
+    uint64_t empty = create_in(&st, grant, "empty.txt");
+    send_msg(&st, FUSE_RELEASE, 7, empty, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 4);
+    /* A home stays fast. Its programs ask for a flush when they need one. */
+    uint64_t other = create_in(&st, home, "cache.bin");
+    send_msg(&st, FUSE_FLUSH, 7, other, release, sizeof(release), resp, sizeof(resp));
+    assert(error_of(resp) == 0 && g_flushes == 4);
+
+    vfs_state_free(&st);
+    g_rw_created = 0;
+    g_rw_file_len = 0;
+}
+
 int main(void) {
+    test_close_flushes_a_document();
     for (size_t i = 0; i < sizeof(g_big_file); ++i) {
         g_big_file[i] = (unsigned char)((i * 37u + 13u) & 0xffu);
     }
@@ -436,8 +517,10 @@ int main(void) {
     assert(out_hdr.error == 0 && n == sizeof(out_hdr) + sizeof(ent));
     assert(ent.nodeid == 0 && ent.entry_valid == 1);
     send_msg(&rw, FUSE_LOOKUP, 202, FUSE_ROOT_ID, "grants", 7, resp, sizeof(resp));
-    memcpy(&out_hdr, resp, sizeof(out_hdr));
-    assert(out_hdr.error == -ENOENT);
+    assert(error_of(resp) == 0);
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    send_msg(&rw, FUSE_LOOKUP, 203, ent.nodeid, "none", 5, resp, sizeof(resp));
+    assert(error_of(resp) == -ENOENT);
 
     uint8_t cbody[sizeof(struct fuse_create_in) + 16];
     struct fuse_create_in cr;

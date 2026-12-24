@@ -22,6 +22,7 @@ pub mod copy_loss;
 pub mod desktop_look;
 pub mod dock;
 pub mod dev_loop;
+pub mod document;
 pub mod driver_sdk;
 pub mod driver_service;
 pub mod elf;

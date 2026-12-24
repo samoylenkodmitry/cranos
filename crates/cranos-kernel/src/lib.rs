@@ -2718,7 +2718,8 @@ fn kernel_main(
             false
         };
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
-            | disk_look::poll(&shared);
+            | disk_look::poll(&shared)
+            | app_installer::poll(&shared);
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -7034,6 +7035,10 @@ fn kernel_main(
             && let Some(ws) = live_window::v2_window_state(v2_hid)
             && ui.start_move_drag_by_state(ws)
         {
+            force_render = true;
+        }
+        if vm_snapshot_store::load_percent_changed() {
+            shared.borrow_mut().notify();
             force_render = true;
         }
         if let Some(msg) = svm_uefi::take_temp_disk_fatal_notice()

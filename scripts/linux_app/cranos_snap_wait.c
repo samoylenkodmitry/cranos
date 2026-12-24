@@ -1035,8 +1035,16 @@ static int run_linux_base(void) {
         mount("sysfs", "/sys", "sysfs", 0, NULL) != 0) return 1;
     /* A cloned random generator must absorb host entropy before any app starts. */
     int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
-    if (fd < 0 || write(fd, cookie.rng64, sizeof cookie.rng64) != sizeof cookie.rng64 ||
+    struct {
+        int entropy_count;
+        int buf_size;
+        uint64_t seed[4];
+    } entropy = { .entropy_count = 256, .buf_size = sizeof cookie.rng64 };
+    memcpy(entropy.seed, cookie.rng64, sizeof entropy.seed);
+    if (fd < 0 || ioctl(fd, RNDADDENTROPY, &entropy) != 0 ||
         ioctl(fd, RNDRESEEDCRNG, 0) != 0) return 1;
+    explicit_bzero(&entropy, sizeof entropy);
+    explicit_bzero(cookie.rng64, sizeof cookie.rng64);
     close(fd);
     /* A kernel with virtio-mmio built in saw empty slots. A modular kernel
      * will probe them when /init loads the driver. */

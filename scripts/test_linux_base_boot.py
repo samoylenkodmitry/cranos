@@ -53,15 +53,19 @@ def checkpoint(desktop):
     return next((s for s in state["store"].get("slots", []) if s["app_key"] == KEY), None)
 
 
-def launch(desktop, log, index):
+def launch(desktop, log, index, control=False):
     offset = log.stat().st_size
     start = time.monotonic()
     surface = start_entry(desktop, index)
     wait_present(desktop, surface, max_rtt_ms=3000, timeout_s=60)
     elapsed = time.monotonic() - start
     lines = log.read_bytes()[offset:].decode(errors="replace")
-    assert f"forked '{KEY}'" in lines, lines[-2000:]
-    print(f"PASS {NAMES[index]} used {KEY}, first frame after {elapsed:.3f} s", flush=True)
+    if control:
+        assert "forked '" not in lines and "launching" in lines, lines[-2000:]
+        print(f"CONTROL {NAMES[index]} booted Linux, first frame after {elapsed:.3f} s", flush=True)
+    else:
+        assert f"forked '{KEY}'" in lines, lines[-2000:]
+        print(f"PASS {NAMES[index]} used {KEY}, first frame after {elapsed:.3f} s", flush=True)
     return surface
 
 
@@ -70,6 +74,10 @@ def exercise(tmp, args, stored):
     try:
         desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(desktop)
+        if args.control:
+            assert not checkpoint(desktop)
+            launch(desktop, log, 0, control=True)
+            return
         if stored is None:
             slot = wait_for("diskless Linux on NVMe", lambda: checkpoint(desktop), 90)
             assert slot["home_write_seq"] == 0
@@ -94,6 +102,7 @@ def exercise(tmp, args, stored):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--control", action="store_true", help="verify that an older EFI starts Linux at the click")
     for flag in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + flag, type=Path, required=True)
     args = parser.parse_args()
@@ -112,7 +121,8 @@ def main():
                 out.write(b"\1" * (1 << 20))
         build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
         stored = exercise(tmp, args, None)
-        exercise(tmp, args, stored)
+        if not args.control:
+            exercise(tmp, args, stored)
 
 
 if __name__ == "__main__":

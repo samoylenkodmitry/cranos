@@ -114,7 +114,7 @@ pub(super) async fn restore(
     let generation = snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let mut cookie = snapshots::make_fresh_cookie(generation, "", "");
     for word in &mut cookie.rng64 {
-        *word = u64::from_ne_bytes(crate::pal::random());
+        *word = crate::pal::try_rdrand_u64()?;
     }
     Some((snap, cookie))
 }

@@ -1928,10 +1928,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out.push('\n');
                 }
             }
-            let usb_disks = crate::xhci::disk_count();
-            if usb_disks > 0 {
+            if crate::xhci::attached_count() > 0 {
                 out.push_str("USB disks:\n");
-                for ui in 0..usb_disks {
+                for ui in 0..crate::xhci::disk_count() {
                     if let Some(d) = crate::xhci::disk_info(ui) {
                         let gib = d.total_sectors.saturating_mul(d.sector_size as u64)
                             / (1024 * 1024 * 1024);

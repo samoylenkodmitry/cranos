@@ -2164,7 +2164,7 @@ impl NetStack {
                 crate::nvgpu::is_ready(),
                 crate::nvgpu_llm::is_active(),
                 crate::ahci::disk_count(),
-                crate::xhci::disk_count(),
+                crate::xhci::attached_count(),
                 crate::exfat::volume_count(),
                 crate::iso9660::volume_count(),
                 crate::zim::archive_count(),

@@ -418,7 +418,8 @@ def too_old(desktop: Desktop, servers: list[TimeServer]) -> None:
 
 
 DAY = 86_400.0
-OLD = -5 * 365 * DAY
+# A build without Git takes the start of 2020 as its time.
+OLD = -8 * 365 * DAY
 
 
 def main() -> None:

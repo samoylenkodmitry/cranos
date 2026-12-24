@@ -150,7 +150,9 @@ def first_boot(s, record, names):
     assert "[prepare]" not in s.text(), s.text()[-2000:]
     print("PASS a program that nobody opened never starts", flush=True)
     for name in names:
-        s.end(s.click(name)[0], "quit")
+        surface, ms, _ = s.click(name)
+        print(f"first start of {name}: {ms:.0f} ms", flush=True)
+        s.end(surface, "quit")
     asked = record.count()
     s.prepared(names, 240)
     ready = [line for line in s.text().splitlines() if "[prepare]" in line]

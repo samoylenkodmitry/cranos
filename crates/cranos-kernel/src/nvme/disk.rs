@@ -1,6 +1,6 @@
 //! Access to a namespace by its index.
 use super::controller::NvmeController;
-use super::{NVME_CTRLS, NVME_DISKS};
+use super::{NVME_CTRLS, NVME_DISKS, read_later};
 use cranos_runtime::nvme_recovery::{Client, Epoch};
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -31,6 +31,10 @@ pub fn read_bytes(index: usize, offset: u64, dst: &mut [u8]) -> Result<()> {
 pub fn read_bytes_phys(index: usize, offset: u64, dst_phys: u64, len: usize) -> Result<()> {
     if len == 0 {
         return Ok(());
+    }
+    // SAFETY: the caller gives this memory to the disk. Its physical address is also its address.
+    if let Some(done) = read_later::read(index, offset, || unsafe { core::slice::from_raw_parts_mut(dst_phys as *mut u8, len) }) {
+        return done;
     }
     let (controller, nsid, sector) = locate(index, offset, len as u64)?;
     controller.read_bytes_phys(nsid, sector, offset, dst_phys, len)

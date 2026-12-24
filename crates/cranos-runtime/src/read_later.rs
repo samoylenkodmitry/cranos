@@ -1,0 +1,162 @@
+//! Answers for a reader that must not wait for a disk.
+//!
+//! The readers of the file systems are plain functions. They ask a disk or the storage service and wait
+//! for each answer. The desktop core has no time for that. It gives a reader these [`Answers`] and runs
+//! it. A question without an answer returns an error to the reader and stays here. The caller gets the
+//! missing answers in the background and runs the reader again from its start. The last run finds each
+//! answer in the memory.
+//!
+//! The memory holds whole blocks. A folder with many files reads many small records next to each other. They
+//! share a block, and blocks next to each other make one request.
+//!
+//! A reader asks the same questions in each run. It changes nothing outside of its result.
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::storage_rpc::VfsMessage;
+use crate::vfs_bridge::STATUS_EIO;
+
+pub type Error = &'static str;
+
+pub const NOT_HERE: Error = "the data is not in the memory yet";
+pub const TOO_MUCH: Error = "too much data for one look at a disk";
+/// All answers of one reader together.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The memory of an answer without its data.
+const EACH: usize = 128;
+pub const BLOCK: usize = 4096;
+/// The longest request for blocks next to each other.
+const LONGEST: usize = 64 * BLOCK;
+
+/// A range of a disk with whole blocks. The disk can end inside of its last block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Range {
+    pub disk: usize,
+    pub at: u64,
+    pub len: usize,
+}
+
+/// A request to the storage service that changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Request {
+    pub vol: String,
+    pub op: u16,
+    pub arg0: u64,
+    pub arg1: u32,
+    pub aux0: u32,
+    pub aux1: u32,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Question {
+    Disk(Range),
+    Service(Request),
+}
+
+#[derive(Debug, Default)]
+pub struct Answers {
+    /// The blocks by their disk and number.
+    disk: BTreeMap<(usize, u64), Result<Vec<u8>, Error>>,
+    missing: BTreeSet<(usize, u64)>,
+    /// A request for these blocks and others failed. Each one gets its own request.
+    alone: BTreeSet<(usize, u64)>,
+    service: BTreeMap<Request, Result<VfsMessage, i16>>,
+    open: Vec<Request>,
+    bytes: usize,
+}
+
+impl Answers {
+    /// Reads a range of a disk for the reader.
+    pub fn read(&mut self, disk: usize, at: u64, out: &mut [u8]) -> Result<(), Error> {
+        let mut missing = None;
+        let mut done = 0;
+        while done < out.len() {
+            let at = at.checked_add(done as u64).ok_or("no such place on a disk")?;
+            let (number, skip) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
+            let len = (BLOCK - skip).min(out.len() - done);
+            match self.disk.get(&(disk, number)) {
+                Some(Ok(data)) => {
+                    let data = data.get(skip..skip + len).ok_or("the disk ends before this place")?;
+                    out[done..done + len].copy_from_slice(data);
+                }
+                Some(Err(why)) => return Err(why),
+                None => {
+                    if !self.note(disk, number) {
+                        return Err(TOO_MUCH);
+                    }
+                    missing = Some(NOT_HERE);
+                }
+            }
+            done += len;
+        }
+        missing.map_or(Ok(()), Err)
+    }
+
+    fn note(&mut self, disk: usize, number: u64) -> bool {
+        if self.bytes + (self.missing.len() + 1) * (BLOCK + EACH) > MAX_BYTES {
+            return self.missing.contains(&(disk, number));
+        }
+        self.missing.insert((disk, number));
+        true
+    }
+
+    /// Asks the storage service for the reader. The error is a status.
+    pub fn ask(&mut self, request: Request) -> Result<VfsMessage, i16> {
+        if let Some(reply) = self.service.get(&request) {
+            return reply.clone();
+        }
+        if self.bytes <= MAX_BYTES && !self.open.contains(&request) {
+            self.open.push(request);
+        }
+        Err(STATUS_EIO)
+    }
+
+    /// Returns the questions of the last run that had no answer. The run counts only when there is none.
+    pub fn take_open(&mut self) -> Vec<Question> {
+        let mut ranges: Vec<Range> = Vec::new();
+        let mut joins = false;
+        for block in core::mem::take(&mut self.missing) {
+            let (disk, at) = (block.0, block.1 * BLOCK as u64);
+            let alone = self.alone.contains(&block);
+            match ranges.last_mut() {
+                Some(last) if joins && !alone && last.disk == disk && last.at + last.len as u64 == at && last.len < LONGEST => {
+                    last.len += BLOCK;
+                }
+                _ => ranges.push(Range { disk, at, len: BLOCK }),
+            }
+            joins = !alone;
+        }
+        let requests = core::mem::take(&mut self.open).into_iter().map(Question::Service);
+        ranges.into_iter().map(Question::Disk).chain(requests).collect()
+    }
+
+    /// Takes the data of a request. It is shorter than the range only at the end of the disk.
+    pub fn put_disk(&mut self, range: Range, data: Result<Vec<u8>, Error>) {
+        let first = range.at / BLOCK as u64;
+        let blocks = (0..range.len.div_ceil(BLOCK)).map(|index| (range.disk, first + index as u64));
+        match data {
+            Ok(data) => {
+                for (index, block) in blocks.enumerate() {
+                    let start = (index * BLOCK).min(data.len());
+                    let data = data[start..(start + BLOCK).min(data.len())].to_vec();
+                    self.put_block(block, Ok(data));
+                }
+            }
+            // One bad place must not hide the good ones next to it.
+            Err(_) if range.len > BLOCK => self.alone.extend(blocks),
+            Err(why) => blocks.for_each(|block| self.put_block(block, Err(why))),
+        }
+    }
+
+    fn put_block(&mut self, block: (usize, u64), data: Result<Vec<u8>, Error>) {
+        self.bytes += EACH + data.as_ref().map_or(0, Vec::len);
+        self.disk.insert(block, data);
+    }
+
+    pub fn put_service(&mut self, request: Request, reply: Result<VfsMessage, i16>) {
+        self.bytes += EACH + reply.as_ref().map_or(0, |reply| reply.payload.len());
+        self.service.insert(request, reply);
+    }
+}

@@ -243,7 +243,8 @@ impl Progress {
             _ => return,
         }
         self.save(now);
-        if !self.runs || now - self.first_turn < REST_AFTER_START_NS || now - self.last < PAUSE_NS || others_work() {
+        let rests = now - self.first_turn < REST_AFTER_START_NS || now - self.last < PAUSE_NS;
+        if !self.runs || rests || others_work() || on_battery() {
             return;
         }
         if STATE.load(Ordering::SeqCst) != EMPTY {
@@ -300,6 +301,11 @@ fn pages(list: &BadPages) -> impl Iterator<Item = u64> {
 /// A guest, a disk, the sound or a game uses the memory now. A guest without work does not count.
 fn others_work() -> bool {
     svm_smp::guests_run() || nvme::background::is_busy() || hda::state() == "playing" || vr_runtime::is_game_running()
+}
+
+/// The check can wait for the power supply. It takes energy.
+fn on_battery() -> bool {
+    crate::battery::supply().is_some_and(|supply| !supply.plugged)
 }
 
 /// One turn of the desktop loop, directly before its sleep.

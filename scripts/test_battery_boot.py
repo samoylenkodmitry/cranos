@@ -63,6 +63,9 @@ def exercise(client, controller, qmp, log, capture):
             time.sleep(0.2)
         return found
 
+    def checked():
+        return d.get("/health")["memory_check"]["checked_mib"]
+
     def sentence(text):
         d.press(tag="bar:battery")
         d.control(tag="control:battery", label=text)
@@ -72,9 +75,17 @@ def exercise(client, controller, qmp, log, capture):
     out = supply("on the battery", lambda now: now and now["flow"] == "out")
     assert out == dict(plugged=False, percent=50, flow="out", minutes=75, health_percent=50), out
     sentence("1:15 left")
+    # The check of the memory begins 10 s after the start. It waits for the power supply.
+    time.sleep(15)
+    assert checked() == 0, checked()
     controller.set(PLUGGED | PRESENT, 2, 1000, 1250)
     supply("charging", lambda now: now["flow"] == "charging")
     sentence("Charging, 1:15 until full")
+    end = time.monotonic() + 60
+    while not checked():
+        assert time.monotonic() < end, "the check of the memory does not start"
+        time.sleep(0.5)
+    print("PASS the check of the memory waits for the power supply", flush=True)
     controller.set(PLUGGED | PRESENT, 0, 0, 2500)
     assert supply("full", lambda now: now["flow"] == "rest")["percent"] == 100
     sentence("Full")

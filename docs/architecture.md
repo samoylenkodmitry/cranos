@@ -87,7 +87,7 @@ flowchart TB
 
 ### Memory with a fault
 
-Ten seconds after the start, CranOS checks the free memory one time. The desktop loop gives one block of 2 MiB to a core without work. The core writes patterns past the cache and reads them back. It leaves the block when somebody needs this memory or this core. The check stands still while a guest, a disk, the sound or a VR game has work. The [rules](../crates/cranos-runtime/src/memory_check.rs) have no hardware access. The [kernel part](../crates/cranos-kernel/src/memory_check.rs) has the hand-over between the cores.
+Ten seconds after the start, CranOS checks the free memory one time. The desktop loop gives one block of 2 MiB to a core without work. The core writes patterns past the cache and reads them back. It leaves the block when somebody needs this memory or this core. The check stands still while a guest, a disk, the sound or a VR game has work. It also waits while a laptop runs on its battery. The [rules](../crates/cranos-runtime/src/memory_check.rs) have no hardware access. The [kernel part](../crates/cranos-kernel/src/memory_check.rs) has the hand-over between the cores.
 
 - A page with a wrong word in two passes is bad. CranOS never gives it out again. In the memory of the guests its whole frame of 2 MiB goes out of use until the next start.
 - The addresses go to `CRANMEM.DAT` on the EFI partition. The [file](../crates/cranos-boot-info/src/bad_memory.rs) has a checksum and at most 64 ranges with 4096 pages. It names the memory modules by a number from their SMBIOS records, so a list of other modules has no effect.

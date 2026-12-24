@@ -27,6 +27,8 @@ pub enum Loss {
     NotWritten,
     /// The computer needed the RAM, and the disk has no copy.
     RamFull,
+    /// The program ended with an error before it showed a window.
+    Failed,
 }
 
 impl Loss {
@@ -40,6 +42,7 @@ impl Loss {
             Self::DiskFull => format!("{label} starts new next time, because the disk has no place for its memory."),
             Self::NotWritten => format!("{label} starts new next time, because CranOS could not write its memory."),
             Self::RamFull => format!("{label} starts new next time, because the computer needed its memory."),
+            Self::Failed => format!("{label} starts new next time, because it could not go on with its saved memory."),
         };
         format!("{why} Text that you did not save in it before is gone.")
     }

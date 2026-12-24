@@ -11,6 +11,7 @@ fn each_reason_names_the_program_and_the_lost_text() {
         (Loss::DiskFull, "Notes starts new next time, because the disk has no place for its memory."),
         (Loss::NotWritten, "Notes starts new next time, because CranOS could not write its memory."),
         (Loss::RamFull, "Notes starts new next time, because the computer needed its memory."),
+        (Loss::Failed, "Notes starts new next time, because it could not go on with its saved memory."),
     ];
     for (loss, why) in reasons {
         assert_eq!(loss.text("Notes"), format!("{why} Text that you did not save in it before is gone."));

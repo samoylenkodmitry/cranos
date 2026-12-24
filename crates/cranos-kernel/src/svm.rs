@@ -6005,6 +6005,13 @@ pub async fn run_installed_with_handoff(
                     serial_tail.trim(),
                 );
             }
+            if res.is_err()
+                && !is_base_template
+                && !crate::live_window::has_shown(id, None)
+                && !crate::vm_snapshot_host::has_app_snapshot(&app_key)
+            {
+                crate::vm_snapshot_host::tell_loss(&app_key, Loss::Failed);
+            }
             if !retry_clean_from_cold {
                 drop(direct_gpu_lease);
                 let res = res?;

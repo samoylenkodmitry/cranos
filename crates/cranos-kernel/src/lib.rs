@@ -8,10 +8,13 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod battery;
 mod blk_channel;
 mod block;
 mod boot_slots;
 mod boot_trace;
+mod brightness;
+mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
@@ -72,6 +75,7 @@ mod net;
 mod net_tasks;
 mod npt;
 mod ntfs;
+mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
@@ -87,6 +91,7 @@ mod gpu_compositor;
 mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
+mod open_wait;
 mod openai;
 mod pal;
 mod pass_time;
@@ -163,6 +168,7 @@ use core::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
+use cranos_runtime::acpi_events::Event;
 use cranos_runtime::session_end::{Goal, Origin};
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
@@ -2551,6 +2557,8 @@ fn kernel_main(
     let mut last_temp_disk_rev = svm_uefi::temp_disk_revision();
     let mut check_windows_notices = true;
     let mut last_net_rev = net::interfaces_revision();
+    buttons::init();
+    let mut brightness_key = None;
     let mut last_host_diag = if power::snapshot().is_hypervisor {
         ui.debug_summary()
     } else {
@@ -6554,6 +6562,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::CancelEnd(panel) => session_end::cancel(panel),
+                UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
             }
         }
@@ -6850,6 +6859,7 @@ fn kernel_main(
         );
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= open_wait::poll(&shared) | notices::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();
@@ -6898,6 +6908,31 @@ fn kernel_main(
                 s.notify();
                 force_render = true;
             }
+        }
+        match buttons::poll(cpu::now_nanos()) {
+            Some(Event::Brighter) => brightness_key = Some(true),
+            Some(Event::Darker) => brightness_key = Some(false),
+            Some(Event::PowerButton) => shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff)),
+            Some(Event::SleepButton | Event::Lid) | None => {}
+        }
+        let looks_at_brightness = shared.borrow().desktop.power_menu_open || brightness_key.is_some();
+        let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness);
+        // The first press waits until the GPU has told its brightness.
+        if let Some(percent) = brightness_key.and_then(brightness::step) {
+            brightness_key = None;
+            let mut s = shared.borrow_mut();
+            s.desktop.show_toast(format!("Brightness {percent} %"), cpu::now_nanos());
+            s.notify();
+        }
+        if new_brightness {
+            shared.borrow_mut().notify();
+        }
+        if let Some(change) = battery::poll(cpu::now_nanos()) {
+            let mut s = shared.borrow_mut();
+            if let Some(warning) = change.warning {
+                s.desktop.show_toast_for(warning, cpu::now_nanos(), 12_000_000_000);
+            }
+            s.notify();
         }
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
         if power::tick(busy_streaming) {
@@ -7137,6 +7172,11 @@ fn kernel_main(
                 mem::release_model_arena();
             }
             cpu::finish(goal);
+        }
+        if let Some(action) = session_end::take_show() {
+            let mut s = shared.borrow_mut();
+            s.actions.push(action);
+            s.notify();
         }
         let panels = session_end::panels();
         if panels != end_panels {

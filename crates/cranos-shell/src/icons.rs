@@ -167,11 +167,27 @@ pub enum Symbol {
     Sun,
     Moon,
     Info,
+    Bell,
+    /// The charge in quarters.
+    Battery(u8),
+    BatteryCharging,
 }
+
+/// The case of a battery and its pole.
+const CASE: Op = Op::Frame(1.6, 6.8, 18.6, 10.4, 2.6);
+const POLE: Op = Op::Block(21.2, 10.0, 1.4, 4.0, 0.7);
 
 impl Symbol {
     fn ops(self) -> &'static [Op] {
         match self {
+            Self::Battery(0) => &[CASE, POLE],
+            Self::Battery(1) => &[CASE, POLE, Block(3.8, 9.0, 3.6, 6.0, 1.0)],
+            Self::Battery(2) => &[CASE, POLE, Block(3.8, 9.0, 7.1, 6.0, 1.0)],
+            Self::Battery(3) => &[CASE, POLE, Block(3.8, 9.0, 10.6, 6.0, 1.0)],
+            Self::Battery(_) => &[CASE, POLE, Block(3.8, 9.0, 14.2, 6.0, 1.0)],
+            Self::BatteryCharging => &[
+                CASE, POLE, Fill("M 12.4 7.8 L 7.2 12.8 L 10.4 12.8 L 9.4 16.2 L 14.6 11.2 L 11.4 11.2 Z"),
+            ],
             // A crane: neck, head and one wing. It is the mark of CranOS.
             Self::Logo => &[Fill(
                 "M 3 20 C 6 15 9 13 12.5 12.6 C 14.8 12.3 15.8 10.6 15.6 8.4 C 15.4 5.4 17 3.4 19.2 3.6 \
@@ -296,6 +312,10 @@ impl Symbol {
             ],
             Self::Moon => &[Line("M 19.8 14.4 C 13 17.4 6.6 11 9.6 4.2 C -1.4 8.4 5.2 24.4 19.8 14.4 Z")],
             Self::Info => &[Ring(12.0, 12.0, 8.8), Dot(12.0, 7.8, 1.2), Line("M 12 11.4 V 16.6")],
+            Self::Bell => &[
+                Line("M 4 17 C 6 15.4 6.4 13.4 6.4 10.6 C 6.4 2.4 17.6 2.4 17.6 10.6 C 17.6 13.4 18 15.4 20 17 Z"),
+                Line("M 9.8 20 C 11 21.2 13 21.2 14.2 20"),
+            ],
         }
     }
 
@@ -636,7 +656,7 @@ pub fn FileIconView(kind: FileKind, side: f32) {
 mod tests {
     use super::*;
 
-    const ALL: [Symbol; 51] = [
+    const ALL: [Symbol; 57] = [
         Symbol::More,
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
         Symbol::Ethernet, Symbol::EthernetOff,
@@ -646,7 +666,8 @@ mod tests {
         Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
-        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info,
+        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info, Symbol::Battery(0), Symbol::Battery(1),
+        Symbol::Battery(2), Symbol::Battery(3), Symbol::Battery(4), Symbol::BatteryCharging,
     ];
 
     #[test]

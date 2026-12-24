@@ -242,6 +242,8 @@ pub enum UiAction {
     EndSession(Goal),
     /// Keeps the programs of this panel. See [`crate::session_end::panels`].
     CancelEnd(u64),
+    /// Brings the next program of this panel to the front that waits for the person.
+    ShowWaiting(u64),
     /// Goes on without the programs and the disks on this panel.
     EndAnyway(u64),
 }

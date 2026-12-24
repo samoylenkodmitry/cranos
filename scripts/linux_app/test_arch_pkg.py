@@ -709,6 +709,34 @@ def test_a_click_on_a_link_goes_to_the_desktop():
         assert arch_pkg.discover_desktop_app(["/usr/share/applications/cranos-open.desktop"], root=tree) is None
 
 
+def test_messages_go_to_the_desktop():
+    import build as linux_build
+
+    service = "cranos/bus/org.freedesktop.Notifications.service"
+    with tempfile.TemporaryDirectory() as tmp:
+        tree, prebuilt = Path(tmp) / "tree", Path(tmp) / "prebuilt"
+        tree.mkdir()
+        prebuilt.mkdir()
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+        copied = []
+        img.binary = lambda src, dst=None: copied.append(dst or str(src))
+        with mock.patch.object(Path, "is_file", return_value=False):
+            img.messages(Path(tmp))
+        # An older builder has no helper. Its images have no bus, as before.
+        img.messages(Path(tmp))
+        assert copied == [] and not (tree / service).exists()
+
+        (prebuilt / "cranos_notify").write_text("helper")
+        is_file = Path.is_file
+        with mock.patch.object(Path, "is_file", lambda p: str(p) == "/usr/bin/dbus-daemon" or is_file(p)):
+            img.messages(Path(tmp))
+        assert copied == ["/usr/bin/dbus-daemon", "cranos_notify"]
+        assert "Exec=/mnt/cranos_notify\n" in (tree / service).read_text()
+        conf = (tree / "cranos/bus.conf").read_text()
+        # A package with its own message service must not take the messages.
+        assert conf.index("<servicedir>/mnt/cranos/bus<") < conf.index("<standard_session_servicedirs/>")
+
+
 def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
     import os
     import shutil

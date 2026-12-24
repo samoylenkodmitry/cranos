@@ -1,6 +1,9 @@
 //! CPU pixels and input for one live surface. No guest pointer crosses a yield.
 use alloc::{collections::VecDeque, vec::Vec};
 
+/// Maximum width and height accepted for one desktop surface frame.
+pub const MAX_SURFACE_W: u32 = 3840;
+pub const MAX_SURFACE_H: u32 = 2160;
 /// Maximum characters in one desktop text submission.
 pub const MAX_TEXT_CHARS: usize = 256;
 /// One full text request can arrive between guest polls. A shifted character of
@@ -178,8 +181,8 @@ impl Channel {
         if id != self.id {
             return false;
         }
-        if !(1..=1920).contains(&width)
-            || !(1..=1080).contains(&height)
+        if !(1..=MAX_SURFACE_W).contains(&width)
+            || !(1..=MAX_SURFACE_H).contains(&height)
             || pixels.len() != width as usize * height as usize * 4
         {
             self.reject();

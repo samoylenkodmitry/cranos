@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::document::hidden_start;
-use cranos_runtime::intent::{IntentTarget, IntentVerb};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
@@ -24,9 +23,6 @@ use crate::{live_window, storage_bridge, vfs_ro};
 /// An image with this file has a file bridge that can write.
 const WRITE_MARKER: &str = "cran-document-write-v1";
 const OLD_BRIDGE: &str = "The program still runs with older CranOS tools. Quit it and open the file again.";
-/// The storage service starts in this time. After it the document opens only for reading.
-const SERVICE_WAIT_NS: u64 = 25_000_000_000;
-
 /// How a program gets a file.
 pub enum Access {
     Change,
@@ -90,14 +86,6 @@ fn taken(target: &HostVfsTarget, guest: Option<Binding>) -> Option<String> {
     Some(format!("{} can change it now.", live_window::trusted_label(writer, 0)))
 }
 
-/// An open request that waits for the storage service.
-struct Waiting {
-    path: String,
-    verb: Option<IntentVerb>,
-    target: IntentTarget,
-    until_ns: u64,
-}
-
 /// Hidden files that no program needs any more.
 struct Clean {
     vol: String,
@@ -122,23 +110,13 @@ const MAX_CLEAN: usize = 64;
 struct Queue {
     /// Guests with an older bridge. The person already read that the program can change the file.
     old: Vec<Binding>,
-    waiting: Vec<Waiting>,
     clean: VecDeque<Clean>,
     ticket: Option<RpcTicket>,
 }
 
 static QUEUE: SpinMutex<Queue> =
-    SpinMutex::new(Queue { old: Vec::new(), waiting: Vec::new(), clean: VecDeque::new(), ticket: None });
+    SpinMutex::new(Queue { old: Vec::new(), clean: VecDeque::new(), ticket: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
-
-/// Opens the file when the storage service runs.
-pub fn open_later(path: &str, verb: Option<IntentVerb>, target: IntentTarget) -> Result<(), String> {
-    crate::tools::start_storage_service_vm()?;
-    let until_ns = now_nanos().saturating_add(SERVICE_WAIT_NS);
-    QUEUE.lock().waiting.push(Waiting { path: path.into(), verb, target, until_ns });
-    BUSY.store(true, Ordering::Release);
-    Ok(())
-}
 
 /// The first message said that the program can change the file. This one corrects it.
 pub fn tell_old_bridge(guest: Binding) {
@@ -174,31 +152,19 @@ pub fn poll(shared: &Shared) -> bool {
     if !BUSY.load(Ordering::Acquire) {
         return false;
     }
-    let ready = storage_bridge::is_service_ready();
-    let now = now_nanos();
     poll_clean();
-    let (old, opened): (Vec<Binding>, Vec<Waiting>) = {
+    let old: Vec<Binding> = {
         let mut queue = QUEUE.lock();
-        let old = core::mem::take(&mut queue.old);
-        let opened = queue.waiting.extract_if(.., |w| ready || now >= w.until_ns).collect();
-        BUSY.store(!queue.waiting.is_empty() || !queue.clean.is_empty(), Ordering::Release);
-        (old, opened)
+        BUSY.store(!queue.clean.is_empty(), Ordering::Release);
+        core::mem::take(&mut queue.old)
     };
-    let changed = !opened.is_empty() || !old.is_empty();
-    for guest in old {
+    for &guest in &old {
         let mut s = shared.borrow_mut();
         let text = format!("{} can only read the file. {OLD_BRIDGE}", live_window::trusted_label(guest, 0));
-        s.desktop.show_toast(text, now);
+        s.desktop.show_toast(text, now_nanos());
         s.notify();
     }
-    for w in opened {
-        if let Err(reason) = crate::intents::dispatch_after_wait(&w.path, w.verb, w.target, shared) {
-            let mut s = shared.borrow_mut();
-            s.desktop.show_toast(reason, now);
-            s.notify();
-        }
-    }
-    changed
+    !old.is_empty()
 }
 
 /// Sends one request at a time. A volume that went away ends its work.

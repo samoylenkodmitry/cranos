@@ -91,6 +91,8 @@ struct cranos_init_cfg {
     const char *wl_headless_bin;
     const char *xwayland_bin;
     const char *x11_sock_path;
+    const char *x11_ready_path;
+    const char *x11_randr_lib;
     const char *ctl_fifo_path;
     const char *first_present_path;
     const char *output_path;
@@ -130,6 +132,8 @@ static const struct cranos_init_cfg PROD_CFG = {
     .wl_headless_bin = "/mnt/wl_headless",
     .xwayland_bin = "/usr/bin/Xwayland",
     .x11_sock_path = "/tmp/.X11-unix/X0",
+    .x11_ready_path = "/tmp/cranos-x11-ready",
+    .x11_randr_lib = NULL,
     .ctl_fifo_path = "/tmp/cranos-ctl.fifo",
     .first_present_path = "/tmp/cranos-first-present",
     .output_path = "/tmp/output",
@@ -1345,16 +1349,47 @@ static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     return 0;
 }
 
+static int x11_randr_enabled(const struct cranos_init_cfg *cfg) {
+    char marker[320];
+    snprintf(marker, sizeof(marker), "%s/etc/cran-x11-randr-v1", cfg->mnt_dir);
+    if (!path_is_reg_file(marker)) return 0;
+    if (cfg->x11_randr_lib) return path_exists(cfg->x11_randr_lib);
+    return path_exists("/usr/lib/libXrandr.so.2") ||
+           path_exists("/usr/lib64/libXrandr.so.2") ||
+           path_exists("/usr/lib/x86_64-linux-gnu/libXrandr.so.2");
+}
+
+static void wait_for_x11_ready(pid_t bridge, const char *ready_path, int timeout_ms) {
+    int64_t deadline = init_mono_ms() + timeout_ms;
+    while (init_mono_ms() < deadline) {
+        if (path_exists(ready_path)) return;
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        int rc = waitid(P_PID, (id_t)bridge, &si, WEXITED | WNOHANG | WNOWAIT);
+        if ((rc == 0 && si.si_pid == bridge) || (rc < 0 && errno != EINTR)) return;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+}
+
 /* Native X11 session launcher matching session.sh keep-alive & exit-10/13/14 contracts. */
 static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char *prog) {
     if (prepare_session_process(cfg) != 0) return 126;
+
+    int use_randr = x11_randr_enabled(cfg);
+    char ready_buf[320];
+    const char *ready_path = cfg->x11_ready_path;
+    if (!ready_path || !ready_path[0]) {
+        snprintf(ready_buf, sizeof(ready_buf), "%s/cranos-x11-ready", cfg->tmp_dir);
+        ready_path = ready_buf;
+    }
 
     pid_t server = fork();
     if (server < 0) return 10;
     if (server == 0) {
         char *argv[] = {
             (char *)cfg->xvfb_bin, ":0",
-            "-screen", "0", "1120x700x24",
+            "-screen", "0", use_randr ? "3840x2160x24" : "1120x700x24",
             "-nolisten", "tcp", "-noreset",
             "-extension", "GLX",
             NULL,
@@ -1369,17 +1404,24 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
         return 10;
     }
 
+    if (use_randr) (void)unlink(ready_path);
     pid_t bridge = fork();
     if (bridge < 0) {
         terminate_and_reap_child(server, 200);
         return 13;
     }
     if (bridge == 0) {
+        if (use_randr) {
+            const char *geom = getenv("CRANOS_X11_GEOMETRY");
+            setenv("CRANOS_X11_INIT_MODE", (geom && geom[0]) ? geom : "1120x700", 1);
+            setenv("CRANOS_X11_READY", ready_path, 1);
+        }
         char *argv[] = { (char *)cfg->x11_bin, NULL };
         execv(argv[0], argv);
         _exit(127);
     }
     write_pid_file(cfg->x11_pid_path, bridge);
+    if (use_randr) wait_for_x11_ready(bridge, ready_path, 1000);
 
     struct session_supervisor sess;
     memset(&sess, 0, sizeof(sess));
@@ -1628,6 +1670,29 @@ static int run_vfs_daemon(const struct cranos_init_cfg *cfg, int rw) {
     return 0;
 }
 
+/* Makes the socket of the session bus for the programs. The daemon starts with the first program that
+ * connects. An image without the helper has no bus. */
+static void start_session_bus(const struct cranos_init_cfg *cfg) {
+    char helper[320], path[320], address[336];
+    snprintf(helper, sizeof(helper), "%s/cranos_notify", cfg->mnt_dir);
+    snprintf(path, sizeof(path), "%s/bus", cfg->run_dir);
+    if (access(helper, X_OK) != 0) return;
+    pid_t p = fork();
+    if (p == 0) {
+        if (drop_to_unprivileged(cfg) != 0) _exit(1);
+        execl(helper, helper, "--start-bus", path, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    while (p > 0 && waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+    if (p < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return;
+    snprintf(address, sizeof(address), "unix:path=%s", path);
+    setenv("DBUS_SESSION_BUS_ADDRESS", address, 1);
+    /* Nothing in the guest reads the names of buttons aloud. */
+    setenv("NO_AT_BRIDGE", "1", 1);
+    setenv("GTK_A11Y", "none", 1);
+}
+
 static void log_init_serial(const char *line) {
     int fd = open("/dev/ttyS0", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
@@ -1735,6 +1800,8 @@ int main(int argc, char **argv) {
     if (net_rc != 0) {
         return net_rc;
     }
+
+    start_session_bus(cfg);
 
     int is_zygote = (strcmp(prog, "zygote") == 0);
     int64_t setup_ms = init_mono_ms() - t0;

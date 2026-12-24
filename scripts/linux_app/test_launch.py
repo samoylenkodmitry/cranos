@@ -3492,6 +3492,103 @@ time.sleep(15)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
 
+    def test_x11_randr_screen_and_ready_ordering_parity_with_session_sh(self) -> None:
+        server = f"#!{sys.executable}\n" + """
+import json, os, socket, sys, time
+from pathlib import Path
+Path(os.environ["ARGS_LOG"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[0] + ".socket")
+s.listen(1)
+time.sleep(5)
+"""
+        bridge = """#!/bin/bash
+printf '%s|%s\n' "${CRANOS_X11_INIT_MODE:-UNSET}" "${CRANOS_X11_READY:-UNSET}" >"$BRIDGE_ENV_LOG"
+if [[ -n ${CRANOS_X11_READY:-} ]]; then
+    sleep .08
+    echo bridge-ready >>"$ORDER_LOG"
+    : >"$CRANOS_X11_READY"
+fi
+sleep .15
+exit 0
+"""
+        client = """#!/bin/bash
+echo client-start >>"$ORDER_LOG"
+sleep .1
+"""
+        cases = (
+            ("no_marker_with_lib", False, True, {}, "1120x700x24", "UNSET", False),
+            ("marker_without_lib", True, False, {}, "1120x700x24", "UNSET", False),
+            ("marker_and_lib_default", True, True, {}, "3840x2160x24", "1120x700", True),
+            (
+                "marker_and_lib_custom_geom",
+                True,
+                True,
+                {"CRANOS_X11_GEOMETRY": "1024x640"},
+                "3840x2160x24",
+                "1024x640",
+                True,
+            ),
+        )
+        for label, has_marker, has_lib, extra_env, want_screen, want_init_mode, want_ready in cases:
+            for runner in ("session.sh", "cranos_init"):
+                with self.subTest(case=label, runner=runner), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                    root = Path(td)
+                    (root / "apps").mkdir()
+                    (root / "etc").mkdir()
+                    if has_marker:
+                        (root / "etc/cran-x11-randr-v1").write_text("1\n", encoding="utf-8")
+                    fake_lib = root / "libXrandr.so.2"
+                    if has_lib:
+                        fake_lib.write_bytes(b"")
+                    for name, text in (("Xvfb", server), ("x11", bridge), ("apps/demo.sh", client)):
+                        (root / name).write_text(text, encoding="utf-8")
+                        (root / name).chmod(0o755)
+                    args_log = root / "xvfb.args.json"
+                    bridge_log = root / "bridge.env"
+                    order_log = root / "order.log"
+                    env = {
+                        "HOME": td,
+                        "XDG_RUNTIME_DIR": td,
+                        "PATH": f"{td}:/usr/bin:/bin",
+                        "CRANOS_KEEP_ALIVE": "1",
+                        "ARGS_LOG": str(args_log),
+                        "BRIDGE_ENV_LOG": str(bridge_log),
+                        "ORDER_LOG": str(order_log),
+                        "CRANOS_TEST_XRANDR_LIB": str(fake_lib),
+                        **extra_env,
+                    }
+                    if runner == "session.sh":
+                        session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
+                        session = session.replace("/usr/bin/bash", "/bin/bash")
+                        if sys.platform == "darwin":
+                            session = session.replace("read -r -t 0.25", "read -r -t 1")
+                        script = (
+                            session.replace("/tmp/", td + "/")
+                            .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                            .replace("/mnt/", td + "/")
+                            .replace("/usr/lib/libXrandr.so.2", str(fake_lib))
+                            .replace("/usr/lib64/libXrandr.so.2", str(fake_lib))
+                            .replace("/usr/lib/x86_64-linux-gnu/libXrandr.so.2", str(fake_lib))
+                            .replace("/proc/diskstats", f"{td}/diskstats")
+                            .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
+                        )
+                        cmd = ["bash", "-c", script, "session", f"{td}/apps/demo.sh"]
+                    else:
+                        cmd = [str(self._bin), "--session", td, "demo"]
+                    res = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    xvfb_args = json.loads(args_log.read_text(encoding="utf-8"))
+                    self.assertIn(want_screen, xvfb_args, (label, runner, xvfb_args))
+                    got_init, got_ready = bridge_log.read_text(encoding="utf-8").strip().split("|")
+                    self.assertEqual(got_init, want_init_mode, (label, runner))
+                    if want_ready:
+                        self.assertNotEqual(got_ready, "UNSET", (label, runner))
+                        lines = order_log.read_text(encoding="utf-8").splitlines()
+                        self.assertEqual(lines[:2], ["bridge-ready", "client-start"], (label, runner, lines))
+                    else:
+                        self.assertEqual(got_ready, "UNSET", (label, runner))
+
 
 class OpenAgainTests(unittest.TestCase):
     """The desktop sends one more file to a program that already runs."""

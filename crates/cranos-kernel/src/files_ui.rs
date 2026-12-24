@@ -455,8 +455,13 @@ pub fn load_first(s: &mut UiShared) {
     });
 }
 
-/// Full form of the short names `/data` and `/esp`.
+/// Full form of the short names `/data` and `/esp`, and one form for the two names of a stick.
 fn full_path(path: &str) -> String {
+    if let Some((vol, rest)) = path.split_once(":/")
+        && is_stick(vol)
+    {
+        return format!("/{vol}/{rest}");
+    }
     for (short, full) in [("/data", "/data0"), ("/esp", "/esp0")] {
         if let Some(rest) = path.strip_prefix(short)
             && (rest.is_empty() || rest.starts_with('/'))

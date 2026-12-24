@@ -410,6 +410,8 @@ def many_case(tmp, args, images):
         p.d.screen("files-fifth")
         for vol in vols[:4]:
             assert p.text(f"/{vol}/shopping list.txt") == TEXT, vol
+        # The service of the disks inside the computer has its place beside four sticks.
+        start(p.client)
         assert p.text("/vol0/docs/report.txt") == "the report"
         title = next(title for title, stick in sticks.items() if stick["vol"] == vols[1])
         p.eject(vols[1], title)

@@ -1,3 +1,4 @@
+use cranos_runtime::time_zone::Zone;
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
     SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
@@ -205,6 +206,7 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
         open_file: String::from("/grants/doc.pdf"),
         launch_mounts: String::new(),
         launch_share_group: String::new(),
+        zone: None,
     };
     let raw = cookie.encode().unwrap();
     assert_eq!(raw.len(), SNAPSHOT_COOKIE_BYTES);
@@ -461,6 +463,7 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
         open_file: String::from("/grants/1/report.pdf"),
         launch_mounts: String::new(),
         launch_share_group: String::new(),
+        zone: None,
     };
     let enc_v1 = base_v1.encode_for_version(SNAPSHOT_COOKIE_VERSION).unwrap();
     assert_eq!(enc_v1.len(), SNAPSHOT_COOKIE_BYTES);
@@ -492,6 +495,18 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     assert_eq!(enc_v2.len(), SNAPSHOT_COOKIE_BYTES_V2);
     assert_eq!(cookie_version_from_header(&enc_v2), Some(SNAPSHOT_COOKIE_VERSION_V2));
     assert_eq!(SnapshotCookie::decode(&enc_v2).unwrap(), mounted_group);
+    // The zone goes only into a v2 page. A v1 page and a page of an older desktop stay valid.
+    let zoned = |zone| SnapshotCookie { zone: Some(zone), ..base_v1.clone() };
+    assert_eq!(zoned(Zone::UTC).encode().unwrap(), enc_v1[..]);
+    for zone in Zone::all().chain([Zone::UTC]) {
+        let page = zoned(zone).encode_v2().unwrap();
+        assert_eq!(SnapshotCookie::decode(&page).unwrap(), zoned(zone));
+        assert_eq!(page[..1600], base_v1.encode_v2().unwrap()[..1600]);
+    }
+    assert_eq!(enc_v2[1600..], [0; 448]);
+    let mut other = zoned(Zone::find("Asia/Tokyo").unwrap()).encode_v2().unwrap();
+    other[1608..1612].copy_from_slice(b"Mars");
+    assert_eq!(SnapshotCookie::decode(&other).unwrap(), base_v1);
     // Truncated v2 buffer is rejected.
     assert!(SnapshotCookie::decode(&enc_v2[..SNAPSHOT_COOKIE_BYTES]).is_err());
 

@@ -132,7 +132,73 @@ static void emit_test_line(const char *line) {
     fflush(stdout);
 }
 
-static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id) {
+/* The desktop writes the time zone into the reserved bytes of a v2 page. An older desktop leaves
+ * zeros there. Zone::guest_block in cranos-runtime builds the same layout. */
+struct cranos_snap_zone {
+    char     mark[8];   /* "CRNZONE1" */
+    char     name[64];  /* empty for UTC */
+    uint32_t file_len;
+    uint8_t  file[372];
+};
+_Static_assert(sizeof(struct cranos_snap_zone) == SNAPSHOT_COOKIE_RESERVED_LEN, "zone must fit the page");
+
+/* A name becomes a path below /etc/zoneinfo, so it has only the characters of zone names. */
+static int zone_name_is_safe(const char *name) {
+    const char *end = memchr(name, 0, sizeof ((struct cranos_snap_zone *)0)->name);
+    if (!end || end == name || name[0] == '/' || end[-1] == '/' || strstr(name, "//"))
+        return 0;
+    for (const char *c = name; c < end; c++)
+        if (!isalnum((unsigned char)*c) && !strchr("/_+-", *c))
+            return 0;
+    return 1;
+}
+
+/* Gives the zone of the desktop to the guest. Programs without TZ follow /etc/localtime, also while
+ * they run. launch.sh makes this link from TZ, so before launch.sh TZ names the zone too. */
+static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
+    const struct cranos_snap_zone *zone = (const void *)((const char *)c + 1600);
+    char path[96], *slash;
+    if (c->version < 2U || memcmp(zone->mark, "CRNZONE1", sizeof zone->mark) != 0)
+        return;
+    if (!zone->name[0]) {
+        /* UTC. The saved memory can have another zone. */
+        unsetenv("TZ");
+        unsetenv("TZDIR");
+        (void)unlink("/etc/localtime");
+        return;
+    }
+    if (!zone_name_is_safe(zone->name) || zone->file_len < 44 || zone->file_len > sizeof zone->file ||
+        memcmp(zone->file, "TZif", 4) != 0)
+        return;
+    snprintf(path, sizeof path, "/etc/zoneinfo/%s", zone->name);
+    (void)mkdir("/etc", 0755);
+    for (slash = strchr(path + 5, '/'); slash; slash = strchr(slash + 1, '/')) {
+        *slash = 0;
+        (void)mkdir(path, 0755);
+        *slash = '/';
+    }
+    /* A program from the saved memory can read both names now, so each change is one rename. */
+    static const char next[] = "/etc/zoneinfo/.next";
+    (void)unlink(next);
+    int fd = open(next, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return;
+    ssize_t n = write(fd, zone->file, zone->file_len);
+    if (close(fd) != 0 || n != (ssize_t)zone->file_len || rename(next, path) != 0)
+        return;
+    setenv("TZDIR", "/etc/zoneinfo", 1);
+    setenv("TZ", zone->name, 1);
+    if (before_launch)
+        return;
+    (void)unlink("/etc/.localtime");
+    if (symlink(path, "/etc/.localtime") == 0 && rename("/etc/.localtime", "/etc/localtime") == 0) {
+        unsetenv("TZ");
+        unsetenv("TZDIR");
+    }
+}
+
+static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
+                               int before_launch) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
         ts.tv_sec = (time_t)c->epoch_secs;
@@ -158,6 +224,7 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
             close(mfd);
         }
     }
+    apply_zone(c, before_launch);
     char gen_buf[32];
     snprintf(gen_buf, sizeof(gen_buf), "%llu", (unsigned long long)c->restore_gen);
     setenv("CRANOS_RESTORE_GEN", gen_buf, 1);
@@ -582,7 +649,7 @@ static void run_live_snapshot_cycle(
     if (ret == 1ULL) {
         const char *home_env = getenv("CRANOS_HOME");
         int preserve_machine_id = (home_env && strcmp(home_env, "1") == 0);
-        apply_clone_cookie(cookie, preserve_machine_id);
+        apply_clone_cookie(cookie, preserve_machine_id, 0);
     }
 
     /* 8. Rebind virtio_gpu against the fresh host Venus grant and restore node permissions. */
@@ -978,7 +1045,7 @@ static int run_base_template(void) {
     int64_t t_wake0 = mono_ms();
     unsetenv("CRANOS_OPEN_URL");
     unsetenv("CRANOS_OPEN_FILE");
-    apply_clone_cookie(cookie, 0);
+    apply_clone_cookie(cookie, 0, 1);
     export_base_launch_flags(cookie);
 
     /* Probe and bind only the VirtIO-MMIO devices actually attached for this clone
@@ -1048,6 +1115,45 @@ static int run_base_template(void) {
     return 127;
 }
 
+static void zone_now(char *zone, size_t size) {
+    time_t now = time(NULL);
+    struct tm *local = localtime(&now);
+    zone[0] = 0;
+    if (local)
+        (void)strftime(zone, size, "%Z%z", local);
+}
+
+/* A program of the test start that already runs at the save. Its answer comes after the wake. */
+struct kept_program {
+    int ask, answer;
+};
+
+static struct kept_program keep_program(const char *tz) {
+    struct kept_program kept = {-1, -1};
+    int ask[2], answer[2];
+    if (pipe(ask) != 0 || pipe(answer) != 0)
+        return kept;
+    if (fork() == 0) {
+        char zone[32], go;
+        if (tz)
+            setenv("TZ", tz, 1);
+        zone_now(zone, sizeof(zone));
+        if (read(ask[0], &go, 1) != 1)
+            _exit(1);
+        zone_now(zone, sizeof(zone));
+        _exit(write(answer[1], zone, sizeof(zone)) != sizeof(zone));
+    }
+    kept.ask = ask[1];
+    kept.answer = answer[0];
+    return kept;
+}
+
+static void ask_program(struct kept_program kept, char *zone, size_t size) {
+    zone[0] = 0;
+    if (write(kept.ask, "", 1) == 1 && read(kept.answer, zone, size) <= 0)
+        zone[0] = 0;
+}
+
 int main(int argc, char **argv) {
     int exit_after_capture = 0;
     int test_init = 0;
@@ -1099,6 +1205,13 @@ int main(int argc, char **argv) {
         prewarm_configured_paths();
     }
 
+    struct kept_program without_tz = {-1, -1}, with_tz = {-1, -1};
+    if (test_init) {
+        /* A fork makes the pages of the parent read-only, so it comes before the cookie. */
+        without_tz = keep_program(NULL);
+        with_tz = keep_program("OLD+3");
+    }
+
     /* Page-aligned writable cookie page so SVM packet_page() translates cleanly. */
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -1114,6 +1227,8 @@ int main(int argc, char **argv) {
     /* Scratch page pre-populated before capture to prove per-clone CoW memory isolation. */
     uint64_t *scratch = NULL;
     if (test_init) {
+        /* The zone of an older start. A wake must replace it. */
+        setenv("TZ", "OLD+3", 1);
         if (posix_memalign((void **)&scratch, 4096, 4096) == 0 && scratch) {
             scratch[0] = 0x55AA55AA12345678ULL;
         }
@@ -1123,7 +1238,7 @@ int main(int argc, char **argv) {
     uint64_t ret = vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
 
     if (ret == 1ULL) {
-        apply_clone_cookie(cookie, 0);
+        apply_clone_cookie(cookie, 0, 0);
         if (test_init) {
             uint64_t before = scratch ? scratch[0] : 0ULL;
             if (scratch) {
@@ -1131,13 +1246,20 @@ int main(int argc, char **argv) {
             }
             struct timespec now_rt = {0, 0};
             (void)clock_gettime(CLOCK_REALTIME, &now_rt);
-            char msg[960];
+            char zone[32], kept[32], kept_tz[32];
+            zone_now(zone, sizeof(zone));
+            ask_program(without_tz, kept, sizeof(kept));
+            ask_program(with_tz, kept_tz, sizeof(kept_tz));
+            char msg[1152];
             snprintf(msg, sizeof(msg),
-                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx url=%s file=%s before=%016llx after=%016llx",
+                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx zone=%s kept=%s kept_tz=%s url=%s file=%s before=%016llx after=%016llx",
                      (unsigned long long)cookie->restore_gen,
                      (unsigned long long)cookie->epoch_secs,
                      (long long)now_rt.tv_sec,
                      (unsigned long long)cookie->rng64[0],
+                     zone,
+                     kept,
+                     kept_tz,
                      cookie->open_url,
                      cookie->open_file,
                      (unsigned long long)before,

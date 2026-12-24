@@ -344,6 +344,10 @@ struct fuse_dirent {
 #define FUSE_MAX_PAGES (1U << 22)
 #endif
 
+#ifndef FUSE_BIG_WRITES
+#define FUSE_BIG_WRITES (1U << 5)
+#endif
+
 _Static_assert(sizeof(struct fuse_in_header) == 40, "fuse_in_header ABI size");
 _Static_assert(sizeof(struct fuse_out_header) == 16, "fuse_out_header ABI size");
 _Static_assert(sizeof(struct fuse_attr) == 88, "fuse_attr ABI size");
@@ -1082,7 +1086,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.max_readahead = init_in.max_readahead < VFS_MAX_READ_REPLY
                                 ? init_in.max_readahead
                                 : VFS_MAX_READ_REPLY;
-        out.flags = (init_in.flags & FUSE_MAX_PAGES);
+        /* Without big writes the guest cuts each write into requests of 4 KiB. */
+        out.flags = (init_in.flags & (FUSE_MAX_PAGES | FUSE_BIG_WRITES));
         out.max_background = 4;
         out.congestion_threshold = 2;
         out.max_write = st->rw_enabled ? VFS_MAX_WRITE_REQ : 4096u;
@@ -1155,6 +1160,15 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         uint32_t magic = st->rw_enabled ? VFS2_MAGIC : VFS_MAGIC;
         err = vfs_rpc_ex(magic, VFS_OP_STAT, 0, 0, 0, child_path, NULL, 0,
                          &size, &flags, &mode, &mtime, NULL, 0, NULL);
+        if (err == -ENOENT && top_folder_len(child_path) > 0) {
+            /* An answer without a node: the guest keeps it as long as it keeps a found name. A granted
+             * file can appear at any time, so the guest asks for it again. */
+            struct fuse_entry_out none;
+            memset(&none, 0, sizeof(none));
+            none.entry_valid = 1;
+            write_reply(resp_buf, resp_cap, in.unique, 0, &none, sizeof(none), resp_len_out);
+            return;
+        }
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0,
                         resp_len_out);

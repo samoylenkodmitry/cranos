@@ -407,9 +407,18 @@ def installs(p):
             return found if found["presence"] == "ready" else None
 
         assert wait_for("look at pkgbuilder.img", builder, 60)["venus"], "it has no Venus driver"
+    def leads():
+        """Look into the list of messages for the way to the first program."""
+        d.press(tag="bar:notices")
+        texts = [c["label"] for c in d.controls(window="__notices")]
+        d.press(tag="bar:notices")
+        return any("Choose your first program" in text for text in texts)
+
     with steps("install a browser"):
+        assert leads() == (not p.catalog()), "the message about the first program is wrong before the install"
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
+        wait_for("end of the message about the first program", lambda: not leads(), 20)
     with steps("install a second program into the same container", needs=["install a browser"]):
         steps.ready()
         second = kept[1] or p.install(args.second, into=browser["label"])

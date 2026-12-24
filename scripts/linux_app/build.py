@@ -581,8 +581,11 @@ ctl.!default {
         self.binary(vfs_bin, "vfs_ro")
         self.module(release, "fuse")
         self.write("etc/cran-vfs-ro-v1", "1\n")
-        if b"cran-vfs-daemon-v1" in Path(vfs_bin).read_bytes():
+        code = Path(vfs_bin).read_bytes()
+        if b"cran-vfs-daemon-v1" in code:
             self.write("etc/cran-vfs-daemon-v1", "1\n")
+        if b"cran-document-write-v1" in code:
+            self.write("cran-document-write-v1", "1\n")
 
     def install_dxvk(self, dxvk_dir):
         """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""

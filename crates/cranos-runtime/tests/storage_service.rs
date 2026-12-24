@@ -1,6 +1,6 @@
 use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, FileMap, FsKind, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
+    CLAIMED_WRITE, FileMap, FsKind, FsProbe, PartitionDesc, PartitionOwner, STORAGE_PART_MMIO_BASE,
     STORAGE_PART_MMIO_STRIDE, StorageLeaseTable, VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled,
     parts_from_bytes, parts_to_bytes,
 };
@@ -16,6 +16,7 @@ fn make_part(vol: &str, disk: usize, start: u64, len: u64, fs: FsKind, is_esp: b
         fs_kind: fs,
         is_esp,
         writable_backing: disk == 0,
+        volume_id: Vec::new(),
     }
 }
 
@@ -303,4 +304,29 @@ fn an_unmounted_ext4_has_no_change_in_its_journal() {
         other[at] = value;
         assert!(!ext4_is_settled(&other), "{at:#x}");
     }
+}
+
+/// The places come from volumes of the usual Linux tools. `blkid` shows the same numbers.
+#[test]
+fn a_volume_keeps_its_number() {
+    let id: Vec<u8> = (1..=16).collect();
+    let mut ext4 = FsProbe::EMPTY;
+    ext4.off_1024[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+    ext4.off_1024[0x68..0x78].copy_from_slice(&id);
+    assert_eq!((ext4.kind(), ext4.volume_id()), (FsKind::Ext4, &id[..]));
+
+    let mut btrfs = FsProbe::EMPTY;
+    btrfs.off_65536[64..72].copy_from_slice(b"_BHRfS_M");
+    btrfs.off_65536[0x20..0x30].copy_from_slice(&id);
+    assert_eq!((btrfs.kind(), btrfs.volume_id()), (FsKind::Btrfs, &id[..]));
+
+    for (kind, at) in [(&b"FAT32"[..], 0x43), (b"FAT16", 0x27)] {
+        let mut fat = FsProbe::EMPTY;
+        fat.off_0[510..].copy_from_slice(&[0x55, 0xAA]);
+        fat.off_0[at..at + 4].copy_from_slice(&id[..4]);
+        let name = if at == 0x43 { 82 } else { 54 };
+        fat.off_0[name..name + 5].copy_from_slice(kind);
+        assert_eq!((fat.kind(), fat.volume_id()), (FsKind::Vfat, &id[..4]));
+    }
+    assert!(FsProbe::EMPTY.volume_id().is_empty());
 }

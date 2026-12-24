@@ -57,6 +57,13 @@ pub const OP_FALLOCATE: u16 = 17;
 pub const OP_HOME_MARK: u16 = 18;
 /// The desktop writes this file past its file system, or it stops doing so.
 pub const OP_CLAIM_FILE: u16 = 19;
+/// Only the desktop sends this request. A new complete file becomes the document in one step.
+pub const OP_REPLACE: u16 = 20;
+/// `OP_REPLACE`: the old content gets the name of the new file. The answer is 1 when it has it.
+pub const REPLACE_KEEP_OLD: u32 = 1;
+/// `OP_STAT`: the bridge in the guest can save a document. It says so in each request, because a
+/// program from kept memory can come back with an older bridge.
+pub const STAT_CAN_SAVE: u64 = 1;
 /// Service-internal opcode instructing `storage-service` to `sync()` and cleanly `umount` all volumes.
 pub const OP_SYNC_UNMOUNT: u16 = 250;
 
@@ -171,7 +178,8 @@ pub enum VfsRequest {
 /// Full POSIX RO+RW request decoded from a `VFS2` (or legacy `VFS1`) shared-memory RPC buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vfs2Request {
-    Stat { path: String },
+    /// `can_save` tells if the bridge can save a document.
+    Stat { path: String, can_save: bool },
     ReadDir { path: String, cursor: u64 },
     Read { path: String, offset: u64, max_len: u32 },
     Write { path: String, offset: u64, flags: u32, data: Vec<u8> },
@@ -971,7 +979,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
         return Ok((
             VFS_MAGIC,
             match req {
-                VfsRequest::Stat { path } => Vfs2Request::Stat { path },
+                VfsRequest::Stat { path } => Vfs2Request::Stat { path, can_save: false },
                 VfsRequest::ReadDir { path, cursor } => Vfs2Request::ReadDir { path, cursor },
                 VfsRequest::Read {
                     path,
@@ -1010,6 +1018,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
     let req = match op {
         OP_STAT => Vfs2Request::Stat {
             path: single_path()?,
+            can_save: arg0 & STAT_CAN_SAVE != 0,
         },
         OP_READDIR => Vfs2Request::ReadDir {
             path: single_path()?,

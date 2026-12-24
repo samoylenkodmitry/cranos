@@ -250,10 +250,14 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Err(())
         })?;
     let Some(disk) = disk else {
-        if let (Request::Read(..), Some(number)) = (&request, crate::block::usb_number(index)) {
-            return Ok(Started::Usb(crate::xhci::read(number, offset, len)));
+        if let Some(number) = crate::block::usb_number(index) {
+            return Ok(Started::Usb(match request {
+                Request::Read(..) => crate::xhci::read(number, offset, len),
+                Request::Write(_, data) => crate::xhci::write(number, offset, data),
+                Request::Flush => crate::xhci::flush(number),
+            }));
         }
-        // Only NVMe disks accept writes.
+        // SATA disks accept no writes.
         return Err(match request {
             Request::Read(..) => {
                 let mut data = vec![0; len];

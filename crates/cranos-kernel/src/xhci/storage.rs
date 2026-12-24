@@ -160,15 +160,42 @@ impl Drop for Answer {
     }
 }
 
+/// What a caller wants from a stick.
+enum Job {
+    Read { offset: u64, len: usize },
+    Write { offset: u64, data: Vec<u8> },
+    Flush,
+    /// Asks the stick whether it refuses changes. The answer has one byte then.
+    AskLock,
+    Stop,
+}
+
+impl Job {
+    async fn run(self, link: &mut Link<Side>, shape: &Shape) -> Outcome {
+        match self {
+            Self::Read { offset, len } => return usb_storage::read(link, shape, offset, len).await,
+            Self::Write { offset, data } => usb_storage::write(link, shape, offset, &data).await?,
+            Self::Flush => usb_storage::flush(link).await?,
+            Self::AskLock => return usb_storage::is_locked(link).await.map(|locked| vec![0; usize::from(locked)]),
+            Self::Stop => usb_storage::stop(link).await?,
+        }
+        Ok(Vec::new())
+    }
+
+    /// A stick never does these jobs before a person changes something on it.
+    const fn is_change(&self) -> bool {
+        matches!(self, Self::Write { .. } | Self::Flush)
+    }
+}
+
 struct Request {
-    offset: u64,
-    len: usize,
+    job: Job,
     answer: Answer,
 }
 
 enum Done {
     Opened(Result<Shape, Fault>),
-    Read(Answer, Outcome),
+    Worked(Answer, Outcome),
 }
 
 /// The event that ends the present order.
@@ -209,6 +236,8 @@ pub(super) struct Stick {
     queue: VecDeque<Request>,
     /// A caller waited in vain. No other caller waits before the stick works again.
     stuck: bool,
+    /// A person allowed changes on this stick.
+    changes: bool,
 }
 
 impl Stick {
@@ -238,14 +267,15 @@ impl Stick {
                 Some(Box::pin(async move { Done::Opened(usb_storage::open(&mut link).await) }))
             }
             State::Open(shape) => loop {
-                let Some(Request { offset, len, answer }) = self.queue.pop_front() else {
+                let Some(Request { job, answer }) = self.queue.pop_front() else {
                     break None;
                 };
-                if answer.has_reader() {
+                // Nobody waits for a read any more. A write goes on.
+                if answer.has_reader() || job.is_change() {
                     let shape = shape.clone();
                     break Some(Box::pin(async move {
-                        let outcome = usb_storage::read(&mut link, &shape, offset, len).await;
-                        Done::Read(answer, outcome)
+                        let outcome = job.run(&mut link, &shape).await;
+                        Done::Worked(answer, outcome)
                     }));
                 }
             },
@@ -258,11 +288,12 @@ impl Stick {
         self.work = None;
         self.waits = Waits::Nothing;
         let State::Opens { tries, .. } = self.state else {
-            if let Done::Read(answer, outcome) = done {
+            if let Done::Worked(answer, outcome) = done {
                 self.stuck &= outcome.is_err();
                 if outcome == Err(Fault::Changed) {
                     self.queue.clear();
                     self.number = new_number();
+                    self.changes = false;
                     self.state = State::Opens { tries: 0, next: now };
                     kprintln!("[xhci] The USB disk on port {} has another card", format_port(self.port, self.route));
                 }
@@ -543,6 +574,7 @@ impl XhciController {
             work: None,
             queue: VecDeque::new(),
             stuck: false,
+            changes: false,
         });
         self.record_bound_slot(route, slot);
         ProbeOutcome::Bound(slot)
@@ -602,15 +634,17 @@ pub fn keeps_awake() -> bool {
     sticks().any(|stick| !matches!(stick.waits, Waits::Nothing) && now.saturating_sub(stick.asked) < AWAKE)
 }
 
-fn submit(number: usize, offset: u64, len: usize, first: bool) -> Reply {
+/// Gives a stick a job for later turns of the desktop core.
+fn submit(number: usize, job: Job, first: bool) -> Reply {
     let (answer, reply) = Answer::new();
     let stick = sticks().find(|stick| stick.number == number && stick.shape().is_some());
     if let Some(stick) = stick.filter(|_| crate::core_tls::is_bsp()) {
-        let request = Request { offset, len, answer };
-        if first {
-            stick.queue.push_front(request);
+        if job.is_change() && !stick.changes {
+            answer.give(Err(Fault::Locked));
+        } else if first {
+            stick.queue.push_front(Request { job, answer });
         } else {
-            stick.queue.push_back(request);
+            stick.queue.push_back(Request { job, answer });
         }
     }
     reply
@@ -618,7 +652,33 @@ fn submit(number: usize, offset: u64, len: usize, first: bool) -> Reply {
 
 /// Reads bytes in later turns of the desktop core.
 pub fn read(number: usize, offset: u64, len: usize) -> Reply {
-    submit(number, offset, len, false)
+    submit(number, Job::Read { offset, len }, false)
+}
+
+/// Lets the next requests change a stick. Only the first change by a person calls this.
+pub fn allow_changes(number: usize) {
+    for stick in sticks().filter(|stick| stick.number == number) {
+        stick.changes = true;
+    }
+}
+
+/// Writes whole sectors. They are safe after a [`flush`].
+pub fn write(number: usize, offset: u64, data: Vec<u8>) -> Reply {
+    submit(number, Job::Write { offset, data }, false)
+}
+
+pub fn flush(number: usize) -> Reply {
+    submit(number, Job::Flush, false)
+}
+
+/// The answer has one byte when the stick refuses changes.
+pub fn ask_lock(number: usize) -> Reply {
+    submit(number, Job::AskLock, false)
+}
+
+/// Stops a disk that turns.
+pub fn stop(number: usize) -> Reply {
+    submit(number, Job::Stop, false)
 }
 
 /// Reads bytes for a caller that cannot do other work. A stick that does not answer stops the
@@ -630,7 +690,7 @@ pub fn read_bytes(number: usize, offset: u64, target: &mut [u8]) -> Result<(), &
         if sticks().any(|stick| stick.number == number && stick.stuck) {
             return Err(SLOW);
         }
-        let reply = submit(number, at, part.len(), true);
+        let reply = submit(number, Job::Read { offset: at, len: part.len() }, true);
         let end = cpu::now_nanos().saturating_add(PATIENCE);
         let data = loop {
             if let Some(outcome) = reply.take() {

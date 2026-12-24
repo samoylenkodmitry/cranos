@@ -128,6 +128,10 @@ impl Wire for Stick {
         self.step()?;
         if let Some((at, len, status)) = self.takes.take() {
             assert_eq!(data.len(), len, "the length of the data and in the command");
+            if status.is_empty() {
+                // The stick takes the data and says nothing.
+                return Ok(len);
+            }
             let taken = if status[8] != 0 || status[9] != 0 { len / 2 } else { len };
             let at = at as usize;
             self.disk[at..at + taken].copy_from_slice(&data[..taken]);
@@ -150,7 +154,7 @@ impl Wire for Stick {
         if let Some(first) = place {
             let mut status = [b"USBS".as_slice(), &data[4..8], &[0; 5]].concat();
             match trouble {
-                Some(Trouble::Silence) => return Ok(31),
+                Some(Trouble::Silence) => status.clear(),
                 Some(Trouble::Sense(key, code)) => (self.sense, status[12]) = ((key, code), 1),
                 Some(Trouble::OldStatus) => status[4] ^= 1,
                 Some(Trouble::TakesHalf) => status[8..12].copy_from_slice(&((len / 2) as u32).to_le_bytes()),

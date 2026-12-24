@@ -80,7 +80,8 @@ class Desktop:
     def read_settings(self):
         """Every text of a page of System Settings. The list of the controls has only those on the screen.
 
-        The page stands at its start again after the call. A click on a page that still moves can miss."""
+        The page stands at its start again after the call. A click on a page that still
+        moves can miss."""
         row = self.control(tag="settings:general")
         left, top = row["x"] + row["w"], row["y"]
         at = dict(type="mouse", action="wheel", x=round(left + 100), y=round(top + 200))
@@ -102,8 +103,12 @@ class Desktop:
             last = now
             seen += now
         end = time.monotonic() + 15
-        while turn(12)[:1] != [start]:
-            assert time.monotonic() < end, ("the page does not return to its start", start, page())
+        while (now := page())[:1] != [start]:
+            assert time.monotonic() < end, ("the page does not return to its start", start, now)
+            # A page goes some points past its start and returns by itself.
+            if start[0] not in [label for label, y in now if y >= start[1]]:
+                turn(12)
+            time.sleep(0.1)
         return list(dict.fromkeys(label for label, _ in seen))
 
     def view(self, surface):

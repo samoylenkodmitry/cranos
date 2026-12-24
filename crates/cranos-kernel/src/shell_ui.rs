@@ -626,15 +626,7 @@ pub fn shortcut(action: &HotkeyAction) -> String {
     crate::system_config::effective_hotkeys()
         .into_iter()
         .find(|h| h.action == *action)
-        .and_then(|h| h.chord.encode().ok())
-        .map(|chord| {
-            let keys = chord.split('+').map(|key| {
-                let mut letters = key.chars();
-                let first = letters.next().map(|c| c.to_ascii_uppercase());
-                first.into_iter().chain(letters).collect::<String>()
-            });
-            keys.collect::<Vec<_>>().join("+")
-        })
+        .map(|h| h.chord.display_label())
         .unwrap_or_default()
 }
 
@@ -824,7 +816,7 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
     let other = 1 - d.active_ws;
     vec![
         Command::new("Applications…", change(shared, DesktopState::open_launcher)).into(),
-        Command::new("Models & GPU", act(shared, UiAction::WinOpen(AppId::Models))).into(),
+        Command::new(AppId::Models.name(), act(shared, UiAction::WinOpen(AppId::Models))).into(),
         Command::new("System Settings…", act(shared, UiAction::WinOpen(AppId::Triage))).into(),
         MenuItem::Separator,
         tile_command(shared, d),
@@ -1243,10 +1235,21 @@ fn end_symbol(goal: Goal) -> Symbol {
 fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
     let mut about = String::from("Open programs can save their work first.");
     let (width, mut height) = (300.0, 172.0);
-    let lost = crate::vm_snapshot_host::only_in_ram();
-    if !lost.is_empty() {
-        let names = lost.join(", ");
-        let line = format!("{names} will start new, because no disk has a place for the memory.");
+    let mut lost = Vec::new();
+    let programs = crate::vm_snapshot_host::only_in_ram();
+    if !programs.is_empty() {
+        let names = programs.join(", ");
+        lost.push(format!("{names} will start new, because no disk has a place for the memory."));
+    }
+    let files = shared.borrow().editor.files_in_memory();
+    if let Some((first, more)) = files.split_first() {
+        let names = match more.len() {
+            0..=2 => files.join(", "),
+            count => format!("{first} and {count} more files"),
+        };
+        lost.push(format!("{} keeps files only until the restart. You will lose {names}.", AppId::Editor.name()));
+    }
+    for line in lost {
         height += 16.0 * (1.0 + libm::floorf(parts::text_width(&line, size::CAPTION) / (width - 3.0 * space::L)));
         about = format!("{about}\n{line}");
     }

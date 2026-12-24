@@ -415,6 +415,8 @@ def installs(p):
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
     with steps("install a second program into the same container", needs=["install a browser"]):
+        if not args.second:
+            raise NotRun("no --second package")
         steps.ready()
         second = kept[1] or p.install(args.second, into=browser["label"])
         steps.note(f"row: {second}")
@@ -826,7 +828,7 @@ def old_programs(p):
 
 def quiet(p, seconds=100, limit=1500):
     """Wait until CranOS makes no container and writes no memory for some time. A person leaves the computer."""
-    marks = ("[base-pool]", "[warm-pool]", "[vm-snapshot-s", "[guest-boot-ms]")
+    marks = ("[linux-base]", "[base-pool]", "[warm-pool]", "[vm-snapshot-s", "[guest-boot-ms]")
 
     def work():
         saved = p.d.get("/vm/snapshots")

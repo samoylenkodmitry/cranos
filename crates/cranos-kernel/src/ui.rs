@@ -139,6 +139,8 @@ pub enum UiAction {
     WifiForget(String),
     WinOpen(AppId),
     WinDockClick(AppId),
+    /// Shows the page with all containers. A click in the dock hides it when it is in front.
+    ShowContainers { dock: bool },
     WinClose(AppId),
     StartGuest(Option<usize>, bool),
     OpenOrResumeContainer(usize),
@@ -251,6 +253,18 @@ pub enum UiAction {
     LockScreen,
     /// Opens the screen that sets, changes or removes the password.
     Password(crate::lock_screen::Task),
+}
+
+impl UiAction {
+    /// Opens a built-in app. The app of the guests is the page with all containers.
+    pub fn open(id: AppId) -> Self {
+        if id == AppId::Guest { Self::ShowContainers { dock: false } } else { Self::WinOpen(id) }
+    }
+
+    /// A click on the icon of a built-in app in the dock.
+    pub fn dock_click(id: AppId) -> Self {
+        if id == AppId::Guest { Self::ShowContainers { dock: true } } else { Self::WinDockClick(id) }
+    }
 }
 
 /// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the
@@ -893,9 +907,9 @@ pub fn CranosApp(handle: UiHandle) {
                     // Render visible windows back-to-front in Z-order
                     let floating = layout_mode == LayoutMode::Floating;
                     let front = s_ws.borrow().desktop.active_native_window;
-                    let fg_uses_v2 = crate::live_window::foreground_uses_v2();
+                    let guest_ends = crate::live_window::common_window_ends();
                     for &(id, rect) in &rects {
-                        if id == AppId::Guest && fg_uses_v2 {
+                        if id == AppId::Guest && guest_ends {
                             continue;
                         }
                         let is_foc = focused_app == Some(id);
@@ -937,10 +951,7 @@ pub fn CranosApp(handle: UiHandle) {
 
                         let s_win = Rc::clone(&s_ws);
                         let sc = win_scrolls[id.index()];
-                        let window_key = if id == AppId::Guest {
-                            (crate::live_window::surface() << 8) | id.index() as u64
-                        } else { id.index() as u64 };
-                        key(window_key, || match id {
+                        key(id.index(), || match id {
                             AppId::Guest => {
                                 let controls = Rc::clone(&s_win);
                                 WindowFrame(

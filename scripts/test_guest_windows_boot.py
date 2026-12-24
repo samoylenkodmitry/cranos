@@ -561,7 +561,8 @@ def shared_guest(d):
     dock.choose("item:quit")
     wait_until(lambda: surfaces(d.get("/vm/window")) == {group, twins}, lambda: d.get("/vm/window"))
     wait_windows(d, f"focus of {host} again", lambda ws: ws[host]["focused"])
-    assert not common_window()["open"], common_window()
+    # The common window shows the program that is left, behind the other window.
+    assert common_window()["open"] and list(names()) == ["Backup"], (common_window(), names())
 
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
@@ -849,14 +850,15 @@ def exercise(client, log_path, capture):
 
 
 def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
-        x11=False, own_tools=True, settings=None, **machine):
+        x11=False, x11_programs={}, own_tools=True, settings=None, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
     `programs` is only in the image. A mode with "-old" at the end uses another display server.
     `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
-    the programs of a shared guest use X11. Without `own_tools` a guest takes the tools of the EFI.
-    `settings`: the bytes of the settings file."""
+    the programs of a shared guest use X11. `x11_programs` names the C file and the arguments of a
+    program for the X11 display. Such a program has no windows of its own. Without `own_tools` a guest
+    takes the tools of the EFI. `settings`: the bytes of the settings file."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -873,13 +875,21 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
                         source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         starts = {}
         texts = {}
-        for name in (name.split("+")[0] for name, _ in programs):
+        for name in (name.split("+")[0] for name, _ in programs if name not in x11_programs):
             mode, _, old = name.partition("-")
             text = START.replace("{arguments}", mode)
             texts[name] = text.replace("/wl_headless", "/wl_old") if old else text
         for name, text in {**texts, **scripts}.items():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(text)
+        for name, (code, *words) in x11_programs.items():
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / code, "-o", tmp / name,
+                            "-lX11"], check=True)
+            starts[f"/x11-{name}"] = tmp / name
+            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+            script.write_text(f"#!/bin/bash\nexec /mnt/x11-{name} {' '.join(words)}\n")
+            starts[f"/apps/{name}.x11"] = mark = tmp / f"{name}.x11"
+            mark.touch()
         wrappers = () if x11 else (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER))
         for name, text in wrappers:
             starts[f"/{name}"] = script = tmp / f"{name}.sh"

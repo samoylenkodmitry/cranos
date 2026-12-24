@@ -117,18 +117,22 @@ fn one_guest_cannot_block_the_others() {
 #[test]
 fn the_list_has_programs_and_the_desktop() {
     let mut list = NoticeList::new();
-    list.add_own("Display mode applied", 0);
+    list.add_own("Display mode applied", 0, false);
     list.add(message(CHAT, 1, "Hello"), "Chat".into(), false, SECOND);
-    list.add_own("Paint ended", 2 * SECOND);
-    list.add_own("Paint ended", 3 * SECOND);
+    list.add_own("Paint ended", 2 * SECOND, false);
+    list.add_own("Paint ended", 3 * SECOND, false);
     assert_eq!(names(&list), ["CranOS:Paint ended", "Chat:Hello", "CranOS:Display mode applied"]);
     assert_eq!(list.recent().next().unwrap().at_ns, 3 * SECOND);
     // The person saw the messages of the desktop in their own banner.
     assert_eq!(list.unseen(), 1);
     list.see_all();
     assert_eq!((list.unseen(), list.banners().count()), (0, 0));
-    list.add_own("One more", 4 * SECOND);
+    list.add_own("One more", 4 * SECOND, false);
     assert_eq!(list.unseen(), 0);
+    // Nobody saw this one, because the lock screen covered the desktop.
+    list.add_own("The disk is full", 4 * SECOND, true);
+    assert_eq!(list.unseen(), 1);
+    list.see_all();
     list.add(message(MAIL, 1, "Hello"), "Mail".into(), true, 5 * SECOND);
     assert_eq!(list.unseen(), 1);
     list.clear();
@@ -177,7 +181,7 @@ fn a_program_with_many_messages_does_not_push_the_others_out() {
     }
     assert!(names(&list).contains(&"Mail:mail".into()) && list.recent().count() == 21);
     for n in 0..500 {
-        list.add_own(&format!("{n}"), 0);
+        list.add_own(&format!("{n}"), 0, false);
     }
     assert!(names(&list).contains(&"Mail:mail".into()) && list.recent().count() == 41);
     for n in 0..500 {

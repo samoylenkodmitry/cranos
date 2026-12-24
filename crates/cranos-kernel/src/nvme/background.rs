@@ -33,6 +33,11 @@ pub(super) fn wake() {
     NEXT_STEP.store(0, Ordering::Release);
 }
 
+/// A command is on its way outside of the first queue.
+pub(super) fn set_busy() {
+    BUSY.store(true, Ordering::Release);
+}
+
 fn flush_command(nsid: u32) -> NvmeCmd {
     let mut cmd = NvmeCmd::ZERO;
     cmd.nsid = nsid;
@@ -46,6 +51,10 @@ pub(super) struct Slot {
 }
 
 impl Slot {
+    pub(super) fn has_command(&self) -> bool {
+        self.command.is_some()
+    }
+
     pub(super) fn has_admin(&self) -> bool {
         self.admin.is_some()
     }
@@ -140,7 +149,7 @@ impl NvmeController {
         cmd.prp1 = self.admin_buf_phys;
         cmd.cdw10 = (((len / 4 - 1) as u32) << 16) | lid as u32;
         let now = cpu::now_nanos();
-        self.admin_command_started(now);
+        self.command_started_beside(now);
         self.background.admin = Some(AdminCommand {
             cid: self.admin_q.submit(cmd),
             len,
@@ -166,7 +175,7 @@ impl NvmeController {
             core::hint::spin_loop();
         }
         if self.progress_admin() {
-            if self.recovery.is_ready() && self.io_q.fault().is_none() && self.is_working() {
+            if self.recovery.is_ready() && !self.has_fault() && self.is_working() {
                 return Ok(());
             }
             while self.progress_admin() {
@@ -277,7 +286,7 @@ impl NvmeController {
                 Operation::Write { flush: false } | Operation::Flush => Ok(Vec::new()),
             },
         };
-        if self.io_q.fault().is_none() {
+        if !self.has_fault() {
             self.recovery.answered();
         }
         let _ = command.reply.set(result);
@@ -297,6 +306,8 @@ pub(crate) fn poll() -> bool {
     let mut completed = false;
     let mut next = u64::MAX;
     for controller in unsafe { &mut *(&raw mut NVME_CTRLS) } {
+        completed |= controller.reap();
+        busy |= controller.bulk.is_busy();
         let submitted_io = controller.background.command.is_some();
         let pending_io = controller.progress_io();
         let submitted_admin = controller.background.admin.is_some();
@@ -326,6 +337,10 @@ pub(crate) fn ready_before_idle() -> bool {
     if !BUSY.load(Ordering::Acquire) {
         return false;
     }
+    // A load of saved memory sends its next requests in the next pass.
+    if unsafe { &*(&raw const NVME_CTRLS) }.iter().any(|controller| controller.bulk.is_busy()) {
+        return true;
+    }
     let start = cpu::now_nanos();
     for _ in 0..512 {
         if poll() {
@@ -353,7 +368,7 @@ pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result
                 return Poll::Pending;
             }
             if controller.progress_admin() {
-                if !controller.recovery.is_ready() || controller.io_q.fault().is_some() {
+                if !controller.recovery.is_ready() || controller.has_fault() {
                     let now = cpu::now_nanos();
                     let wait = now < *limit.get_or_insert(now + WAIT);
                     return if wait {

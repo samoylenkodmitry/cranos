@@ -4228,10 +4228,15 @@ unsafe fn perform_pooled_snapshot_capture(
                         image_size,
                         home_write_seq: store_home_seq,
                     });
+                } else if exit_after {
+                    crate::vm_snapshot_host::tell_no_copy(&store_key);
                 }
             }
             Err(err) => {
                 crate::kprintln!("[vm-snapshot-smp] capture '{}' failed: {err}", snap_name);
+                if exit_after && !is_base_template {
+                    crate::vm_snapshot_host::tell_no_copy(&store_key);
+                }
             }
         }
     }

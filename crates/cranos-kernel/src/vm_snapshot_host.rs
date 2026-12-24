@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
+use crate::read_later::read_later;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{Expected, save};
 use cranos_runtime::npt_plan::PAGE_2M;
@@ -584,6 +585,10 @@ async fn load_checked(
         None => {
             // Nobody deletes this file. A program with a home could continue from it again and again.
             let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
+            // Almost no computer has this file. It comes from a developer.
+            if read_later(|| crate::ext4::OpenFile::open(&path).is_err()).await {
+                return None;
+            }
             LiveVmSnapshot::from_disk_file(&path, accept).ok()?
         }
     };
@@ -620,10 +625,19 @@ pub fn tell_removed(slot: &str) {
 
 /// The disk has no copy of `slot`. `full`: it has no place. Otherwise it gave an error.
 pub fn tell_unsaved(slot: &str, full: bool) {
-    if crate::session_end::runs(slot) {
-        return;
+    if !crate::session_end::runs(slot) {
+        tell_gone(slot, if full { Loss::DiskFull } else { Loss::NotWritten });
     }
-    let loss = if full { Loss::DiskFull } else { Loss::NotWritten };
+}
+
+/// The program ended, but nobody could copy its memory. An older copy must not come back.
+pub fn tell_no_copy(slot: &str) {
+    let _ = delete_snapshot(&cache_name(slot));
+    let _ = crate::vm_snapshot_store::forget(slot);
+    tell_gone(slot, Loss::NotWritten);
+}
+
+fn tell_gone(slot: &str, loss: Loss) {
     if crate::session_end::is_active() {
         crate::reopen::note_lost(slot, loss);
     } else {

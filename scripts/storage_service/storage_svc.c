@@ -1074,6 +1074,11 @@ int main(void) {
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;
 #endif
+#ifdef STORAGE_TEST_CRASH_NAME
+        /* The disk keeps what a crash leaves there. The payload of the request has the path. */
+        if (memmem(buf + VFS_HEADER_BYTES, rd_u32(buf + 20), STORAGE_TEST_CRASH_NAME,
+                   sizeof(STORAGE_TEST_CRASH_NAME) - 1)) vmcall2(HC_SHUTDOWN, 1, 0);
+#endif
         int should_exit = handle_rpc(buf);
         uint32_t out_pay = rd_u32(buf + 20);
         buffer_call(HC_STORAGE_SVC_SEND, buf, VFS_HEADER_BYTES + out_pay);

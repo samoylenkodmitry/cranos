@@ -74,8 +74,8 @@ def build_initrd(out_cpo: Path) -> None:
         out_cpo.write_bytes(proc.stdout)
 
 
-def build_storage_initrd(out_cpo: Path) -> None:
-    subprocess.run(["bash", str(STORAGE_BUILD), str(out_cpo)], check=True, stdout=subprocess.DEVNULL)
+def build_storage_initrd(out_cpo: Path, *flags: str) -> None:
+    subprocess.run(["bash", str(STORAGE_BUILD), str(out_cpo), *flags], check=True, stdout=subprocess.DEVNULL)
 
 
 def build_test_image(out_img: Path) -> None:

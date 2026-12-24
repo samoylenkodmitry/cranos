@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delete and replace files of a saved home while a Linux program has them open or mapped.
+"""Delete and replace files of a saved home while a program has them open, and end the storage service.
 
 files   test_home_files.c runs in a folder home and in a mounted folder. Every check must pass. The
         folder with the hidden files must be gone at the end. A file that an earlier guest left there
@@ -8,10 +8,14 @@ files   test_home_files.c runs in a folder home and in a mounted folder. Every c
         the latest, because it keeps the answer for a missing name for one second.
 memory  A program has a deleted file open. A click closes its window and CranOS keeps its memory. After
         the next start the program must still read the file. Its end must delete the file.
+crash   A program replaces the text of a file and saves it to the drive. Then the storage service ends in
+        the middle of its work, so the change is only in the journal of the disk. The program reads the
+        file all the time. It must never see the old text, and CranOS must start the service again.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.
 """
 import argparse
+import json
 from pathlib import Path
 import re
 import shutil
@@ -44,6 +48,27 @@ cd "$HOME" && echo "text of a deleted file" >held && exec 5<held && rm held && e
 exec 5<&-
 exec /usr/bin/xcalc -geometry 540x580+10+60
 """
+
+# The lists keep each text and the longest read, because no write works without the service.
+CRASH = """#!/bin/bash
+cd "$HOME"
+{ while [[ ! -e go ]]; do sleep .2; done
+  echo "new text" >note.new && sync note.new && mv note.new note && sync . && echo yes >saved && sync saved .
+  declare -A seen
+  longest=0
+  while [[ ! -e done ]]; do
+      began=${EPOCHREALTIME/./}
+      answer=$(cat note 2>&1)
+      seen[${answer:-nothing}]=1
+      spent=$((${EPOCHREALTIME/./} - began))
+      ((spent > longest)) && longest=$spent
+      sleep .02
+  done
+  printf '%s\\n' "$longest" "${!seen[@]}" >answer; } &
+exec /usr/bin/xcalc -geometry 540x580+10+60
+"""
+# The test build of the service ends without an unmount when it gets a request for this name.
+CRASH_NAME = "end-of-the-service"
 
 
 def build_guest(out, programs, commands):
@@ -152,20 +177,59 @@ def memory(d):
     return faults
 
 
+def crash(d):
+    home = "/vol0/homes/crash"
+    must(vfs(d, "mkdir", home))
+    must(vfs(d, "write", f"{home}/note", "old text\n"))
+    # A clean stop writes the old text to its place on the disk.
+    must(json.loads(d.client.post_json("/storage/service/stop", {}, timeout=60)[1]))
+    wait("end of the storage service", 60, lambda: d.get("/storage/service")["state"] == "stopped")
+    wait_storage_ready(d)
+    surface = start_entry(d, 2, saved=False)
+    wait_present(d, surface, max_rtt_ms=5000)
+    must(vfs(d, "write", f"{home}/go", "now"))
+    wait("new text on the drive", 20, lambda: text(d, f"{home}/saved"))
+    first = d.get("/storage/service")["generation"]
+    vfs(d, "stat", f"{home}/{CRASH_NAME}")
+    ended, faults = time.monotonic(), []
+
+    def is_back():
+        state = d.get("/storage/service")
+        return state["state"] == "ready" and state["generation"] > first
+
+    while not is_back() and time.monotonic() < ended + 20:
+        time.sleep(0.1)
+    if not is_back():
+        faults.append("CranOS does not start the storage service again")
+        wait_storage_ready(d)
+    print(f"  the storage service works again after {time.monotonic() - ended:.1f} s", flush=True)
+    time.sleep(3)
+    must(vfs(d, "write", f"{home}/done", "now"))
+    longest, *seen = wait("answer of the program", 30, lambda: text(d, f"{home}/answer")).splitlines()
+    print(f"  the program reads {sorted(seen)}, the longest read took {int(longest) / 1e6:.2f} s", flush=True)
+    if seen != ["new text"]:
+        faults.append(f"the program reads {sorted(seen)} after it saved a new text")
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+    return faults
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--case", choices=("files", "memory", "crash"), action="append", help="run only this case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-files-boot-") as directory:
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
-        build_storage_initrd(tmp / "STORAGE.CPO")
-        build_guest(tmp / "guest.img", {"files": FILES, "memory": MEMORY}, ("cat", "rm", "sleep"))
+        build_storage_initrd(tmp / "STORAGE.CPO", f"-DSTORAGE_TEST_CRASH_NAME=\"{CRASH_NAME}\"")
+        build_guest(tmp / "guest.img", {"files": FILES, "memory": MEMORY, "crash": CRASH},
+                    ("cat", "rm", "sleep", "sync", "mv"))
         (tmp / "LINUX.CFG").write_text(
             f"guest files+home=dir:{HOME}+mount=docs={DOCS}:rw Open Files\n"
-            "guest memory+home=dir:/vol0/homes/memory Memory\n")
+            "guest memory+home=dir:/vol0/homes/memory Memory\n"
+            "guest crash+home=dir:/vol0/homes/crash Crash\n")
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         build_data_disk(tmp / "guest.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
@@ -174,7 +238,7 @@ def main():
         try:
             desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
             wait_storage_ready(desktop)
-            for case in (files, memory):
+            for case in [case for case in (files, memory, crash) if not args.case or case.__name__ in args.case]:
                 found = case(desktop)
                 print(f"{'FAIL' if found else 'PASS'} {case.__name__}: {found or 'every file kept its content'}", flush=True)
                 faults += found
@@ -183,7 +247,7 @@ def main():
             process.terminate()
             process.wait()
     assert not faults, faults
-    print("PASS deleted and replaced files live until their last use")
+    print("PASS each program saw the files that it saved")
 
 
 if __name__ == "__main__":

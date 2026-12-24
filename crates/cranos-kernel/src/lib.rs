@@ -7022,7 +7022,11 @@ fn kernel_main(
             kprintln!("[idle] display {}", if dark { "off" } else { "on" });
             fb::set_dark(dark);
         }
-        need_full_repaint |= sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark);
+        if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+            need_full_repaint = true;
+            key_tracker.forget_host_keys();
+            delete_held = false;
+        }
         #[cfg(feature = "desktop-demo")]
         let active_demo = demo_ui.is_some();
         #[cfg(not(feature = "desktop-demo"))]

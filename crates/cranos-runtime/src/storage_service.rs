@@ -244,6 +244,16 @@ pub enum PartitionOwner {
     },
 }
 
+impl PartitionOwner {
+    /// The start of the storage service that has the partition.
+    const fn generation(self) -> Option<u64> {
+        match self {
+            Self::StorageService { generation, .. } | Self::Unmounting { generation, .. } => Some(generation),
+            Self::HostReadOnly | Self::LegacyCranvol => None,
+        }
+    }
+}
+
 /// Active VirtIO-blk partition slot exposed to a running `storage-service` instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeasedPartitionSlot {
@@ -363,7 +373,9 @@ pub struct StorageLeaseTable {
     legacy_ranges: Vec<LegacyRange>,
     files: Vec<FileClaim>,
     last_file: u64,
-    active_generation: u64,
+    last_generation: u64,
+    /// The starts of the service that refuse requests for claimed files.
+    protectors: Vec<u64>,
     /// No partition may change now. See [`crate::sleeping_linux`].
     pub linux_is_asleep: bool,
 }
@@ -375,7 +387,8 @@ impl StorageLeaseTable {
             legacy_ranges: Vec::new(),
             files: Vec::new(),
             last_file: 0,
-            active_generation: 0,
+            last_generation: 0,
+            protectors: Vec::new(),
             linux_is_asleep: false,
         }
     }
@@ -481,16 +494,40 @@ impl StorageLeaseTable {
         self.files.iter().any(|file| file.path == path)
     }
 
-    /// Returns the path, the size and the parts of each claimed file on the volumes of the service.
-    pub fn files_of_service(&self) -> Vec<(String, u64, Vec<u8>)> {
+    /// Returns the path, the size and the parts of each claimed file on the volumes of this start of
+    /// the service.
+    pub fn files_of_service(&self, generation: u64) -> Vec<(String, u64, Vec<u8>)> {
         let mut found = Vec::new();
-        for entry in self.entries.iter().filter(|e| e.service_slot.is_some()) {
+        for entry in self.entries.iter().filter(|e| e.owner.generation() == Some(generation)) {
             for file in self.files.iter().filter(|file| entry.desc.holds(file)) {
                 let bytes = file.extents.iter().map(|e| e.len).sum();
                 found.push((file.path.clone(), bytes, parts_to_bytes(&entry.desc, &file.extents)));
             }
         }
         found
+    }
+
+    /// Notes that this start of the service protects claimed files until it ends.
+    pub fn add_protector(&mut self, generation: u64) {
+        // A service can report twice.
+        if !self.protects_files(generation) {
+            self.protectors.push(generation);
+        }
+    }
+
+    pub fn protects_files(&self, generation: u64) -> bool {
+        self.protectors.contains(&generation)
+    }
+
+    pub fn has_protector(&self) -> bool {
+        !self.protectors.is_empty()
+    }
+
+    /// Returns the start of the service that has the volume of this path and protects claimed files.
+    pub fn protector_of(&self, path: &str) -> Option<u64> {
+        let vol = path.split('/').nth(1)?;
+        let entry = self.entries.iter().find(|e| e.desc.vol_name == vol)?;
+        entry.owner.generation().filter(|&generation| self.protects_files(generation))
     }
 
     /// Reserves a legacy `CRANVOL1` byte range; fails if `storage-service` owns an overlapping partition.
@@ -572,8 +609,8 @@ impl StorageLeaseTable {
     /// Starts a new `storage-service` generation, leasing up to `MAX_STORAGE_PARTITIONS`
     /// eligible physical partitions exclusively (skipping ESP RW, `LegacyCranvol`, and unknown FS).
     pub fn claim_partitions_for_service(&mut self) -> (u64, Vec<LeasedPartitionSlot>) {
-        self.active_generation = self.active_generation.wrapping_add(1).max(1);
-        let generation = self.active_generation;
+        self.last_generation = self.last_generation.wrapping_add(1).max(1);
+        let generation = self.last_generation;
         let mut slots = Vec::new();
         for entry in &mut self.entries {
             if slots.len() >= MAX_STORAGE_PARTITIONS {
@@ -664,15 +701,10 @@ impl StorageLeaseTable {
     /// Releases all partitions belonging to `generation` back to `HostReadOnly` after clean
     /// `storage-service` shutdown/unmount.
     pub fn release_service_generation(&mut self, generation: u64) -> usize {
+        self.protectors.retain(|&protector| protector != generation);
         let mut released = 0;
         for entry in &mut self.entries {
-            let owned_by_gen = matches!(
-                entry.owner,
-                PartitionOwner::StorageService { generation: g, .. }
-                    | PartitionOwner::Unmounting { generation: g, .. }
-                    if g == generation
-            );
-            if owned_by_gen {
+            if entry.owner.generation() == Some(generation) {
                 entry.owner = PartitionOwner::HostReadOnly;
                 entry.service_slot = None;
                 released += 1;
@@ -722,18 +754,11 @@ impl StorageLeaseTable {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.service_slot == Some(slot))
-            .ok_or("unknown storage partition slot")?;
-        let (owner_gen, rw) = match entry.owner {
-            PartitionOwner::StorageService { generation: g, rw, .. } => (g, rw),
-            PartitionOwner::Unmounting { generation: g, rw, .. } => (g, rw),
-            PartitionOwner::HostReadOnly | PartitionOwner::LegacyCranvol => {
-                return Err("partition not owned by storage-service");
-            }
+            .find(|e| e.service_slot == Some(slot) && e.owner.generation() == Some(generation))
+            .ok_or("this storage service has no such partition")?;
+        let (PartitionOwner::StorageService { rw, .. } | PartitionOwner::Unmounting { rw, .. }) = entry.owner else {
+            return Err("partition not owned by storage-service");
         };
-        if owner_gen != generation {
-            return Err("stale storage-service generation");
-        }
         if is_write && !rw {
             return Err("write denied on read-only partition lease");
         }

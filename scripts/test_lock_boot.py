@@ -107,6 +107,12 @@ def set_password(d):
     print("PASS a password needs two equal entries and one check at this computer", flush=True)
 
 
+def number_at_the_bell(d):
+    bell = d.control(tag="bar:notices")
+    inside = lambda c: bell["x"] <= c["x"] < bell["x"] + bell["w"] and bell["y"] <= c["y"] < bell["y"] + bell["h"]
+    return [c["label"] for c in d.controls() if inside(c) and c["label"].isdigit()]
+
+
 def lock_and_open(d):
     before = d.controls(tag="lock:change")
     d.chord("meta_l", "l")
@@ -133,6 +139,7 @@ def lock_and_open(d):
     while not d.controls(window="__toast", label="System Settings: Left Half"):
         assert time.monotonic() < end, "the desktop shows no message"
         time.sleep(0.1)
+    assert number_at_the_bell(d) == [], "the bell counts a message that was on the desktop"
     d.chord("meta_l", "l")
     d.control(tag="lock:password")
     d.post("/desktop", message)
@@ -143,8 +150,7 @@ def lock_and_open(d):
     d.type(PASSWORD + "\n")
     d.opened()
     # The bell counts the message that nobody saw.
-    bell = d.control(tag="bar:notices")
-    assert "1" in bell["label"], bell
+    assert number_at_the_bell(d) == ["1"]
     d.chord("meta_l", "l")
     d.control(tag="lock:password")
     print("PASS the desktop locks and opens with all its windows", flush=True)

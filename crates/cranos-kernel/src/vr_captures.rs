@@ -3,9 +3,9 @@
 //!
 //! - Host Ed25519 identity (`CRANVR.ID`) and paired headset keys (`CRANVR.KEY`) persist across
 //!   reboots on the EFI System Partition via `fat32::save`.
-//! - Screenshots, polygon cutouts, MP4 recordings, and synced Quest captures stay in a bounded
-//!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>` without touching or
-//!   risking exhaustion of the boot ESP filesystem.
+//! - Screenshots, polygon cutouts, MP4 recordings, and synced Quest captures go into a bounded
+//!   128 MiB RAM store served over `/vr/captures` and `/vr/captures/<name>`. A job of the desktop core
+//!   gives each of them to a FAT volume with enough space while the desktop goes on. See [`poll`].
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;

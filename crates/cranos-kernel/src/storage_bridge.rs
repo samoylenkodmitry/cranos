@@ -69,6 +69,8 @@ pub struct Service {
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
+    /// The desktop core waited in vain for a stick behind this service.
+    slow: AtomicBool,
     polling: AtomicBool,
     pooled_slot: AtomicU32,
     pub(crate) disks: StoragePartBlkChannel,
@@ -282,6 +284,7 @@ impl Service {
             marks_homes: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             pooled_slot: AtomicU32::new(u32::MAX),
             disks: StoragePartBlkChannel::new(),
@@ -490,6 +493,7 @@ impl Service {
         self.ready.store(false, Ordering::Release);
         self.stopping.store(false, Ordering::Release);
         self.eject_received.store(false, Ordering::Release);
+        self.slow.store(false, Ordering::Release);
         self.disks.open(generation, slots);
         self.rpc.start(generation);
         self.generation.store(generation, Ordering::Release);
@@ -898,7 +902,8 @@ pub fn execute_vfs2_rpc(
     wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
 }
 
-/// The desktop core waits for a slow stick at most for this time.
+/// The desktop core waits for a slow stick once for this time. After that only callers that let the
+/// desktop go on can use the stick.
 const STICK_WAIT_NS: u64 = 3_000_000_000;
 
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
@@ -915,7 +920,9 @@ pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
             return result;
         }
         if reads_usb {
-            if crate::cpu::now_nanos().saturating_sub(begin) > STICK_WAIT_NS {
+            let slow = &service_for(ticket).slow;
+            if slow.load(Ordering::Acquire) || crate::cpu::now_nanos().saturating_sub(begin) > STICK_WAIT_NS {
+                slow.store(true, Ordering::Release);
                 return Err(STATUS_EIO);
             }
             crate::xhci::poll_transfers_only();

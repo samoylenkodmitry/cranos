@@ -268,7 +268,11 @@ def files_case(tmp, args, images):
                                ("copy", "/vol0/docs/report.txt", {"to": f"/{vol}"})):
             why = p.refused(op, path, **more)
             assert why == "CranOS cannot change files on PHOTOS yet. You can copy files from it.", (op, why)
-        p.open(f"{vol}:/pictures", "lamp.bin")
+        for folder in (f"/{vol}/pictures", f"{vol}:/pictures"):
+            p.open("vol0:/docs", "report.txt")
+            assert p.says("Linux Disk/docs"), "the title bar does not name the disk"
+            p.open(folder, "lamp.bin")
+            assert p.says("PHOTOS/pictures"), f"the title bar does not name the stick of {folder}"
         p.d.screen("files-folder")
         p.eject(vol, "PHOTOS")
         p.wait(lambda: p.rows() and "lamp.bin" not in p.rows(), "the window stays in the stick")
@@ -412,7 +416,8 @@ def many_case(tmp, args, images):
             assert p.text(f"/{vol}/shopping list.txt") == TEXT, vol
         # The service of the disks inside the computer has its place beside four sticks.
         start(p.client)
-        assert p.text("/vol0/docs/report.txt") == "the report"
+        reply = vfs(p.client, "read", "/vol0/docs/report.txt")
+        assert reply["ok"] and reply["text"] == "the report", reply
         title = next(title for title, stick in sticks.items() if stick["vol"] == vols[1])
         p.eject(vols[1], title)
         p.look_into(vols[4], "shopping list.txt")

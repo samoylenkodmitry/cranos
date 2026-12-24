@@ -17,6 +17,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::ap_service::ApBlkMailbox;
+use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
@@ -32,7 +33,7 @@ use cranos_runtime::vlapic::{
 };
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, HC_SNAPSHOT_POLL, HC_SNAPSHOT_READY, LapicSnapshot, PlatformSnapshot,
-    SNAP_FLAG_EXIT_AFTER_CAPTURE, SmpVcpuSnapshot, SnapshotCookie,
+    SNAP_FLAG_EXIT_AFTER_CAPTURE, SNAP_FLAG_LIVE_SESSION, SmpVcpuSnapshot, SnapshotCookie,
     VcpuSnapshot,
 };
 
@@ -124,26 +125,28 @@ static SMP_APP_INSTANCES: [AtomicU64; MAX_SMP_APP_SLOTS] =
     [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
 static SMP_APP_SURFACES: [AtomicU64; MAX_SMP_APP_SLOTS] =
     [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
-static SMP_APP_SNAPSHOT_CMD: [AtomicU32; MAX_SMP_APP_SLOTS] =
-    [const { AtomicU32::new(0) }; MAX_SMP_APP_SLOTS];
+static SMP_APP_SAVE_ORDER: [SaveOrder; MAX_SMP_APP_SLOTS] =
+    [const { SaveOrder::new() }; MAX_SMP_APP_SLOTS];
 pub static SMP_APP_BLK_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
     [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
 
-/// Requests a clean live suspend-to-snapshot on the running pooled SMP app owning `surface_id`.
-/// `exit_after == true` asks the guest supervisor to hibernate and close cleanly (`cmd = 2`);
-/// `exit_after == false` captures a checkpoint while keeping the app running (`cmd = 1`).
-pub fn request_app_snapshot_by_surface(surface_id: u64, exit_after: bool) -> bool {
-    let cmd = if exit_after { 2 } else { 1 };
-    for i in 0..MAX_SMP_APP_SLOTS {
-        if SMP_APP_ACTIVE[i].load(Ordering::Acquire)
+/// Gives an order to the supervisor of the pooled SMP app that owns `surface_id`.
+pub fn give_order(surface_id: u64, order: Order) -> bool {
+    let Some(slot) = app_slot(surface_id) else { return false };
+    SMP_APP_SAVE_ORDER[slot].give(order);
+    let _ = pool::wake_vm_vcpu(slot, 0);
+    true
+}
+
+fn app_slot(surface_id: u64) -> Option<usize> {
+    (0..MAX_SMP_APP_SLOTS).find(|&i| {
+        SMP_APP_ACTIVE[i].load(Ordering::Acquire)
             && SMP_APP_SURFACES[i].load(Ordering::Acquire) == surface_id
-        {
-            SMP_APP_SNAPSHOT_CMD[i].store(cmd, Ordering::Release);
-            let _ = pool::wake_vm_vcpu(i, 0);
-            return true;
-        }
-    }
-    false
+    })
+}
+
+pub fn save_order(surface_id: u64) -> Option<&'static SaveOrder> {
+    app_slot(surface_id).map(|slot| &SMP_APP_SAVE_ORDER[slot])
 }
 
 /// Returns the surface of the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
@@ -324,7 +327,7 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
         SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
             SMP_APP_INSTANCES[i].store(0, Ordering::Release);
             SMP_APP_SURFACES[i].store(0, Ordering::Release);
-            SMP_APP_SNAPSHOT_CMD[i].store(0, Ordering::Release);
+            SMP_APP_SAVE_ORDER[i].clear();
             SMP_PROXY_PENDING[i].store(false, Ordering::Release);
             SMP_VFS_PENDING[i].store(false, Ordering::Release);
             SMP_APP_ACTIVE[i].store(false, Ordering::Release);
@@ -3109,7 +3112,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             let val = match shared.pooled_slot {
                                 Some(slot_idx) if slot_idx < MAX_SMP_APP_SLOTS => {
-                                    SMP_APP_SNAPSHOT_CMD[slot_idx].load(Ordering::Acquire) as u64
+                                    SMP_APP_SAVE_ORDER[slot_idx].take()
                                 }
                                 _ => 0,
                             };
@@ -3752,6 +3755,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 pub(crate) struct SmpSnapshotCaptureCfg {
     pub app_key: String,
     pub image: cranos_runtime::vm_snapshot::SnapshotImage,
+    /// Without copies the guest still writes its files before CranOS ends it.
+    pub copies: bool,
 }
 
 pub(crate) struct SmpRunArgs<'a> {
@@ -3856,7 +3861,7 @@ unsafe fn perform_pooled_snapshot_capture(
     };
     if !vfs_ready {
         crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: pending VFS did not drain");
-        SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
+        SMP_APP_SAVE_ORDER[slot_idx].clear();
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
         pool::unfreeze_pooled_vm(slot_idx);
@@ -3870,6 +3875,24 @@ unsafe fn perform_pooled_snapshot_capture(
     let cr3 = shared.snapshot_req_cr3.load(Ordering::Relaxed);
     let next_rip = shared.snapshot_req_next_rip.load(Ordering::Relaxed);
     let exit_after = (flags & SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0;
+
+    if flags & SNAP_FLAG_LIVE_SESSION != 0 && !SMP_APP_SAVE_ORDER[slot_idx].wants_copy() {
+        // The guest has written its files. The end of the volume flushes the disk.
+        SMP_APP_SAVE_ORDER[slot_idx].clear();
+        shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
+        shared.snapshot_freeze.store(false, Ordering::Release);
+        if exit_after {
+            let mut dev = shared.devices.lock();
+            dev.captured_snapshot_us = 1;
+            dev.shutdown = Some(0);
+            drop(dev);
+            shared.stop.store(true, Ordering::Release);
+        } else {
+            pool::unfreeze_pooled_vm(slot_idx);
+            wake_vcpu_mask(slot_idx, resolved_vfs_wake_mask);
+        }
+        return exit_after;
+    }
 
     // Flush saved home volume and read its ext4 superblock fingerprint while guest is frozen!
     let home = match bsp_vol.as_mut() {
@@ -4062,7 +4085,7 @@ unsafe fn perform_pooled_snapshot_capture(
         }
     }
 
-    SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
+    SMP_APP_SAVE_ORDER[slot_idx].clear();
     shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
     shared.snapshot_freeze.store(false, Ordering::Release);
     if exit_after {
@@ -4214,7 +4237,7 @@ pub(crate) async fn run_smp_guest<'a>(
             SMP_APP_INSTANCES[slot_idx].store(id.instance, Ordering::Release);
             SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
         }
-        SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
+        SMP_APP_SAVE_ORDER[slot_idx].open(capture_cfg.as_ref().is_some_and(|cfg| cfg.copies));
         if let Some(vg) = args.venus_grant {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.
             crate::gpu_bridge::set_smp_client_wake_target(

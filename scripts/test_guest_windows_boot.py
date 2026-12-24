@@ -44,6 +44,13 @@ SHARED = """#!/bin/bash
 exec /mnt/twins {arguments}
 """
 
+NO_WINDOW = "#!/bin/bash\nexec sleep 1000\n"
+SCRIPTS = {
+    "left": SHARED.replace("{arguments}", "own"), "right": SHARED.replace("{arguments}", ""),
+    "timer": NO_WINDOW, "alarm": NO_WINDOW,
+    "backup": NO_WINDOW.replace("exec", "trap '' TERM\nexec"),
+}
+
 # The shared guest starts its display server only with a GPU file. This test has no GPU, so a null
 # device takes the name of the file, and the server gets the same options as in `START`.
 NO_GPU_GROUP = """#!/bin/bash
@@ -843,8 +850,12 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run(doc, programs, exercise, scripts={}, **machine):
+    """Boot CranOS with `programs`, a list of the mode of the test client and its label.
+
+    A start script in `scripts` takes the place of the test client. A script without an entry in
+    `programs` is only in the image."""
+    parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     args = parser.parse_args()
@@ -859,15 +870,10 @@ def main():
                         HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                        check=True)
         starts = {}
-        for name, arguments in (("twins", ""), ("own", "own"), ("slow", "slow")):
+        texts = {name.split("+")[0]: START.replace("{arguments}", name) for name, _ in programs}
+        for name, text in {**texts, **scripts}.items():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(START.replace("{arguments}", arguments))
-        for name, arguments in (("left", "own"), ("right", "")):
-            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(SHARED.replace("{arguments}", arguments))
-        for name, trap in (("timer", ""), ("alarm", ""), ("backup", "trap '' TERM\n")):
-            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
-            script.write_text(f"#!/bin/bash\n{trap}exec sleep 1000\n")
+            script.write_text(text)
         for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)
@@ -881,16 +887,20 @@ def main():
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
-        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n"
-                       "desktop left+share=pair Left\ndesktop right+share=pair Right\n"
-                       "desktop alarm Alarm\n")
+        cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
-        # A shared guest needs two processors of its own.
-        probe(tmp, esp, model_disk=disk, cpus=4,
+        probe(tmp, esp, model_disk=disk, **machine,
               exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log",
                                              args.capture))
+
+
+def main():
+    programs = [("twins", "Twins"), ("own", "Own title bar"), ("slow", "Slow program"),
+                ("left+share=pair", "Left"), ("right+share=pair", "Right"), ("alarm", "Alarm")]
+    # A shared guest needs two processors of its own.
+    run(__doc__, programs, exercise, SCRIPTS, cpus=4)
 
 
 if __name__ == "__main__":

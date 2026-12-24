@@ -90,6 +90,7 @@ Ten seconds after the start, CranOS checks the free memory one time. The desktop
 - A page with a wrong word in two passes is bad. CranOS never gives it out again. In the memory of the guests its whole frame of 2 MiB goes out of use until the next start.
 - The addresses go to `CRANMEM.DAT` on the EFI partition. The [file](../crates/cranos-boot-info/src/bad_memory.rs) has a checksum and at most 64 ranges with 4096 pages. It names the memory modules by a number from their SMBIOS records, so a list of other modules has no effect.
 - The loader reads the list and takes these pages from the firmware before it loads anything else. It marks them in the memory map. The kernel joins the memory at both sides of such a page, so one bad page does not cut the memory of the guests in two. The loader ignores a damaged list and each page that the firmware refuses.
+- A page of the list can lie in memory that the firmware reserves, or in the kernel. Then the notice and Diagnostics say that this page is still in use.
 - Diagnostics shows the numbers and the addresses. `GET /health` has them in `memory_check`.
 
 Limits: The check does not see memory that is in use. The firmware, the loader and the kernel can lie on a bad page. A bit that fails rarely can pass. A list with more than 64 ranges or 4096 pages drops the new pages, and they stay out of use until the next start only. The [boot test](../scripts/test_bad_memory_boot.py) clears a bit in the memory of the emulator from outside.

@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod chunk_reader;
 mod clipboard;
 mod launcher;
 mod live_window;
@@ -114,6 +115,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod smp_selftest;
+mod spare_work;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
@@ -7268,6 +7270,7 @@ fn kernel_main(
             && !svm_uefi::is_running()
             && !saving
             && !xhci::keeps_awake()
+            && !spare_work::is_busy()
             && !nvme::background::ready_before_idle()
         {
             if !offbsp_llm_inflight {

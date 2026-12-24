@@ -97,6 +97,7 @@ pub mod power_policy;
 pub mod process;
 pub mod program_types;
 pub mod render;
+pub mod reopen;
 pub mod saved_apps;
 pub mod scheduler;
 pub mod serial_fifo;

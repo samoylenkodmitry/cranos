@@ -4,6 +4,10 @@
 The first boot runs no application. The second has no RAM from the first. Each
 disk contains only one of the two launch scripts. Both write the same private
 path, so a shared writable guest or a stale mounted root fails this test.
+
+With --service the first program uses the graphics card. CranOS then starts the graphics service of
+gpu_service/build_software.py. The service takes two of the seven cores for guests. The stored Linux keeps its
+seven processors. Both programs keep the processors of their settings.
 """
 import argparse
 from pathlib import Path
@@ -87,13 +91,25 @@ def launch(desktop, log, index, control=False):
     else:
         assert source == "stored container", lines[-2000:]
         assert f"forked '{KEY}'" in lines, lines[-2000:]
-        assert "[guest-smp]" in lines and "launching " not in lines and "[guest-boot-ms] role=app" not in lines, lines[-2000:]
+        apps = [line for line in lines.splitlines() if "[guest-smp]" in line]
+        assert apps and not any("launching " in line for line in apps), lines[-2000:]
+        assert "[guest-boot-ms] role=app" not in lines, lines[-2000:]
         print(f"PASS {NAMES[index]} used {KEY}, first frame after {elapsed:.3f} s", flush=True)
     return surface
 
 
+def check_cores(log):
+    """The first program has started the graphics service, so the pool lost two cores."""
+    trace = log.read_text(errors="replace")
+    service, pool = trace.index("[gpu-service] launching 2-vCPU"), "7-vCPU Linux guest on shared AP pool (pool_cap="
+    assert service < trace.index(f"forked '{KEY}'"), trace[-3000:]
+    assert trace[service:].count(f"restoring {pool}5)") == 2, trace[-3000:]
+    print("PASS a service with two cores changes no start", flush=True)
+
+
 def exercise(tmp, args, stored):
-    proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8)
+    proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
+                                 memory_mib=12288 if args.service else 8192)
     try:
         desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(desktop)
@@ -108,6 +124,8 @@ def exercise(tmp, args, stored):
             return slot
         first = launch(desktop, log, 0)
         second = launch(desktop, log, 1)
+        if args.service:
+            check_cores(log)
         assert first != second and {first, second} <= surfaces(desktop.get("/vm/window"))
         desktop.post("/desktop", dict(action="focus", app="guest", surface_id=first))
         wait_visible_app(desktop, first, COLORS[0], "refocus", t0=time.monotonic(), max_rtt_ms=3000)
@@ -132,19 +150,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wine", action="store_true", help="also run Wine Notepad from a third app disk")
     parser.add_argument("--control", action="store_true", help="verify that an older EFI starts Linux at the click")
+    parser.add_argument("--service", type=Path, help="graphics service image that draws with the processor")
+    parser.add_argument("--initrd", type=Path, help="the start image with the graphics modules, for --service")
     for flag in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + flag, type=Path, required=True)
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-linux-base-") as directory:
         tmp = Path(directory)
-        build_initrd(tmp / "CRANOSBL.CPO")
+        if args.initrd:
+            shutil.copyfile(args.initrd, tmp / "CRANOSBL.CPO")
+        else:
+            build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
         names = NAMES if args.wine else NAMES[:2]
         images = [make_program(tmp, name) for name in names]
 
         def install(catalog):
-            rows = ["first first+vcpus=6 Calculator first", "second second+ram=1024+vcpus=2 Calculator second",
+            card = "+render=venus" if args.service else ""
+            rows = [f"first first+vcpus=6{card} Calculator first", "second second+ram=1024+vcpus=2 Calculator second",
                     "wine wine Wine Notepad"]
             (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in rows[:len(catalog)]))
             build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
@@ -155,7 +179,11 @@ def main():
         with store.open("wb") as out:
             for _ in range(1024):
                 out.write(b"\1" * (1 << 20))
-        build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
+        service = tmp / "software-gpu-service.img"
+        if args.service:
+            shutil.copyfile(args.service, service)
+        files = images + [store] + [service] * bool(args.service)
+        build_multi_image_disk(files, tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
         stored = exercise(tmp, args, None)
         if not args.control:
             # Publish the other apps only after a full power-off. The NVMe stays intact.

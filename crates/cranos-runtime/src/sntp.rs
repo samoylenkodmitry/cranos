@@ -3,6 +3,7 @@
 //! Hardware RTC stays untouched in UTC. A good answer sets [`crate::unix_clock::UnixClock`].
 //! [`NetworkClock`] keeps the facts about that answer.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -126,6 +127,18 @@ impl Judge {
         }
         self.far.push((server, at_boot));
         Verdict::Far
+    }
+}
+
+/// The line of the settings about the source of the time. `answer` is the local time of the last good
+/// answer. `servers` is false when `net.cfg` turns the time servers off.
+pub fn source_text(on: bool, servers: bool, answer: Option<&str>) -> String {
+    match (on && servers, answer) {
+        (true, Some(at)) => format!("Time from the network, last at {at}"),
+        (true, None) => String::from("Time from the clock of the computer, no answer yet"),
+        (false, Some(at)) => format!("CranOS asks no time server. The last answer came at {at}."),
+        (false, None) if on => String::from("Time from the clock of the computer. The file NET.CFG turns the time servers off."),
+        (false, None) => String::from("Time from the clock of the computer"),
     }
 }
 

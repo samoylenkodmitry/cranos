@@ -33,7 +33,21 @@ pub(crate) fn save(path: &str, data: &[u8]) -> Result<()> {
     }
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
-    queue().push(Change { path: full_path(volume, &rel), data: data.into() })
+    queue().push(Change { path: full_path(volume, &rel), data: Arc::new(data.into()), new_with_free: None })
+}
+
+/// Writes a new file in the background, for example a picture. It makes missing folders. The volume keeps
+/// `free` bytes free. An older file stays, and the result is then [`super::EXISTS`]. Returns the number for
+/// [`result`]. The caller tells the person about a failure.
+pub(crate) fn save_new(path: &str, data: Arc<Vec<u8>>, free: u64) -> Result<u64> {
+    if data.len() > u32::MAX as usize {
+        return Err("FAT32 write exceeds size limit");
+    }
+    let (volume, rel) = resolve_esp(path)?;
+    split_name(&rel)?;
+    let mut queue = queue();
+    queue.push(Change { path: full_path(volume, &rel), data, new_with_free: Some(free) })?;
+    Ok(queue.number())
 }
 
 /// Works on the changes. Only the desktop core calls this function.
@@ -51,7 +65,9 @@ pub(crate) fn poll() {
     let change = queue().end(result);
     if let (Err(error), Some(change)) = (result, change) {
         kprintln!("[fat32] {} is not on the disk: {}", change.path, error);
-        FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((change.path, error));
+        if change.new_with_free.is_none() {
+            FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((change.path, error));
+        }
     }
 }
 
@@ -59,6 +75,9 @@ pub(crate) fn poll() {
 /// recovery.
 async fn write(change: Change) -> Result<()> {
     let (volume, rel) = resolve_esp(&change.path)?;
+    if let Some(free) = change.new_with_free {
+        return volume.write_new(&mut Io::new(volume, false)?, &rel, &change.data, free).await;
+    }
     if replace(volume, &rel, &change.data).await.is_err() {
         replace(volume, &rel, &change.data).await?;
     }
@@ -110,9 +129,9 @@ pub(crate) fn take_failure() -> Option<(String, &'static str)> {
     FAILED.lock().unwrap_or_else(|e| e.into_inner()).pop()
 }
 
-/// The number of the newest change. See [`result`].
+/// The number of the newest change of [`save`]. See [`result`].
 pub(crate) fn number() -> u64 {
-    queue().number()
+    queue().number_of_small()
 }
 
 /// The result of a change. `None`: it is not on the disk yet.
@@ -126,7 +145,7 @@ pub(crate) async fn settled() -> u64 {
 }
 
 /// The new contents of a file that waits.
-pub(super) fn newest(path: &str) -> Option<Arc<[u8]>> {
+pub(super) fn newest(path: &str) -> Option<Arc<Vec<u8>>> {
     queue().newest(path).cloned()
 }
 

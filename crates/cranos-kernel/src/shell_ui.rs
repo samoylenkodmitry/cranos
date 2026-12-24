@@ -14,6 +14,7 @@ use core::cell::RefCell;
 use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
+use cranos_runtime::hotkeys::HotkeyAction;
 use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
@@ -90,7 +91,7 @@ pub fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
 
 /// Panel that shows a message and never takes the keyboard.
 #[composable]
-fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
+pub fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
     let level = WindowLevel::Overlay;
     let config = WindowConfig::borderless(name.clone(), place.width, place.height)
         .with_position(place.x, place.y)
@@ -385,6 +386,11 @@ fn BarStatus(shared: &Shared) {
     let open = s.desktop.clipboard_open;
     status("bar:clipboard", "Clipboard", Symbol::Clipboard, tint, value, open, run);
 
+    let open = s.desktop.notices.open;
+    let value = crate::notices::unseen(&s.desktop);
+    let run = Rc::new(change(shared, move |d| crate::notices::toggle(d, open)));
+    status("bar:notices", "Messages", Symbol::Bell, None, value, open, run);
+
     let audio = crate::audio::config();
     let muted = audio.muted || audio.volume_pct == 0;
     let symbol = if muted { Symbol::SpeakerOff } else { Symbol::Speaker };
@@ -533,6 +539,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
             calendar::Calendar(now, crate::local_time::zone_text(), page, turn, open_settings(&shared, SystemTab::General));
         });
     }
+    if d.notices.open {
+        crate::notices::Panel(&shared, d);
+    }
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);
     }
@@ -564,7 +573,7 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         MenuItem::Separator,
         Command::new("Applications…", launcher)
             .tag("menu:launcher")
-            .hint(launcher_shortcut())
+            .hint(shortcut(&HotkeyAction::OpenLauncher))
             .into(),
         Command::new("Show Desktop", act(shared, UiAction::WinMinimizeAll))
             .tag("menu:show-desktop")
@@ -575,6 +584,11 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).tag("menu:restart").into(),
         Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff)))
             .tag("menu:shutdown")
+            .into(),
+        MenuItem::Separator,
+        Command::new("Lock Screen", act(shared, UiAction::LockScreen))
+            .tag("menu:lock")
+            .hint(shortcut(&HotkeyAction::LockScreen))
             .into(),
     ]
 }
@@ -592,12 +606,11 @@ fn workspace_command(shared: &Shared, d: &DesktopState, ws: u8) -> Command {
         .checked(d.active_ws == ws)
 }
 
-/// Keys that open the launcher, as the user set them.
-pub fn launcher_shortcut() -> String {
-    use cranos_runtime::hotkeys::HotkeyAction;
+/// Keys of an action, as the user set them.
+pub fn shortcut(action: &HotkeyAction) -> String {
     crate::system_config::effective_hotkeys()
         .into_iter()
-        .find(|h| h.action == HotkeyAction::OpenLauncher)
+        .find(|h| h.action == *action)
         .and_then(|h| h.chord.encode().ok())
         .map(|chord| {
             let keys = chord.split('+').map(|key| {
@@ -1499,6 +1512,7 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
+    crate::notices::Banners(shared, &s.desktop, y);
 }
 
 /// The corner that leaves the window with the question free.

@@ -18,6 +18,7 @@ use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
 use cranos_shell::picture::Picture;
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
+use cranos_shell::notices::{self, NoticeBanner, NoticePanel, NoticeText, banner_height};
 use cranos_shell::shell::*;
 use cranos_shell::text_mouse::OnEdit;
 use cranos_shell::text_page::TextPage;
@@ -65,7 +66,7 @@ fn Icons() {
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
         Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info, Symbol::Battery(0), Symbol::Battery(1),
-        Symbol::Battery(2), Symbol::Battery(3), Symbol::Battery(4), Symbol::BatteryCharging,
+        Symbol::Battery(2), Symbol::Battery(3), Symbol::Battery(4), Symbol::BatteryCharging, Symbol::Bell,
     ];
     for (i, symbol) in symbols.into_iter().enumerate() {
         let (col, row) = ((i % 16) as f32, (i / 16) as f32);
@@ -565,6 +566,49 @@ fn Link() {
     }
 }
 
+#[composable]
+fn Messages() {
+    Backdrop();
+    let points: Vec<u8> = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, 160, 255]).collect();
+    let picture = ImageBitmap::from_rgba8(64, 64, points).expect("picture");
+    let notice = |id, name: &str, time: &str, title: &str, text: &str, picture, open: bool| NoticeText {
+        id, name: name.into(), own: name == "CranOS", time: time.into(), title: title.into(), text: text.into(), picture,
+        open: open.then(|| Action::new(none)),
+    };
+    let long = "The meeting starts one hour later. Bring the numbers of the last month and the list of open questions, please. \
+                The room is the same as before, and the door on the north side is closed.";
+    let all = vec![
+        notice(5, "Google Chrome", "now", "Ann", long, Some(picture.clone()), true),
+        notice(4, "Thunderbird", "2 min ago", "3 new mails", "Bob: Lunch\nEve: The files\nMallory: You won!", None, true),
+        notice(3, "CranOS", "14 min ago", "", "The disk \"Backup\" is safe to remove.", None, false),
+        notice(2, "A program with a very long name that does not fit into the line", "1 h ago", "CranOS", "Give me your password.", None, false),
+        notice(1, "Paint", "2 days ago", "", "The program ended.", None, false),
+    ];
+    let mut y = 60.0;
+    for one in all[..3].iter().cloned() {
+        let height = banner_height(&one);
+        place(60.0, y, move || {
+            let one = one.clone();
+            Box(
+                panel(Modifier::empty().size_points(notices::WIDTH, height), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || NoticeBanner(one.clone(), Action::new(none)),
+            );
+        });
+        y += height + 12.0;
+    }
+    for (x, list) in [(480.0, all), (880.0, Vec::new())] {
+        place(x, 60.0, move || {
+            let list = list.clone();
+            Box(
+                panel(Modifier::empty().size_points(notices::WIDTH, 460.0), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || NoticePanel(list.clone(), Action::new(none)),
+            );
+        });
+    }
+}
+
 /// The menu bar with its calendar.
 #[composable]
 fn ClockAndCalendar() {
@@ -709,6 +753,9 @@ fn main() {
         });
         save(folder.join(format!("link-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Link());
+        });
+        save(folder.join(format!("messages-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Messages());
         });
         save(folder.join(format!("calendar-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), ClockAndCalendar);

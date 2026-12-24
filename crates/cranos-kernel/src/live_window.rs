@@ -217,10 +217,15 @@ pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Bi
 /// Sentinel `total_len` returned over `HC_OPEN_INBOX_POLL` for zero-copy live VFS grant paths.
 pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 
+/// The guest takes the clicks on its messages.
+const INBOX_NOTICES: u64 = 4;
+
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
     Link(String),
+    /// The number of the message that the person opened.
+    Notice(String),
 }
 
 /// The last click or key of the person in a guest. The window can close before the guest answers,
@@ -251,16 +256,61 @@ pub fn trusted_label(id: Binding, launch_id: u32) -> String {
         .unwrap_or_else(|| String::from("A program"))
 }
 
+/// The containers of the programs that can have this number. A guest can claim a wrong one.
+pub fn containers_of(id: Binding, launch_id: u32) -> Vec<String> {
+    let app = windows().items.iter().find(|w| w.channel.id == id).and_then(|w| w.app);
+    let catalog = catalog();
+    let key = |e: &linux_app::Entry| cranos_runtime::system_config::container_key(e);
+    if let Some(entry) = app.and_then(|app| catalog.get(app)) {
+        return vec![key(entry)];
+    }
+    let programs = crate::zygote_bridge::programs_of(&catalog, id);
+    let named = programs.iter().any(|(launch, _, _)| *launch == launch_id);
+    let entries = programs.iter().filter(|(launch, _, _)| !named || *launch == launch_id);
+    entries.filter_map(|(_, _, entry)| catalog.get((*entry)?)).map(key).collect()
+}
+
+pub fn is_running(id: Binding) -> bool {
+    windows().items.iter().any(|w| w.channel.id == id)
+}
+
+/// Shows the program of a message and tells it that the person opened the message. Returns `true`
+/// for a program inside of the shared Linux window.
+pub fn open_notice(id: Binding, launch_id: u32, number: u32) -> bool {
+    if let Some(w) = windows().find(id)
+        && w.notices_supported
+        && w.open_inbox.len() < 4
+    {
+        w.open_inbox.push_back(OpenInboxItem::Notice(format!("{number}")));
+    }
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    let own = {
+        let st = V2_HOST_WINDOWS.lock();
+        let of_guest = |w: &&V2HostWindow| w.binding == id && matches!(w.kind, WindowKind::Normal);
+        let of_program = st.windows.iter().rev().filter(of_guest).find(|w| w.launch_id == launch_id);
+        of_program.or_else(|| st.windows.iter().rev().find(of_guest)).map(|w| w.host_id)
+    };
+    match own {
+        Some(host_id) => {
+            activate_v2_dock_task(host_id);
+            false
+        }
+        None => focus_surface(id.surface),
+    }
+}
+
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
 /// recording whether the guest supports live `/grants` paths (`caps & 1 != 0`).
 pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     let mut slot = windows();
     let w = slot.find(id)?;
-    w.inbox_supported = true;
+    // A program without a handler for files can still take the clicks on its messages.
+    w.inbox_supported |= caps != INBOX_NOTICES;
     if (caps & 1) != 0 {
         w.live_grants_supported = true;
     }
     w.links_supported = (caps & 2) != 0;
+    w.notices_supported = (caps & INBOX_NOTICES) != 0;
     if w.kept_open.as_ref().is_some_and(|open| !open.is_awake()) {
         return None;
     }
@@ -277,6 +327,7 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
         OpenInboxItem::DirectPath(_) if caps & 1 == 0 => return None,
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
         OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
+        OpenInboxItem::Notice(number) => (String::from("@notice"), number.len() as u32),
     };
     w.kept_open = None;
     Some(found)
@@ -294,7 +345,7 @@ pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &s
         }
     };
     if let Some(w) = windows().find(id) {
-        w.kept_open = Some(kept_open_of(&item));
+        w.kept_open = kept_open_of(&item);
         w.open_inbox.push_front(item);
     }
 }
@@ -303,11 +354,13 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn kept_open_of(item: &OpenInboxItem) -> KeptOpen {
+/// A click on a message is no file. Nobody needs a text when the program does not take it.
+fn kept_open_of(item: &OpenInboxItem) -> Option<KeptOpen> {
     match item {
-        OpenInboxItem::Copied { name, .. } => KeptOpen::file(name),
-        OpenInboxItem::DirectPath(path) => KeptOpen::file(file_name(path)),
-        OpenInboxItem::Link(_) => KeptOpen::address(),
+        OpenInboxItem::Copied { name, .. } => Some(KeptOpen::file(name)),
+        OpenInboxItem::DirectPath(path) => Some(KeptOpen::file(file_name(path))),
+        OpenInboxItem::Link(_) => Some(KeptOpen::address()),
+        OpenInboxItem::Notice(_) => None,
     }
 }
 
@@ -346,11 +399,10 @@ pub fn take_lost_open(now_ns: u64) -> Option<String> {
     let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
     let open = w.kept_open.take()?;
     w.open_inbox.pop_front();
-    w.kept_open = w.open_inbox.front().map(|item| {
-        let mut next = kept_open_of(item);
+    w.kept_open = w.open_inbox.front().and_then(kept_open_of);
+    if let Some(next) = &mut w.kept_open {
         next.wake(now_ns);
-        next
-    });
+    }
     let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
     Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
@@ -367,6 +419,7 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
     let bytes = match w.open_inbox.front()? {
         OpenInboxItem::Copied { bytes, .. } => bytes.as_slice(),
         OpenInboxItem::Link(address) => address.as_bytes(),
+        OpenInboxItem::Notice(number) => number.as_bytes(),
         OpenInboxItem::DirectPath(_) => {
             w.open_inbox.pop_front();
             return Some((Vec::new(), true));
@@ -550,6 +603,7 @@ struct Window {
     open_inbox: VecDeque<OpenInboxItem>,
     kept_open: Option<KeptOpen>,
     links_supported: bool,
+    notices_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
@@ -1551,7 +1605,6 @@ fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
 }
 
 /// Returns `true` while any visible, non-minimized v2 guest window is in full screen.
-#[allow(dead_code)] // Power management uses this to keep the display on during full-screen playback.
 pub fn has_fullscreen_v2_window() -> bool {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     V2_HOST_WINDOWS
@@ -2350,7 +2403,7 @@ fn sync_v2_windows(
                     && st.focused == Some(sn.host_id)
                     && !is_overlay
                     && !s.desktop.has_popover()
-                    && s.desktop.toast_text.is_empty();
+                    && !s.desktop.has_banner();
                 frames_to_build.push((
                     sn.host_id,
                     frame.commit_seq,
@@ -3315,6 +3368,7 @@ impl Lease {
             open_inbox: VecDeque::new(),
             kept_open: None,
             links_supported: false,
+            notices_supported: false,
             person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
@@ -3940,7 +3994,7 @@ pub fn sync(
             && w.focused
             && d.is_focused(AppId::Guest)
             && !d.has_popover()
-            && d.toast_text.is_empty();
+            && !d.has_banner();
         pending_frame = w.channel.take();
         top_chrome
     } else {

@@ -144,6 +144,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         (SystemTab::Audio, "audio volume speaker microphone"),
         (SystemTab::Network, "wifi wlan ethernet internet address"),
         (SystemTab::Displays, "screen monitor resolution"),
+        (SystemTab::LockScreen, "password lock security"),
         (SystemTab::Triage, "hardware report diagnostics about"),
     ] {
         items.push(LaunchItem {
@@ -345,7 +346,7 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         items,
         board,
         selected: state.selected,
-        keys: crate::shell_ui::launcher_shortcut(),
+        keys: crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::OpenLauncher),
         height,
         on_menu: sink,
         on_edit,

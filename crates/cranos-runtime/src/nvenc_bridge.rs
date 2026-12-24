@@ -405,6 +405,10 @@ impl NvencBridge {
         Ok(())
     }
 
+    pub fn has_client(&self, grant: ClientGrant) -> bool {
+        self.clients.iter().any(|client| client.grant == grant)
+    }
+
     /// Only the host authorizes delivery after it accepts GameAttach.
     /// Revocation also cancels an in-flight frame across a rapid reattach.
     pub fn set_vr_bus_enabled(&mut self, grant: ClientGrant, enabled: bool) -> Result<(), String> {

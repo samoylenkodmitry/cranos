@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::kept_memory::Rules;
 use crate::program_note::{self, ProgramNote};
 use crate::time_zone::Zone;
+use crate::venus_bridge::CardToken;
 use crate::zygote::{MAX_ZYGOTE_APPS_PER_GROUP, SavedApp, SavedGroup};
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
@@ -50,6 +51,14 @@ pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 pub const HC_SNAPSHOT_POLL: u64 = 0xC4A0_001F;
 /// The answer to a guest that cannot save. Its programs run on, and the desktop asks them to close.
 pub const SNAPSHOT_GOES_ON: u64 = 3;
+/// The reason in `rbx` of [`HC_SNAPSHOT_POLL`] of a guest with a process that holds the graphics card. The
+/// guest asks whether its card can stay as it is. The answer is [`SNAPSHOT_KEEPS_CARD`] or another number.
+pub const SNAP_ASKS_FOR_CARD: u64 = 2;
+/// CranOS keeps the card for the next start. The guest stops its programs and leaves the card alone.
+pub const SNAPSHOT_KEEPS_CARD: u64 = 4;
+/// The answer to [`HC_SNAPSHOT_READY`] with [`SNAP_FLAG_CARD`] while the card still works for the
+/// guest. The guest asks again.
+pub const SNAPSHOT_CARD_BUSY: u64 = 2;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` asking the host to shut down the
 /// template VM immediately after capturing the snapshot.
 pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;
@@ -60,6 +69,9 @@ pub const SNAP_FLAG_LIVE_SESSION: u64 = 1 << 1;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` marking a reusable app-agnostic empty container
 /// base template (`base:{image}`) captured with `virtio-gpu` unbound and no app or home mounted.
 pub const SNAP_FLAG_BASE_TEMPLATE: u64 = 1 << 2;
+/// Flag passed in `rcx` to `HC_SNAPSHOT_READY` of a guest that did not give its graphics card back. CranOS
+/// must answer [`SNAPSHOT_KEEPS_CARD`] before. The copy then needs the same card again.
+pub const SNAP_FLAG_CARD: u64 = 1 << 3;
 pub const MAX_SNAPSHOT_VCPUS: usize = 16;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 8192; // up to 16 GiB sparse RAM
 pub const MAX_SNAPSHOT_VIRTIO_DEVS: usize = 16;
@@ -680,6 +692,13 @@ pub struct SnapshotManifest {
 }
 
 impl SnapshotManifest {
+    /// The card that this copy needs. `render_base` is the address of the virtual card.
+    pub fn card(&self, render_base: u64) -> Option<CardToken> {
+        let platform = self.platform.as_ref()?;
+        let has_card = platform.virtio_devs.iter().any(|device| device.base_gpa == render_base);
+        has_card.then(|| CardToken { program: platform.app_key.clone(), copy: platform.capture_tsc })
+    }
+
     /// Apply the same checks to RAM, persistent slots and legacy per-program files.
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.

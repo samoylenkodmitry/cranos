@@ -669,6 +669,8 @@ struct Window {
     v2_keys: GuestKeyboard,
     /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
+    /// The display program has shown a window since its last poll. More windows can follow.
+    adds_windows: bool,
     asks: Asks,
     /// See [`SURFACE_META_RESTORES`].
     restores: bool,
@@ -944,6 +946,7 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
     let res = w.v2.handle_meta(meta, || {
         HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
     });
+    w.adds_windows |= matches!(res, MetaResultV2::Mapped { .. });
     if matches!(res, MetaResultV2::Mapped { .. })
         && w.shown_launches.len() < MAX_SHOWN_LAUNCHES
         && !w.shown_launches.contains(&meta.launch_id)
@@ -1029,6 +1032,7 @@ pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     let mut slot = windows();
     let w = slot.find(id)?;
     w.alive_ns = cpu::now_nanos();
+    w.adds_windows = false;
     w.asks = Asks::EachWindow;
     if w.ending && !w.v2.has_pending_events() {
         return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
@@ -3064,6 +3068,8 @@ pub struct Running {
     /// See [`ask_to_close`].
     pub asks_windows: bool,
     pub open: bool,
+    /// More windows can follow at once. A program from its kept memory shows all its windows again.
+    pub adds_windows: bool,
     /// See [`cranos_runtime::session_end::Program::ignores_end`].
     pub ignores_end: bool,
     pub alive_ns: u64,
@@ -3094,6 +3100,7 @@ pub fn running() -> Vec<Running> {
             app: w.is_app_window(),
             asks_windows: w.asks != Asks::Nothing,
             open: w.is_open(),
+            adds_windows: w.adds_windows,
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.pictures_drawn(),
@@ -3711,6 +3718,7 @@ impl Lease {
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
             alive_ns: cpu::now_nanos(),
+            adds_windows: false,
             asks: Asks::Nothing,
             restores: false,
             ending: false,

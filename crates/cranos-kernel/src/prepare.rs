@@ -320,6 +320,8 @@ async fn next_program() -> Option<Candidate> {
         let version = image.version();
         if TRIED.lock().iter().any(|(tried, of)| *tried == own && *of == version)
             || !store::can_prepare(&key, version)
+            // A closed program waits with its card. A preparation would end this card.
+            || crate::gpu_bridge::parking::waits_for(&key)
             || has_copy(entry, &key, image).await
         {
             continue;

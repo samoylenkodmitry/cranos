@@ -825,6 +825,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
     let sh = Rc::clone(shared);
     title(SystemTab::Storage, move || button(&sh, "storage:rescan", "Rescan", ButtonKind::Normal, UiAction::RefreshStorage));
 
+    kept_card_rows(shared);
     container_rows(props, &store, shared);
     image_rows(&store, shared);
 
@@ -985,6 +986,26 @@ fn home_name(entry: &Entry, store: &StorageSnapshot) -> String {
     let hex = id.to_hex();
     let found = store.volumes.iter().find(|v| v.id_hex == hex);
     found.map_or_else(|| "home volume is missing".into(), |v| format!("home on {}", v.short_name))
+}
+
+/// The closed programs that keep the graphics card. A local model cannot use it in this time.
+fn kept_card_rows(shared: &Shared) {
+    let programs = crate::kept_cards::list();
+    if programs.is_empty() {
+        return;
+    }
+    SectionTitle("Graphics Card".into());
+    let sh = Rc::clone(shared);
+    Group(move || {
+        let rows = Rows::default();
+        for (index, (name, program)) in programs.iter().enumerate() {
+            let (sh, program) = (Rc::clone(&sh), program.clone());
+            rows.row(name.clone(), "Closed. It keeps its pictures on the graphics card, so it opens at once.", move || {
+                button(&sh, &format!("card:end:{index}"), "End", ButtonKind::Normal, UiAction::EndKeptCard(program.clone()));
+            });
+        }
+        rows.note("A local model runs on the processor while a program keeps the graphics card.");
+    });
 }
 
 fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: &Shared) {

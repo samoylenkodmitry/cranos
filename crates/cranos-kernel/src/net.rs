@@ -3817,6 +3817,7 @@ impl NetStack {
                 image: query_param(path, "image").unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
                 seconds,
                 limit: number("limit").unwrap_or(seconds + 120).min(1_200),
+                window_mib: number("window").unwrap_or(0).min(64 << 10),
             };
             self.end_session(conn_idx, RemoteEnd::TestCard(request));
         } else if method == "GET" && path_base == "/vm/iommu" {

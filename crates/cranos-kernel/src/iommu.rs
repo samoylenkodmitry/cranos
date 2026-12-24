@@ -1993,6 +1993,22 @@ impl GpuIsolationGuard {
         Self::attach_with_quarantine(info, guest_hpa, guest_bytes, |_, _, _| {})
     }
 
+    /// See [`IsolationSession::open_read_window`]. The end of the guard is the end of the window.
+    pub fn open_read_window(&mut self, info: &IommuInfo, window: ReadWindow) -> Result<(), String> {
+        // The guest sees the memory ranges of the card at their real addresses.
+        let taken = READ_WINDOW_GPA..READ_WINDOW_GPA + ((MAX_READ_WINDOW_PD_PAGES as u64) << 30);
+        for func in &info.gpu_funcs {
+            for bar in (0x10..0x24).step_by(4) {
+                let low = pci_read32(func.bus, func.dev, func.func, bar);
+                let high = pci_read32(func.bus, func.dev, func.func, bar + 4);
+                if low & 7 == 4 && taken.contains(&((u64::from(high) << 32) | u64::from(low & !0xF))) {
+                    return Err(String::from("the graphics card itself has the addresses of the window"));
+                }
+            }
+        }
+        self.session.open_read_window(window)
+    }
+
     /// Quiesces DMA across all slot functions, runs `reset` while AMD-Vi still isolates the slot,
     /// restores passthrough DTEs on success (or quarantines the domain and RAM on failure), and
     /// returns telemetry.

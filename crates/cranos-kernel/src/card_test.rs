@@ -31,6 +31,8 @@ pub struct Request {
     pub seconds: u64,
     /// The computer restarts after this time, also when the desktop core hangs.
     pub limit: u64,
+    /// Size of a window of memory that the card can read and not write. 0 is no window.
+    pub window_mib: u64,
 }
 
 static REQUEST: SpinMutex<Option<Request>> = SpinMutex::new(None);
@@ -80,7 +82,9 @@ pub fn run_before(goal: Goal) {
     // This core does nothing else during the test.
     power::restore_auto_fans();
     // The emulator has no card for a guest. The test then shows only its own steps.
-    let card = if iommu::probe_ivrs().is_ok() { TestCard::WithReset } else { TestCard::None };
+    let has_card = iommu::probe_ivrs().is_ok();
+    let window = Window::fill(if has_card { request.window_mib } else { 0 });
+    let card = if has_card { TestCard::WithReset(window.as_ref().map(|w| w.0)) } else { TestCard::None };
     let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
     let result = svm::boot_linux_bzimage_from_ext4(
@@ -97,7 +101,40 @@ pub fn run_before(goal: Goal) {
     let text = fat32::read_file(ANSWER, 2 * TEXT_BYTES).unwrap_or_default();
     let result = result.unwrap_or_else(|why| format!("no result: {why}"));
     let took = now_nanos().saturating_sub(begin) / 1_000_000;
-    save(&format!("{}\nThe test took {took} ms.\n{result}", String::from_utf8_lossy(&text)));
+    let window = match window {
+        Some(window) => format!("Window of {} MiB, unchanged: {}.", window.0.bytes() >> 20, window.is_unchanged()),
+        None => format!("No window ({} MiB requested).", request.window_mib),
+    };
+    save(&format!("{}\nThe test took {took} ms. {window}\n{result}", String::from_utf8_lossy(&text)));
+}
+
+/// Memory for the window of the card. It stays reserved until the restart, because a card with an error could
+/// still read there. Each number depends on its place, so a wrong entry in the table of the IOMMU shows.
+/// `share_compute.c` has the same formula and computes with the numbers.
+struct Window(iommu::ReadWindow);
+
+impl Window {
+    fn fill(mib: u64) -> Option<Self> {
+        let bytes = usize::try_from(mib).ok()? << 20;
+        let (hpa, _) = crate::mem::acquire_vm_arena((bytes > 0).then_some(bytes)?).ok()?;
+        let window = Self(iommu::ReadWindow::new(hpa, bytes as u64)?);
+        for (i, number) in unsafe { core::slice::from_raw_parts_mut(hpa as *mut u16, bytes / 2) }.iter_mut().enumerate() {
+            *number = Self::number(i);
+        }
+        Some(window)
+    }
+
+    /// Between -2 and 2, in the format of the weights.
+    fn number(place: usize) -> u16 {
+        let steps = (place as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40 & 255;
+        ((steps as f32 / 64.0 - 2.0).to_bits() >> 16) as u16
+    }
+
+    fn is_unchanged(&self) -> bool {
+        let numbers =
+            unsafe { core::slice::from_raw_parts(self.0.hpa() as *const u16, (self.0.bytes() / 2) as usize) };
+        numbers.iter().enumerate().all(|(i, &number)| number == Self::number(i))
+    }
 }
 
 /// The guest of the test has written a line to its serial port.

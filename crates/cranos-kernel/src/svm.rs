@@ -2093,6 +2093,12 @@ enum PciPassthroughMode<'a> {
     Synthetic(Vec<cranos_runtime::pci_passthrough::PassthroughFuncSpec>),
 }
 
+struct CardIsolation<'a> {
+    info: &'a crate::iommu::IommuInfo,
+    /// Its memory must outlive the guest. After an error at the end of the guest it must stay reserved.
+    read_window: Option<crate::iommu::ReadWindow>,
+}
+
 struct GuestLaunch<'a> {
     mem_mib: usize,
     load_gpa: u64,
@@ -2108,7 +2114,7 @@ struct GuestLaunch<'a> {
     console_rx: &'a [u8],
     max_exits: u32,
     deadline_ns: Option<u64>,
-    gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
+    gpu_iommu: Option<CardIsolation<'a>>,
     pci_passthrough: Option<PciPassthroughMode<'a>>,
     gpu_service_ctrl: bool,
     direct_gpu: bool,
@@ -4105,16 +4111,20 @@ async unsafe fn run_guest_sliced_ex(
     let mut display_outer_guard =
         bare_metal_func0.and_then(DisplayBar1OuterGuard::acquire_if_overlapping);
     let iommu_guard = match gpu_iommu {
-        Some(info) => {
+        Some(CardIsolation { info, read_window }) => {
             let (phys_base, lease) = ram
                 .contiguous_lease()
                 .ok_or_else(|| String::from("IOMMU passthrough requires contiguous guest RAM"))?;
-            Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
+            let mut guard = crate::iommu::GpuIsolationGuard::attach_with_quarantine(
                 info,
                 phys_base,
                 ram_size,
                 move |_, _, _| mem::quarantine_vm_arena(lease),
-            )?)
+            )?;
+            if let Some(window) = read_window {
+                guard.open_read_window(info, window)?;
+            }
+            Some(guard)
         }
         None => None,
     };
@@ -5236,7 +5246,8 @@ pub enum TestCard {
     None,
     Given,
     /// The guest can reset the card, for the test of a driver that must survive the loss of its card.
-    WithReset,
+    /// With a window the card can read this memory of CranOS and not write there.
+    WithReset(Option<crate::iommu::ReadWindow>),
 }
 
 /// Direct-boots a Linux x86-64 `bzImage` (with optional initramfs `initrd_path`) read-only
@@ -5253,12 +5264,16 @@ pub fn boot_linux_bzimage_from_ext4(
     max_seconds: Option<u64>,
 ) -> Result<String, String> {
     let gpu_passthrough = card != TestCard::None;
+    let (resets, read_window) = match card {
+        TestCard::WithReset(window) => (true, window),
+        TestCard::None | TestCard::Given => (false, None),
+    };
     let baseline = mem::vm_arena_used_bytes();
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
     let iommu_info = if gpu_passthrough {
         // The test of the card comes after the end of all programs. Their copies are still in memory.
-        let is_idle = card == TestCard::WithReset || mem::vm_arena_used_bytes() == 0;
+        let is_idle = resets || mem::vm_arena_used_bytes() == 0;
         if crate::iommu::is_quarantined() || !is_idle {
             return Err("GPU handoff requires an available domain and idle guests".into());
         }
@@ -5316,7 +5331,8 @@ pub fn boot_linux_bzimage_from_ext4(
     let payload = &bzimage[payload_off..];
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
-    let max_exits = max_exits.clamp(64, 4_000_000);
+    // The test with the resets has a limit in seconds.
+    let max_exits = max_exits.clamp(64, if resets { 40_000_000 } else { 4_000_000 });
     let given = cmdline.unwrap_or(if gpu_passthrough { GPU_SERVICE_LINUX_CMDLINE } else { DEFAULT_LINUX_CMDLINE });
     let command_line = guest_kernel::command_line(path, given)?;
     let cmd = command_line.as_bytes();
@@ -5350,10 +5366,10 @@ pub fn boot_linux_bzimage_from_ext4(
                 console_rx: &[],
                 max_exits,
                 deadline_ns: max_seconds.map(|s| crate::cpu::now_nanos() + s.min(3600) * 1_000_000_000),
-                gpu_iommu: iommu_info.as_ref(),
+                gpu_iommu: iommu_info.as_ref().map(|info| CardIsolation { info, read_window }),
                 pci_passthrough: passthrough_funcs
                     .as_deref()
-                    .map(if card == TestCard::WithReset {
+                    .map(if resets {
                         PciPassthroughMode::BareMetalWithReset
                     } else {
                         PciPassthroughMode::BareMetal
@@ -6301,7 +6317,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 deadline_ns: None,
-                gpu_iommu: card.as_ref(),
+                gpu_iommu: card.as_ref().map(|info| CardIsolation { info, read_window: None }),
                 pci_passthrough: passthrough_funcs.as_ref().map(|funcs| PciPassthroughMode::BareMetal(funcs)),
                 gpu_service_ctrl: true,
                 direct_gpu: false,
@@ -6708,7 +6724,7 @@ async fn workspace_job_ex(
                 console_rx: &[],
                 max_exits,
                 deadline_ns: None,
-                gpu_iommu: direct_gpu_hw.as_ref().map(|(info, _)| info),
+                gpu_iommu: direct_gpu_hw.as_ref().map(|(info, _)| CardIsolation { info, read_window: None }),
                 pci_passthrough: direct_gpu_hw
                     .as_ref()
                     .map(|(_, funcs)| PciPassthroughMode::BareMetal(funcs.as_slice())),

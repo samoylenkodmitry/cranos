@@ -217,6 +217,11 @@ static void run(double seconds, unsigned ahead, bool print) {
     }
     double time = now() - begin;
     wait_for(&compute, compute.last, "the last chain");
+    compute_want(0);
+    float worst;
+    unsigned good = good_rows(&worst);
+    if (good != ROWS)
+        die("after run: %u of %u rows agree with the processor, largest difference %g", good, ROWS, worst);
     if (!print) return;
     printf("model: %.0f chains per second, ", count / time);
     numbers("wait", waits, count, "us");

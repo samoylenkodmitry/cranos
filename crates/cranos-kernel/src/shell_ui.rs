@@ -1271,7 +1271,13 @@ fn EndDialog(shared: &Shared, screen: Size, wish: Wish) {
                 Label(format!("{verb} the computer?"), strong(p.label, size::BODY), Modifier::empty());
                 Text(about.clone(), Modifier::empty().test_tag("restart:about"), text(p.label_secondary, size::CAPTION));
                 if chooses {
-                    let choose = act(&shared, UiAction::ReopenPrograms(!wish.returns));
+                    let shared = Rc::clone(&shared);
+                    // Unlike `act` it keeps the question open.
+                    let choose = move || {
+                        let mut s = shared.borrow_mut();
+                        s.actions.push(UiAction::ReopenPrograms(!wish.returns));
+                        s.notify();
+                    };
                     CheckBox("restart:reopen".into(), "Reopen programs after the restart".into(), wish.returns, choose);
                 }
                 let shared = Rc::clone(&shared);

@@ -1187,7 +1187,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         let why = if dr.share_group.is_some() || !dr.mounts.is_empty() {
             "CranOS cannot keep the programs of a shared session or with a folder yet."
         } else {
-            "Off: a closed program ends. CranOS never saves its memory."
+            "Off: CranOS never saves the memory of the program. Each start is new and takes longer."
         };
         rows.switch("container:keep-memory", "Keep programs after a close", why, dr.keep_memory, toggle(|d| {
             d.keep_memory = !d.keep_memory;

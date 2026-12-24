@@ -533,6 +533,64 @@ pub fn is_demo_or_combo_program(prog: &str) -> bool {
     matches!(prog, "venuscheck" | "nvencprobe" | "shared" | "calc" | "pkgbuilder")
 }
 
+/// Running-session persistence mode that a launch trigger is allowed to focus instead of
+/// starting a new container session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusRunningSession {
+    /// Always start a new session; never bring an existing session to front.
+    Never,
+    /// Focus an existing session only if its `saved` flag equals this value (`true` for Saved,
+    /// `false` for Temporary); otherwise start a new session in the requested mode.
+    MatchingMode { saved: bool },
+}
+
+/// Launch surface deciding whether to focus an already-running session or start a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchTrigger {
+    /// Explicit `Open` action on an app row (e.g. System Settings -> Apps -> Open).
+    /// Opening in Temporary mode always starts a fresh temporary session.
+    AppOpen { has_open_file: bool },
+    /// Explicit `StartGuest(entry, temporary)` (All Containers, context menu, VR menu).
+    /// Temporary always starts a fresh temporary session; Saved focuses only a running Saved
+    /// session.
+    ExplicitGuestStart,
+    /// Container launcher or dock icon (`OpenOrResumeContainer`): focuses a running session only
+    /// when its persistence mode matches the configured mode (`saved == !temporary`).
+    ContainerIcon,
+}
+
+/// Decides whether `trigger` for a container launching in `temporary` mode may focus a running
+/// session or must start a new session.
+pub fn focus_rule_for_launch(trigger: LaunchTrigger, temporary: bool) -> FocusRunningSession {
+    match trigger {
+        LaunchTrigger::AppOpen { has_open_file } => {
+            if has_open_file || temporary {
+                FocusRunningSession::Never
+            } else {
+                FocusRunningSession::MatchingMode { saved: true }
+            }
+        }
+        LaunchTrigger::ExplicitGuestStart => {
+            if temporary {
+                FocusRunningSession::Never
+            } else {
+                FocusRunningSession::MatchingMode { saved: true }
+            }
+        }
+        LaunchTrigger::ContainerIcon => FocusRunningSession::MatchingMode { saved: !temporary },
+    }
+}
+
+/// Returns `true` when launching `entry` with `temporary = true` is an ephemeral override of a
+/// container that owns a persistent home.
+///
+/// Such sessions must neither restore, capture, overwrite, nor delete the container's saved
+/// close-snapshot (`app:<key>`). Stateless containers without a persistent home keep their own
+/// close-snapshot lifecycle.
+pub fn is_ephemeral_session(entry: &Entry, temporary: bool) -> bool {
+    temporary && entry.has_persistent_home()
+}
+
 pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {
     let prog = entry.program();
     if is_demo_or_combo_program(prog) {
@@ -1806,5 +1864,67 @@ mod tests {
         assert_eq!(profs.len(), 1);
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].label, "Google Chrome");
+    }
+
+    #[test]
+    fn focus_rule_distinguishes_saved_and_temporary_across_launch_triggers() {
+        // App Open (System Settings -> Apps -> Open):
+        // Temporary never focuses a running Saved (or Temporary) session; Saved focuses only Saved.
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::AppOpen { has_open_file: false }, true),
+            FocusRunningSession::Never
+        );
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::AppOpen { has_open_file: false }, false),
+            FocusRunningSession::MatchingMode { saved: true }
+        );
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::AppOpen { has_open_file: true }, false),
+            FocusRunningSession::Never
+        );
+
+        // Explicit StartGuest (All Containers / context menu / VR):
+        // Temporary always starts fresh; Saved focuses only a running Saved session (never Temporary).
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::ExplicitGuestStart, true),
+            FocusRunningSession::Never
+        );
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::ExplicitGuestStart, false),
+            FocusRunningSession::MatchingMode { saved: true }
+        );
+
+        // Launcher / Dock icon (OpenOrResumeContainer):
+        // Only focuses a running session matching the configured mode; switching Saved <-> Temporary
+        // never raises the opposite mode.
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::ContainerIcon, true),
+            FocusRunningSession::MatchingMode { saved: false }
+        );
+        assert_eq!(
+            focus_rule_for_launch(LaunchTrigger::ContainerIcon, false),
+            FocusRunningSession::MatchingMode { saved: true }
+        );
+    }
+
+    #[test]
+    fn ephemeral_session_applies_only_to_temporary_override_of_persistent_home() {
+        let entries = crate::linux_app::parse(
+            b"desktop note_dir+home=dir:/vol0/homes/note NoteDir\n\
+              desktop note_vol+home=00112233445566778899aabbccddeeff NoteVol\n\
+              desktop calc Calc\n",
+        )
+        .unwrap();
+        let (persistent_dir, persistent_vol, stateless) = (&entries[0], &entries[1], &entries[2]);
+        assert!(persistent_dir.has_persistent_home());
+        assert!(persistent_vol.has_persistent_home());
+        assert!(!stateless.has_persistent_home());
+
+        assert!(is_ephemeral_session(persistent_dir, true));
+        assert!(!is_ephemeral_session(persistent_dir, false));
+        assert!(is_ephemeral_session(persistent_vol, true));
+        assert!(!is_ephemeral_session(persistent_vol, false));
+        assert!(!is_ephemeral_session(stateless, true));
+        assert!(!is_ephemeral_session(stateless, false));
     }
 }

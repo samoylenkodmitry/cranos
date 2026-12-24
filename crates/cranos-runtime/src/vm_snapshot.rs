@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use crate::kept_memory::Rules;
+use crate::program_note::{self, ProgramNote};
 use crate::time_zone::Zone;
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
@@ -341,6 +342,12 @@ pub struct SnapshotImage {
 impl SnapshotImage {
     pub fn has_identity(self) -> bool {
         self.size != 0 && self.superblock_sha256 != [0; 32]
+    }
+
+    /// A short name for this version of an image. It is never 0.
+    pub fn version(self) -> u64 {
+        let [a, b, c, d, e, f, g, h, ..] = self.superblock_sha256;
+        (u64::from_le_bytes([a, b, c, d, e, f, g, h]) ^ self.size).max(1)
     }
 
     /// The disk is reopened after loading the boot assets. A normal app can
@@ -1493,6 +1500,7 @@ pub struct SnapshotStoreIndex {
     pub clean: Vec<u64>,
     /// A wipe began and did not end. It overwrites all free blocks.
     pub wiping: bool,
+    pub notes: Vec<ProgramNote>,
 }
 
 /// One pass over the slots present at mount. A failed launch or cache eviction
@@ -1505,7 +1513,8 @@ pub struct SnapshotPrefetch {
 impl SnapshotPrefetch {
     pub fn new(index: &SnapshotStoreIndex) -> Self {
         let mut remaining = index.slots.clone();
-        remaining.sort_by_key(|s| s.generation);
+        // The last one comes first: the programs of the person, then the prepared ones by their use.
+        remaining.sort_by_key(|slot| index.rank(slot));
         Self { remaining }
     }
 
@@ -1591,53 +1600,149 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        let mut next = self.clone();
+        next.replace(key);
         // The old per-image bases hold no user work. Retire them on upgrade only
         // when the new system actually fits. A failed attempt leaves the index intact.
         if key == crate::linux_base::KEY {
-            let mut kept = self.clone();
             let mut removed = Vec::new();
-            kept.slots.retain(|s| {
-                if s.app_key == key {
-                    return false;
-                }
-                if s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@") {
+            next.slots.retain(|s| {
+                let old = s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@");
+                if old {
                     removed.push(s.app_key.clone());
-                    return false;
                 }
-                true
+                !old
             });
-            if kept.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
-                return None;
-            }
-            let at = kept.find_free_region(capacity_bytes, need_bytes, None)?;
-            *self = kept;
+            let (at, prepared) =
+                next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
+            *self = next;
+            removed.extend(prepared);
             return Some((at, removed));
         }
-        self.slots.retain(|s| s.app_key != key);
-        // The chunks reach the disk before the entry. A copy that never ends leaves them there.
-        let mark = crate::kept_memory::mark(key);
-        self.clean.retain(|clean| *clean != mark);
+        let place = next.take_place(capacity_bytes, need_bytes, 1, |_, _| true);
+        if place.is_some() {
+            *self = next;
+        } else {
+            self.remove(key);
+        }
+        place
+    }
+
+    /// Like [`Self::make_room`] for a prepared program. It gets free space or the place of prepared
+    /// programs with an earlier use. Everything else stays, also the copy of a person of this `version`.
+    /// Without a place the index does not change.
+    pub fn make_room_for_prepared(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+        version: u64,
+    ) -> Option<(u64, Vec<String>)> {
+        if self.has_version(key, version) && !self.is_prepared(key) {
+            return None;
+        }
+        let used = self.note(key).map_or(0, |note| note.used);
+        let mut next = self.clone();
+        next.replace(key);
+        let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+            index.is_prepared(&slot.app_key) && index.note(&slot.app_key).is_some_and(|note| note.used < used)
+        })?;
+        *self = next;
+        Some(place)
+    }
+
+    /// Returns false when a copy of this version had no place before and would get none now.
+    pub fn can_prepare(&self, capacity_bytes: u64, key: &str, version: u64) -> bool {
+        let known = self.note(key).filter(|note| note.version == version && note.mib != 0);
+        known.is_none_or(|note| {
+            let need_bytes = u64::from(note.mib) << 20;
+            self.clone().make_room_for_prepared(capacity_bytes, need_bytes, key, version).is_some()
+        })
+    }
+
+    /// Removes entries until `need_bytes` are free. Only entries that `may_go` can leave.
+    fn take_place(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        reserve: u64,
+        may_go: impl Fn(&Self, &SnapshotStoreSlot) -> bool,
+    ) -> Option<(u64, Vec<String>)> {
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
-        // A reproducible system copy always yields to the memory of a program.
-        self.slots.sort_by_key(|s| (!s.app_key.starts_with("base:"), s.generation));
         let mut removed = Vec::new();
         loop {
             let place = self
-                .find_place(capacity_bytes, need_bytes, None, 1)
+                .find_place(capacity_bytes, need_bytes, None, reserve)
                 .or_else(|| self.find_free_region(capacity_bytes, need_bytes, None));
             if let Some(place) = place
                 && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
             {
                 return Some((place, removed));
             }
-            removed.push(self.slots.remove(0).app_key);
+            let first = self.slots.iter().filter(|slot| may_go(self, slot)).min_by_key(|slot| self.rank(slot))?;
+            let key = first.app_key.clone();
+            self.remove(&key);
+            removed.push(key);
         }
     }
 
+    /// The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
+    /// reproducible system copy yields to the memory of a program that a person used.
+    fn rank(&self, slot: &SnapshotStoreSlot) -> (u8, u32, u64) {
+        if self.is_prepared(&slot.app_key) {
+            return (0, self.note(&slot.app_key).map_or(0, |note| note.used), slot.generation);
+        }
+        (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
+    }
+
+    pub fn note(&self, key: &str) -> Option<&ProgramNote> {
+        self.notes.iter().find(|note| note.key == key)
+    }
+
+    /// The entry of `key` has the program before its first use.
+    pub fn is_prepared(&self, key: &str) -> bool {
+        self.note(key).is_some_and(|note| note.prepared)
+    }
+
+    /// Removes the entry of `key`. Returns false when it has none.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.slots.len();
+        self.slots.retain(|slot| slot.app_key != key);
+        if let Some(note) = self.notes.iter_mut().find(|note| note.key == key) {
+            note.prepared = false;
+        }
+        self.slots.len() < before
+    }
+
+    /// Like [`Self::remove`] before a new copy of `key`. The chunks of a copy reach the disk before its
+    /// entry. A copy that never ends leaves them there, so the program is not clean from now on.
+    fn replace(&mut self, key: &str) {
+        self.remove(key);
+        let mark = crate::kept_memory::mark(key);
+        self.clean.retain(|clean| *clean != mark);
+    }
+
     /// Adds the entry of a finished copy as the newest one.
-    pub fn add(&mut self, mut slot: SnapshotStoreSlot) {
+    pub fn add(&mut self, slot: SnapshotStoreSlot) {
+        self.add_copy(slot, 0, false);
+    }
+
+    /// `version`: see [`SnapshotImage::version`]. `prepared`: nobody used the program yet.
+    pub fn add_copy(&mut self, mut slot: SnapshotStoreSlot, version: u64, prepared: bool) {
         slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        if version != 0 || self.note(&slot.app_key).is_some() {
+            program_note::change(&mut self.notes, &slot.app_key, |note| {
+                (note.version, note.prepared, note.refused) = (version, prepared, 0);
+                note.mib = slot.byte_len.div_ceil(1 << 20) as u32;
+            });
+        }
         self.slots.push(slot);
+    }
+
+    /// The store has a copy of this version. An older CranOS wrote no version, and the start decides then.
+    pub fn has_version(&self, key: &str, version: u64) -> bool {
+        self.slots.iter().any(|slot| slot.app_key == key)
+            && self.note(key).is_none_or(|note| note.version == version || note.version == 0)
     }
 
     /// Returns true when the disk can have old memory of a program without copies.
@@ -1659,7 +1764,9 @@ impl SnapshotStoreIndex {
         if self.wiping && names.is_empty() && off.iter().all(|mark| self.clean.contains(mark)) {
             return None;
         }
-        self.slots.retain(|slot| !refused(slot));
+        names.iter().for_each(|name| {
+            self.remove(name);
+        });
         self.clean = off;
         self.wiping = true;
         Some(names)
@@ -1741,6 +1848,7 @@ pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STOR
     if out.len() + 32 > SNAPSHOT_STORE_INDEX_BYTES {
         return Err("snapshot store index exceeds 4 KiB");
     }
+    out.extend_from_slice(&program_note::encode(&idx.notes, SNAPSHOT_STORE_INDEX_BYTES - 32 - out.len()));
     let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
     page[..out.len()].copy_from_slice(&out);
     let digest = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
@@ -1805,14 +1913,17 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
             vcpu_count,
         });
     }
-    let (wiping, clean) = clean_marks(&page[pos..SNAPSHOT_STORE_INDEX_BYTES - 32]).unwrap_or_default();
-    Ok(SnapshotStoreIndex { seq, slots, clean, wiping })
+    let rest = &page[pos..SNAPSHOT_STORE_INDEX_BYTES - 32];
+    let (wiping, clean, rest) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
+    Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(rest) })
 }
 
-fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>)> {
-    let (head, marks) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
-    let marks = marks.get(..head[1] as usize * 8)?;
-    Some((head[0] != 0, marks.chunks_exact(8).map(|b| b.iter().rev().fold(0, |n, b| n << 8 | *b as u64)).collect()))
+/// Reads the marks at the start of `rest` and returns the bytes behind them.
+fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>, &[u8])> {
+    let (head, rest) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
+    let (marks, rest) = rest.split_at_checked(head[1] as usize * 8)?;
+    let marks = marks.chunks_exact(8).map(|b| b.iter().rev().fold(0, |n, b| n << 8 | *b as u64)).collect();
+    Some((head[0] != 0, marks, rest))
 }
 
 /// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must

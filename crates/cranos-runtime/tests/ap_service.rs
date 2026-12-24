@@ -1,4 +1,5 @@
-use cranos_runtime::ap_service::{ApBlkMailbox, DedicatedApGate};
+use cranos_runtime::ap_service::{ApBlkMailbox, DedicatedApGate, look_at_devices};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn blk_mailbox_preserves_sticky_abort_across_concurrent_done_consumption() {
@@ -113,4 +114,24 @@ fn dedicated_ap_gate_cancel_unstarted_only_reverts_running_claim() {
     assert!(!gate.cancel_unstarted());
     assert!(gate.acknowledge_handback());
     assert!(!gate.is_reserved());
+}
+
+#[test]
+fn a_look_at_the_devices_takes_the_hint_back() {
+    let hint = AtomicBool::new(true);
+    // Another reason, such as a timer that runs, must not leave the hint. It would keep the CPU awake.
+    assert!(look_at_devices(&hint, true, || true));
+    assert!(!hint.load(Ordering::Relaxed));
+    assert!(!look_at_devices(&hint, true, || false));
+    hint.store(true, Ordering::Relaxed);
+    assert!(look_at_devices(&hint, true, || false));
+    assert!(!hint.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_hint_waits_while_the_cpu_gets_another_interrupt() {
+    let hint = AtomicBool::new(true);
+    assert!(!look_at_devices(&hint, false, || panic!("nobody can take an interrupt now")));
+    assert!(hint.load(Ordering::Relaxed));
+    assert!(look_at_devices(&hint, true, || false));
 }

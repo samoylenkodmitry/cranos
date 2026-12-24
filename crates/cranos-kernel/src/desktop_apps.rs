@@ -137,10 +137,6 @@ pub fn WindowFrame(
     shared: Rc<RefCell<UiShared>>,
     content: impl Fn() + 'static,
 ) {
-    let is_csd = id == AppId::Guest
-        && floating
-        && !maximized
-        && crate::live_window::is_client_decorated();
     let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
     bind_builtin_window_state(id, win_state);
     let layout_rev = shared.borrow().desktop.layout_rev;
@@ -202,7 +198,7 @@ pub fn WindowFrame(
         }))
     };
     let active = shared.borrow().desktop.shows_active(win_state, focused);
-    let bar = (!is_csd).then(|| Bar {
+    let bar = Some(Bar {
         title: crate::shell_ui::window_name(id),
         detail: subtitle,
         active,

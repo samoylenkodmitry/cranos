@@ -268,6 +268,7 @@ where
     crate::audio::sync_from_system_config(saved.audio);
     cranos_shell::theme::set_look(saved.look);
     crate::keyboard::apply();
+    crate::prepare::look_again();
     Ok(saved)
 }
 
@@ -482,11 +483,21 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
 /// Records a package install. A new entry goes to `/esp/EFI/cranos/LINUX.CFG` and the live catalog.
 pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> {
     let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    let (image, program) = (String::from(entry.image()), String::from(entry.program()));
     let result = register_install(&mut next, entry);
     if matches!(result, InstalledEntry::Added(_)) {
         live_window::save_catalog_edit(next, None)?;
     }
+    note_installed(&image, &program);
     Ok(result)
+}
+
+/// The person wants this program, so CranOS can start it before the first click.
+fn note_installed(image: &str, program: &str) {
+    let catalog = live_window::catalog();
+    if let Some(entry) = catalog.iter().find(|entry| entry.image() == image && entry.program() == program) {
+        crate::prepare::note_installed(entry);
+    }
 }
 
 /// Records a package installed into an existing container, promoting an unshared container to
@@ -520,6 +531,7 @@ pub fn register_installed_in_container(
         })?;
         crate::app_registry::refresh();
     }
+    note_installed(&target.image, program);
     Ok(added)
 }
 

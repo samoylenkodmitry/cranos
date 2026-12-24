@@ -526,7 +526,7 @@ def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
         assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
 
 
-def test_an_image_shows_all_window_buttons_until_the_user_chooses():
+def test_a_program_draws_no_window_buttons_until_the_user_chooses():
     schema = "org.gnome.desktop.wm.preferences"
 
     def finish(folder, files, tool):
@@ -555,14 +555,14 @@ def test_an_image_shows_all_window_buttons_until_the_user_chooses():
         fake.write_text('#!/bin/sh\ncat "$1"/* > "$1/gschemas.compiled"\n', encoding="utf-8")
         fake.chmod(0o755)
         compiled = finish(root / "gtk", [schema], str(fake)) / "gschemas.compiled"
-        assert "\nbutton-layout='close,minimize,maximize:appmenu'\n" in compiled.read_text(encoding="utf-8")
+        assert "\nbutton-layout=':appmenu'\n" in compiled.read_text(encoding="utf-8")
         assert compiled.stat().st_mode & 0o777 == 0o644
         settings = root / "gtk/tree/etc/gtk-4.0/settings.ini"
         assert not settings.exists()
         (root / "gtk/tree/usr/lib").mkdir()
         (root / "gtk/tree/usr/lib/libgtk-4.so.1").touch()
         arch_pkg.linux_build.Image(root / "gtk/tree").window_buttons()
-        assert settings.read_text(encoding="utf-8").splitlines()[1] == "gtk-decoration-layout=close,minimize,maximize:"
+        assert settings.read_text(encoding="utf-8").splitlines()[1] == "gtk-decoration-layout=:"
         assert settings.stat().st_mode & 0o777 == 0o644
         # An image without the GNOME schemas has no program that reads the key.
         assert not list(finish(root / "other", ["org.example"], str(fake)).glob("*.override"))
@@ -581,12 +581,30 @@ def test_an_image_shows_all_window_buttons_until_the_user_chooses():
                    "XDG_CONFIG_HOME": str(config), "HOME": str(root)}
             return subprocess.check_output([reader, "get", schema, key], env=env, text=True).strip()
 
-        assert get("button-layout") == "'close,minimize,maximize:appmenu'"
+        assert get("button-layout") == "':appmenu'"
         assert get("theme") == "'Adwaita'"
         own = config / "glib-2.0/settings/keyfile"
         own.parent.mkdir(parents=True, exist_ok=True)
         own.write_text("[org/gnome/desktop/wm/preferences]\nbutton-layout=':close'\n", encoding="utf-8")
         assert get("button-layout") == "':close'"
+
+
+def test_the_guest_tools_hold_the_default_for_the_window_buttons():
+    import guest_tools
+
+    data = guest_tools.TITLE_BARS["cranos/window/dconf"]
+    assert len(data) % 8 == 3 and data.endswith(b":appmenu\0\0s")
+    reader = shutil.which("dconf")
+    if not reader:
+        print("SKIP dconf is not installed")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "database").write_bytes(data)
+        (root / "profile").write_text(f"user-db:user\nfile-db:{root}/database\n", encoding="utf-8")
+        env = {"DCONF_PROFILE": str(root / "profile"), "XDG_CONFIG_HOME": str(root), "HOME": str(root)}
+        key = "/org/gnome/desktop/wm/preferences/button-layout"
+        assert subprocess.check_output([reader, "read", key], env=env, text=True).strip() == "':appmenu'"
 
 
 def test_finalize_runtime_caches_builds_the_mime_cache_from_every_package():

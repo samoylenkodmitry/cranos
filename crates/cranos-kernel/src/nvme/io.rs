@@ -6,7 +6,7 @@ use super::{background, cpu};
 impl NvmeController {
     /// Waits for one command. The wait ends early when the controller stops or leaves the bus.
     /// The next request starts the recovery after an error.
-    fn run(&mut self, cmd: NvmeCmd, timeout_ms: u64) -> Result<(), &'static str> {
+    fn run(&mut self, cmd: NvmeCmd) -> Result<(), &'static str> {
         let cid = self.io_q.submit(cmd);
         let start = cpu::now_nanos();
         self.command_started(start);
@@ -23,7 +23,7 @@ impl NvmeController {
                 background::wake();
                 return Err("the NVMe controller stopped");
             }
-            if now >= start + timeout_ms * 1_000_000 {
+            if now >= start + background::COMMAND_LIMIT {
                 self.io_q.abandon(cid);
                 background::wake();
                 return Err("NVMe command timeout");
@@ -70,7 +70,7 @@ impl NvmeController {
         let mut cmd = NvmeCmd::ZERO;
         cmd.cdw0 = 0x00; // NVM Flush
         cmd.nsid = nsid;
-        self.run(cmd, 3_000)
+        self.run(cmd)
     }
 
     pub(super) fn write_bytes_bounce(
@@ -97,7 +97,7 @@ impl NvmeController {
             // Read-modify-write whenever the write doesn't cover whole sectors cleanly
             if in_sec != 0 || take != total_span {
                 let cmd = self.transfer_command(nsid, sector_size, lba, need_sectors, false)?;
-                self.run(cmd, 5_000)?;
+                self.run(cmd)?;
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -107,7 +107,7 @@ impl NvmeController {
                 );
             }
             let cmd = self.transfer_command(nsid, sector_size, lba, need_sectors, true)?;
-            self.run(cmd, 5_000)?;
+            self.run(cmd)?;
             byte_off += take as u64;
             src = &src[take..];
         }
@@ -139,7 +139,7 @@ impl NvmeController {
                 .div_ceil(sector_size)
                 .min(max_bounce_sectors);
             let cmd = self.transfer_command(nsid, sector_size, lba, need_sectors, false)?;
-            self.run(cmd, 5_000)?;
+            self.run(cmd)?;
             let avail = need_sectors * sector_size - in_sec;
             let take = remaining.min(avail);
             unsafe {

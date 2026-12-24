@@ -19,7 +19,7 @@ static WRITERS: SpinMutex<Reservations> = SpinMutex::new(Reservations::new());
 /// The closed volumes with a write that still needs a flush.
 static CLOSING: SpinMutex<Vec<Closing>> = SpinMutex::new(Vec::new());
 /// A new guest waits this long for the last flush of the old one.
-const CLOSE_WAIT: u64 = 10_000_000_000;
+const CLOSE_WAIT: u64 = 12_000_000_000;
 
 /// Physical origin of one discovered verified `CRANVOL1` writable guest home volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,6 +296,11 @@ pub fn poll_closing() {
     let mut closing = core::mem::take(&mut *CLOSING.lock());
     closing.retain_mut(|volume| !volume.poll());
     CLOSING.lock().append(&mut closing);
+}
+
+/// Returns true while a closed volume still saves its last changes.
+pub fn is_closing() -> bool {
+    !CLOSING.lock().is_empty()
 }
 
 /// Waits for the last flush of a program that used this volume before.

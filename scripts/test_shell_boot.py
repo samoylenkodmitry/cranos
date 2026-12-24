@@ -6,6 +6,7 @@ from http.client import HTTPException
 import json
 from pathlib import Path
 import re
+import socket
 import struct
 import tempfile
 import time
@@ -331,13 +332,33 @@ def exercise_desktop(client, log_path, capture):
     assert TEARDOWN not in log_path.read_text(errors="replace")
     print("PASS a restart asks first, and Escape or Cancel stops it", flush=True)
     d.press(tag="bar:control")
-    d.press(tag="control:restart")
+    d.press(tag="control:shutdown")
     point = d.center(d.control(tag="restart:confirm", clickable=True))
-    ends(log_path, lambda: d.click(point))
-    print("PASS the confirmed restart ends the desktop", flush=True)
+    turns_off(client, log_path, lambda: d.click(point))
+    print("PASS Shut Down turns the computer off", flush=True)
 
 
 TEARDOWN = "[cranos] Clean teardown and reboot"
+
+
+def turns_off(client, log_path, confirm):
+    """Run `confirm`. The emulator starts again after a restart. It ends only without power."""
+    try:
+        confirm()
+    except (OSError, HTTPException):
+        pass
+    end = time.monotonic() + 40
+    while True:
+        try:
+            socket.create_connection((client.host, client.port), timeout=1).close()
+        except ConnectionRefusedError:
+            break
+        except OSError:
+            pass
+        assert time.monotonic() < end, ("the computer is still on", log_path.read_text(errors="replace")[-1500:])
+        time.sleep(0.2)
+    text = log_path.read_text(errors="replace")
+    assert "[reboot] power off" in text and TEARDOWN not in text, text[-1500:]
 
 
 def ends(log_path, confirm):
@@ -676,6 +697,7 @@ def main():
             tmp,
             image,
             virtual_clock=True,
+            allow_reboot=True,
             exercise=lambda port: exercise_desktop(CranosClient("127.0.0.1", port), tmp / "serial.log", args.capture),
         )
         narrow_tmp = tmp / "narrow"

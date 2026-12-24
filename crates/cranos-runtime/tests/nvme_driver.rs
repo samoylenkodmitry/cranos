@@ -4,7 +4,7 @@ extern crate alloc;
 
 use cranos_runtime::block_volume::{Id, PhysicalExtent, VolumeBacking, VolumeRange};
 use cranos_runtime::nvme_recovery::{Event, Health};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
@@ -523,6 +523,15 @@ fn write_bytes(index: usize, offset: u64, data: &[u8]) -> Result<(), &'static st
     disk.flush()
 }
 
+/// A write of a page and its flush.
+async fn save(page: usize, value: u8) -> Result<(), &'static str> {
+    background::transfer(&OpenDisk::new(0)?, page * 4096, &mut [value; 4096], true).await
+}
+
+fn poll<T>(request: &mut Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+    request.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
 fn read_page(page: usize) -> Result<u8, &'static str> {
     let mut data = [0; 4096];
     transfer(&OpenDisk::new(0)?, page * 4096, &mut data, false).0?;
@@ -552,7 +561,8 @@ fn a_command_without_an_answer_ends_in_a_reset() {
         let disk = OpenDisk::new(0).unwrap();
         let (result, waited) = transfer(&disk, 0, &mut [0x55; 4096], opcode != 2);
         assert_eq!(result, Err("NVMe command timeout"));
-        assert!((3_000..5_100).contains(&waited), "opcode {opcode}: {waited} ms");
+        let limit = if opcode == 0 { 10_000 } else { 5_000 };
+        assert!((limit..limit + 100).contains(&waited), "opcode {opcode}: {waited} ms");
         assert!(device().held.is_some());
         // A synchronous request fails at once. It leaves the memory of the lost command alone.
         let start = device().now;
@@ -598,7 +608,7 @@ fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
         let (result, waited) =
             transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0x55; 4096], opcode != 2);
         assert_eq!(result, Err("NVMe command timeout"));
-        assert!(waited < 5_100, "{waited} ms");
+        assert!(waited < 10_100, "{waited} ms");
         let waited = wait_until(Health::Ready, 26_000);
         assert_eq!(waited < 100, abort_works, "{waited} ms");
         assert!(matches!(device().events[..], [Event::AbortSent(_), Event::Finished]));
@@ -608,6 +618,35 @@ fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
         assert_eq!(device().disk[8192], 7);
         works_again();
     }
+}
+
+#[test]
+fn a_slow_flush_saves_the_data() {
+    let _machine = boot();
+    (device().hold, device().held_until) = (Some(0), device().now + 8_000 * MS);
+    let mut saves = pin!(save(0, 0x55));
+    assert!(poll(&mut saves).is_pending());
+    // Another user waits on the desktop core, but not for the whole flush.
+    let start = device().now;
+    assert_eq!(read_bytes(0, 4096, &mut [0; 512]), Err("the NVMe disk is busy"));
+    assert!(device().now - start < 5_100 * MS);
+    let start = device().now;
+    assert_eq!(read_bytes(0, 4096, &mut [0; 512]), Err("the NVMe disk is busy"));
+    assert!(device().now - start < MS, "the desktop waits twice for one command");
+    let result = loop {
+        if let Poll::Ready(result) = poll(&mut saves) {
+            break result;
+        }
+        background::poll();
+        device().now += MS;
+    };
+    assert_eq!((result, device().disk[0]), (Ok(()), 0x55));
+    assert!(device().events.is_empty(), "the driver stops a healthy disk");
+    works_again();
+    // The desktop core waits for its own flush too.
+    (device().hold, device().held_until) = (Some(0), device().now + 4_000 * MS);
+    write_bytes(0, 0, &[7; 512]).unwrap();
+    assert!(device().disk[..512] == [7; 512] && device().events.is_empty());
 }
 
 #[test]
@@ -850,7 +889,8 @@ fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
         };
         let (_, result, waited) = finish(job);
         assert_eq!(result, Err("NVMe command timeout"));
-        assert!((3_000..5_100).contains(&waited), "opcode {opcode}: {waited} ms");
+        let limit = if opcode == 0 { 10_000 } else { 5_000 };
+        assert!((limit..limit + 100).contains(&waited), "opcode {opcode}: {waited} ms");
         // The next request gets an error too. It does not block the desktop.
         let read = || Job::read(OpenDisk::new(0).unwrap(), vec![(4096, 512)]);
         let (_, result, waited) = finish(read());
@@ -1025,7 +1065,7 @@ fn a_volume_closes_during_a_lost_request() {
         drop(job);
         // The reset drops the cache of the drive. The volume is free after that.
         let (waited, answer) = close(volume);
-        assert!((27_900..31_000).contains(&waited), "opcode {opcode}: {waited} ms");
+        assert!((27_900..36_000).contains(&waited), "opcode {opcode}: {waited} ms");
         assert_eq!(answer, Err("the last program still saves its files to this Linux home"));
         assert_eq!(device().resets, 1);
         wait_until(Health::Ready, 2_000);

@@ -39,14 +39,22 @@ fn disk<T>(f: impl FnOnce(&mut Disk) -> T) -> T {
 
 impl Disk {
     fn read(&self, offset: usize, data: &mut [u8]) {
-        for (at, byte) in (offset..).zip(data) {
-            *byte = self.sectors.get(&(at / SECTOR)).map_or(0, |sector| sector[at % SECTOR]);
+        let (first, skip) = (offset / SECTOR, offset % SECTOR);
+        let last = (offset + data.len()).div_ceil(SECTOR);
+        let mut sectors = vec![0; (last - first) * SECTOR];
+        for (sector, bytes) in self.sectors.range(first..last) {
+            sectors[(sector - first) * SECTOR..][..SECTOR].copy_from_slice(bytes);
         }
+        data.copy_from_slice(&sectors[skip..][..data.len()]);
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) {
-        for (at, byte) in (offset..).zip(data) {
-            self.sectors.entry(at / SECTOR).or_insert([0; SECTOR])[at % SECTOR] = *byte;
+        let (mut at, mut data) = (offset, data);
+        while !data.is_empty() {
+            let (part, rest) = data.split_at(data.len().min(SECTOR - at % SECTOR));
+            let sector = self.sectors.entry(at / SECTOR).or_insert([0; SECTOR]);
+            sector[at % SECTOR..][..part.len()].copy_from_slice(part);
+            (at, data) = (at + part.len(), rest);
         }
     }
 }

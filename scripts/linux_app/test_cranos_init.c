@@ -7,9 +7,19 @@
  * exact same behavioral parity suite against both `launch.sh`/`session.sh` and `cranos_init`.
  */
 #define CRANOS_INIT_TEST 1
+/* The test counts the writes. Another program of this computer can write at any time. */
+static const char *test_path(const char *name);
+#define CRANOS_DISKSTATS_PATH test_path("diskstats")
+#define CRANOS_VFS_CHANGES_PATH test_path("vfs-changes")
 #include "cranos_init.c"
 
 #include <assert.h>
+
+static const char *test_path(const char *name) {
+    static char path[256];
+    snprintf(path, sizeof(path), "%s/%s", getenv("HOME"), name);
+    return path;
+}
 
 static void run_self_tests(void) {
     /* 1. Mount CSV parser parity with launch.sh regex. */
@@ -169,6 +179,7 @@ struct session_paths {
     char xpid[320];
     char wlpid[320];
     char apid[320];
+    char programs[320];
     char mode[320];
     char xvfb[320];
     char x11[320];
@@ -193,6 +204,7 @@ static void fill_session_cfg(
     snprintf(p->xpid, sizeof(p->xpid), "%s/cranos-x11.pid", td);
     snprintf(p->wlpid, sizeof(p->wlpid), "%s/cranos-wl.pid", td);
     snprintf(p->apid, sizeof(p->apid), "%s/cranos-app.pid", td);
+    snprintf(p->programs, sizeof(p->programs), "%s/cranos-programs", td);
     snprintf(p->mode, sizeof(p->mode), "%s/cranos-init.mode", td);
     snprintf(p->xvfb, sizeof(p->xvfb), "%s/Xvfb", td);
     snprintf(p->x11, sizeof(p->x11), "%s/x11", td);
@@ -222,6 +234,7 @@ static void fill_session_cfg(
     cfg->x11_pid_path = p->xpid;
     cfg->wl_pid_path = p->wlpid;
     cfg->app_pid_path = p->apid;
+    cfg->programs_path = p->programs;
     cfg->mode_marker_path = p->mode;
     cfg->xvfb_bin = p->xvfb;
     cfg->x11_bin = p->x11;

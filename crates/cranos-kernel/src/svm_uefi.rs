@@ -261,6 +261,7 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             "A UEFI / Windows VM is already running (POST /vm/uefi/stop first).",
         ));
     }
+    crate::session_end::may_start()?;
     let backing = cfg
         .backing_override
         .clone()

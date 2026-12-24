@@ -746,6 +746,8 @@ def old_programs(p):
             entry = next(e for e in p.catalog() if (e["image"], e["program"]) == (path.stem, program))
             steps.note(f"home: {entry['home_dir']}")
             start(entry)
+            time.sleep(15)  # A browser makes its profile now.
+            steps.picture("later")
             p.end_all()
         with steps(f"start {program} from its kept memory", needs=[first]):
             steps.ready()
@@ -763,9 +765,10 @@ def old_programs(p):
 
 def save_size(p, home, width, height):
     """Change the size of the main window in the profile of Firefox. Firefox opens with it."""
-    base = next(base for base in ("/.mozilla/firefox", "/.config/mozilla/firefox") if p.folder(home + base))
-    path = next(f"{home}{base}/{name}/xulstore.json" for name in p.folder(home + base)
-                if "xulstore.json" in p.folder(f"{home}{base}/{name}"))
+    bases = [home + base for base in ("/.mozilla/firefox", "/.config/mozilla/firefox")]
+    found = [f"{base}/{name}" for base in bases for name in p.folder(base) if name.endswith(".default-release")]
+    assert len(found) == 1, (found, [sorted(p.folder(base)) for base in (home, *bases)])
+    path = found[0] + "/xulstore.json"
     text = json.dumps({"chrome://browser/content/browser.xhtml": {"main-window": {
         "screenX": "0", "screenY": "0", "width": str(width), "height": str(height), "sizemode": "normal"}}})
     p.vfs("write", path, text=text)

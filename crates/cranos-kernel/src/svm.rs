@@ -2505,6 +2505,10 @@ impl VmExecState<'_> {
                     self.halt_poll.record_block(block_cycles);
                     return StepOutcome::Continue;
                 }
+                if !self.cooperative {
+                    // This loop waits for the guest alone. Interrupts of a card arrive only in this window.
+                    unsafe { asm!("sti; pause; cli", options(nomem, nostack)) };
+                }
                 self.yield_reason = YieldReason::Idle;
                 return StepOutcome::Continue;
             }
@@ -4633,7 +4637,7 @@ async unsafe fn run_guest_sliced_ex(
             direct_gpu,
             venus_grant,
             cooperative,
-            timed: cooperative && linux_gdt,
+            timed: linux_gdt,
             input_events,
             regs: restored_regs,
             host_fx: XsaveState::reset_default(),

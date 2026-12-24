@@ -234,6 +234,8 @@ def second_boot(t):
     [session] = t.d.get("/vm/window")["sessions"]
     t.d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session["surface_id"]})
     t.wait("an empty folder", lambda: not t.hidden())
+    # Linux writes a delete to the disk after five seconds. The test then reads the disk.
+    time.sleep(8)
     print("PASS the next open removed the files of the interrupted save", flush=True)
 
 

@@ -41,6 +41,7 @@ static int note_mount(const char *from, const char *to, const char *fs, unsigned
 #undef main
 
 #define HOME "/vol0/homes/app"
+#define SPELLING "/vol0/homes/APP~1"
 #define BASE ((uint32_t)strlen(HOME))
 
 static uint8_t buf[VFS_BUF_BYTES];
@@ -220,7 +221,7 @@ static int asks(uint64_t number) { return mark(MARK_ASK, HOME, number, 0) == 0; 
 /* The end of a program without a change, and the mark on the disk. */
 static void closes(uint64_t number) {
     assert(mark(MARK_WATCH, HOME, number, 5) == 0 && !asks(number));
-    assert(mark(MARK_KEEP, HOME, number, 0) == 0 && asks(number) && on_disk.len > 0);
+    assert(mark(MARK_KEEP, HOME, number, 0) == 0 && asks(number) && (on_disk.len > 0) == g_parts[0].stamped);
 }
 
 /* A write of the guest 5 or of the desktop. */
@@ -372,7 +373,7 @@ static void test_marks(void) {
     strcpy(part->fs, "btrfs");
     part->stamped = 0;
     assert(mark(MARK_WATCH, HOME, 70, 5) == 0 && mark(MARK_KEEP, HOME, 70, 0) == 0 && asks(70) && on_disk.len == 0);
-    assert(writes(HOME "/f", 0, 0) == 0 && !asks(70));
+    assert(writes(HOME "/f", 0, 0) == 0 && !asks(70) && mark(MARK_ASK, HOME, 70, 0) == -ESTALE);
     /* The desktop writes disk files in these folders past the service. FAT volumes too. */
     assert(host(OP_MKDIR, "/vol0/cranos") == 0 && host(OP_MKDIR, "/vol0/cranos/homes") == 0);
     assert(host(OP_MKDIR, "/vol0/cranos/homes/a") == 0 && mark(MARK_WATCH, "/vol0/cranos/homes/a", 71, 5) == 0);
@@ -380,8 +381,41 @@ static void test_marks(void) {
     assert(mark(MARK_WATCH, "/vol0/cranos", 71, 5) == -EOPNOTSUPP && mark(MARK_WATCH, "/vol0", 71, 5) == -EOPNOTSUPP);
     strcpy(part->fs, "vfat");
     assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP && mark(MARK_FORGET, HOME, 71, 0) == 0);
-    strcpy(part->fs, "ntfs3");
-    assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP);
+
+    /* NTFS finds the home under another spelling. This test gives the folder another name behind the
+     * service. The path of the mark misses such a change, and only the number of the folder tells it. */
+    const uint32_t below = strlen(SPELLING);
+    for (int exact = 1; exact >= 0; exact--) {
+        strcpy(part->fs, exact ? "btrfs" : "ntfs3");
+        for (uint32_t base = 0; base <= below; base += below) {
+            closes(80);
+            assert(rename("parts" HOME, "parts" SPELLING) == 0);
+            assert(writes(SPELLING "/deep/f", base, 0) == 0 && rename("parts" SPELLING, "parts" HOME) == 0);
+            assert(asks(80) == exact);
+        }
+        /* A folder above gets another name through another spelling. */
+        closes(81);
+        assert(rename("parts/vol0/homes", "parts/vol0/HOMES") == 0);
+        assert(renames("/vol0/HOMES", 0, "/vol0/moved", 0) == 0);
+        assert(rename("parts/vol0/moved", "parts/vol0/homes") == 0 && asks(81) == exact);
+    }
+    /* On NTFS too, the last changes of the program itself are fine, and a neighbour changes nothing. */
+    closes(82);
+    assert(writes("/vol0/homes/app2/f", near, 6) == 0 && host(OP_CREATE, "/vol0/homes/new") == 0 && asks(82));
+    assert(host(OP_MKDIR, HOME) == -EEXIST && asks(82));
+    assert(host(OP_CREATE, HOME "/new") == 0 && !asks(82));
+    assert(mark(MARK_WATCH, HOME, 83, 5) == 0 && writes(HOME "/f", BASE, 5) == 0);
+    assert(mark(MARK_KEEP, HOME, 83, 0) == 0 && asks(83) && writes(HOME "/f", BASE, 5) == 0 && !asks(83));
+    /* A home below too many folders gets no mark. A change there removes all marks of the volume. */
+    char deep[16 + 2 * MAX_WAY] = "/vol0";
+    for (int i = 0; i < MAX_WAY; i++) {
+        strcat(deep, "/d");
+        assert(host(OP_MKDIR, deep) == 0);
+    }
+    closes(84);
+    assert(mark(MARK_WATCH, deep, 85, 6) == -ENAMETOOLONG && asks(84));
+    strcat(deep, "/f");
+    assert(host(OP_CREATE, deep) == 0 && !asks(84));
     part->rw = 0;
     assert(mark(MARK_WATCH, HOME, 71, 5) == -EROFS && g_marks.count == 0);
     g_part_count = 0;

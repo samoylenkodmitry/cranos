@@ -172,12 +172,23 @@ pub fn holds_eject(service_runs: bool) -> bool {
         || (service_runs && super::create::is_running())
 }
 
-/// Ends all jobs. These programs start fresh after a restart.
-pub fn abandon() {
+/// Ends the jobs of the copies and returns their programs. These start new after a restart, so their older
+/// copies leave the disk too. A second call also ends the removals, because a dead disk must not hold a
+/// restart forever.
+pub fn abandon() -> Vec<String> {
     DONE_MIB.store(0, Ordering::Relaxed);
-    JOBS.lock().clear();
-    REMOVALS.lock().clear();
+    let jobs = core::mem::take(&mut *JOBS.lock());
+    let dropped: Vec<String> = jobs.into_iter().map(|job| job.key).collect();
+    if dropped.is_empty() && !super::create::is_running() {
+        REMOVALS.lock().clear();
+    }
     super::create::abandon();
+    if !dropped.is_empty() && super::is_open() {
+        for key in &dropped {
+            super::delete_slot(key);
+        }
+    }
+    dropped
 }
 
 fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {

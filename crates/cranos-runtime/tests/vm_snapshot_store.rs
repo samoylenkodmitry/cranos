@@ -275,6 +275,7 @@ mod storage_bridge {
             fs_kind: FsKind::Ext4,
             is_esp: false,
             writable_backing: true,
+            volume_id: Vec::new(),
         };
         let map = if d.svc_running {
             if d.svc_rw && !d.svc_linux_asleep {
@@ -736,7 +737,7 @@ impl Start {
 fn boot() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    save::abandon();
+    end_all();
     reset_probe();
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
@@ -861,9 +862,14 @@ fn entries() -> Vec<SnapshotStoreSlot> {
     entries_in(&disk().data)
 }
 
+/// Nothing goes on, also no removal.
+fn end_all() {
+    let _ = (save::abandon(), save::abandon());
+}
+
 /// The power fails and comes back. `kept` chooses the writes since the last flush that reached the disk.
 fn power_cut(kept: impl Fn(usize, usize) -> bool) {
-    save::abandon();
+    end_all();
     let mut disk = disk();
     // A write can still reach the disk. A flush without an answer means nothing.
     disk.in_flight.take_if(|command| command.is_none());
@@ -1092,9 +1098,44 @@ fn a_restart_sees_each_copy_until_it_is_on_the_disk() {
     assert_eq!((load("one"), load("two")), (Some(4), Some(5)));
     start("three", 3);
     pass();
-    save::abandon();
-    assert!(names().is_empty() && !pass());
+    assert_eq!(save::abandon(), ["three"]);
+    assert!(names().is_empty());
+    while save::holds_eject(true) {
+        pass();
+    }
     assert_eq!(load("three"), None);
+}
+
+/// "Restart Anyway" drops the copies on their way to the disk. No older memory comes back then.
+#[test]
+fn a_dropped_copy_leaves_no_older_one() {
+    for passes in 0.. {
+        let _lock = boot();
+        for (key, fill) in [("one", 1), ("two", 2), ("three", 3)] {
+            save(key, fill).unwrap();
+        }
+        vm_snapshot_store::delete_slot("two");
+        start("one", 4);
+        (0..passes).for_each(|_| drop(pass()));
+        if save::busy().is_empty() {
+            assert!(passes > 3);
+            break;
+        }
+        assert_eq!(save::abandon(), ["one"]);
+        while save::holds_eject(true) {
+            pass();
+        }
+        power_cut(|_, _| false);
+        assert_eq!((load("one"), load("two"), load("three")), (None, None, Some(3)), "after {passes} passes");
+    }
+    let _lock = boot();
+    save("one", 1).unwrap();
+    vm_snapshot_store::delete_slot("one");
+    disk().silent = true;
+    pass();
+    assert!(save::holds_eject(true));
+    // The disk gives no answer, so only the second click ends the wait.
+    assert!(save::abandon().is_empty() && !save::holds_eject(true));
 }
 
 #[test]

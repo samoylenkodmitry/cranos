@@ -76,7 +76,7 @@ use crate::svm::{
     run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, write_vfs_ro_reply, wrmsr,
 };
 use crate::storage_bridge::{
-    HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, STORAGE_PART_BLK_CHANNEL,
+    HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, Service,
 };
 use crate::zygote_bridge::{HC_ZYGOTE_EVENT, HC_ZYGOTE_HELLO, HC_ZYGOTE_RECV};
 use crate::svm_mmio::{ApBlkChannel, MmioBus, MmioOp};
@@ -884,7 +884,7 @@ fn poll_pooled_vfs(
         && let Some(res) = crate::storage_bridge::poll_vfs2_rpc(cur.ticket)
     {
         cur.completed = true;
-        let cur = pending.take().expect("pending checked");
+        let mut cur = pending.take().expect("pending checked");
         let reply = cur.pending_reply.finish(res);
         let ret = unsafe {
             write_vfs_ro_reply(
@@ -956,7 +956,8 @@ pub(super) struct SmpShared<'a> {
     pub(crate) surface: Option<Binding>,
     pub(crate) direct_gpu: bool,
     pub(crate) gpu_service_ctrl: bool,
-    pub(crate) storage_service_ctrl: bool,
+    /// The storage service that runs in this guest.
+    pub(crate) storage_service: Option<&'static Service>,
     pub(crate) has_gpu_ctrl: bool,
     pub(crate) venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
@@ -1180,7 +1181,7 @@ impl<'a> SmpShared<'a> {
                 SMP_APP_BLK_CHANNELS[i].has_reply() || SMP_APP_VOL_CHANNELS[i].has_reply()
             }
             SmpSlot::GpuService => crate::svm::AP_GPU_BLK_CHANNEL.has_reply(),
-        }) || (self.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.has_reply())
+        }) || self.storage_service.is_some_and(|service| service.disks.has_reply())
     }
 
     fn has_free_blk_reply(&self) -> bool {
@@ -1369,8 +1370,8 @@ impl Drop for PooledVmGuard<'_, '_> {
         self.shared.stop.store(true, Ordering::Release);
         SMP_APP_BLK_CHANNELS[self.slot_idx].abort();
         SMP_APP_VOL_CHANNELS[self.slot_idx].abort();
-        if self.shared.storage_service_ctrl {
-            STORAGE_PART_BLK_CHANNEL.abort();
+        if let Some(service) = self.shared.storage_service {
+            service.disks.abort();
         }
         self.shared.proxy.abort();
         let vfs_wakes = self.shared.pooled_vfs.lock().abort();
@@ -1929,8 +1930,7 @@ pub(super) unsafe fn run_vcpu_slice(
             }
             if vcpu_id == 0
                 && ((shared.gpu_service_ctrl && crate::gpu_bridge::is_service_stopping())
-                    || (shared.storage_service_ctrl
-                        && crate::storage_bridge::is_service_stopping()))
+                    || shared.storage_service.is_some_and(Service::is_stopping))
             {
                 shared.stop.store(true, Ordering::Release);
                 shared.wake_all_aps();
@@ -2160,9 +2160,9 @@ pub(super) unsafe fn run_vcpu_slice(
                                     || (shared.gpu_service_ctrl
                                         && (crate::gpu_bridge::is_service_stopping()
                                             || crate::gpu_bridge::service_vcpu0_needs_wake()))
-                                    || (shared.storage_service_ctrl
-                                        && (crate::storage_bridge::is_service_stopping()
-                                            || crate::storage_bridge::has_pending_rpc_for_service()))
+                                    || shared.storage_service.is_some_and(|service| {
+                                        service.is_stopping() || service.has_pending_rpc()
+                                    })
                                     || shared.venus_grant.is_some_and(
                                         crate::gpu_bridge::has_guest_work_for_grant,
                                     )))
@@ -2193,7 +2193,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             _ => None,
                         };
                         let is_service_vcpu0 = vcpu_id == 0 && shared.gpu_service_ctrl;
-                        let is_storage_vcpu0 = vcpu_id == 0 && shared.storage_service_ctrl;
+                        let polling_storage = shared.storage_service.filter(|_| vcpu_id == 0);
                         notify.polling.store(true, Ordering::Release);
                         if let Some(slot_i) = venus_app_slot {
                             crate::gpu_bridge::set_smp_client_polling(slot_i, true);
@@ -2201,8 +2201,8 @@ pub(super) unsafe fn run_vcpu_slice(
                         if is_service_vcpu0 {
                             crate::gpu_bridge::set_service_polling(true);
                         }
-                        if is_storage_vcpu0 {
-                            crate::storage_bridge::set_service_polling(true);
+                        if let Some(service) = polling_storage {
+                            service.set_polling(true);
                         }
                         let mut hit = false;
                         loop {
@@ -2240,8 +2240,8 @@ pub(super) unsafe fn run_vcpu_slice(
                         if is_service_vcpu0 {
                             crate::gpu_bridge::set_service_polling(false);
                         }
-                        if is_storage_vcpu0 {
-                            crate::storage_bridge::set_service_polling(false);
+                        if let Some(service) = polling_storage {
+                            service.set_polling(false);
                         }
                         if hit
                             || shared.stop.load(Ordering::Acquire)
@@ -3192,8 +3192,8 @@ pub(super) unsafe fn run_vcpu_slice(
                                 HC_STORAGE_SVC_RECV => handle_storage_svc_recv,
                                 _ => handle_storage_svc_send,
                             };
-                            let result = if shared.storage_service_ctrl {
-                                handler(&shared.mem, rd_u64(v, SAVE_CR3), regs.rbx, regs.rcx as usize)
+                            let result = if let Some(service) = shared.storage_service {
+                                handler(service, &shared.mem, rd_u64(v, SAVE_CR3), regs.rbx, regs.rcx as usize)
                             } else {
                                 Err(CopyError::Address)
                             };
@@ -3751,8 +3751,10 @@ pub(super) unsafe fn run_vcpu_slice(
         }
 
         shared.exit_stats().flush_from(local_exits);
-        if shared.storage_service_ctrl && shared.stop.load(Ordering::Acquire) {
-            crate::storage_bridge::service_stopped();
+        if let Some(service) = shared.storage_service
+            && shared.stop.load(Ordering::Acquire)
+        {
+            service.stopped();
         }
         if slice_result == VcpuSliceResult::Exited && vcpu_id == 0 {
             let mut dev = shared.devices.lock();
@@ -3880,7 +3882,7 @@ pub(crate) struct SmpRunArgs<'a> {
     pub surface: Option<Binding>,
     pub direct_gpu: bool,
     pub gpu_service_ctrl: bool,
-    pub storage_service_ctrl: bool,
+    pub storage_service: Option<&'static Service>,
     pub venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     pub npt: Option<NptTable>,
     pub devices: SmpDevices<'a>,
@@ -3903,7 +3905,7 @@ fn serve_disks(
     ended |= volume
         .as_mut()
         .is_some_and(|volume| SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(volume));
-    ended |= shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.step();
+    ended |= shared.storage_service.is_some_and(|service| service.disks.step());
     if ended && !shared.blk_wait.is_taken() {
         shared.complete_blk();
     }
@@ -3928,7 +3930,7 @@ async fn freeze_and_drain_pooled_vfs(
         if let Some(vol) = bsp_vol.as_mut() {
             let _ = SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol);
         }
-        let _ = STORAGE_PART_BLK_CHANNEL.service_once();
+        crate::storage_bridge::serve_disks();
         let _ = shared.proxy.service_once();
         let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
     });
@@ -3949,7 +3951,7 @@ async fn freeze_and_drain_pooled_vfs(
         if let Some(vol) = bsp_vol.as_mut() {
             let _ = SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol);
         }
-        let _ = STORAGE_PART_BLK_CHANNEL.service_once();
+        crate::storage_bridge::serve_disks();
         cranos_runtime::checkpoint().await;
     }
     let saved_home = match bsp_vol {
@@ -3965,7 +3967,7 @@ async fn freeze_and_drain_pooled_vfs(
         let action = shared.pooled_vfs.lock().finish_for_freeze(ended());
         match action {
             FreezeVfsAction::NeedDrain => {
-                let _ = STORAGE_PART_BLK_CHANNEL.service_once();
+                crate::storage_bridge::serve_disks();
                 let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
                 cranos_runtime::checkpoint().await;
             }
@@ -4358,7 +4360,7 @@ pub(crate) async fn run_smp_guest<'a>(
         surface: args.surface,
         direct_gpu: args.direct_gpu,
         gpu_service_ctrl: args.gpu_service_ctrl,
-        storage_service_ctrl: args.storage_service_ctrl,
+        storage_service: args.storage_service,
         has_gpu_ctrl,
         venus_grant: args.venus_grant,
         npt: SpinMutex::new(args.npt),
@@ -4404,8 +4406,8 @@ pub(crate) async fn run_smp_guest<'a>(
                 vg.grant.client_generation,
             );
         }
-        if args.storage_service_ctrl {
-            crate::storage_bridge::set_service_wake_target(Some(slot_idx), None);
+        if let Some(service) = args.storage_service {
+            service.set_pooled_slot(Some(slot_idx));
         }
         if let Some(Window::Application(id, ..)) = args.window
             && crate::zygote_bridge::is_zygote_host(id)

@@ -450,6 +450,11 @@ fn the_memory_of_a_closed_program_goes_to_the_disk_before_the_volumes_save() {
     // The click drops the copy only.
     desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::DropCopies]);
+    // An older copy of the program leaves the disk too. A dead disk must not hold the restart.
+    desk.disks = Disks::Copying(Vec::new());
+    assert_eq!(desk.wait(1, 0), []);
+    let view = desk.view();
+    assert_eq!((view.lines, view.anyway), (vec!["The disks save.".to_string()], Some("Restart Anyway")));
     // The same when the copy ends in the moment of the click.
     desk.end.anyway(desk.now);
     desk.disks = Disks::Saving;

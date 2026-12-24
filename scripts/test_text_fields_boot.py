@@ -196,7 +196,7 @@ def exercise(port, capture):
     for app, zone in ("triage", "left"), ("editor", "right"):
         d.post("/desktop", dict(action="snap", app=app, zone=zone))
     for tag, app, field, typed in (("installer:query", "System", "installer_query", "alpha beta gamma!"),
-                                   ("editor:line:1", "Editor", "editor_body", "line 1x!")):
+                                   ("editor:line:1", "Code", "editor_body", "line 1x!")):
         assert d.get("/desktop")["focused"] != app
         d.press(tag=tag)
         wait(lambda: (now := d.get("/desktop"))["focused"] == app and now["active_input"] == field, f"no focus: {tag}")

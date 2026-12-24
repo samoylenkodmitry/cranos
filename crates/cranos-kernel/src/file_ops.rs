@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::file_ops::rules::{self, Access, Hiberfile, Partition};
+use cranos_runtime::file_ops::rules::{self, Access, Hiberfile, Partition, Stick};
 use cranos_runtime::file_ops::{self as ops, Ask, Change, Claim, Done, Fault, Place, Progress, Request, Storage, Survey, Volume};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::sticks::is_stick;
@@ -168,12 +168,14 @@ impl Storage for Live {
 
 /// Facts for the rules about one partition.
 fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
+    let stick = is_stick(&part.vol);
     Partition {
+        stick,
         fs: rules::kind_of(&part.fs),
         boot: part.esp,
         owner: part.owner,
         rw: part.rw,
-        writable_disk: crate::block::is_writable(part.disk),
+        writable_disk: if stick { crate::sticks::closed(&part.vol).is_none() } else { crate::block::is_writable(part.disk) },
         service_runs: ready,
         service_can_run: ready || crate::svm::is_supported(),
         service_keeps_inside: bridge::requests_stay_inside(&part.vol),
@@ -201,10 +203,21 @@ fn volumes(sleep: bool) -> Vec<Volume> {
             let ready = bridge::is_ready_for(&part.vol);
             let fs = rules::kind_of(&part.fs);
             let mounted = ready && bridge::active_service_vol(&part.vol).is_some();
+            let stick = is_stick(&part.vol).then(|| Stick {
+                disk: part.disk,
+                allowed: crate::sticks::is_allowed(&part.vol),
+                linux_sleeps: bridge::linux_is_asleep(),
+            });
+            let hiberfile = match stick {
+                Some(_) => Hiberfile::Later,
+                None if sleep && fs == FsKind::Ntfs && !mounted => hiberfile(part.disk, part.part),
+                None => Hiberfile::Unknown,
+            };
             Volume {
                 access: rules::access(facts(&part, ready)),
                 mounted,
-                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
+                hiberfile,
+                stick,
                 name: part.vol,
                 fs,
             }
@@ -269,16 +282,47 @@ fn claims() -> Vec<Claim> {
 }
 
 async fn work(change: Change) -> Outcome {
-    let live = Live::new(true);
     // An older look at the disk does not decide here. The change looks again.
-    if let Access::Closed(why) = access(change.vol()) {
-        return Err(closed_text(change.vol(), why));
+    for vol in change.changed_volumes() {
+        if let Access::Closed(why) = access(vol) {
+            return Err(closed_text(vol, why));
+        }
     }
     for vol in change.volumes() {
         bridge::ensure_ready_for(vol).await.map_err(|why| format!("The file service did not start: {why}"))?;
     }
+    if let Some(asks) = open_sticks(&change).await? {
+        return Ok(asks);
+    }
     // The first look at the volume in this change checks the running service again.
-    ops::run(&live, &change).await
+    ops::run(&Live::new(true), &change).await
+}
+
+/// Opens the sticks of this change for writing. The answer has a question when a system on another
+/// disk sleeps. The stick has no changed byte then.
+async fn open_sticks(change: &Change) -> Result<Option<Done>, String> {
+    let sticks: Vec<&str> = change.changed_volumes().into_iter().filter(|vol| is_stick(vol)).collect();
+    if sticks.is_empty() {
+        return Ok(None);
+    }
+    bridge::look_before_stick();
+    // Windows can sleep on a stick too. Its hibernation file tells that after the volume is open.
+    for part in bridge::partitions().into_iter().filter(|part| is_stick(&part.vol) && rules::kind_of(&part.fs) == FsKind::Ntfs) {
+        if let Err(why) = crate::sticks::open(&part.vol).await {
+            crate::kprintln!("[files] {} did not open for a look: {why}", part.vol);
+        }
+    }
+    let asks = ops::question(&Live::new(true), change).await?;
+    if asks.is_some() {
+        return Ok(asks);
+    }
+    for vol in &sticks {
+        crate::sticks::check_protection(vol).await?;
+    }
+    for vol in sticks {
+        crate::sticks::open_for_changes(vol).await?;
+    }
+    Ok(None)
 }
 
 /// Reads a folder and the facts that decide which commands are free.
@@ -430,7 +474,7 @@ fn access(vol: &str) -> Access {
 
 /// A person knows a stick by its name.
 fn closed_text(vol: &str, why: &str) -> String {
-    crate::sticks::read_only(vol).unwrap_or_else(|| why.into())
+    crate::sticks::closed(vol).unwrap_or_else(|| why.into())
 }
 
 /// Reason why nobody can change files on a volume. `None` means that a change can start. The service
@@ -522,8 +566,11 @@ fn status(id: u64) -> Option<serde_json::Value> {
             Ok(done) => {
                 let places: Vec<String> = done.places.iter().map(Place::shown).collect();
                 // With names in `asks` the change did nothing. A new one needs the answer in `clash`.
-                let state = if done.asks.is_empty() { "done" } else { "asks" };
-                serde_json::json!({ "ok": true, "id": id, "state": state, "message": done.message, "places": places, "asks": done.asks })
+                // With a volume in `allow` it needs the op `allow` for this stick first.
+                let state = if done.allow.is_some() { "allow" } else if done.asks.is_empty() { "done" } else { "asks" };
+                serde_json::json!({
+                    "ok": true, "id": id, "state": state, "message": done.message, "places": places, "asks": done.asks, "allow": done.allow,
+                })
             }
             Err(why) => serde_json::json!({ "ok": true, "id": id, "state": "failed", "message": why }),
         });

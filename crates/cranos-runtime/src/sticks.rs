@@ -3,7 +3,8 @@
 //! Each stick has a storage guest of its own. The guest starts when somebody opens a volume of the
 //! stick, so a stick that nobody opens costs nothing. The names of the volumes never come back in one
 //! session of CranOS. A request to a stick that is gone cannot reach the next one.
-use crate::stick::Volume;
+use crate::stick::{Found, Volume};
+use crate::storage_service::FsKind;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,6 +19,7 @@ const EJECTED: &str = "This stick is ejected. Pull it out and plug it in again t
 const GIVEN_UP: &str = "The file service of this stick ended two times. Pull the stick out and plug it in again.";
 const GONE: &str = "The USB stick is not there any more.";
 const ENDS: &str = "The stick is being ejected.";
+const REOPENS: &str = "The stick opens for changes now. Try again in a moment.";
 
 /// A volume with its name in this session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,8 +37,8 @@ enum State {
     /// Nobody opened the stick yet, or its guest could not start. The text says why.
     Closed(Option<String>),
     /// The guest at this place has the stick or starts for it. `next` says what the stick is after
-    /// the end of the guest, when CranOS or the person ends it.
-    Open { place: usize, next: Option<Next> },
+    /// the end of the guest, when CranOS or the person ends it. With `changes` the guest can write.
+    Open { place: usize, changes: bool, next: Option<Next> },
     Ejected,
     GivenUp,
 }
@@ -45,7 +47,24 @@ enum State {
 enum Next {
     Ejected,
     Closed(String),
+    /// The guest only reads. The next one can write.
+    Changes,
 }
+
+/// The disk that CranOS started from, as far as CranOS knows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartDisk {
+    /// A disk inside the computer.
+    Inside,
+    /// The boot partition has this identifier. No disk inside the computer has it.
+    Guid([u8; 16]),
+    /// The firmware gave no identifier.
+    #[default]
+    Unknown,
+}
+
+/// What makes a stick known again after a pull: its size and its first sector.
+type Mark = (u64, Vec<u8>);
 
 /// A stick with at least one volume, or a stick that CranOS still reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,15 +75,29 @@ pub struct Stick {
     state: State,
     /// The guest of this stick ended by itself before.
     crashed: bool,
+    mark: Mark,
+    /// CranOS started from this stick.
+    is_start: bool,
+    /// The memory of a Linux system is on this stick.
+    linux_sleeps: bool,
+    /// The switch of the stick protects it. `None`: nobody asked the stick yet.
+    protected: Option<bool>,
+    /// The person allowed changes although a system on another disk sleeps.
+    allowed: bool,
 }
 
 /// What a caller does to open a volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// The caller starts the guest at this place for the disk with this number.
-    Start { place: usize, number: usize },
+    /// The caller starts the guest at this place for the disk with this number. With `changes` the
+    /// guest can write to the volumes that [`Sticks::closed`] does not name.
+    Start { place: usize, number: usize, changes: bool },
     /// The guest at this place starts or runs already.
     Wait { place: usize },
+    /// The caller ends the guest at this place and asks again.
+    End { place: usize },
+    /// Another caller ends the guest. The caller asks again later.
+    Later,
 }
 
 /// Why a guest ended.
@@ -92,6 +125,19 @@ pub struct Sticks {
     /// The disks behind the guests. A guest can still end when its stick is gone.
     places: [Option<usize>; OPEN],
     last_name: usize,
+    start: StartDisk,
+    /// CranOS found the stick that it started from.
+    start_found: bool,
+    /// The sticks from the start of CranOS.
+    first: Vec<Mark>,
+}
+
+/// A stick that a person pulled out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    pub number: usize,
+    /// The text for the person, when changes can be missing on the stick.
+    pub loss: Option<String>,
 }
 
 /// Returns true for the name of a volume on a stick.
@@ -101,21 +147,46 @@ pub fn is_stick(vol: &str) -> bool {
 
 impl Sticks {
     pub const fn new() -> Self {
-        Self { sticks: Vec::new(), places: [None; OPEN], last_name: 0 }
+        Self {
+            sticks: Vec::new(),
+            places: [None; OPEN],
+            last_name: 0,
+            start: StartDisk::Unknown,
+            start_found: false,
+            first: Vec::new(),
+        }
     }
 
-    /// Compares the sticks with the disks that are there now. Returns the numbers of the disks that
-    /// are gone.
-    pub fn keep(&mut self, there: impl Fn(usize) -> bool) -> Vec<usize> {
-        let gone = self.sticks.iter().map(|stick| stick.number).filter(|number| !there(*number)).collect();
+    /// Tells from which disk CranOS started. Before that call each stick can be this disk.
+    pub fn set_start(&mut self, start: StartDisk) {
+        self.start = start;
+    }
+
+    /// Compares the sticks with the disks that are there now. Returns the ones that are gone.
+    pub fn keep(&mut self, there: impl Fn(usize) -> bool) -> Vec<Gone> {
+        let gone = self.sticks.iter().filter(|stick| !there(stick.number));
+        let gone = gone
+            .map(|stick| Gone {
+                number: stick.number,
+                loss: matches!(stick.state, State::Open { changes: true, .. })
+                    .then(|| format!("{} was pulled out before its eject. The last changes can be missing on it.", stick.title())),
+            })
+            .collect();
         self.sticks.retain(|stick| there(stick.number));
         gone
     }
 
-    /// Adds a stick after the look at it. A stick without a volume has no row.
-    pub fn add(&mut self, number: usize, volumes: Vec<Volume>) -> &Stick {
+    /// Adds a stick after the look at it. A stick without a volume has no row. `from_start`: the stick
+    /// was in the computer before CranOS.
+    pub fn add(&mut self, number: usize, size: u64, found: Found, from_start: bool) -> &Stick {
+        let mark = (size, found.first);
+        if from_start && !self.first.contains(&mark) {
+            self.first.push(mark.clone());
+        }
+        let is_start = matches!(self.start, StartDisk::Guid(guid) if found.guids.contains(&guid));
+        self.start_found |= is_start;
         let mut named: Vec<Named> = Vec::new();
-        for volume in volumes {
+        for volume in found.volumes {
             self.last_name += 1;
             let label = volume.label.trim();
             let label = if label.is_empty() { format!("USB Stick {}", size_text(volume.len)) } else { label.into() };
@@ -131,13 +202,27 @@ impl Sticks {
             }
             named.push(Named { name: format!("{PREFIX}{}", self.last_name), title, volume });
         }
-        self.sticks.push(Stick { number, volumes: named, state: State::Closed(None), crashed: false });
+        self.sticks.push(Stick {
+            number,
+            volumes: named,
+            state: State::Closed(None),
+            crashed: false,
+            mark,
+            is_start,
+            linux_sleeps: found.linux_sleeps,
+            protected: None,
+            allowed: false,
+        });
         &self.sticks[self.sticks.len() - 1]
     }
 
     /// Returns the stick with this volume.
     pub fn find(&self, vol: &str) -> Option<&Stick> {
         self.sticks.iter().find(|stick| stick.has(vol))
+    }
+
+    pub fn by_number(&self, number: usize) -> Option<&Stick> {
+        self.sticks.iter().find(|stick| stick.number == number)
     }
 
     fn find_mut(&mut self, vol: &str) -> Result<&mut Stick, String> {
@@ -149,7 +234,7 @@ impl Sticks {
         let mut rows = Vec::new();
         for stick in self.sticks.iter().filter(|stick| stick.state != State::Ejected) {
             let open = matches!(stick.state, State::Open { .. });
-            let ends = matches!(stick.state, State::Open { next: Some(_), .. });
+            let ends = matches!(stick.state, State::Open { next: Some(Next::Ejected | Next::Closed(_)), .. });
             for named in &stick.volumes {
                 rows.push(Row { vol: named.name.clone(), title: named.title.clone(), open, ends });
             }
@@ -157,29 +242,102 @@ impl Sticks {
         rows
     }
 
-    /// Opens the stick of this volume.
+    /// Opens the stick of this volume for a reader.
     pub fn open(&mut self, vol: &str) -> Result<Step, String> {
+        self.open_as(vol, false)
+    }
+
+    /// Opens the stick for the first change of a person. A guest that only reads ends before that.
+    pub fn open_for_changes(&mut self, vol: &str) -> Result<Step, String> {
+        if let Some(why) = self.closed(vol) {
+            return Err(why);
+        }
+        self.open_as(vol, true)
+    }
+
+    fn open_as(&mut self, vol: &str, writes: bool) -> Result<Step, String> {
         let free = self.places.iter().position(Option::is_none);
         let stick = self.find_mut(vol)?;
-        match stick.state {
+        match &mut stick.state {
+            State::Open { next: Some(Next::Changes), .. } => Ok(Step::Later),
             State::Open { next: Some(_), .. } => Err(ENDS.into()),
-            State::Open { place, .. } => Ok(Step::Wait { place }),
+            State::Open { place, changes, next } => {
+                let place = *place;
+                if writes && !*changes {
+                    *next = Some(Next::Changes);
+                    return Ok(Step::End { place });
+                }
+                Ok(Step::Wait { place })
+            }
             State::Ejected => Err(EJECTED.into()),
             State::GivenUp => Err(GIVEN_UP.into()),
             State::Closed(_) => {
                 let place = free.ok_or(FULL)?;
                 let number = stick.number;
-                stick.state = State::Open { place, next: None };
+                stick.state = State::Open { place, changes: writes, next: None };
                 self.places[place] = Some(number);
-                Ok(Step::Start { place, number })
+                Ok(Step::Start { place, number, changes: writes })
             }
         }
+    }
+
+    /// Reason why nobody can change files on this volume. `None` also for a volume that is gone.
+    pub fn closed(&self, vol: &str) -> Option<String> {
+        let stick = self.find(vol)?;
+        let named = stick.volumes.iter().find(|named| named.name == vol)?;
+        let title = &named.title;
+        let copy = "You can copy files from it.";
+        if stick.is_start {
+            return Some(format!("CranOS started from the stick {title}, so it does not change files there. {copy}"));
+        }
+        if self.can_be_start(stick) {
+            return Some(format!(
+                "CranOS cannot see whether it started from the stick {title}, so it does not change files there. {copy}"
+            ));
+        }
+        if stick.linux_sleeps {
+            return Some(format!("Linux is asleep on {title}. Start it and shut it down, then CranOS can write here."));
+        }
+        if stick.protected == Some(true) {
+            return Some(format!("The stick {title} is protected against changes. Look for a switch on it. {copy}"));
+        }
+        if !writes_to(named.volume.fs) {
+            return Some(format!("CranOS cannot change files on {title} yet. {copy}"));
+        }
+        None
+    }
+
+    fn can_be_start(&self, stick: &Stick) -> bool {
+        self.start != StartDisk::Inside && !self.start_found && self.first.contains(&stick.mark)
+    }
+
+    /// Returns true when nobody asked the stick for its switch yet.
+    pub fn wants_protection(&self, vol: &str) -> bool {
+        self.find(vol).is_some_and(|stick| stick.protected.is_none())
+    }
+
+    pub fn set_protected(&mut self, vol: &str, protected: bool) {
+        if let Ok(stick) = self.find_mut(vol) {
+            stick.protected = Some(protected);
+        }
+    }
+
+    /// The person allows changes although a system on another disk sleeps. This ends with the pull of
+    /// the stick.
+    pub fn allow(&mut self, vol: &str) -> Result<(), String> {
+        self.find_mut(vol)?.allowed = true;
+        Ok(())
+    }
+
+    pub fn is_allowed(&self, vol: &str) -> bool {
+        self.find(vol).is_some_and(|stick| stick.allowed)
     }
 
     /// Returns the place of the guest that has this volume. An error says why there is none.
     pub fn place(&self, vol: &str) -> Result<usize, String> {
         match &self.find(vol).ok_or(GONE)?.state {
             State::Open { next: Some(Next::Closed(why)), .. } => Err(why.clone()),
+            State::Open { next: Some(Next::Changes), .. } => Err(REOPENS.into()),
             State::Open { place, .. } => Ok(*place),
             State::Closed(why) => Err(why.clone().unwrap_or_else(|| "The stick is closed.".into())),
             State::Ejected => Err(EJECTED.into()),
@@ -192,8 +350,9 @@ impl Sticks {
     pub fn eject(&mut self, vol: &str) -> Result<Option<usize>, String> {
         let stick = self.find_mut(vol)?;
         match &mut stick.state {
+            State::Open { next: Some(Next::Changes), .. } => Err(REOPENS.into()),
             State::Open { next: Some(_), .. } => Err(ENDS.into()),
-            State::Open { place, next } => {
+            State::Open { place, next, .. } => {
                 *next = Some(Next::Ejected);
                 Ok(Some(*place))
             }
@@ -218,7 +377,7 @@ impl Sticks {
 
     fn set_next(&mut self, place: usize, to: Option<Next>) {
         for stick in &mut self.sticks {
-            if let State::Open { place: here, next } = &mut stick.state
+            if let State::Open { place: here, next, .. } = &mut stick.state
                 && *here == place
             {
                 *next = to.clone();
@@ -231,9 +390,9 @@ impl Sticks {
         let number = self.places.get_mut(place)?.take()?;
         // The person pulled the stick out before.
         let stick = self.sticks.iter_mut().find(|stick| stick.number == number)?;
-        let next = match &mut stick.state {
-            State::Open { next, .. } => next.take(),
-            _ => None,
+        let (next, changes) = match &mut stick.state {
+            State::Open { next, changes, .. } => (next.take(), *changes),
+            _ => (None, false),
         };
         let title = stick.title();
         match end {
@@ -244,6 +403,7 @@ impl Sticks {
             End::Ran if next.is_some() => {
                 stick.state = match next {
                     Some(Next::Closed(why)) => State::Closed(Some(why)),
+                    Some(Next::Changes) => State::Closed(None),
                     _ => State::Ejected,
                 };
                 None
@@ -254,7 +414,8 @@ impl Sticks {
             }
             End::Ran => {
                 stick.crashed = true;
-                let why = format!("The file service of {title} ended. Open the stick again to try once more.");
+                let loss = if changes { " The last changes can be missing." } else { "" };
+                let why = format!("The file service of {title} ended.{loss} Open the stick again to try once more.");
                 stick.state = State::Closed(Some(why.clone()));
                 Some(why)
             }
@@ -289,12 +450,11 @@ impl Stick {
             _ => titles.concat(),
         }
     }
+}
 
-    /// Reason why nobody can change files on this volume.
-    pub fn read_only(&self, vol: &str) -> Option<String> {
-        let title = &self.volumes.iter().find(|named| named.name == vol)?.title;
-        Some(format!("CranOS cannot change files on {title} yet. You can copy files from it."))
-    }
+/// The file systems that a person can change on a stick.
+pub fn writes_to(fs: FsKind) -> bool {
+    matches!(fs, FsKind::Vfat | FsKind::Exfat)
 }
 
 /// A size as it is printed on a stick, like `16 GB`.

@@ -5,10 +5,10 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
-use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
+use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, Stick, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{
-    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, is_unfinished, names, run,
+    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, is_unfinished, names, question, run,
 };
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
@@ -81,7 +81,11 @@ struct Fake {
 }
 
 fn volume(name: &str, fs: FsKind) -> Volume {
-    Volume { name: name.into(), fs, access: Access::Write, mounted: true, hiberfile: Hiberfile::Missing }
+    Volume { name: name.into(), fs, access: Access::Write, mounted: true, hiberfile: Hiberfile::Missing, stick: None }
+}
+
+fn on_stick(name: &str, fs: FsKind, stick: Stick) -> Volume {
+    Volume { access: Access::Later, stick: Some(stick), ..volume(name, fs) }
 }
 
 impl Fake {
@@ -1043,9 +1047,52 @@ fn a_disk_of_windows_without_a_mount_counts_too() {
 }
 
 #[test]
+fn the_first_change_on_a_stick_can_ask() {
+    const NEW: Stick = Stick { disk: 7, allowed: false, linux_sleeps: false };
+    let sleeps = || Hiberfile::Found(1 << 30, [b"HIBR".as_slice(), &[1; 4092]].concat());
+    // The kind of the stick, the stick, the disk with Windows, its hibernation file.
+    let ask = |fs, stick, windows: Option<Stick>, hiberfile| {
+        let mut fake = Fake::new(&["/vol0/x", "/vol1/y"]);
+        fake.volumes[1] = on_stick("vol1", fs, stick);
+        let closed = volume("ntfs1", FsKind::Ntfs);
+        fake.volumes[3] = Volume { mounted: false, access: Access::Closed("no"), hiberfile, stick: windows, ..closed };
+        let change = new_folder("/vol1", None);
+        let before = fake.tree();
+        let looked = now(question(&fake, &change)).map(|done| done.map(|done| (done.message, done.allow)));
+        assert_eq!(fake.tree(), before);
+        let moved = now(question(&fake, &transfer(&fake, Way::Move, &["/vol1/y"], "/vol0", None)));
+        assert_eq!(moved.map(|done| done.map(|done| (done.message, done.allow))), looked, "a move changes its source");
+        let copied = now(question(&fake, &transfer(&fake, Way::Copy, &["/vol1/y"], "/vol0", None)));
+        assert_eq!(copied, Ok(None), "a copy only reads its source");
+        // The change asks too, when somebody forgets the look.
+        assert_eq!(fake.run(change).map(|done| done.allow), looked.clone().map(|asked| asked.and_then(|asked| asked.1)));
+        assert_eq!(fake.tree() == before, looked != Ok(None));
+        looked
+    };
+    let asks = |text: &str| Ok(Some((text.to_string(), Some("vol1".to_string()))));
+    let windows = "Windows on this computer is asleep. If this stick was plugged in when Windows shut down, \
+                   changes can damage its files. Allow changes on this stick?";
+    let linux = "Linux on this computer is asleep. If this stick was plugged in when Linux went to sleep, \
+                 changes can damage its files. Allow changes on this stick?";
+    let allowed = Stick { allowed: true, linux_sleeps: true, ..NEW };
+    assert_eq!(ask(FsKind::Exfat, NEW, None, Hiberfile::Missing), Ok(None));
+    assert_eq!(ask(FsKind::Exfat, NEW, None, sleeps()), asks(windows));
+    assert_eq!(ask(FsKind::Vfat, NEW, Some(Stick { disk: 8, ..NEW }), sleeps()), asks(windows));
+    assert!(matches!(ask(FsKind::Vfat, NEW, None, Hiberfile::Unknown), Ok(Some((text, _))) if text.starts_with("CranOS cannot see whether")));
+    assert_eq!(ask(FsKind::Vfat, NEW, Some(Stick { disk: 8, ..NEW }), Hiberfile::Later), Ok(None));
+    assert_eq!(ask(FsKind::Vfat, Stick { linux_sleeps: true, ..NEW }, None, Hiberfile::Missing), asks(linux));
+    // Windows does not read ext4.
+    assert_eq!(ask(FsKind::Ext4, NEW, None, sleeps()), Ok(None));
+    // The answer counts for systems on other disks. A Windows on the stick itself closes it.
+    assert_eq!(ask(FsKind::Vfat, allowed, None, sleeps()), Ok(None));
+    assert_eq!(ask(FsKind::Vfat, allowed, None, Hiberfile::Unknown), Ok(None));
+    assert_eq!(ask(FsKind::Vfat, allowed, Some(NEW), sleeps()), Err(rules::WINDOWS_SLEEPS.into()));
+}
+
+#[test]
 fn a_disk_that_is_only_readable_can_be_a_source() {
     // A copy changes nothing on its source, so a Linux that sleeps does not close it.
-    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: false, writable_disk: false, service_runs: true, service_can_run: true, service_keeps_inside: true, linux_sleeps: true };
+    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: false, writable_disk: false, service_runs: true, service_can_run: true, service_keeps_inside: true, linux_sleeps: true, stick: false };
     let stopped = Partition { service_runs: false, ..open };
     assert_eq!(rules::closed_source(open, true), None);
     assert_eq!(rules::closed_source(stopped, false), None);
@@ -1060,7 +1107,7 @@ fn a_disk_that_is_only_readable_can_be_a_source() {
 
 #[test]
 fn each_closed_disk_says_why() {
-    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true, service_keeps_inside: true, linux_sleeps: false };
+    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true, service_keeps_inside: true, linux_sleeps: false, stick: false };
     assert_eq!(access(open), Access::Write);
     assert_eq!(access(Partition { fs: FsKind::Exfat, ..open }), Access::Write);
     assert_eq!(access(Partition { owner: "host_ro", service_runs: false, ..open }), Access::Later);
@@ -1069,7 +1116,7 @@ fn each_closed_disk_says_why() {
         (Partition { fs: FsKind::Iso9660, ..open }, "disc image"),
         (Partition { fs: FsKind::Ntfs, ..open }, "with NTFS yet"),
         (Partition { fs: FsKind::Unknown, ..open }, "this kind of disk"),
-        (Partition { writable_disk: false, ..open }, "USB and SATA"),
+        (Partition { writable_disk: false, ..open }, "on SATA"),
         (Partition { service_keeps_inside: false, ..open }, "older than CranOS"),
         (Partition { rw: false, ..open }, "needs a check"),
         (Partition { rw: false, linux_sleeps: true, ..open }, "Linux is asleep"),
@@ -1080,6 +1127,11 @@ fn each_closed_disk_says_why() {
     ] {
         assert!(matches!(access(part), Access::Closed(why) if why.contains(word)), "{part:?}: {:?}", access(part));
     }
+    // The service of a stick opens it for reading first. A Linux on another disk is a question then.
+    let stick = Partition { fs: FsKind::Exfat, rw: false, stick: true, linux_sleeps: true, ..open };
+    assert_eq!(access(stick), Access::Later);
+    assert_eq!(access(Partition { owner: "host_ro", service_runs: false, ..stick }), Access::Later);
+    assert_eq!(access(Partition { rw: true, ..stick }), Access::Write);
     for kind in [FsKind::Ext4, FsKind::Ntfs, FsKind::Btrfs, FsKind::Xfs, FsKind::Exfat, FsKind::Vfat, FsKind::F2fs, FsKind::Iso9660] {
         assert_eq!(rules::kind_of(kind.label()), kind);
     }

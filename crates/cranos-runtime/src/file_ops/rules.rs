@@ -46,6 +46,9 @@ pub struct Partition<'a> {
     pub service_keeps_inside: bool,
     /// The service found the memory of a Linux system that sleeps. It opens each disk for reading.
     pub linux_sleeps: bool,
+    /// The volume is on a stick. Its service opens it for reading first. The first change of a person
+    /// opens it again.
+    pub stick: bool,
 }
 
 /// Finds the file system with this label.
@@ -72,7 +75,7 @@ pub fn access(part: Partition) -> Access {
         return Access::Closed("CranOS cannot write to this kind of disk.");
     }
     if !part.writable_disk {
-        return Access::Closed("CranOS only reads disks on USB and SATA.");
+        return Access::Closed("CranOS only reads disks on SATA.");
     }
     if !part.service_can_run && !part.service_runs {
         return Access::Closed("Changes need the virtualization of an AMD processor. This computer does not offer it.");
@@ -80,11 +83,13 @@ pub fn access(part: Partition) -> Access {
     if part.service_runs && !part.service_keeps_inside {
         return Access::Closed("The file service on the boot volume is older than CranOS. Install CranOS again to change files.");
     }
-    if part.linux_sleeps {
+    // The person knows whether the sleeping system has open files on a stick.
+    if part.linux_sleeps && !part.stick {
         return Access::Closed(ASLEEP);
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,
+        "storage_service" if part.stick => Access::Later,
         "storage_service" => Access::Closed("The disk is open for reading only. It needs a check, or the file service on the boot volume is older than CranOS."),
         "storage_mounting" => Access::Later,
         "unmounting" => Access::Closed("The disk is being ejected."),
@@ -123,8 +128,22 @@ pub enum Hiberfile {
     Missing,
     /// Size of the file and its first bytes.
     Found(u64, Vec<u8>),
+    /// The volume is on a stick that nobody opened. The service looks at it before a change.
+    Later,
     /// No reader could open the volume.
     Unknown,
+}
+
+/// What matters for a volume on a stick. A system that sleeps on another disk has open files on the
+/// stick only when the stick was in the computer at that time. The person knows that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stick {
+    /// The disk with this volume.
+    pub disk: usize,
+    /// The person allowed changes.
+    pub allowed: bool,
+    /// A Linux system sleeps on another disk.
+    pub linux_sleeps: bool,
 }
 
 /// A volume that CranOS knows.
@@ -137,6 +156,18 @@ pub struct Volume {
     pub mounted: bool,
     /// Only for an NTFS volume without a mount.
     pub hiberfile: Hiberfile,
+    pub stick: Option<Stick>,
+}
+
+impl Volume {
+    fn is_beside(&self, other: &Self) -> bool {
+        matches!((self.stick, other.stick), (Some(this), Some(other)) if this.disk == other.disk)
+    }
+}
+
+/// The question before the first change on a stick.
+fn question(why: &str, when: &str) -> String {
+    format!("{why} If this stick was plugged in when {when}, changes can damage its files. Allow changes on this stick?")
 }
 
 /// True when Windows left open state on its disks. `size` is the size of `hiberfil.sys`.
@@ -165,9 +196,15 @@ pub struct Survey {
     systems: Vec<(System, Place)>,
     windows_names: bool,
     snapshots: bool,
+    question: Option<String>,
 }
 
 impl Survey {
+    /// The person has to allow the changes on this stick first. The text asks for it.
+    pub fn question(&self) -> Option<&str> {
+        self.question.as_deref()
+    }
+
     /// Windows reads this volume, so its rules for names apply.
     pub fn windows_names(&self) -> bool {
         self.windows_names
@@ -242,16 +279,34 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     match volume.access {
         Access::Write => {}
         Access::Closed(why) => return Err(Fault::Refused(why.into())),
+        // The rules only read. The service of a stick opens it for changes after them.
+        Access::Later if volume.stick.is_some() && volume.mounted => {}
         Access::Later => return Err(Fault::Refused("The file service has not opened this disk yet.".into())),
     }
     let disk = Disk(storage);
+    let mut asks = None;
     // Windows keeps open state for every disk that it reads, not only for its own.
     if windows_reads(volume.fs) {
-        for volume in volumes.iter().filter(|volume| volume.fs == FsKind::Ntfs) {
-            if disk.windows_sleeps_on(volume).await? {
-                return Err(Fault::Refused(WINDOWS_SLEEPS.into()));
+        for other in volumes.iter().filter(|other| other.fs == FsKind::Ntfs) {
+            match volume.stick {
+                Some(Stick { allowed: true, .. }) if !volume.is_beside(other) => {}
+                Some(_) if !volume.is_beside(other) => {
+                    asks = match disk.windows_sleeps_on(other).await {
+                        Ok(false) => asks,
+                        Ok(true) => Some(question("Windows on this computer is asleep.", "Windows shut down")),
+                        Err(Fault::Refused(_)) => asks.or_else(|| {
+                            Some(question("CranOS cannot see whether Windows on this computer is asleep.", "Windows shut down"))
+                        }),
+                        Err(fault) => return Err(fault),
+                    };
+                }
+                _ if disk.windows_sleeps_on(other).await? => return Err(Fault::Refused(WINDOWS_SLEEPS.into())),
+                _ => {}
             }
         }
+    }
+    if volume.stick.is_some_and(|stick| stick.linux_sleeps && !stick.allowed) {
+        asks.get_or_insert_with(|| question("Linux on this computer is asleep.", "Linux went to sleep"));
     }
     let mut systems = Vec::new();
     let root = Place::root(vol);
@@ -267,7 +322,7 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     {
         systems.push((System::Windows, root));
     }
-    Ok(Survey { systems, windows_names: windows_reads(volume.fs), snapshots: volume.fs == FsKind::Btrfs })
+    Ok(Survey { systems, windows_names: windows_reads(volume.fs), snapshots: volume.fs == FsKind::Btrfs, question: asks })
 }
 
 impl<S: Storage> Disk<'_, S> {
@@ -280,7 +335,7 @@ impl<S: Storage> Disk<'_, S> {
     async fn windows_sleeps_on(&self, volume: &Volume) -> Result<bool, Fault> {
         if !volume.mounted {
             return match &volume.hiberfile {
-                Hiberfile::Missing => Ok(false),
+                Hiberfile::Missing | Hiberfile::Later => Ok(false),
                 Hiberfile::Found(size, start) => Ok(windows_sleeps(*size, start)),
                 Hiberfile::Unknown => Err(Fault::Refused(format!(
                     "CranOS cannot read the disk {}, so it cannot see whether Windows is shut down.",

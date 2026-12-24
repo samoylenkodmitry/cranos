@@ -84,6 +84,8 @@ enum Bar {
     Delete(usize),
     /// The target folder has some of the names already. The text says which.
     Taken(Change, String),
+    /// The first change on this stick can damage files of a sleeping system. The text asks for it.
+    Allow(Change, String, String),
     Said(String),
 }
 
@@ -882,6 +884,22 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
             part: None,
             buttons: answers(change, shared),
         }),
+        Some(Bar::Allow(change, vol, text)) => {
+            let (change, vol) = (change.clone(), vol.clone());
+            let allow = edit(shared, move |s| match sticks::allow(&vol) {
+                Ok(()) => s.files.begin(change.clone()),
+                Err(why) => s.files.bar = Some(Bar::Said(why)),
+            });
+            Some(Notice {
+                text: text.clone(),
+                detail: String::new(),
+                part: None,
+                buttons: vec![
+                    ("files:refuse", "Cancel".into(), ButtonKind::Normal, dismiss()),
+                    ("files:allow", "Allow".into(), ButtonKind::Normal, allow),
+                ],
+            })
+        }
         Some(Bar::Said(text)) => Some(Notice {
             text: text.clone(),
             detail: String::new(),
@@ -1377,7 +1395,7 @@ pub fn key(shared: &Rc<RefCell<UiShared>>, key: KeyCode, ctrl: bool, alt: bool, 
         KeyCode::Char('d' | 'D') if ctrl && s.files.level == Level::Folder => duplicate(&mut s),
         KeyCode::Escape if s.files.bar.is_some() => s.files.bar = None,
         // No key answers these questions. One answer deletes files for good.
-        KeyCode::Enter | KeyCode::Char(' ') if matches!(s.files.bar, Some(Bar::Delete(_) | Bar::Taken(..))) => {}
+        KeyCode::Enter | KeyCode::Char(' ') if matches!(s.files.bar, Some(Bar::Delete(_) | Bar::Taken(..) | Bar::Allow(..))) => {}
         _ => return false,
     }
     s.notify();
@@ -1396,6 +1414,7 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         // The cut items are at their new place, so nobody can paste them again.
         if let (Ok(done), Change::Transfer { way: Way::Move, items, .. }) = (&report.result, &report.change)
             && done.asks.is_empty()
+            && done.allow.is_none()
             && s.files.clip.as_ref().is_some_and(|(way, clip)| *way == Way::Move && clip == items)
         {
             s.files.clip = None;
@@ -1409,7 +1428,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         }
         let text = match report.result {
             Ok(done) => {
-                if mine && !done.asks.is_empty() {
+                if let (true, Some(vol)) = (mine, &done.allow) {
+                    s.files.bar = Some(Bar::Allow(report.change.clone(), vol.clone(), done.message.clone()));
+                } else if mine && !done.asks.is_empty() {
                     s.files.bar = Some(Bar::Taken(report.change.clone(), done.message.clone()));
                 } else if mine {
                     s.files.status = done.message.clone();

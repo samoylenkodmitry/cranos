@@ -99,6 +99,9 @@ impl<S: Storage> Disk<'_, S> {
             Way::Copy if self.0.volumes().iter().any(|volume| volume.name == first.place.vol() && volume.mounted) => Survey::default(),
             Way::Copy => return Err("CranOS can copy only from a disk that the file service reads.".into()),
         };
+        if let Some(done) = super::ask(&source, first.place.vol()) {
+            return Ok(done);
+        }
         // The window has its own names for the disks.
         let folder = if job.to.is_root() { "The disk" } else { job.to.name() };
         let (here, bytes) = self.check_transfer(survey, &source, job).await.map_err(|fault| fault.text(folder))?;
@@ -110,7 +113,7 @@ impl<S: Storage> Disk<'_, S> {
                 [name] => format!("{} has an item with the name {name} already", folder),
                 names => format!("{} has items with {} of these names already", folder, names.len()),
             };
-            return Ok(Done { message, places: Vec::new(), asks });
+            return Ok(Done { message, asks, ..Done::default() });
         }
 
         let progress = Progress { all: bytes, ..Progress::default() };
@@ -147,7 +150,7 @@ impl<S: Storage> Disk<'_, S> {
             [name] => message.push_str(&format!(". {name} changed during the copy, so its copy can be incomplete")),
             names => message.push_str(&format!(". {} files changed during the copy, so their copies can be incomplete", names.len())),
         }
-        Ok(Done { message, places, asks: Vec::new() })
+        Ok(Done { message, places, ..Done::default() })
     }
 
     /// Checks everything before the first write. Returns the entries of the target folder and the

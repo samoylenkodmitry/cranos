@@ -1,9 +1,13 @@
 //! What is on a USB stick: its volumes and their names. A stick comes and goes while CranOS runs, so
 //! each function here waits for its blocks and never stops the desktop.
+use crate::sleeping_linux::{self, Memory};
 use crate::storage_service::{FsKind, detect_fs_from_probe};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::future::Future;
+use core::cell::RefCell;
+use core::future::{Future, ready};
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
 /// The blocks of a disk.
 pub trait Blocks {
@@ -23,6 +27,18 @@ pub struct Volume {
     pub label: String,
 }
 
+/// What CranOS knows about a stick after the first look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub volumes: Vec<Volume>,
+    /// The identifiers of the partitions in a GPT table.
+    pub guids: Vec<[u8; 16]>,
+    /// The first sector. CranOS knows a stick again by it.
+    pub first: Vec<u8>,
+    /// The memory of a Linux system is on this stick.
+    pub linux_sleeps: bool,
+}
+
 /// A row of the partition table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
@@ -31,6 +47,7 @@ struct Row {
     len: u64,
     /// The firmware starts a computer from here. Files does not show it.
     starts_computer: bool,
+    guid: [u8; 16],
 }
 
 const ESP: [u8; 16] =
@@ -56,9 +73,10 @@ fn le64(bytes: &[u8], at: usize) -> u64 {
     le32(bytes, at) | le32(bytes, at + 4) << 32
 }
 
-/// Returns the volumes of a disk with `size` bytes. `None`: the disk could not be read.
-pub async fn volumes(disk: &impl Blocks, sector: usize, size: u64) -> Option<Vec<Volume>> {
-    let whole = Row { part: 0, start: 0, len: size, starts_computer: false };
+/// Looks at a disk with `size` bytes. `hibernation` is the text of the EFI variable
+/// `HibernateLocation`. `None`: the disk could not be read.
+pub async fn look(disk: &impl Blocks, sector: usize, size: u64, hibernation: Option<&str>) -> Option<Found> {
+    let whole = Row { part: 0, start: 0, len: size, starts_computer: false, guid: [0; 16] };
     let first = disk.read(0, sector.max(512)).await?;
     let fs = file_system(disk, &whole).await?;
     // These file systems use the first sector themselves, so there is no table in it.
@@ -73,23 +91,62 @@ pub async fn volumes(disk: &impl Blocks, sector: usize, size: u64) -> Option<Vec
     if rows.is_empty() {
         rows.push(whole);
     }
-    let mut found = Vec::new();
-    for row in rows.iter().filter(|row| !row.starts_computer) {
+    let mut found = Found { guids: rows.iter().map(|row| row.guid).filter(|guid| *guid != [0; 16]).collect(), first, ..Found::default() };
+    for row in &rows {
+        found.linux_sleeps |= sleeping_linux::look(hibernation, disk, row.start, row.len).await == Memory::Asleep;
         let fs = file_system(disk, row).await?;
-        if fs != FsKind::Unknown {
+        if fs != FsKind::Unknown && !row.starts_computer {
             let label = tidy(&label(disk, row, fs).await?);
-            found.push(Volume { part: row.part, start: row.start, len: row.len, fs, label });
+            found.volumes.push(Volume { part: row.part, start: row.start, len: row.len, fs, label });
         }
     }
     Some(found)
 }
 
+/// A disk that answers at once.
+pub struct Now<F>(RefCell<F>);
+
+impl<F: FnMut(u64, &mut [u8]) -> bool> Now<F> {
+    /// `read` returns false when it could not fill the bytes from this offset.
+    pub fn new(read: F) -> Self {
+        Self(RefCell::new(read))
+    }
+
+    /// Runs a look at this disk. It never waits.
+    pub fn run<T>(&self, look: impl Future<Output = T>) -> Option<T> {
+        match pin!(look).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(found) => Some(found),
+            Poll::Pending => None,
+        }
+    }
+}
+
+impl<F: FnMut(u64, &mut [u8]) -> bool> Blocks for Now<F> {
+    fn read(&self, offset: u64, len: usize) -> impl Future<Output = Option<Vec<u8>>> {
+        let mut bytes = alloc::vec![0; len];
+        let found = (self.0.borrow_mut())(offset, &mut bytes);
+        ready(found.then_some(bytes))
+    }
+}
+
+/// Like [`guids`] for a disk that answers at once. A disk that cannot be read has none.
+pub fn guids_now(read: impl FnMut(u64, &mut [u8]) -> bool, sector: usize, size: u64) -> Vec<[u8; 16]> {
+    let disk = Now::new(read);
+    disk.run(guids(&disk, sector, size)).flatten().unwrap_or_default()
+}
+
+/// Returns the identifiers of the partitions of a disk with a GPT table.
+async fn guids(disk: &impl Blocks, sector: usize, size: u64) -> Option<Vec<[u8; 16]>> {
+    let first = disk.read(0, sector.max(512)).await?;
+    Some(table(disk, &first, sector, size).await?.iter().map(|row| row.guid).filter(|guid| *guid != [0; 16]).collect())
+}
+
 async fn table(disk: &impl Blocks, first: &[u8], sector: usize, size: u64) -> Option<Vec<Row>> {
     let unit = sector.max(512) as u64;
-    let row = |part, start: u64, sectors: u64, starts_computer| {
+    let row = |part, start: u64, sectors: u64, starts_computer, guid| {
         let (start, len) = (start.checked_mul(unit)?, sectors.checked_mul(unit)?);
         let inside = start >= unit && len > 0 && start.checked_add(len)? <= size;
-        inside.then_some(Row { part, start, len, starts_computer })
+        inside.then_some(Row { part, start, len, starts_computer, guid })
     };
     let mut rows = Vec::new();
     if size < 3 * unit {
@@ -107,14 +164,14 @@ async fn table(disk: &impl Blocks, first: &[u8], sector: usize, size: u64) -> Op
         for (index, entry) in entries.chunks_exact(entry).enumerate() {
             let (start, last) = (le64(entry, 32), le64(entry, 40));
             if entry[..16] != [0; 16] && last >= start {
-                rows.extend(row(index + 1, start, last - start + 1, entry[..16] == ESP));
+                rows.extend(row(index + 1, start, last - start + 1, entry[..16] == ESP, entry[16..32].try_into().unwrap_or_default()));
             }
         }
     } else if first.get(510..512) == Some(&[0x55, 0xAA]) {
         for (index, entry) in first[446..510].chunks_exact(16).enumerate() {
             // 0xEE covers a table that is gone.
             if !matches!(entry[4], 0 | 0xEE) {
-                rows.extend(row(index + 1, le32(entry, 8), le32(entry, 12), entry[4] == ESP_BYTE));
+                rows.extend(row(index + 1, le32(entry, 8), le32(entry, 12), entry[4] == ESP_BYTE, [0; 16]));
             }
         }
     }

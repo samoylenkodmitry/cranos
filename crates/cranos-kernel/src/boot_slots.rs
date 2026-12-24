@@ -5,6 +5,7 @@ use crate::fat32;
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_boot_info::slots::*;
+use cranos_runtime::sticks::StartDisk;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
@@ -58,6 +59,22 @@ fn esp() -> Option<usize> {
 
 pub fn mounted() -> bool {
     esp().is_some()
+}
+
+/// Looks for the disk that CranOS started from. The rules for sticks need it.
+pub fn start_disk() -> StartDisk {
+    let guid = BOOT.get().map_or([0; 16], |boot| boot.esp_guid);
+    if guid == [0; 16] {
+        return StartDisk::Unknown;
+    }
+    let is_inside = (0..crate::block::inside_count()).any(|disk| {
+        crate::block::disk_info(disk).is_some_and(|info| {
+            let size = info.total_sectors.saturating_mul(info.sector_size as u64);
+            let read = |at, bytes: &mut [u8]| crate::block::read_bytes(disk, at, bytes).is_ok();
+            cranos_runtime::stick::guids_now(read, info.sector_size, size).contains(&guid)
+        })
+    });
+    if is_inside { StartDisk::Inside } else { StartDisk::Guid(guid) }
 }
 
 fn path(name: &str) -> Result<String, &'static str> {

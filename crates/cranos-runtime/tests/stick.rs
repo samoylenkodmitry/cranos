@@ -1,5 +1,5 @@
 //! The volumes of a stick, read from disks in memory.
-use cranos_runtime::stick::{Blocks, Volume, volumes};
+use cranos_runtime::stick::{Blocks, Found, Volume, guids_now, look};
 use cranos_runtime::storage_service::FsKind;
 use std::cell::Cell;
 use std::future::Future;
@@ -28,9 +28,13 @@ impl Blocks for Disk {
     }
 }
 
-fn survey(bytes: Vec<u8>, sector: usize) -> Vec<Volume> {
+fn found(bytes: Vec<u8>, sector: usize, hibernation: Option<&str>) -> Found {
     let size = bytes.len() as u64;
-    now(volumes(&Disk { bytes, reads: Cell::new(1000) }, sector, size)).unwrap()
+    now(look(&Disk { bytes, reads: Cell::new(1000) }, sector, size, hibernation)).unwrap()
+}
+
+fn survey(bytes: Vec<u8>, sector: usize) -> Vec<Volume> {
+    found(bytes, sector, None).volumes
 }
 
 fn put(bytes: &mut [u8], at: usize, data: &[u8]) {
@@ -260,9 +264,37 @@ fn a_stick_can_go_away_during_the_survey() {
     let bytes = gpt(512, &[(ESP, fat(true, None)), ([7; 16], exfat("Data"))]);
     let size = bytes.len() as u64;
     let disk = Disk { bytes, reads: Cell::new(1000) };
-    now(volumes(&disk, 512, size)).unwrap();
+    now(look(&disk, 512, size, None)).unwrap();
     for last in 0..1000 - disk.reads.get() {
         disk.reads.set(last);
-        assert_eq!(now(volumes(&disk, 512, size)), None, "after {last} reads");
+        assert_eq!(now(look(&disk, 512, size, None)), None, "after {last} reads");
     }
+}
+
+#[test]
+fn the_look_finds_what_closes_a_stick() {
+    const SWAP: &str = r#"{"uuid":"0f3e0001-0203-0405-0607-08090a0b0cfd","offset":7}"#;
+    let mut swap = vec![0; MIB];
+    put(&mut swap, 4096 - 10, b"SWAPSPACE2");
+    let mut disk = gpt(512, &[(ESP, fat(true, None)), ([1; 16], fat(true, Some(b"PHOTOS     "))), ([2; 16], swap)]);
+    for (index, id) in [[7; 16], [8; 16], [9; 16]].iter().enumerate() {
+        put(&mut disk, 1024 + index * 128 + 16, id);
+    }
+    // The start partition has no row in Files, but its identifier counts.
+    let look = |disk: &[u8], variable| found(disk.to_vec(), 512, variable);
+    let clean = look(&disk, None);
+    assert_eq!(clean.guids, [[7; 16], [8; 16], [9; 16]]);
+    assert_eq!(brief(&clean.volumes), [(2, FsKind::Vfat, "PHOTOS")]);
+    assert_eq!((clean.first.as_slice(), clean.linux_sleeps), (&disk[..512], false));
+    assert!(!look(&disk, Some(SWAP)).linux_sleeps, "the variable names another disk");
+    let size = disk.len() as u64;
+    let read = |at: u64, bytes: &mut [u8]| {
+        bytes.copy_from_slice(&disk[at as usize..at as usize + bytes.len()]);
+        true
+    };
+    assert_eq!(guids_now(read, 512, size), clean.guids);
+    assert!(guids_now(|_, _: &mut [u8]| false, 512, size).is_empty());
+    let start = disk.len() - 2 * MIB;
+    put(&mut disk, start + 4096 - 10, b"S1SUSPEND\0");
+    assert!(look(&disk, None).linux_sleeps);
 }

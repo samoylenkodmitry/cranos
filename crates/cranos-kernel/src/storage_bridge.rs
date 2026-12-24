@@ -467,6 +467,20 @@ fn find_sleeping_linux() -> bool {
     })
 }
 
+/// Returns true when this look found a sleeping Linux that nobody knew.
+fn look_for_sleeping_linux() -> bool {
+    let asleep = find_sleeping_linux();
+    let known = core::mem::replace(&mut LEASES.lock().linux_is_asleep, asleep);
+    asleep && !known
+}
+
+/// Looks for a sleeping Linux before a change on a stick. The start of the main service looks too.
+pub(crate) fn look_before_stick() {
+    if main_service().generation() == 0 {
+        look_for_sleeping_linux();
+    }
+}
+
 /// Leases the partitions of the open stick at this place for its service.
 pub(crate) fn begin_stick_session(place: usize, number: usize) -> (u64, Vec<LeasedPartitionSlot>) {
     let disk = crate::block::usb_disk(number);
@@ -478,9 +492,7 @@ pub(crate) fn begin_stick_session(place: usize, number: usize) -> (u64, Vec<Leas
 /// Acquires exclusive single-owner partition leases for a new `storage-service` launch.
 pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
-    let asleep = find_sleeping_linux();
-    let known = core::mem::replace(&mut LEASES.lock().linux_is_asleep, asleep);
-    if asleep && !known {
+    if look_for_sleeping_linux() {
         crate::kprintln!("[storage] {ASLEEP}");
         crate::zygote_bridge::set_notice(String::from(ASLEEP));
     }
@@ -567,11 +579,12 @@ pub fn vol_file_map(
 
 /// Says why the service cannot write to this volume.
 pub fn why_read_only(vol: &str) -> String {
+    if sticks::is_stick(vol) {
+        return crate::sticks::closed(vol)
+            .unwrap_or_else(|| "Change something on this stick in Files first. CranOS opens it for changes then.".into());
+    }
     if LEASES.lock().linux_is_asleep {
         return String::from(ASLEEP);
-    }
-    if sticks::is_stick(vol) {
-        return String::from("CranOS only reads USB sticks.");
     }
     format!("The storage service cannot write to '{vol}'. Eject the disks and try again. An old STORAGE.CPO can be the reason too.")
 }

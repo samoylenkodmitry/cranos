@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
+use crate::sticks::is_stick;
 
 /// Maximum simultaneous physical partitions exposed to `storage-service` (`0xD000_8000..0xD000_F000`).
 pub const MAX_STORAGE_PARTITIONS: usize = 8;
@@ -584,6 +585,13 @@ impl StorageLeaseTable {
         self.entries.retain(|entry| entry.desc.disk_idx != disk_idx);
     }
 
+    /// Decides whether the next service of this volume can write to it.
+    pub fn set_writable(&mut self, vol_name: &str, writable: bool) {
+        for entry in self.entries.iter_mut().filter(|entry| entry.desc.vol_name == vol_name) {
+            entry.desc.writable_backing = writable;
+        }
+    }
+
     /// Starts a new `storage-service` generation, leasing up to `MAX_STORAGE_PARTITIONS`
     /// eligible physical partitions exclusively (skipping ESP RW, `LegacyCranvol`, and unknown FS).
     /// The service gets only the partitions of the disks that `takes` names.
@@ -605,7 +613,9 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep;
+            // The person decides about a stick when a system on another disk sleeps.
+            let asleep = self.linux_is_asleep && !is_stick(&entry.desc.vol_name);
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !asleep;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);

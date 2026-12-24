@@ -662,6 +662,11 @@ pub fn allow_changes(number: usize) {
     }
 }
 
+/// Returns true when a person changed something on this stick or started to.
+pub fn may_change(number: usize) -> bool {
+    sticks().any(|stick| stick.number == number && stick.changes)
+}
+
 /// Writes whole sectors. They are safe after a [`flush`].
 pub fn write(number: usize, offset: u64, data: Vec<u8>) -> Reply {
     submit(number, Job::Write { offset, data }, false)

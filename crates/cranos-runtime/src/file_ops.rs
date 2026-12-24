@@ -229,6 +229,15 @@ impl Change {
         volumes
     }
 
+    /// The volumes that can change.
+    pub fn changed_volumes(&self) -> Vec<&str> {
+        let mut volumes = self.volumes();
+        if matches!(self, Self::Transfer { way: Way::Copy, .. }) {
+            volumes.retain(|vol| *vol == self.vol());
+        }
+        volumes
+    }
+
     /// Text for the time of the work.
     pub fn doing(&self) -> &'static str {
         match self {
@@ -251,6 +260,26 @@ pub struct Done {
     pub places: Vec<Place>,
     /// Names that the target folder has already. The change waits for an answer and did nothing.
     pub asks: Vec<String>,
+    /// The volume of a stick that the person has to allow changes for. The change did nothing.
+    pub allow: Option<String>,
+}
+
+/// The question before the first change on a stick, when a person has to answer one.
+fn ask(survey: &Survey, vol: &str) -> Option<Done> {
+    let text = survey.question()?;
+    Some(Done { message: text.into(), allow: Some(vol.into()), ..Done::default() })
+}
+
+/// Looks whether a person has to allow this change first. The service of the stick can still be open
+/// for reading only.
+pub async fn question(storage: &impl Storage, change: &Change) -> Result<Option<Done>, String> {
+    for vol in change.changed_volumes() {
+        let done = ask(&look(storage, vol).await?, vol);
+        if done.is_some() {
+            return Ok(done);
+        }
+    }
+    Ok(None)
 }
 
 /// Does one change. An error says what the disk holds now when a part of the work is done.
@@ -258,6 +287,9 @@ pub async fn run(storage: &impl Storage, change: &Change) -> Result<Done, String
     let disk = Disk(storage);
     let vol = change.vol();
     let survey = look(storage, vol).await?;
+    if let Some(done) = ask(&survey, vol) {
+        return Ok(done);
+    }
     match change {
         Change::NewFolder { folder, name } => disk.new_folder(&survey, folder, name.as_deref()).await,
         Change::Rename { item, name } => disk.rename_item(&survey, item, name).await,

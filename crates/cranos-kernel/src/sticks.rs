@@ -13,8 +13,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use cranos_runtime::stick::{Blocks, Volume, volumes};
-use cranos_runtime::sticks::{End, Row, Step, Sticks};
+use cranos_runtime::stick::{self, Blocks, Found};
+use cranos_runtime::sticks::{End, Row, StartDisk, Step, Sticks};
 use cranos_runtime::storage_service::PartitionDesc;
 
 use crate::storage_bridge::{self as bridge, LEASES};
@@ -24,6 +24,10 @@ use crate::xhci;
 /// The guest of a stick says in this time which volumes it opened.
 const START_NS: u64 = 25_000_000_000;
 const SLOW: &str = "The stick did not open in time. Pull it out and plug it in again.";
+/// A stick from the first time after the start can be the one that CranOS started from. A slow stick
+/// needs some seconds before it answers.
+const FIRST_NS: u64 = 60_000_000_000;
+const NOT_SAFE: &str = "The stick did not confirm the last changes, so they can be missing on it. Copy them again.";
 const UNREADABLE: &str = "CranOS cannot read this volume. It can be damaged. Check it on the computer that wrote it.";
 
 type Job<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -32,7 +36,8 @@ type Job<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 struct Look {
     number: usize,
     product: String,
-    work: Job<Option<Vec<Volume>>>,
+    size: u64,
+    work: Job<Option<Found>>,
 }
 
 struct Work {
@@ -60,20 +65,22 @@ static REVISION: AtomicU32 = AtomicU32::new(0);
 /// What a person started: an eject, or the start of a guest over the desktop API.
 static JOBS: SpinMutex<Vec<Job<()>>> = SpinMutex::new(Vec::new());
 
+/// Waits for the end of a request to a stick.
+async fn answer(reply: xhci::Reply) -> Option<Vec<u8>> {
+    loop {
+        if let Some(outcome) = reply.take() {
+            return outcome.ok();
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
 /// The blocks of the stick with this number.
 struct Disk(usize);
 
 impl Blocks for Disk {
     fn read(&self, offset: u64, len: usize) -> impl Future<Output = Option<Vec<u8>>> {
-        let reply = xhci::read(self.0, offset, len);
-        async move {
-            loop {
-                if let Some(outcome) = reply.take() {
-                    return outcome.ok();
-                }
-                cranos_runtime::checkpoint().await;
-            }
-        }
+        answer(xhci::read(self.0, offset, len))
     }
 }
 
@@ -115,6 +122,9 @@ fn look() {
     if xhci::attached_count() == 0 && work.known.is_empty() && work.sticks.is_empty() {
         return;
     }
+    if !started {
+        work.sticks.set_start(crate::boot_slots::start_disk());
+    }
     drop_gone(&mut work);
     for place in work.sticks.unwanted() {
         bridge::stick_service(place).disconnect();
@@ -124,9 +134,11 @@ fn look() {
             && let Some(disk) = xhci::disk_info(number)
         {
             let size = disk.total_sectors.saturating_mul(disk.sector_size as u64);
-            let look = Box::pin(async move { volumes(&Disk(number), disk.sector_size, size).await });
+            let look = Box::pin(async move {
+                stick::look(&Disk(number), disk.sector_size, size, crate::boot_slots::hibernate_location()).await
+            });
             work.known.push(number);
-            work.looks.push(Look { number, product: disk.vendor_product, work: look });
+            work.looks.push(Look { number, product: disk.vendor_product, size, work: look });
             if !started {
                 // Nobody waits for a message about a stick that was there before CranOS.
                 work.quiet.push(number);
@@ -136,12 +148,12 @@ fn look() {
     let mut done = Vec::new();
     work.looks.retain_mut(|look| {
         let Poll::Ready(found) = look.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
-        done.push((look.number, core::mem::take(&mut look.product), found));
+        done.push((look.number, core::mem::take(&mut look.product), look.size, found));
         false
     });
-    for (number, product, found) in done {
+    for (number, product, size, found) in done {
         let speaks = !work.quiet.contains(&number);
-        add(&mut work.sticks, number, product.trim(), found, speaks);
+        add(&mut work.sticks, number, product.trim(), size, found, speaks);
     }
 }
 
@@ -150,23 +162,27 @@ fn drop_gone(work: &mut Work) {
     work.known.retain(|number| there(*number));
     work.looks.retain(|look| there(look.number));
     let gone = work.sticks.keep(there);
-    for number in &gone {
-        LEASES.lock().remove_disk(crate::block::usb_disk(*number));
-        crate::kprintln!("[sticks] usb disk {number} is gone");
+    for stick in gone {
+        LEASES.lock().remove_disk(crate::block::usb_disk(stick.number));
+        crate::kprintln!("[sticks] usb disk {} is gone", stick.number);
+        if let Some(loss) = stick.loss {
+            say(loss);
+        }
     }
 }
 
-fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volume>>, speaks: bool) {
-    let Some(volumes) = found else {
+fn add(sticks: &mut Sticks, number: usize, product: &str, size: u64, found: Option<Found>, speaks: bool) {
+    let Some(found) = found else {
         say(format!("CranOS cannot read the USB stick {product}."));
         return;
     };
-    if volumes.is_empty() && speaks {
+    if found.volumes.is_empty() && speaks {
         say(format!("The USB stick {product} has no volume that CranOS can open."));
     }
     let disk = crate::block::usb_disk(number);
     let sector_size = xhci::disk_info(number).map_or(512, |info| info.sector_size);
-    let stick = sticks.add(number, volumes);
+    let from_start = !speaks || crate::cpu::now_nanos() < FIRST_NS;
+    let stick = sticks.add(number, size, found, from_start);
     let mut leases = LEASES.lock();
     for named in &stick.volumes {
         let volume = &named.volume;
@@ -183,7 +199,7 @@ fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volu
             sector_size,
             fs_kind: volume.fs,
             is_esp: false,
-            // The driver for USB disks only reads.
+            // The first change of a person opens the stick again, see [`open_for_changes`].
             writable_backing: false,
         });
     }
@@ -200,8 +216,32 @@ pub fn open_volumes() -> Vec<String> {
 }
 
 /// Reason why nobody can change files on this volume of a stick.
-pub fn read_only(vol: &str) -> Option<String> {
-    WORK.lock().sticks.find(vol)?.read_only(vol)
+pub fn closed(vol: &str) -> Option<String> {
+    WORK.lock().sticks.closed(vol)
+}
+
+/// Returns true when the person allowed changes although a system on another disk sleeps.
+pub fn is_allowed(vol: &str) -> bool {
+    WORK.lock().sticks.is_allowed(vol)
+}
+
+/// The person allows changes on this stick until it is pulled out.
+pub fn allow(vol: &str) -> Result<(), String> {
+    WORK.lock().sticks.allow(vol)
+}
+
+/// Asks the stick once whether its switch protects it. Returns the reason when it stays closed.
+pub async fn check_protection(vol: &str) -> Result<(), String> {
+    let number = {
+        let work = WORK.lock();
+        work.sticks.wants_protection(vol).then(|| work.sticks.find(vol).map(|stick| stick.number)).flatten()
+    };
+    if let Some(number) = number {
+        // A stick that does not know this question has no switch. Its first write tells more.
+        let protected = answer(xhci::ask_lock(number)).await.is_some_and(|locked| !locked.is_empty());
+        WORK.lock().sticks.set_protected(vol, protected);
+    }
+    closed(vol).map_or(Ok(()), Err)
 }
 
 /// Returns the place of the storage guest that has this volume.
@@ -214,17 +254,68 @@ pub fn why_gone(vol: &str) -> Option<String> {
     WORK.lock().sticks.place(vol).err()
 }
 
-/// Opens the stick with this volume. The desktop goes on meanwhile.
+/// Opens the stick with this volume for a reader. The desktop goes on meanwhile.
 pub async fn open(vol: &str) -> Result<(), String> {
     if bridge::active_service_vol(vol).is_some() {
         return Ok(());
     }
-    let step = WORK.lock().sticks.open(vol)?;
-    if let Step::Start { place, number } = step
-        && let Err(why) = crate::tools::start_stick_service(place, number)
-    {
-        ended(place, End::NotStarted(why.clone()));
-        return Err(why);
+    reach(vol, false).await
+}
+
+/// Opens the stick with this volume for the first change of a person. The guest that only reads ends
+/// first, so the stick has one user at each moment.
+pub async fn open_for_changes(vol: &str) -> Result<(), String> {
+    if bridge::active_service_vol(vol).is_some_and(|(_, rw)| rw) {
+        return Ok(());
+    }
+    reach(vol, true).await?;
+    if bridge::active_service_vol(vol).is_some_and(|(_, rw)| rw) {
+        return Ok(());
+    }
+    Err("CranOS can only read this volume. It needs a check on the computer that wrote it.".into())
+}
+
+/// Lets the next guest of this stick write to the volumes that no rule closes.
+fn set_writable(number: usize, changes: bool) {
+    let work = WORK.lock();
+    let Some(stick) = work.sticks.by_number(number) else { return };
+    let mut leases = LEASES.lock();
+    for named in &stick.volumes {
+        leases.set_writable(&named.name, changes && work.sticks.closed(&named.name).is_none());
+    }
+    if changes {
+        xhci::allow_changes(number);
+    }
+}
+
+async fn reach(vol: &str, changes: bool) -> Result<(), String> {
+    loop {
+        let step = {
+            let sticks = &mut WORK.lock().sticks;
+            if changes { sticks.open_for_changes(vol)? } else { sticks.open(vol)? }
+        };
+        match step {
+            Step::Start { place, number, changes } => {
+                set_writable(number, changes);
+                if let Err(why) = crate::tools::start_stick_service(place, number) {
+                    ended(place, End::NotStarted(why.clone()));
+                    return Err(why);
+                }
+                break;
+            }
+            Step::Wait { .. } => break,
+            Step::End { place } => {
+                let service = bridge::stick_service(place);
+                let result = service.eject_later().await;
+                if result.is_err() && !service.is_stopping() {
+                    WORK.lock().sticks.keep_open(place);
+                    return result;
+                }
+            }
+            // The guest that only reads still ends.
+            Step::Later => {}
+        }
+        cranos_runtime::checkpoint().await;
     }
     let deadline = crate::cpu::now_nanos().saturating_add(START_NS);
     loop {
@@ -259,17 +350,33 @@ pub fn ended(place: usize, end: End) {
 
 /// Ejects the stick with this volume. A person can pull it out after the `Ok`.
 pub async fn eject(vol: &str) -> Result<(), String> {
-    let Some(place) = WORK.lock().sticks.eject(vol)? else { return Ok(()) };
-    let result = bridge::stick_service(place).eject_later().await;
-    if result.is_err() && !bridge::stick_service(place).is_stopping() {
-        WORK.lock().sticks.keep_open(place);
-        return result;
+    let (number, place) = {
+        let sticks = &mut WORK.lock().sticks;
+        let place = sticks.eject(vol)?;
+        (sticks.find(vol).map(|stick| stick.number), place)
+    };
+    let mut saved = Ok(());
+    if let Some(place) = place {
+        let service = bridge::stick_service(place);
+        saved = service.eject_later().await;
+        if saved.is_err() && !service.is_stopping() {
+            WORK.lock().sticks.keep_open(place);
+            return saved;
+        }
+        // The guest still closes its files. The driver has nothing to do after its end.
+        while WORK.lock().sticks.place(vol).is_ok() {
+            cranos_runtime::checkpoint().await;
+        }
     }
-    // The guest still closes its files. The driver has nothing to do after its end.
-    while WORK.lock().sticks.place(vol).is_ok() {
-        cranos_runtime::checkpoint().await;
+    if let Some(number) = number {
+        // A stick can keep changes in its own memory until the flush.
+        if xhci::may_change(number) && answer(xhci::flush(number)).await.is_none() {
+            saved = saved.and(Err(NOT_SAFE.into()));
+        }
+        // A stick without a motor may refuse this.
+        let _ = answer(xhci::stop(number)).await;
     }
-    result
+    saved
 }
 
 /// Ejects the stick with this volume and tells the person when it is safe to pull it out.
@@ -294,14 +401,15 @@ fn start_open(vol: &str) {
     }));
 }
 
-/// Runs a request of the desktop API: `op` is `open` or `eject`, `vol` is the name of a volume.
+/// Runs a request of the desktop API: `op` is `open`, `eject` or `allow`, `vol` is the name of a volume.
 pub fn api(payload: &str) -> Result<(), String> {
     let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
     let vol = json["vol"].as_str().filter(|vol| rows().iter().any(|row| row.vol == *vol)).ok_or("CranOS has no such stick")?;
     match json["op"].as_str() {
         Some("open") => start_open(vol),
         Some("eject") => start_eject(vol),
-        _ => return Err("op is open or eject".into()),
+        Some("allow") => allow(vol)?,
+        _ => return Err("op is open, eject or allow".into()),
     }
     Ok(())
 }
@@ -317,7 +425,7 @@ pub fn status_json() -> String {
             let why = if ready.is_some() { None } else { why_gone(&row.vol) };
             serde_json::json!({
                 "vol": row.vol, "title": row.title, "fs": part.map(|part| part.fs.as_str()), "mib": part.map(|part| part.mib),
-                "open": row.open, "ends": row.ends, "ready": ready.is_some(), "rw": ready.is_some_and(|(_, rw)| rw), "why": why,
+                "open": row.open, "ends": row.ends, "ready": ready.is_some(), "rw": ready.is_some_and(|(_, rw)| rw), "why": why, "closed": closed(&row.vol),
             })
         })
         .collect();

@@ -427,6 +427,41 @@ pub fn SectionTitle(label: String) {
     );
 }
 
+/// Rows for a technician. A person sees them after a press on "Details".
+#[composable(no_skip)]
+pub fn Details(tag: String, content: impl Fn() + 'static) {
+    let open = cranpose::rememberMutableStateOf(|| false);
+    let content = Rc::new(content);
+    Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
+        let shown = open.get();
+        Button(
+            tagged(Modifier::empty(), &tag)
+                .content_description(String::from(if shown { "Hide Details" } else { "Details" }))
+                .height(metric::CONTROL_H)
+                .rounded_corners(radius::CONTROL)
+                .padding_symmetric(space::XS, 0.0),
+            ButtonSpec::default(),
+            move || open.set(!open.get_non_reactive()),
+            move || {
+                Row(
+                    Modifier::empty().fill_max_height(),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                    move || {
+                        let ink = palette().label_secondary;
+                        SymbolView(if shown { Symbol::Down } else { Symbol::Right }, 12.0, ink);
+                        Text("Details", Modifier::empty(), text(ink, size::BODY));
+                    },
+                );
+            },
+        );
+        if shown {
+            content();
+        }
+    });
+}
+
 /// Box around the rows of one section.
 #[composable]
 pub fn Group(content: impl Fn() + 'static) {
@@ -704,6 +739,64 @@ pub fn SidebarHeader(label: String) {
 /// Place or section in a sidebar. `tint` fills the square behind the symbol.
 #[composable]
 pub fn SidebarRow(tag: String, symbol: Symbol, tint: Option<Color>, label: String, selected: bool, on_click: impl Fn() + 'static) {
+    SidebarLine(tag, symbol, tint, label, selected, 6.0, Action::new(on_click));
+}
+
+/// Button at the end of a sidebar row.
+#[derive(Clone, PartialEq)]
+pub struct RowButton {
+    pub tag: String,
+    /// What the button does, like "Eject PHOTOS".
+    pub name: String,
+    pub symbol: Symbol,
+    pub run: Action,
+}
+
+const ROW_BUTTON: f32 = 22.0;
+
+/// Sidebar row with a button inside it.
+#[composable]
+pub fn SidebarRowWithButton(tag: String, symbol: Symbol, label: String, selected: bool, on_click: Action, button: RowButton) {
+    let whole = Modifier::empty().fill_max_width().height(metric::ROW_H);
+    Box(whole, BoxSpec::default().content_alignment(Alignment::CENTER_END), move || {
+        SidebarLine(tag.clone(), symbol, None, label.clone(), selected, ROW_BUTTON + 6.0, on_click.clone());
+        Box(Modifier::empty().padding_each(0.0, 0.0, 4.0, 0.0), BoxSpec::default(), {
+            let button = button.clone();
+            move || SmallButton(button.clone(), selected)
+        });
+    });
+}
+
+#[composable]
+fn SmallButton(button: RowButton, on_accent: bool) {
+    let p = palette();
+    let over = cranpose::rememberMutableStateOf(|| false);
+    let ink = if on_accent { p.on_accent } else { p.label_secondary };
+    let run = button.run.clone();
+    let symbol = button.symbol;
+    Button(
+        Modifier::empty()
+            .test_tag(button.tag.clone())
+            .content_description(button.name.clone())
+            .size_points(ROW_BUTTON, ROW_BUTTON)
+            .background(if over.get() { p.control_hover } else { Color::TRANSPARENT })
+            .rounded_corners(radius::CONTROL)
+            .pointer_input((), move |scope| hover(scope, move |on| over.set(on))),
+        ButtonSpec::default(),
+        move || run.run(),
+        move || {
+            Box(
+                Modifier::empty().fill_max_size(),
+                BoxSpec::default().content_alignment(Alignment::CENTER),
+                move || SymbolView(symbol, 14.0, ink),
+            );
+        },
+    );
+}
+
+/// `end` is the free space after the label.
+#[composable]
+fn SidebarLine(tag: String, symbol: Symbol, tint: Option<Color>, label: String, selected: bool, end: f32, on_click: Action) {
     let p = palette();
     let ink = if selected { p.on_accent } else { p.label };
     Button(
@@ -713,9 +806,9 @@ pub fn SidebarRow(tag: String, symbol: Symbol, tint: Option<Color>, label: Strin
             .height(metric::ROW_H)
             .background(if selected { p.accent } else { Color::TRANSPARENT })
             .rounded_corners(radius::CONTROL)
-            .padding_symmetric(6.0, 0.0),
+            .padding_each(6.0, 0.0, end, 0.0),
         ButtonSpec::default(),
-        move || on_click(),
+        move || on_click.run(),
         move || {
             let label = label.clone();
             Row(

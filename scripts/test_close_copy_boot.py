@@ -68,7 +68,8 @@ def wait_for(what, ready, seconds=60, pause=0.02):
     return value
 
 
-def build_program_image(out, memory):
+def build_program_image(out, memory, programs=PROGRAMS, texts={}):
+    """`texts` has a text for the memory of a program. The image holds it only in another form."""
     with tempfile.TemporaryDirectory(dir=out.parent) as directory:
         tmp = Path(directory)
         image = linux_build.Image(tmp / "tree")
@@ -79,14 +80,17 @@ def build_program_image(out, memory):
             image.binary(tmp / name, name)
         for name in ("etc/cran-vfs-ro-v1", "etc/cran-vfs-daemon-v1"):
             image.write(name, "1\n")
-        for name in PROGRAMS:
-            image.write(f"apps/{name}.sh", f'cd "$HOME"\nexec /mnt/close_memory {memory}\n')
+        for name in programs:
+            text = "".join(chr(ord(letter) + 1) for letter in texts.get(name, ""))
+            image.write(f"apps/{name}.sh", f'cd "$HOME"\nexec /mnt/close_memory {memory} {text}\n')
         with out.open("xb") as file:
             file.truncate(512 << 20)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tmp / "tree", out], check=True)
 
 
 class Session:
+    programs = PROGRAMS
+
     def __init__(self, port, log, capture):
         self.desktop = Desktop(CranosClient("127.0.0.1", port), capture)
         self.log = log
@@ -131,7 +135,7 @@ class Session:
         before = self.report(program)
         self.longest_ms()
         began = time.monotonic()
-        surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
+        surface = start_entry(self.desktop, list(self.programs).index(program), saved=True)
 
         def shown():
             window = self.desktop.get("/vm/window")
@@ -162,12 +166,12 @@ class Session:
 
     def stop_start(self, program):
         """Close the window while the memory of the program comes from the disk."""
-        surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
+        surface = start_entry(self.desktop, list(self.programs).index(program), saved=True)
         percent = wait_for("progress", lambda: self.memory()["loading_percent"], 10)
         self.desktop.screen("coming-back", settle=0)
         self.desktop.press(tag="window:close", owner="desktop:guest")
         wait_for("end of the start", lambda: surface not in surfaces(self.desktop.get("/vm/window")), 10)
-        assert self.memory()["loading_percent"] is None and "vm-snapshot-store] loaded" not in self.text()
+        assert self.memory()["loading_percent"] is None and "vm-snapshot-store] loaded 'programs/" not in self.text()
         print(f"  {program}: the start ended after {percent} % of its memory", flush=True)
 
     def ask_restart(self):
@@ -193,7 +197,10 @@ class Session:
 
     def told(self, program):
         """Return true when the desktop said that the program starts new."""
-        return f"not enough to keep {PROGRAMS[program]}." in self.text()
+        return f"not enough to keep {self.programs[program]}." in self.text()
+
+    def programs_on_disk(self):
+        return [s for s in self.memory()["store"]["slots"] if s["app_key"] != "base:@linux"]
 
     def saving(self):
         return self.memory()["saving"]
@@ -247,7 +254,7 @@ def first_boot(session, limit, store):
     assert copies and copies[0]["label"] == PROGRAMS["first"], f"no copy is on its way: {copies}"
     surface, again = session.start("first")
     report = same(again, report)
-    assert not session.saving() and not session.memory()["store"]["slots"], "an old copy is still there"
+    assert not session.saving() and not session.programs_on_disk(), "an old copy is still there"
     print("PASS a start during the copy goes on with the same memory", flush=True)
     session.close("first", surface, limit)
     session.wait_saved(limit)
@@ -286,7 +293,7 @@ def second_boot(session, limit, report):
 
 
 def third_boot(session, limit, report):
-    slots = session.memory()["store"]["slots"]
+    slots = session.programs_on_disk()
     assert not slots, f"the disk names a half copy: {slots}"
     _, again = session.start("first")
     assert again["run"] != report["run"] and again["keys"] == "0", (again, report)
@@ -322,9 +329,9 @@ def little_memory(session, limit, disk):
     else:
         same(again, report)
     print(f"PASS a start during the copy with little memory. The memory was {'not ' * told}enough", flush=True)
-    assert session.memory()["store"]["slots"], session.memory()
+    assert session.programs_on_disk(), session.memory()
     session.slowly("a removal of all copies", disk, limit, lambda: session.desktop.client.delete("/vm/snapshots"), 1)
-    assert not session.memory()["store"]["slots"], session.memory()
+    assert not session.programs_on_disk(), session.memory()
     print("PASS the desktop goes on while the disk is slow", flush=True)
 
 

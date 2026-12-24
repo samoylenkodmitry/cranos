@@ -134,6 +134,8 @@ pub enum BuiltinBootApp {
     Terminal,
     ComposeApp,
     CranVr,
+    /// Page of System Settings with an icon of its own.
+    Installer,
 }
 
 impl BuiltinBootApp {
@@ -149,6 +151,24 @@ impl BuiltinBootApp {
             Self::Terminal => "terminal",
             Self::ComposeApp => "compose",
             Self::CranVr => "cranvr",
+            Self::Installer => "installer",
+        }
+    }
+
+    /// The one name that a person reads, in each menu, window and page.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Chat => "AI Chat",
+            Self::Kiwix => "Kiwix",
+            Self::Files => "Files",
+            Self::Editor => "Code Studio",
+            Self::Web => "Web Search",
+            Self::Models => "Models",
+            Self::Triage => "System Settings",
+            Self::Terminal => "Terminal",
+            Self::ComposeApp => "Scripts",
+            Self::CranVr => "CranVR",
+            Self::Installer => "App Installer",
         }
     }
 
@@ -164,6 +184,7 @@ impl BuiltinBootApp {
             "terminal" => Some(Self::Terminal),
             "compose" => Some(Self::ComposeApp),
             "cranvr" => Some(Self::CranVr),
+            "installer" => Some(Self::Installer),
             _ => None,
         }
     }
@@ -649,6 +670,11 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
     }
 
+    pub fn set_network_time(&mut self, on: bool) {
+        self.time.network = on;
+        self.unknown.retain(|line| !line.trim_start().starts_with("time.network="));
+    }
+
     pub fn set_idle(&mut self, idle: IdleConfig) {
         self.idle = idle;
         self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
@@ -789,6 +815,9 @@ impl SystemConfig {
         if self.time.clock != ClockStyle::default() {
             body.push_str(&format!("time.clock={}\n", self.time.clock.as_str()));
         }
+        if !self.time.network {
+            body.push_str("time.network=off\n");
+        }
         if !self.keyboard_layouts.is_empty() {
             let ids: Vec<_> = self.keyboard_layouts.iter().map(|layout| layout.id()).collect();
             body.push_str(&format!("keyboard.layouts={}\n", ids.join(",")));
@@ -922,7 +951,7 @@ impl SystemConfig {
             return Err("system config CRC32 mismatch");
         }
         let text = core::str::from_utf8(payload).map_err(|_| "system config invalid UTF-8")?;
-        let mut cfg = Self::default();
+        let mut cfg = Self { dock: DockItems::earlier(), ..Self::default() };
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
@@ -978,6 +1007,10 @@ impl SystemConfig {
                 "time.clock" => match ClockStyle::parse(value) {
                     Some(clock) => cfg.time.clock = clock,
                     None => cfg.unknown.push(String::from(raw_line)),
+                },
+                "time.network" => match value {
+                    "on" | "off" => cfg.time.network = value == "on",
+                    _ => cfg.unknown.push(String::from(raw_line)),
                 },
                 "keyboard.layouts" => match Layout::parse_list(value) {
                     Some(layouts) => cfg.keyboard_layouts = layouts,

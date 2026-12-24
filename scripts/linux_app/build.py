@@ -34,6 +34,25 @@ DEFAULT_XKB_SPEC = (
 )
 
 
+def host_program(name: str, *, required: bool = True) -> Path | None:
+    """Return the host path of an executable from /usr/bin or /usr/sbin."""
+    for folder in ("/usr/bin", "/usr/sbin"):
+        path = Path(folder) / name
+        if path.is_file():
+            return path
+    return Path("/usr/bin") / name if required else None
+
+
+def host_lib_dir() -> Path:
+    """Return /usr/lib on Arch or the Debian/Ubuntu multiarch library folder."""
+    if (Path("/usr/lib") / "libGL.so.1").exists():
+        return Path("/usr/lib")
+    multiarch = Path("/usr/lib/x86_64-linux-gnu")
+    if (multiarch / "libGL.so.1").exists():
+        return multiarch
+    return Path("/usr/lib")
+
+
 def fnv1a64(data: bytes) -> int:
     h = 0xCBF29CE484222325
     for b in data:
@@ -101,6 +120,11 @@ LINK_TYPES = ("x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handl
 LINK_ENTRY = ("[Desktop Entry]\nType=Application\nName=CranOS\nNoDisplay=true\n"
               "Exec=xdg-open %u\nMimeType=" + ";".join(LINK_TYPES) + ";\n")
 LINK_DEFAULTS = "[Default Applications]\n" + "".join(f"{t}=cranos-open.desktop\n" for t in LINK_TYPES)
+# The layout of the title bar in the settings of GNOME: no button. "appmenu" keeps the menu of an older
+# GTK 3 program.
+NO_BUTTONS = ":appmenu"
+GTK3_NO_BUTTONS = "[Settings]\ngtk-decoration-layout=:menu\n"
+GTK4_NO_BUTTONS = "[Settings]\ngtk-decoration-layout=:\n"
 # The types that Chrome shows in a tab.
 CHROME_TYPES = (
     "x-scheme-handler/http", "x-scheme-handler/https", "text/html", "application/xhtml+xml",
@@ -237,7 +261,8 @@ class Image:
             self.write("cran-group-home-v1", "1\n")
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
-            self.binary("/usr/bin/" + program)
+            src = host_program(program)
+            self.binary(str(src), f"usr/bin/{program}" if src.parent != Path("/usr/bin") else None)
         for randr_lib in ("/usr/lib/libXrandr.so.2", "/usr/lib/x86_64-linux-gnu/libXrandr.so.2"):
             if Path(randr_lib).exists():
                 self.binary(randr_lib, "usr/lib/libXrandr.so.2")
@@ -259,8 +284,12 @@ class Image:
         self.write("etc/group", "root:x:0:\napp:x:1000:\n")
         self.write("etc/hosts", "127.0.0.1 localhost\n")
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
-        for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
-            self.put(font)
+        for font_dir in (Path("/usr/share/fonts/TTF"), Path("/usr/share/fonts/truetype/dejavu")):
+            fonts = sorted(font_dir.glob("DejaVu*.ttf"))
+            if fonts:
+                for font in fonts:
+                    self.put(font, f"usr/share/fonts/TTF/{font.name}")
+                break
         self.put(HERE / "fonts.conf", "etc/fonts/fonts.conf")
 
     def takes_files(self, program, types):
@@ -312,26 +341,25 @@ class Image:
         )
 
     def window_buttons(self):
-        """Give the title bar that a program draws the same three buttons as the desktop.
+        """Tell a program that draws its own title bar to put no buttons there. The desktop has them.
 
-        The values are defaults of the image, so a value in the home of the user stays in effect.
+        The guest tools set the same defaults at the start of each guest (`guest_tools.py`). The
+        values are defaults of the image, so a value in the home of the user stays in effect.
         """
         schemas = self.root / "usr/share/glib-2.0/schemas"
         tool = shutil.which("glib-compile-schemas")
         if tool and (schemas / "org.gnome.desktop.wm.preferences.gschema.xml").is_file():
-            # Chrome and GTK 3 read this key. The GNOME default has only the close button.
-            # "appmenu" keeps the menu of an older GTK 3 program.
+            # Chrome and GTK 3 read this key.
             self.write("usr/share/glib-2.0/schemas/90_cranos.gschema.override",
                        "[org.gnome.desktop.wm.preferences]\n"
-                       "button-layout='close,minimize,maximize:appmenu'\n")
+                       f"button-layout='{NO_BUTTONS}'\n")
             subprocess.run([tool, schemas], check=False)
             if (compiled := schemas / "gschemas.compiled").is_file():
                 # The programs of the guest have another user than the builder.
                 compiled.chmod(0o644)
         if (self.root / "usr/lib/libgtk-4.so.1").exists():
             # GTK 4 reads the key only from a desktop portal. The guest has none.
-            self.write("etc/gtk-4.0/settings.ini",
-                       "[Settings]\ngtk-decoration-layout=close,minimize,maximize:\n")
+            self.write("etc/gtk-4.0/settings.ini", GTK4_NO_BUTTONS)
 
     def open_links(self, build):
         """Send a click on a web or a mail address to the desktop. Call it after all packages.
@@ -542,7 +570,8 @@ class Image:
             self.module(release, mod)
         self.put("/usr/share/alsa/alsa.conf")
         for sub in ("cards", "pcm", "ctl"):
-            self.directory("/usr/share/alsa/" + sub)
+            if Path("/usr/share/alsa/" + sub).is_dir():
+                self.directory("/usr/share/alsa/" + sub)
         self.put(HERE / "asound.conf", "etc/asound.conf", overwrite=True)
         self.write("etc/cran-vr-audio", "1\n")
         self.write("etc/cran-audio-v1", "1\n")
@@ -584,11 +613,20 @@ class Image:
         self.write("etc/cran-dxvk", "1\n")
 
     def software_graphics(self, mesa):
-        for lib in ("libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
-                    "libGLU.so.1", "dri/swrast_dri.so", "gbm/dri_gbm.so"):
-            self.binary("/usr/lib/" + lib)
-        gallium, = Path("/usr/lib").glob("libgallium-*.so")
-        self.binary(gallium)
+        lib_dir = host_lib_dir()
+        libs = ["libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
+                "libGLU.so.1", "dri/swrast_dri.so"]
+        if lib_dir == Path("/usr/lib") or (lib_dir / "gbm/dri_gbm.so").exists():
+            libs.append("gbm/dri_gbm.so")
+        for lib in libs:
+            self.binary(lib_dir / lib, "usr/lib/" + lib)
+        galliums = sorted(lib_dir.glob("libgallium-*.so"))
+        if lib_dir == Path("/usr/lib"):
+            gallium, = galliums
+            self.binary(gallium, "usr/lib/" + gallium.name)
+        else:
+            for gallium in galliums:
+                self.binary(gallium, "usr/lib/" + gallium.name)
         self.put("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
         self.binary("/usr/bin/glxinfo")
         if mesa:
@@ -637,11 +675,16 @@ class Image:
         if prebuilt_ko is not None:
             self.put(prebuilt_ko, name + ".ko")
             return
-        if self.prebuilt_dir is not None and shutil.which("modinfo") is None:
-            # Running inside pkgbuilder with prebuilt modules; modules absent from
-            # prebuilt_dir (such as fuse/tun) are built directly into the guest kernel.
-            return
-        query = ["modinfo"]
+        modinfo = shutil.which("modinfo")
+        if modinfo is None:
+            found = host_program("modinfo", required=False)
+            if self.prebuilt_dir is not None and found is None:
+                # Running inside pkgbuilder with prebuilt modules; modules absent from
+                # prebuilt_dir (such as fuse/tun) are built directly into the guest kernel.
+                return
+            query = [str(found) if found is not None else "modinfo"]
+        else:
+            query = ["modinfo"]
         if self.modules_root:
             if not re.fullmatch(r"[0-9][a-zA-Z0-9._+-]*", release):
                 raise ValueError("invalid module release")
@@ -677,8 +720,11 @@ class Image:
             if Path(tls_bundle).is_file():
                 self.put(tls_bundle)
         for nss_lib in ("libnss_files.so.2", "libnss_dns.so.2"):
-            if Path("/usr/lib/" + nss_lib).is_file():
-                self.binary("/usr/lib/" + nss_lib)
+            for lib_dir in (Path("/usr/lib"), Path("/usr/lib/x86_64-linux-gnu")):
+                cand = lib_dir / nss_lib
+                if cand.is_file():
+                    self.binary(cand, "usr/lib/" + nss_lib)
+                    break
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
         self.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
         if url:

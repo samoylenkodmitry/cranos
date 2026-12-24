@@ -14,16 +14,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::file_ops::rules::{self, Access, Hiberfile, Partition};
 use cranos_runtime::file_ops::{self as ops, Ask, Change, Claim, Done, Fault, Place, Progress, Request, Storage, Survey, Volume};
 use cranos_runtime::storage_rpc::VfsMessage;
+use cranos_runtime::sticks::is_stick;
 use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::time_zone::DateTime;
 use cranos_runtime::app_model::DEFAULT_WIN11_IMAGE_PATH;
-use cranos_runtime::vfs_bridge::{STATUS_EROFS, STATUS_OK};
+use cranos_runtime::vfs_bridge::{STATUS_EIO, STATUS_EROFS, STATUS_OK};
 
 use crate::build_job::{Receipt, Slot};
 use crate::ext4::FsDirEntry;
 use crate::storage_bridge as bridge;
 use crate::sync::SpinMutex;
 
+/// The driver sees an empty port in this time.
+const PULL_NS: u64 = 1_000_000_000;
 /// Changes that wait for the running one.
 const MAX_WAITING: usize = 32;
 /// Results that a caller of the desktop API can still read.
@@ -113,20 +116,33 @@ impl Live {
     }
 }
 
+/// A stick that a person pulled out, or whose file service ended, has a text of its own. The disk
+/// at the other end of a copy still answers then, so the copy can clean up there.
+fn gone(vol: &str) -> Option<Fault> {
+    is_stick(vol).then(|| crate::sticks::why_gone(vol)).flatten().map(Fault::Refused)
+}
+
 impl Storage for Live {
     fn call(&self, request: Request) -> impl Future<Output = Result<VfsMessage, Fault>> + Send {
         async move {
             if !self.same_run(&request.vol) {
-                return Err(Fault::Lost);
+                return Err(gone(&request.vol).unwrap_or(Fault::Lost));
             }
             let Request { vol, write, op, arg0, arg1, aux0, aux1, payload } = request;
             match bridge::execute_vfs2_rpc_async(&vol, write, op, arg0, arg1, aux0, aux1, payload).await {
                 Ok(reply) if reply.status == STATUS_OK => Ok(reply),
-                Ok(reply) => Err(Fault::Status(reply.status)),
+                Ok(reply) => {
+                    // The last read of a stick can fail before CranOS sees that the port is empty.
+                    let end = crate::cpu::now_nanos() + PULL_NS;
+                    while reply.status == STATUS_EIO && is_stick(&vol) && gone(&vol).is_none() && crate::cpu::now_nanos() < end {
+                        cranos_runtime::checkpoint().await;
+                    }
+                    Err(gone(&vol).unwrap_or(Fault::Status(reply.status)))
+                }
                 // The bridge refuses a write to a read-only volume before it sends anything.
                 Err(STATUS_EROFS) => Err(Fault::Status(STATUS_EROFS)),
                 // Every other error of the bridge is no answer of the disk.
-                Err(_) => Err(Fault::Lost),
+                Err(_) => Err(gone(&vol).unwrap_or(Fault::Lost)),
             }
         }
     }
@@ -152,6 +168,11 @@ impl Storage for Live {
 
 /// Facts for the rules about one partition.
 fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
+    // One lock for both facts. A second `lock()` in the same expression would wait for the first one.
+    let (linux_sleeps, windows) = {
+        let leases = bridge::LEASES.lock();
+        (leases.linux_is_asleep, leases.closed_by_windows(&part.vol))
+    };
     Partition {
         fs: rules::kind_of(&part.fs),
         boot: part.esp,
@@ -160,15 +181,16 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
         writable_disk: crate::block::is_writable(part.disk),
         service_runs: ready,
         service_can_run: ready || crate::svm::is_supported(),
-        service_keeps_inside: bridge::guests_stay_in_folder(),
-        linux_sleeps: bridge::LEASES.lock().linux_is_asleep,
+        service_keeps_inside: bridge::requests_stay_inside(&part.vol),
+        linux_sleeps,
+        windows,
     }
 }
 
 /// Reason why nobody can copy the files of a volume.
 pub fn closed_source(vol: &str) -> Option<String> {
-    let ready = bridge::is_service_ready();
-    let parts = bridge::snapshot_status().partitions;
+    let ready = bridge::is_ready_for(vol);
+    let parts = bridge::partitions();
     let Some(part) = parts.iter().find(|part| part.vol == vol) else {
         return Some("Files cannot copy from this place.".into());
     };
@@ -179,36 +201,21 @@ pub fn closed_source(vol: &str) -> Option<String> {
 /// The partitions that the storage service can open. `sleep` reads the hibernation files of the NTFS
 /// volumes that the service does not hold.
 fn volumes(sleep: bool) -> Vec<Volume> {
-    let ready = bridge::is_service_ready();
-    bridge::snapshot_status()
-        .partitions
+    bridge::partitions()
         .into_iter()
         .map(|part| {
+            let ready = bridge::is_ready_for(&part.vol);
             let fs = rules::kind_of(&part.fs);
             let mounted = ready && bridge::active_service_vol(&part.vol).is_some();
             Volume {
                 access: rules::access(facts(&part, ready)),
                 mounted,
-                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
+                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { crate::ntfs::hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
                 name: part.vol,
                 fs,
             }
         })
         .collect()
-}
-
-/// Reads the start of the hibernation file with the reader of CranOS.
-fn hiberfile(disk: usize, part: usize) -> Hiberfile {
-    let Some(index) = crate::ntfs::volume_at(disk, part) else { return Hiberfile::Unknown };
-    let root = format!("/ntfs{index}/");
-    let Ok(entries) = crate::ntfs::list_dir(&root) else { return Hiberfile::Unknown };
-    let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(rules::HIBERFILE)) else {
-        return Hiberfile::Missing;
-    };
-    match crate::ntfs::read_file_range(&format!("{root}{}", entry.name), 0, rules::HIBERFILE_BYTES) {
-        Ok((start, size)) => Hiberfile::Found(size, start),
-        Err(_) => Hiberfile::Unknown,
-    }
 }
 
 /// Files and folders that a setting names or a running program uses.
@@ -257,9 +264,11 @@ async fn work(change: Change) -> Outcome {
     let live = Live::new(true);
     // An older look at the disk does not decide here. The change looks again.
     if let Access::Closed(why) = access(change.vol()) {
-        return Err(why.into());
+        return Err(closed_text(change.vol(), why));
     }
-    bridge::ensure_service_ready().await.map_err(|why| format!("The file service did not start: {why}"))?;
+    for vol in change.volumes() {
+        bridge::ensure_ready_for(vol).await.map_err(|why| format!("The file service did not start: {why}"))?;
+    }
     // The first look at the volume in this change checks the running service again.
     ops::run(&live, &change).await
 }
@@ -411,11 +420,16 @@ fn access(vol: &str) -> Access {
     volumes(false).into_iter().find(|volume| volume.name == vol).map_or(Access::Closed(rules::closed_place(vol)), |volume| volume.access)
 }
 
+/// A person knows a stick by its name.
+fn closed_text(vol: &str, why: &str) -> String {
+    crate::sticks::read_only(vol).unwrap_or_else(|| why.into())
+}
+
 /// Reason why nobody can change files on a volume. `None` means that a change can start. The service
 /// starts for it when it does not run.
 pub fn closed(vol: &str) -> Option<String> {
     match access(vol) {
-        Access::Closed(why) => Some(why.into()),
+        Access::Closed(why) => Some(closed_text(vol, why)),
         Access::Later => None,
         Access::Write => {
             let (now, _) = bridge::active_service_vol(vol)?;

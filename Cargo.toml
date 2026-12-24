@@ -46,7 +46,7 @@ cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev 
 cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.22.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 
@@ -63,3 +63,9 @@ debug = 0
 [profile.dev]
 opt-level = 1
 panic = "abort"
+
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

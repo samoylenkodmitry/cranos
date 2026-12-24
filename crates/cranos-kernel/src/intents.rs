@@ -288,25 +288,25 @@ fn dispatch(
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             let mut s = shared.borrow_mut();
             s.kiwix.selected_archive = String::from(base);
-            s.files.status = format!("Opened {base} in Kiwix Reader");
+            s.files.status = format!("Opened {base} in Kiwix");
             s.desktop.open_or_focus(AppId::Kiwix);
             s.notify();
-            format!("opened {base} in Kiwix Reader")
+            format!("opened {base} in Kiwix")
         }
         IntentTarget::Native(NativeHandler::ModelsLoader) => {
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
             let mut s = shared.borrow_mut();
-            s.files.status = format!("Opened Models & GPU for {base}");
+            s.files.status = format!("Opened Models for {base}");
             s.desktop.open_or_focus(AppId::Models);
             s.notify();
-            format!("opened Models & GPU for {base}")
+            format!("opened Models for {base}")
         }
         IntentTarget::Native(NativeHandler::WebReader) => {
             let mut s = shared.borrow_mut();
-            s.files.status = String::from("Opened Web Reader");
+            s.files.status = String::from("Opened Web Search");
             s.desktop.open_or_focus(AppId::Web);
             s.notify();
-            String::from("opened Web Reader")
+            String::from("opened Web Search")
         }
         IntentTarget::Native(NativeHandler::AiChat) => {
             let text = desktop::read_any_text(p)?;

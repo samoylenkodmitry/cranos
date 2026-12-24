@@ -2,8 +2,7 @@
 //!
 //! Uses `embedded-tls` (blocking, zero C, zero `getrandom`) with `rustls-webpki` and
 //! `webpki-roots`, pure-Rust RustCrypto signature verifiers (ECDSA P-256/P-384, Ed25519,
-//! RSA PKCS#1 v1.5, RSA-PSS), CMOS RTC UTC validity checks, and an `RDRAND` + RDTSC
-//! SHA-256 CSPRNG.
+//! RSA PKCS#1 v1.5, RSA-PSS), CMOS RTC UTC validity checks and the random source of the kernel.
 
 use alloc::format;
 use alloc::string::String;
@@ -29,87 +28,23 @@ use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier;
 
 use crate::cpu;
+use crate::local_time;
 use crate::net::AsyncTcpStream;
-use crate::openai::rtc_to_unix_secs;
-use crate::power;
 
-/// Hardware-seeded SHA-256 counter-mode CSPRNG (`RDRAND` when supported + RDTSC + RTC).
-struct HwRng {
-    state: [u8; 32],
-    counter: u64,
-    buf: [u8; 32],
-    buf_pos: usize,
-}
+/// The random source of the kernel, see [`cranos_runtime::entropy`].
+struct Random;
 
-impl HwRng {
-    fn new() -> Self {
-        let mut h = Sha256::new();
-        let has_rdrand = cpuid_has_rdrand();
-        for i in 0..8u64 {
-            if has_rdrand && let Some(v) = rdrand64() {
-                h.update(v.to_le_bytes());
-            }
-            h.update(cpu::now_nanos().to_le_bytes());
-            h.update(rdtsc().to_le_bytes());
-            h.update(i.to_le_bytes());
-        }
-        let rtc = power::rtc_utc();
-        h.update(rtc.year.to_le_bytes());
-        h.update([rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second]);
-        let digest = h.finalize();
-        let mut state = [0u8; 32];
-        state.copy_from_slice(&digest);
-        Self {
-            state,
-            counter: 1,
-            buf: [0u8; 32],
-            buf_pos: 32,
-        }
-    }
-
-    fn refill(&mut self) {
-        let mut h = Sha256::new();
-        h.update(self.state);
-        h.update(self.counter.to_le_bytes());
-        h.update(rdtsc().to_le_bytes());
-        if cpuid_has_rdrand() && let Some(v) = rdrand64() {
-            h.update(v.to_le_bytes());
-        }
-        self.counter = self.counter.wrapping_add(1);
-        let out = h.finalize();
-        self.buf.copy_from_slice(&out);
-        self.buf_pos = 0;
-        let mut hs = Sha256::new();
-        hs.update(self.state);
-        hs.update(out);
-        self.state.copy_from_slice(&hs.finalize());
-    }
-}
-
-impl RngCore for HwRng {
+impl RngCore for Random {
     fn next_u32(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
+        u32::from_le_bytes(crate::pal::random())
     }
 
     fn next_u64(&mut self) -> u64 {
-        let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
+        u64::from_le_bytes(crate::pal::random())
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let mut off = 0usize;
-        while off < dest.len() {
-            if self.buf_pos >= self.buf.len() {
-                self.refill();
-            }
-            let take = (dest.len() - off).min(self.buf.len() - self.buf_pos);
-            dest[off..off + take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
-            self.buf_pos += take;
-            off += take;
-        }
+        let _ = crate::pal::fill_random(dest);
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RandError> {
@@ -118,56 +53,7 @@ impl RngCore for HwRng {
     }
 }
 
-impl CryptoRng for HwRng {}
-
-#[inline]
-fn rdtsc() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
-    }
-    ((hi as u64) << 32) | (lo as u64)
-}
-
-#[inline]
-fn cpuid_has_rdrand() -> bool {
-    let ecx: u32;
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "pop rbx",
-            out("ecx") ecx,
-            out("eax") _,
-            out("edx") _,
-            options(nomem),
-        );
-    }
-    (ecx & (1 << 30)) != 0
-}
-
-#[inline]
-fn rdrand64() -> Option<u64> {
-    for _ in 0..8 {
-        let val: u64;
-        let ok: u8;
-        unsafe {
-            core::arch::asm!(
-                "rdrand {v}",
-                "setc {ok}",
-                v = out(reg) val,
-                ok = out(reg_byte) ok,
-                options(nomem, nostack),
-            );
-        }
-        if ok != 0 {
-            return Some(val);
-        }
-    }
-    None
-}
+impl CryptoRng for Random {}
 
 // ---- Pure-Rust SignatureVerificationAlgorithm adapters for rustls-webpki ----
 
@@ -363,15 +249,11 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
             rest.iter().map(|&d| CertificateDer::from(d)).collect();
         let ee = EndEntityCert::try_from(&leaf_cert).map_err(|_| TlsError::InvalidCertificate)?;
 
-        let rtc = power::rtc_utc();
-        let unix_secs = rtc_to_unix_secs(
-            rtc.year,
-            rtc.month,
-            rtc.day,
-            rtc.hour,
-            rtc.minute,
-            rtc.second,
-        );
+        // Without a time nobody can tell a good certificate from an old one.
+        let Some(unix_secs) = local_time::unix_now().and_then(|now| u64::try_from(now).ok()) else {
+            crate::kprintln!("[tls] the time is unknown, so no certificate counts");
+            return Err(TlsError::InvalidCertificate);
+        };
         let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(unix_secs));
         ee.verify_for_usage(
             ALL_ALGS,
@@ -452,7 +334,7 @@ impl<CS: TlsCipherSuite> CryptoProvider for CranOsProvider<CS> {
     type Signature = [u8; 0];
 
     fn rng(&mut self) -> impl rand_core::CryptoRngCore {
-        HwRng::new()
+        Random
     }
 
     fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Self::CipherSuite>, TlsError> {

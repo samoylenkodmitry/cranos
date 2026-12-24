@@ -52,9 +52,8 @@ pub fn enable_listeners() {
     LISTENERS_ENABLED.store(true, Ordering::Release);
 }
 const TCP_MSS: usize = 1460;
-const TCP_MAX_INFLIGHT: usize = 256 * 1024;
-const TCP_RTO_NS: u64 = 150_000_000;
-const MAX_TCP_CONNS: usize = 8;
+const MAX_TCP_CONNS: usize = 24;
+const TX_DOORBELL_BATCH: usize = 16;
 const MAX_VR_EVENTS: usize = 1024;
 const MAX_UDP_SUB_QUEUE: usize = 512;
 const VR_TCP_MAX_TX_BUF: usize = 4 * 1024 * 1024;
@@ -184,6 +183,12 @@ pub(crate) trait NetDevice: Send {
     }
     fn set_promisc(&self, enable: bool);
     fn send_frame(&mut self, frame: &[u8]) -> bool;
+    /// Enqueues a frame for batched DMA submission; caller finishes with [`Self::flush_tx`].
+    fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
+        self.send_frame(frame)
+    }
+    /// Rings the hardware TX doorbell for any frames queued via [`Self::send_frame_queued`].
+    fn flush_tx(&mut self) {}
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize>;
     fn counters(&self) -> (u64, u64);
     fn shutdown_dma(&self);
@@ -209,6 +214,7 @@ struct NicHw {
     rx_buf_stride: usize,
     rx_cur: usize,
     tx_cur: usize,
+    tx_pending: usize,
     tx_packets: u64,
     rx_packets: u64,
 }
@@ -268,7 +274,19 @@ impl NicHw {
         }
     }
 
-    fn send_frame(&mut self, frame: &[u8]) -> bool {
+    fn flush_tx(&mut self) {
+        if self.tx_pending == 0 {
+            return;
+        }
+        fence(Ordering::SeqCst);
+        match self.kind {
+            NicKind::Rtl8168 => w8(self.mmio, 0x38, 0x40), // NPQ TX doorbell
+            NicKind::E1000 => w32(self.mmio, 0x3818, self.tx_cur as u32), // TDT
+        }
+        self.tx_pending = 0;
+    }
+
+    fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
         if frame.len() < 14 || frame.len() > 1518 {
             return false;
         }
@@ -276,12 +294,11 @@ impl NicHw {
         match self.kind {
             NicKind::Rtl8168 => {
                 let desc = unsafe { (self.tx_ring as *mut RtlDesc).add(self.tx_cur) };
-                let deadline = cpu::now_nanos() + 1_000_000;
-                while (unsafe { core::ptr::read_volatile(&(*desc).opts1) } & (1u32 << 31)) != 0 {
-                    if cpu::now_nanos() >= deadline {
-                        return false;
-                    }
-                    core::hint::spin_loop();
+                if (unsafe { core::ptr::read_volatile(&(*desc).opts1) } & (1u32 << 31)) != 0 {
+                    // Never spin-wait on Core 0 when the TX ring is full; flush pending frames
+                    // and let `send_queued` resume on the next poll without stalling the desktop.
+                    self.flush_tx();
+                    return false;
                 }
                 let buf = (self.tx_bufs as usize + self.tx_cur * BUF_SIZE) as *mut u8;
                 unsafe {
@@ -292,21 +309,32 @@ impl NicHw {
                     let eor = if self.tx_cur + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
                     core::ptr::write_volatile(&mut (*desc).opts2, 0);
                     core::ptr::write_volatile(&mut (*desc).addr, buf as u64);
-                    fence(Ordering::SeqCst);
+                    fence(Ordering::Release);
                     // OWN (31) | EOR (30) | FS (29) | LS (28) | len
                     core::ptr::write_volatile(
                         &mut (*desc).opts1,
                         (1u32 << 31) | eor | (1u32 << 29) | (1u32 << 28) | (send_len as u32),
                     );
                 }
-                fence(Ordering::SeqCst);
-                w8(self.mmio, 0x38, 0x40); // NPQ TX doorbell
                 self.tx_cur = (self.tx_cur + 1) % RING_SIZE;
                 self.tx_packets += 1;
+                self.tx_pending += 1;
+                if self.tx_pending >= TX_DOORBELL_BATCH {
+                    self.flush_tx();
+                }
                 true
             }
             NicKind::E1000 => {
+                let next_cur = (self.tx_cur + 1) % RING_SIZE;
                 let desc = unsafe { (self.tx_ring as *mut E1000TxDesc).add(self.tx_cur) };
+                let next_desc = unsafe { (self.tx_ring as *mut E1000TxDesc).add(next_cur) };
+                // Leave one sentinel descriptor free so TDT never wraps onto TDH.
+                if (unsafe { core::ptr::read_volatile(&(*desc).status) } & 0x01) == 0
+                    || (unsafe { core::ptr::read_volatile(&(*next_desc).status) } & 0x01) == 0
+                {
+                    self.flush_tx();
+                    return false;
+                }
                 let buf = (self.tx_bufs as usize + self.tx_cur * BUF_SIZE) as *mut u8;
                 unsafe {
                     core::ptr::copy_nonoverlapping(frame.as_ptr(), buf, frame.len());
@@ -323,27 +351,38 @@ impl NicHw {
                         special: 0,
                     });
                 }
-                fence(Ordering::SeqCst);
-                self.tx_cur = (self.tx_cur + 1) % RING_SIZE;
-                w32(self.mmio, 0x3818, self.tx_cur as u32); // TDT
+                self.tx_cur = next_cur;
                 self.tx_packets += 1;
+                self.tx_pending += 1;
+                if self.tx_pending >= TX_DOORBELL_BATCH {
+                    self.flush_tx();
+                }
                 true
             }
         }
     }
 
+    fn send_frame(&mut self, frame: &[u8]) -> bool {
+        if !self.send_frame_queued(frame) {
+            return false;
+        }
+        self.flush_tx();
+        true
+    }
+
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
         match self.kind {
             NicKind::Rtl8168 => {
-                // Clear latched ISR bits
-                let isr = r16(self.mmio, 0x3E);
-                if isr != 0 {
-                    w16(self.mmio, 0x3E, isr);
-                }
+                // Check descriptor ownership in host RAM first to avoid non-posted PCIe MMIO reads
+                // on every idle RX poll.
                 let desc = unsafe { (self.rx_ring as *mut RtlDesc).add(self.rx_cur) };
                 let opts1 = unsafe { core::ptr::read_volatile(&(*desc).opts1) };
                 if (opts1 & (1u32 << 31)) != 0 {
                     return None; // Still owned by NIC
+                }
+                let isr = r16(self.mmio, 0x3E);
+                if isr != 0 {
+                    w16(self.mmio, 0x3E, isr);
                 }
                 let has_err = (opts1 & (1u32 << 21)) != 0;
                 let raw_len = (opts1 & 0x3FFF) as usize;
@@ -451,6 +490,14 @@ impl NetDevice for NicHw {
 
     fn send_frame(&mut self, frame: &[u8]) -> bool {
         NicHw::send_frame(self, frame)
+    }
+
+    fn send_frame_queued(&mut self, frame: &[u8]) -> bool {
+        NicHw::send_frame_queued(self, frame)
+    }
+
+    fn flush_tx(&mut self) {
+        NicHw::flush_tx(self);
     }
 
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
@@ -819,6 +866,7 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         rx_buf_stride: RTL_RX_BUF_STRIDE,
         rx_cur: 0,
         tx_cur: 0,
+        tx_pending: 0,
         tx_packets: 0,
         rx_packets: 0,
     })
@@ -949,6 +997,7 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         rx_buf_stride: BUF_SIZE,
         rx_cur: 0,
         tx_cur: 0,
+        tx_pending: 0,
         tx_packets: 0,
         rx_packets: 0,
     })
@@ -961,6 +1010,8 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
 /// See [`crate::session_end::remote`].
 pub enum RemoteEnd {
     Begin(Goal),
+    /// A restart with the test of the graphics card as its last step.
+    TestCard(crate::card_test::Request),
     Cancel,
 }
 
@@ -998,6 +1049,15 @@ pub enum PendingHttpAction {
     },
     Bundle {
         conn_idx: usize,
+    },
+    BootSlots {
+        conn_idx: usize,
+        op: crate::boot_slots::HttpOp,
+    },
+    DevKernelOp {
+        conn_idx: usize,
+        caller: cranos_runtime::dev_loop::DevCaller,
+        body: String,
     },
     LoadModel {
         conn_idx: usize,
@@ -1037,6 +1097,9 @@ pub enum PendingHttpAction {
         max_mb: usize,
     },
     SaveCaptures {
+        conn_idx: usize,
+    },
+    StopStorageService {
         conn_idx: usize,
     },
     ZimList {
@@ -1112,6 +1175,9 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppInstallStatus {
+        conn_idx: usize,
+    },
     AppInstallCancel {
         conn_idx: usize,
         payload: String,
@@ -1137,6 +1203,7 @@ mod client;
 mod dhcp;
 pub mod guest;
 mod listener;
+mod transmit;
 use listener::{ApiConn, ApiConnState, ConnKind, TcpTuple};
 pub mod usb;
 
@@ -1337,7 +1404,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn dev_http_status(code: u16) -> &'static str {
+pub(crate) fn dev_http_status(code: u16) -> &'static str {
     match code {
         400 => "400 Bad Request",
         403 => "403 Forbidden",
@@ -1438,42 +1505,44 @@ fn extract_json_object_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
-fn inet_checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0usize;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
+#[inline]
+fn fold_checksum(mut sum: u64) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     !(sum as u16)
 }
 
-fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
-    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
-    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
-    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
-    sum += proto as u32;
-    sum += payload.len() as u32;
+#[inline]
+fn accumulate_ones_complement(data: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
+    }
+    let rem = chunks.remainder();
     let mut i = 0usize;
-    while i + 1 < payload.len() {
-        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
+    while i + 1 < rem.len() {
+        sum += u16::from_be_bytes([rem[i], rem[i + 1]]) as u64;
         i += 2;
     }
-    if i < payload.len() {
-        sum += (payload[i] as u32) << 8;
+    if i < rem.len() {
+        sum += (rem[i] as u64) << 8;
     }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
+    sum
+}
+
+fn inet_checksum(data: &[u8]) -> u16 {
+    fold_checksum(accumulate_ones_complement(data))
+}
+
+fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
+    let mut sum = u32::from_be_bytes(src) as u64
+        + u32::from_be_bytes(dst) as u64
+        + proto as u64
+        + payload.len() as u64;
+    sum += accumulate_ones_complement(payload);
+    fold_checksum(sum)
 }
 
 impl NetStack {
@@ -1671,6 +1740,12 @@ impl NetStack {
         self.send_ipv4_raw_on(iface, dst_mac, src_ip, dst_ip, IP_PROTO_UDP, &udp[..udp_len])
     }
 
+    fn flush_tx_on(&mut self, iface: IfaceId) {
+        if let Some(idx) = self.iface_idx(iface) {
+            self.ifaces[idx].hw.flush_tx();
+        }
+    }
+
     fn send_tcp_on(
         &mut self,
         tuple: TcpTuple,
@@ -1679,7 +1754,18 @@ impl NetStack {
         flags: u8,
         data: &[u8],
     ) -> bool {
-        self.send_tcp_opts_on(tuple, seq, ack, flags, &[], data)
+        self.send_tcp_frame_on(tuple, seq, ack, flags, &[], data, false)
+    }
+
+    fn send_tcp_queued_on(
+        &mut self,
+        tuple: TcpTuple,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        data: &[u8],
+    ) -> bool {
+        self.send_tcp_frame_on(tuple, seq, ack, flags, &[], data, true)
     }
 
     fn send_tcp_opts_on(
@@ -1691,35 +1777,80 @@ impl NetStack {
         opts: &[u8],
         data: &[u8],
     ) -> bool {
-        let hdr_len = 20 + opts.len();
-        let tcp_len = hdr_len + data.len();
-        if opts.len() % 4 != 0 || hdr_len > 60 || tcp_len > 1480 {
+        self.send_tcp_frame_on(tuple, seq, ack, flags, opts, data, false)
+    }
+
+    /// Assembles Ethernet + IPv4 + TCP + payload in one contiguous frame buffer (avoiding three
+    /// intermediate L4/L3/L2 copies) and submits directly to the target NIC.
+    #[allow(clippy::too_many_arguments)]
+    fn send_tcp_frame_on(
+        &mut self,
+        tuple: TcpTuple,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        opts: &[u8],
+        data: &[u8],
+        queued: bool,
+    ) -> bool {
+        let tcp_hdr_len = 20 + opts.len();
+        let tcp_len = tcp_hdr_len + data.len();
+        let ip_len = 20 + tcp_len;
+        let frame_len = 14 + ip_len;
+        if opts.len() % 4 != 0 || tcp_hdr_len > 60 || ip_len > 1500 || frame_len > 1518 {
             return false;
         }
-        let mut tcp = [0u8; 1480];
-        tcp[0..2].copy_from_slice(&tuple.local_port.to_be_bytes());
-        tcp[2..4].copy_from_slice(&tuple.peer_port.to_be_bytes());
-        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12] = ((hdr_len / 4) as u8) << 4;
-        tcp[13] = flags;
-        tcp[14..16].copy_from_slice(&32768u16.to_be_bytes()); // window (x4 = 128 KiB when WScale=2)
+        let Some(idx) = self.iface_idx(tuple.iface) else {
+            return false;
+        };
+        let src_mac = self.ifaces[idx].hw.mac();
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let ip_id = self.ip_id;
+
+        let mut frame = [0u8; 1518];
+        // Ethernet II header (0..14)
+        frame[0..6].copy_from_slice(&tuple.peer_mac);
+        frame[6..12].copy_from_slice(&src_mac);
+        frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        // IPv4 header (14..34)
+        frame[14] = 0x45;
+        frame[15] = 0;
+        frame[16..18].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        frame[18..20].copy_from_slice(&ip_id.to_be_bytes());
+        frame[20..22].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+        frame[22] = 64;
+        frame[23] = IP_PROTO_TCP;
+        frame[26..30].copy_from_slice(&tuple.local_ip);
+        frame[30..34].copy_from_slice(&tuple.peer_ip);
+        let ip_csum = inet_checksum(&frame[14..34]);
+        frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+        // TCP header (34..34+tcp_hdr_len) + payload
+        let tcp_start = 34;
+        frame[tcp_start..tcp_start + 2].copy_from_slice(&tuple.local_port.to_be_bytes());
+        frame[tcp_start + 2..tcp_start + 4].copy_from_slice(&tuple.peer_port.to_be_bytes());
+        frame[tcp_start + 4..tcp_start + 8].copy_from_slice(&seq.to_be_bytes());
+        frame[tcp_start + 8..tcp_start + 12].copy_from_slice(&ack.to_be_bytes());
+        frame[tcp_start + 12] = ((tcp_hdr_len / 4) as u8) << 4;
+        frame[tcp_start + 13] = flags;
+        frame[tcp_start + 14..tcp_start + 16].copy_from_slice(&32768u16.to_be_bytes());
         if !opts.is_empty() {
-            tcp[20..hdr_len].copy_from_slice(opts);
+            frame[tcp_start + 20..tcp_start + tcp_hdr_len].copy_from_slice(opts);
         }
         if !data.is_empty() {
-            tcp[hdr_len..tcp_len].copy_from_slice(data);
+            frame[tcp_start + tcp_hdr_len..frame_len].copy_from_slice(data);
         }
-        let csum = l4_checksum(tuple.local_ip, tuple.peer_ip, IP_PROTO_TCP, &tcp[..tcp_len]);
-        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-        self.send_ipv4_raw_on(
-            tuple.iface,
-            tuple.peer_mac,
+        let tcp_csum = l4_checksum(
             tuple.local_ip,
             tuple.peer_ip,
             IP_PROTO_TCP,
-            &tcp[..tcp_len],
-        )
+            &frame[tcp_start..frame_len],
+        );
+        frame[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+        if queued {
+            self.ifaces[idx].hw.send_frame_queued(&frame[..frame_len])
+        } else {
+            self.ifaces[idx].hw.send_frame(&frame[..frame_len])
+        }
     }
 
     fn recv_frame_any(&mut self, out: &mut [u8]) -> Option<(IfaceId, usize)> {
@@ -1832,6 +1963,7 @@ impl NetStack {
 
     /// The desktop knows the programs, so it writes the answer.
     fn end_session(&mut self, conn_idx: usize, request: RemoteEnd) {
+        self.api_conns[conn_idx].keep_alive = false;
         self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
         self.pending_http_actions.push(PendingHttpAction::EndSession { conn_idx, request });
     }
@@ -1844,6 +1976,13 @@ impl NetStack {
         self.send_api_http_bytes_extra(conn_idx, status, content_type, "", body);
     }
 
+    fn http_response_keep_alive(conn: &ApiConn, status: &str) -> bool {
+        conn.keep_alive
+            && !conn.peer_fin_recvd
+            && !status.starts_with("400")
+            && !status.starts_with("401")
+    }
+
     fn send_api_http_bytes_extra(
         &mut self,
         conn_idx: usize,
@@ -1852,20 +1991,25 @@ impl NetStack {
         extra_hdrs: &str,
         body: &[u8],
     ) {
+        let keep_alive = Self::http_response_keep_alive(&self.api_conns[conn_idx], status);
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
         let hdr = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n{}Connection: {}\r\n\r\n",
             status,
             content_type,
             body.len(),
-            extra_hdrs
+            extra_hdrs,
+            conn_hdr
         );
         let c = &mut self.api_conns[conn_idx];
         c.state = ApiConnState::Established;
         c.tx_buf.reserve(hdr.len() + body.len());
         c.tx_buf.extend_from_slice(hdr.as_bytes());
         c.tx_buf.extend_from_slice(body);
-        c.close_after_tx = true;
-        c.rx_buf.clear();
+        c.close_after_tx = !keep_alive;
+        if !keep_alive {
+            c.rx_buf.clear();
+        }
         let newest = crate::fat32::number();
         c.waits_for_change = (newest > c.changes_before).then_some(newest);
         self.api_requests_served += 1;
@@ -1992,62 +2136,7 @@ impl NetStack {
             }
         }
 
-        // Handle RTO retransmission if in-flight segments have not been ACKed within 180 ms
-        let in_flight = self.api_conns[conn_idx].tx_sent.saturating_sub(self.api_conns[conn_idx].tx_acked);
-        if in_flight > 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
-            self.api_conns[conn_idx].tx_sent = self.api_conns[conn_idx].tx_acked;
-        }
-
-        let mut sent_segs = 0usize;
-        while sent_segs < 64 {
-            let (tx_acked, tx_sent, tx_len, peer_wnd, peer_mss, tuple, our_una, peer_seq) = {
-                let c = &self.api_conns[conn_idx];
-                (
-                    c.tx_acked,
-                    c.tx_sent,
-                    c.tx_buf.len(),
-                    c.peer_wnd as usize,
-                    c.peer_mss.clamp(536, TCP_MSS),
-                    c.tuple,
-                    c.our_una,
-                    c.peer_seq,
-                )
-            };
-            if tx_sent >= tx_len {
-                break;
-            }
-            let inflight = tx_sent - tx_acked;
-            let eff_wnd = peer_wnd.min(TCP_MAX_INFLIGHT);
-            if eff_wnd == 0 {
-                // Zero-window probe every RTO
-                if inflight == 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
-                    let b = [self.api_conns[conn_idx].tx_buf[tx_sent]];
-                    let seq = our_una.wrapping_add(inflight as u32);
-                    self.send_tcp_on(tuple, seq, peer_seq, TCP_ACK, &b);
-                    self.api_conns[conn_idx].tx_sent += 1;
-                    self.api_conns[conn_idx].last_tx_ns = now;
-                }
-                break;
-            }
-            if inflight >= eff_wnd {
-                break;
-            }
-            let avail = (tx_len - tx_sent).min(eff_wnd - inflight).min(peer_mss);
-            if avail == 0 {
-                break;
-            }
-            let seq = our_una.wrapping_add(inflight as u32);
-            let is_burst_end = (tx_sent + avail >= tx_len) || (inflight + avail >= eff_wnd);
-            let flags = if is_burst_end { TCP_ACK | TCP_PSH } else { TCP_ACK };
-            let mut seg = [0u8; TCP_MSS];
-            seg[..avail].copy_from_slice(&self.api_conns[conn_idx].tx_buf[tx_sent..tx_sent + avail]);
-            if !self.send_tcp_on(tuple, seq, peer_seq, flags, &seg[..avail]) {
-                break;
-            }
-            self.api_conns[conn_idx].tx_sent += avail;
-            self.api_conns[conn_idx].last_tx_ns = now;
-            sent_segs += 1;
-        }
+        self.send_queued(conn_idx, now);
 
         // Send FIN once all queued bytes have been sent AND acknowledged on close_after_tx connections
         let ready_to_fin = {
@@ -2072,14 +2161,25 @@ impl NetStack {
     }
 
     fn handle_api_http_request(&mut self, conn_idx: usize) {
-        let req = match core::str::from_utf8(&self.api_conns[conn_idx].rx_buf) {
-            Ok(s) => String::from(s),
+        let Some(req_len) = self.api_conns[conn_idx].complete_http_request_len() else {
+            return;
+        };
+        let req = match core::str::from_utf8(&self.api_conns[conn_idx].rx_buf[..req_len]) {
+            Ok(s) => {
+                let owned = String::from(s);
+                self.api_conns[conn_idx].rx_buf.drain(..req_len);
+                owned
+            }
             Err(_) => {
+                self.api_conns[conn_idx].keep_alive = false;
+                self.api_conns[conn_idx].rx_buf.clear();
                 self.send_api_http_response(conn_idx, "400 Bad Request", "text/plain", "invalid utf8");
                 return;
             }
         };
         let (hdr_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((req.as_str(), ""));
+        self.api_conns[conn_idx].keep_alive = !self.api_conns[conn_idx].peer_fin_recvd
+            && listener::http_request_wants_keep_alive(hdr_part);
         let first_line = hdr_part.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -2102,6 +2202,9 @@ impl NetStack {
                 b"{\"error\":\"unauthorized (supply Authorization: Bearer <token> or ?token=...)\"}\n",
             );
             return;
+        }
+        if !is_question {
+            crate::prepare::note_request();
         }
         // The check above passes every caller when the computer has no token.
         if crate::lock_screen::is_locked()
@@ -2139,7 +2242,8 @@ impl NetStack {
             let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                crate::RELEASE,
                 nic_name,
                 up,
                 mbps,
@@ -2691,11 +2795,32 @@ impl NetStack {
                 .unwrap_or(2)
                 .clamp(1, 8);
             let total = mb * 1024 * 1024;
-            let mut payload = vec![0u8; total];
-            for (i, b) in payload.iter_mut().enumerate() {
+            let keep_alive = Self::http_response_keep_alive(&self.api_conns[conn_idx], "200 OK");
+            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n",
+                total, conn_hdr
+            );
+            let mut pattern = [0u8; 256];
+            for (i, b) in pattern.iter_mut().enumerate() {
                 *b = ((i as u32).wrapping_mul(31) ^ 0xA5) as u8;
             }
-            self.send_api_http_bytes(conn_idx, "200 OK", "application/octet-stream", &payload);
+            let c = &mut self.api_conns[conn_idx];
+            c.state = ApiConnState::Established;
+            c.tx_buf.reserve(hdr.len() + total);
+            c.tx_buf.extend_from_slice(hdr.as_bytes());
+            let body_start = c.tx_buf.len();
+            c.tx_buf.resize(body_start + total, 0);
+            for chunk in c.tx_buf[body_start..].chunks_exact_mut(256) {
+                chunk.copy_from_slice(&pattern);
+            }
+            c.close_after_tx = !keep_alive;
+            if !keep_alive {
+                c.rx_buf.clear();
+            }
+            c.waits_for_change = None;
+            self.api_requests_served += 1;
+            self.pump_tx(conn_idx);
         } else if method == "POST" && path_base == "/input" {
             match crate::kvm::handle_input_json(body_part) {
                 Ok(want_reboot) => {
@@ -2753,6 +2878,7 @@ impl NetStack {
                     mtp_draft_max: parse_u("mtp_k"),
                     cpu_workers: parse_u("cpu_workers"),
                     qmd_prof: parse_b("qmd_prof"),
+                    cache_mib: parse_u("cache_mib"),
                 });
                 if parse_b("reset_prof") == Some(true) {
                     crate::nvgpu_qwen4::reset_prof();
@@ -2761,7 +2887,7 @@ impl NetStack {
             let c = crate::nvgpu_qwen4::get_config();
             let prof = crate::nvgpu_qwen4::prof_line().unwrap_or_default();
             let body = format!(
-                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"df_q4\":{},\"df_adapt\":{},\"draft_max\":{},\"p_min\":{},\"mtp\":{},\"mtp_k\":{},\"cpu_workers\":{},\"qmd_prof\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
+                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"df_q4\":{},\"df_adapt\":{},\"draft_max\":{},\"p_min\":{},\"mtp\":{},\"mtp_k\":{},\"cpu_workers\":{},\"qmd_prof\":{},\"cache_mib\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
                 c.dense_q4,
                 c.promote_min_freq,
                 c.max_promote_per_layer,
@@ -2777,6 +2903,7 @@ impl NetStack {
                 c.mtp_draft_max,
                 c.cpu_workers,
                 c.qmd_prof,
+                c.cache_mib,
                 json_escape(&crate::nvgpu_llm::status_line()),
                 json_escape(&prof),
             );
@@ -3064,8 +3191,11 @@ impl NetStack {
                 }
             }
         } else if method == "GET" && path_base == "/boot/slots" {
-            let body = crate::boot_slots::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::BootSlots {
+                conn_idx,
+                op: crate::boot_slots::HttpOp::Status,
+            });
         } else if method == "GET" && path_base == "/boot/last_crash" {
             let body = crate::crash_log::read_last();
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
@@ -3073,29 +3203,23 @@ impl NetStack {
             let tries = query_param(path, "tries")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
-            match crate::boot_slots::arm_slot_b(tries) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(err) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
-                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
-                }
-            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::BootSlots {
+                conn_idx,
+                op: crate::boot_slots::HttpOp::ArmB { tries },
+            });
         } else if method == "POST" && path_base == "/boot/promote" {
-            match crate::boot_slots::promote_slot_b() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(err) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
-                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
-                }
-            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::BootSlots {
+                conn_idx,
+                op: crate::boot_slots::HttpOp::Promote,
+            });
         } else if method == "POST" && path_base == "/boot/clear_b" {
-            match crate::boot_slots::clear_slot_b() {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err(err) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
-                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
-                }
-            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::BootSlots {
+                conn_idx,
+                op: crate::boot_slots::HttpOp::ClearB,
+            });
         } else if method == "GET" && path_base == "/clipboard" {
             let body = crate::clipboard::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3174,12 +3298,12 @@ impl NetStack {
                 query,
             });
         } else if method == "GET" && path_base == "/apps/install/status" {
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/rescan" {
             crate::app_installer::rescan_builder();
-            let body = crate::app_installer::status_json();
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstallStatus { conn_idx });
         } else if method == "POST" && path_base == "/apps/install/cancel" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::AppInstallCancel {
@@ -3380,11 +3504,20 @@ impl NetStack {
             } else {
                 cranos_runtime::dev_loop::DevCaller::User
             };
-            match crate::dev_loop::exec_op_json(caller, body_part) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
-                Err((code, err)) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
-                    self.send_api_http_response(conn_idx, dev_http_status(code), "application/json", &body);
+            if crate::dev_loop::is_async_kernel_op(body_part) {
+                self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+                self.pending_http_actions.push(PendingHttpAction::DevKernelOp {
+                    conn_idx,
+                    caller,
+                    body: String::from(body_part),
+                });
+            } else {
+                match crate::dev_loop::exec_op_json(caller, body_part) {
+                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                    Err((code, err)) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(conn_idx, dev_http_status(code), "application/json", &body);
+                    }
                 }
             }
         } else if method == "POST" && path_base == "/vm/probe" {
@@ -3647,7 +3780,7 @@ impl NetStack {
             });
         } else if method == "POST" && path_base == "/vm/boot_linux" {
             let img_path = query_param(path, "path")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
             let initrd_path = query_param(path, "initrd");
             let blk_path = query_param(path, "blk");
             let mem_mib = query_param(path, "mem_mib")
@@ -3666,7 +3799,8 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                gpu_pt,
+                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                None,
             ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
@@ -3679,6 +3813,15 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/card_test" {
+            let number = |name| query_param(path, name).and_then(|s| s.parse::<u64>().ok());
+            let seconds = number("seconds").unwrap_or(400).min(900);
+            let request = crate::card_test::Request {
+                image: query_param(path, "image").unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
+                seconds,
+                limit: number("limit").unwrap_or(seconds + 120).min(1_200),
+            };
+            self.end_session(conn_idx, RemoteEnd::TestCard(request));
         } else if method == "GET" && path_base == "/vm/iommu" {
             let body = crate::iommu::status_json();
             let status = if body.contains("\"ok\":true") {
@@ -3857,6 +4000,7 @@ impl NetStack {
             let content = crate::tools::extract_json_str(trimmed, "content").unwrap_or_default();
             match crate::cranscript::ram_hot_reload(&file_path, &content) {
                 Ok(bytes) => {
+                    crate::work_state::mark_volatile_ram();
                     let body = format!(
                         "{{\"ok\":true,\"path\":\"{}\",\"bytes\":{}}}\n",
                         json_escape(&file_path),
@@ -4118,7 +4262,8 @@ impl NetStack {
             }
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.22 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str(crate::RELEASE);
+            body.push_str(" Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             for iface in self.router.interfaces() {
                 let drv = self
                     .iface_by_id(iface.id)
@@ -4320,6 +4465,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/desktop/controls" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::DesktopControls { conn_idx });
+        } else if method == "GET" && path_base == "/desktop/work_state" {
+            let body = format!("{}\n", crate::work_state::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -4330,13 +4478,17 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/service/stop" {
-            let result = crate::storage_bridge::sync_and_unmount_all();
-            let service = crate::storage_bridge::status_json();
-            let body = match result {
-                Ok(()) => format!("{{\"ok\":true,\"storage_service\":{service}}}\n"),
-                Err(why) => format!("{{\"ok\":false,\"error\":{why:?},\"storage_service\":{service}}}\n"),
-            };
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::StopStorageService { conn_idx });
+        } else if method == "GET" && path_base == "/storage/sticks" {
+            let body = format!("{}\n", crate::sticks::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/sticks" {
+            let body = match crate::sticks::api(body_part) {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(why) => serde_json::json!({ "ok": false, "error": why }),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &format!("{body}\n"));
         } else if method == "POST" && path_base == "/storage/vfs" {
             let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
                 Ok(v) => {
@@ -4499,7 +4651,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/desktop/pause" {
             let (longest, disk) = crate::pass_time::take_longest_us();
-            let saving = crate::fat32::is_saving() || crate::vr_captures::is_saving();
+            let saving = crate::fat32::is_saving()
+                || crate::vr_captures::is_saving()
+                || crate::boot_slots::is_busy();
             let body = format!("{{\"longest_us\":{longest},\"disk_us\":{disk},\"saving\":{saving}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/snapshots" {
@@ -4533,6 +4687,15 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/uefi/stop" {
             let stopped = crate::svm_uefi::request_stop();
             let body = format!("{{\"ok\":true,\"stopping\":{stopped}}}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/store" {
+            let body = format!("{{\"ok\":true,\"storing\":{}}}\n", crate::svm_uefi::request_store());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vm/uefi/stored" {
+            let body = crate::svm_uefi::stored::status_json(path.contains("hash=1"));
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "DELETE" && path_base == "/vm/uefi/stored" {
+            let body = format!("{{\"ok\":true,\"removed\":{}}}\n", crate::svm_uefi::stored::forget());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/uefi/shutdown" {
             let sent = crate::svm_uefi::request_graceful_shutdown();
@@ -4619,6 +4782,9 @@ impl NetStack {
                 && let Some(name) = v.get("name").and_then(|x| x.as_str())
                 && !name.is_empty()
             {
+                if name == cranos_runtime::linux_base::KEY {
+                    crate::svm::linux_base::request();
+                }
                 let store_removed = if let Some(key) = name.strip_prefix("app:") {
                     crate::vm_snapshot_store::delete_slot(key)
                 } else {
@@ -4626,6 +4792,7 @@ impl NetStack {
                 };
                 usize::from(crate::vm_snapshot_host::delete_snapshot(name) || store_removed)
             } else {
+                crate::svm::linux_base::request();
                 crate::vm_snapshot_host::clear_snapshots() + crate::vm_snapshot_store::clear_slots()
             };
             let body = format!(
@@ -5096,6 +5263,7 @@ impl NetStack {
     }
 
     fn receive_address(&mut self, iface: IfaceId, frame: &[u8]) -> bool {
+        crate::pal::event_time();
         let Some(idx) = self.iface_idx(iface) else {
             return false;
         };
@@ -5688,7 +5856,7 @@ pub fn poll_nonblocking_progress() -> bool {
         st.handle_background_frame(iface, &buf[..n]);
         progressed = true;
     }
-    for _ in 0..64 {
+    for _ in 0..128 {
         let Some((iface, n)) = st.recv_frame_any(&mut buf) else {
             break;
         };
@@ -5729,7 +5897,7 @@ pub fn poll() {
         while let Some((iface, n)) = st.deferred_host_rx.pop_into(&mut buf) {
             st.handle_background_frame(iface, &buf[..n]);
         }
-        for _ in 0..128 {
+        for _ in 0..256 {
             let Some((iface, n)) = st.recv_frame_any(&mut buf) else {
                 break;
             };
@@ -5752,6 +5920,14 @@ pub fn poll() {
                 ApiConnState::Free => false,
             };
             if expired {
+                if st.api_conns[i].is_idle_keep_alive_http() {
+                    let (t, s, a) = (
+                        st.api_conns[i].tuple,
+                        st.api_conns[i].our_una,
+                        st.api_conns[i].peer_seq,
+                    );
+                    st.send_tcp_on(t, s, a, TCP_ACK | TCP_FIN, &[]);
+                }
                 st.on_vr_close(i);
                 st.api_conns[i].reset();
             } else if matches!(state, ApiConnState::Established | ApiConnState::Streaming) {
@@ -5999,8 +6175,8 @@ pub fn http_conn_waiting(conn_idx: usize, token: u64) -> bool {
 /// A client that waits for an answer. A later client on the same connection never gets it.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpClient {
-    conn_idx: usize,
-    token: u64,
+    pub conn_idx: usize,
+    pub token: u64,
 }
 
 impl HttpClient {
@@ -6009,7 +6185,12 @@ impl HttpClient {
     }
 
     pub fn answer(self, body: &str) {
-        finish_http_response_for(self.conn_idx, self.token, "200 OK", "application/json", body.as_bytes());
+        self.answer_status("200 OK", body);
+    }
+
+    /// `status` is a line like `200 OK`. The body is JSON.
+    pub fn answer_status(self, status: &str, body: &str) {
+        finish_http_response_for(self.conn_idx, self.token, status, "application/json", body.as_bytes());
     }
 }
 
@@ -6150,6 +6331,7 @@ pub fn begin_api_sse(conn_idx: usize) -> bool {
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
     let c = &mut st.api_conns[conn_idx];
     c.state = ApiConnState::Streaming;
+    c.keep_alive = false;
     c.tx_buf.clear();
     c.tx_acked = 0;
     c.tx_sent = 0;

@@ -571,7 +571,7 @@ def main() -> None:
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
         assert '"os":"CranOS v0.22"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.22 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
@@ -746,7 +746,7 @@ def main() -> None:
         sata_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=2&lba=1&count=1", timeout=4).read()
         assert sata_gpt[:8] == b"EFI PART", f"SATA AHCI raw GPT read failed: {sata_gpt[:16]!r}"
         zim_browse = urllib.request.urlopen("http://127.0.0.1:18080/zim/browse", timeout=4).read().decode("utf-8")
-        assert "CranOS v0.22 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
+        assert "CranOS Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
         zim_cat = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/list", timeout=4).read().decode("utf-8"))
         assert zim_cat["ok"] and zim_cat["count"] == 1 and zim_cat["archives"][0]["title"] == "Test Offline Wiki", f"bad /zim/list: {zim_cat}"
         zim_srch = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/search?archive=test_wiki&q=Rust", timeout=4).read().decode("utf-8"))
@@ -855,7 +855,7 @@ def main() -> None:
             )
         st_cl, body_cl = post_json("/desktop", {"action": "close", "app": "editor"})
         cl_obj = json.loads(body_cl)
-        assert st_cl == 200 and cl_obj.get("dock_apps") == ["launcher", "files", "chat", "models"], f"idle dock must hold 4 daily anchors: {cl_obj}"
+        assert st_cl == 200 and cl_obj.get("dock_apps") == ["launcher", "files", "chat", "installer", "system"], f"the dock of a new installation: {cl_obj}"
         post_json("/desktop", {"action": "workspace", "id": 1})
         post_json("/desktop", {"action": "open", "app": "chat"})
         print("[v0.18-verify] Workspaces, Code Studio (Ring-3 + /ram), edge snap, 4-anchor daily dock, and right-click context menu verified", flush=True)
@@ -874,13 +874,17 @@ def main() -> None:
         assert cfg_raw.get("df_q4") is True, f"expected df_q4 default true: {cfg_raw}"
         assert cfg_raw.get("df_adapt") is True, f"expected df_adapt default true: {cfg_raw}"
         assert cfg_raw.get("qmd_prof") is False, f"expected qmd_prof default false: {cfg_raw}"
+        assert cfg_raw.get("cache_mib") == 0, f"expected the whole expert cache by default: {cfg_raw}"
         st_cf, raw_cf = post_json("/gpu/config?df_q4=0&df_adapt=0&qmd_prof=1", {})
         j_cf = json.loads(raw_cf)
         assert st_cf == 200 and j_cf.get("df_q4") is False and j_cf.get("df_adapt") is False and j_cf.get("qmd_prof") is True, f"toggle failed: {raw_cf}"
         qp = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/gpu/qmd_prof", timeout=10).read())
         assert qp.get("ok") is True and qp.get("enabled") is True and isinstance(qp.get("kernels"), list), f"bad /gpu/qmd_prof: {qp}"
-        st_cf, raw_cf = post_json("/gpu/config?df_q4=1&df_adapt=1&qmd_prof=0", {})
+        st_cf, raw_cf = post_json("/gpu/config?cache_mib=3825", {})
+        assert st_cf == 200 and json.loads(raw_cf).get("cache_mib") == 3825, f"cache size failed: {raw_cf}"
+        st_cf, raw_cf = post_json("/gpu/config?df_q4=1&df_adapt=1&qmd_prof=0&cache_mib=0", {})
         j_cf = json.loads(raw_cf)
+        assert j_cf.get("cache_mib") == 0, f"cache size restore failed: {raw_cf}"
         assert st_cf == 200 and j_cf.get("df_q4") is True and j_cf.get("df_adapt") is True and j_cf.get("qmd_prof") is False, f"toggle restore failed: {raw_cf}"
         print(
             f"[v0.22-verify] UI present mode={uip['mode']} scalar={ub['scalar_us']}us avx2={ub['avx2_us']}us df_q4=ok df_adapt=ok qmd_prof=ok",

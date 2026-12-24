@@ -66,9 +66,9 @@ def main() -> None:
         def exercise(port: int) -> None:
             request = make_requester(port)
 
-            # 1. Idle dock preserves the 4 daily anchors (CranVR is a standalone app in Launcher/dynamic dock).
+            # 1. Idle dock has the programs of a new installation (CranVR is a standalone app in Launcher/dynamic dock).
             initial = request("/desktop")
-            assert initial["dock_apps"] == ["launcher", "files", "chat", "models"], initial
+            assert initial["dock_apps"] == ["launcher", "files", "chat", "installer", "system"], initial
 
             # 2. Open System Settings -> Displays tab.
             tab_resp = request("/desktop", {"action": "system_tab", "tab": "displays"})
@@ -139,10 +139,10 @@ def main() -> None:
             request("/desktop", {"action": "close", "app": "system"})
             closed = wait_desktop(
                 request,
-                lambda d: d["dock_apps"] == ["launcher", "files", "chat", "models"],
+                lambda d: d["dock_apps"] == ["launcher", "files", "chat", "installer", "system"],
                 desc="idle dock after closing CranVR and System Settings",
             )
-            assert closed["dock_apps"] == ["launcher", "files", "chat", "models"], closed
+            assert closed["dock_apps"] == ["launcher", "files", "chat", "installer", "system"], closed
             print("PASS standalone CranVR app and System Settings Displays tab", flush=True)
 
         probe(tmp, esp, exercise=exercise)

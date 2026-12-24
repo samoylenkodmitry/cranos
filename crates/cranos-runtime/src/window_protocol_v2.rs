@@ -25,6 +25,16 @@ pub const HC_WINDOW_PRESENT_V2: u64 = 0xC4A0_0024;
 /// Additional `POLL_V2` event kinds extending v1 `surface::MOTION..CTL`.
 pub const CLOSE_REQUEST: u16 = 9;
 pub const POINTER_LEAVE: u16 = 10;
+/// Place of a window in the work area of the desktop. See [`place_event`].
+pub const PLACE: u16 = 12;
+const PLACE_ZERO: i32 = 1 << 20;
+
+/// Numbers of a [`PLACE`] event. The guest keeps the menus of the window inside of the work area.
+/// The window can lie partly outside, so its place can be negative.
+pub fn place_event((x, y): (i32, i32), (work_w, work_h): (u32, u32)) -> (u32, u32, u64) {
+    let coordinate = |v: i32| (v.clamp(-PLACE_ZERO, PLACE_ZERO) + PLACE_ZERO) as u32;
+    (coordinate(x), coordinate(y), u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16)
+}
 
 /// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
 pub const SCALE_1X_MILLI: u64 = 1000;
@@ -48,12 +58,14 @@ pub const DEFAULT_SESSION_BYTE_BUDGET: usize = 128 * 1024 * 1024;
 pub const MAX_POLL_V2_QUEUE: usize = crate::surface::INPUT_LIMIT;
 
 /// Allowed `WindowMetaV2::flags` bitmask (`bits 4..31` must be zero).
-pub const META_FLAG_CSD: u32 = 1 << 0;
+/// The picture has the title bar of Windows. A Linux program never gets this flag: the desktop draws
+/// the title bar for each of them.
+pub const META_FLAG_HAS_FRAME: u32 = 1 << 0;
 pub const META_FLAG_RESIZABLE: u32 = 1 << 1;
 pub const META_FLAG_GRAB_INPUT: u32 = 1 << 2;
 pub const META_FLAG_ANCHOR_RECT: u32 = 1 << 3;
 pub const META_FLAGS_MASK: u32 =
-    META_FLAG_CSD | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
+    META_FLAG_HAS_FRAME | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
 
 /// Allowed `PresentV2::opaque_flags` bitmask (`bits 2..31` must be zero).
 pub const PRESENT_FLAG_OPAQUE: u32 = 1 << 0;
@@ -629,6 +641,34 @@ impl WindowSizes {
     }
 }
 
+/// Some programs show a placeholder of a few points before their first real picture. No side is longer.
+const PLACEHOLDER: u32 = 64;
+/// A window with such a small picture opens after this time, because it can be a very small program.
+pub const PLACEHOLDER_NS: u64 = 5_000_000_000;
+/// The first picture comes shortly after the window. A window without a picture opens after this time.
+pub const PICTURE_NS: u64 = 200_000_000;
+
+/// The desktop must not ask a program to keep the size of such a picture. The program would save it as
+/// the size of its window.
+pub fn is_placeholder((w, h): (u32, u32)) -> bool {
+    w <= PLACEHOLDER && h <= PLACEHOLDER
+}
+
+/// The size of a new window with this first picture. A program can come back with the least size that it
+/// accepts, because an earlier CranOS made its window too small. Such a flat strip gets the `usual` size.
+pub fn opening_size(picture: (u32, u32), least: (u32, u32), usual: (u32, u32)) -> (u32, u32) {
+    let (w, h) = picture;
+    let is_strip = h < 160 && w >= 3 * h;
+    if is_strip && w <= least.0 && h <= least.1 { usual } else { picture }
+}
+
+/// What a window showed before it opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placeholder {
+    pub size: (u32, u32),
+    pub since_ns: u64,
+}
+
 /// Live mapped guest window tracked inside one [`WindowSurfaceTableV2`].
 #[derive(Clone, Debug)]
 pub struct MappedSurfaceV2 {
@@ -639,7 +679,7 @@ pub struct MappedSurfaceV2 {
     pub launch_id: u32,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
-    pub csd: bool,
+    pub has_frame: bool,
     pub resizable: bool,
     /// Smallest picture that the program accepts. 0 means that it did not say.
     pub min_size: (u32, u32),
@@ -650,10 +690,35 @@ pub struct MappedSurfaceV2 {
     pub newest_accepted_seq: u64,
     pub front: Option<Arc<FrameV2>>,
     pub pending: Option<Arc<FrameV2>>,
+    pub placeholder: Option<Placeholder>,
+    seen_ns: Option<u64>,
+    is_open: bool,
     sizes: WindowSizes,
 }
 
 impl MappedSurfaceV2 {
+    /// Returns false while the program shows only a placeholder. A window that is open stays open.
+    fn opens(&mut self, now_ns: u64) -> bool {
+        if !self.is_open {
+            let wait_ns = match self.front.as_ref().map(|frame| (frame.geom_w, frame.geom_h)) {
+                _ if matches!(self.kind, WindowKind::Popup | WindowKind::Tooltip) => 0,
+                None => PICTURE_NS,
+                Some(size) if is_placeholder(size) => {
+                    self.placeholder.get_or_insert(Placeholder { size, since_ns: now_ns });
+                    PLACEHOLDER_NS
+                }
+                Some(_) => 0,
+            };
+            self.is_open = now_ns.saturating_sub(*self.seen_ns.get_or_insert(now_ns)) >= wait_ns;
+        }
+        self.is_open
+    }
+
+    /// The answer of the last [`WindowSurfaceTableV2::opens`].
+    pub fn is_open(&self) -> bool {
+        self.is_open
+    }
+
     /// Size of the newest picture when the program chose it without a request of the desktop.
     pub fn chosen_size(&self) -> Option<(u32, u32)> {
         self.sizes.chosen
@@ -698,6 +763,18 @@ pub enum MetaResultV2 {
         on: bool,
     },
     Rejected,
+}
+
+impl MetaResultV2 {
+    /// The window that a program wants in the dock, large or on the whole screen.
+    pub fn window(&self) -> Option<HostWindowId> {
+        match *self {
+            Self::Minimize(host_id) | Self::SetMaximized { host_id, .. } | Self::SetFullscreen { host_id, .. } => {
+                Some(host_id)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Per-session Wire ABI v2 window manager backing multiple independent guest windows
@@ -806,7 +883,7 @@ impl WindowSurfaceTableV2 {
                     launch_id: meta.launch_id,
                     kind: meta.decoded_kind(),
                     modal_scope,
-                    csd: (meta.flags & META_FLAG_CSD) != 0,
+                    has_frame: (meta.flags & META_FLAG_HAS_FRAME) != 0,
                     resizable: meta.resizable(),
                     min_size: (meta.min_w, meta.min_h),
                     grab_input: (meta.flags & META_FLAG_GRAB_INPUT) != 0,
@@ -816,6 +893,9 @@ impl WindowSurfaceTableV2 {
                     newest_accepted_seq: 0,
                     front: None,
                     pending: None,
+                    placeholder: None,
+                    seen_ns: None,
+                    is_open: false,
                     sizes: WindowSizes::new(),
                 });
                 MetaResultV2::Mapped { host_id, host_token }
@@ -870,7 +950,7 @@ impl WindowSurfaceTableV2 {
                 if !new_app_id.is_empty() {
                     win.app_id = new_app_id;
                 }
-                win.csd = (meta.flags & META_FLAG_CSD) != 0;
+                win.has_frame = (meta.flags & META_FLAG_HAS_FRAME) != 0;
                 win.resizable = meta.resizable();
                 win.min_size = (meta.min_w, meta.min_h);
                 win.grab_input = (meta.flags & META_FLAG_GRAB_INPUT) != 0;
@@ -1086,9 +1166,14 @@ impl WindowSurfaceTableV2 {
         win.front.clone()
     }
 
+    /// Returns true when the desktop should show this window.
+    pub fn opens(&mut self, host_id: HostWindowId, now_ns: u64) -> bool {
+        self.windows.iter_mut().find(|w| w.host_id == host_id).is_some_and(|w| w.opens(now_ns))
+    }
+
     /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.
     /// A `MOTION` replaces the last event when this is a `MOTION` of the same window token. A
-    /// `RESIZE` replaces the `RESIZE` of the same window token at any place of the queue.
+    /// `RESIZE` or a `PLACE` replaces the one of the same window token at any place of the queue.
     pub fn push_event(
         &mut self,
         host_id: HostWindowId,
@@ -1113,6 +1198,8 @@ impl WindowSurfaceTableV2 {
         };
         if kind == MOTION && self.poll_queue.back().is_some_and(|old| same(old, MOTION)) {
             self.poll_queue.pop_back();
+        } else if kind == PLACE {
+            self.poll_queue.retain(|old| !same(old, PLACE));
         } else if (kind == RESIZE || correction.is_some())
             && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
             && let Some(old) = self.poll_queue.remove(old)
@@ -1134,9 +1221,9 @@ impl WindowSurfaceTableV2 {
     fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
-            // The guest must hear each size. The queue has at most one new size for each window.
+            // The guest must hear each size and place. The queue has at most one of them for each window.
             let oldest = |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
-            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| kind != RESIZE)) {
+            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| !matches!(kind, RESIZE | PLACE))) {
                 self.poll_queue.remove(pos);
             }
         }
@@ -1153,6 +1240,7 @@ impl WindowSurfaceTableV2 {
         matches!(
             kind,
             MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
+                | PLACE
         )
     }
 

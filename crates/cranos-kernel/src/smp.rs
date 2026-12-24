@@ -12,6 +12,7 @@ use crate::gdt;
 use crate::idt;
 use crate::kprintln;
 use crate::mem;
+use crate::spare_work;
 use cranos_runtime::audio::spare_core;
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
@@ -58,6 +59,7 @@ static AMD_CSTATE_BASE_MSR: AtomicU64 = AtomicU64::new(0);
 static AMD_CSTATE_CFG_MSR: AtomicU64 = AtomicU64::new(0);
 static AMD_IDLE_MAX_PSTATE: AtomicU32 = AtomicU32::new(u32::MAX);
 static AP_CSTATE_SYNCED: AtomicU32 = AtomicU32::new(0);
+/// The core sleeps in CC6 or in `hlt`. Only an interrupt wakes it, so each sender of work looks here.
 static AP_IN_CC6: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
 static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
 
@@ -330,7 +332,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     let primary_slot = worker_id as usize;
     let primary = !is_smt_secondary_thread();
     let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
-    let cc6_port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
+    let until_interrupt = sleeps_until_interrupt();
     // Snapshot the epoch before reporting readiness. The bootstrap processor
     // may dispatch its first job as soon as it sees the last reply.
     let mut last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
@@ -350,21 +352,26 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
-            // A core without work checks memory. It leaves the check with the next epoch or for the sound.
-            crate::memory_check::run(primary_slot, || {
-                DISPATCH.epoch.load(Ordering::Acquire) == last_epoch && !cares_for_sound(primary_slot)
-            });
+            // A core without work does a piece of the spare work or checks memory. It leaves both with the next
+            // epoch or for the sound.
+            let is_free = || DISPATCH.epoch.load(Ordering::Acquire) == last_epoch && !cares_for_sound(primary_slot);
+            if spare_work::run(is_free) {
+                idle_spins = 0;
+                continue;
+            }
+            crate::memory_check::run(primary_slot, || is_free() && !spare_work::waits());
             if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
             } else if cares_for_sound(primary_slot) {
                 sound_turn(last_epoch);
-            } else if cc6_port != 0 && primary_slot < MAX_WORKERS {
+            } else if until_interrupt && primary_slot < MAX_WORKERS {
                 // Dekker SeqCst pair with `parallel_run` / `start_dedicated_aps`:
-                // guarantees an IPI wakeup whenever this AP enters hardware CC6.
+                // guarantees an IPI wakeup whenever this AP enters hardware CC6 or `hlt`.
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
                 if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
+                    && !spare_work::waits()
                     && !cares_for_sound(primary_slot)
                 {
                     enter_deep_idle_sti();
@@ -383,6 +390,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 }
                 if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
+                    && !spare_work::waits()
                     && !cares_for_sound(primary_slot)
                 {
                     unsafe {
@@ -444,12 +452,23 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             DONE.count.fetch_add(1, Ordering::Release);
             // Many short jobs in a row leave no time for a sleep, so the timer does not come.
             between_pieces(primary_slot);
-        } else if cc6_port != 0 || use_mwait {
+        } else {
             // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
-            // return straight to CC6/MWAIT sleep so it burns ~0 W instead of spinning.
+            // return straight to its sleep so it burns ~0 W instead of spinning.
             idle_spins = AP_IDLE_SPINS;
         }
     }
+}
+
+/// Only an interrupt ends the sleep of a core on this computer. A processor with CC6 works this way. A
+/// processor without MWAIT has only `hlt`, and each emulator hides MWAIT.
+pub fn sleeps_until_interrupt() -> bool {
+    AMD_CC6_IO_PORT.load(Ordering::Acquire) != 0 || !USE_MWAIT_IDLE.load(Ordering::Acquire)
+}
+
+/// Returns true while this core sleeps until an interrupt.
+pub fn sleeps(slot: usize) -> bool {
+    slot < MAX_WORKERS && AP_IN_CC6[slot].load(Ordering::SeqCst)
 }
 
 /// Returns true while sound plays and this core refills the device. Without a timer it cannot wake up in
@@ -490,7 +509,7 @@ pub fn wake_sound_core() {
 
 /// Sends an interrupt to a pooled core in a sleep that no write to the memory ends.
 fn wake_sleeping_ap(slot: usize) {
-    if slot < MAX_WORKERS && AP_IN_CC6[slot].load(Ordering::SeqCst) {
+    if sleeps(slot) {
         let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
         if apic_id != u32::MAX {
             wake_ap(apic_id);
@@ -969,6 +988,17 @@ pub fn physical_cores() -> usize {
 /// Returns how many physical AP cores (`1..phys`) are currently free for dedicated VM execution
 /// with xAPIC-routable APIC IDs (`< 0xFF`) and an initialized LAPIC preemption timer.
 pub fn available_dedicated_aps() -> usize {
+    count_aps(|slot| !DEDICATED_SLOTS[slot].gate.is_reserved())
+}
+
+/// Returns how many cores can run a guest, also when each one has work now. The graphics service and a local
+/// model take some of them for a time. This number stays the same until the power off, so a stored guest
+/// fits at each start.
+pub fn guest_aps() -> usize {
+    count_aps(|_| true)
+}
+
+fn count_aps(wanted: impl Fn(usize) -> bool) -> usize {
     let phys = physical_cores().min(MAX_WORKERS);
     if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
         return 0;
@@ -976,7 +1006,7 @@ pub fn available_dedicated_aps() -> usize {
     let mut count = 0usize;
     for slot in 1..phys {
         let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-        if apic_id < 0xFF && !DEDICATED_SLOTS[slot].gate.is_reserved() {
+        if apic_id < 0xFF && wanted(slot) {
             count += 1;
         }
     }
@@ -1072,13 +1102,33 @@ pub fn wake_sleeping_core(slot: usize) {
     }
 }
 
+/// Wakes so many cores without work for [`crate::spare_work`]. The work must be ready before the call.
+pub fn wake_for_spare_work(count: usize) {
+    // A write to this line ends a sleep in MWAIT.
+    DISPATCH.background.fetch_add(1, Ordering::SeqCst);
+    let cores = (1..physical_cores().min(MAX_WORKERS)).rev();
+    let asleep = |slot: &usize| !DEDICATED_SLOTS[*slot].gate.is_reserved() && AP_IN_CC6[*slot].load(Ordering::SeqCst);
+    for slot in cores.filter(asleep).take(count) {
+        wake_sleeping_ap(slot);
+    }
+}
+
 /// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) to `apic_id` from BSP or any AP core.
 #[inline]
 pub fn wake_ap(apic_id: u32) {
+    send_interrupt(apic_id, crate::idt::AP_SVM_WAKE_VECTOR);
+}
+
+#[inline]
+fn send_interrupt(apic_id: u32, vector: u8) {
     if let Some(lapic) = current_lapic() {
-        let icr_lo = (crate::idt::AP_SVM_WAKE_VECTOR as u32) | 0x4000;
-        lapic.send_ipi(apic_id, icr_lo);
+        lapic.send_ipi(apic_id, u32::from(vector) | 0x4000);
     }
+}
+
+/// Sends the interrupt of a device to a pooled core. The self test uses it.
+pub fn interrupt_core(slot: usize, vector: u8) {
+    send_interrupt(PRIMARY_APIC_IDS[slot].load(Ordering::Acquire), vector);
 }
 
 /// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) to Core 0 (BSP) so BSP wakes

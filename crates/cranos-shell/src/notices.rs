@@ -13,6 +13,11 @@ const PICTURE: f32 = 44.0;
 const BANNER_LINES: usize = 3;
 const LIST_LINES: usize = 8;
 
+/// A banner of the desktop shows its whole text. A program cannot cover the screen with a long one.
+fn banner_lines(notice: &NoticeText) -> usize {
+    if notice.own { LIST_LINES } else { BANNER_LINES }
+}
+
 /// One message. The name and the icon come from the desktop. The title, the text and the picture
 /// come from the program.
 #[derive(Clone, PartialEq)]
@@ -27,6 +32,8 @@ pub struct NoticeText {
     pub picture: Option<ImageBitmap>,
     /// Brings the program to the front. `None` when it ended.
     pub open: Option<Action>,
+    /// Opens Files at the disk that the message names.
+    pub show_files: Option<Action>,
 }
 
 #[composable]
@@ -35,7 +42,7 @@ fn NoticeBody(notice: NoticeText, lines: usize) {
         Modifier::empty().fill_max_width().padding_symmetric(space::M, 10.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
-            let NoticeText { name, own, time, title, text: body, picture, .. } = notice.clone();
+            let NoticeText { id, name, own, time, title, text: body, picture, show_files, .. } = notice.clone();
             if own {
                 RoundSymbol(Symbol::Info, true, ICON);
             } else {
@@ -64,6 +71,10 @@ fn NoticeBody(notice: NoticeText, lines: usize) {
                             lines,
                             1,
                         );
+                    }
+                    if let Some(show) = show_files.clone() {
+                        Spacer(Modifier::empty().height(space::XS));
+                        PushButton(format!("notice:files:{id}"), "Show in Files".into(), ButtonKind::Normal, true, move || show.run());
                     }
                 },
             );
@@ -105,8 +116,9 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
         .lines()
         .map(|line| (text_width(line, size::BODY) / width) as usize + 1)
         .sum();
-    let lines = wrapped.min(BANNER_LINES) + usize::from(!notice.title.is_empty());
-    let text = 38.0 + 18.0 * lines as f32;
+    let lines = wrapped.min(banner_lines(notice)) + usize::from(!notice.title.is_empty());
+    let button = if notice.show_files.is_some() { metric::CONTROL_H + space::XS + 4.0 } else { 0.0 };
+    let text = 38.0 + 18.0 * lines as f32 + button;
     text.max(20.0 + picture)
 }
 
@@ -116,7 +128,7 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let id = notice.id;
         let hide = hide.clone();
-        NoticeButton(format!("notice:banner:{id}"), notice.clone(), BANNER_LINES, Modifier::empty().weight(1.0));
+        NoticeButton(format!("notice:banner:{id}"), notice.clone(), banner_lines(&notice), Modifier::empty().weight(1.0));
         IconButton(format!("notice:hide:{id}"), "Hide".into(), Symbol::Close, false, true, move || hide.run());
     });
 }

@@ -222,7 +222,7 @@ fn start(protects_files: bool, rw: bool) -> (u64, Opening) {
     if LEASES.lock().file_map(0, START).is_none() {
         storage_bridge::refresh_partitions();
     }
-    let (generation, _) = LEASES.lock().claim_partitions_for_service();
+    let (generation, _) = LEASES.lock().claim_partitions_for_service(|_| true);
     RPC.start(generation);
     let volumes = vec![("vol0".into(), rw)];
     let now = world().now;
@@ -243,7 +243,7 @@ fn unmount(generation: u64) {
     LEASES.lock().begin_unmount(generation);
     RPC.abort(generation);
     RPC_BROKER.lock().abort_generation(generation);
-    LEASES.lock().release_service_generation(generation);
+    LEASES.lock().release_service_generation(generation, 1);
 }
 
 /// The answer to a request on the volume: nothing for a closed one, else true for a writable one.
@@ -314,7 +314,7 @@ fn a_volume_without_the_answer_to_an_open_claim_is_read_only() {
     let mut full = StorageRpcBroker::new();
     let request = VfsMessage { status: 0, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: vec![] };
     while full.enqueue(1, 1, request.clone(), 1).is_ok() {}
-    let (generation, _) = LEASES.lock().claim_partitions_for_service();
+    let (generation, _) = LEASES.lock().claim_partitions_for_service(|_| true);
     let mut opening = Opening::new(&mut full, generation, true, vec![("vol0".into(), true)], 0);
     assert!(opening.poll(&mut full));
     opening.finish();

@@ -52,7 +52,15 @@ def pacman_keyring(img, keyrings=Path("/usr/share/pacman/keyrings"), name="archl
         img.write("etc/pacman.d/gnupg/gpg.conf", options + "disable-dirmngr\n")
 
 
-def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> Path:
+def build_pkgbuilder_image(
+    out_dir: Path,
+    krel: str,
+    venus_dir: Path | None,
+    *,
+    modules_root: Path | None = None,
+    keyrings: Path = Path("/usr/share/pacman/keyrings"),
+    keyring_name: str = "archlinux",
+) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out_dir) as temporary:
         temp = Path(temporary)
@@ -107,7 +115,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
                 HERE / "venus_gbm.c", "-o", prebuilt / "venus_gbm.so", "-lvulkan", "-lpthread",
             ], check=True)
 
-        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+        img = linux_build.Image(tree, modules_root=modules_root, prebuilt_dir=prebuilt)
         img.base(temp)
         img.network(temp, krel, None)
         img.vfs_ro(temp, krel)
@@ -166,25 +174,29 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             # Draws the pictures of the programs for the dock.
             "rsvg-convert",
         ):
-            p = Path("/usr/bin") / prog
-            if p.is_file():
+            p = linux_build.host_program(prog, required=False)
+            if p is not None:
+                dest = f"usr/bin/{prog}"
                 try:
                     with p.open("rb") as f:
                         is_elf = f.read(4) == b"\x7fELF"
                     if is_elf:
-                        img.binary(p)
+                        img.binary(p, dest)
                     else:
-                        img.put(p)
+                        img.put(p, dest)
                 except Exception:
-                    img.put(p)
+                    img.put(p, dest)
 
         # pacman verifies every package with gpg. gpgme finds gpg through gpgconf.
         for prog in ("gpg", "gpgconf"):
             img.binary("/usr/bin/" + prog)
-        pacman_keyring(img)
+        pacman_keyring(img, keyrings=keyrings, name=keyring_name)
 
         # Include Python standard library for arch_pkg.py / build.py.
-        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        py_ver = subprocess.check_output(
+            ["/usr/bin/python3", "-c", "import sys; print(f'python{sys.version_info.major}.{sys.version_info.minor}')"],
+            text=True,
+        ).strip()
         py_lib = Path("/usr/lib") / py_ver
         if py_lib.is_dir():
             dst_py = tree / "usr/lib" / py_ver
@@ -243,7 +255,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             disk.unlink()
         with disk.open("xb") as f:
             f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
+        subprocess.run([str(linux_build.host_program("mkfs.ext4")), "-q", "-F", "-d", tree, disk], check=True)
         cfg = (
             "pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n"
         )
@@ -256,11 +268,24 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="output directory for pkgbuilder.img")
     parser.add_argument("--krel", default=os.uname().release, help="guest kernel release for .ko modules")
     parser.add_argument("--venus", type=Path, help="optional Mesa vulkan-virtio directory")
+    parser.add_argument("--modules-root", type=Path, help="optional root with lib/modules/<krel> for guest modules")
+    parser.add_argument("--keyrings", type=Path, default=Path("/usr/share/pacman/keyrings"),
+                        help="directory holding pacman keyring files")
+    parser.add_argument("--keyring-name", default="archlinux", help="keyring name under --keyrings")
     args = parser.parse_args()
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise SystemExit("build_pkgbuilder.py must run on an x86_64 Arch Linux machine")
-    disk = build_pkgbuilder_image(args.out, args.krel, args.venus)
+    disk = build_pkgbuilder_image(
+        args.out,
+        args.krel,
+        args.venus,
+        modules_root=args.modules_root,
+        keyrings=args.keyrings,
+        keyring_name=args.keyring_name,
+    )
     print(f"Built {disk} ({disk.stat().st_size // (1 << 20)} MiB)")
+    if args.venus is None:
+        print("This builder has no Venus driver, so its programs cannot use the graphics card. See --venus.")
 
 
 if __name__ == "__main__":

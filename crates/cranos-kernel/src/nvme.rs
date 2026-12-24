@@ -1,7 +1,8 @@
 //! Pure bare-metal PCIe NVMe Express 1.4 driver for CranOS.
 //!
 //! Each NVMe controller uses polling mode for its admin and I/O queues.
-//! Blocks stream through controller-owned DMA buffers.
+//! Blocks stream through controller-owned DMA buffers. `bulk.rs` has a second
+//! I/O queue for the large reads of the store.
 
 use alloc::format;
 use alloc::string::String;
@@ -14,6 +15,7 @@ use crate::mem;
 use crate::{pass_time, read_later};
 use crate::pci::{Device, pci_disable_bus_master, pci_read32, pci_write32};
 pub(crate) mod background;
+mod bulk;
 mod controller;
 mod disk;
 mod io;
@@ -24,8 +26,9 @@ use cranos_runtime::nvme_recovery::{
     BootPollState, Controller, Event, poll_boot_controllers, shutdown_controllers_concurrent,
 };
 pub use background::WAIT as RECOVERY_WAIT;
+pub use bulk::{Answer, Stream, Ticket};
 pub use disk::{OpenDisk, is_recovering, read_bytes, read_bytes_phys};
-pub use job::{Job, poll_for};
+pub use job::{Job, Work, poll_for};
 use queue::{NvmeCmd, NvmeQueue};
 
 #[derive(Clone, Debug)]
@@ -156,6 +159,8 @@ fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
     let acq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let iosq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let iocq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
+    let bulk_sq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
+    let bulk_cq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let id_buf = mem::alloc_dma_zeroed(4096, 4096)?;
     let prp_list_phys = mem::alloc_dma_zeroed(4096, 4096)?;
 
@@ -168,12 +173,19 @@ fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
         bar + 0x1000 + 2 * db_stride,
         bar + 0x1000 + 3 * db_stride,
     );
+    let bulk_q = NvmeQueue::new(
+        bulk_sq_phys,
+        bulk_cq_phys,
+        bar + 0x1000 + 4 * db_stride,
+        bar + 0x1000 + 5 * db_stride,
+    );
     let mut ctrl = NvmeController::new(
         pending.pci_loc,
         bar,
         pending.to_ms,
         admin_q,
         io_q,
+        bulk_q,
         id_buf,
         prp_list_phys,
     );
@@ -212,10 +224,18 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
 
     // 5. Set the number of queues, then create the completion queue and the submission queue
     let queues = ctrl.setup_command(controller::QUEUE_COUNT);
-    let _ = ctrl.admin_q.submit_and_wait(queues, 2_000);
+    let count = ctrl.admin_q.submit_and_wait(queues, 2_000);
+    ctrl.check_second_queue(controller::QUEUE_COUNT, count);
     for step in [controller::COMPLETION_QUEUE, controller::SUBMISSION_QUEUE] {
         let create = ctrl.setup_command(step);
         ctrl.admin_q.submit_and_wait(create, 3_000).ok()?;
+    }
+    for step in [controller::BULK_COMPLETIONS, controller::BULK_SUBMISSIONS] {
+        if ctrl.bulk.works {
+            let create = ctrl.setup_command(step);
+            let created = ctrl.admin_q.submit_and_wait(create, 3_000);
+            ctrl.check_second_queue(step, created);
+        }
     }
 
     // 6. Identify active Namespaces (1..=nn)

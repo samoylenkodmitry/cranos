@@ -1,7 +1,8 @@
 use cranos_runtime::vlapic::{
-    HaltPollState, IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic, cpuid_x2apic_topology_leaf,
-    oneshot_host_lapic_ticks, pci_msi_ipi_dest,
+    HaltPollState, IcrAction, IpiDest, PC_LAPIC_BUS_HZ, VLAPIC_BUS_HZ, VirtualLapic,
+    cpuid_x2apic_topology_leaf, oneshot_host_lapic_ticks, pci_msi_ipi_dest,
 };
+use cranos_runtime::win_platform::{HV_X64_MSR_APIC_FREQUENCY, HyperVState};
 
 #[test]
 fn icr_decodes_init_sipi_fixed_and_ignores_init_deassert() {
@@ -89,6 +90,22 @@ fn periodic_and_oneshot_lapic_timer_advance_cleanly_on_tsc() {
     assert_eq!(lapic.poll_timer(10_000 + 3_000_000), Some(0xEC));
     assert_eq!(lapic.poll_timer(10_000 + 4_000_000), None);
     assert_eq!(lapic.poll_timer(10_000 + 6_000_000), Some(0xEC));
+}
+
+/// OVMF asks for 10 ms with 10 million ticks. Windows reads the rate from a register. Both must
+/// describe the same timer.
+#[test]
+fn a_pc_firmware_waits_as_long_as_it_asked_for() {
+    let tsc_hz = 3_000_000_000u64;
+    let mut lapic = VirtualLapic::for_pc_firmware(0, tsc_hz);
+    lapic.write32(0x0F0, 0x01FF, 0);
+    lapic.write32(0x3E0, 0xB, 0);
+    lapic.write32(0x320, 0x20, 0);
+    lapic.write32(0x380, 10_000_000, 0);
+    assert_eq!(lapic.next_timer_deadline(), Some(tsc_hz / 100));
+
+    let hyperv = HyperVState::new(0, tsc_hz);
+    assert_eq!(hyperv.read_msr(HV_X64_MSR_APIC_FREQUENCY, 0, 0), Some(PC_LAPIC_BUS_HZ));
 }
 
 #[test]

@@ -28,6 +28,10 @@ const MAX_KEPT: usize = 60;
 const MAX_KEPT_OF_ONE: usize = 20;
 pub const MAX_BANNERS: usize = 3;
 pub const BANNER_NS: u64 = 7_000_000_000;
+/// A message about a disk needs an action of the person.
+const DISK_BANNER_NS: u64 = 20_000_000_000;
+/// A person who just started the computer looks at other things first.
+pub const QUESTION_NS: u64 = 15_000_000_000;
 /// A banner appears below the pointer of a person who clicks something else.
 const EARLY_CLICK_NS: u64 = 500_000_000;
 
@@ -237,10 +241,14 @@ pub struct Notice {
     pub title: String,
     pub text: String,
     pub picture: Option<Picture>,
+    /// A button opens Files at this folder. It is empty when the message has no button.
+    pub folder: String,
+    /// The tag of the setting that a click opens.
+    pub setting: Option<&'static str>,
     pub at_ns: u64,
     /// The end of the banner. 0 means that the message has no banner.
     banner_until_ns: u64,
-    /// The desktop showed this message while nobody could see it.
+    /// Nobody saw this message of the desktop yet.
     missed: bool,
 }
 
@@ -287,6 +295,36 @@ impl NoticeList {
         }
     }
 
+    /// Keeps a message of the desktop about a disk and shows its banner. `folder` is the disk.
+    pub fn add_disk(&mut self, title: String, text: String, folder: String, now_ns: u64) {
+        self.make_room(|n| n.source == Source::Desktop);
+        let until = now_ns.saturating_add(DISK_BANNER_NS);
+        self.push(Source::Desktop, String::from("CranOS"), title, text, None, now_ns, until);
+        if let Some(notice) = self.kept.back_mut() {
+            // It needs an action, so the bell counts it until the person opens the list.
+            (notice.folder, notice.missed) = (folder, true);
+        }
+    }
+
+    /// Asks the person to look at a setting. The banner stays longer than one of a program. A click opens
+    /// the setting. The message counts as new until the person opens the list.
+    pub fn ask(&mut self, text: &str, setting: &'static str, now_ns: u64) {
+        self.answered(setting);
+        self.make_room(|n| n.source == Source::Desktop);
+        let until = now_ns.saturating_add(QUESTION_NS);
+        self.push(Source::Desktop, String::from("CranOS"), String::new(), String::from(text), None, now_ns, until);
+        if let Some(notice) = self.kept.back_mut() {
+            (notice.setting, notice.missed) = (Some(setting), true);
+        }
+    }
+
+    /// The setting has a value now, so the question for it goes.
+    pub fn answered(&mut self, setting: &str) -> bool {
+        let before = self.kept.len();
+        self.kept.retain(|n| n.setting != Some(setting));
+        self.kept.len() < before
+    }
+
     /// Keeps a message of a program. `name` comes from the desktop. A `quiet` program gets no banner.
     pub fn add(&mut self, message: Message, name: String, quiet: bool, now_ns: u64) {
         let Message { guest, launch_id, number, title, text, picture } = message;
@@ -319,7 +357,10 @@ impl NoticeList {
         if self.kept.len() >= MAX_KEPT {
             self.kept.pop_front();
         }
-        self.kept.push_back(Notice { id: self.next, source, name, title, text, picture, at_ns, banner_until_ns, missed: false });
+        let (id, setting, folder, missed) = (self.next, None, String::new(), false);
+        self.kept.push_back(Notice {
+            id, source, name, title, text, picture, folder, setting, at_ns, banner_until_ns, missed,
+        });
         self.next += 1;
     }
 
@@ -339,9 +380,11 @@ impl NoticeList {
         self.kept.iter().find(|n| n.id == id)
     }
 
-    /// The last messages of programs that still have a banner.
+    /// The last messages that still have a banner. A message about a disk comes first, because a program
+    /// can lose the work of the person there.
     pub fn banners(&self) -> impl Iterator<Item = &Notice> {
-        self.recent().filter(|n| n.banner_until_ns != 0).take(MAX_BANNERS)
+        let shown = |disk: bool| self.recent().filter(move |n| n.banner_until_ns != 0 && n.folder.is_empty() != disk);
+        shown(true).chain(shown(false)).take(MAX_BANNERS)
     }
 
     /// Ends old banners. Returns `true` when one ended.
@@ -360,7 +403,8 @@ impl NoticeList {
         }
     }
 
-    /// Counts the new messages of programs. The person saw the own banners of the desktop.
+    /// Counts the new messages of programs, the questions and the messages about a disk. The person saw
+    /// the other messages of the desktop.
     pub fn unseen(&self) -> usize {
         self.kept.iter().filter(|n| n.id >= self.seen && (n.source != Source::Desktop || n.missed)).count()
     }

@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 
 use crate::wifi::eapol::{FourWayHandshake, HandshakeError, HandshakeOutput};
 use crate::wifi::frame::{
-    BssInfo, MgmtResponse, RsnInfo, STANDARD_CHANNELS, ScanTable, SecurityKind, build_assoc_req,
-    build_auth_req, build_deauth, parse_beacon_or_probe, parse_mgmt_response,
+    AssocLinkConfig, BssInfo, MgmtResponse, RsnInfo, STANDARD_CHANNELS, ScanTable, SecurityKind,
+    build_assoc_req, build_auth_req, build_deauth, parse_beacon_or_probe, parse_mgmt_response,
 };
 use crate::wifi::profile::{WifiCredentials, WifiProfile};
 
@@ -62,6 +62,7 @@ pub enum MlmeAction {
     ConfigureBss {
         bssid: [u8; 6],
         aid: u16,
+        link: AssocLinkConfig,
     },
     SendMgmt(Vec<u8>),
     SendEapol {
@@ -94,10 +95,12 @@ impl core::fmt::Debug for MlmeAction {
                 .field("channel", channel)
                 .field("freq_mhz", freq_mhz)
                 .finish(),
-            Self::ConfigureBss { bssid, aid } => f
+            Self::ConfigureBss { bssid, aid, link } => f
                 .debug_struct("ConfigureBss")
                 .field("bssid", bssid)
                 .field("aid", aid)
+                .field("mode", &link.mode)
+                .field("width", &link.width)
                 .finish(),
             Self::SendMgmt(bytes) => f.debug_tuple("SendMgmt").field(&bytes.len()).finish(),
             Self::SendEapol { dst_mac, payload } => f
@@ -429,6 +432,9 @@ impl WifiMlme {
                 bssid,
                 status_code,
                 aid,
+                wmm,
+                ht,
+                vht,
             } if self.state == MlmeState::Associating
                 && dst_mac == self.sta_mac
                 && bssid == bss.bssid =>
@@ -439,9 +445,11 @@ impl WifiMlme {
                         now_ns,
                     );
                 }
+                let link = AssocLinkConfig::negotiate(&bss, wmm, ht, vht);
                 let mut actions = alloc::vec![MlmeAction::ConfigureBss {
                     bssid: bss.bssid,
                     aid,
+                    link,
                 }];
                 let psk = self
                     .target

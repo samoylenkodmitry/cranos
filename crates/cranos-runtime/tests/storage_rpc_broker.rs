@@ -2,7 +2,7 @@ use core::cell::RefCell;
 
 use cranos_runtime::storage_rpc::{
     DIRECT_CORE_NS, DIRECT_WAIT_NS, DirectEnd, DirectWait, FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
-    StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
+    STATUS_NOT_SENT, StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{PickDecision, PoolScheduler, VcpuKey, YieldOutcome};
@@ -180,7 +180,7 @@ fn timeout_late_reply_discard_and_generation_abort_do_not_wedge_mailbox() {
     let t3 = broker.enqueue(1, OP_WRITE, msg(b"queued"), 500).unwrap();
     mailbox.abort_generation(1);
     broker.abort_generation(1);
-    assert_eq!(broker.take_completed(t3), Some(Err(STATUS_EIO)));
+    assert_eq!(broker.take_completed(t3), Some(Err(STATUS_NOT_SENT)), "the next service can get it");
     assert!(!broker.advance(130, &mailbox));
     assert_eq!(broker.take_completed(t2), Some(Err(STATUS_EIO)));
 
@@ -575,6 +575,29 @@ fn guest_processor_answers_its_own_request() {
     assert_eq!(ch.finish_direct(), None);
     assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::NotOwner);
     assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::SubmittedYield);
+}
+
+#[test]
+fn request_for_a_disk_during_its_unmount_waits_in_the_channel() {
+    let mut ch = PooledVfsChannel::new();
+    let first = req(0, 0x1000, 0x4004);
+    assert_eq!(ch.submit(first), PooledVfsSubmit::SubmittedYield);
+    for _ in 0..3 {
+        assert_eq!(ch.take_submitted(), Some(first));
+        ch.put_back(first);
+        assert!(ch.needs_bsp_poll());
+        assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
+    }
+    assert_eq!(ch.take_submitted(), Some(first));
+    assert!(ch.complete(0, 0));
+
+    // The end of the guest also ends the wait.
+    let mut ch = PooledVfsChannel::new();
+    assert_eq!(ch.submit(first), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(ch.take_submitted(), Some(first));
+    ch.abort();
+    ch.put_back(first);
+    assert_eq!(ch.take_submitted(), None);
 }
 
 #[test]

@@ -91,23 +91,6 @@ pub struct PowerSnapshot {
     pub is_hypervisor: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RtcDateTime {
-    pub year: u16,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
-}
-
-impl RtcDateTime {
-    /// A clock that lost its power can give a month or a day that does not exist.
-    pub fn is_date(&self) -> bool {
-        (1..=12).contains(&self.month) && (1..=31).contains(&self.day)
-    }
-}
-
 static IS_HYPERVISOR: AtomicBool = AtomicBool::new(false);
 static HAS_AMD_PSTATES: AtomicBool = AtomicBool::new(false);
 static HAS_AMD_SMN_TEMP: AtomicBool = AtomicBool::new(false);
@@ -1036,113 +1019,19 @@ pub fn snapshot() -> PowerSnapshot {
     }
 }
 
+/// Heat and speed for the control center. It is empty when the computer has no sensor.
 pub fn format_header_pill() -> String {
     let s = snapshot();
     let smooth_cpu = SMOOTH_CPU_C.load(Ordering::Acquire);
     let smooth_gpu = SMOOTH_GPU_C.load(Ordering::Acquire);
     let display_cpu = if smooth_cpu > 0 { Some(smooth_cpu) } else { s.temp_c };
     let display_gpu = if smooth_gpu >= 25 { Some(smooth_gpu) } else { s.gpu_temp_c };
-    if let Some(t) = display_cpu {
-        let gpu_part = if let Some(gt) = display_gpu {
-            format!(" GPU {}C", gt)
-        } else {
-            String::new()
-        };
-        let fan_part = if let Some(d) = s.fan_duty {
-            let pct = ((d as u32) * 100) / 255;
-            format!(" F{}%", pct)
-        } else {
-            String::new()
-        };
-        if s.has_pstate {
-            let b = if s.boost_enabled { "+" } else { "" };
-            format!(
-                "CPU {}C{} P{}{} {}MHz{}",
-                t, gpu_part, s.pstate, b, s.pstate_mhz, fan_part
-            )
-        } else if s.pstate_mhz > 0 {
-            format!("CPU {}C{} {}MHz{}", t, gpu_part, s.pstate_mhz, fan_part)
-        } else {
-            format!("CPU {}C{}{}", t, gpu_part, fan_part)
-        }
-    } else if s.is_hypervisor {
-        String::from("VM Idle HLT")
-    } else {
-        String::from("Bare-Metal HLT")
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(display_cpu.map(|t| format!("{t} °C")));
+    parts.extend(display_gpu.map(|t| format!("graphics {t} °C")));
+    if s.pstate_mhz > 0 {
+        parts.push(format!("{}.{} GHz", s.pstate_mhz / 1000, s.pstate_mhz / 100 % 10));
     }
-}
-
-fn cmos_read(reg: u8) -> u8 {
-    unsafe {
-        outb(0x70, reg | 0x80);
-        inb(0x71)
-    }
-}
-
-fn bcd_to_bin(v: u8) -> u8 {
-    (v & 0x0F) + ((v >> 4) * 10)
-}
-
-static RTC_BOOT_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
-
-/// Returns UTC Unix seconds using the calibrated monotonic TSC offset seeded by [`rtc_utc`].
-/// Lock-free and safe to call directly from dedicated SMP AP cores without CMOS port I/O.
-pub fn unix_secs_fast() -> Option<u64> {
-    let boot_epoch = RTC_BOOT_EPOCH_SECS.load(Ordering::Acquire);
-    (boot_epoch != 0).then(|| boot_epoch.saturating_add(cpu::now_nanos() / 1_000_000_000))
-}
-
-/// Reads the hardware CMOS Real-Time Clock (UTC) directly via I/O ports `0x70`/`0x71`.
-pub fn rtc_utc() -> RtcDateTime {
-    for _ in 0..10_000 {
-        if (cmos_read(0x0A) & 0x80) == 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    let mut sec = cmos_read(0x00);
-    let mut min = cmos_read(0x02);
-    let mut hour = cmos_read(0x04);
-    let mut day = cmos_read(0x07);
-    let mut month = cmos_read(0x08);
-    let mut year = cmos_read(0x09);
-    let reg_b = cmos_read(0x0B);
-
-    let is_bcd = (reg_b & 0x04) == 0;
-    let is_24h = (reg_b & 0x02) != 0;
-    let pm = (hour & 0x80) != 0;
-    hour &= 0x7F;
-
-    if is_bcd {
-        sec = bcd_to_bin(sec);
-        min = bcd_to_bin(min);
-        hour = bcd_to_bin(hour);
-        day = bcd_to_bin(day);
-        month = bcd_to_bin(month);
-        year = bcd_to_bin(year);
-    }
-    if !is_24h {
-        if pm && hour < 12 {
-            hour += 12;
-        } else if !pm && hour == 12 {
-            hour = 0;
-        }
-    }
-    let dt = RtcDateTime {
-        year: 2000u16 + year as u16,
-        month,
-        day,
-        hour,
-        minute: min,
-        second: sec,
-    };
-    let unix_secs = crate::openai::rtc_to_unix_secs(
-        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
-    );
-    let boot_epoch = unix_secs.saturating_sub(cpu::now_nanos() / 1_000_000_000);
-    // A clock without power gives impossible dates. A guest must not get a time from them.
-    if boot_epoch != 0 && dt.is_date() {
-        RTC_BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Release);
-    }
-    dt
+    parts.extend(s.fan_duty.map(|duty| format!("fan {} %", u32::from(duty) * 100 / 255)));
+    parts.join(", ")
 }

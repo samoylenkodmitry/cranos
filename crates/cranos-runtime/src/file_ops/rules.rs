@@ -46,6 +46,8 @@ pub struct Partition<'a> {
     pub service_keeps_inside: bool,
     /// The service found the memory of a Linux system that sleeps. It opens each disk for reading.
     pub linux_sleeps: bool,
+    /// Reason why Windows closes this volume.
+    pub windows: Option<&'static str>,
 }
 
 /// Finds the file system with this label.
@@ -82,6 +84,9 @@ pub fn access(part: Partition) -> Access {
     }
     if part.linux_sleeps {
         return Access::Closed(ASLEEP);
+    }
+    if let Some(why) = part.windows {
+        return Access::Closed(why);
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,

@@ -3,20 +3,23 @@
 
 A close keeps the memory of a program, so all its windows come back. "Quit" forgets this memory. A
 program that hangs ends after "Force Quit", also one of two programs in a guest. A program whose
-memory CranOS cannot keep gets the close request and stays open while it asks. An X11 program that takes
-no close request ends at once. A guest of an older image ends after its last window. It needs the same
-tools as test_guest_windows_boot.py."""
+memory CranOS cannot keep gets the close request and stays open while it asks. This also holds for a
+program that uses the graphics card itself. An X11 program that takes no close request ends at once. A
+guest of an older image ends after its last window. It needs the same tools as
+test_guest_windows_boot.py."""
 import time
 
 from linux_guest import start_entry
 from test_dock_boot import Dock
-from test_guest_windows_boot import SHARED, run, wait_windows, windows
+from test_guest_windows_boot import SHARED, START, run, wait_windows, windows
 from test_rust_app import Desktop
-from test_shell_boot import turns_off
+from test_shell_boot import TEARDOWN, turns_off
 
 THREE, KEEPS, OLD = range(3)
 MUTE, ASKS = range(2)
 FLAG = "#define SURFACE_META_RESTORES 16ULL"
+OPENS_CARD = "9</dev/dri/card1"
+NO_COPY = "CranOS cannot keep the memory, because the program '{}' in the container holds the graphics card"
 
 
 def without_flag(source):
@@ -103,12 +106,19 @@ def exercise(client, log_path, capture):
     assert titles() == before, (before, titles())
     print("PASS a closed program comes back with all its windows", flush=True)
 
-    # 2. "Quit" ends the program in order and forgets its memory.
+    # 2. "Quit" ends the program in order and forgets its memory. This also holds for a start at once,
+    # while the old run still ends.
+    quit_menu()
+    wait_windows(d, "the end of all windows", lambda ws: not ws)
+    old, session = session, start_entry(d, THREE)
+    wait_windows(d, "three new windows", lambda ws: len(ws) == 3)
+    assert titles() == fresh, titles()
+    ends(old)
+    assert not saved() and not panel("anyway"), (saved(), panel("anyway"))
     quit_menu()
     ends(session)
-    assert not saved() and not panel("anyway"), (saved(), panel("anyway"))
     session = start_entry(d, THREE)
-    wait_windows(d, "three new windows", lambda ws: len(ws) == 3)
+    wait_windows(d, "three new windows again", lambda ws: len(ws) == 3)
     assert titles() == fresh, titles()
     quit_menu()
     ends(session)
@@ -260,6 +270,75 @@ def older_image(client, log_path, capture):
     print(f"PASS the guest of an older image ends {took:.1f} s after its last window", flush=True)
 
 
+def uses_the_card(client, log_path, capture):
+    """CranOS learns only after the close that it cannot copy the memory of this program."""
+    d = Person(client, log_path, capture)
+    session = start_entry(d, 0)
+    wait_windows(d, "the window", lambda ws: len(ws) == 1)
+    fresh = d.titles()
+    d.key("a")
+    d.wait("a key", lambda: d.titles() != fresh)
+    before = d.titles()
+    d.post("/desktop", dict(action="close", app="guest", surface_id=session))
+    line = f"[close] Holds: {NO_COPY.format('twins')}"
+    d.wait("the reason in the log", lambda: line in log_path.read_text(errors="replace"))
+    d.wait("the question", lambda: d.panel("anyway"))
+    assert d.titles() == before, ("the unsaved work is gone", before, d.titles())
+    d.screen("asks")
+    d.click(d.center(d.panel("cancel")[0]))
+    d.wait("no panel", lambda: not d.panel("cancel"))
+    d.key("a")
+    d.wait("a key after the close", lambda: d.titles() != before)
+    d.key("q")
+    wait_windows(d, "the end of the program", lambda ws: not ws)
+    assert not d.get("/vm/snapshots")["snapshots"]
+    print("PASS a program that holds the graphics card asks before it ends", flush=True)
+    leaves_the_card_alone(d, 1)
+
+
+def leaves_the_card_alone(d, index):
+    """The display server stays in the container, so it must not count as a user of the card."""
+    session = start_entry(d, index)
+    wait_windows(d, "the window", lambda ws: len(ws) == 1)
+    fresh = d.titles()
+    d.key("a")
+    d.wait("a key", lambda: d.titles() != fresh)
+    before = d.titles()
+    d.post("/desktop", dict(action="close", app="guest", surface_id=session))
+    wait_windows(d, "the end of the program", lambda ws: not ws)
+    d.wait("the copy", lambda: d.get("/vm/snapshots")["snapshots"])
+    start_entry(d, index)
+    wait_windows(d, "the window again", lambda ws: len(ws) == 1)
+    assert d.titles() == before, ("the program starts fresh", before, d.titles())
+    print("PASS a program keeps its memory on a computer with a graphics card", flush=True)
+
+
+def uses_the_card_at_a_restart(client, log_path, capture):
+    """CranOS cannot ask this program, so a restart waits for the person. This disk has no place for a copy
+    of the memory, so CranOS does not try one."""
+    d = Person(client, log_path, capture)
+
+    def pictures():
+        return d.get("/vm/window")["frames"]
+
+    start_entry(d, 0)
+    d.wait("a picture", pictures, timeout=60)
+    time.sleep(1)
+    reply = d.post("/reboot", {"entry": "0007"})
+    assert reply["waiting_for"] == ["Holds"], reply
+    time.sleep(10)
+    state = d.get("/reboot")
+    assert state["active"] and state["waiting_for"] == ["Holds"], state
+    assert "CranOS cannot ask it to save its work" in str(state["lines"]), state
+    assert TEARDOWN not in log_path.read_text(errors="replace"), "CranOS restarts without a question"
+    d.screen("restart")
+    d.post("/reboot", {"cancel": True})
+    before = pictures()
+    d.key("a")
+    d.wait("a picture after the restart", lambda: pictures() > before)
+    print("PASS a restart waits for a program that holds the graphics card", flush=True)
+
+
 if __name__ == "__main__":
     run(__doc__, [("twins", "Three"), ("keep", "Keeps"), ("keep-old", "Keeps old")], exercise,
         old_server=without_flag)
@@ -270,3 +349,9 @@ if __name__ == "__main__":
     paint = "guest_windows/paint.c"
     run(__doc__, [("mute", "Mute"), ("asks", "Asks")], without_request, allow_reboot=True,
         x11_programs={"mute": (paint, "1", "mute"), "asks": (paint, "2", "asks")})
+    run(__doc__, [("held", "Holds"), ("free", "Free")], uses_the_card, card=True,
+        scripts={"held": START.replace("{arguments}", f"keep {OPENS_CARD}"),
+                 "free": START.replace("{arguments}", "keep")})
+    # An older X11 bridge has no close request, so only a restart can keep the memory.
+    run(__doc__, [("held", "Holds")], uses_the_card_at_a_restart, bridge_source=ignores_close, card=True,
+        x11_programs={"held": (paint, "1", OPENS_CARD)}, allow_reboot=True)

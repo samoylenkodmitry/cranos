@@ -28,11 +28,11 @@ dependencies = [
 
 [[package]]
 name = "cranos-boot-info"
-version = "0.1.0"
+version = "0.22.0"
 
 [[package]]
 name = "cranos-hosted"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-runtime",
  "getrandom",
@@ -51,10 +51,11 @@ dependencies = [
 
 [[package]]
 name = "cranos-runtime"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
  "libm",
+ "lz4_flex",
  "sha2",
 ]
 
@@ -128,6 +129,12 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "memchr"

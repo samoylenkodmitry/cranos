@@ -58,23 +58,23 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
 
 fn native_apps() -> Vec<AppRecord> {
     let mut out: Vec<AppRecord> = [
-        ("chat", "AI Chat"),
-        ("files", "Files"),
-        ("web", "Web"),
-        ("models", "Models & AI"),
-        ("cranvr", "CranVR"),
-        ("kiwix", "Kiwix"),
-        ("triage", "System Settings"),
-        ("terminal", "Terminal"),
-        ("editor", "Code Editor"),
-        ("compose", "Compose Studio"),
+        BuiltinBootApp::Chat,
+        BuiltinBootApp::Files,
+        BuiltinBootApp::Web,
+        BuiltinBootApp::Models,
+        BuiltinBootApp::CranVr,
+        BuiltinBootApp::Kiwix,
+        BuiltinBootApp::Triage,
+        BuiltinBootApp::Terminal,
+        BuiltinBootApp::Editor,
+        BuiltinBootApp::ComposeApp,
     ]
     .into_iter()
-    .map(|(cmd, label)| AppRecord {
-        id: format!("native_{cmd}"),
-        label: String::from(label),
+    .map(|app| AppRecord {
+        id: format!("native_{}", app.id()),
+        label: String::from(app.name()),
         source: AppSource::Native,
-        command: String::from(cmd),
+        command: String::from(app.id()),
         backend: AppBackend::Native,
         container_target: ContainerTarget::Dedicated,
         steam_app_id: None,
@@ -630,6 +630,11 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     (c.profiles.clone(), c.apps.clone(), c.win11_vm_available)
 }
 
+/// Tells whether the last look found a program that does not belong to CranOS.
+pub fn has_installed_programs() -> bool {
+    CACHE.lock().apps.iter().any(|app| app.backend != AppBackend::Native)
+}
+
 /// Returns what the packages say about the files of the installed programs. The last look at the
 /// images found it.
 pub fn program_types() -> Vec<ProgramTypes> {
@@ -701,6 +706,23 @@ fn launch_error(label: &str, stage: &str, raw: &str) -> String {
     cranos_runtime::user_message::app_launch_failure(label, raw)
 }
 
+fn focus_running_binding(
+    binding: cranos_runtime::surface::Binding,
+    catalog_index: Option<usize>,
+    shared: &Rc<RefCell<UiShared>>,
+) {
+    if let Some(window) = live_window::window_of_binding(binding, catalog_index) {
+        let mut s = shared.borrow_mut();
+        s.actions.push(crate::ui::UiAction::FocusV2Window(window));
+        s.notify();
+    } else {
+        let _ = live_window::focus_live_surface(binding);
+        let mut s = shared.borrow_mut();
+        s.desktop.open_or_focus(AppId::Guest);
+        s.notify();
+    }
+}
+
 /// Launches any registered/discovered app (Native, LinuxContainer, LinuxWine, or Windows11Vm).
 pub fn launch_app(
     app_id: &str,
@@ -725,9 +747,13 @@ pub fn launch_app(
                 crate::kprintln!("[apps] '{}' unknown native command '{}'", app.label, app.command);
                 cranos_runtime::user_message::app_launch_failure(&app.label, "unknown native app")
             })?;
-            let id = AppId::from_builtin_boot_app(builtin);
             let mut s = shared.borrow_mut();
-            s.desktop.open_or_focus(id);
+            match AppId::from_builtin_boot_app(builtin) {
+                Some(id) => {
+                    s.desktop.open_or_focus(id);
+                }
+                None => s.actions.push(crate::ui::UiAction::OpenAppInstaller),
+            }
             s.notify();
             Ok(format!("Opened {}", app.label))
         }
@@ -881,17 +907,37 @@ pub fn launch_app(
                     profile_id,
                     ..
                 } => {
-                    if open_file.is_none()
-                        && let Some(binding) =
-                            live_window::running_binding_for_app_and_profile(catalog_index, &profile_id)
-                    {
-                        let _ = live_window::focus_live_surface(binding);
-                        let mut s = shared.borrow_mut();
-                        s.desktop.open_or_focus(AppId::Guest);
-                        s.notify();
-                        return Ok(format!("Focused {}", app.label));
-                    }
                     let temp = system_config::default_temporary(&catalog[catalog_index]);
+                    if open_file.is_none()
+                        && live_window::open_after_quit(catalog_index, temp, Some(&profile_id))
+                    {
+                        return Ok(format!("Launching {}", app.label));
+                    }
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::AppOpen {
+                                has_open_file: open_file.is_some(),
+                            },
+                            temp,
+                        )
+                    {
+                        let binding = live_window::running_binding_for_app_and_profile(
+                            catalog_index,
+                            &profile_id,
+                            saved,
+                        )
+                        .or_else(|| {
+                            saved
+                                .then(|| crate::zygote_bridge::find_home_host(&catalog[catalog_index]))
+                                .flatten()
+                                .filter(|&(_, running)| running)
+                                .map(|(host, _)| host)
+                        });
+                        if let Some(binding) = binding {
+                            focus_running_binding(binding, Some(catalog_index), shared);
+                            return Ok(format!("Focused {}", app.label));
+                        }
+                    }
                     let res = tools::start_guest_with_file_for_profile(
                         Some(catalog_index),
                         temp,
@@ -901,6 +947,11 @@ pub fn launch_app(
                     if res.starts_with("error:") {
                         return Err(launch_error(&app.label, "launch failed", &res));
                     }
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(AppId::Guest);
+                        s.notify();
+                    }
                     Ok(format!("Launching {}", app.label))
                 }
                 ResolvedLinuxPlacement::Synthesized {
@@ -909,14 +960,20 @@ pub fn launch_app(
                     profile_label,
                     temporary,
                 } => {
-                    if open_file.is_none()
-                        && let Some(binding) =
-                            live_window::running_binding_for_profile(&profile_id, entry.program())
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::AppOpen {
+                                has_open_file: open_file.is_some(),
+                            },
+                            temporary,
+                        )
+                        && let Some(binding) = live_window::running_binding_for_profile(
+                            &profile_id,
+                            entry.program(),
+                            saved,
+                        )
                     {
-                        let _ = live_window::focus_live_surface(binding);
-                        let mut s = shared.borrow_mut();
-                        s.desktop.open_or_focus(AppId::Guest);
-                        s.notify();
+                        focus_running_binding(binding, None, shared);
                         return Ok(format!("Focused {}", app.label));
                     }
                     let res = tools::start_custom_guest_entry_for_profile(
@@ -927,6 +984,11 @@ pub fn launch_app(
                     );
                     if res.starts_with("error:") {
                         return Err(launch_error(&app.label, "launch failed", &res));
+                    }
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(AppId::Guest);
+                        s.notify();
                     }
                     Ok(format!("Launching {} in {}", app.label, profile_label))
                 }

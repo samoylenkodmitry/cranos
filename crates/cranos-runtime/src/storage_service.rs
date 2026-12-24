@@ -10,6 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
+use crate::unsaved_files::{Time, Unsaved};
+use crate::windows_disk::WindowsDisk;
 
 /// Maximum simultaneous physical partitions exposed to `storage-service` (`0xD000_8000..0xD000_F000`).
 pub const MAX_STORAGE_PARTITIONS: usize = 8;
@@ -269,6 +271,20 @@ struct PartitionEntry {
     desc: PartitionDesc,
     owner: PartitionOwner,
     service_slot: Option<usize>,
+    /// A service that could write ended without an unmount. The next mount repairs the disk.
+    needs_mount: bool,
+    /// The starts of the service that ended like this, and the times.
+    crashes: Vec<(u64, Time)>,
+}
+
+/// If CranOS can read the files of a volume without the storage service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectRead {
+    Allowed,
+    /// The service writes its last changes to the disk now.
+    AfterUnmount,
+    /// The journal of the disk has changes that only the next mount brings to their place.
+    AfterMount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +336,31 @@ pub enum FileMap {
     Later,
     /// The service could mount the volume only for reading.
     ReadOnly,
+}
+
+/// Decides when the storage service starts again by itself after a crash.
+#[derive(Debug, Default)]
+pub struct Restarts {
+    crashes: Vec<u64>,
+}
+
+impl Restarts {
+    const SECOND: u64 = 1_000_000_000;
+    /// The waits before the next starts. After more crashes one more start does not help.
+    const WAITS: [u64; 3] = [0, 2 * Self::SECOND, 8 * Self::SECOND];
+    /// An older crash does not count.
+    const PERIOD: u64 = 600 * Self::SECOND;
+
+    pub const fn new() -> Self {
+        Self { crashes: Vec::new() }
+    }
+
+    /// Returns the time of the next start, or `None` when the service stays off.
+    pub fn after_crash(&mut self, now_ns: u64) -> Option<u64> {
+        self.crashes.retain(|at| now_ns.saturating_sub(*at) < Self::PERIOD);
+        self.crashes.push(now_ns);
+        Self::WAITS.get(self.crashes.len() - 1).map(|wait| now_ns + wait)
+    }
 }
 
 /// Returns true when each change of an ext4 file system is in its place. After a loss of power the
@@ -378,6 +419,8 @@ pub struct StorageLeaseTable {
     protectors: Vec<u64>,
     /// No partition may change now. See [`crate::sleeping_linux`].
     pub linux_is_asleep: bool,
+    /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
+    pub windows: Vec<(String, WindowsDisk)>,
 }
 
 impl StorageLeaseTable {
@@ -390,7 +433,14 @@ impl StorageLeaseTable {
             last_generation: 0,
             protectors: Vec::new(),
             linux_is_asleep: false,
+            windows: Vec::new(),
         }
+    }
+
+    /// Reason why Windows closes this volume for changes.
+    pub fn closed_by_windows(&self, vol: &str) -> Option<&'static str> {
+        let desc = &self.entries.iter().find(|entry| entry.desc.vol_name == vol)?.desc;
+        self.windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, name == vol))
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -426,6 +476,8 @@ impl StorageLeaseTable {
                 PartitionOwner::HostReadOnly
             },
             service_slot: None,
+            needs_mount: false,
+            crashes: Vec::new(),
         });
         true
     }
@@ -606,17 +658,32 @@ impl StorageLeaseTable {
         }
     }
 
+    /// Returns true when this start of the service has a volume open.
+    pub fn has_mounted(&self, generation: u64) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry.owner, PartitionOwner::StorageService { generation: g, mounted: true, .. } if g == generation)
+        })
+    }
+
+    /// Forgets the partitions of a disk that is gone. Its service gets an error for each request.
+    pub fn remove_disk(&mut self, disk_idx: usize) {
+        self.entries.retain(|entry| entry.desc.disk_idx != disk_idx);
+    }
+
     /// Starts a new `storage-service` generation, leasing up to `MAX_STORAGE_PARTITIONS`
     /// eligible physical partitions exclusively (skipping ESP RW, `LegacyCranvol`, and unknown FS).
-    pub fn claim_partitions_for_service(&mut self) -> (u64, Vec<LeasedPartitionSlot>) {
+    /// The service gets only the partitions of the disks that `takes` names.
+    pub fn claim_partitions_for_service(&mut self, takes: impl Fn(usize) -> bool) -> (u64, Vec<LeasedPartitionSlot>) {
         self.last_generation = self.last_generation.wrapping_add(1).max(1);
         let generation = self.last_generation;
         let mut slots = Vec::new();
-        for entry in &mut self.entries {
+        let by_windows: Vec<bool> =
+            self.entries.iter().map(|entry| self.closed_by_windows(&entry.desc.vol_name).is_some()).collect();
+        for (entry, by_windows) in self.entries.iter_mut().zip(by_windows) {
             if slots.len() >= MAX_STORAGE_PARTITIONS {
                 break;
             }
-            if entry.owner != PartitionOwner::HostReadOnly {
+            if entry.owner != PartitionOwner::HostReadOnly || !takes(entry.desc.disk_idx) {
                 continue;
             }
             if entry.desc.fs_kind.linux_mount_type().is_none() {
@@ -626,7 +693,7 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep;
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);
@@ -670,6 +737,7 @@ impl StorageLeaseTable {
             rw: leased_rw && actual_rw,
             mounted: true,
         };
+        entry.needs_mount = false;
         true
     }
 
@@ -698,9 +766,52 @@ impl StorageLeaseTable {
         }
     }
 
-    /// Releases all partitions belonging to `generation` back to `HostReadOnly` after clean
-    /// `storage-service` shutdown/unmount.
-    pub fn release_service_generation(&mut self, generation: u64) -> usize {
+    /// The service unmounted each volume, so the disks have all changes.
+    pub fn unmounted(&mut self, generation: u64) {
+        for entry in &mut self.entries {
+            if let PartitionOwner::Unmounting { generation: g, mounted, .. } = &mut entry.owner
+                && *g == generation
+            {
+                *mounted = false;
+            }
+            // The guest can end before CranOS reads its answer.
+            if entry.crashes.pop_if(|(crashed, _)| *crashed == generation).is_some() {
+                entry.needs_mount = false;
+            }
+        }
+    }
+
+    /// Returns true when somebody asked the service of this start to end.
+    pub fn is_asked_to_end(&self, generation: u64) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry.owner, PartitionOwner::Unmounting { generation: g, .. } if g == generation)
+        })
+    }
+
+    /// Returns true when a disk has changes that only the next mount brings to their place.
+    pub fn needs_mount(&self) -> bool {
+        self.entries.iter().any(|entry| entry.needs_mount)
+    }
+
+    /// The guest of this start ended. A disk without [`Self::unmounted`] needs the next mount. The lease
+    /// goes on until [`Self::release_service_generation`], because CranOS can have open work for the disk.
+    pub fn service_ended(&mut self, generation: u64, now: Time) {
+        for entry in &mut self.entries {
+            let known = entry.crashes.last().is_some_and(|(crashed, _)| *crashed == generation);
+            if let PartitionOwner::StorageService { generation: g, rw: true, mounted: true }
+            | PartitionOwner::Unmounting { generation: g, rw: true, mounted: true } = entry.owner
+                && g == generation
+                && !known
+            {
+                entry.needs_mount = true;
+                entry.crashes.push((generation, now));
+            }
+        }
+    }
+
+    /// Ends the lease of `generation`.
+    pub fn release_service_generation(&mut self, generation: u64, now: Time) -> usize {
+        self.service_ended(generation, now);
         self.protectors.retain(|&protector| protector != generation);
         let mut released = 0;
         for entry in &mut self.entries {
@@ -725,6 +836,30 @@ impl StorageLeaseTable {
             } => Some((generation, rw)),
             _ => None,
         }
+    }
+
+    /// A direct read of a disk with open changes could find an old file.
+    pub fn direct_read(&self, vol_name: &str) -> DirectRead {
+        let Some(entry) = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name) else {
+            return DirectRead::Allowed;
+        };
+        match entry.owner {
+            PartitionOwner::Unmounting { mounted: true, .. } => DirectRead::AfterUnmount,
+            _ if entry.needs_mount => DirectRead::AfterMount,
+            _ => DirectRead::Allowed,
+        }
+    }
+
+    /// Returns true when a crash of the service can have taken one of these changes.
+    pub fn lost_changes(&self, vol_name: &str, unsaved: Unsaved) -> bool {
+        let entry = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name);
+        entry.is_some_and(|entry| entry.crashes.iter().any(|(_, at)| unsaved.lost_at(*at)))
+    }
+
+    /// The time of the last crash of a service that could write this volume.
+    pub fn last_crash(&self, vol_name: &str) -> Option<Time> {
+        let entry = self.entries.iter().find(|entry| entry.desc.vol_name == vol_name)?;
+        entry.crashes.last().map(|(_, at)| *at)
     }
 
     /// Returns `true` when `vol_name` is leased to `storage-service` (mounted or unmounting)

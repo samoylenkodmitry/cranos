@@ -1,6 +1,7 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
-    network_refresh_failure, windows_vm_failure,
+    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, not_enough_memory,
+    stick_not_opened, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -71,6 +72,7 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
             "Chrome",
             "boot files",
         ),
+        ("Chrome", cranos_runtime::guest_kernel::MISSING, "Chrome", "boot files"),
         (
             "Chrome",
             "fat32 read /EFI/cranos/CRANOSBL.CPO: NotFound",
@@ -97,9 +99,21 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
         ),
         (
             "Galculator",
-            "error: all Linux application slots are in use",
+            "error: too many programs are open. Close one and try again.",
             "Galculator",
             "Close another program",
+        ),
+        (
+            "Firefox",
+            "GPU client limit (4) reached",
+            "Firefox",
+            "Close one",
+        ),
+        (
+            "Galculator",
+            "error: The computer restarts or shuts down. Cancel this first.",
+            "Galculator",
+            "Cancel this first",
         ),
         (
             "Busy",
@@ -287,6 +301,8 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
 
     let gpu = gpu_busy_notice();
     assert_clean_toast(&gpu);
+    assert!(gpu.contains("processor"));
+    assert!(!gpu.contains("Close"));
 
     // Very long app label still stays inside 115 chars with zero newlines.
     let long_label = "A Very Long Application Display Name That Exceeds Normal Width\nExtra";
@@ -316,6 +332,85 @@ fn file_open_status_hides_transport_and_distinguishes_live_file_from_copy() {
 }
 
 #[test]
+fn a_computer_without_a_network_has_one_text() {
+    for raw in [
+        "DNS resolve failed for archlinux.org: no IP/DNS configured (run DHCP first)",
+        "Arch API: DNS resolve failed for archlinux.org: DNS query timed out; AUR: airgap mode active",
+        "no Ethernet NIC ready",
+        "ARP resolve failed for 10.0.2.2",
+    ] {
+        let failure = NetFailure::new(raw);
+        assert_eq!((failure.text, failure.offline), ("No internet connection.", true), "{raw}");
+        assert_eq!(failure.cause, raw);
+    }
+}
+
+#[test]
+fn a_fault_of_one_site_does_not_blame_the_network() {
+    for (raw, text) in [
+        ("DNS resolve failed for nowhere.example: DNS response contained no A record", "This address does not exist."),
+        ("TLS 1.3 TCP connect failed for archlinux.org", "The site does not answer."),
+        ("TCP connection refused by 10.0.2.2:80", "The site does not answer."),
+        ("TLS 1.3 failed for old.example (aes128=InvalidCertificate, aes256=InvalidCertificate)", "CranOS cannot make a safe"),
+        ("Wikipedia HTTP 503", "The site did not give an answer"),
+        ("", "The site did not give an answer"),
+    ] {
+        let failure = NetFailure::new(raw);
+        assert!(failure.text.starts_with(text) && !failure.offline, "{raw}: {failure:?}");
+        for word in ["DNS", "DHCP", "TLS", "TCP", "HTTP"] {
+            assert!(!failure.text.contains(word), "{failure:?}");
+        }
+    }
+}
+
+#[test]
+fn an_install_says_what_works_and_what_is_missing() {
+    let slow = "VLC media player is installed. It cannot use the graphics card, so videos and games can be slow.";
+    for (raw, text) in [
+        ("Installed 'VLC media player' without the GPU, because pkgbuilder.img has no Venus driver", slow),
+        (
+            "Installed 'VLC media player' from the AUR package vlc-git without the GPU, because pkgbuilder.img has no Venus driver",
+            slow,
+        ),
+        ("Installed 'Editor' — ready to launch in Apps", "Editor is installed. The launcher has it."),
+        ("Installed 'Joe's Editor' from the AUR package joe — ready to launch in Apps", "Joe's Editor is installed. The launcher has it."),
+        ("Installing 'vlc' (Arch) into pkg_a.img of 'Editor'...", "Installing vlc"),
+        ("Starting the storage service for the install of 'vlc'.", "Installing vlc"),
+        ("Added 'hunspell-de' to pkg_a.img. It has no application of its own.", "This package has no window of its own, but it is installed: hunspell-de"),
+        ("Cancelled install of 'vlc'", "Cancelled install of 'vlc'"),
+        ("Already installing 'vlc'.", "Already installing 'vlc'."),
+    ] {
+        assert_eq!(install_notice(raw), text, "{raw}");
+    }
+}
+
+#[test]
+fn a_failed_install_does_not_blame_a_site_and_names_no_file() {
+    for (raw, text) in [
+        ("pkgbuilder.img is too old for this install. Build a new one.", "A file of App Installer is too old"),
+        ("STORAGE.CPO is too old for a package from the AUR. Install a new one.", "A file of App Installer is too old"),
+        ("pkgbuilder.img has no Venus driver for the installed container", "App Installer has no graphics driver"),
+        ("The installer did not build tool.img. Add the package on a host.", "App Installer did not make this container"),
+        ("Cannot install 'vlc': the storage service did not start.", "The service that writes to the disk did not start."),
+        ("Install failed: failed to commit transaction (not enough free disk space)", "The disk or the memory is full."),
+        ("Install failed: failed retrieving file 'vlc.pkg' from mirror.example : Could not resolve host", "The packages did not arrive"),
+        ("Install failed: target not found: vlc", "The package is not in the list any more."),
+        ("Install failed: vlc: signature from \"Someone\" is unknown trust", "The package has no valid signature"),
+        ("Install failed: the builder ended without a result (os error 2)", "The install did not work."),
+        ("Install failed: ", "The install did not work."),
+    ] {
+        let notice = install_notice(raw);
+        assert!(notice.starts_with(text), "{raw}: {notice}");
+        assert!(notice.chars().count() <= MAX_TOAST_CHARS && !notice.ends_with("..."), "{notice}");
+        for word in FORBIDDEN_JARGON.iter().chain(&[".img", "the site", "builder", "Venus"]) {
+            assert!(!notice.contains(word), "{raw}: {notice}");
+        }
+        let reason = raw.strip_prefix("Install failed: ").unwrap_or(raw);
+        assert!(notice.starts_with(InstallFailure::new(reason).text), "{raw}: {notice}");
+    }
+}
+
+#[test]
 fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
     let text = file_not_saved("/esp0/CRANCFG.DAT", "NVMe command timeout");
     assert_eq!(text, "The settings will be lost at a restart. The boot disk does not work.");
@@ -330,11 +425,51 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 }
 
 #[test]
+fn a_program_without_memory_does_not_start_and_names_both_sizes() {
+    let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
+    let linux = app_launch_failure("Notes", &not_enough_memory(512 << 20, 62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 512 MB of memory and 62 MB is free. Close another program.");
+    let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
+    assert_clean_toast(&near);
+    assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");
+}
+
+#[test]
 fn an_ended_program_has_its_name_and_no_word_about_the_start() {
     assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
     for name in ["", "Two\nlines", &"long name ".repeat(30)] {
         let title = app_ended(name);
         assert_clean_toast(&title);
         assert!(!title.contains("start"), "{title:?}");
+        assert_clean_toast(&home_closed(name));
     }
+    assert_eq!(home_closed("KeePassXC"), "KeePassXC cannot open its saved files");
+}
+
+#[test]
+fn a_stick_that_does_not_open_says_what_to_do() {
+    for (raw, text) in [
+        ("all SMP pool slots are busy", "Too many programs are open. Close one of them"),
+        ("no physical arena for micro-VM", "The memory is low. Close a program"),
+        ("out of 2 MiB frames", "The memory is low. Close a program"),
+        ("fat32 read /esp/EFI/cranos/STORAGE.CPO: not found", "Reinstall the CranOS boot files"),
+        ("invalid storage-service bzImage", "Reinstall the CranOS boot files"),
+        ("storage-service requires host LAPIC preemption timer", "hardware virtualization is off"),
+        ("something else", "Open the stick again"),
+    ] {
+        let said = stick_not_opened(raw);
+        assert!(said.contains(text), "{raw}: {said}");
+        assert!(!said.contains(raw));
+    }
+}
+
+#[test]
+fn a_click_that_starts_nothing_names_the_program_and_the_reason() {
+    let full = did_not_start("Program 7", "error: too many programs are open. Close one and try again.");
+    assert_clean_toast(&full);
+    assert_eq!(full, "Program 7 did not start: too many programs are open. Close one and try again.");
+    let long = did_not_start(&"x".repeat(300), &"y ".repeat(300));
+    assert_clean_toast(&long);
+    assert!(did_not_start("", "It ended.").starts_with("The program did not start"));
 }

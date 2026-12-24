@@ -378,8 +378,7 @@ pub fn tell(shared: &Shared) {
         None => return,
     };
     if let Some(notice) = notice {
-        // Three sentences need more time than a usual notice.
-        shared.borrow_mut().desktop.show_toast(notice.into(), cpu::now_nanos() + 12_000_000_000);
+        shared.borrow_mut().desktop.notices.list.ask(notice, crate::system_ui::DIAGNOSTICS, cpu::now_nanos());
     }
     if notice.is_some() || (changed && shared.borrow().desktop.is_visible(AppId::Triage)) {
         shared.borrow_mut().notify();

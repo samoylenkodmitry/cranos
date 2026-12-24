@@ -13,11 +13,13 @@ import gzip
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 
-from build import CHROME_TYPES, LINK_DEFAULTS, LINK_ENTRY, MESSAGE_SERVICE, build_compositor, build_notify
+from build import (CHROME_TYPES, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS, LINK_ENTRY, MESSAGE_SERVICE,
+                   NO_BUTTONS, build_compositor, build_notify)
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
@@ -54,6 +56,32 @@ TEXTS = {
 LINKS = {
     "cranos/share/applications/cranos-open.desktop": LINK_ENTRY,
     "cranos/share/applications/mimeapps.list": LINK_DEFAULTS,
+}
+
+
+def dconf_file(key, value):
+    """Return a dconf database with one text (a GVDB file: header, hash table, one item, value)."""
+    name, data = key.encode(), value.encode() + b"\0\0s"
+    number = 5381
+    for byte in name:
+        number = (number * 33 + byte) & 0xffffffff
+    table, end = 24, 24 + 8 + 4 + 24
+    value_at = -(-(end + len(name)) // 8) * 8
+    header = struct.pack("<6I", 0x72615647, 0x746e6169, 0, 0, table, end)
+    bucket = struct.pack("<3I", 0, 1, 0)
+    item = struct.pack("<3IHcx2I", number, 0xffffffff, end, len(name), b"v", value_at, value_at + len(data))
+    return (header + bucket + item + name).ljust(value_at, b"\0") + data
+
+
+# The desktop draws the title bar, so a program that draws one of its own puts no buttons there.
+# launch.sh gives these defaults to each program. A value in the home of a person stays in effect.
+# GTK reads settings.ini. GSettings keeps its values in dconf, or in a file when the image has no dconf.
+TITLE_BARS = {
+    "cranos/window/gtk-3.0/settings.ini": GTK3_NO_BUTTONS.encode(),
+    "cranos/window/gtk-4.0/settings.ini": GTK4_NO_BUTTONS.encode(),
+    "cranos/window/gsettings": f"[org/gnome/desktop/wm/preferences]\nbutton-layout='{NO_BUTTONS}'\n".encode(),
+    "cranos/window/dconf-profile": b"user-db:user\nfile-db:/mnt/cranos/window/dconf\n",
+    "cranos/window/dconf": dconf_file("/org/gnome/desktop/wm/preferences/button-layout", NO_BUTTONS),
 }
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
@@ -128,6 +156,9 @@ def entries(programs):
         lines.append(f"{path} {need}")
     for path, text in LINKS.items():
         files[f"tools/{path}"] = (text.encode(), 0o100644)
+        lines.append(f"{path} launch.sh")
+    for path, data in TITLE_BARS.items():
+        files[f"tools/{path}"] = (data, 0o100644)
         lines.append(f"{path} launch.sh")
     service = "cranos/bus/org.freedesktop.Notifications.service"
     files[f"tools/{service}"] = (MESSAGE_SERVICE.encode(), 0o100644)

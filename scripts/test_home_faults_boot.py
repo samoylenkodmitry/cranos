@@ -151,7 +151,8 @@ class Test:
         return found
 
     def reports(self):
-        return re.findall(r"vm_log='REPORT (.*?) \w+ ended with", self.log.read_text(errors="replace"))
+        # The message for the person has only the report. The log of the guest can have more lines before it.
+        return re.findall(r"exited with status \d+: REPORT (.*?) \w+ ended with", self.log.read_text(errors="replace"))
 
     def start(self, index=0):
         self.known = len(self.reports())

@@ -9,15 +9,18 @@
 //!    From here on every change removes the number.
 //! 3. The next start sends [`STEP_ASK`] before it touches the folder.
 //!
+//! Another system on this computer can use the volume between two starts of CranOS. The service then
+//! compares the files with the state at the close. A program waits for this with a [`Question`].
+//!
 //! The service handles all requests of the desktop and of the programs in one order. So this order
 //! alone decides whether a change came before or after the copy.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::storage_rpc::RpcTicket;
+use crate::storage_rpc::{RpcTicket, VfsMessage};
 use crate::surface::Binding;
-use crate::vfs_bridge::{STATUS_ENOENT, STATUS_OK};
+use crate::vfs_bridge::{STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_OK};
 
 pub const STEP_ASK: u32 = 0;
 pub const STEP_WATCH: u32 = 1;
@@ -26,6 +29,12 @@ pub const STEP_FORGET: u32 = 3;
 
 /// A close does not wait longer for the storage service. The program ends without a number then.
 pub const WATCH_NS: u64 = 1_000_000_000;
+
+/// The person hears of a longer check of the files.
+pub const CHECK_NS: u64 = 1_000_000_000;
+
+/// The pause before the same question.
+pub const ASK_AGAIN_NS: u64 = 5_000_000;
 
 /// A folder on a volume of the storage service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +79,7 @@ enum State {
 struct Home {
     id: Binding,
     folder: Folder,
+    lasts: bool,
     state: State,
 }
 
@@ -97,10 +107,17 @@ pub enum Kept {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Watched {
     pub save: Save,
-    /// The service watches the folder, so a copy has a use.
-    pub ok: bool,
+    /// The answer of the service. `None` came too late.
+    pub status: Option<i16>,
     /// Nobody waits for the reply of this ticket any more.
     pub left: Option<RpcTicket>,
+}
+
+impl Watched {
+    /// The service watches the folder, so a copy has a use.
+    pub fn ok(&self) -> bool {
+        self.status == Some(STATUS_OK)
+    }
 }
 
 /// The running programs with a home folder.
@@ -112,8 +129,15 @@ impl Homes {
         Self(Vec::new())
     }
 
-    pub fn open(&mut self, id: Binding, folder: Folder) {
-        self.0.push(Home { id, folder, state: State::None });
+    /// `lasts`: the volume of the folder still knows the numbers after a restart of the computer.
+    pub fn open(&mut self, id: Binding, folder: Folder, lasts: bool) {
+        self.0.push(Home { id, folder, lasts, state: State::None });
+    }
+
+    /// False when a copy of this program is worthless after a restart. True for a program without a home
+    /// folder.
+    pub fn lasts(&self, surface: u64) -> bool {
+        self.0.iter().all(|h| h.id.surface != surface || h.lasts)
     }
 
     /// The program ended. The service forgets a watch that led to no copy. Nobody waits for the reply
@@ -184,9 +208,9 @@ impl Homes {
             if status.is_none() && now_ns < until_ns {
                 continue;
             }
-            let ok = status == Some(STATUS_OK);
-            home.state = if ok { State::Watched(number) } else { State::Refused };
-            ends.push(Watched { save, ok, left: status.is_none().then_some(ticket) });
+            let end = Watched { save, status, left: status.is_none().then_some(ticket) };
+            home.state = if end.ok() { State::Watched(number) } else { State::Refused };
+            ends.push(end);
         }
         ends
     }
@@ -219,6 +243,8 @@ pub enum Start {
     New,
     /// Somebody changed the folder after the copy.
     Changed,
+    /// The service cannot tell whether a file changed.
+    Stale,
     /// The storage service did not answer or it is too old.
     Unknown,
 }
@@ -231,6 +257,7 @@ impl Start {
             (None | Some(0), _) => Self::New,
             (Some(number), Some(STATUS_OK)) => Self::Continue(number),
             (_, Some(STATUS_ENOENT)) => Self::Changed,
+            (_, Some(STATUS_ESTALE)) => Self::Stale,
             _ => Self::Unknown,
         }
     }
@@ -240,7 +267,41 @@ impl Start {
         match self {
             Self::Continue(_) | Self::New => None,
             Self::Changed => Some(alloc::format!("{label} started fresh, because its files changed.")),
+            Self::Stale => Some(alloc::format!("{label} started fresh, because its files may have changed.")),
             Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
         }
+    }
+}
+
+/// The line in the log after a comparison. `reply` has the time in microseconds and the number of entries.
+pub fn compared(label: &str, reply: &VfsMessage) -> Option<String> {
+    (reply.arg1 > 0)
+        .then(|| alloc::format!("{label}: CranOS compared {} entries of its home in {} ms.", reply.arg1, reply.arg0 / 1000))
+}
+
+/// The wait for an answer to [`STEP_ASK`]. It has no end, because a fresh start would lose the text of the
+/// person.
+pub struct Question {
+    began_ns: u64,
+    told: bool,
+}
+
+impl Question {
+    pub fn new(now_ns: u64) -> Self {
+        Self { began_ns: now_ns, told: false }
+    }
+
+    /// The service still checks the files. The desktop asks again after [`ASK_AGAIN_NS`].
+    pub fn goes_on(status: i16) -> bool {
+        status == STATUS_EAGAIN
+    }
+
+    /// Tells the person once why the program does not open yet.
+    pub fn notice(&mut self, label: &str, now_ns: u64) -> Option<String> {
+        if self.told || now_ns.saturating_sub(self.began_ns) < CHECK_NS {
+            return None;
+        }
+        self.told = true;
+        Some(alloc::format!("CranOS checks the files of {label}. It opens after that."))
     }
 }

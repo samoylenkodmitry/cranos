@@ -78,3 +78,20 @@ fn deliver_if_due_preserves_deadline_when_rejected_and_advances_once_accepted() 
     assert!(!t.deliver_if_due(1019, || true));
     assert!(t.deliver_if_due(1020, || true));
 }
+
+#[test]
+fn linux_stops_the_timer_and_the_guest_can_sleep() {
+    let mut t = Timer::new(1_193_182);
+    assert!(!t.runs());
+    program(&mut t, 0x34, 4_773, 0);
+    assert!(t.runs());
+    assert!(t.deliver_if_due(4_773, || true));
+    assert!(t.runs(), "a clock with a period goes on");
+    // Linux takes the timer of the CPU and stops this one. A last interrupt follows.
+    program(&mut t, 0x30, 0, 5_000);
+    assert!(t.runs());
+    assert!(!t.deliver_if_due(5_000 + 65_536, || false));
+    assert!(t.runs(), "the interrupt still waits");
+    assert!(t.deliver_if_due(5_000 + 65_536, || true));
+    assert!(!t.runs());
+}

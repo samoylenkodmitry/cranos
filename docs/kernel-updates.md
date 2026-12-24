@@ -97,9 +97,10 @@ of the changes, because a later file can name an earlier one. Several changes
 of the same file in a row become one write. All readers get the new contents
 from the queue. The writer tries a change a second time after an error. After
 the second error the desktop shows a message. A restart waits for the queue.
-The answer to a remote request waits for the change that the request made. A
-kernel update, a driver and a stored tool still write while the desktop core
-waits.
+The answer to a remote request waits for the change that the request made. Kernel updates
+run cooperatively through the same background write queue (with chunked SHA-256 verification
+and without stalling the desktop core); a driver and a stored tool still write while the
+desktop core waits.
 
 A [host test](../crates/cranos-runtime/tests/esp_volume.rs) runs this code on
 a model of a drive with a write cache. It cuts the power before each command.

@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use cranos_runtime::session_end::Goal;
 use cranos_runtime::system_config::BootApp;
+use cranos_runtime::user_message::NetFailure;
 use cranos_runtime::volume_path::volume_kind;
 
 use crate::ext4::FsDirEntry;
@@ -19,7 +20,7 @@ use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 
 pub const TOP_BAR_H: f32 = 30.0;
 pub const DOCK_AREA_H: f32 = 74.0;
-pub const TITLE_BAR_H: f32 = 34.0;
+pub const TITLE_BAR_H: f32 = 28.0;
 pub const MIN_WIN_W: f32 = 460.0;
 pub const MIN_WIN_H: f32 = 300.0;
 pub const TILE_GAP: f32 = 10.0;
@@ -79,6 +80,7 @@ impl AppId {
         self as usize
     }
 
+    /// Name of the window in the log, in the API and in the tests. The screen shows [`Self::name`].
     pub const fn title(self) -> &'static str {
         match self {
             Self::Chat => "AI Chat",
@@ -95,20 +97,11 @@ impl AppId {
         }
     }
 
-    /// Name for window titles, the menu bar, menus and the dock.
+    /// The one name that a person reads, in each window, menu and page.
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Chat => "AI Chat",
-            Self::Kiwix => "Kiwix",
-            Self::Files => "Files",
-            Self::Editor => "Code Studio",
-            Self::Web => "Web Search",
-            Self::Models => "Models",
-            Self::Triage => "System Settings",
-            Self::Terminal => "Terminal",
-            Self::ComposeApp => "Scripts",
-            Self::Guest => "Containers",
-            Self::CranVr => "CranVR",
+        match self.to_builtin_boot_app() {
+            Some(app) => app.name(),
+            None => "Containers",
         }
     }
 
@@ -192,9 +185,10 @@ impl AppId {
         }
     }
 
-    pub const fn from_builtin_boot_app(app: cranos_runtime::system_config::BuiltinBootApp) -> Self {
+    /// The program with a window of its own. App Installer is a page of System Settings.
+    pub const fn from_builtin_boot_app(app: cranos_runtime::system_config::BuiltinBootApp) -> Option<Self> {
         use cranos_runtime::system_config::BuiltinBootApp;
-        match app {
+        Some(match app {
             BuiltinBootApp::Chat => Self::Chat,
             BuiltinBootApp::Kiwix => Self::Kiwix,
             BuiltinBootApp::Files => Self::Files,
@@ -205,7 +199,8 @@ impl AppId {
             BuiltinBootApp::Terminal => Self::Terminal,
             BuiltinBootApp::ComposeApp => Self::ComposeApp,
             BuiltinBootApp::CranVr => Self::CranVr,
-        }
+            BuiltinBootApp::Installer => return None,
+        })
     }
 }
 
@@ -1091,10 +1086,10 @@ impl Default for EditorUiState {
             is_asm,
             dirty: false,
             ram_files: Vec::new(),
-            output: String::from("Click Run to execute CranScript or Ring-3 x86_64 assembly."),
+            output: String::from("Press Run to start the script or the x86 program."),
             output_ok: true,
             last_error: String::new(),
-            status: String::from("Ready (Ring-3 W^X)"),
+            status: String::from("Ready"),
         };
         s.load_source(name, src, is_asm);
         s.dirty = false;
@@ -1118,8 +1113,20 @@ impl EditorUiState {
         self.status = alloc::format!(
             "{} lines ({})",
             lines.len(),
-            if is_asm { "x86_64 Ring-3" } else { "CranScript" }
+            if is_asm { "x86" } else { "script" }
         );
+    }
+
+    /// Names of the files that a restart deletes: the ones in memory and the changed text in the window.
+    pub fn files_in_memory(&self) -> Vec<String> {
+        let mut names: Vec<_> =
+            crate::cranscript::ram_list().iter().map(|(path, _)| String::from(path.trim_start_matches("/ram/"))).collect();
+        let template = EDITOR_TEMPLATES.iter().any(|(.., source)| *source == self.source);
+        let name = self.filename.trim_start_matches("/ram/");
+        if self.dirty && !template && !names.iter().any(|known| known == name) {
+            names.push(name.into());
+        }
+        names
     }
 }
 
@@ -1132,6 +1139,15 @@ pub struct WebUiState {
     pub results: Vec<SearchResult>,
     pub page_url: String,
     pub page_text: String,
+    /// Why the last page or search did not come. A new one clears it.
+    pub failure: Option<NetFailure>,
+}
+
+impl WebUiState {
+    pub fn failed(&mut self, raw_reason: &str) {
+        self.status.clear();
+        self.failure = Some(NetFailure::new(raw_reason));
+    }
 }
 
 impl Default for WebUiState {
@@ -1139,10 +1155,11 @@ impl Default for WebUiState {
         Self {
             engine: String::from("auto"),
             query: String::new(),
-            status: String::from("Type a search query or an https:// URL (Mozilla root CA verified)."),
+            status: String::new(),
             results: Vec::new(),
             page_url: String::new(),
             page_text: String::new(),
+            failure: None,
         }
     }
 }
@@ -1377,6 +1394,7 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let take = raw.len().min(max_bytes);
         return Ok((raw[..take].to_vec(), total));
     }
+    crate::storage_bridge::may_read_direct(p)?;
     if volume_kind(p) == Some("ntfs") {
         if max_bytes <= 4 * 1024 * 1024 {
             return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);
@@ -1618,7 +1636,8 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             alloc::format!(
-                "CranOS v0.22 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
+                "{} | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
+                crate::RELEASE,
                 crate::smp::physical_cores(),
                 m.total_bytes / (1024 * 1024),
                 m.allocated_bytes / (1024 * 1024),

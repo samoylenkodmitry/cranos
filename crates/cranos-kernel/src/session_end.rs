@@ -113,6 +113,10 @@ pub fn take_show() -> Option<UiAction> {
 
 /// The guest of a program and the window for its question. A program without own windows has none.
 fn window_of(id: u64) -> Option<(Binding, Option<HostWindowId>)> {
+    if id == WINDOWS {
+        let (guest, _, _) = live_window::fixed_mode_guest()?;
+        return Some((guest, live_window::front_window(guest, None)));
+    }
     let one_of = QUITS.lock().iter().find(|quit| quit.id == id).and_then(|quit| quit.one_of);
     let (guest, launch) = match one_of {
         Some((guest, launch)) => (guest, Some(launch)),
@@ -146,6 +150,11 @@ pub fn quit(surface: u64) {
     end_program(surface, None, None);
 }
 
+/// Ends the running UEFI / Windows guest via ACPI power button (when ready) or the Force Quit panel.
+pub fn quit_windows() {
+    end_program(WINDOWS, None, None);
+}
+
 /// Quits one program of a guest. The other programs of this guest go on.
 pub fn quit_one_of(guest: Binding, launch: u32) {
     let id = ONE_OF | guest.surface << 32 | u64::from(launch);
@@ -155,6 +164,13 @@ pub fn quit_one_of(guest: Binding, launch: u32) {
 /// Quits a program. Then it starts again. See [`start_fresh`].
 pub fn relaunch(surface: u64, app: usize) {
     end_program(surface, None, Some(app));
+}
+
+/// Starts a program after the end of a run that a person has quit. Returns false for a run without a Quit.
+pub fn start_after_quit(surface: u64, app: usize) -> bool {
+    let mut quits = QUITS.lock();
+    let quit = quits.iter_mut().find(|quit| quit.id == surface);
+    quit.map(|quit| quit.relaunch = Some(app)).is_some()
 }
 
 fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>) {
@@ -170,7 +186,7 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
     let mut end = SessionEnd::new();
     if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
         quits.push(Quit { id, one_of, end, relaunch });
-        if one_of.is_none() {
+        if one_of.is_none() && id != WINDOWS {
             FRESH.lock().push(id);
         }
     }
@@ -189,20 +205,50 @@ pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
 /// [`tools::start_guest`].
 pub fn start_fresh(app: usize) -> String {
     if let Some(entry) = live_window::catalog().get(app) {
-        forget_memory(&memory_name(entry));
+        let name = memory_name(entry);
+        crate::prepare::start_fresh(entry);
+        delete_memory(&name);
     }
     tools::start_guest(Some(app), false)
 }
 
-/// The name of the kept memory of a program.
+/// The name of the kept memory of a program. Programs with one home have one guest and one name.
 pub fn memory_name(entry: &Entry) -> String {
+    if crate::app_registry::shares_home(entry)
+        && let Some(host) = entry.group_host()
+    {
+        return own_name(&host);
+    }
+    own_name(entry)
+}
+
+/// All names that a copy of this program can have: alone and with the other programs of its home. The
+/// profiles and the catalog do not change at the same moment.
+pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> + use<> {
+    let host = entry.group_host().filter(|host| host.home_dir.is_some());
+    [Some(own_name(entry)), host.map(|host| own_name(&host))].into_iter().flatten()
+}
+
+/// The name of one program, also when it shares its guest with others.
+pub fn own_name(entry: &Entry) -> String {
     use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
     let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
     let home = home.and_then(|path| path.service_path()).map(|(volume, path)| format!("/{volume}{path}"));
-    app_slot(&container_key(entry), home.as_deref())
+    let group = entry.share_group.as_deref().filter(|_| entry.program() == "zygote");
+    let key = group.map_or_else(|| container_key(entry), |group| format!("{}+{group}", container_key(entry)));
+    app_slot(&key, home.as_deref())
 }
 
 fn forget_memory(name: &str) {
+    crate::prepare::look_again();
+    // A program without a home starts from its prepared copy again.
+    if crate::vm_snapshot_host::is_prepared(name) {
+        return;
+    }
+    delete_memory(name);
+}
+
+pub fn delete_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }
@@ -242,9 +288,8 @@ pub fn poll_quits() {
         end_one_of(guest, launch, step);
     }
     for app in starts {
-        let answer = start_fresh(app);
-        if let Some(why) = answer.strip_prefix("error:") {
-            zygote_bridge::set_notice(why.trim().into());
+        if let Some(text) = tools::start_error(Some(app), &start_fresh(app)) {
+            zygote_bridge::set_notice(text);
         }
     }
 }
@@ -355,8 +400,14 @@ pub fn poll() -> Option<Goal> {
     let programs = programs();
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
         match storage_bridge::poll_last_eject() {
-            // The last pictures and changes of the settings go to the FAT volumes.
-            Disks::Clean if crate::vr_captures::is_saving() || crate::fat32::is_saving() => Disks::Saving,
+            // The last pictures, settings, and kernel updates go to the FAT volumes.
+            Disks::Clean
+                if crate::vr_captures::is_saving()
+                    || crate::fat32::is_saving()
+                    || crate::boot_slots::is_busy() =>
+            {
+                Disks::Saving
+            }
             disks => disks,
         }
     } else {
@@ -376,7 +427,11 @@ fn leave() {
     }
     SAVES_DISKS.store(false, Ordering::Release);
     storage_bridge::forget_last_eject();
-    if let Outcome::OutOfTime(names) = STATE.lock().outcome() {
+    let state = STATE.lock();
+    if !matches!(state.outcome(), Outcome::None) {
+        crate::card_test::forget();
+    }
+    if let Outcome::OutOfTime(names) = state.outcome() {
         crate::kprintln!("[session] no restart. Still open: {}", names.join(", "));
     }
 }
@@ -402,6 +457,7 @@ fn run(steps: Vec<Step>) {
                     crate::home_mark::write_files(id);
                 }
             }),
+            Step::End(WINDOWS) => stop(WINDOWS),
             Step::End(id) => with_guest(id, |guest| {
                 if !zygote_bridge::request_shutdown(guest) && !live_window::end_display(guest) {
                     tools::close_guest(guest.instance, true);
@@ -459,7 +515,18 @@ fn programs() -> Vec<Program> {
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
     if svm_uefi::is_running() {
-        out.push(without_window(WINDOWS, "Windows".into(), Way::Request));
+        let way = if svm_uefi::accepts_graceful_shutdown() { Way::Request } else { Way::Nothing };
+        let (name, picture) = live_window::fixed_mode_guest()
+            .map_or_else(|| (String::from("Windows"), None), |(_, name, frames)| (name, Some(frames)));
+        out.push(Program {
+            id: WINDOWS,
+            name,
+            way,
+            alive_ns: now,
+            open: true,
+            ignores_end: false,
+            picture,
+        });
     }
     if file_ops::is_busy() {
         out.push(without_window(FILES, "The change in Files".into(), Way::Nothing));
@@ -475,13 +542,14 @@ fn program(guest: Running) -> Program {
         Way::Nothing
     } else if guest.asks_windows || !guest.open {
         Way::Request
-    } else if zygote_bridge::is_zygote_host(guest.id) {
-        // The display program of an older Linux image. A copy of the memory of a shared guest would not
-        // have the table of its programs, so CranOS makes none.
-        Way::Signal
     } else {
-        let keeps = crate::home_mark::can_keep(guest.id.surface);
-        Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
+        let keeps = crate::home_mark::can_keep_over_restart(guest.id.surface) && crate::vm_snapshot_store::is_open();
+        if !keeps && zygote_bridge::is_zygote_host(guest.id) {
+            // Its supervisor asks each program.
+            Way::Signal
+        } else {
+            Way::Snapshot { kept: keeps }
+        }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };
@@ -528,12 +596,16 @@ pub fn status_json() -> String {
 /// Works on `POST /reboot` and `POST /poweroff` and returns the answer. Nobody sits at the computer, so
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
-    let RemoteEnd::Begin(goal) = wish else {
-        cancel(SESSION);
-        return status_json();
-    };
     let names = programs().into_iter().map(|program| program.name).collect();
-    match request(goal, Origin::Remote) {
+    let (goal, begun) = match wish {
+        RemoteEnd::Cancel => {
+            cancel(SESSION);
+            return status_json();
+        }
+        RemoteEnd::Begin(goal) => (goal, request(goal, Origin::Remote)),
+        RemoteEnd::TestCard(test) => (Goal::Restart { entry: None }, crate::card_test::ask(test)),
+    };
+    match begun {
         Ok(()) => remote_answer(goal, names),
         Err(why) => format!("{}\n", serde_json::json!({"ok": false, "error": why})),
     }

@@ -24,7 +24,7 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::storage_rpc::{
-    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket,
+    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{DEFAULT_SLICE_US, InitialVcpuState};
@@ -139,6 +139,24 @@ pub fn give_order(surface_id: u64, order: Order) -> bool {
     true
 }
 
+/// Lets all processors of a guest stand still, or lets them go on. Returns false before its first
+/// instruction.
+pub fn set_still(surface_id: u64, still: bool) -> bool {
+    app_slot(surface_id).inspect(|&slot| pool::set_still(slot, still)).is_some()
+}
+
+/// A processor of this guest runs now.
+pub fn works_now(surface_id: u64) -> bool {
+    app_slot(surface_id).is_some_and(pool::works_now)
+}
+
+/// A guest that nobody waits for uses the processors after all others.
+pub fn set_background(surface_id: u64, background: bool) {
+    if let Some(slot) = app_slot(surface_id) {
+        pool::set_background(slot, background);
+    }
+}
+
 fn app_slot(surface_id: u64) -> Option<usize> {
     (0..MAX_SMP_APP_SLOTS).find(|&i| {
         SMP_APP_ACTIVE[i].load(Ordering::Acquire)
@@ -175,9 +193,11 @@ enum ExitStat {
     Xsetbv = 11,
     HaltPollHit = 12,
     IpiSkipped = 13,
+    /// A halted vCPU goes on at once. A high number shows a condition that nothing clears.
+    HaltWake = 14,
 }
 
-const EXIT_STAT_COUNT: usize = 14;
+const EXIT_STAT_COUNT: usize = 15;
 
 #[derive(Default)]
 struct LocalExitCounts([u64; EXIT_STAT_COUNT]);
@@ -225,7 +245,7 @@ pub(crate) fn record_ipi_skipped() {
 
 fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> String {
     format!(
-        "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{}}}",
+        "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{},\"halt_wake\":{}}}",
         stats.load(ExitStat::Intr),
         stats.load(ExitStat::Vintr),
         stats.load(ExitStat::Hlt),
@@ -240,6 +260,7 @@ fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> St
         stats.load(ExitStat::Xsetbv),
         stats.load(ExitStat::HaltPollHit),
         stats.load(ExitStat::IpiSkipped).saturating_add(extra_ipi_skipped),
+        stats.load(ExitStat::HaltWake),
     )
 }
 
@@ -570,12 +591,11 @@ impl VcpuNotify {
 }
 
 /// Host hypercall request proxied synchronously from an AP vCPU to BSP for drivers
-/// that remain BSP-only (`xhci` USB CDC-NCM, `nvgpu_exec` UI GPU XRGB import, CMOS fallback).
-/// Network (`HC_NET_*`), window (`HC_WINDOW_*` / `HC_VENUS_PRESENT`), and calibrated
+/// that remain BSP-only (`xhci` USB CDC-NCM, `nvgpu_exec` UI GPU XRGB import).
+/// Network (`HC_NET_*`), window (`HC_WINDOW_*` / `HC_VENUS_PRESENT`), and
 /// `HC_CLOCK` execute directly on the calling AP core without waiting for BSP UI redraws.
 enum ProxyRequest {
     None,
-    Clock,
     UsbNetTransfer {
         id: Binding,
         buf: *mut u8,
@@ -675,12 +695,6 @@ impl BspVmProxy {
         let mut out_val = u64::MAX;
         match req {
             ProxyRequest::None => {}
-            ProxyRequest::Clock => {
-                let rtc = crate::power::rtc_utc();
-                out_val = crate::openai::rtc_to_unix_secs(
-                    rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,
-                );
-            }
             ProxyRequest::UsbNetTransfer { id, buf, len, send } => {
                 let page = unsafe { core::slice::from_raw_parts_mut(buf, len) };
                 if !send && crate::net::usb::is_owner(id) && !crate::net::usb::readable(id) {
@@ -722,9 +736,7 @@ impl BspVmProxy {
 }
 
 struct BspPendingVfs {
-    vcpu_id: u8,
-    cr3: u64,
-    gva: u64,
+    req: PooledVfsReq,
     max_payload: usize,
     out_magic: u32,
     ticket: RpcTicket,
@@ -833,20 +845,26 @@ fn poll_pooled_vfs(
                             finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
                             return true;
                         }
+                        crate::vfs_ro::DesktopDispatch::Later { .. } => {
+                            shared.pooled_vfs.lock().put_back(req);
+                            return false;
+                        }
                         crate::vfs_ro::DesktopDispatch::StorageService(fwd) => {
                             let op = fwd.opcode();
                             match fwd.submit(req.binding) {
                                 Ok((ticket, pending_reply)) => {
                                     *pending = Some(BspPendingVfs {
-                                        vcpu_id: req.vcpu_id,
-                                        cr3: req.cr3,
-                                        gva: req.gva,
+                                        req,
                                         max_payload,
                                         out_magic,
                                         ticket,
                                         pending_reply,
                                         completed: false,
                                     });
+                                }
+                                Err(STATUS_NOT_SENT) => {
+                                    shared.pooled_vfs.lock().put_back(req);
+                                    return false;
                                 }
                                 Err(status) => {
                                     let reply = crate::vfs_ro::VfsReply {
@@ -881,23 +899,28 @@ fn poll_pooled_vfs(
     }
 
     if let Some(cur) = pending.as_mut()
-        && let Some(res) = crate::storage_bridge::poll_vfs2_rpc(cur.ticket)
+        && let Some(res) = crate::storage_bridge::poll_guest_rpc(cur.ticket)
     {
         cur.completed = true;
         let mut cur = pending.take().expect("pending checked");
+        if res == Err(STATUS_NOT_SENT) {
+            shared.pooled_vfs.lock().put_back(cur.req);
+            cur.pending_reply.not_sent();
+            return progressed;
+        }
         let reply = cur.pending_reply.finish(res);
         let ret = unsafe {
             write_vfs_ro_reply(
                 &shared.mem,
-                cur.cr3,
-                cur.gva,
+                cur.req.cr3,
+                cur.req.gva,
                 cur.max_payload,
                 cur.out_magic,
                 &reply,
             )
         }
         .unwrap_or(u64::MAX);
-        finish_pooled_vfs(slot_idx, shared, cur.vcpu_id, ret);
+        finish_pooled_vfs(slot_idx, shared, cur.req.vcpu_id, ret);
         progressed = true;
     }
 
@@ -942,6 +965,13 @@ pub(crate) struct SmpDevices<'a> {
     pub guest_cr4: u64,
 }
 
+impl SmpDevices<'_> {
+    /// The old timer will give an interrupt and the guest wants it.
+    fn pit_runs(&self) -> bool {
+        self.pit.runs() && self.pic_icw_step == 0 && self.pic_vec_base >= 0x20 && self.pic_imr & 1 == 0
+    }
+}
+
 pub(super) struct SmpShared<'a> {
     slot: SmpSlot,
     pooled_slot: Option<usize>,
@@ -968,7 +998,8 @@ pub(super) struct SmpShared<'a> {
     pub(crate) npt_gen: AtomicU64,
     has_deferred_frees: AtomicBool,
     deferred_frees: SpinMutex<Vec<(u64, u64)>>,
-    pub(crate) vcpu0_pit_unmasked: AtomicBool,
+    /// The old timer of the guest will give an interrupt. vCPU 0 looks at it each millisecond.
+    pub(crate) vcpu0_pit_runs: AtomicBool,
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
     blk_wait: ReplyWait,
     pub(crate) stop: AtomicBool,
@@ -1158,6 +1189,14 @@ impl<'a> SmpShared<'a> {
     fn wake_vcpu0(&self, sender_vcpu: u8, local_exits: &mut LocalExitCounts) {
         if sender_vcpu != 0 && !self.wake_vcpu0_from_host() {
             local_exits.inc(ExitStat::IpiSkipped);
+        }
+    }
+
+    /// The guest changed the old timer or its line. vCPU 0 can sleep without a timer now.
+    fn note_pit(&self, dev: &SmpDevices<'_>, sender_vcpu: u8, local_exits: &mut LocalExitCounts) {
+        let runs = dev.pit_runs();
+        if !self.vcpu0_pit_runs.swap(runs, Ordering::SeqCst) && runs {
+            self.wake_vcpu0(sender_vcpu, local_exits);
         }
     }
 
@@ -2002,15 +2041,12 @@ pub(super) unsafe fn run_vcpu_slice(
                     && (!shared.gpu_service_ctrl
                         || !crate::gpu_bridge::is_service_hypercall_active()
                         || crate::gpu_bridge::has_service_hypercall_wake());
-                let need_dev_poll = msi_pending
-                    || shared.has_free_blk_reply()
-                    || (eventinj_free
-                        && (gpu_ctrl_needs_poll
-                            || shared
-                                .venus_grant
-                                .is_some_and(crate::gpu_bridge::has_guest_work_for_grant)
-                            || shared.vcpu0_pit_unmasked.load(Ordering::Acquire)
-                            || shared.vcpu0_dev_irq_hint.swap(false, Ordering::AcqRel)));
+                let hinted = cranos_runtime::ap_service::look_at_devices(&shared.vcpu0_dev_irq_hint, eventinj_free, || {
+                    gpu_ctrl_needs_poll
+                        || shared.venus_grant.is_some_and(crate::gpu_bridge::has_guest_work_for_grant)
+                        || shared.vcpu0_pit_runs.load(Ordering::Acquire)
+                });
+                let need_dev_poll = hinted || msi_pending || shared.has_free_blk_reply();
                 if need_dev_poll {
                 let mut dev = shared.devices.lock();
                 if !shared.blk_wait.is_taken() {
@@ -2091,6 +2127,9 @@ pub(super) unsafe fn run_vcpu_slice(
                         } else {
                             false
                         };
+                        if pit_fired {
+                            shared.vcpu0_pit_runs.store(d.pit_runs(), Ordering::Release);
+                        }
                         if !pit_fired && pic_ok {
                             if let Some(irq) = pending_device_irq(
                                 &d.mmio_bus,
@@ -2141,7 +2180,7 @@ pub(super) unsafe fn run_vcpu_slice(
                 && (!shared.gpu_service_ctrl
                     || !crate::gpu_bridge::is_service_hypercall_active());
             let need_1ms_poll = vcpu_id == 0
-                && (gpu_ctrl_needs_1ms || shared.vcpu0_pit_unmasked.load(Ordering::Acquire));
+                && (gpu_ctrl_needs_1ms || shared.vcpu0_pit_runs.load(Ordering::Acquire));
 
             if halted {
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
@@ -2169,6 +2208,7 @@ pub(super) unsafe fn run_vcpu_slice(
                     };
                     let check_now = core::arch::x86_64::_rdtsc();
                     if check_wake(check_now) {
+                        local_exits.inc(ExitStat::HaltWake);
                         continue;
                     }
                     if let Some(ap_idx) = pool_ap_idx
@@ -2630,13 +2670,15 @@ pub(super) unsafe fn run_vcpu_slice(
                                     // Handled by PCI Type-1 passthrough bus.
                                 } else if port == 0x43 {
                                     dev.pit.control(byte, core::arch::x86_64::_rdtsc());
+                                    shared.note_pit(&dev, vcpu_id, local_exits);
                                 } else if port == 0x40 {
                                     dev.pit.write(byte, core::arch::x86_64::_rdtsc());
+                                    shared.note_pit(&dev, vcpu_id, local_exits);
                                 } else if port == 0x20 {
                                     if (byte & 0x10) != 0 {
                                         dev.pic_icw_step = 1;
                                         dev.pic_has_icw4 = (byte & 1) != 0;
-                                        shared.vcpu0_pit_unmasked.store(false, Ordering::Release);
+                                        shared.note_pit(&dev, vcpu_id, local_exits);
                                     }
                                 } else if port == 0x21 {
                                     match dev.pic_icw_step {
@@ -2648,18 +2690,13 @@ pub(super) unsafe fn run_vcpu_slice(
                                         3 => dev.pic_icw_step = 0,
                                         _ => dev.pic_imr = byte,
                                     }
-                                    let pit_active = dev.pic_icw_step == 0
-                                        && dev.pic_vec_base >= 0x20
-                                        && (dev.pic_imr & 1) == 0;
-                                    shared
-                                        .vcpu0_pit_unmasked
-                                        .store(pit_active, Ordering::Release);
+                                    shared.note_pit(&dev, vcpu_id, local_exits);
                                     let mut peek = dev.next_device_irq;
-                                    if pit_active
-                                        || pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek)
-                                            .is_some()
+                                    if pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek)
+                                        .is_some()
                                     {
-                                        shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
+                                        shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
+                                        shared.wake_vcpu0(vcpu_id, local_exits);
                                     }
                                 } else {
                                     let d = &mut *dev;
@@ -3033,13 +3070,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             break;
                         }
                         HC_CLOCK => {
-                            let val = crate::power::unix_secs_fast().unwrap_or_else(|| {
-                                shared
-                                    .proxy
-                                    .call(ap.host_apic_id, ProxyRequest::Clock, &shared.stop)
-                                    .unwrap_or(u64::MAX)
-                            });
-                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RAX, crate::local_time::guest_answer(regs.rcx));
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
@@ -3066,7 +3097,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 }
                                 if hc == HC_AUDIO_RECV {
                                     let dst = core::slice::from_raw_parts_mut(host as *mut u8, len);
-                                    return Some(crate::audio::read_mic_pcm(dst) as u64);
+                                    return Some(crate::audio::read_mic_pcm(id.surface, dst) as u64);
                                 }
                                 let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
                                 crate::net::guest::transfer(id, page, hc == HC_NET_SEND)
@@ -3209,15 +3240,12 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                         }
                         HC_SNAPSHOT_POLL => {
-                            if let Some(Window::Application(id, ..)) = shared.window {
-                                crate::live_window::note_snapshot_poll(id);
-                            }
-                            let val = match shared.pooled_slot {
-                                Some(slot_idx) if slot_idx < MAX_SMP_APP_SLOTS => {
-                                    SMP_APP_SAVE_ORDER[slot_idx].take()
-                                }
-                                _ => 0,
+                            let id = match shared.window {
+                                Some(Window::Application(id, ..)) => Some(id),
+                                _ => None,
                             };
+                            let order = shared.pooled_slot.and_then(|slot| SMP_APP_SAVE_ORDER.get(slot));
+                            let val = crate::home_mark::guest_asks(id, order, regs.rbx, regs.rcx);
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
@@ -3939,8 +3967,9 @@ async fn freeze_and_drain_pooled_vfs(
     let ended =
         || crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire);
     // A snapshot cannot hold a request that the disk works on. The other requests stay in the
-    // queue of the guest. vCPU 0 starts them after the snapshot.
-    shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
+    // queue of the guest. vCPU 0 starts them after the snapshot. The guest is frozen, so it wakes then.
+    shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
+    shared.wake_vcpu0_from_host();
     while !shared.pump_blk(&mut shared.devices.lock(), false) {
         if ended() {
             return (FreezeVfsAction::DeclineSnapshot, None);
@@ -4016,8 +4045,13 @@ unsafe fn perform_pooled_snapshot_capture(
         }
         FreezeVfsAction::NeedDrain | FreezeVfsAction::DeclineSnapshot => false,
     };
-    if !vfs_ready {
-        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: a file or disk request did not end");
+    let group = match shared.window {
+        Some(Window::Application(id, ..)) if vfs_ready && copy => crate::zygote_bridge::saved(id),
+        _ => Ok(None),
+    };
+    let declined = if vfs_ready { group.as_ref().err().copied() } else { Some("a file or disk request did not end") };
+    if let Some(reason) = declined {
+        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: {reason}");
         SMP_APP_SAVE_ORDER[slot_idx].clear();
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
@@ -4165,6 +4199,7 @@ unsafe fn perform_pooled_snapshot_capture(
             app_key,
             image,
             home_write_seq,
+            group: group.unwrap_or_default(),
         };
         (dev_snap, plat)
     };
@@ -4229,6 +4264,7 @@ unsafe fn perform_pooled_snapshot_capture(
                         key: store_key,
                         image_size,
                         home_write_seq: store_home_seq,
+                        prepared: crate::live_window::is_hidden(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire)),
                     });
                 }
             }
@@ -4270,8 +4306,6 @@ pub(crate) async fn run_smp_guest<'a>(
         (ReservationMode::Pooled { active: true, .. }, SmpSlot::App(i)) => Some(i),
         _ => None,
     };
-    // Seed the lock-free UTC epoch anchor on BSP so `HC_CLOCK` runs directly on AP cores.
-    let _ = crate::power::rtc_utc();
     if args.direct_gpu || args.gpu_service_ctrl || args.venus_grant.is_some() {
         crate::power::pre_spin_for_gpu_workload();
     }
@@ -4364,11 +4398,7 @@ pub(crate) async fn run_smp_guest<'a>(
         npt_gen: AtomicU64::new(0),
         has_deferred_frees: AtomicBool::new(false),
         deferred_frees: SpinMutex::new(Vec::new()),
-        vcpu0_pit_unmasked: AtomicBool::new(
-            restore_bundle
-                .as_ref()
-                .is_some_and(|(s, _)| (s.manifest.device.pic_master_imr & 1) == 0),
-        ),
+        vcpu0_pit_runs: AtomicBool::new(args.devices.pit_runs()),
         vcpu0_dev_irq_hint: AtomicBool::new(true),
         blk_wait: ReplyWait::new(),
         devices: SpinMutex::new(args.devices),
@@ -4392,6 +4422,7 @@ pub(crate) async fn run_smp_guest<'a>(
             SMP_APP_INSTANCES[slot_idx].store(id.instance, Ordering::Release);
             SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
         }
+        pool::set_background(slot_idx, args.surface.is_some_and(|id| crate::live_window::is_hidden(id.surface)));
         SMP_APP_SAVE_ORDER[slot_idx].open(capture_cfg.as_ref().is_some_and(|cfg| cfg.copies));
         if let Some(vg) = args.venus_grant {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.

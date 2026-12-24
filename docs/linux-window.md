@@ -1,6 +1,8 @@
 # Linux applications on the CranOS desktop
 
-The launcher opens the window **Containers**. It lists the installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
+The [container model](architecture.md#the-container-model) applies to every Linux app. The launcher shows installed apps in **Containers**. Each app runs in a dedicated or shared AMD SVM guest. CranOS can reuse a running group, fork the shared Linux snapshot or resume a kept program. Some launches still require a [cold guest boot](architecture.md#implementation-gaps).
+
+CranOS manages the windows. Minimizing a window keeps the app running. Closing one app leaves the other apps in its group running. A temporary container discards its temporary files when it ends. An app can use a saved home without keeping its memory. A language model is optional.
 
 ## Installed Linux applications
 
@@ -14,7 +16,7 @@ python3 scripts/linux_app/build.py --out dist/linux/apps \
   --zim /path/to/archlinux_en_all_maxi_2026-10.zim --article Steam --calculator
 ```
 
-The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the SVM guest kernel and initramfs. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs `/boot/vmlinuz-linux-lts` and the generated `/cranos/desktop.img`. The catalog selects one application per line.
+The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the initramfs. The [Linux kernel](guest-kernel.md) is in the EFI. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs the generated `/cranos/desktop.img`. The catalog selects one application per line.
 
 ```text
 desktop chrome Google Chrome
@@ -36,7 +38,7 @@ python3 scripts/linux_app/arch_pkg.py \
 
 The packager reads the package's `.desktop` metadata for the default display name and executable (overridable via `--label` and `--exec`), walks the transitive `pacman` runtime closure (including virtual `Provides` providers), strips host state (`/etc`, `/home`, `/root`, `/var`, docs, locales, and any symlink chain resolving outside allowed paths), and writes an isolated per-app ext4 image. Pass `--web <kernel-release>`, `--venus <mesa-dir>`, `--home <32-hex-uuid>`, `--ram <MiB>`, `--vcpus <1..8>`, or `--x11` to grant explicit capabilities per container. Use `--replace` to update an existing entry with the same `(image, program, render, vrbus, openvr)` identity; an existing `+home=<id>` binding is preserved on `--replace` unless explicitly changed with `--home` or removed with `--clear-home`.
 
-GTK programs and Chrome draw their own title bar. The GNOME default shows only the close button there. Both builders add defaults to the image, so such a title bar has the three buttons of the desktop at its left end. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 gets the value from `/etc/gtk-4.0/settings.ini`. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
+The desktop draws the title bar with its three buttons for each program, also for one that draws a bar of its own. The guest gives each program the default "no buttons" for its own bar. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 takes `gtk-decoration-layout` from its file `settings.ini`. [launch.sh](../scripts/linux_app/launch.sh) sets both defaults at the start of each guest, so an image from an older builder has them too. The files come with the [guest tools](#guest-tools). Both builders also put the defaults into a new image. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
 
 Both builders write the picture of each program to `apps/<program>.icon` in the image. The picture comes from the `Icon=` line of the `.desktop` file. The builder prefers a PNG of 128 pixels, then a larger PNG, then an SVG, then a smaller PNG. The file holds the text `CRANICO1`, the width and the height as two 32-bit little-endian numbers, then 128 rows of 128 pixels with four bytes for red, green, blue and alpha. A picture with another shape keeps its shape and gets clear borders. A small picture keeps its size. `rsvg-convert` from the librsvg package draws the picture. It gets the file through its input, so the file cannot name other files. It has a limit of 10 seconds and 1 GiB. A missing tool or a bad picture gives an image without this file. The build goes on.
 
@@ -51,8 +53,10 @@ The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with 
 The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and builds the new image. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
 
 ```sh
-python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts
+python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts --venus "$VENUS"
 ```
+
+Set `VENUS` to a folder with the extracted Arch package vulkan-virtio. Without `--venus` the new programs get no graphics card.
 
 pacman requires a valid Arch signature on every downloaded package. Arch does not sign its package databases. The builder makes a new GnuPG home from the public Arch keyring and copies only its public files into the image. It does not read `/etc/pacman.d/gnupg`. The installer rejects a package after any signature failure. It then writes no image. The receipt and the App Installer show the error from pacman.
 
@@ -126,7 +130,8 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
-- The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
+- The [common system](architecture.md#how-cranos-shares-linux) contains the guest tools. An update to those tools replaces one checkpoint before the first new app starts. The first click can wait for that work. The checkpoint has no dependency on the set of installed apps.
+- The common system fixes the virtual RAM map and processor count at preparation time. The checkpoint includes up to eight virtual CPUs. The first process sets its CPU affinity from the launch profile. A six-CPU game and a two-CPU calculator can inherit different CPU masks from the same checkpoint. The guest still sees the full online CPU count. The `+ram` setting cannot shrink the address map of a managed clone. Each VM allocates private pages on demand. A saved session can still resume with its previous settings.
 
 The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start. Its image has none of the commands from the archive.
 
@@ -178,7 +183,9 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 
 - The first launch starts one guest for the group. Each other application of the group starts in this guest. The guest ends after its last application.
 - An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered window to the top.
-- The close control of the window asks all applications to end. After 10 seconds it stops the guest.
+- The close control of the window keeps the memory of the guest with all its applications. The next launch of one application brings the guest back as it was, also after a restart. An application that did not run then starts in it.
+- CranOS cannot keep the guest while an application starts or ends. The close waits for it. After its limit it asks the applications to end.
+- Quit asks all applications to end and keeps nothing. After 10 seconds it stops the guest.
 - A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
 - A guest gets a live grant for a file from Files. It cannot open a copy of a file.
 - A dedicated launch and a temporary launch do not use the home of the group. Wine, Steam and a container with one application keep their own guest.
@@ -198,7 +205,7 @@ A program opens an `http`, `https` or `mailto` address with `xdg-open` or its ow
 - A link waits while a menu or a dialog of the desktop is open. After 30 seconds it ends.
 - The grants of a container stay the same. A sender without a network permission gets no answer from the page.
 
-A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
+A closed program can come back from its kept memory. The page of the container in Settings has the switch "Keep programs after a close". It is on for each new container. With the switch off a closed program ends, and CranOS never saves its memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 
@@ -307,7 +314,7 @@ A Linux program uses the existing x86-64 `vmmcall` interface. The program puts t
 | `0xc4a00001` | The same operation uses a guest physical address in RBX. |
 | `0xc4a00002` | RAX returns one input event. An empty queue returns zero and yields the guest to the desktop. |
 
-The maximum frame size is 1920 by 1080. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
+The maximum frame size is 3840 by 2160. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
 
 Each input event uses the high 16 bits for the kind. The next 24 bits hold A. The low 24 bits hold B. The queue holds 128 events. Consecutive motion samples coalesce. A loss of focus clears old input.
 
@@ -322,9 +329,11 @@ Each input event uses the high 16 bits for the kind. The next 24 bits hold A. Th
 
 The host handles window controls. Closing the foreground surface cancels Linux even when the program has stopped polling. The runtime retains the existing guest execution limits.
 
-A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
+The display server of the guest tells each Wayland program that the desktop draws the title bar. It uses the protocol `xdg-decoration` and the one of KDE, `org_kde_kwin_server_decoration`, which GTK 3 and GTK 4 read. Each window has the state "tiled" at all four sides, so a program draws square corners and no shadow. The desktop shows the picture inside of the window geometry only. It cuts off a shadow outside of it. A window of a Windows program keeps the title bar of Windows.
 
-The first picture of a program gives its window the size. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
+A Wayland program can also have buttons of its own or a bar that moves its window. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
+
+The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner. The desktop tells each program the size of the work area and the place of its windows. The program then opens its menus inside of the work area.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 
@@ -337,6 +346,37 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 ```
 
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
+
+### Guest tests on GitHub
+
+The workflow [Guest test](../.github/workflows/guest-test.yml) runs one test with real Linux programs in CranOS on a GitHub runner. It starts only by hand. The branch can have no pull request.
+
+```sh
+gh workflow run guest-test.yml -f branch=my-branch -f test=test_guest_windows_boot.py
+gh run list --workflow guest-test.yml --limit 1
+gh run download RUN_ID --dir result
+```
+
+The workflow builds the EFI from the branch. A second run of the same commit takes the EFI of the first one. The results are the output of the test, the log of CranOS and the pictures. GitHub keeps them for three days.
+
+| Path for the arguments | Content |
+| :--- | :--- |
+| `dist/cranos.efi` | EFI of the branch |
+| `guest/desktop.img` | Image with the GTK 3 and GTK 4 demos, KeePassXC, Firefox and Chromium. The folder `guest` serves as `--bundle`. |
+| `guest/vmlinuz`, `guest/CRANOSBL.CPO` | Guest kernel `linux-lts` of Arch Linux and the initial file system from the branch |
+| `result/` | Everything in this folder comes back as a result. |
+
+The default arguments are `--efi dist/cranos.efi --kernel guest/vmlinuz --initrd guest/CRANOSBL.CPO --bundle guest --capture result/pictures`. Another test gets its own arguments with `-f args='...'`. Spaces separate the arguments, and quotes have no meaning.
+
+The image comes from a cache. The source of `main` builds a new one each week. A test of the image builder needs another way.
+
+CranOS starts guests only on an AMD processor with SVM. A runner has AMD or Intel by chance. A job on Intel ends after some seconds, and the workflow starts it again at most four times. At most four runs work at a time. The next ones wait.
+
+These runs are emulator results. They cannot do the following:
+
+- They measure no times, because CranOS and its guests run inside of a virtual machine of GitHub.
+- They have no graphics card. A program draws with the processor. A test must start the display server with `--no-vulkan --drm /dev/null`, as `test_guest_windows_boot.py` does.
+- They have 4 processors and 15 GB of memory for everything.
 
 
 ## Steam VR through the CranOS host

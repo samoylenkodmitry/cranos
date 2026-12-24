@@ -7,7 +7,7 @@ use core::cell::RefCell;
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::{Action, IconButton};
 use cranos_shell::icons::Symbol;
-use cranos_shell::theme::palette;
+use cranos_shell::theme::{canvas, palette};
 use cranpose::{WindowModifierExt, key, prelude::*, rememberWindowStateAt};
 use cranpose_ui::{Point, Size};
 
@@ -137,10 +137,6 @@ pub fn WindowFrame(
     shared: Rc<RefCell<UiShared>>,
     content: impl Fn() + 'static,
 ) {
-    let is_csd = id == AppId::Guest
-        && floating
-        && !maximized
-        && crate::live_window::is_client_decorated();
     let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
     bind_builtin_window_state(id, win_state);
     let layout_rev = shared.borrow().desktop.layout_rev;
@@ -202,7 +198,7 @@ pub fn WindowFrame(
         }))
     };
     let active = shared.borrow().desktop.shows_active(win_state, focused);
-    let bar = (!is_csd).then(|| Bar {
+    let bar = Some(Bar {
         title: crate::shell_ui::window_name(id),
         detail: subtitle,
         active,
@@ -215,7 +211,12 @@ pub fn WindowFrame(
         drag: title_drag(id, movable, floating, dragging, current, &shared),
         inset: if id == AppId::Guest { 96.0 } else { 80.0 },
     });
-    let fill = if id == AppId::Guest { palette().content } else { palette().window };
+    let fill = match id {
+        AppId::Guest => palette().content,
+        // Its cards and texts have fixed colors for a dark background.
+        AppId::CranVr => canvas(),
+        _ => palette().window,
+    };
     let content = Rc::new(content);
     let body = Action::new(move || {
         let focus = Rc::clone(&shared);

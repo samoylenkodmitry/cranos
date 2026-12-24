@@ -672,21 +672,21 @@ dependencies = [
 
 [[package]]
 name = "cranos-boot"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
 ]
 
 [[package]]
 name = "cranos-boot-info"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "hex",
 ]
 
 [[package]]
 name = "cranos-hosted"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-runtime",
  "getrandom 0.4.4",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "cranos-kernel"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
  "cranos-llm",
@@ -744,20 +744,21 @@ dependencies = [
 
 [[package]]
 name = "cranos-llm"
-version = "0.1.0"
+version = "0.22.0"
 
 [[package]]
 name = "cranos-runtime"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
  "libm",
+ "lz4_flex",
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "cranos-shell"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-runtime",
  "cranpose",
@@ -770,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "cranos-user"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-runtime",
  "cranos-window",
@@ -787,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "cranos-window"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranpose-ui",
 ]

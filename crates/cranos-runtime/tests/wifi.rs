@@ -1200,6 +1200,7 @@ fn controller_failed_key_install_aborts_fail_closed_and_enforces_wpa2_tx_rx() {
             _bssid: [u8; 6],
             _aid: u16,
             _beacon_interval: u16,
+            _link: cranos_runtime::wifi::frame::AssocLinkConfig,
         ) -> Result<(), String> {
             Ok(())
         }
@@ -1493,6 +1494,7 @@ fn controller_rng_scoped_to_wpa2_and_deferred_until_backoff_deadline() {
             _bssid: [u8; 6],
             _aid: u16,
             _beacon_interval: u16,
+            _link: cranos_runtime::wifi::frame::AssocLinkConfig,
         ) -> Result<(), String> {
             Ok(())
         }
@@ -1664,4 +1666,203 @@ fn controller_rng_scoped_to_wpa2_and_deferred_until_backoff_deadline() {
     });
     assert_eq!(wpa2_rng_calls, 2);
     assert_eq!(wpa2_ctrl.mlme().state(), MlmeState::Scanning);
+}
+
+#[test]
+fn wifi_ht_vht_negotiation_assoc_ies_and_qos_encap() {
+    use cranos_runtime::wifi::frame::{
+        AssocLinkConfig, ChannelWidth, FC_FROM_DS, FC_SUBTYPE_ASSOC_RESP, FC_SUBTYPE_BEACON,
+        FC_SUBTYPE_QOS_DATA, FC_TO_DS, FC_TYPE_DATA, FC_TYPE_MGMT, HT_CAP_LDPC, HT_CAP_RX_STBC_1SS,
+        HT_CAP_SGI_20, HT_CAP_SGI_40, HT_CAP_SUPP_WIDTH_40, MgmtResponse, SecondaryChannel,
+        VHT_CAP_MAX_AMPDU_SHIFT, VHT_CAP_RX_LDPC, VHT_CAP_RX_STBC_1SS, VHT_CAP_SGI_80, WifiMode,
+        build_assoc_req, decap_80211_data_to_eth_frames, encap_eth_to_80211_qos_data,
+        parse_beacon_or_probe, parse_mgmt_response,
+    };
+
+    let bssid = [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33];
+    let sta_mac = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+
+    let append_ht_ies = |buf: &mut Vec<u8>, pri_ch: u8, sco_byte: u8, mcs: [u8; 2]| {
+        let mut ht_cap = [0u8; 26];
+        let caps: u16 =
+            HT_CAP_LDPC | HT_CAP_SUPP_WIDTH_40 | HT_CAP_SGI_20 | HT_CAP_SGI_40 | HT_CAP_RX_STBC_1SS;
+        ht_cap[0..2].copy_from_slice(&caps.to_le_bytes());
+        ht_cap[2] = (5 << 2) | 3;
+        ht_cap[3] = mcs[0];
+        ht_cap[4] = mcs[1];
+        buf.push(45);
+        buf.push(26);
+        buf.extend_from_slice(&ht_cap);
+
+        let mut ht_op = [0u8; 22];
+        ht_op[0] = pri_ch;
+        ht_op[1] = sco_byte;
+        buf.push(61);
+        buf.push(22);
+        buf.extend_from_slice(&ht_op);
+    };
+    let append_vht_ies = |buf: &mut Vec<u8>, mcs_map: u16, op_width: u8, seg0: u8| {
+        let mut vht_cap = [0u8; 12];
+        let caps: u32 =
+            VHT_CAP_RX_LDPC | VHT_CAP_SGI_80 | VHT_CAP_RX_STBC_1SS | (7 << VHT_CAP_MAX_AMPDU_SHIFT);
+        vht_cap[0..4].copy_from_slice(&caps.to_le_bytes());
+        vht_cap[4..6].copy_from_slice(&mcs_map.to_le_bytes());
+        vht_cap[8..10].copy_from_slice(&mcs_map.to_le_bytes());
+        buf.push(191);
+        buf.push(12);
+        buf.extend_from_slice(&vht_cap);
+
+        let vht_op = [op_width, seg0, 0, 0xFF, 0xFF];
+        buf.push(192);
+        buf.push(5);
+        buf.extend_from_slice(&vht_op);
+    };
+    let append_wmm_ie = |buf: &mut Vec<u8>| {
+        buf.extend_from_slice(&[221, 7, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x01, 0x00]);
+    };
+
+    // 1) 5 GHz channel 100 (5500 MHz), 80 MHz VHT 2x2 AP (center 106, SCA + 40 MHz allowed)
+    let mut beacon = Vec::new();
+    beacon.extend_from_slice(&(FC_TYPE_MGMT | FC_SUBTYPE_BEACON).to_le_bytes());
+    beacon.extend_from_slice(&0u16.to_le_bytes());
+    beacon.extend_from_slice(&[0xFF; 6]);
+    beacon.extend_from_slice(&bssid);
+    beacon.extend_from_slice(&bssid);
+    beacon.extend_from_slice(&0u16.to_le_bytes());
+    beacon.extend_from_slice(&[0u8; 8]); // timestamp
+    beacon.extend_from_slice(&100u16.to_le_bytes()); // beacon interval
+    beacon.extend_from_slice(&0x0401u16.to_le_bytes()); // ESS
+    beacon.extend_from_slice(&[0, 5, b'V', b'h', b't', b'A', b'p']);
+    beacon.extend_from_slice(&[1, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C]);
+    append_ht_ies(&mut beacon, 100, 0x05, [0xFF, 0xFF]); // SCA (1) | sta_width_40 (4)
+    append_vht_ies(&mut beacon, 0xFFFA, 1, 106); // 80 MHz, center 106, 2SS MCS 0..9
+    append_wmm_ie(&mut beacon);
+
+    let bss = parse_beacon_or_probe(&beacon, 5500, -45, 1_000).expect("5 GHz VHT beacon");
+    assert!(bss.wmm);
+    assert!(bss.ht.is_some());
+    assert!(bss.vht.is_some());
+
+    // AssocReq must include HT Cap (45), VHT Cap (191), and WMM (221).
+    let assoc_req = build_assoc_req(&bss, sta_mac, 7, None);
+    let mut ie_ids = Vec::new();
+    let mut off = 28usize; // 24 hdr + 2 cap + 2 listen_interval
+    while off + 2 <= assoc_req.len() {
+        let id = assoc_req[off];
+        let len = assoc_req[off + 1] as usize;
+        ie_ids.push(id);
+        if id == 45 {
+            assert_eq!(len, 26);
+            // SMPS disabled (bits 2..3 == 3) and 2SS MCS 0..15 advertised
+            let cap = u16::from_le_bytes([assoc_req[off + 2], assoc_req[off + 3]]);
+            assert_eq!((cap >> 2) & 0x3, 3);
+            assert_eq!(&assoc_req[off + 5..off + 7], &[0xFF, 0xFF]);
+        }
+        off += 2 + len;
+    }
+    assert!(ie_ids.contains(&45), "AssocReq missing HT Capabilities IE");
+    assert!(ie_ids.contains(&191), "AssocReq missing VHT Capabilities IE");
+    assert!(ie_ids.contains(&221), "AssocReq missing WMM Info IE");
+
+    // AssocResp confirming VHT + HT (omitting VHT Op to test Beacon fallback for center_freq_seg0)
+    let mut assoc_resp = Vec::new();
+    assoc_resp.extend_from_slice(&(FC_TYPE_MGMT | FC_SUBTYPE_ASSOC_RESP).to_le_bytes());
+    assoc_resp.extend_from_slice(&0u16.to_le_bytes());
+    assoc_resp.extend_from_slice(&sta_mac);
+    assoc_resp.extend_from_slice(&bssid);
+    assoc_resp.extend_from_slice(&bssid);
+    assoc_resp.extend_from_slice(&0u16.to_le_bytes());
+    assoc_resp.extend_from_slice(&0x0401u16.to_le_bytes());
+    assoc_resp.extend_from_slice(&0u16.to_le_bytes()); // status 0
+    assoc_resp.extend_from_slice(&(0xC000u16 | 9).to_le_bytes()); // AID 9
+    append_ht_ies(&mut assoc_resp, 100, 0x05, [0xFF, 0xFF]);
+    append_vht_ies(&mut assoc_resp, 0xFFFA, 1, 106);
+    append_wmm_ie(&mut assoc_resp);
+
+    let MgmtResponse::AssocResp { aid, wmm, ht, vht, .. } =
+        parse_mgmt_response(&assoc_resp).expect("AssocResp")
+    else {
+        panic!("expected AssocResp");
+    };
+    assert_eq!(aid, 9);
+    let link = AssocLinkConfig::negotiate(&bss, wmm, ht, vht);
+    assert_eq!(link.mode, WifiMode::Vht);
+    assert_eq!(link.width, ChannelWidth::Mhz80);
+    assert_eq!(link.vht_center_chan, 106);
+    assert!(link.qos && link.sgi_80 && link.rx_ldpc && link.rx_stbc);
+    assert_eq!(link.max_phy_mbps(2), 866);
+    assert_eq!(link.max_phy_mbps(1), 433);
+
+    // 2) AP declines HT/VHT in AssocResp (no HT/VHT IEs) -> graceful fallback to Legacy 20 MHz 54 Mbps
+    let legacy = AssocLinkConfig::negotiate(&bss, false, None, None);
+    assert_eq!(legacy.mode, WifiMode::Legacy);
+    assert_eq!(legacy.width, ChannelWidth::Mhz20);
+    assert_eq!(legacy.max_phy_mbps(2), 54);
+
+    // 2b) Quirky AP with empty MCS masks or invalid 80 MHz center channel fails closed to safe modes.
+    let mut empty_ht = ht.unwrap();
+    empty_ht.rx_mcs_mask = [0, 0];
+    assert_eq!(
+        AssocLinkConfig::negotiate(&bss, true, Some(empty_ht), vht).mode,
+        WifiMode::Legacy
+    );
+    let mut empty_vht = vht.unwrap();
+    empty_vht.rx_mcs_map = 0xFFFF;
+    let fallback_ht = AssocLinkConfig::negotiate(&bss, true, ht, Some(empty_vht));
+    assert_eq!(fallback_ht.mode, WifiMode::Ht);
+    assert_eq!(fallback_ht.width, ChannelWidth::Mhz40);
+    let mut bad_center = vht.unwrap();
+    bad_center.center_freq_seg0 = 155; // invalid for primary ch 100
+    let fallback_40 = AssocLinkConfig::negotiate(&bss, true, ht, Some(bad_center));
+    assert_eq!(fallback_40.mode, WifiMode::Vht);
+    assert_eq!(fallback_40.width, ChannelWidth::Mhz40);
+    // AssocResp omitting HT Op / VHT Op still inherits op channel geometry from the scanned Beacon.
+    let mut ht_no_op = ht.unwrap();
+    ht_no_op.has_op = false;
+    let mut vht_no_op = vht.unwrap();
+    vht_no_op.has_op = false;
+    let inherited = AssocLinkConfig::negotiate(&bss, true, Some(ht_no_op), Some(vht_no_op));
+    assert_eq!(inherited.mode, WifiMode::Vht);
+    assert_eq!(inherited.width, ChannelWidth::Mhz80);
+    assert_eq!(inherited.vht_center_chan, 106);
+
+    // 3) 2.4 GHz HT 40 MHz AP -> AssocReq omits VHT IE, link negotiates HT 40 MHz 300 Mbps
+    let mut bss_24 = bss.clone();
+    bss_24.channel = 6;
+    bss_24.freq_mhz = 2437;
+    let assoc_24 = build_assoc_req(&bss_24, sta_mac, 8, None);
+    let mut off = 28usize;
+    let mut saw_ht = false;
+    let mut saw_vht = false;
+    while off + 2 <= assoc_24.len() {
+        let id = assoc_24[off];
+        let len = assoc_24[off + 1] as usize;
+        if id == 45 { saw_ht = true; }
+        if id == 191 { saw_vht = true; }
+        off += 2 + len;
+    }
+    assert!(saw_ht && !saw_vht, "2.4 GHz AssocReq must send HT without VHT");
+    let link_24 = AssocLinkConfig::negotiate(&bss_24, true, ht, vht);
+    assert_eq!(link_24.mode, WifiMode::Ht);
+    assert_eq!(link_24.width, ChannelWidth::Mhz40);
+    assert_eq!(link_24.secondary_channel, SecondaryChannel::Above);
+    assert_eq!(link_24.max_phy_mbps(2), 300);
+
+    // 4) QoS Data encapsulation produces a 26-byte QoS header (TID 0) that decapsulates cleanly.
+    let mut eth = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01];
+    eth.extend_from_slice(&sta_mac);
+    eth.extend_from_slice(&[0x08, 0x00, 0x45, 0x00, 0x00, 0x14]);
+    let mut qos_frame = encap_eth_to_80211_qos_data(bssid, &eth, 42, 0, false).unwrap();
+    let fc = u16::from_le_bytes([qos_frame[0], qos_frame[1]]);
+    assert_eq!(fc & 0x00FC, FC_TYPE_DATA | FC_SUBTYPE_QOS_DATA);
+    assert_eq!(fc & FC_TO_DS, FC_TO_DS);
+    assert_eq!(u16::from_le_bytes([qos_frame[24], qos_frame[25]]), 0);
+    // Rewrite ToDS -> FromDS and swap Addr1/Addr3 to verify decap round-trip
+    let rx_fc = (fc & !FC_TO_DS) | FC_FROM_DS;
+    qos_frame[0..2].copy_from_slice(&rx_fc.to_le_bytes());
+    qos_frame[4..10].copy_from_slice(&eth[0..6]);
+    qos_frame[10..16].copy_from_slice(&bssid);
+    qos_frame[16..22].copy_from_slice(&sta_mac);
+    let decapped = decap_80211_data_to_eth_frames(&qos_frame);
+    assert_eq!(decapped, vec![eth]);
 }

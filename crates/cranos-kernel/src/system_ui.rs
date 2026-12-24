@@ -21,7 +21,9 @@ use cranos_runtime::block_volume::Id;
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
 use cranos_runtime::guest_keyboard::GuestLayouts;
+use cranos_runtime::health;
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
+use cranos_runtime::installer::BuilderPresence;
 use cranos_runtime::intent::MediaType;
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::idle::IdleConfig;
@@ -32,10 +34,11 @@ use cranos_runtime::system_config::{
 };
 use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::time_zone::{ClockStyle, Zone};
+use cranos_runtime::user_message::{InstallFailure, NetFailure, install_notice};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::controls::{
-    Badge, ButtonKind, Group, GroupRow, IconButton, Note, PageTitle, PushButton, SectionTitle,
+    Badge, ButtonKind, Details, Group, GroupRow, IconButton, Note, PageTitle, PushButton, SectionTitle,
     Segments, Separator, Sidebar, SidebarRow, Slider, Switch, TextField,
 };
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol};
@@ -48,7 +51,7 @@ use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui_kit::{PopUp, Shared, act, choice, edit, open_choices, type_into};
+use crate::ui_kit::{Choice, NetworkHelp, PopUp, Shared, act, choice, edit, open_choices, type_into};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -197,8 +200,13 @@ impl Rows {
         });
     }
 
+    /// The value stands at the end of the row. A long one stands below the title, so that it leaves
+    /// room for the title.
     fn value(&self, title: impl Into<String>, value: impl Into<String>) {
-        let value = value.into();
+        let (title, value) = (title.into(), value.into());
+        if title.chars().count() + value.chars().count() > if is_narrow() { 34 } else { 60 } {
+            return self.row(title, value, || {});
+        }
         self.row(title, "", move || {
             Text(value.clone(), Modifier::empty(), text(palette().label_secondary, size::BODY));
         });
@@ -212,6 +220,11 @@ impl Rows {
             text(palette().label_secondary, size::CAPTION),
         );
     }
+}
+
+/// A window of the settings has only 300 points for its page on such a screen.
+fn is_narrow() -> bool {
+    crate::fb::screen_dims().0 < 1000
 }
 
 fn button(shared: &Shared, tag: &str, label: &str, kind: ButtonKind, action: UiAction) {
@@ -310,12 +323,11 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
     let link = shared.borrow().sys.link.clone();
     Group(move || {
         let rows = Rows::default();
-        rows.value("CranOS", env!("CARGO_PKG_VERSION"));
+        rows.value("CranOS", crate::VERSION);
         rows.value("Processor", sys.cpu_brand.trim());
-        rows.value("Cores", format!("{} cores, {} threads, {}", sys.physical_cores, sys.logical_cores, sys.simd_label));
+        rows.value("Cores", format!("{} cores, {} threads", sys.physical_cores, sys.logical_cores));
         rows.value("Memory", format!("{} GB", (sys.ram_mib + 512) / 1024));
         rows.value("Screen", sys.gop_res.as_str());
-        rows.value("Input", sys.input_summary.as_str());
         if let Some(address) = link.as_ref().and_then(|link| link.address) {
             rows.value("Address", format!("{}.{}.{}.{}", address[0], address[1], address[2], address[3]));
         }
@@ -421,43 +433,80 @@ fn lock_page(shared: &Shared) {
     }
 }
 
+/// The tag of the choice of the city.
+pub const TIME_ZONE: &str = "time:zone";
+/// Tag of the page that installs programs.
+pub const INSTALLER: &str = "settings:installer";
+/// Tag of the page that shows the state of the computer.
+pub const DIAGNOSTICS: &str = "settings:triage";
+
+/// Shows the page with a setting and then its choice. `tag` is the tag of its control.
+pub fn show_setting(s: &mut UiShared, tag: &'static str) {
+    let page = match tag {
+        TIME_ZONE => SystemTab::General,
+        INSTALLER => SystemTab::Installer,
+        DIAGNOSTICS => SystemTab::Triage,
+        _ => return,
+    };
+    select_tab(s, page);
+    // A window that opens closes the menus, so the choice comes after it.
+    s.actions.extend([UiAction::WinOpen(AppId::Triage), UiAction::OpenSetting(tag)]);
+}
+
+/// Opens the choice of a setting at the pointer.
+pub fn open_choice_of(shared: &Shared, tag: &str) {
+    if tag == TIME_ZONE {
+        open_choices(shared, zone_choices(shared));
+    }
+}
+
+/// The first line shows the present value on the button. A region opens the menu of its cities.
+fn zone_choices(shared: &Shared) -> Vec<Choice> {
+    let chosen = crate::system_config::time().zone;
+    let set = |zone| act(shared, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
+    let found = crate::local_time::found_zone();
+    let none = found.map_or_else(|| "Not set, the clock shows UTC".into(), |zone| format!("Automatic ({})", zone.city()));
+    let mut lines = vec![choice(none, chosen.is_none(), set(None))];
+    if let Some(zone) = chosen.filter(|zone| *zone != Zone::UTC) {
+        lines.push(choice(zone.city(), true, || {}));
+    }
+    let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
+    regions.sort_unstable();
+    regions.dedup();
+    for region in regions {
+        let sh = Rc::clone(shared);
+        lines.push(choice(format!("{region}…"), false, move || {
+            let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
+            cities.sort_by(|a, b| a.0.cmp(&b.0));
+            let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
+            open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, chosen == Some(zone), set(zone))).collect());
+        }));
+    }
+    lines.push(choice("UTC", chosen == Some(Zone::UTC), set(Some(Zone::UTC))));
+    lines
+}
+
 /// Time zone and form of the clock.
 fn date_rows(shared: &Shared) {
     let rows = Rows::default();
     let time = crate::system_config::time();
-    let found = crate::local_time::found_zone();
-    let detail = match (time.zone, found) {
+    let detail = match (time.zone, crate::local_time::found_zone()) {
         (Some(_), _) => "",
         (None, Some(_)) => "CranOS uses the time zone of the Linux system on this computer.",
-        (None, None) => "The clock shows UTC until you choose a city.",
+        (None, None) if crate::local_time::zones_differ() => {
+            "The Linux systems on this computer have different time zones. Choose your city."
+        }
+        (None, None) => "Choose your city.",
     };
     let sh = Rc::clone(shared);
     rows.row("Time zone", detail, move || {
-        let automatic = found.map_or_else(|| "Automatic".into(), |zone| format!("Automatic ({})", zone.city()));
-        let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
-        // The first line shows the present value on the button. A region opens the menu of its cities.
-        let mut lines = vec![choice(automatic, time.zone.is_none(), set(None))];
-        if let Some(zone) = time.zone.filter(|zone| *zone != Zone::UTC) {
-            lines.push(choice(zone.city(), true, || {}));
-        }
-        let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
-        regions.sort_unstable();
-        regions.dedup();
-        for region in regions {
-            let sh = Rc::clone(&sh);
-            lines.push(choice(format!("{region}…"), false, move || {
-                let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
-                cities.sort_by(|a, b| a.0.cmp(&b.0));
-                let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
-                open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, time.zone == Some(zone), set(zone))).collect());
-            }));
-        }
-        lines.push(choice("UTC", time.zone == Some(Zone::UTC), set(Some(Zone::UTC))));
-        PopUp(&sh, "time:zone", "Time zone", lines);
+        PopUp(&sh, TIME_ZONE, "Time zone", zone_choices(&sh));
     });
     let hours = time.clock == ClockStyle::Hours24;
     let next = if hours { ClockStyle::Hours12 } else { ClockStyle::Hours24 };
     rows.switch("time:24h", "24-hour clock", "", hours, act(shared, UiAction::UpdateConfig(ConfigChange::SetClock(next))));
+    let turn = UiAction::UpdateConfig(ConfigChange::SetNetworkTime(!time.network));
+    rows.switch("time:network", "Set the time from the network", &crate::local_time::source_text(), time.network, act(shared, turn));
 }
 
 /// Menu with the containers that can hold an app.
@@ -690,9 +739,8 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
     Group(move || {
         let rows = Rows::default();
         let last = list.len() - 1;
-        let first = Layout::first(&list, crate::keyboard::is_found());
         for (index, layout) in list.iter().enumerate() {
-            let detail = if last > 0 && index == first { "Active after a start" } else { "" };
+            let detail = if last > 0 && index == 0 { "Active after a start" } else { "" };
             let (sh, list, id) = (Rc::clone(&sh), list.clone(), layout.id());
             rows.row(layout.name(), detail, move || {
                 let moved = |to: usize| {
@@ -708,9 +756,6 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
             });
         }
     });
-    if crate::keyboard::is_found() {
-        Note("From your Linux system. A change here replaces the list.".into(), palette().label_secondary);
-    }
     if layouts.iter().any(|layout| *layout != Layout::us()) {
         for (guest, text) in [
             (GuestLayouts::Us, "Some open Linux programs use the English (US) layout. They come from an older Linux image."),
@@ -783,23 +828,22 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
     container_rows(props, &store, shared);
     image_rows(&store, shared);
 
-    SectionTitle("Captures and Settings".into());
+    SectionTitle("Saved by CranOS".into());
     let st = Rc::clone(&store);
     Group(move || {
         let rows = Rows::default();
         match &st.captures_root {
             Some(root) => {
-                rows.value("Screenshots", format!("{root}/Pictures/Screenshots"));
-                rows.value("Recordings", format!("{root}/Videos/Recordings"));
+                let volume = place_name(root);
+                rows.value("Screenshots", format!("Pictures on {volume}"));
+                rows.value("Recordings", format!("Videos on {volume}"));
             }
             None => rows.row(
-                "Captures stay in memory",
-                "Attach a FAT32 volume with the name CRANOS_DATA, or keep 128 MB free on the boot volume.",
+                "Screenshots stay in memory until the restart",
+                "Attach a FAT32 disk with the name CRANOS_DATA, or keep 128 MB free on the boot volume.",
                 || Badge("Not saved".into(), palette().orange),
             ),
         }
-        rows.value("Settings file", STORE_PATH);
-        rows.value("Container list", "/esp/EFI/cranos/LINUX.CFG");
         snapshot_store_row(&rows);
     });
 
@@ -810,11 +854,17 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
         let service = crate::storage_bridge::snapshot_status();
         let running = service.state != "stopped";
         let sh = Rc::clone(&sh);
-        rows.row("Storage service", format!("Linux and Windows file systems. State: {}", service.state), move || {
+        let state = match service.state {
+            "ready" => "Programs and Files can use them.",
+            "starting" => "They open now.",
+            "unmounting" => "They close now.",
+            _ => "They are closed.",
+        };
+        rows.row("Linux and Windows disks", state, move || {
             if running {
                 button(&sh, "storage:stop", "Eject All", ButtonKind::Normal, UiAction::StopStorageService);
             } else {
-                button(&sh, "storage:start", "Start", ButtonKind::Primary, UiAction::StartStorageService);
+                button(&sh, "storage:start", "Open", ButtonKind::Primary, UiAction::StartStorageService);
             }
         });
         if let (Some(free), Some(total)) = (st.esp_free_mib, st.esp_total_mib) {
@@ -835,11 +885,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             };
             let place = format!("disk {}, partition {}", p.disk + 1, p.part);
             let detail = if p.esp { place } else { format!("{place}, {}", p.fs) };
-            // The sidebar of Files numbers the volumes in the same way.
-            let kind = volume_name(&p.vol);
-            let alone = service.partitions.iter().filter(|other| volume_name(&other.vol) == kind).count() == 1;
-            let number = p.vol.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<usize>().ok().filter(|_| !alone);
-            let name = number.map_or_else(|| kind.into(), |number| format!("{kind} {}", number + 1));
+            let name = numbered_name(&p.vol, &service.partitions);
             rows.row(name, format!("{}, {detail}", gigabytes(p.mib as u64)), move || Badge(state.into(), color));
         }
     });
@@ -852,13 +898,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             rows.note("No NVMe disk was found.");
         }
         for d in &st.disks {
-            let (bus, slot, function) = d.pci_loc;
-            let detail = format!(
-                "nvme{} namespace {}, {} byte sectors, PCI {bus:02x}:{slot:02x}.{function}",
-                d.disk_idx, d.nsid, d.sector_size
-            );
-            let size = gigabytes(d.size_mib as u64);
-            rows.row(d.model.trim(), detail, move || hint(&size));
+            rows.value(d.model.trim(), gigabytes(d.size_mib as u64));
         }
     });
 
@@ -873,20 +913,71 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             let owners = if v.bound_apps.is_empty() { "not in use".into() } else { v.bound_apps.join(", ") };
             let duplicate = v.duplicate;
             let size = gigabytes(v.size_mib as u64);
-            rows.row(v.location.clone(), format!("{owners}, {}", v.id_hex), move || {
+            rows.row(v.short_name.clone(), owners, move || {
                 if duplicate {
-                    Badge("Duplicate identity".into(), palette().red);
+                    Badge("Copy of another home".into(), palette().red);
                 }
                 hint(&size);
             });
         }
     });
+    storage_details(store);
+}
+
+/// Paths, addresses and numbers of the page above.
+fn storage_details(store: Rc<StorageSnapshot>) {
+    Details("storage:details".into(), move || {
+        let st = Rc::clone(&store);
+        Group(move || {
+            let rows = Rows::default();
+            if let Some(root) = &st.captures_root {
+                rows.value("Screenshots", format!("{root}/Pictures/Screenshots"));
+                rows.value("Recordings", format!("{root}/Videos/Recordings"));
+            }
+            rows.value("Settings file", STORE_PATH);
+            rows.value("Container list", "/esp/EFI/cranos/LINUX.CFG");
+            for d in &st.disks {
+                let (bus, slot, function) = d.pci_loc;
+                let place = format!("nvme{} namespace {}", d.disk_idx, d.nsid);
+                let facts = format!("{}, {} byte sectors, PCI {bus:02x}:{slot:02x}.{function}", d.model.trim(), d.sector_size);
+                rows.row(place, facts, || {});
+            }
+            for v in &st.volumes {
+                rows.row(v.location.clone(), format!("home volume {}", v.id_hex), || {});
+            }
+            for entry in crate::live_window::catalog().iter() {
+                if let Some(dir) = &entry.home_dir {
+                    rows.row(dir.clone(), format!("home of {}", entry.label), || {});
+                }
+            }
+        });
+    });
+}
+
+/// Name of the volume `vol` with its number, as the sidebar of Files writes it.
+fn numbered_name(vol: &str, partitions: &[LivePartitionStatus]) -> String {
+    let kind = volume_name(vol);
+    let alone = partitions.iter().filter(|other| volume_name(&other.vol) == kind).count() <= 1;
+    let number = vol.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<usize>().ok().filter(|_| !alone);
+    number.map_or_else(|| kind.into(), |number| format!("{kind} {}", number + 1))
+}
+
+/// Folder in words of a person, like "anna on Linux Disk 2".
+fn place_name(path: &str) -> String {
+    let path = path.trim_matches('/');
+    let (vol, folder) = path.split_once('/').unwrap_or((path, ""));
+    let vol = numbered_name(vol.trim_end_matches(':'), &crate::storage_bridge::snapshot_status().partitions);
+    match folder.rsplit('/').next() {
+        // The folder of CranOS is no place that a person knows.
+        Some(name) if !name.is_empty() && !folder.eq_ignore_ascii_case("cranos") => format!("{name} on {vol}"),
+        _ => vol,
+    }
 }
 
 /// Name of the place that keeps the home of a container.
 fn home_name(entry: &Entry, store: &StorageSnapshot) -> String {
-    if let Some(dir) = &entry.home_dir {
-        return dir.clone();
+    if entry.home_dir.is_some() {
+        return "saved home".into();
     }
     let Some(id) = entry.home else {
         return "temporary home".into();
@@ -982,7 +1073,7 @@ fn image_rows(store: &Rc<StorageSnapshot>, shared: &Shared) {
         let rows = Rows::default();
         if st.discovered_images.is_empty() {
             let sh = Rc::clone(&sh);
-            rows.row("No image was found", "The App Installer makes an image for a new app.", move || {
+            rows.row("No image was found", "App Installer makes one for each new program.", move || {
                 button(&sh, "storage:installer", "Open App Installer", ButtonKind::Normal, UiAction::OpenAppInstaller);
             });
         }
@@ -995,7 +1086,7 @@ fn image_rows(store: &Rc<StorageSnapshot>, shared: &Shared) {
                 detail.push_str(&format!(", {}", parts.join(", ")));
             }
             let (sh, image) = (Rc::clone(&sh), image.clone());
-            rows.row(format!("{}.img", image.image), detail, move || {
+            rows.row(image.image.clone(), detail, move || {
                 if warm {
                     Badge("Fast start ready".into(), palette().green);
                 }
@@ -1037,7 +1128,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
             let focus = type_into(&sh2, InputTarget::ContainerLabel);
             TextField("container:label".into(), None, label.clone(), "Name in the launcher".into(), typing, Modifier::empty().width(280.0), focus);
         });
-        rows.value("Program", format!("{} in {}.img", dr.program, dr.image));
+        rows.value("Program", format!("{} in {}", dr.program, dr.image));
         let (sh2, now) = (Rc::clone(&sh), dr.memory_mib);
         rows.row("Memory", "", move || {
             let choices = [0usize, 512, 1344, 2048, 4096, 6144, 8192].map(|mib| {
@@ -1086,7 +1177,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
             }
         }));
         rows.switch("container:audio", "Sound", "", dr.audio, toggle(|d| d.audio = !d.audio));
-        rows.switch("container:files", "Read the files of CranOS", "The container sees them under /cranos.", dr.vfs_ro, toggle(|d| d.vfs_ro = !d.vfs_ro));
+        rows.switch("container:files", "Read the files of CranOS", "The container cannot change them.", dr.vfs_ro, toggle(|d| d.vfs_ro = !d.vfs_ro));
         rows.switch("container:grants", "Open files from the Files app", "", dr.allow_grants, toggle(|d| d.allow_grants = !d.allow_grants));
         let auto = dr.clipboard_policy == ClipboardPolicy::Auto;
         rows.switch("container:clipboard", "Read the clipboard without a question", "", auto, toggle(|d| {
@@ -1095,6 +1186,14 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         }));
         rows.switch("container:shared", "Share the session with other apps", "", dr.share_group.is_some(), toggle(|d| {
             d.share_group = if d.share_group.is_some() { None } else { Some("desktop".into()) };
+        }));
+        let why = if dr.share_group.is_some() || !dr.mounts.is_empty() {
+            "CranOS cannot keep the programs of a shared session or with a folder yet."
+        } else {
+            "Off: CranOS never saves the memory of the program. Each start is new and takes longer."
+        };
+        rows.switch("container:keep-memory", "Keep programs after a close", why, dr.keep_memory, toggle(|d| {
+            d.keep_memory = !d.keep_memory;
         }));
         if dr.render == Some(Backend::Venus) {
             rows.switch("container:nvenc", "Video encoder", "NVENC of the graphics card", dr.nvenc, toggle(|d| {
@@ -1131,7 +1230,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         let rows = Rows::default();
         for (index, mount) in dr.mounts.iter().enumerate() {
             let (sh2, now) = (Rc::clone(&sh), mount.mode);
-            rows.row(mount.host_path.clone(), format!("~/Host/{0} and /host/{0} in the container", mount.alias), move || {
+            rows.row(place_name(&mount.host_path), format!("The program sees it as Host/{} in its home.", mount.alias), move || {
                 let modes = [("Read only", MountMode::ReadOnly), ("Copy on write", MountMode::CopyOnWrite), ("Read and write", MountMode::ReadWrite)];
                 let choices = modes.map(|(label, mode)| {
                     let pick = draft(&sh2, move |d| {
@@ -1159,7 +1258,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
             let sh2 = Rc::clone(&sh);
             rows.row("Add a folder", "", move || {
                 let choices = free.iter().cloned().map(|share| {
-                    let label = share.host_path.clone();
+                    let label = place_name(&share.host_path);
                     let add = draft(&sh2, move |d| {
                         if d.mounts.len() < MAX_CONTAINER_MOUNTS && !d.mounts.iter().any(|m| m.alias == share.alias) {
                             d.mounts.push(share.clone());
@@ -1190,12 +1289,12 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
             for p in partitions.iter().filter(fits).take(3) {
                 let dir = format!("/{}/cranos/homes/{}", p.vol, dr.program);
                 let on = dr.home_dir.as_deref() == Some(dir.as_str());
-                choices.push(choice(format!("Folder {dir}"), on, set(None, Some(dir))));
+                choices.push(choice(format!("Saved on {}", numbered_name(&p.vol, &partitions)), on, set(None, Some(dir))));
             }
             if let Some(dir) = &dr.home_dir
                 && !choices.iter().any(|c| c.on)
             {
-                choices.push(choice(format!("Folder {dir}"), true, set(None, Some(dir.clone()))));
+                choices.push(choice(format!("Saved as {}", place_name(dir)), true, set(None, Some(dir.clone()))));
             }
             for v in volumes.iter().filter(|v| !v.duplicate) {
                 if let Some(id) = Id::parse(&v.id_hex) {
@@ -1484,7 +1583,8 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             hint("Examples");
-            for name in ["keepassxc", "firefox", "vlc", "gimp", "obsidian"] {
+            let names = ["keepassxc", "firefox", "vlc", "gimp", "obsidian"];
+            for name in names.into_iter().take(if is_narrow() { 3 } else { 5 }) {
                 let search = edit(&sh, move |s| {
                     s.installer_query = name.into();
                     s.actions.push(UiAction::InstallerSearch);
@@ -1495,20 +1595,17 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
     );
     let state = &props.installer;
     if let Some(notice) = &state.builder_notice {
-        let (notice, sh) = (notice.clone(), Rc::clone(shared));
+        let (notice, sh, caps) = (notice.clone(), Rc::clone(shared), state.builder_caps.clone());
         Group(move || {
-            let rows = Rows::default();
-            rows.note(notice.clone());
-            let sh2 = Rc::clone(&sh);
-            rows.row("Package builder", "Unavailable on this device", move || {
-                PushButton(
-                    "installer:rescan".into(),
-                    "Rescan".into(),
-                    ButtonKind::Normal,
-                    true,
-                    act(&sh2, UiAction::InstallerRescan),
-                );
+            let (looks, sh) = (caps.presence == BuilderPresence::Unknown, Rc::clone(&sh));
+            let help = if looks { "" } else { "Copy the file to a disk of this computer. Then press Check Again." };
+            Rows::default().row(notice.clone(), help, move || {
+                button(&sh, "installer:rescan", "Check Again", ButtonKind::Normal, UiAction::InstallerRescan);
             });
+            if !looks {
+                let file = caps.file_note();
+                Details("installer:details".into(), move || Note(file.clone(), palette().label_secondary));
+            }
         });
     }
     if let Some(active) = &state.active_install {
@@ -1534,10 +1631,32 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             });
         });
     } else if !state.status.is_empty() {
-        Note(state.status.clone(), palette().label);
+        Note(install_notice(&state.status), palette().label);
+        // The person can do something about it, so the reason is one click away.
+        if state.status.contains("without the GPU") {
+            Details("installer:cause".into(), || Note(NO_DRIVER.into(), palette().label_secondary));
+        }
     }
-    if let Some(error) = &state.error {
-        Note(error.clone(), palette().orange);
+    // The page shows two kinds of errors in one place. Those of a search name the list of packages.
+    let (search, install) = match &state.error {
+        Some(error) if error.starts_with("Arch API") || error.starts_with("AUR API") => (Some(error), None),
+        other => (None, other.as_ref()),
+    };
+    if let Some(error) = install {
+        let (failure, cause) = (InstallFailure::new(error), error.clone());
+        Group(move || {
+            Rows::default().row(failure.text, failure.help, || {});
+            let cause = cause.clone();
+            Details("installer:cause".into(), move || Note(cause.clone(), palette().label_secondary));
+        });
+    }
+    if let Some(error) = search {
+        let (failure, sh) = (NetFailure::new(error), Rc::clone(shared));
+        let text = if state.results.is_empty() { failure.text } else { "One of the two package lists did not answer. Some packages are missing here." };
+        Group(move || {
+            Rows::default().row(text, "", || {});
+            NetworkHelp(&sh, "installer:search", &failure);
+        });
     }
     if let Some(name) = &state.selected_pkg {
         package_details(name, state, shared);
@@ -1560,6 +1679,9 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
         }
     });
 }
+
+/// Behind "Details" of an install without the graphics card.
+const NO_DRIVER: &str = "The file pkgbuilder.img has no driver for the graphics card.";
 
 /// Icon, name and description of a package with a button that selects it.
 #[composable]
@@ -1682,7 +1804,7 @@ fn displays_page(props: &SystemViewProps, shared: &Shared) {
     });
     let (width, height) = crate::fb::screen_dims();
     Group(move || {
-        Rows::default().row("Main display", format!("{width} x {height}, framebuffer of the firmware"), || {
+        Rows::default().row("Main display", format!("{width} x {height}"), || {
             Badge("In use".into(), palette().green);
         });
     });
@@ -1714,7 +1836,7 @@ fn displays_page(props: &SystemViewProps, shared: &Shared) {
         }
         for d in displays.iter() {
             let mode = format!("{} x {}, {} Hz", d.width, d.height, d.fps);
-            rows.row(d.label.clone(), format!("Stream {}, {}", d.stream_id, d.transport), move || hint(&mode));
+            rows.row(d.label.clone(), d.transport.clone(), move || hint(&mode));
         }
     });
 }
@@ -1820,11 +1942,61 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
     let report = props.report.clone();
     let checking = crate::triage_look::is_running();
     Group(move || {
+        let p = palette();
+        let rows = Rows::default();
         if report.is_empty() || checking {
-            Rows::default().note("The check of the hardware runs.");
+            rows.note("The check of the hardware runs.");
         }
-        for line in report.lines().filter(|line| !line.trim().is_empty()) {
-            ReportLine(line.into());
+        for part in health::parts(&report) {
+            let (word, color) = match part.state {
+                health::State::Good => ("Good", p.green),
+                health::State::Warning => ("Warning", p.orange),
+                health::State::Problem => ("Problem", p.red),
+            };
+            rows.row(part.name, part.text, move || Badge(word.into(), color));
+        }
+    });
+    let (report, sys) = (props.report.clone(), props.sys.clone());
+    Details("diagnostics:details".into(), move || {
+        computer(&sys);
+        let report = report.clone();
+        Group(move || {
+            for line in report.lines().filter(|line| !line.trim().is_empty()) {
+                ReportLine(line.into());
+            }
+        });
+    });
+}
+
+/// Facts about the computer for a technician.
+fn computer(sys: &SystemSummary) {
+    let present = crate::fb::ui_present_stats();
+    let huge = if sys.huge_pages_1g { ", pages of 1 GiB" } else { "" };
+    let facts = [
+        (
+            "Processor",
+            format!("{}, {} threads on {} cores, {}", sys.cpu_brand, sys.logical_cores, sys.physical_cores, sys.simd_label),
+        ),
+        ("Core handoff", format!("{} ns", sys.barrier_ns)),
+        ("Memory", format!("{} MiB{huge}, {} MiB for models", sys.ram_mib, sys.arena_mib)),
+        ("Storage", sys.storage_summary.clone()),
+        ("Display", sys.gop_res.clone()),
+        (
+            "Drawing",
+            format!(
+                "{}, last {} us, mean {} us, {} copies by the GPU and {} by the processor, {} MiB",
+                present.mode, present.last_us, present.avg_us, present.gpu_blits, present.cpu_blits, present.total_bytes >> 20
+            ),
+        ),
+        ("Input", sys.input_summary.clone()),
+        ("Network", sys.net_summary.clone()),
+        ("Sound", sys.audio_summary.clone()),
+        ("Start", format!("{} ms", sys.boot_ms)),
+    ];
+    Group(move || {
+        let rows = Rows::default();
+        for (name, value) in &facts {
+            rows.row(*name, value.clone(), || {});
         }
     });
 }

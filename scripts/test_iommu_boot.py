@@ -220,6 +220,9 @@ def exercise_iommu_driver_isolation(port: int, backend: str, has_driver: bool):
         expected_devid = (bus << 8) | (dev << 3) | func
         if backend == "amd-vi":
             assert (int(res["first_evt"][0], 16) & 0xFFFF) == expected_devid, (run, expected_devid, res)
+            # The device reads through the window. It cannot write there or read after its end.
+            parts = ("read_ok", "write_refused", "closed", "read_after_close_refused")
+            assert res["window"] == dict.fromkeys(parts, True), (run, res)
             assert ((int(res["first_evt"][1], 16) >> 28) & 0xF) == 0x2, (run, res)
         else:
             # Intel VT-d 128-bit Primary Fault Recording Register (FRCD):

@@ -185,7 +185,7 @@ pub fn before_eject() -> Option<Disks> {
             Gate::Open => return None,
             Gate::Unlisted => return Some(Disks::Unlisted),
             Gate::Lost(names) => {
-                let full = plan.keys().iter().any(|key| vm_snapshot_store::save::found_no_place(key));
+                let full = plan.keys().iter().any(|key| vm_snapshot_store::found_no_place(key));
                 return Some(Disks::Lost { names, full });
             }
             Gate::Write(items) => plan.written(write(&items)),

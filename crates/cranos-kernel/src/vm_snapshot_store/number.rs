@@ -1,8 +1,12 @@
 //! The numbers of the copies in the store, for the list of the programs that come back.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use cranos_runtime::reopen::Store;
 
 use super::{NEVER, NEXT_PROBE, NO_FILE, Ordering, STORE, create, ensure_store_open, save};
+use crate::sync::SpinMutex;
 
 /// The number of the copy of a program in the index. Each new copy gets a higher one.
 pub fn number(key: &str) -> Option<u64> {
@@ -11,9 +15,31 @@ pub fn number(key: &str) -> Option<u64> {
     Some(slots.iter().find(|slot| slot.app_key == key)?.generation)
 }
 
+/// The size of the image with which the copy of a program began.
+pub fn image_size(key: &str) -> Option<u64> {
+    let mut guard = STORE.lock();
+    let slots = &ensure_store_open(&mut guard)?.index.slots;
+    Some(slots.iter().find(|slot| slot.app_key == key)?.image_size)
+}
+
 /// The same number when the newest copy is on the disk.
 pub fn saved_number(key: &str) -> Option<u64> {
     save::is_saved(key).then(|| number(key)).flatten()
+}
+
+/// The store was too small for these copies.
+static NO_PLACE: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+pub(super) fn note_place(key: &str, found: bool) {
+    let mut list = NO_PLACE.lock();
+    list.retain(|other| other != key);
+    if !found {
+        list.push(key.into());
+    }
+}
+
+pub fn found_no_place(key: &str) -> bool {
+    NO_PLACE.lock().iter().any(|other| other == key)
 }
 
 /// Looks for the copy of a program.

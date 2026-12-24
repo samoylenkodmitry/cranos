@@ -191,8 +191,13 @@ async fn write(copy: Copy) -> Result<(), String> {
     while super::LOADS.load(Ordering::Acquire) > 0 {
         checkpoint().await;
     }
-    let place =
-        out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key))?;
+    // The copies of the programs that come back belong together.
+    let stays = crate::reopen::copies();
+    let place = out.change_index(|store| {
+        let stays = |other: &str| stays.iter().any(|key| key == other);
+        store.index.make_room_beside(store.capacity, byte_len, &key, stays)
+    })?;
+    super::number::note_place(&key, place.is_some());
     out.flush().await?;
     let (place, removed) =
         place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;

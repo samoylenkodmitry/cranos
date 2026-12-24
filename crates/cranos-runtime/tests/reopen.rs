@@ -235,3 +235,67 @@ fn the_settings_file_keeps_the_choice() {
     cfg.set_reopen(true);
     assert_eq!(cfg.encode().unwrap(), usual);
 }
+
+mod store {
+    use cranos_runtime::vm_snapshot::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn slot(key: &str, offset: u64) -> SnapshotStoreSlot {
+        SnapshotStoreSlot {
+            app_key: key.into(),
+            offset: offset * MIB,
+            byte_len: 30 * MIB,
+            image_size: 1,
+            home_write_seq: 0,
+            generation: 0,
+            mem_mib: 64,
+            chunk_count: 1,
+            vcpu_count: 1,
+        }
+    }
+
+    fn keys(index: &SnapshotStoreIndex) -> Vec<&str> {
+        let mut keys: Vec<&str> = index.slots.iter().map(|slot| slot.app_key.as_str()).collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn a_copy_never_gets_the_number_of_a_removed_one() {
+        let mut index = SnapshotStoreIndex::default();
+        let mut last = 0;
+        for _ in 0..5 {
+            index.slots.clear();
+            index.seq += 1;
+            index.add(slot("editor", 4));
+            index.seq += 1;
+            assert!(index.slots[0].generation > last, "{last}");
+            last = index.slots[0].generation;
+        }
+    }
+
+    #[test]
+    fn the_copies_of_one_shutdown_do_not_remove_each_other() {
+        let mut index = SnapshotStoreIndex::default();
+        index.add(slot("editor", 4));
+        index.add(slot("old", 40));
+        let before = index.clone();
+        let stays = |key: &str| key == "editor";
+        // The place of the old copy is not enough, so also this one stays.
+        assert_eq!(index.make_room_beside(80 * MIB, 60 * MIB, "player", stays), None);
+        assert_eq!(keys(&index), keys(&before));
+        let (_, removed) = index.make_room_beside(80 * MIB, 30 * MIB, "player", stays).unwrap();
+        assert_eq!(removed, ["old"]);
+        assert_eq!(keys(&index), ["editor"]);
+    }
+
+    #[test]
+    fn a_copy_with_another_layout_of_the_guest_does_not_fit() {
+        let image = SnapshotImage { size: 4096, superblock_sha256: [7; 32] };
+        assert_eq!(image.with_layout(0), image, "a copy from before the numbers");
+        assert_ne!(image.with_layout(1), image);
+        assert_ne!(image.with_layout(1), image.with_layout(2));
+        assert_eq!(SnapshotImage::default().with_layout(1), SnapshotImage::default());
+    }
+}

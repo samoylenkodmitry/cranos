@@ -296,6 +296,11 @@ pub fn app_slot(container_key: &str, home: Option<&str>) -> String {
     slot
 }
 
+/// The number of the layout that a guest sees: the addresses and registers of its devices, its memory
+/// map and the calls of its tools. Raise it with each change after which a guest from an older copy
+/// cannot go on. CranOS then starts such a program new and says so.
+pub const GUEST_LAYOUT: u32 = 0;
+
 /// Identity of an immutable guest image. Each ext4 build creates a new filesystem
 /// UUID. Reading its superblock also detects changes to the filesystem metadata
 /// without scanning the entire image on every launch.
@@ -308,6 +313,18 @@ pub struct SnapshotImage {
 impl SnapshotImage {
     pub fn has_identity(self) -> bool {
         self.size != 0 && self.superblock_sha256 != [0; 32]
+    }
+
+    /// The identity for this version of the guest devices. See [`GUEST_LAYOUT`]. The first number is part
+    /// of no identity, so a copy from before the numbers still fits.
+    pub fn with_layout(self, layout: u32) -> Self {
+        if !self.has_identity() || layout == 0 {
+            return self;
+        }
+        let mut both = [0; 36];
+        both[..32].copy_from_slice(&self.superblock_sha256);
+        both[32..].copy_from_slice(&layout.to_le_bytes());
+        Self { superblock_sha256: sha256_chunk(&both), ..self }
     }
 
     /// The identity of a template. It has the guest tools of the kernel in its memory, so other
@@ -1555,9 +1572,27 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        self.make_room_beside(capacity_bytes, need_bytes, key, |_| false)
+    }
+
+    /// Like [`Self::make_room`], but the entries in `stays` do not leave the index. Without enough place
+    /// beside them the other entries stay too.
+    pub fn make_room_beside(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+        stays: impl Fn(&str) -> bool,
+    ) -> Option<(u64, Vec<String>)> {
         self.slots.retain(|s| s.app_key != key);
-        Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
-        self.slots.sort_by_key(|s| s.generation);
+        let mut least = self.clone();
+        least.slots.retain(|s| stays(&s.app_key));
+        least.find_free_region(capacity_bytes, need_bytes, None)?;
+        if least.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
+            return None;
+        }
+        // The entries that stay leave last. The loop ends before one of them.
+        self.slots.sort_by_key(|s| (stays(&s.app_key), s.generation));
         let mut removed = Vec::new();
         loop {
             let place = self
@@ -1572,9 +1607,10 @@ impl SnapshotStoreIndex {
         }
     }
 
-    /// Adds the entry of a finished copy as the newest one.
+    /// Adds the entry of a finished copy as the newest one. `seq` grows with each write of the index, so
+    /// no later copy gets the number of a removed one.
     pub fn add(&mut self, mut slot: SnapshotStoreSlot) {
-        slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0).max(self.seq) + 1;
         self.slots.push(slot);
     }
 }

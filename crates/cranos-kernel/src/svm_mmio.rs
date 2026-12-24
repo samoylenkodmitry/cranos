@@ -304,7 +304,8 @@ impl GuestDiskFile {
         if self.read_at(1024, &mut sb).ok()? != sb.len() {
             return None;
         }
-        cranos_runtime::vm_snapshot::SnapshotImage::from_ext4(self.size(), &sb)
+        use cranos_runtime::vm_snapshot::{GUEST_LAYOUT, SnapshotImage};
+        SnapshotImage::from_ext4(self.size(), &sb).map(|image| image.with_layout(GUEST_LAYOUT))
     }
 
     /// The storage service has its own requests to the disk. They wait for a recovery there.

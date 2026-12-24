@@ -335,6 +335,8 @@ def installs(p):
     """Install the three programs, or take them from the disks of the case install. Return their rows."""
     steps, args, kept = p.steps, p.args, p.kept.get("rows", [None] * 3)
     browser = second = aur = None
+    lost = [row["key"] for row in filter(None, kept) if row["key"] not in [e["key"] for e in p.catalog()]]
+    assert not lost, f"the kept disks have programs that the launcher does not show: {lost}"
 
     with steps("install a browser"):
         browser = kept[0] or p.install(args.browser)
@@ -344,7 +346,8 @@ def installs(p):
         second = kept[1] or p.install(args.second, into=browser["label"])
         steps.note(f"row: {second}")
         homes = [e.get("home_dir") for e in (browser, second)]
-        if homes[0] != homes[1]:
+        # An install by an older CranOS keeps its two homes.
+        if homes[0] != homes[1] and not kept[1]:
             steps.fault(f"two programs of one container have two homes, so they share no files: {homes}")
     with steps("install a package from the AUR"):
         if not args.aur:
@@ -386,6 +389,15 @@ def day(p, record):
         steps.number("time until the page", round(time.monotonic() - began, 1), "s")
         steps.number("starts until the page", attempt + 1)
         steps.picture("page")
+        # The browser can show the page and take no input yet. The steps after this one measure other things.
+        began = time.monotonic()
+        clicks = p.page.wait("test page")["clicks"]
+        p.page.click("text")
+        p.page.wait("answer to a click", lambda s: s["clicks"] > clicks, 300)
+        waited = round(time.monotonic() - began, 1)
+        steps.number("time from the page to its first answer", waited, "s")
+        if waited > 5:
+            steps.fault(f"the page takes no click for {waited} s")
     page = ["open a page of the disk in the browser"]
     with steps("type with Shift and punctuation", needs=page):
         steps.ready()
@@ -433,8 +445,10 @@ def day(p, record):
         p.page.wait("first browser", lambda s: s["copied"], 30)
     with steps("sign in", needs=page):
         steps.ready()
+        # The kept disk can hold the login of an earlier run.
+        old = p.page.wait("test page")["stored"]
         p.page.click("sign")
-        steps.login = p.page.wait("login", lambda s: s["stored"], 10)["stored"]
+        steps.login = p.page.wait("login", lambda s: s["stored"] not in ("", old), 10)["stored"]
 
     home = "/vol0/cranos/homes/" + (browser["image"] if browser else "")
     if browser and browser.get("home_dir"):
@@ -649,9 +663,10 @@ def add_files(disk, files, folders):
     """Write into the first partition of a disk image. It starts at 1 MiB."""
     commands = [f"mkdir {folder}" for folder in folders]
     for path, source in files.items():
-        commands += [f"write {source} {path}", f"sif {path} mode 0100644"]
+        # A kept disk can have an older copy. The command rm reports a missing file on the error output.
+        commands += [f"rm {path}", f"write {source} {path}", f"sif {path} mode 0100644"]
     subprocess.run(["debugfs", "-w", "-f", "-", f"{disk}?offset={1 << 20}"], input="\n".join(commands) + "\n",
-                   text=True, check=True, stdout=subprocess.DEVNULL)
+                   text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for path, source in files.items():
         found = subprocess.run(["debugfs", "-R", f"stat {path}", f"{disk}?offset={1 << 20}"], check=True,
                                capture_output=True, text=True).stdout
@@ -705,6 +720,13 @@ def boot(case, args):
         build_gpt_ext4_disk(str(seed), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         if files:
             add_files(disk, files, folders)
+        # The kept disk holds the programs. The EFI is always the one under test.
+        kept = {}
+        if case != "first" and args.keep and (args.keep / "kept.json").exists():
+            kept = json.loads((args.keep / "kept.json").read_text())
+            catalog = kept["catalog"]
+            subprocess.run(["cp", "--sparse=always", args.keep / disk.name, disk], check=True)
+            add_files(disk, {"/docs/work-day.html": HERE / "work_day_page.html"}, [])
         (tmp / "LINUX.CFG").write_text(catalog)
         extra = [("CRANOSBL.CPO", str(args.initrd)), ("STORAGE.CPO", str(args.storage_initrd))]
         if catalog:
@@ -712,12 +734,6 @@ def boot(case, args):
         token = secrets.token_hex(32)
         build_image(str(args.efi), str(esp), None, token=token, no_vnc=True, extra_esp_files=extra,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        kept = {}
-        if case != "first" and args.keep and (args.keep / "kept.json").exists():
-            kept = json.loads((args.keep / "kept.json").read_text())
-            token = kept["token"]
-            for file in (disk, esp):
-                subprocess.run(["cp", "--sparse=always", args.keep / file.name, file], check=True)
         endpoint, record = tmp / "monitor", folder / "sound.wav"
         folder.mkdir(parents=True, exist_ok=True)
 
@@ -729,7 +745,8 @@ def boot(case, args):
                     person = Person(port, args, folder, tmp / "serial.log", token, Monitor(sock, stream))
                     person.kept = kept
                     if case == "install":
-                        kept.update(token=token, rows=installs(person))
+                        kept.update(rows=installs(person))
+                        kept["catalog"] = person.d.client.get("/esp/read?path=/EFI/CRANOS/LINUX.CFG")[0].decode()
                         time.sleep(40)  # The end of the emulator is a power cut for the disks.
                     else:
                         first_start(person) if case == "first" else day(person, record)
@@ -743,8 +760,7 @@ def boot(case, args):
             shutil.copyfile(tmp / "serial.log", folder / "serial.log")
             if case == "install" and kept:
                 args.keep.mkdir(parents=True, exist_ok=True)
-                for file in (disk, esp):
-                    subprocess.run(["cp", "--sparse=always", file, args.keep], check=True)
+                subprocess.run(["cp", "--sparse=always", disk, args.keep], check=True)
                 (args.keep / "kept.json").write_text(json.dumps(kept))
 
 

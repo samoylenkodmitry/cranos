@@ -273,10 +273,16 @@ class Page:
         return read_page(self.desktop.client.get("/screen.bmp?scale=1", timeout=45)[0])
 
     def wait(self, what, ready=lambda state: True, seconds=30):
+        last = None
+
         def check():
-            state = self.look()
-            return state if state and ready(state) else None
-        return wait_for(what, check, seconds, 0.3)
+            nonlocal last
+            last = self.look()
+            return last if last and ready(last) else None
+        try:
+            return wait_for(what, check, seconds, 0.3)
+        except AssertionError as error:
+            raise AssertionError(f"{error}; the page shows {last}") from None
 
     def click(self, name):
         state = self.wait("test page")

@@ -24,7 +24,7 @@ button { height: 64px; font: 20px sans-serif; }
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const state = { saves: 0, tone: "", copied: 0, error: "" };
+const state = { saves: 0, tone: "", copied: 0, clicks: 0, error: "" };
 window.onerror = message => { state.error = String(message).slice(0, 60); show(); };
 
 function login() {
@@ -103,6 +103,7 @@ $("tone").onclick = () => {
     state.tone = audio.state;
     show();
 };
+onmousedown = () => { state.clicks += 1; show(); };
 $("text").focus();
 show();
 </script>

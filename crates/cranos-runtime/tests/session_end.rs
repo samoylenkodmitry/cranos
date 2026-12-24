@@ -608,3 +608,16 @@ fn a_program_that_takes_only_the_signal_waits_for_the_person() {
     desk.begin(Goal::Quit, Origin::Person);
     assert!(desk.view().lines[0].contains("loses the unsaved work"), "at once");
 }
+
+#[test]
+fn the_panel_leaves_the_window_with_the_question_free() {
+    let desk = Area { x: 12.0, y: 40.0, w: 1896.0, h: 960.0 };
+    let corner = |x, y, w, h| panel_corner(desk, (344.0, 115.0), Some(Area { x, y, w, h }));
+    let usual = (1564.0, 40.0);
+    assert_eq!(panel_corner(desk, (344.0, 115.0), None), usual);
+    assert_eq!(corner(400.0, 136.0, 1120.0, 763.0), usual);
+    assert_eq!(corner(700.0, 40.0, 1200.0, 700.0), (12.0, 40.0));
+    assert_eq!(corner(0.0, 0.0, 1920.0, 700.0), (1564.0, 885.0));
+    assert_eq!(corner(600.0, 0.0, 1320.0, 1080.0), (12.0, 40.0));
+    assert_eq!(corner(0.0, 0.0, 1920.0, 1080.0), usual, "a window over the whole screen");
+}

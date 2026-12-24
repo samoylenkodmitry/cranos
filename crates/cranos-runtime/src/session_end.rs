@@ -355,6 +355,33 @@ pub struct View {
     pub anyway: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Area {
+    fn covers(&self, other: &Self) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
+}
+
+/// The corner of `desk` for a panel of this size. The panel leaves `window` free, because the person
+/// answers a question there. The usual corner is the one at the top right, also for a window that
+/// leaves no corner free.
+pub fn panel_corner(desk: Area, (w, h): (f32, f32), window: Option<Area>) -> (f32, f32) {
+    let (right, bottom) = (desk.x + desk.w - w, desk.y + desk.h - h);
+    let corners = [(right, desk.y), (desk.x, desk.y), (right, bottom), (desk.x, bottom)];
+    let is_free = |&(x, y): &(f32, f32)| window.is_none_or(|window| !window.covers(&Area { x, y, w, h }));
+    corners.into_iter().find(is_free).unwrap_or(corners[0])
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionEnd {
     run: Option<Run>,
@@ -452,6 +479,11 @@ impl SessionEnd {
         run.front
     }
 
+    /// The program in front, while the person decides about it.
+    pub fn front(&self) -> Option<u64> {
+        self.run.as_ref()?.front()
+    }
+
     /// Takes the programs that run now and the state of the disks. The caller carries out the steps in
     /// this order.
     pub fn update(&mut self, now: u64, programs: Vec<Program>, disks: Disks) -> Vec<Step> {
@@ -512,9 +544,14 @@ impl Run {
         rest.iter().chain(first).find(|member| member.can_show())
     }
 
+    fn front(&self) -> Option<u64> {
+        self.members.iter().find(|member| Some(member.program.id) == self.front && member.can_show())?;
+        self.front
+    }
+
     /// One program at a time comes to the front without a click.
     fn show(&mut self) -> Option<Step> {
-        if self.members.iter().any(|member| Some(member.program.id) == self.front && member.can_show()) {
+        if self.front().is_some() {
             return None;
         }
         let next = self.members.iter().find(|member| member.can_show() && member.waits_ns >= SHOW_NS)?;

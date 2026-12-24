@@ -6545,6 +6545,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::CancelEnd(panel) => session_end::cancel(panel),
+                UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
             }
         }
@@ -7128,6 +7129,11 @@ fn kernel_main(
                 mem::release_model_arena();
             }
             cpu::finish(goal);
+        }
+        if let Some(action) = session_end::take_show() {
+            let mut s = shared.borrow_mut();
+            s.actions.push(action);
+            s.notify();
         }
         let panels = session_end::panels();
         if panels != end_panels {

@@ -2,7 +2,7 @@
 
 Read [the architecture](docs/architecture.md) and [the active roadmap](https://github.com/samoylenkodmitry/cranos/issues/1) before planning a feature. Work in dependency order. Update the issue with merged evidence and the next unverified step.
 
-Read the [container model](docs/architecture.md#the-container-model) before changing app launch or storage. Native apps come first. Every legacy Linux or Windows app runs in a dedicated or shared container. A launch reuses a compatible running group or starts from a stored, prewarmed container, even after a cold power-on. The app then starts or resumes. Closing one app must preserve the others in its group.
+Read the [container model](docs/architecture.md#the-container-model) before changing app launch or storage. Native apps come first. Every legacy Linux or Windows app runs in a dedicated or shared container. One booted Linux is stored for all Linux apps. One booted Windows is stored for all Windows apps. A launch reuses a compatible running group or forks the stored system and attaches the app image and home, even after a cold power-on. Never boot a guest at a launch. Never tie the stored system to one app image. The app then starts or resumes. Closing one app must preserve the others in its group.
 
 CranOS owns the window frame and controls. Keep window actions consistent across native and legacy apps. Use declared capabilities and container settings. Never select behavior by app name, executable name or window title.
 

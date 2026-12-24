@@ -238,6 +238,62 @@ def slow_program(d):
     print("PASS late pictures of a slow program did not move its window", flush=True)
 
 
+def first_size(d):
+    """A program can show a picture of one point before its first real one. The window opens with the
+    real picture, and the program never hears the small size."""
+    def start(index):
+        session, began = start_entry(d, index), time.monotonic()
+        [(host, window)] = wait_windows(d, "one window", lambda ws: len(ws) == 1 and [*ws.items()])
+        return session, host, window, time.monotonic() - began
+
+    def size(host):
+        window = windows(d)[host]
+        return window["w"], window["h"]
+
+    def stays(host, wanted):
+        """The window has this size, and the program has it too."""
+        wait_windows(d, f"size {wanted}", lambda ws: (size(host), numbers(ws[host])[3:]) == (wanted, wanted))
+        time.sleep(1)
+        assert (size(host), numbers(windows(d)[host])[3:]) == (wanted, wanted), windows(d)
+
+    def close(session):
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+        wait_released(d)
+
+    session, host, window, _ = start(6)
+    assert (window["w"], window["h"]) == (900, 600), window
+    stays(host, (900, 600))
+    d.screen("late-picture")
+    close(session)
+    print("PASS a window opened with the first real picture of its program", flush=True)
+
+    # The program asked for the whole desktop before its first real picture. Zoom in the menu bar gives
+    # the window the size of this picture and not that of the first point.
+    session, host, _, _ = start(7)
+    wait_windows(d, "a large window", lambda ws: ws[host]["maximized"] and numbers(ws[host])[2:4] == (1, ws[host]["w"]))
+    large = size(host)
+    assert large[0] > 900, large
+    for wanted, maximized in (((900, 600), 0), (large, 1), ((900, 600), 0)):
+        d.press(tag="bar:window")
+        d.press(tag="menu:zoom")
+        stays(host, wanted)
+        assert numbers(windows(d)[host])[2] == maximized, windows(d)
+    close(session)
+    print("PASS Zoom in the menu bar changed the size of a Linux window", flush=True)
+
+    session, host, window, seconds = start(8)
+    assert (window["w"], window["h"]) == (64, 64) and seconds > 3, (window, seconds)
+    assert numbers(windows(d)[host])[3:] == (40, 30), windows(d)
+    close(session)
+    print("PASS a very small program got its window later", flush=True)
+
+    session, host, window, _ = start(9)
+    assert window["w"] == 960 and window["h"] >= 480, window
+    stays(host, (window["w"], window["h"]))
+    close(session)
+    print("PASS a program that came back as a flat strip got the usual size", flush=True)
+
+
 def own_title_bar(d):
     """Use the buttons of a title bar that the program draws. The desktop draws none for it."""
     def wait(label, ready):
@@ -824,6 +880,7 @@ def exercise(client, log_path, capture):
     d.control(tag="control:network", reachable=True)
     d.press(tag="bar:control")
     print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
+    first_size(d)
     own_title_bar(d)
     slow_program(d)
     shared_guest(d)
@@ -925,7 +982,9 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
 
 def main():
     programs = [("twins", "Twins"), ("own", "Own title bar"), ("slow", "Slow program"),
-                ("left+share=pair", "Left"), ("right+share=pair", "Right"), ("alarm", "Alarm")]
+                ("left+share=pair", "Left"), ("right+share=pair", "Right"), ("alarm", "Alarm"),
+                ("late", "Late picture"), ("fills", "Late large picture"), ("tiny", "Tiny program"),
+                ("strip", "Flat strip")]
     # A shared guest needs two processors of its own.
     run(__doc__, programs, exercise, SCRIPTS, cpus=4)
 

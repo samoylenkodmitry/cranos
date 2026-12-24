@@ -2363,6 +2363,7 @@ fn kernel_main(
             startup::Startup::load_root(&mut s);
             local_time::find_zone();
             keyboard::find_layouts();
+            disk_look::start();
         }
         s.desktop.clock_text = local_time::clock_text();
     }
@@ -7124,6 +7125,7 @@ fn kernel_main(
                 local_time::find_zone();
                 program_icons::look_again();
                 keyboard::find_layouts();
+                disk_look::start();
                 s.notify();
             }
             deferred = None;

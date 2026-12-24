@@ -30,6 +30,11 @@ pub(crate) fn ask(request: impl FnOnce() -> Request) -> Option<Result<VfsMessage
     Some(ANSWERS.lock().as_mut()?.ask(request()))
 }
 
+/// A reader runs now. It can get wrong errors, so nobody keeps its results before its last run.
+pub(crate) fn is_reading() -> bool {
+    ANSWERS.lock().is_some()
+}
+
 /// Runs a reader without a wait for a disk. The reader only reads: it can run many times.
 pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
     let mut restarts = 0;

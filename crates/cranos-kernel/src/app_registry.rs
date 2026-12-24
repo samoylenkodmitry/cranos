@@ -591,9 +591,10 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
     RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types }
 }
 
-/// The first use reads the disks at once.
+/// The desktop looks at the disks after its start. A use before the end of this look reads the disks at
+/// once. A reader beside the desktop has no answers for this scan and gets an empty list.
 fn look_first() {
-    if CACHE.lock().found.is_none() {
+    if CACHE.lock().found.is_none() && !crate::read_later::is_reading() {
         show(find());
     }
 }

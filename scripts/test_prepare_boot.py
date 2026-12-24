@@ -174,7 +174,7 @@ def second_boot(s, record, limit):
     # The memory of a closed program belongs to the person.
     s.end(talks, "close")
     wait_for("kept program", lambda: s.copies().get(TALKS) is False, 60)
-    s.d.client.delete("/vm/snapshots", {"name": f"app:{next(iter(key for key in keys(s) if key.startswith(HOME)))}"})
+    s.end(s.instant(HOME, limit), "quit")
     wait_for("preparation", lambda: (s.d.get("/vm/snapshots")["prepare"]["now"] or {}).get("step") == "starts", 90)
     now = s.d.get("/vm/snapshots")["prepare"]["now"]
     assert now["app_key"].startswith(HOME), now
@@ -183,10 +183,6 @@ def second_boot(s, record, limit):
     assert "a person opened" in lines, lines[-2000:]
     print(f"PASS a click takes over a preparation, picture after {ms:.0f} ms", flush=True)
     assert s.copies().get(TALKS) is False, s.copies()
-
-
-def keys(s):
-    return [slot["app_key"] for slot in s.d.get("/vm/snapshots")["store"]["slots"]]
 
 
 def main():

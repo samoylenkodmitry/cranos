@@ -29,6 +29,12 @@ flowchart TB
     GSVC <-->|"Venus / NVENC / VR-Bus"| APPS
 ```
 
+## Foreign programs live in containers
+
+CranOS is its own system, from the boot loader to the desktop. Its own programs run on bare metal with full acceleration. A program for Linux or Windows is legacy software. It is there only until CranOS has its own program for this work.
+
+Each foreign program runs in its own container or in a shared one. CranOS keeps prewarmed containers for Linux and Windows on the disk, like the zygote of Android. A click forks a stored container. The program starts in it or continues where it was. This must also hold for the first click after a cold power on. An installed Windows can serve as a container and as storage. An installed Linux system is no part of CranOS: no `chroot` into it and no mount of it as a system. The [container model](docs/architecture.md#the-container-model) has the rules and the parts that are not there yet.
+
 ## Desktop
 
 ![Files with a selected document and the page Appearance of System Settings](docs/screenshots/desktop.png)

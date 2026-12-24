@@ -1,6 +1,8 @@
 # Linux applications on the CranOS desktop
 
-The launcher opens the window **Containers**. It lists the installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
+The [container model](architecture.md#the-container-model) has the rules for each foreign program. Read it before you change a start.
+
+The launcher opens the window **Containers**. It lists the installed applications. Each application runs in an AMD SVM guest, its container. A start forks the stored container of the image or continues the kept program. Without both of them CranOS boots Linux for this start. The desktop owns the window. Closing the window keeps the memory of the program or ends its container. A container without a saved home loses its files at the end. Minimizing the window keeps the guest alive. A language model is optional.
 
 ## Installed Linux applications
 

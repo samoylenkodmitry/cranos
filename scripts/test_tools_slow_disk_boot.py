@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Kiwix, file search indexing, and built-in Terminal disk commands on a slow NVMe disk.
+"""Exercise Kiwix, file search indexing, Terminal disk commands and the look for models on a slow NVMe disk.
 
 With every read on the ext4 data disk taking 0.5 s, Kiwix discovery/search/read, file search
 indexing, and Terminal `ls` / `cat` / `smart` / `zims` must keep desktop passes and disk waits
@@ -18,7 +18,7 @@ from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_ext4_boot import build_test_zim
 from test_rust_app import Desktop
-from test_task_boot import probe
+from test_task_boot import fixture_gguf, probe
 
 READ_SECONDS = 0.5
 MAX_DISK_WAIT_MS = 20.0
@@ -91,7 +91,7 @@ def http_while_checking_health(port, pause, method, path, body=None):
     return result["body"].decode("utf-8", errors="replace"), worst_health_ms
 
 
-def exercise(port, disk):
+def exercise(port, disk, log):
     client = CranosClient("127.0.0.1", port)
     d = Desktop(client, None)
     pause = PauseTracker(client)
@@ -184,6 +184,33 @@ def exercise(port, disk):
     # `zims` reuses the already-cached catalog unless rescanned, so reads may be 0.
     run_term("zims", "test_wiki.zim", require_reads=False)
 
+    # 4. The look for models. A reader runs many times on a slow disk, but the log gets one list.
+    def lists():
+        return log.read_text(errors="replace").count("[ext4] Discovered 1 .gguf model(s)")
+
+    for path in ("/models", "/bundle.json"):
+        before, reads_before = lists(), disk.count["read"]
+        pause.reset()
+        text, worst = http_while_checking_health(port, pause, "GET", path)
+        assert "/models/small.gguf" in text, text[:2000]
+        assert disk.count["read"] > reads_before, f"expected slow reads during {path}"
+        pause.check(path)
+        assert lists() == before + 1 and "Discovered 0 .gguf" not in log.read_text(errors="replace"), path
+        print(f"PASS {path} async (worst /health={worst:.1f} ms)", flush=True)
+
+    d.post("/desktop", dict(action="open", app="models"))
+    before = lists()
+    pause.reset()
+    d.press(tag="models:scan", label="Scan Disks")
+    wait(lambda: d.controls(tag="models:scan", label="Scanning Disks"), "the button does not show the look")
+    wait(lambda: d.controls(tag="models:scan", label="Scan Again"), "the look for models does not end")
+    pause.check("models-window")
+    assert lists() == before + 1
+    # The first load looks for the models itself, but this list is there already.
+    code, text = client.post_json("/models/load?name=missing", {}, timeout=45)
+    assert code == 404 and lists() == before + 1, (code, text)
+    print("PASS the Models window looks for models async", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -195,6 +222,8 @@ def main():
         tmp = Path(directory)
         (tmp / "tree/kiwix").mkdir(parents=True)
         (tmp / "tree/docs/sub").mkdir(parents=True)
+        (tmp / "tree/models").mkdir()
+        (tmp / "tree/models/small.gguf").write_bytes(fixture_gguf(size_mib=1))
         (tmp / "tree/kiwix/test_wiki.zim").write_bytes(build_test_zim())
         (tmp / "tree/docs/alpha.txt").write_text("The quick brown fox searches asynchronously.\n")
         (tmp / "tree/docs/beta.txt").write_text("CranOS bare-metal needle_token_42 inside beta.\n")
@@ -206,10 +235,10 @@ def main():
         build_image(str(args.efi), str(tmp / "esp.img"), None)
         disk = FaultDisk(tmp / "data.img", tmp / "disk")
         try:
-            probe(tmp, tmp / "esp.img", volumes=[disk.uri], exercise=lambda port: exercise(port, disk))
+            probe(tmp, tmp / "esp.img", volumes=[disk.uri], exercise=lambda port: exercise(port, disk, tmp / "serial.log"))
         finally:
             disk.close()
-    print("PASS Kiwix, file search indexing, and Terminal commands stay non-blocking on a slow disk", flush=True)
+    print("PASS Kiwix, file search indexing, Terminal commands and the look for models stay non-blocking on a slow disk", flush=True)
 
 
 if __name__ == "__main__":

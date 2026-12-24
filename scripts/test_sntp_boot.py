@@ -2,17 +2,26 @@
 """KVM regression test proving non-blocking SNTP network time sync.
 
 Boot 1 (`ntp=10.0.2.2:<port>`, hardware RTC pinned to 2021-03-14T08:15:00Z):
-  1. Captures the single automatic SNTPv4 request after the network comes up and holds it while
+  1. Captures the first automatic SNTPv4 request after the network comes up and holds it while
      proving `/health` stays fast and Launcher open/close never stalls.
   2. Sends three invalid replies (wrong Originate Timestamp, Stratum 0 Kiss-o'-Death, LI=3
      unsynchronized) and proves all three are actively rejected while the clock stays on RTC.
   3. Sends one valid Stratum-2 RFC 4330 reply for 2028-11-20T16:42:10Z (with T2/T3 reflecting
-     the server hold duration) and verifies `GET /time`, desktop clock, calendar month, and
-     screenshot filename switch to 2028-11-20 while `rtc_unix` stays untouched in 2021 UTC and
-     no second SNTP request is spammed.
+     the server hold duration). The time is years away, so the clock stays until the second reply of
+     the only server. Then `GET /time`, desktop clock, calendar month, and screenshot filename switch
+     to 2028-11-20 while `rtc_unix` stays untouched in 2021 UTC. A third request does not follow.
 
 Boot 2 (`ntp=off`, hardware RTC pinned to 2021-03-14T08:15:00Z):
   Proves disabling network time sends zero SNTP packets and falls back cleanly to hardware RTC.
+
+Boot 3 (two servers, hardware RTC some minutes from the time of the first one):
+  One reply sets the clock and nobody asks the second server.
+
+Boot 4 (two servers, hardware RTC wrong by a day):
+  The servers disagree, so the clock stays. It changes when both give one time at a later question.
+
+Boot 5 (two servers that give a time before the build of this CranOS):
+  Both agree and the clock stays.
 """
 
 from __future__ import annotations
@@ -83,6 +92,7 @@ class MockSntpServer:
         self.send_bad = threading.Event()
         self.send_good = threading.Event()
         self.requests: list[tuple[bytes, tuple[str, int], float]] = []
+        self.first_mono = 0.0
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -105,8 +115,14 @@ class MockSntpServer:
             rx_mono = time.monotonic()
             with self._lock:
                 self.requests.append((data, addr, rx_mono))
+            if handled_first and self.respond:
+                now = TARGET_UNIX + rx_mono - self.first_mono
+                self.sock.sendto(
+                    build_sntp_reply(li=0, vn=4, mode=4, stratum=2, orig=data[40:48], t2_ts=now, t3_ts=now), addr
+                )
             if self.respond and not handled_first and len(data) == 48 and (data[0] & 0x07) == 3:
                 handled_first = True
+                self.first_mono = rx_mono
                 self.request_seen.set()
                 threading.Thread(
                     target=self._respond_once,
@@ -247,9 +263,11 @@ def run_sync_boot(tmp: Path, efi: Path) -> None:
             wait(
                 lambda: desktop.get("/time")["synced"] is True,
                 lambda: desktop.get("/time"),
-                timeout=4.0,
+                timeout=10.0,
             )
             synced = desktop.get("/time")
+            log = (tmp / "serial.log").read_text(errors="replace")
+            assert "far from the present time" in log, "one reply was enough for a step of years"
             assert synced["syncs"] == 1, synced
             assert synced["stratum"] == 2, synced
             assert synced["rejected"] >= 3, synced
@@ -276,9 +294,9 @@ def run_sync_boot(tmp: Path, efi: Path) -> None:
             shot = desktop.post("/vr/captures/screenshot", {})["name"]
             assert re.search(r"-2028-11-20-164[23]\d\d-", shot), shot
 
-            # 4. Confirm slow repeat: no second SNTP request is sent immediately.
-            time.sleep(1.0)
-            assert server.request_count() == 1, f"expected 1 SNTP request, saw {server.request_count()}"
+            # 4. Confirm slow repeat: no third SNTP request is sent immediately.
+            time.sleep(3.0)
+            assert server.request_count() == 2, f"expected 2 SNTP requests, saw {server.request_count()}"
 
             print(
                 f"PASS SNTP sync: health={max_health_ms:.1f}ms launcher={click_ms:.1f}ms "
@@ -322,6 +340,88 @@ def run_disabled_boot(tmp: Path, efi: Path) -> None:
         server.close()
 
 
+class TimeServer:
+    """A time server on this machine whose clock is `off` seconds ahead. `None` means no reply."""
+
+    def __init__(self, off: float | None = 0.0) -> None:
+        self.off, self.asked = off, 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(512)
+            except OSError:
+                return
+            if len(data) != 48:
+                continue
+            self.asked += 1
+            if self.off is not None:
+                now = time.time() + self.off
+                self.sock.sendto(
+                    build_sntp_reply(li=0, vn=4, mode=4, stratum=2, orig=data[40:48], t2_ts=now, t3_ts=now), addr
+                )
+
+
+def hardware_clock(off: float) -> tuple[str, str]:
+    """The option for a hardware clock that is `off` seconds ahead of this machine."""
+    date = datetime.datetime.fromtimestamp(time.time() + off, datetime.timezone.utc)
+    return "-rtc", f"base={date:%Y-%m-%dT%H:%M:%S}"
+
+
+def two_servers(tmp: Path, efi: Path, offs: tuple[float, float], clock: float, exercise) -> None:
+    servers = [TimeServer(off) for off in offs]
+    esp = tmp / "esp-two.img"
+    names = " ".join(f"ntp=10.0.2.2:{server.port}" for server in servers)
+    build_image(str(efi), str(esp), None, self_test=False,
+                net_cfg=f"ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3 {names}")
+
+    def run(port: int) -> None:
+        exercise(Desktop(CranosClient("127.0.0.1", port), None), servers)
+
+    probe(tmp, esp, extra_devices=hardware_clock(clock), exercise=run, allow_web=True)
+
+
+def error_of(desktop: Desktop) -> float:
+    return desktop.get("/time")["unix"] - time.time()
+
+
+def one_answer(desktop: Desktop, servers: list[TimeServer]) -> None:
+    wait(lambda: desktop.get("/time")["synced"], lambda: desktop.get("/time"), timeout=15.0)
+    assert abs(error_of(desktop)) < 5, desktop.get("/time")
+    time.sleep(3)
+    assert [server.asked for server in servers] == [1, 0], [server.asked for server in servers]
+    print("PASS a near answer counts alone", flush=True)
+
+
+def disagree(desktop: Desktop, servers: list[TimeServer]) -> None:
+    wait(lambda: all(server.asked for server in servers), "nobody asked the second server", timeout=20.0)
+    time.sleep(2)
+    now = desktop.get("/time")
+    assert not now["synced"] and abs(error_of(desktop) - DAY) < 30, now
+    servers[0].off = 0.0
+    # CranOS asks again after 15 seconds.
+    wait(lambda: desktop.get("/time")["synced"], lambda: desktop.get("/time"), timeout=45.0)
+    assert abs(error_of(desktop)) < 5, desktop.get("/time")
+    print("PASS two servers that disagree leave the clock alone until they agree", flush=True)
+
+
+def too_old(desktop: Desktop, servers: list[TimeServer]) -> None:
+    wait(lambda: desktop.get("/time")["rejected"] == 2, lambda: desktop.get("/time"), timeout=20.0)
+    now = desktop.get("/time")
+    assert not now["synced"] and abs(error_of(desktop)) < 30, now
+    assert now["built"] > time.time() + OLD, now
+    print("PASS a time before the build of CranOS never counts", flush=True)
+
+
+DAY = 86_400.0
+# A build without Git takes the start of 2020 as its time.
+OLD = -8 * 365 * DAY
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
@@ -330,6 +430,9 @@ def main() -> None:
         tmp = Path(folder)
         run_sync_boot(tmp, args.efi)
         run_disabled_boot(tmp, args.efi)
+        two_servers(tmp, args.efi, (0.0, 0.0), 40 * 60.0, one_answer)
+        two_servers(tmp, args.efi, (9 * DAY, 0.0), DAY, disagree)
+        two_servers(tmp, args.efi, (OLD, OLD), 0.0, too_old)
         print("SNTP_BOOT_PASS", flush=True)
 
 

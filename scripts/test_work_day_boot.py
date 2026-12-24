@@ -837,7 +837,7 @@ def old_programs(p):
 
 def quiet(p, seconds=100, limit=1500):
     """Wait until CranOS makes no container and writes no memory for some time. A person leaves the computer."""
-    marks = ("[base-pool]", "[warm-pool]", "[vm-snapshot-s", "[guest-boot-ms]")
+    marks = ("[linux-base]", "[base-pool]", "[warm-pool]", "[vm-snapshot-s", "[guest-boot-ms]")
 
     def work():
         saved = p.d.get("/vm/snapshots")
@@ -856,10 +856,15 @@ def quiet(p, seconds=100, limit=1500):
 
 def container_source(log, image):
     """Read in the log of one start where its container came from. The value is None without a mark."""
+    if "[guest-boot-ms] role=app" in log:
+        return "cold"
     forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", log)
-    kinds = {"base": "stored container", "app": "kept program"}
-    return next((kinds[kind] for kind, name in forks if name == image),
-                "cold" if "[guest-boot-ms] role=app" in log else None)
+    for kind, name in forks:
+        if kind == "base" and name in ("@linux", image):
+            return "stored container"
+        if kind == "app" and name == image:
+            return "kept program"
+    return None
 
 
 def before_power_off(p):

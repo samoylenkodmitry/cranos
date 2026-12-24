@@ -819,18 +819,3 @@ pub fn format_sse_done(
     out.push_str("data: [DONE]\n\n");
     out
 }
-
-/// Converts CMOS RTC UTC fields into a Unix epoch timestamp (seconds since 1970-01-01).
-pub fn rtc_to_unix_secs(year: u16, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> u64 {
-    let y = year as i64 - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64).saturating_sub(1);
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe as i64 - 719468;
-    if days < 0 {
-        return 0;
-    }
-    (days as u64) * 86400 + (hour as u64) * 3600 + (min as u64) * 60 + (sec as u64)
-}

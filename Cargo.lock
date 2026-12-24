@@ -1342,7 +1342,7 @@ dependencies = [
 [[package]]
 name = "cranvr-common"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=876c6a0f18e97fd380da67d3f67c04213009d2a7#876c6a0f18e97fd380da67d3f67c04213009d2a7"
+source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=ad25f708ab7d07ec55df24600f426cb17eb0e64d#ad25f708ab7d07ec55df24600f426cb17eb0e64d"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -1353,7 +1353,7 @@ dependencies = [
 [[package]]
 name = "cranvr-host-core"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=876c6a0f18e97fd380da67d3f67c04213009d2a7#876c6a0f18e97fd380da67d3f67c04213009d2a7"
+source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=ad25f708ab7d07ec55df24600f426cb17eb0e64d#ad25f708ab7d07ec55df24600f426cb17eb0e64d"
 dependencies = [
  "cranvr-common",
  "cranvr-proto",
@@ -1368,7 +1368,7 @@ dependencies = [
 [[package]]
 name = "cranvr-menu-ui"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=876c6a0f18e97fd380da67d3f67c04213009d2a7#876c6a0f18e97fd380da67d3f67c04213009d2a7"
+source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=ad25f708ab7d07ec55df24600f426cb17eb0e64d#ad25f708ab7d07ec55df24600f426cb17eb0e64d"
 dependencies = [
  "cranpose",
  "cranpose-core",
@@ -1379,7 +1379,7 @@ dependencies = [
 [[package]]
 name = "cranvr-proto"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=876c6a0f18e97fd380da67d3f67c04213009d2a7#876c6a0f18e97fd380da67d3f67c04213009d2a7"
+source = "git+https://github.com/samoylenkodmitry/cranvr.git?rev=ad25f708ab7d07ec55df24600f426cb17eb0e64d#ad25f708ab7d07ec55df24600f426cb17eb0e64d"
 dependencies = [
  "aes-gcm",
  "cranvr-common",

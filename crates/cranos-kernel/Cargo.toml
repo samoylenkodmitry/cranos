@@ -21,10 +21,10 @@ cranos-llm = { path = "../cranos-llm", default-features = false }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-shell = { path = "../cranos-shell" }
 cranos-window = { path = "../cranos-window" }
-cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "876c6a0f18e97fd380da67d3f67c04213009d2a7" }
-cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "876c6a0f18e97fd380da67d3f67c04213009d2a7", default-features = false, features = ["pure-crypto"] }
-cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "876c6a0f18e97fd380da67d3f67c04213009d2a7", default-features = false, features = ["pure-crypto"] }
-cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "876c6a0f18e97fd380da67d3f67c04213009d2a7", default-features = false }
+cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "ad25f708ab7d07ec55df24600f426cb17eb0e64d" }
+cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "ad25f708ab7d07ec55df24600f426cb17eb0e64d", default-features = false, features = ["pure-crypto"] }
+cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "ad25f708ab7d07ec55df24600f426cb17eb0e64d", default-features = false, features = ["pure-crypto"] }
+cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "ad25f708ab7d07ec55df24600f426cb17eb0e64d", default-features = false }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers", "host-global-shortcuts"] }
 cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false }
 cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, optional = true }

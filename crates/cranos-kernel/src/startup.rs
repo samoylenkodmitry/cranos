@@ -2,7 +2,7 @@
 //! between probes. A configured boot can drain the same sequence before use.
 
 use crate::{
-    ahci, block, boot_trace::Trace, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
+    ahci, block, boot_trace::Trace, cpu, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
     ui::UiShared, wifi, xhci,
 };
 use cranos_boot_info::BootInfo;
@@ -30,6 +30,7 @@ pub struct Startup {
     scan_models: bool,
     core_ready: bool,
     usb_disk_start: usize,
+    sticks_until: Option<u64>,
     wifi_started: bool,
     wifi_done: bool,
     pub models_scanned: bool,
@@ -135,6 +136,9 @@ impl Startup {
                 }
             }
             Probe::UsbVolumes => {
+                if self.waits_for_sticks() {
+                    return;
+                }
                 if block::disk_count() > self.usb_disk_start {
                     self.ext4 = ext4::scan_additional_disks(self.usb_disk_start);
                 }
@@ -143,7 +147,7 @@ impl Startup {
                 crate::storage_bridge::refresh_partitions();
                 kprintln!(
                     "[storage] usb_disks={} exfat={} iso={} ventoy={}",
-                    xhci::disk_count(),
+                    xhci::attached_count(),
                     exfat,
                     iso,
                     iso9660::ventoy_status()
@@ -189,6 +193,15 @@ impl Startup {
             }
             Probe::Done => return,
         };
+    }
+
+    /// The readers of CranOS look at the sticks once, at the start. A stick that does not open in
+    /// time appears later like a stick that comes later.
+    fn waits_for_sticks(&mut self) -> bool {
+        const LIMIT: u64 = 4_000_000_000;
+        xhci::poll();
+        let now = cpu::now_nanos();
+        xhci::is_opening() && now < *self.sticks_until.get_or_insert(now + LIMIT)
     }
 
     pub fn input_summary(&self) -> String {

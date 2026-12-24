@@ -1927,10 +1927,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out.push('\n');
                 }
             }
-            let usb_disks = crate::xhci::disk_count();
-            if usb_disks > 0 {
+            if crate::xhci::attached_count() > 0 {
                 out.push_str("USB disks:\n");
-                for ui in 0..usb_disks {
+                for ui in 0..crate::xhci::disk_count() {
                     if let Some(d) = crate::xhci::disk_info(ui) {
                         let gib = d.total_sectors.saturating_mul(d.sector_size as u64)
                             / (1024 * 1024 * 1024);
@@ -3187,6 +3186,7 @@ fn start_with_shared_home(
     )?;
     slot.start(|| {
         (id, async move {
+            let mut programs = alloc::vec![(target.label.clone(), Some(target.clone()))];
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
                 if crate::ext4::container_image_has_root_file(&target.disk(), GROUP_HOME_MARKER) {
@@ -3194,6 +3194,14 @@ fn start_with_shared_home(
                     // give it to the next applications.
                     let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
                     let result = crate::svm::run_installed_with_handoff(&host, binding, first).await;
+                    let catalog = crate::live_window::catalog();
+                    if crate::live_window::has_shown(binding, None) {
+                        // A program that ended before the guest has its own panel.
+                        programs = crate::zygote_bridge::programs_of(&catalog, binding)
+                            .into_iter()
+                            .map(|(_, name, app)| (name, app.and_then(|app| catalog.get(app).cloned())))
+                            .collect();
+                    }
                     drop(group);
                     return result;
                 }
@@ -3207,9 +3215,7 @@ fn start_with_shared_home(
             .await;
             if let Err(reason) = result {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
-                let notice =
-                    cranos_runtime::user_message::app_launch_failure(&target.label, &reason);
-                lease.failed(&notice);
+                lease.ended(programs, &reason);
             }
         })
     })?;
@@ -3296,9 +3302,11 @@ fn start_entry(
             let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
             if let Err(reason) = run.await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
-                let notice =
-                    cranos_runtime::user_message::app_launch_failure(&target.label, &reason);
-                lease.failed(&notice);
+                if builder.is_some() {
+                    lease.failed(&cranos_runtime::user_message::app_launch_failure(&target.label, &reason));
+                } else {
+                    lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
+                }
             }
             if let Some(ref mut b) = builder {
                 b.mark_exited();
@@ -3322,7 +3330,7 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
 
 /// Returns the number of the job, or `None` when the image has its template.
 fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(image);
     let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
         .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;
@@ -3382,8 +3390,7 @@ pub fn start_zygote_group_vm(
                 crate::svm::run_zygote_group_vm(&group_s, &image_s, venus, web, lease.0).await
             {
                 crate::kprintln!("[zygote] group '{group_s}' failed: {err}");
-                let notice = cranos_runtime::user_message::app_launch_failure(&group_s, &err);
-                lease.failed(&notice);
+                lease.ended(alloc::vec![(group_s.clone(), None)], &err);
             }
         })
     })
@@ -3478,8 +3485,7 @@ fn start_guest_inner(
         let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
         if let Err(reason) = run.await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
-            let notice = cranos_runtime::user_message::app_launch_failure(&target.label, &reason);
-            lease.failed(&notice);
+            lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
         }
     }));
     match result {

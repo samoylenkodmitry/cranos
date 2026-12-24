@@ -2703,6 +2703,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
 
         // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE
         //    buffers on the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
+        // Seed the cached hardware clock epoch once on BSP so guest RTC reads never touch CMOS ports.
+        if crate::power::unix_secs_fast().is_none() {
+            let _ = crate::power::rtc_utc();
+        }
         let boot_start_ns = cpu::now_nanos();
         let mut fw_cfg_init = FwCfg::new(&acpi_cfg);
         // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
@@ -4985,14 +4989,11 @@ fn uefi_io_read(
     match port {
         0x03F8..=0x03FF => uart.read_port(port) as u32,
         0x0402 => 0xE9, // QEMU/OVMF debugcon presence probe!
-        0x0071 => u32::from(cmos.read_data(RtcUtc {
-            year: 2026,
-            month: 12,
-            day: 21,
-            hour: 12,
-            minute: 0,
-            second: ((now_ns / 1_000_000_000) % 60) as u8,
-        })),
+        // Windows reads the hardware RTC as local wall-clock time in its default configuration.
+        0x0071 => u32::from(cmos.answer(
+            crate::local_time::unix_now_fast()
+                .map(|unix| RtcUtc::from_local(unix, crate::local_time::zone())),
+        )),
         0x0CF8 => pci.read_cf8(),
         0x0CFC..=0x0CFF => pci.read_cfc(port - 0x0CFC, width),
         p if p == VBE_DISPI_DATA_PORT => u32::from(vbe.read_data()),
@@ -5041,6 +5042,7 @@ fn uefi_io_write(
         0x03F8..=0x03FF => uart.write_port(port, val as u8, serial_out),
         0x0402 => push_capped_log(debug_out, val as u8),
         0x0070 => cmos.write_index(val as u8),
+        0x0071 => cmos.write_data(val as u8),
         0x0CF8 => pci.write_cf8(val),
         0x0CFC..=0x0CFF => {
             pci.write_cfc(port - 0x0CFC, width, val);

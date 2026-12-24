@@ -230,7 +230,7 @@ impl StoragePartBlkChannel {
                 if let Some(reply) = &*usb {
                     let data = reply.take()?;
                     *usb = None;
-                    return Some(data.map(Bytes::from).map_err(|_| ()));
+                    return Some(data.map_err(|_| ()));
                 }
                 let Some(job) = job else {
                     return Some(Err(()));

@@ -658,9 +658,22 @@ impl StorageLeaseTable {
         }
     }
 
+    /// Returns true when this start of the service has a volume open.
+    pub fn has_mounted(&self, generation: u64) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry.owner, PartitionOwner::StorageService { generation: g, mounted: true, .. } if g == generation)
+        })
+    }
+
+    /// Forgets the partitions of a disk that is gone. Its service gets an error for each request.
+    pub fn remove_disk(&mut self, disk_idx: usize) {
+        self.entries.retain(|entry| entry.desc.disk_idx != disk_idx);
+    }
+
     /// Starts a new `storage-service` generation, leasing up to `MAX_STORAGE_PARTITIONS`
     /// eligible physical partitions exclusively (skipping ESP RW, `LegacyCranvol`, and unknown FS).
-    pub fn claim_partitions_for_service(&mut self) -> (u64, Vec<LeasedPartitionSlot>) {
+    /// The service gets only the partitions of the disks that `takes` names.
+    pub fn claim_partitions_for_service(&mut self, takes: impl Fn(usize) -> bool) -> (u64, Vec<LeasedPartitionSlot>) {
         self.last_generation = self.last_generation.wrapping_add(1).max(1);
         let generation = self.last_generation;
         let mut slots = Vec::new();
@@ -670,7 +683,7 @@ impl StorageLeaseTable {
             if slots.len() >= MAX_STORAGE_PARTITIONS {
                 break;
             }
-            if entry.owner != PartitionOwner::HostReadOnly {
+            if entry.owner != PartitionOwner::HostReadOnly || !takes(entry.desc.disk_idx) {
                 continue;
             }
             if entry.desc.fs_kind.linux_mount_type().is_none() {

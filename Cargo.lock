@@ -752,6 +752,7 @@ version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
  "libm",
+ "lz4_flex",
  "sha2 0.10.9",
 ]
 

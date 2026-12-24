@@ -193,7 +193,7 @@ jobs:
       - name: Install QEMU and the libraries of the test programs
         if: steps.cpu.outputs.amd == 'yes'
         run: |
-          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf cpio kmod zstd e2fsprogs dosfstools ntfs-3g \
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf x11-apps cpio kmod zstd e2fsprogs dosfstools ntfs-3g \
             exfatprogs btrfs-progs xfsprogs libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libx11-dev \
             libxtst-dev libxdamage-dev libvulkan-dev libdbus-1-dev libpng-dev
           test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm

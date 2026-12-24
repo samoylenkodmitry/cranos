@@ -1,4 +1,4 @@
-//! Persistent extent-mapped NVMe store (`vol0:/cranos/snapshots.img`) for `CRANDSK2` live VM
+//! Persistent extent-mapped NVMe store (`vol0:/cranos/snapshots.img`) for `CRANDSK3` live VM
 //! snapshots across cold power-off reboots.
 //!
 //! Uses verified non-sparse ext4 extents directly over raw NVMe block I/O without ever mutating
@@ -35,6 +35,8 @@ use crate::vm_snapshot_host::LiveVmSnapshot;
 pub mod create;
 #[path = "vm_snapshot_store/load.rs"]
 mod load;
+#[path = "vm_snapshot_store/pack.rs"]
+mod pack;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
 #[path = "vm_snapshot_store/wipe.rs"]

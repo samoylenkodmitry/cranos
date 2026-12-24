@@ -118,6 +118,7 @@ mod serial;
 mod smp;
 mod smp_selftest;
 mod spare_work;
+mod sticks;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
@@ -2869,6 +2870,10 @@ fn kernel_main(
         }
         toolchain::poll();
 
+        if deferred.is_none() && sticks::poll() {
+            files_ui::sticks_changed(&UiHandle(Rc::clone(&shared)));
+        }
+
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         // Wait for deferred device discovery (SATA, USB xHCI, volumes, audio,
@@ -2886,7 +2891,8 @@ fn kernel_main(
             | tools_look::poll(&shared)
             | app_installer::poll(&shared)
             | vr_captures::poll()
-            | boot_slots::poll();
+            | boot_slots::poll()
+            | sticks::is_busy();
         if let Some(report) = triage_for_llm {
             start_triage_llm_diagnosis(&shared, &mut session, &report);
         }

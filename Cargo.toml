@@ -63,3 +63,9 @@ debug = 0
 [profile.dev]
 opt-level = 1
 panic = "abort"
+
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

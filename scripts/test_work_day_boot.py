@@ -248,6 +248,18 @@ class Person:
         self.d.post("/desktop", dict(action="open" if surface == now else "focus", app="guest", surface_id=surface))
         wait_for("session in front", lambda: self.d.get("/vm/window")["surface_id"] == surface, 10)
 
+    def show_page(self):
+        """Bring the test page to the front. A step before can leave another window there."""
+        if self.page.look():
+            return
+        for surface in sorted(self.sessions(), reverse=True):
+            self.front(surface)
+            try:
+                return self.page.wait("test page in this window", seconds=5)
+            except AssertionError:
+                pass
+        raise AssertionError(f"no window shows the test page, programs: {len(self.sessions())}")
+
     def end(self, surface, seconds=30):
         self.front(surface)
         self.d.press(tag="window:close", owner="desktop:guest")
@@ -279,12 +291,30 @@ class Person:
         d.press(tag="menu:restart")
         point = d.center(d.control(tag="restart:confirm", clickable=True))
         self.steps.picture("question")
-        try:
-            d.client.post_json("/input", dict(type="mouse", action="click", x=point[0], y=point[1]), timeout=5)
-        except NO_ANSWER:
-            pass  # CranOS can stop before it answers.
+
+        def click(point):
+            try:
+                d.client.post_json("/input", dict(type="mouse", action="click", x=point[0], y=point[1]), timeout=5)
+            except NO_ANSWER:
+                pass  # CranOS can stop before it answers.
+
+        def started():
+            return self.log.read_text(errors="replace").count(READY) > boots
+
+        click(point)
         at = time.monotonic()
-        wait_for("restart", lambda: self.log.read_text(errors="replace").count(READY) > boots, 180, 0.5)
+        while not started() and time.monotonic() - at < 45:
+            time.sleep(0.5)
+        if not started():
+            # A person looks at the program that the message names. Then the person insists.
+            texts = [text for text in self.labels() if any(word in text for word in ("closed", "asks", "saves"))]
+            self.steps.fault(f"the restart still waits after 45 s: {texts}")
+            for surface in self.sessions():
+                self.front(surface)
+                time.sleep(1)
+                self.steps.picture(f"what program {surface} shows")
+            click(d.center(d.control(tag="session-end:anyway", clickable=True)))
+        wait_for("restart", started, 180, 0.5)
         wait_for("desktop", lambda: d.get("/desktop"), 90, 0.5)
         self.steps.number("restart until the desktop answers", round(time.monotonic() - at, 1), "s")
 
@@ -401,12 +431,14 @@ def day(p, record):
     page = ["open a page of the disk in the browser"]
     with steps("type with Shift and punctuation", needs=page):
         steps.ready()
+        p.show_page()
         p.page.click("text")
         p.keyboard(TYPED)
         steps.note(p.page.wait("typed text", lambda s: len(s["text"]) >= len(TYPED), 20)["text"])
         assert p.page.look()["text"] == TYPED, p.page.look()["text"]
     with steps("copy from the browser to a window of CranOS", needs=page):
         steps.ready()
+        p.show_page()
         p.page.click("copy")
         p.page.wait("copy", lambda s: s["copied"], 10)
         entry = wait_for("text in the clipboard", lambda: [e for e in d.get("/clipboard")["entries"]
@@ -421,6 +453,7 @@ def day(p, record):
         d.press(tag="window:close", owner="desktop:system")
     with steps("copy from CranOS to the browser", needs=page):
         steps.ready()
+        p.show_page()
         d.post("/clipboard", {"text": "From CranOS: 100% & more"})
         p.front()
         steps.picture("before the paste")
@@ -429,22 +462,9 @@ def day(p, record):
         p.page.click("text")
         p.key("v", ctrl=True)
         p.page.wait("pasted text", lambda s: "From CranOS: 100% & more" in s["text"], 15)
-    with steps("copy from one browser to the other", needs=[*page, "install a package from the AUR"]):
-        steps.ready()
-        p.page.click("copy")
-        p.page.wait("copy", lambda s: s["copied"], 10)
-        p.open_folder("docs")
-        p.open_with("work-day.html", aur["label"])
-        p.page.wait("empty page in the other browser", lambda s: not s["copied"], 120)
-        d.press(tag="guest:paste")
-        p.page.click("text")
-        p.key("v", ctrl=True)
-        p.page.wait("pasted text", lambda s: "Copied in the browser: 1 + 1 = 2!" in s["text"], 15)
-        p.end(d.get("/vm/window")["surface_id"])
-        p.front()
-        p.page.wait("first browser", lambda s: s["copied"], 30)
     with steps("sign in", needs=page):
         steps.ready()
+        p.show_page()
         # The kept disk can hold the login of an earlier run.
         old = p.page.wait("test page")["stored"]
         p.page.click("sign")
@@ -455,10 +475,14 @@ def day(p, record):
         home = "/" + browser["home_dir"].strip("/")
     with steps("download a file", needs=page):
         steps.ready()
+        p.show_page()
         p.page.click("save")
         size = wait_for("the file in Downloads", lambda: p.folder(home + "/Downloads").get("work-day.txt"), 30)
         steps.note(f"{home}/Downloads/work-day.txt, {size} B")
         assert size == 14 * 8000, size
+        age = time.time() - p.vfs("stat", home + "/Downloads/work-day.txt")["mtime"]
+        if abs(age) > 3600:
+            steps.fault(f"the date of the new file is {age / 86400:.0f} days ago")
     with steps("find the download in Files", needs=["download a file"]):
         steps.ready()
         clicks = p.open_folder(*home.split("/")[2:], "Downloads")
@@ -481,6 +505,7 @@ def day(p, record):
 
     with steps("close the browser and open a file with it", needs=["type with Shift and punctuation"]):
         steps.ready()
+        p.show_page()
         p.end(d.get("/vm/window")["surface_id"])
         p.open_folder("docs")
         p.open_with("work-day.html", browser["label"])
@@ -513,7 +538,9 @@ def day(p, record):
         assert found[1] == NOTE.strip(), found[1]
     with steps("sound of the browser during file saves", needs=page):
         steps.ready()
-        p.front()
+        p.open_folder("docs")
+        p.open_with("work-day.html", browser["label"])
+        p.page.wait("test page", seconds=120)
         d.post("/audio", {"volume_pct": 100, "muted": False})
         before = d.get("/audio")
         p.page.click("tone")

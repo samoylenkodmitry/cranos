@@ -10,6 +10,7 @@ The host needs KVM with nested AMD SVM.
 """
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import struct
 import sys
@@ -85,6 +86,9 @@ def sleep(test, disk, what, **options):
         test.check(ASLEEP in test.text()[at:], f"{what}: {label} does not give the reason")
     reply = test.vfs("write", "new")
     test.check("error" in reply, f"{what}: a write into a file gives {reply}")
+    ask = {"action": "files_change", "op": "access", "path": "/vol0/note"}
+    reply = json.loads(test.d.client.post_json("/desktop", ask)[1])
+    test.check(reply.get("reason") == ASLEEP, f"{what}: Files does not give the reason: {reply}")
     reply = test.vfs("read", "note")
     test.check(reply.get("ok"), f"{what}: the files are not readable: {reply}")
     test.eject()

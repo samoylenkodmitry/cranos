@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use cranos_runtime::audio::{
     AudioConfig, MicSource, OutputSink,
+    gaps::{Cause, Causes, Gap},
     mic::MicBuffer,
     mixer::{ActiveSource, Source},
     player::Route,
@@ -38,6 +39,7 @@ pub struct AudioStreamInfo {
     pub muted: bool,
     pub queued_frames: usize,
     pub underruns: u64,
+    pub causes: Causes,
     pub dropped_frames: u64,
 }
 
@@ -54,7 +56,9 @@ pub struct AudioUiSnapshot {
     pub mic_packets: u64,
     pub mic_buffered_bytes: usize,
     pub underruns: u64,
+    pub causes: Causes,
     pub dropped_frames: u64,
+    pub start_ahead: Option<i64>,
     /// `none`, `lost`, `idle` or `playing`.
     pub output: &'static str,
     pub output_restarts: u64,
@@ -204,28 +208,28 @@ fn peak_to_pct(peak: u16) -> u8 {
     ((u32::from(peak) * 100) / 32_767).min(100) as u8
 }
 
+fn name(owner: Source) -> (&'static str, u64) {
+    match owner {
+        Source::Guest(b) => ("container", b.surface),
+        Source::Process(id) => ("native", id),
+    }
+}
+
 fn map_sources(sources: Vec<ActiveSource>) -> Vec<AudioStreamInfo> {
     sources
         .into_iter()
-        .map(|s| match s.owner {
-            Source::Guest(b) => AudioStreamInfo {
-                kind: "container",
-                id: b.surface,
-                gain_pct: s.gain_pct,
-                muted: s.muted,
-                queued_frames: s.queued_frames,
-                underruns: s.underruns,
-                dropped_frames: s.dropped_frames,
-            },
-            Source::Process(id) => AudioStreamInfo {
-                kind: "native",
+        .map(|s| {
+            let (kind, id) = name(s.owner);
+            AudioStreamInfo {
+                kind,
                 id,
                 gain_pct: s.gain_pct,
                 muted: s.muted,
                 queued_frames: s.queued_frames,
                 underruns: s.underruns,
+                causes: s.causes,
                 dropped_frames: s.dropped_frames,
-            },
+            }
         })
         .collect()
 }
@@ -249,14 +253,54 @@ pub fn snapshot() -> AudioUiSnapshot {
         mic_packets: st.mic.packets_in,
         mic_buffered_bytes: st.mic.buffered_bytes(),
         underruns: stream.underruns,
+        causes: stream.causes,
         dropped_frames: stream.dropped_frames,
+        start_ahead: stream.start_ahead,
         output: hda::state(),
         output_restarts: hda::restarts(),
         active_streams: map_sources(stream.sources),
     }
 }
 
+fn causes_json(causes: &Causes) -> serde_json::Value {
+    serde_json::json!({
+        "late_alone": causes.late_alone,
+        "late_in_mix": causes.late_in_mix,
+        "device_empty": causes.device_empty,
+    })
+}
+
+fn gap_json(gap: &Gap) -> serde_json::Value {
+    let micros = |nanos: Option<u64>| nanos.map(|n| n / 1_000);
+    let sources: Vec<serde_json::Value> = gap
+        .sources
+        .iter()
+        .flatten()
+        .map(|s| {
+            let (kind, id) = name(s.owner);
+            serde_json::json!({
+                "kind": kind,
+                "id": id,
+                "cause": s.cause.map(Cause::as_str),
+                "queued_frames": s.queued_frames,
+                "since_packet_us": micros(s.since_packet_ns),
+                "pause_us": micros(s.pause_ns),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "number": gap.number,
+        "at_us": gap.moment.now / 1_000,
+        "lead_frames": gap.moment.lead,
+        "since_step_us": micros(gap.moment.since_step_ns),
+        "device_ahead_frames": gap.moment.device_ahead,
+        "sources": sources,
+    })
+}
+
 pub fn status_json() -> String {
+    // Each listed gap is in the counters, because the counters are read later.
+    let gaps: Vec<serde_json::Value> = hda::stream::gaps().iter().map(gap_json).collect();
     let snap = snapshot();
     let streams: Vec<serde_json::Value> = snap
         .active_streams
@@ -269,6 +313,7 @@ pub fn status_json() -> String {
                 "muted": s.muted,
                 "queued_frames": s.queued_frames,
                 "underruns": s.underruns,
+                "causes": causes_json(&s.causes),
                 "dropped_frames": s.dropped_frames,
             })
         })
@@ -290,7 +335,11 @@ pub fn status_json() -> String {
         "out_peak_pct": snap.out_peak_pct,
         "mic_peak_pct": snap.mic_peak_pct,
         "underruns": snap.underruns,
+        "causes": causes_json(&snap.causes),
+        "gaps": gaps,
+        "now_us": crate::cpu::now_nanos() / 1_000,
         "dropped_frames": snap.dropped_frames,
+        "start_ahead_frames": snap.start_ahead,
         "output": snap.output,
         "output_restarts": snap.output_restarts,
         "active_streams": streams,

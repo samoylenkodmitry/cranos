@@ -111,6 +111,11 @@ class Session:
         time.sleep(1)
         return surface, report
 
+    def ask_restart(self):
+        self.desktop.press(tag="bar:system")
+        self.desktop.press(tag="menu:restart")
+        wait_for("question", lambda: self.desktop.controls(tag="restart:confirm", reachable=True), 5)
+
     def key(self, code):
         self.desktop.post("/input", dict(type="key", code=code))
 
@@ -162,6 +167,12 @@ def first_boot(session, limit, store):
     if not store:
         time.sleep(3)
         assert not session.saving() and session.memory()["only_in_ram"] == [PROGRAMS["first"]], session.memory()
+        session.ask_restart()
+        text = [c["label"] for c in session.desktop.controls() if "will start new" in c["label"]]
+        session.desktop.screen("not-saved")
+        assert text and PROGRAMS["first"] in text[0], session.desktop.controls()
+        session.desktop.press(tag="restart:cancel")
+        print("PASS the question before a restart names the program", flush=True)
         surface, again = session.start("first")
         report = same(again, report)
         print("PASS the program goes on from the RAM", flush=True)
@@ -187,7 +198,14 @@ def first_boot(session, limit, store):
     session.close("first", surface, limit)
     left = [(copy["done_mib"], copy["total_mib"]) for copy in session.saving()]
     assert left, "no copy is on its way"
-    session.desktop.post("/reboot", {})
+    session.longest_ms()
+    session.ask_restart()
+    session.desktop.press(tag="restart:confirm")
+    wait_for("copy after the click", lambda: session.desktop.get("/reboot")["active"] and session.saving(), 5)
+    time.sleep(1)
+    pause = session.longest_ms()
+    print(f"  the restart waits for the copy, longest pause {pause:.1f} ms", flush=True)
+    assert pause < limit, f"the desktop stood still for {pause:.0f} ms"
     wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 60)
     print(f"  a restart with {left} MiB on the disk", flush=True)
     return report

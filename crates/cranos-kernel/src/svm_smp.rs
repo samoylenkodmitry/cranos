@@ -34,13 +34,14 @@ use cranos_runtime::vlapic::{
 };
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, HC_SNAPSHOT_POLL, HC_SNAPSHOT_READY, LapicSnapshot, PlatformSnapshot,
-    SNAP_FLAG_EXIT_AFTER_CAPTURE, SNAP_FLAG_LIVE_SESSION, SmpVcpuSnapshot, SnapshotCookie,
-    VcpuSnapshot,
+    SNAP_FLAG_CARD, SNAP_FLAG_EXIT_AFTER_CAPTURE, SNAP_FLAG_LIVE_SESSION, SNAPSHOT_CARD_BUSY,
+    SmpVcpuSnapshot, SnapshotCookie, VcpuSnapshot,
 };
 
 pub(crate) use pool::vcpu_pool_stats_json;
 pub use pool::{guests_run, reclaim_pool_aps_for_dedicated, shared_pool_capacity_aps};
 
+use crate::gpu_bridge::parking::may_copy;
 use crate::mem;
 use crate::npt::{DemandRamBitmap, NptTable};
 use crate::pci_passthrough::GpuPassthroughRuntime;
@@ -3238,7 +3239,10 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_SNAPSHOT_READY => {
-                            if let Some(slot_idx) = shared.pooled_slot
+                            if !may_copy(regs.rcx, shared.venus_grant) {
+                                wr_u64(v, SAVE_RAX, SNAPSHOT_CARD_BUSY);
+                                wr_u64(v, SAVE_RIP, next_pc);
+                            } else if let Some(slot_idx) = shared.pooled_slot
                                 && shared
                                     .snapshot_req_vcpu
                                     .compare_exchange(
@@ -4048,6 +4052,19 @@ unsafe fn perform_pooled_snapshot_capture(
     let cr3 = shared.snapshot_req_cr3.load(Ordering::Relaxed);
     let next_rip = shared.snapshot_req_next_rip.load(Ordering::Relaxed);
     let exit_after = (flags & SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0;
+    let with_card = flags & SNAP_FLAG_CARD != 0;
+
+    // Another processor of the guest can use the card between the question and the freeze.
+    if copy && !may_copy(flags, shared.venus_grant) {
+        if let Some(cell) = vcpus.get(req_vcpu) {
+            unsafe { wr_u64((*cell.get()).vmcb_pa, SAVE_RAX, SNAPSHOT_CARD_BUSY) };
+        }
+        shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
+        shared.snapshot_freeze.store(false, Ordering::Release);
+        pool::unfreeze_pooled_vm(slot_idx);
+        wake_vcpu_mask(slot_idx, resolved_vfs_wake_mask);
+        return false;
+    }
 
     if !copy {
         // The guest has written its files, and its requests have ended. The end of the volume flushes
@@ -4150,8 +4167,8 @@ unsafe fn perform_pooled_snapshot_capture(
         let dev = shared.devices.lock();
         let (pit_access, pit_periodic, pit_period) = dev.pit.snapshot_state();
         let mut virtio_devs = dev.mmio_bus.snapshot_virtio();
-        // Live Venus/virtio-gpu is unbound before snapshot and re-probed against a fresh grant on restore.
-        virtio_devs.retain(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE);
+        // The guest gave the card back, and the next start brings another one.
+        virtio_devs.retain(|d| with_card || d.base_gpa != crate::svm_mmio::RENDER_BASE);
         let (uart_ier, uart_lcr, uart_mcr, uart_scr) = dev.uart.snapshot_state();
         let dev_snap = DeviceSnapshot {
             pic_master_imr: dev.pic_imr,
@@ -4241,6 +4258,11 @@ unsafe fn perform_pooled_snapshot_capture(
                 );
                 // No later start could prove that such a copy fits the files.
                 if home != Some(0) {
+                    if let Some(client) = shared.venus_grant
+                        && let Some(token) = snap.manifest.card(crate::svm_mmio::RENDER_BASE)
+                    {
+                        crate::gpu_bridge::parking::expect(client.grant, token);
+                    }
                     crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
                         snap,
                         key: store_key,
@@ -4334,14 +4356,7 @@ pub(crate) async fn run_smp_guest<'a>(
             plat.pit_period,
             restore_now_tsc,
         );
-        // Restore VirtIO queues except RENDER_BASE (Venus is freshly attached and rebound by guest).
-        let non_venus_devs: Vec<_> = plat
-            .virtio_devs
-            .iter()
-            .copied()
-            .filter(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE)
-            .collect();
-        args.devices.mmio_bus.restore_virtio(&non_venus_devs);
+        args.devices.mmio_bus.restore_virtio(&plat.virtio_devs);
         if plat.cookie_gpa != 0
             && let Some(npt) = args.npt.as_mut()
         {

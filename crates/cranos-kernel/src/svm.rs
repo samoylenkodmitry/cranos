@@ -47,7 +47,7 @@ pub(crate) const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 pub(crate) const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 pub(crate) const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 pub(crate) const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
-/// The time of CranOS. With 1 in RCX the answer is in nanoseconds, else in seconds.
+/// The time of CranOS or its look (`local_time::guest_answer`). RCX holds the question.
 pub(crate) const HC_CLOCK: u64 = 0xC4A0_0005;
 pub(crate) const HC_NET_SEND: u64 = 0xC4A0_0006;
 pub(crate) const HC_NET_RECV: u64 = 0xC4A0_0007;
@@ -3254,8 +3254,15 @@ impl VmExecState<'_> {
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
+                    cranos_runtime::vm_snapshot::HC_SNAPSHOT_READY
+                        if !crate::gpu_bridge::parking::may_copy(self.regs.rcx, self.venus_grant) =>
+                    unsafe {
+                        wr_u64(v, SAVE_RAX, cranos_runtime::vm_snapshot::SNAPSHOT_CARD_BUSY);
+                        wr_u64(v, SAVE_RIP, next_pc);
+                    }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_READY => {
                         let flags = self.regs.rcx;
+                        let with_card = flags & cranos_runtime::vm_snapshot::SNAP_FLAG_CARD != 0;
                         let cookie_gva = self.regs.rbx;
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let live = flags & cranos_runtime::vm_snapshot::SNAP_FLAG_LIVE_SESSION != 0;
@@ -3328,8 +3335,8 @@ impl VmExecState<'_> {
                             let image = self.snapshot_app_cfg.as_ref()
                                 .map(|c| c.image).unwrap_or_default();
                             let mut virtio_devs = self.mmio_bus.snapshot_virtio();
-                            // Live Venus/virtio-gpu is unbound before snapshot and re-probed against a fresh grant on restore.
-                            virtio_devs.retain(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE);
+                            // The guest gave the card back, and the next start brings another one.
+                            virtio_devs.retain(|d| with_card || d.base_gpa != crate::svm_mmio::RENDER_BASE);
                             let platform_snap = cranos_runtime::vm_snapshot::PlatformSnapshot {
                                 pic_icw_step: self.pic_icw_step,
                                 pic_has_icw4: self.pic_has_icw4,
@@ -3378,6 +3385,11 @@ impl VmExecState<'_> {
                             // No later start could prove that this copy fits the files.
                             if home == Some(0) {
                                 return Ok(dt_us);
+                            }
+                            if let Some(client) = self.venus_grant
+                                && let Some(token) = snap.manifest.card(crate::svm_mmio::RENDER_BASE)
+                            {
+                                crate::gpu_bridge::parking::expect(client.grant, token);
                             }
                             if let Some(ref cfg) = self.snapshot_app_cfg {
                                 crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
@@ -4256,7 +4268,16 @@ async unsafe fn run_guest_sliced_ex(
         None
     };
     let venus_grant = venus_lease.as_ref().map(|lease| lease.guest_info());
-    if let Some(ref vlease) = venus_lease {
+    let copy_has_card = snapshot_restore
+        .as_ref()
+        .is_some_and(|(snap, _)| snap.manifest.card(crate::svm_mmio::RENDER_BASE).is_some());
+    if copy_has_card != venus_grant.is_some_and(|client| client.kept) {
+        return Err(String::from("the graphics card does not belong to this copy"));
+    }
+    if let Some(ref mut vlease) = venus_lease {
+        if let Some(npt) = dynamic_npt.as_mut() {
+            vlease.map_kept_pages(npt)?;
+        }
         mmio_bus.enable_venus(vlease.grant(), vlease.shm());
         if vlease.nvenc_enabled() {
             mmio_bus.enable_guest_nvenc(vlease.grant());
@@ -4381,14 +4402,7 @@ async unsafe fn run_guest_sliced_ex(
                 restored_uart.restore_state(dev.uart_ier, dev.uart_lcr, p.uart_mcr, p.uart_scr);
                 restored_apic_base = p.lapic.apic_base;
                 mmio_bus.restore_lapic(&p.lapic);
-                // Restore VirtIO queues except RENDER_BASE (Venus is freshly attached and rebound by guest).
-                let non_venus_devs: alloc::vec::Vec<_> = p
-                    .virtio_devs
-                    .iter()
-                    .copied()
-                    .filter(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE)
-                    .collect();
-                mmio_bus.restore_virtio(&non_venus_devs);
+                mmio_bus.restore_virtio(&p.virtio_devs);
                 restored_pit.restore_state(p.pit_access, p.pit_periodic, p.pit_period, now_tsc);
                 // Keep guest TSC monotonic and continuous across capture -> restore (even after reboot).
                 crate::guest_clock::resume(v, p.capture_tsc, snap.manifest.tsc_hz, now_tsc);
@@ -5689,15 +5703,16 @@ pub async fn run_installed_with_handoff_mode(
     } else {
         None
     };
-    let mut venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
-        Some(
-            crate::gpu_bridge::acquire_venus_client(id, 1280, 720, target.nvenc, target.vrbus)
-                .await?,
-        )
+    let wants_card = target.render == Some(cranos_runtime::render::Backend::Venus);
+    let new_card =
+        || crate::gpu_bridge::acquire_venus_client(id, 1280, 720, target.nvenc, target.vrbus);
+    // The program can have its own card from the last time. A Temporary start leaves it to the saved one.
+    let mut venus_lease = if wants_card && (ephemeral || !crate::gpu_bridge::parking::waits_for(&app_key)) {
+        Some(new_card().await?)
     } else {
         None
     };
-    let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
+    let is_gpu_heavy = wants_card || direct_gpu_lease.is_some();
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::smp::guest_aps();
     let desired_vcpus = if target.vcpus == 0 && target.vrbus {
@@ -5805,12 +5820,50 @@ pub async fn run_installed_with_handoff_mode(
     };
     // From here on this start uses up the copy of the program, so a refusal comes before.
     crate::vm_snapshot_host::has_room_for_linux(guest_mem_mib)?;
+    // The card exists one time, so no other start can use this copy.
+    let token =
+        app_snap_candidate.as_ref().and_then(|s| s.manifest.card(crate::svm_mmio::RENDER_BASE));
+    let kept_card = token.map(|token| {
+        let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
+        if wants_card {
+            crate::gpu_bridge::parking::take(id, &token)
+        } else {
+            Err(String::from("this program does not use the graphics card any more"))
+        }
+    });
     // The program changes its home without a trace in the proof. After a loss of power the same
     // copy must not continue again. The mark does this work for a home folder.
     let stays = app_snap_candidate.is_some()
         && target.home.is_some()
         && !crate::vm_snapshot_store::forget(&app_key).await;
-    let app_snap_candidate = app_snap_candidate.filter(|_| !stays);
+    let mut app_snap_candidate = app_snap_candidate.filter(|_| !stays);
+    let kept_card = if stays {
+        kept_card.map(|_| Err(String::from("the disk did not remove the old copy")))
+    } else {
+        kept_card
+    };
+    if let Some(card) = kept_card {
+        let _ = crate::vm_snapshot_store::forget(&app_key).await;
+        let lease = match card {
+            Ok(card) => card.attach().await,
+            Err(why) => Err(why),
+        };
+        match lease {
+            Ok(lease) => venus_lease = Some(lease),
+            Err(why) => {
+                crate::kprintln!("[kept-card] '{app_key}' starts new: {why}");
+                crate::vm_snapshot_host::tell_lost_card(&app_key);
+                if crate::session_end::is_active() {
+                    return Err(why);
+                }
+                app_snap_candidate = None;
+            }
+        }
+    }
+    if wants_card && venus_lease.is_none() {
+        crate::gpu_bridge::parking::end(&app_key);
+        venus_lease = Some(new_card().await?);
+    }
     // This start deletes the saved copy.
     if let (Some(folder), Some(number)) = (&home_folder, home_number) {
         crate::home_mark::forget(number, folder);
@@ -5956,19 +6009,15 @@ pub async fn run_installed_with_handoff_mode(
                 "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
                 target.label
             );
-            if target.render == Some(cranos_runtime::render::Backend::Venus) {
-                venus_lease = Some(
-                    crate::gpu_bridge::acquire_venus_client(
-                        id,
-                        1280,
-                        720,
-                        target.nvenc,
-                        target.vrbus,
-                    )
-                    .await?,
-                );
+            if wants_card {
+                venus_lease = Some(new_card().await?);
             }
         }
+    }
+    if venus_lease.as_ref().is_some_and(|lease| lease.guest_info().kept) {
+        // No place was free for the copy, so the program starts new with a new card.
+        venus_lease = None;
+        venus_lease = Some(new_card().await?);
     }
     if !ephemeral && (target.has_persistent_home() || (!allow_app_snap && !is_zygote)) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));

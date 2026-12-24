@@ -33,7 +33,7 @@ use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::venus_bridge::{
-    CancelHit, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
+    CancelHit, CardToken, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
     VenusBridge,
 };
 use cranos_runtime::vr_bus::{
@@ -45,6 +45,8 @@ use crate::npt::NptTable;
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::vr_captures::{ParameterSets, inspect_annex_b};
 use crate::vr_runtime::{self, SubmittedEyeFrame};
+
+pub mod parking;
 
 /// Guest physical base of each Venus app guest's VirtIO 1.2 `SHM` host-visible blob aperture.
 /// Placed at 16 GiB (well above 8 GiB max split app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
@@ -62,6 +64,8 @@ pub struct VenusGuestInfo {
     pub grant: ClientGrant,
     pub nvenc: bool,
     pub vrbus: bool,
+    /// The guest starts from a copy that still has this card.
+    pub kept: bool,
 }
 
 struct VrBusPeerState {
@@ -113,6 +117,8 @@ struct ActiveService {
     client_bindings: Vec<(Binding, ClientGrant)>,
     client_slots: [Option<ClientGrant>; MAX_VENUS_CLIENTS],
     client_slots_overflow: bool,
+    /// The guests that end now and leave their card for the next start.
+    keeping: Vec<(ClientGrant, CardToken)>,
     last_unmap_cancel: Option<(Binding, RevocationId)>,
     last_display_cancel: Option<DisplayCancel>,
     service_rx_decoder: FrameDecoder,
@@ -146,6 +152,7 @@ impl ActiveService {
             client_bindings: Vec::new(),
             client_slots: [None; MAX_VENUS_CLIENTS],
             client_slots_overflow: false,
+            keeping: Vec::new(),
             last_unmap_cancel: None,
             last_display_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
@@ -390,9 +397,11 @@ fn sync_atomic_hints(state: &ServiceState) {
             );
             store_bool_if_changed(&SERVICE_TX_HINT, has_tx, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_STOPPING_HINT, svc.stopping, Ordering::SeqCst);
+            // A parked client asks for nothing.
+            let parked = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
             store_bool_if_changed(
                 &SERVICE_ACTIVE_CLIENTS_HINT,
-                svc.service_vm_alive && !svc.stopping && svc.refcount > 0,
+                svc.service_vm_alive && !svc.stopping && svc.refcount > parked,
                 Ordering::Release,
             );
         }
@@ -433,9 +442,10 @@ impl Drop for DirectGpuLease {
 pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
     let svc_guard = lock_state_ro();
     if matches!(&*svc_guard, ServiceState::Active(svc) if svc.service_vm_alive) {
-        return Err(String::from(
-            "physical GPU is in use by shared Venus apps; close them first",
-        ));
+        drop(svc_guard);
+        return Err(crate::kept_cards::text().unwrap_or_else(|| {
+            String::from("physical GPU is in use by shared Venus apps; close them first")
+        }));
     }
     let mut owner = DIRECT_GPU_OWNER.lock();
     if owner.is_some() {
@@ -776,6 +786,7 @@ pub struct VenusClientLease {
     shm: ShmWindow,
     nvenc: bool,
     vrbus: bool,
+    kept: bool,
     detached: bool,
 }
 
@@ -801,6 +812,7 @@ impl VenusClientLease {
             grant: self.grant,
             nvenc: self.nvenc,
             vrbus: self.vrbus,
+            kept: self.kept,
         }
     }
 
@@ -812,7 +824,7 @@ impl VenusClientLease {
             return;
         }
         self.detached = true;
-        let unmaps = close_client_actions(self.grant);
+        let (unmaps, stays) = parking::leave(self.grant);
         for action in unmaps {
             if let GuestNptAction::Unmap {
                 revocation_id,
@@ -830,7 +842,9 @@ impl VenusClientLease {
                 }
             }
         }
-        release_client_ref();
+        if !stays {
+            release_client_ref();
+        }
     }
 }
 
@@ -841,13 +855,15 @@ impl Drop for VenusClientLease {
         }
         self.detached = true;
         // Cancellation path: guest NptTable has already dropped while guest is halted.
-        let unmaps = close_client_actions(self.grant);
+        let (unmaps, stays) = parking::leave(self.grant);
         for action in unmaps {
             if let GuestNptAction::Unmap { revocation_id, .. } = action {
                 confirm_guest_npt_unmapped(revocation_id);
             }
         }
-        release_client_ref();
+        if !stays {
+            release_client_ref();
+        }
     }
 }
 
@@ -878,6 +894,11 @@ impl Drop for AcquireGuard {
         }
         release_client_ref();
     }
+}
+
+fn has_all_clients() -> bool {
+    matches!(&*lock_state_ro(), ServiceState::Active(svc)
+        if svc.bridge.as_ref().is_some_and(|b| b.active_client_count() >= MAX_VENUS_CLIENTS))
 }
 
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
@@ -962,6 +983,7 @@ pub async fn acquire_venus_client(
         }
         cranos_runtime::checkpoint().await;
     }
+    crate::kept_cards::make_place(has_all_clients).await;
 
     // Register isolated client worker (OP_CLIENT_OPEN) and opt-in NVENC side channel.
     let grant = {
@@ -1040,6 +1062,7 @@ pub async fn acquire_venus_client(
         shm,
         nvenc,
         vrbus,
+        kept: false,
         detached: false,
     })
 }
@@ -1505,6 +1528,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                     bridge.release_all_host_slot_spans();
                     bridge.mark_service_dead();
                 }
+                parking::service_ended(svc);
                 let outcome = match svc.bridge.as_ref().map(VenusBridge::renderer_drain) {
                     Some(RendererDrain::Confirmed) => "confirmed",
                     Some(RendererDrain::Rejected) => "rejected",
@@ -1565,7 +1589,7 @@ pub fn desktop_status() -> crate::gpu_status::GpuStatus {
             svc.bridge
                 .as_ref()
                 .filter(|b| b.is_service_ready())
-                .map(VenusBridge::active_client_count),
+                .map(|b| b.active_client_count() - b.parked_count()),
         ),
     }
 }
@@ -3170,8 +3194,17 @@ pub fn status_json() -> String {
             let card_open = !svc.card_link.is_closed();
             let card_lost = svc.card_link.is_lost();
             let resident_idle = svc.service_vm_alive && !svc.stopping && svc.refcount == 0;
+            let now = crate::cpu::now_nanos();
+            let kept = svc.bridge.as_ref().map(VenusBridge::parked).unwrap_or_default().iter().map(|card| {
+                format!(
+                    r#"{{"program":"{}","seconds":{},"blob_bytes":{}}}"#,
+                    crate::tools::json_escape(&card.program),
+                    now.saturating_sub(card.since_ns) / 1_000_000_000,
+                    card.blob_bytes
+                )
+            }).collect::<Vec<_>>().join(",");
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"kept":[{kept}],"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,
@@ -3284,15 +3317,22 @@ fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
 /// Explicitly stops an idle resident GPU-service micro-VM when zero clients remain attached.
 /// Refuses to stop a healthy display-owning GPU-service unless `force` is `true`, because
 /// tearing it down runs PCIe FLR on Turing and resets `PDISP` (blanking eDP/HDMI until reboot).
+/// With `force` the closed programs lose the card that they keep, so they start new.
 pub fn stop_idle_service(force: bool) -> Result<bool, String> {
     let (started_stopping, suspend_gen) = {
         let mut guard = lock_state();
         let (started, gen_opt, should_reset) = match &mut *guard {
             ServiceState::Idle => return Ok(false),
             ServiceState::Active(svc) => {
-                if svc.refcount > 0 {
+                let kept = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
+                if svc.refcount as usize > kept {
                     return Err(String::from(
                         "GPU service has active clients; close them first",
+                    ));
+                }
+                if !force && kept > 0 {
+                    return Err(String::from(
+                        "closed programs keep the graphics card; end them first, or pass force=true to start them new",
                     ));
                 }
                 if !force

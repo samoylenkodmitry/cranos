@@ -153,6 +153,8 @@ pub enum UiAction {
     ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
     /// See [`crate::session_end::quit`].
     QuitGuest(u64),
+    /// Ends a closed program that keeps the graphics card. The text is the key of its memory.
+    EndKeptCard(String),
     /// Quits the program of this window. See [`crate::live_window::quit_programs`].
     QuitProgram(cranos_runtime::focus_contract::HostWindowId),
     /// Quits a guest and starts this entry of the catalog fresh.

@@ -1,0 +1,234 @@
+//! One stored Windows for all Windows programs (#415 point 102).
+//!
+//! After the start of CranOS a Windows starts once and shows nothing. CranOS stores it when its agent is
+//! ready and Windows is quiet, see [`super::stored`]. Programs open in a container that goes on from this
+//! copy, so no program waits for a start of Windows. A click before that waits until the copy is there.
+
+use super::*;
+
+const LOOK_NS: u64 = 250_000_000;
+/// The desktop and the programs of a person start first.
+const FIRST_NS: u64 = 20_000_000_000;
+/// A failed preparation starts again after this time, or at once after a click.
+const AGAIN_NS: u64 = 600_000_000_000;
+/// A container without a window and without a waiting program ends after this time.
+const EMPTY_NS: u64 = 60_000_000_000;
+
+struct Base {
+    next_look_ns: u64,
+    next_try_ns: u64,
+    /// The container for the programs that wait in the queue of the agent.
+    wanted: Option<UefiVmLaunchConfig>,
+    ended: Option<(Role, Result<(), String>)>,
+    /// The copy did not fit the wanted container, for example after a change of its disk.
+    refused: bool,
+    empty_since_ns: Option<u64>,
+    /// Why Windows programs cannot open.
+    problem: String,
+}
+
+static BASE: SpinMutex<Base> = SpinMutex::new(Base {
+    next_look_ns: 0,
+    next_try_ns: 0,
+    wanted: None,
+    ended: None,
+    refused: false,
+    empty_since_ns: None,
+    problem: String::new(),
+});
+
+/// What a person can know about the Windows of all programs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Nothing,
+    Prepares,
+    Ready,
+    Failed(String),
+}
+
+impl State {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Nothing => "nothing",
+            Self::Prepares => "prepares",
+            Self::Ready => "ready",
+            Self::Failed(why) => why,
+        }
+    }
+}
+
+pub fn state() -> State {
+    if is_preparing() {
+        return State::Prepares;
+    }
+    if stored::is_there() {
+        return State::Ready;
+    }
+    match &BASE.lock().problem {
+        why if why.is_empty() => State::Nothing,
+        why => State::Failed(why.clone()),
+    }
+}
+
+/// Names the container for the programs in the queue of the agent. The running container takes them, or
+/// this one opens. A person clicked, so nobody waits for the next try. The caller puts the program into
+/// the queue.
+pub fn open(container: UefiVmLaunchConfig) -> Result<(), &'static str> {
+    let mut base = BASE.lock();
+    // The answer of an earlier guest belongs to the programs that waited for it, not to this click.
+    base.take_end(cpu::now_nanos());
+    let backing = |cfg: &UefiVmLaunchConfig| cfg.backing_override.clone();
+    match (base.wanted.as_ref().and_then(backing), backing(&container)) {
+        (Some(waiting), Some(new)) => {
+            cranos_runtime::win_lifecycle::check_running_windows_reuse(Some(&waiting), &new)?;
+        }
+        _ => base.wanted = Some(container),
+    }
+    // The next try gives its own answer.
+    base.problem.clear();
+    base.next_look_ns = 0;
+    base.next_try_ns = 0;
+    Ok(())
+}
+
+/// The computer goes off, or a person stops the work.
+pub fn stop() {
+    if is_preparing() {
+        request_stop();
+    }
+}
+
+pub(super) fn ended(role: Role, result: Result<(), String>) {
+    BASE.lock().ended = Some((role, result));
+}
+
+pub fn poll() {
+    let now = cpu::now_nanos();
+    let mut base = BASE.lock();
+    if now < base.next_look_ns {
+        return;
+    }
+    base.next_look_ns = now + LOOK_NS;
+    if base.next_try_ns == 0 && base.wanted.is_none() {
+        base.next_try_ns = now + FIRST_NS;
+    }
+    if is_running() {
+        let role = *UEFI_ROLE.lock();
+        if role == Role::Programs {
+            base.end_when_empty(now);
+        }
+        return;
+    }
+    base.take_end(now);
+    if crate::session_end::may_start().is_err() {
+        return;
+    }
+    match (crate::win_agent_host::is_waited_for(), &base.wanted) {
+        (true, None) => crate::win_agent_host::drop_waiting("no Windows 11 VM is currently running"),
+        (false, Some(_)) => base.wanted = None,
+        _ => {}
+    }
+    let next = match &base.wanted {
+        Some(container) if stored::is_there() => container.clone(),
+        Some(container) => preparation(container),
+        None if stored::is_there() || now < base.next_try_ns => return,
+        None => match crate::app_registry::first_windows_container() {
+            Some(container) => preparation(&container),
+            None => {
+                base.next_try_ns = now + FIRST_NS;
+                return;
+            }
+        },
+    };
+    let role = next.role;
+    drop(base);
+    if let Err(why) = spawn_background(next) {
+        ended(role, Err(why));
+    }
+}
+
+/// The same Windows before it has a program. It has the network card of the container and reaches only
+/// CranOS, so the copy holds no open connection.
+fn preparation(container: &UefiVmLaunchConfig) -> UefiVmLaunchConfig {
+    UefiVmLaunchConfig {
+        role: Role::Preparation,
+        network: GuestNetwork::AgentOnly,
+        open_window: false,
+        title: None,
+        ..container.clone()
+    }
+}
+
+/// The desktop has messages of its own for these errors of the disk layer.
+const DISK_ERRORS: [&str; 4] = ["cow_overlay_full", "host_memory_low", "alloc_failed", "cow_write_failed"];
+
+fn error_of_last_guest() -> Option<String> {
+    let why = UEFI_STATUS.lock().shutdown_reason.clone();
+    (!matches!(why.as_str(), "" | "stopped by user" | "timeout" | "ACPI S5 shutdown")).then_some(why)
+}
+
+impl Base {
+    fn take_end(&mut self, now: u64) {
+        if let Some((role, result)) = self.ended.take() {
+            self.after(role, result, now);
+        }
+    }
+
+    fn after(&mut self, role: Role, result: Result<(), String>, now: u64) {
+        self.empty_since_ns = None;
+        let why = match (role, result) {
+            (Role::Preparation, _) if stored::is_there() => {
+                kprintln!("[windows-base] the stored Windows is ready");
+                self.problem.clear();
+                return;
+            }
+            (Role::Programs, Ok(())) => {
+                self.refused = false;
+                // A program can wait already, because its click came near the end of the container.
+                let Some(why) = error_of_last_guest() else { return };
+                kprintln!("[windows-base] the container ended: {why}");
+                // The next container could end in the same way, so CranOS waits for the next click.
+                if crate::win_agent_host::is_waited_for() {
+                    crate::win_agent_host::drop_waiting(&format!("Windows ended before it was ready: {why}"));
+                } else if !DISK_ERRORS.contains(&why.as_str()) {
+                    *UEFI_PENDING_TOAST_ERR.lock() = Some(String::from(cranos_runtime::user_message::WINDOWS_ENDED));
+                }
+                return;
+            }
+            // The programs wait for a new copy. A second refusal in a row is a fault.
+            (Role::Programs, Err(why)) if why.starts_with(NO_COPY) && !self.refused => {
+                kprintln!("[windows-base] {why}");
+                stored::forget();
+                self.refused = true;
+                return;
+            }
+            (_, Err(why)) => why,
+            (Role::Preparation, Ok(())) => {
+                let st = UEFI_STATUS.lock();
+                let words = [&st.stop_error, &st.last_error, &st.shutdown_reason];
+                let why = words.into_iter().find(|why| !why.is_empty()).cloned().unwrap_or_default();
+                format!("Windows ended before it was ready: {why}")
+            }
+            _ => return,
+        };
+        kprintln!("[windows-base] {why}");
+        self.refused = false;
+        self.wanted = None;
+        self.next_try_ns = now + AGAIN_NS;
+        crate::win_agent_host::drop_waiting(&why);
+        self.problem = why;
+    }
+
+    /// The changes of a container live as long as the container. Its last program is closed, so nobody
+    /// needs them.
+    fn end_when_empty(&mut self, now: u64) {
+        if crate::win_agent_host::has_work() {
+            self.empty_since_ns = None;
+            return;
+        }
+        if now - *self.empty_since_ns.get_or_insert(now) > EMPTY_NS {
+            kprintln!("[windows-base] the last program is closed");
+            request_stop();
+        }
+    }
+}

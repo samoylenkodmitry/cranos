@@ -1,6 +1,6 @@
 use cranos_runtime::virtual_nvme::{
     COW_BYTES_PER_PAGE, COW_HOST_RESERVE_BYTES, COW_INDEX_BYTES_PER_PAGE, COW_MAX_BUDGET_BYTES,
-    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason, NVME_SECTOR_BYTES,
+    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason, LayeredCowOverlay, NVME_SECTOR_BYTES,
     NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::VirtualPciBus;
@@ -1471,4 +1471,64 @@ fn a_window_that_settled_keeps_its_place_and_follows_only_the_frame() {
     maximized.floating_unmaximized = false;
     fit.settled(1120, 700, maximized);
     assert_eq!(fit, FixedGuestFit::new());
+}
+
+#[test]
+fn a_dropped_page_gives_its_memory_back_and_reads_as_zeros() {
+    let page = |byte: u8| [byte; COW_PAGE_BYTES];
+    let size = COW_PAGE_BYTES as u64;
+    let below = |_: u64, dst: &mut [u8]| {
+        dst.fill(0x11);
+        true
+    };
+    let read = |ov: &CowOverlay, at: u64| {
+        let mut bytes = page(0xEE);
+        assert!(ov.read_range(at * size, &mut bytes, below));
+        bytes
+    };
+    let mut budget = CowBudget::new(4, 0);
+    let mut ov = CowOverlay::with_slab_pages(usize::MAX, 2);
+    let write = |ov: &mut CowOverlay, budget: &mut CowBudget, at: u64, bytes: &[u8]| {
+        ov.write_range_budgeted(at, bytes, budget, || usize::MAX, below)
+    };
+    for n in 0..4 {
+        assert_eq!(write(&mut ov, &mut budget, n * size, &page(0xA0 + n as u8)), Ok(()));
+    }
+    let slabs = ov.slab_bytes();
+    assert_eq!(write(&mut ov, &mut budget, 9 * size, &page(1)), Err(CowRejectReason::BudgetExceeded));
+
+    // Only the pages 1 and 2 are whole in this range. Page 7 has no change, so it keeps the bytes below.
+    ov.drop_range(size / 2, 3 * size, &mut budget);
+    ov.drop_range(7 * size, size, &mut budget);
+    ov.drop_range(size, size, &mut budget);
+    assert_eq!((ov.page_count(), budget.used_pages()), (2, 2));
+    assert_eq!([0, 1, 2, 3, 7].map(|at| read(&ov, at)), [0xA0, 0, 0, 0xA3, 0x11].map(page));
+
+    // A small write into a dropped page keeps zeros around it and never the old bytes.
+    assert_eq!(write(&mut ov, &mut budget, 2 * size + 10, &[0x55; 20]), Ok(()));
+    let mut partly = page(0);
+    partly[10..30].fill(0x55);
+    assert_eq!(read(&ov, 2), partly);
+    assert_eq!(write(&mut ov, &mut budget, 9 * size + 10, &[0x66; 20]), Ok(()));
+    let mut partly = page(0x11);
+    partly[10..30].fill(0x66);
+    assert_eq!(read(&ov, 9), partly);
+    assert_eq!((ov.page_count(), budget.used_pages(), ov.slab_bytes()), (4, 4, slabs), "the memory is used again");
+    assert_eq!(write(&mut ov, &mut budget, 20 * size, &page(1)), Err(CowRejectReason::BudgetExceeded));
+
+    // The stored layer knows the dropped page too, and a container above it can drop a page of the copy.
+    let base = std::sync::Arc::new(ov.into_frozen());
+    assert_eq!(base.get_page(1), Some(&page(0)));
+    let mut budget = CowBudget::new(4, 0);
+    let mut above = LayeredCowOverlay::new_shared(base.clone());
+    let seen = |above: &LayeredCowOverlay, at: u64| {
+        let mut bytes = page(0xEE);
+        assert!(above.read_range(at * size, &mut bytes, below));
+        bytes
+    };
+    assert_eq!([0, 1, 7].map(|at| seen(&above, at)), [0xA0, 0, 0x11].map(page));
+    assert_eq!(above.write_range_budgeted(0, &page(0xB0), &mut budget, || usize::MAX, below), Ok(()));
+    above.drop_range(0, 4 * size, &mut budget);
+    assert_eq!([0, 3].map(|at| seen(&above, at)), [0, 0xA3].map(page));
+    assert_eq!((above.private_page_count(), budget.used_pages()), (0, 0));
 }

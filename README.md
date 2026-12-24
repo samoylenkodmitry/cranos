@@ -98,6 +98,10 @@ Measured on bare-metal reference hardware: AMD Ryzen 9 3950X (`16c`, `64 GiB` DD
 
 ## Build, Boot & Remote Control
 
+> **Warning for a computer with Windows: shut Windows down completely before you start CranOS.** Hold Shift and click Shut down, or run `shutdown /s /t 0`. Restart also ends Windows completely.
+>
+> The usual Shut down uses Fast Startup on many computers. Windows then only sleeps and keeps a part of its disks in a file. A change from outside in this time can damage files of Windows. Each CranOS before 24 December 2026 (#502) changes the NTFS disks of a sleeping Windows at the start of its file service. A newer CranOS opens these disks for reading only until Windows was shut down completely. The same holds for a disk that Windows did not close, for example after a power cut.
+
 The local EFI and user app builds default to `nightly`. CI pins both builds to the same dated nightly in [cranos.yml](.github/workflows/cranos.yml). You can reproduce that compiler selection locally by exporting `CRANOS_BUILD_TOOLCHAIN` with the workflow value. The toolchain needs `rust-src` and the `x86_64-unknown-uefi` target.
 
 On x86-64 Linux the build also compiles the [guest tools](docs/linux-window.md#guest-tools). It needs a C compiler, `wayland-scanner` and the development files of libX11, libXtst, libXdamage, Wayland, wayland-protocols, xkbcommon and Vulkan. On another system the EFI has no guest tools. Set `CRANOS_GUEST_TOOLS` to the archive from the CI artifact `guest-tools` there.

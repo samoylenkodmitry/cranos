@@ -216,9 +216,14 @@ def asleep(pc):
     pc.add(0, "hiberfil.sys", b"hibr".ljust(8192, b"\0"))
     pc.windows_closes(0, is_open=True, version=(2, 0))
     pc.windows_closes(1)
-    # Nobody changes a file here. The start of the file service alone must leave the disks as they are.
-    stays_the_same(pc, lambda w: (w.start(), w.eject()))
-    print("  a start of the file service changes no byte", flush=True)
+    # Nobody changes a file here. A start of the file service, a look at a file and an eject must leave
+    # the disks as they are.
+    def only_reads(w):
+        assert [w.text(f"/{vol}/letter.txt") for vol in w.start()] == ["system", "data"]
+        w.eject()
+
+    stays_the_same(pc, only_reads)
+    print("  a start, a look at a file and an eject change no byte", flush=True)
     found = []
     stays_the_same(pc, lambda w: found.extend(look(w)))
     assert not found, found
@@ -264,7 +269,10 @@ def cut(pc):
 
 
 def program(pc):
+    """The first start has the disks of a Windows that was shut down completely."""
     notes = f"/ntfs0{HOME}/deleted"
+    for index in range(2):
+        pc.windows_closes(index)
 
     def first(w):
         w.start()
@@ -275,6 +283,7 @@ def program(pc):
         w.d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
         wait_app_released(w.d, idle)
         w.eject()
+        print("  the program starts with its home on a closed Windows disk", flush=True)
 
     pc.run(first)
     pc.windows_closes(0, is_open=True)

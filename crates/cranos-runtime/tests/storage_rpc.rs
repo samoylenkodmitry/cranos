@@ -245,7 +245,7 @@ fn mounted_table() -> (StorageLeaseTable, u64) {
         writable_backing: true,
         volume_id: vec![1, 2, 3, 4],
     }));
-    let (generation, _) = table.claim_partitions_for_service();
+    let (generation, _) = table.claim_partitions_for_service(|_| true);
     assert!(table.confirm_mounted(generation, "vol0", true));
     (table, generation)
 }

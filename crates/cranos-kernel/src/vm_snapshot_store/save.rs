@@ -2,13 +2,14 @@
 //!
 //! Every index on the disk stays true, also when the power fails between two writes:
 //! 1. The old entry of the program leaves the index, and also the entries in the way. Flush.
-//! 2. The chunks go to the free place, then the header with their hashes. Flush.
+//! 2. The packed chunks go to the free place, then the header with their hashes. Flush.
 //! 3. The new entry goes into the index. Flush.
 //!
 //! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
 //! A cancelled job can leave one command in the drive. The driver ends it before the next command, so an
 //! old write never lands on a newer copy.
 
+use super::pack::Chunks;
 use super::{
     NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
     ensure_store_open, run, wipe, write_index,
@@ -28,14 +29,12 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
-use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_disk_header};
-use sha2::{Digest, Sha256};
+use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_packed_header};
 
-/// One step hashes this many bytes and gives them to the disk. This takes less than a millisecond.
+/// One step gives this many bytes to the disk. This takes less than a millisecond.
 const PIECE: usize = 512 * 1024;
-/// A flush of some GiB can take longer than the limit of a flush. A flush after so many blocks of 2 MiB
-/// stays short.
-const FLUSH_CHUNKS: usize = 128;
+/// A flush of some GiB can take longer than the limit of a flush. A flush after so many bytes stays short.
+const FLUSH_BYTES: usize = 256 << 20;
 /// The store can open late, for example when the storage service must start first.
 const OPEN_LIMIT_NS: u64 = 30_000_000_000;
 /// The expected time for 1 MiB before the first measurement.
@@ -206,8 +205,8 @@ pub fn abandon() {
     super::create::abandon();
 }
 
-fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {
-    encode_disk_header(manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))
+fn header(manifest: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), String> {
+    encode_packed_header(manifest, stored).map_err(|e| format!("encode CRANDSK3 header: {e}"))
 }
 
 async fn write(copy: Copy) -> Result<(), String> {
@@ -218,18 +217,23 @@ async fn write(copy: Copy) -> Result<(), String> {
     if key.is_empty() || key.len() > 128 {
         return Err("invalid name".to_string());
     }
+    let mut out = Output::open().await?;
     let mut manifest = snap.manifest.clone();
+    // The place on the disk needs the size. So all chunks are packed twice, and no copy of them fills the RAM.
+    let mut stored = Vec::with_capacity(manifest.chunks.len());
+    let mut chunks = Chunks::new(&snap, true);
+    while let Some(packed) = chunks.next().await {
+        stored.push(packed.len);
+        DONE_MIB.fetch_add(1, Ordering::Relaxed);
+    }
     // The hashes come later. They do not change the size of the header.
-    let (header_bytes, offsets) = header(&manifest)?;
-    let byte_len = offsets
-        .last()
-        .zip(manifest.chunks.last())
-        .map_or(header_bytes.len() as u64, |(&at, chunk)| at + chunk.byte_len as u64);
+    let (header_bytes, offsets) = header(&manifest, &stored)?;
+    let byte_len =
+        offsets.last().zip(stored.last()).map_or(header_bytes.len() as u64, |(&at, &len)| at + u64::from(len));
     if offsets.len() != snap.chunk_frames.len() {
         return Err("snapshot chunk count mismatch".to_string());
     }
 
-    let mut out = Output::open().await?;
     // The new copy can need the place of another one. A program that starts now may still read it.
     // Such a start ends before the last eject.
     while super::LOADS.load(Ordering::Acquire) > 0 {
@@ -259,22 +263,25 @@ async fn write(copy: Copy) -> Result<(), String> {
         removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
     }
 
-    let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
-    for (i, ((chunk, &(_, frame)), &offset)) in chunks.enumerate() {
-        // The snapshot keeps the frame until the end of this job, and nobody writes into it.
-        let data = unsafe { core::slice::from_raw_parts(frame as *const u8, chunk.byte_len as usize) };
-        let mut hash = Sha256::new();
+    let mut chunks = Chunks::new(&snap, false);
+    let mut unsafe_bytes = 0;
+    for ((chunk, &len), &offset) in manifest.chunks.iter_mut().zip(&stored).zip(&offsets) {
+        let Some(packed) = chunks.next().await.filter(|packed| packed.len == len) else {
+            return Err("the memory of the copy changed".to_string());
+        };
+        let data = packed.bytes.as_deref().unwrap_or_else(|| chunks.raw());
         for (i, piece) in data.chunks(PIECE).enumerate() {
-            hash.update(piece);
             out.write(place + offset + (i * PIECE) as u64, piece).await?;
         }
-        chunk.sha256 = hash.finalize().into();
-        DONE_MIB.fetch_add(data.len() as u64 >> 20, Ordering::Relaxed);
-        if (i + 1).is_multiple_of(FLUSH_CHUNKS) {
+        chunk.sha256 = packed.sha256;
+        DONE_MIB.fetch_add(1, Ordering::Relaxed);
+        unsafe_bytes += data.len();
+        if unsafe_bytes >= FLUSH_BYTES {
+            unsafe_bytes = 0;
             out.flush().await?;
         }
     }
-    out.write(place, &header(&manifest)?.0).await?;
+    out.write(place, &header(&manifest, &stored)?.0).await?;
     out.flush().await?;
 
     let entry = SnapshotStoreSlot {
@@ -295,7 +302,7 @@ async fn write(copy: Copy) -> Result<(), String> {
     }
     named?;
     crate::kprintln!(
-        "[vm-snapshot-store] persisted '{key}' ({} MiB, {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us",
+        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us",
         byte_len >> 20,
         manifest.chunks.len(),
         manifest.vcpus.len(),
@@ -370,6 +377,6 @@ impl Output {
         self.disk = disk;
         // The drive takes one command at a time. In this pass the running programs can use it.
         checkpoint().await;
-        result.map(drop).map_err(|error| format!("write CRANDSK2: {error}"))
+        result.map(drop).map_err(|error| format!("write CRANDSK3: {error}"))
     }
 }

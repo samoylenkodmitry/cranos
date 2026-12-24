@@ -317,6 +317,17 @@ static int write_text_file(const char *path, const char *text) {
     return (n >= 0) ? 0 : -1;
 }
 
+/* cranos_snap_wait stops and wakes the display processes in its own order. */
+static void note_pid(const char *path, pid_t pid) {
+    char text[16];
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    int len = snprintf(text, sizeof(text), "%d\n", (int)pid);
+    ssize_t written = write(fd, text, (size_t)len);
+    (void)written;
+    close(fd);
+}
+
 static void mkdir_p_simple(const char *path, mode_t mode) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s", path);
@@ -500,6 +511,7 @@ static void start_warm_display_stack(void) {
         if (ctl_sv[1] >= 0) close(ctl_sv[1]);
         g_wl_ctl_fd = ctl_sv[0];
         g_wl_pid = p;
+        if (p > 0) note_pid("/tmp/cranos-wl.pid", p);
         if (wait_for_socket(g_wl_pid, "/tmp/run/cranos-zygote-0", 4000) == 0) {
             g_caps |= CAP_WAYLAND | CAP_VENUS;
             setenv("WAYLAND_DISPLAY", "cranos-zygote-0", 1);
@@ -547,6 +559,7 @@ static void start_warm_display_stack(void) {
                     _exit(127);
                 }
                 g_wl_pid = bp;
+                if (bp > 0) note_pid("/tmp/cranos-x11.pid", bp);
                 if (use_randr) {
                     for (int ms = 0; ms < 1000 && access("/tmp/cranos-x11-ready", F_OK) != 0; ++ms) {
                         siginfo_t si;

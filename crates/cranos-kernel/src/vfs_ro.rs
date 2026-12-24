@@ -1107,6 +1107,7 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
             }
         }
     }
+    out.extend(crate::sticks::open_volumes().into_iter().map(|name| VfsDirEntry { name, is_dir: true, size: 0 }));
     if crate::fat32::list_dir("/").is_ok() {
         out.push(VfsDirEntry {
             name: String::from("esp0"),
@@ -1259,6 +1260,8 @@ fn list_host_target(target: &HostVfsTarget) -> Result<Vec<VfsDirEntry>, i16> {
         | HostVfsTarget::Xfs { .. }
         | HostVfsTarget::Vfat { .. }
         | HostVfsTarget::F2fs { .. } => Err(STATUS_ENOENT),
+        // The stick is gone. A program can still have files or folders of it open.
+        HostVfsTarget::Usb { .. } => Err(STATUS_EIO),
         HostVfsTarget::Esp { rel, .. } | HostVfsTarget::Data { rel, .. } => {
             let list = crate::fat32::list_dir(rel).map_err(|_| STATUS_ENOENT)?;
             Ok(list
@@ -1346,6 +1349,8 @@ fn stat_host_target(target: &HostVfsTarget) -> Result<(bool, u64), i16> {
         | HostVfsTarget::Xfs { .. }
         | HostVfsTarget::Vfat { .. }
         | HostVfsTarget::F2fs { .. } => Err(STATUS_ENOENT),
+        // The stick is gone. A program can still have files or folders of it open.
+        HostVfsTarget::Usb { .. } => Err(STATUS_EIO),
         HostVfsTarget::Esp { rel, is_root } | HostVfsTarget::Data { rel, is_root } => {
             if crate::wifi::is_restricted_secret_path(rel) {
                 return Err(STATUS_EACCES);
@@ -1386,6 +1391,7 @@ fn read_host_target(target: &HostVfsTarget, offset: u64, cap: usize) -> Result<V
         | HostVfsTarget::F2fs { is_root: true, .. }
         | HostVfsTarget::Exfat { is_root: true, .. }
         | HostVfsTarget::Iso { is_root: true, .. }
+        | HostVfsTarget::Usb { is_root: true, .. }
         | HostVfsTarget::Esp { is_root: true, .. }
         | HostVfsTarget::Data { is_root: true, .. }
         | HostVfsTarget::Ram { is_root: true, .. } => Err(STATUS_EISDIR),
@@ -1413,6 +1419,8 @@ fn read_host_target(target: &HostVfsTarget, offset: u64, cap: usize) -> Result<V
         | HostVfsTarget::Xfs { .. }
         | HostVfsTarget::Vfat { .. }
         | HostVfsTarget::F2fs { .. } => Err(STATUS_ENOENT),
+        // A program has the file open and the stick is gone.
+        HostVfsTarget::Usb { .. } => Err(STATUS_EIO),
         HostVfsTarget::Esp { rel, .. } | HostVfsTarget::Data { rel, .. } => {
             if crate::wifi::is_restricted_secret_path(rel) {
                 return Err(STATUS_EACCES);

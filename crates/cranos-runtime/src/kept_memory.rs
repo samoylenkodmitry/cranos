@@ -23,7 +23,8 @@ impl Rules {
         Self { rows: Vec::new() }
     }
 
-    /// Takes the name of the copy and the switch of each program in the catalog.
+    /// Takes the names of the copies and the switch of each program in the catalog. Programs with one guest
+    /// have one name for it.
     pub fn new(rows: Vec<(String, bool)>) -> Self {
         Self { rows }
     }
@@ -34,8 +35,8 @@ impl Rules {
         if copy.starts_with("base:") {
             return true;
         }
-        if let Some((_, keeps)) = self.rows.iter().find(|(name, _)| name == copy) {
-            return *keeps;
+        if self.rows.iter().any(|(name, _)| name == copy) {
+            return self.rows.iter().filter(|(name, _)| name == copy).all(|(_, keeps)| *keeps);
         }
         // The program had this copy with other graphics or another home.
         let program = program_of(copy);
@@ -44,7 +45,10 @@ impl Rules {
 
     /// The marks of the programs with the switch off.
     pub fn off(&self) -> Vec<u64> {
-        self.rows.iter().filter(|(_, keeps)| !keeps).map(|(name, _)| mark(name)).collect()
+        let mut marks: Vec<u64> = self.rows.iter().filter(|(_, keeps)| !keeps).map(|(name, _)| mark(name)).collect();
+        marks.sort_unstable();
+        marks.dedup();
+        marks
     }
 }
 
@@ -85,9 +89,29 @@ mod tests {
         ] {
             assert_eq!(rules.allows(copy), allowed, "{copy}");
         }
-        assert_eq!(rules.off(), [mark("pkg_notes/notes+venus~00"), mark("pkg_mail/mail~04")]);
+        let mut off = [mark("pkg_notes/notes+venus~00"), mark("pkg_mail/mail~04")];
+        off.sort_unstable();
+        assert_eq!(rules.off(), off);
         assert_ne!(rules.off()[0], rules.off()[1]);
         assert!(Rules::unknown().allows("pkg_notes/notes~77"));
         assert_eq!(Rules::unknown().off(), []);
+    }
+
+    #[test]
+    fn a_shared_container_has_one_rule_for_all_its_copies() {
+        let rows = [
+            ("pkg_office/write~01", false),
+            ("pkg_office/zygote+office~01", false),
+            ("pkg_office/paint~01", false),
+            ("pkg_office/zygote+office~01", false),
+            ("pkg_office/other+venus~02", true),
+        ];
+        let rules = Rules::new(rows.map(|(name, keeps)| (name.into(), keeps)).into());
+        // The copy of the container, and the copy of a program from the time before it had company.
+        for copy in ["pkg_office/zygote+office~01", "pkg_office/write~01", "pkg_office/paint"] {
+            assert!(!rules.allows(copy), "{copy}");
+        }
+        assert!(rules.allows("pkg_office/other+venus~02"));
+        assert_eq!(rules.off().len(), 3);
     }
 }

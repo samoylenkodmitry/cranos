@@ -11,7 +11,7 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppRecord,
+    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, SavedGroup, ZygoteAppRecord,
     ZygoteAppState,
     ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
@@ -29,6 +29,8 @@ struct GroupSlot {
     binding: Binding,
     pooled_slot: Option<usize>,
     table: ZygoteGroupTable,
+    /// CranOS prepares a program in it. It is no guest of the person yet.
+    hidden: bool,
 }
 
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -111,16 +113,18 @@ fn by_name<'a>(slots: &'a mut [GroupSlot], group: &str) -> Result<&'a mut GroupS
 
 /// Registers a newly launching shared Zygote host VM for `(group, image, home)` with its exact
 /// VM-level capabilities (`host_caps`). A host `on_demand` takes applications at once and ends
-/// after the last one.
+/// after the last one. `hidden`: CranOS prepares a program of the group. A person can start another guest
+/// of the group before this one has ended.
 pub(crate) fn register_group_vm(
     group: &str,
     image: &str,
     binding: Binding,
     host_caps: ZygoteHostCaps,
     on_demand: bool,
+    hidden: bool,
 ) -> Result<ZygoteHostGuard, String> {
     let mut guard = GROUPS.lock();
-    if guard.iter().any(|g| g.is_host(group, image, host_caps.home_dir.as_deref())) {
+    if guard.iter().any(|g| (hidden || !g.hidden) && g.is_host(group, image, host_caps.home_dir.as_deref())) {
         return Err(format!("zygote group '{group}' is already active"));
     }
     if guard.len() >= MAX_ZYGOTE_GROUPS {
@@ -134,7 +138,7 @@ pub(crate) fn register_group_vm(
         host_caps,
     );
     table.on_demand = on_demand;
-    guard.push(GroupSlot { binding, pooled_slot: None, table });
+    guard.push(GroupSlot { binding, pooled_slot: None, table, hidden });
     Ok(ZygoteHostGuard { binding, generation })
 }
 
@@ -149,6 +153,50 @@ pub(crate) fn set_group_pooled_slot(binding: Binding, slot_idx: Option<usize>) {
 /// Returns `true` when `binding` belongs to an active shared Zygote host VM.
 pub(crate) fn is_zygote_host(binding: Binding) -> bool {
     GROUPS.lock().iter().any(|g| g.binding == binding)
+}
+
+/// True for a group of programs with one home. It starts for them and ends after the last one, so CranOS
+/// can keep its memory. A group from the API has no home.
+pub(crate) fn has_own_programs(binding: Binding) -> bool {
+    GROUPS.lock().iter().any(|g| g.binding == binding && g.table.on_demand)
+}
+
+/// The programs in the guest `binding` for a copy of its memory. `Ok(None)` for a program alone. An error
+/// while a program of the group starts or ends, because the copy would not know it.
+pub(crate) fn saved(binding: Binding) -> Result<Option<SavedGroup>, &'static str> {
+    let groups = GROUPS.lock();
+    let Some(group) = groups.iter().find(|g| g.binding == binding) else { return Ok(None) };
+    group.table.saved().map(Some).ok_or("a program of the container starts or ends")
+}
+
+/// A program of the catalog that belongs to the shared container `surface`.
+pub(crate) fn member(catalog: &[Entry], surface: u64) -> Option<&Entry> {
+    let groups = GROUPS.lock();
+    let group = groups.iter().find(|g| g.binding.surface == surface)?;
+    let is_member = |entry: &&Entry| {
+        let name = entry.share_group.as_deref();
+        name.is_some_and(|name| group.is_host(name, entry.image(), entry.home_dir.as_deref()))
+    };
+    catalog.iter().find(is_member)
+}
+
+/// The guest `binding` continues from its saved memory with these programs. Returns the state before for
+/// [`start_again`].
+pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup, prepared: bool) -> Option<ZygoteGroupTable> {
+    let mut groups = GROUPS.lock();
+    let group = groups.iter_mut().find(|g| g.binding == binding)?;
+    let before = group.table.clone();
+    group.table.continue_from(saved, binding.surface, prepared);
+    drop(groups);
+    CHANGED.store(true, Ordering::Relaxed);
+    Some(before)
+}
+
+/// The guest does not continue. It starts for the programs that a person asked for.
+pub(crate) fn start_again(binding: Binding, before: ZygoteGroupTable) {
+    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        group.table = before;
+    }
 }
 
 /// A window without a frame can stop now unless its supervisor is already running.
@@ -239,7 +287,8 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
 /// Returns `true` when the application of `entry` runs in a guest of its group.
 pub fn is_member_running(entry: &Entry) -> bool {
     GROUPS.lock().iter().any(|g| {
-        entry.share_group.as_deref() == Some(g.table.group.as_str())
+        !g.hidden
+            && entry.share_group.as_deref() == Some(g.table.group.as_str())
             && entry.image() == g.table.image
             && g.table.is_running(entry.program())
     })
@@ -253,8 +302,40 @@ pub fn find_home_host(entry: &Entry) -> Option<(Binding, bool)> {
     GROUPS
         .lock()
         .iter()
-        .find(|g| g.is_host(group, entry.image(), entry.home_dir.as_deref()))
+        .find(|g| !g.hidden && g.is_host(group, entry.image(), entry.home_dir.as_deref()))
         .map(|g| (g.binding, g.table.is_running(entry.program())))
+}
+
+/// A person opens `entry` while CranOS prepares a program of its group. The guest is one of the person now.
+/// Another program than `entry` ends.
+pub(crate) fn reveal(surface: u64, index: usize, entry: &Entry) -> bool {
+    let binding = {
+        let mut groups = GROUPS.lock();
+        let Some(group) = groups.iter_mut().find(|g| g.binding.surface == surface) else { return true };
+        if group.table.is_closing() {
+            return false;
+        }
+        group.hidden = false;
+        if group.table.is_running(entry.program()) {
+            return true;
+        }
+        group.binding
+    };
+    let ordered = enqueue_spawn_entry_on_binding(binding, Some(index), entry, None);
+    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        if let Err(reason) = ordered {
+            crate::kprintln!("[zygote] '{}' does not start: {reason}", entry.label);
+            group.hidden = true;
+            return false;
+        }
+        let others: Vec<u32> =
+            group.table.active_apps().filter(|app| app.program != entry.program()).map(|app| app.app_id).collect();
+        for app_id in others {
+            let _ = group.table.enqueue_kill(app_id);
+        }
+    }
+    CHANGED.store(true, Ordering::Relaxed);
+    true
 }
 
 /// Returns the [`Binding`] of a ready shared Zygote host for `(group, image)` without a saved home.

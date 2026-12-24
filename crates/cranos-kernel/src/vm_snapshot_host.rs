@@ -52,7 +52,7 @@ pub struct LiveVmSnapshot {
     pub chunk_frames: Vec<(usize, u64)>,
     pub created_ms: u64,
     /// No person used the program yet. See [`crate::prepare`].
-    prepared: AtomicBool,
+    pub prepared: AtomicBool,
     pub clones_spawned: AtomicU64,
     pub total_cow_faults: AtomicU64,
 }
@@ -521,8 +521,8 @@ fn follow_catalog() {
     if seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &catalog)) {
         return;
     }
-    let row = |entry: &Entry| (crate::session_end::memory_name(entry), entry.keep_memory);
-    let rules = Rules::new(catalog.iter().map(row).collect());
+    let rows = |entry: &Entry| crate::session_end::memory_names(entry).zip(core::iter::repeat(entry.keep_memory));
+    let rules = Rules::new(catalog.iter().flat_map(rows).collect());
     *seen = Some(catalog);
     drop(seen);
     SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
@@ -631,8 +631,9 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
-    Some(entry.label.clone())
+    let own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == key);
+    let labels: Vec<&str> = own.map(|entry| entry.label.as_str()).collect();
+    (!labels.is_empty()).then(|| labels.join(", "))
 }
 
 #[allow(dead_code)]
@@ -839,14 +840,6 @@ pub(crate) unsafe fn restore_vcpu_to_vmcb_full(
     *guest_xcr0 = vc.xcr0.max(1);
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
 /// Constructs a per-clone [`SnapshotCookie`] seeded with live UTC epoch seconds and fresh
 /// 256-bit entropy so every CoW clone gets unique TLS/UUID/machine-id state and target URL/file.
 pub(crate) fn make_fresh_cookie(
@@ -855,16 +848,8 @@ pub(crate) fn make_fresh_cookie(
     open_file: &str,
 ) -> SnapshotCookie {
     let epoch_secs = crate::local_time::unix_or_built();
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let mut seed = tsc
-        ^ restore_gen.wrapping_mul(0xD1B5_4A32_D192_ED03)
-        ^ epoch_secs.wrapping_shl(17);
-    let rng64 = [
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-    ];
+    let seed: [u8; 32] = crate::pal::random();
+    let rng64 = core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|byte| seed[i * 8 + byte])));
     SnapshotCookie {
         flags: 0,
         restore_gen,

@@ -13,9 +13,9 @@ use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
+use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{Action, ButtonKind};
 use cranos_shell::files::{Browser, BrowserView, Hit, Item, Notice, OnRow, Place, Press, Preview, Search, crumbs, footer};
-use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::icons::{FileKind, Symbol};
 use cranos_shell::menu::{Command, MenuItem};
 use cranpose::prelude::*;

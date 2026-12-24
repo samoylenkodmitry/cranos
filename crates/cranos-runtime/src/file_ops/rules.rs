@@ -6,6 +6,7 @@
 use alloc::{format, string::String, vec::Vec};
 
 use super::{Disk, Fault, Place, Storage, names, trash::TRASH};
+use crate::sleeping_linux::ASLEEP;
 use crate::storage_service::FsKind;
 
 /// Start of `hiberfil.sys` that decides about the sleep of Windows.
@@ -43,6 +44,8 @@ pub struct Partition<'a> {
     pub service_can_run: bool,
     /// The running service keeps a request inside its volume and follows no link on the way.
     pub service_keeps_inside: bool,
+    /// The service found the memory of a Linux system that sleeps. It opens each disk for reading.
+    pub linux_sleeps: bool,
 }
 
 /// Finds the file system with this label.
@@ -76,6 +79,9 @@ pub fn access(part: Partition) -> Access {
     }
     if part.service_runs && !part.service_keeps_inside {
         return Access::Closed("The file service on the boot volume is older than CranOS. Install CranOS again to change files.");
+    }
+    if part.linux_sleeps {
+        return Access::Closed(ASLEEP);
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,

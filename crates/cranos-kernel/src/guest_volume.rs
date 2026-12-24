@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::blk_channel::Request;
 use crate::ext4;
 use crate::file_claim::{self, FileClaim};
 use crate::nvme;
@@ -211,13 +212,6 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
     out
 }
 
-/// A request of a guest. The offset counts from the start of the volume.
-pub enum Request<'a> {
-    Read(u64, usize),
-    Write(u64, &'a [u8]),
-    Flush,
-}
-
 /// The right of one program to use the volume. The right ends with this value.
 struct Grant {
     id: Id,
@@ -362,8 +356,8 @@ pub struct Volume {
     disk: nvme::OpenDisk,
     pub len: u64,
     failed: bool,
-    /// The guest has a write without a result.
-    writing: bool,
+    /// The guest has a write or a flush without a result.
+    changes: bool,
 }
 
 impl Volume {
@@ -411,7 +405,7 @@ impl Volume {
             len: backing.len(),
             grant: Some(Grant::new(id, backing, claim)?),
             failed: false,
-            writing: false,
+            changes: false,
         })
     }
 
@@ -455,48 +449,72 @@ impl Volume {
 
     /// Starts a request of a guest. A volume with a lost write accepts no other write.
     pub fn start(&mut self, request: Request) -> Option<nvme::Job> {
+        self.changes = !matches!(request, Request::Read(..));
         match request {
             Request::Read(offset, len) => Some(nvme::Job::read(self.disk, self.ranges(offset, len)?)),
             _ if self.failed => None,
             Request::Write(offset, src) => {
-                let ranges = self.ranges(offset, src.len())?;
-                self.writing = true;
-                Some(nvme::Job::write(self.disk, ranges, src))
+                Some(nvme::Job::write(self.disk, self.ranges(offset, src.len())?, src))
             }
             Request::Flush => Some(nvme::Job::flush(self.disk)),
         }
     }
 
-    /// Takes the disk back at the end of the request. `lost` means a failed write or flush.
-    pub fn finish(&mut self, disk: nvme::OpenDisk, lost: bool) {
+    /// Takes the disk back at the end of the request.
+    pub fn finish(&mut self, disk: nvme::OpenDisk, ok: bool) {
         self.disk = disk;
-        self.writing = false;
-        self.failed |= lost;
+        self.failed |= core::mem::take(&mut self.changes) && !ok;
     }
 
     pub fn failed(&self) -> bool {
         self.failed
     }
 
+    /// Runs one request to its end. The desktop core continues with its other work meanwhile.
+    async fn run(&mut self, request: Request) -> Option<Vec<u8>> {
+        let mut job = self.start(request)?;
+        loop {
+            if let Some((disk, result)) = job.poll() {
+                self.finish(disk, result.is_ok());
+                return result.ok();
+            }
+            cranos_runtime::checkpoint().await;
+        }
+    }
+
+    /// Makes the writes of a frozen guest durable and returns the fingerprint of the volume.
+    pub async fn save(&mut self) -> Option<u64> {
+        self.run(Request::Flush).await?;
+        Some(fingerprint(&self.run(SUPERBLOCK).await?))
+    }
+
+    /// Saves the volume before a snapshot. The program can close during the save. Then `ended`
+    /// returns `true` and the snapshot must not start.
+    pub async fn save_for_snapshot(&mut self, ended: impl Fn() -> bool) -> Option<u64> {
+        let fingerprint = self.save().await?;
+        (!ended()).then_some(fingerprint)
+    }
+
     /// Computes a fast 64-bit SHA-256 fingerprint of the guest volume's ext4 superblock
-    /// (`offset = 1024`, 1024 bytes) to detect any mutation to the saved home across boots.
+    /// to detect any mutation to the saved home across boots.
     pub fn superblock_fingerprint(&mut self) -> u64 {
         let mut sb = [0u8; 1024];
-        if !self.read(1024, &mut sb) {
-            return 0;
-        }
-        let digest = cranos_runtime::vm_snapshot::sha256_chunk(&sb);
-        let fp = u64::from_le_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
-        fp.max(1)
+        if self.read(1024, &mut sb) { fingerprint(&sb) } else { 0 }
     }
+}
+
+const SUPERBLOCK: Request = Request::Read(1024, 1024);
+
+fn fingerprint(superblock: &[u8]) -> u64 {
+    let digest = cranos_runtime::vm_snapshot::sha256_chunk(superblock);
+    let first = digest.first_chunk().map_or(0, |first| u64::from_le_bytes(*first));
+    first.max(1)
 }
 
 /// The desktop core closes a volume. It never waits for the disk here.
 impl Drop for Volume {
     fn drop(&mut self) {
-        if (self.writing || self.disk.needs_flush())
+        if (self.changes || self.disk.needs_flush())
             && let Some(grant) = self.grant.take()
         {
             let flush = nvme::Job::flush(self.disk);

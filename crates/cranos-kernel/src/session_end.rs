@@ -459,7 +459,8 @@ fn program(guest: Running) -> Program {
     let id = if guest.app { guest.id.surface } else { COMPILER };
     let name = shared_name(guest.id).unwrap_or(guest.name);
     let picture = guest.app.then_some(guest.picture);
-    Program { id, name, way, alive_ns: guest.alive_ns, open: guest.open, picture }
+    let alive_ns = if crate::svm_smp::waits_for_disk(guest.id.surface) { now_nanos() } else { guest.alive_ns };
+    Program { id, name, way, alive_ns, open: guest.open, picture }
 }
 
 /// Names all programs of a shared guest, because they end together.

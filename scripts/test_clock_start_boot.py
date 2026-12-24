@@ -107,7 +107,7 @@ def boot(tmp, efi, capture, with_stops):
         share, doubt = error_of(desktop, 20)
         print(f"the clock has an error of {share * 100:+.3f} % (doubt {doubt * 100:.3f} %)", flush=True)
         assert abs(share) < 0.001 + doubt, "the clock has a wrong rate"
-        assert clock["state"] == "corrected" and clock["hz"] == clock["timer_hz"], clock
+        assert clock["state"] == "corrected" and clock["hz"] == clock.get("timer_hz"), clock
         result[:] = (int(re.search(rule, text)[1]) for rule in
                      (r"\[clock\] TSC .* tries=(\d+)", r"timers of the cores have (\d+) ticks"))
         desktop.post("/desktop", {"action": "system_tab", "tab": "triage"})

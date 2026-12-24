@@ -105,9 +105,11 @@ def change_case(tmp, args, images):
             use_file_system(p, title, vol)
             p.d.screen(f"write-{title}")
             if title != "backup":
-                for name in ("a:b", "end ", "CON.txt"):
-                    why = p.refused("rename", f"/{vol}/shopping list.txt", name=name)
-                    print(f"  {name!r}: {why}", flush=True)
+                for name in ("a:b", "dot.", "CON.txt"):
+                    print(f"  {name!r}: {p.refused('rename', f'/{vol}/shopping list.txt', name=name)}", flush=True)
+                p.write("/vol0/photos/end ", "end")
+                why = p.refused("copy", "/vol0/photos/end ", to=f"/{vol}")
+                assert "cannot start or end with a space" in why, why
                 assert p.text(f"/{vol}/shopping list.txt") == TEXT
             p.change("copy", f"/{vol}/pictures", to="/vol0/back")
             p.change("rename", "/vol0/back/pictures", name=title)

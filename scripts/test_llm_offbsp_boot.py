@@ -194,6 +194,21 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                 ctrls = request("/desktop/controls", timeout=5.0)["controls"]
                 return next((c for c in ctrls if c.get("tag") == tag), None)
 
+            def wait_ctrl(tag: str, *, present: bool, timeout: float = 5.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    ctrls = request("/desktop/controls", timeout=5.0)["controls"]
+                    has_bar = any(c.get("tag") == "bar:system" for c in ctrls)
+                    hit = next((c for c in ctrls if c.get("tag") == tag), None)
+                    if present and hit is not None:
+                        return hit
+                    if not present and has_bar and hit is None:
+                        return None
+                    time.sleep(0.05)
+                raise AssertionError(
+                    f"timed out waiting for control {tag!r} present={present}"
+                )
+
             sys_btn = find_ctrl("bar:system")
             assert sys_btn is not None, "bar:system control missing"
             request(
@@ -205,9 +220,9 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                     "y": round(sys_btn["y"] + sys_btn["h"] / 2),
                 },
             )
-            assert find_ctrl("menu:about") is not None, "system menu popover did not open"
+            wait_ctrl("menu:about", present=True)
             request("/input", {"type": "key", "code": "Escape"})
-            assert find_ctrl("menu:about") is None, "Escape did not close system menu popover"
+            wait_ctrl("menu:about", present=False)
 
             request("/desktop", {"action": "open", "app": "chat"})
             for round_idx in range(2):

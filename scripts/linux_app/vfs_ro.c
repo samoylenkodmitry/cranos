@@ -654,8 +654,10 @@ static void inode_free(VfsState *st, VfsInode *node) {
 }
 
 static void inode_set_path(VfsState *st, VfsInode *node, const char *path) {
+    size_t len = strnlen(path, VFS_MAX_PATH);
     take_from_path_table(st, node);
-    snprintf(node->path, sizeof(node->path), "%s", path);
+    memcpy(node->path, path, len);
+    node->path[len] = '\0';
     put_in_path_table(st, node);
 }
 

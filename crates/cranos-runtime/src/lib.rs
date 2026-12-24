@@ -92,6 +92,7 @@ pub mod net_tasks;
 pub mod notices;
 pub mod npt_plan;
 pub mod nvme_recovery;
+pub mod opened_files;
 pub mod pci_passthrough;
 pub mod pit;
 pub mod power_policy;

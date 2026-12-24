@@ -158,6 +158,40 @@ fn shared_partition() -> (StorageLeaseTable, u64) {
     (table, id)
 }
 
+/// Each service has its own volumes, also when both count their devices from 0.
+#[test]
+fn two_services_cannot_use_the_volumes_of_each_other() {
+    let (mut table, _) = shared_partition();
+    let (first, slots) = table.claim_partitions_for_service();
+    assert_eq!(slots.len(), 2);
+    assert!(table.register_partition(make_part("vol2", 3, GIB, GIB, FsKind::Ext4, false)));
+    let (second, slots) = table.claim_partitions_for_service();
+    assert_eq!(slots.iter().map(|slot| slot.desc.vol_name.as_str()).collect::<Vec<_>>(), ["vol2"]);
+    assert_ne!(first, second);
+
+    assert_eq!(table.bounds_check_io(first, 0, 512, 512, false), Ok((0, GIB + 512)));
+    assert_eq!(table.bounds_check_io(second, 0, 512, 512, false), Ok((3, GIB + 512)));
+    assert!(table.bounds_check_io(second, 1, 512, 512, false).is_err());
+    assert_eq!((table.files_of_service(first).len(), table.files_of_service(second).len()), (1, 0));
+
+    // The protection of a claimed file belongs to one service.
+    table.add_protector(first);
+    let protectors = ["/vol0/a", "/vol2/a", "/vol9/a"].map(|path| table.protector_of(path));
+    assert_eq!(protectors, [Some(first), None, None]);
+    assert!(table.protects_files(first) && !table.protects_files(second));
+
+    // A service cannot open a volume of the other one.
+    assert!(!table.confirm_mounted(second, "vol0", true));
+    assert!(table.confirm_mounted(first, "vol0", true) && table.confirm_mounted(second, "vol2", true));
+    assert_eq!(table.active_service_vol("vol0"), Some((first, true)));
+    // Its end takes away only its own volumes.
+    assert_eq!(table.release_service_generation(second), 1);
+    assert_eq!((table.active_service_vol("vol0"), table.active_service_vol("vol2")), (Some((first, true)), None));
+    assert_eq!(table.protector_of("/vol0/a"), Some(first));
+    table.release_service_generation(first);
+    assert!(!table.has_protector());
+}
+
 #[test]
 fn the_service_gets_a_partition_with_a_claimed_file() {
     let (mut table, id) = shared_partition();
@@ -165,7 +199,7 @@ fn the_service_gets_a_partition_with_a_claimed_file() {
     let serials: Vec<_> = slots.iter().map(|slot| slot.serial.as_str()).collect();
     assert_eq!(serials, ["p0:vol0:ext4:rc", "p1:vol1:ext4:rw"]);
     assert!(slots[0].rw);
-    let files = table.files_of_service();
+    let files = table.files_of_service(generation);
     assert_eq!(files.len(), 1);
     assert_eq!((files[0].0.as_str(), files[0].1), ("/vol0/cranos/snapshots.img", 16384));
     // The service counts from the start of the partition.
@@ -176,7 +210,7 @@ fn the_service_gets_a_partition_with_a_claimed_file() {
     assert!(table.confirm_mounted(generation, "vol0", true));
     assert_eq!(table.release_file(id).as_deref(), Some("/vol0/cranos/snapshots.img"));
     assert_eq!(table.release_file(id), None);
-    assert!(table.files_of_service().is_empty());
+    assert!(table.files_of_service(generation).is_empty());
     let (_, slots) = table.claim_partitions_for_service();
     assert!(slots.iter().all(|slot| slot.serial.ends_with(":rw")));
 }

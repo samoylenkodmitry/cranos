@@ -19,8 +19,9 @@ nothing about the driver or the speed of a card.
 9. A restart asks the waiting programs to close. They start new after it, without a message.
 10. After a power cut the programs start new, and the desktop says why.
 
-The host needs KVM with nested AMD SVM, the Vulkan headers and a normal kernel of a distribution for the
-guests. The service does not start with the small kernel for programs.
+The host needs KVM with nested AMD SVM, the Vulkan headers and a kernel of Arch Linux for the guests.
+linux_app/render_initrd.sh makes the file for --initrd from the modules of the same kernel. The service does
+not start without these modules.
 """
 import argparse
 from pathlib import Path

@@ -32,6 +32,8 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::LiveVmSnapshot;
 
 // The host tests also load this file, from another folder.
+#[path = "vm_snapshot_store/create.rs"]
+pub mod create;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
 
@@ -217,6 +219,11 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
             }
             Err(file_claim::UNSUITABLE) => {
                 crate::kprintln!("[vm-snapshot-store] {STORE_FILE_PATH}: {}", file_claim::UNSUITABLE);
+                create::note_unavailable(String::from(file_claim::UNSUITABLE), false);
+                NEVER
+            }
+            Err(error) if error == cranos_runtime::sleeping_linux::ASLEEP => {
+                create::note_unavailable(String::from(error), false);
                 NEVER
             }
             // An index without an answer from the disk is unknown, not empty. A save could
@@ -236,16 +243,32 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
 
 /// Returns `None` without a usable store file. After an error a later try can open it.
 async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
-    let file = match ext4::OpenFile::open(STORE_FILE_PATH) {
-        Err("path not found" | "no ext4 NVMe volumes mounted") => return Ok(None),
-        file => file?,
+    let (cap, claim) = if create::service_owns_vol() {
+        match create::open_via_service().await? {
+            Some(found) => found,
+            None => return Ok(None),
+        }
+    } else {
+        match ext4::OpenFile::open(STORE_FILE_PATH) {
+            Ok(file) => {
+                let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
+                if cap < MIN_STORE_BYTES {
+                    create::note_too_small(file.size());
+                    return Ok(None);
+                }
+                // An error drops the claim.
+                let claim = FileClaim::take(STORE_FILE_PATH, cap).await?;
+                create::note_ready(cap);
+                (cap, claim)
+            }
+            Err("no ext4 NVMe volumes mounted") => return Ok(None),
+            Err("path not found") => match create::open_via_service().await? {
+                Some(found) => found,
+                None => return Ok(None),
+            },
+            Err(error) => return Err(error),
+        }
     };
-    let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
-    if cap < MIN_STORE_BYTES {
-        return Ok(None);
-    }
-    // An error drops the claim.
-    let claim = FileClaim::take(STORE_FILE_PATH, cap).await?;
     OPENED.store(true, Ordering::Relaxed);
     let mut backing = StoreBacking {
         number: NUMBER.fetch_add(1, Ordering::Relaxed),
@@ -493,6 +516,7 @@ pub fn reset_probe() {
     OPENED.store(false, Ordering::Relaxed);
     ASKED_SERVICE.store(false, Ordering::Release);
     NEXT_PROBE.store(0, Ordering::Release);
+    create::reset();
 }
 
 /// Loads and 16-core SHA-256-verifies a persisted snapshot for `app_key` from
@@ -697,7 +721,7 @@ pub fn home_seq(app_key: &str) -> Option<u64> {
 pub fn status_json() -> String {
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
-        return String::from("{\"mounted\":false,\"slots\":[]}");
+        return create::unmounted_status_json();
     };
     let mut items = Vec::with_capacity(store.index.slots.len());
     for s in &store.index.slots {

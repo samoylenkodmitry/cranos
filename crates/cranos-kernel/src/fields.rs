@@ -11,6 +11,7 @@ use crate::ui_kit::Shared;
 
 /// Text of a field with one line.
 pub const LINE: Rules = Rules { lines: 1, max: 512, secret: false };
+const FILE_NAME: Rules = Rules { max: 255, ..LINE };
 const COMMAND: Rules = Rules { max: 2048, ..LINE };
 /// Text of the editor.
 pub const PAGE: Rules = Rules { lines: 240, max: 240 * 160, secret: false };
@@ -21,6 +22,7 @@ impl UiShared {
             InputTarget::ChatDraft => (&mut self.draft, LINE),
             InputTarget::KiwixQuery => (&mut self.kiwix.query, LINE),
             InputTarget::FilesSearch => (&mut self.files.search_query, LINE),
+            InputTarget::FilesName => (self.files.new_name()?, FILE_NAME),
             InputTarget::EditorName => (&mut self.editor.filename, LINE),
             InputTarget::EditorBody => (&mut self.editor.source, PAGE),
             InputTarget::WebQuery => (&mut self.web.query, LINE),

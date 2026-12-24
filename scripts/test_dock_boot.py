@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Keep programs in the dock, remove them and change their order. Restart with a disk that takes no
-changes and with more programs than places."""
+changes and with more programs than places. Show the pictures of programs from their Linux image."""
 import argparse
 from pathlib import Path
+import struct
+import subprocess
 import tempfile
 import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
 from test_task_boot import probe
 
@@ -16,6 +19,52 @@ USUAL = ["builtin:files", "builtin:chat", "builtin:models"]
 # The dock at 832x624 has 14 places. One entry belongs to a program that is not installed.
 CROWD = [f"container:desktop/p{n}" for n in range(16)]
 MANY = USUAL[:1] + CROWD[:8] + ["container:desktop/gone"] + CROWD[8:]
+
+
+GREEN = (20, 230, 40)
+# Side of the green square in the picture of each program.
+PICTURES = {"p0": 128, "p1": 48}
+
+
+def icon_file(side):
+    """Picture of a program in its image: a green square with a clear border."""
+    edge = (128 - side) // 2
+    row = bytes(4 * edge) + bytes([*GREEN, 255]) * side + bytes(4 * edge)
+    clear = bytes(4 * 128 * edge)
+    return b"CRANICO1" + struct.pack("<II", 128, 128) + clear + row * side + clear
+
+
+def linux_image(tmp):
+    """Disk with the image `desktop`. The picture of one more program is cut."""
+    apps = tmp / "tree/apps"
+    apps.mkdir(parents=True)
+    for program, side in PICTURES.items():
+        (apps / f"{program}.icon").write_bytes(icon_file(side))
+    (apps / "p2.icon").write_bytes(icon_file(128)[:5000])
+    image, disk = tmp / "desktop.img", tmp / "disk.img"
+    subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", tmp / "tree", image, "8M"], check=True)
+    build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"))
+    return disk
+
+
+def pixel(bmp, column, row):
+    """Red, green and blue of a pixel on the screen."""
+    offset, = struct.unpack_from("<I", bmp, 10)
+    width, height = struct.unpack_from("<ii", bmp, 18)
+    stride = (width * 3 + 3) // 4 * 4
+    start = offset + (height - 1 - row if height > 0 else row) * stride + column * 3
+    return tuple(reversed(bmp[start:start + 3]))
+
+
+def green(bmp, control):
+    """Size of the green part of a control on the screen."""
+    x, y, w, h = (round(control[key]) for key in ("x", "y", "w", "h"))
+    found = [(column, row) for row in range(y, y + h) for column in range(x, x + w)
+             if max(abs(a - b) for a, b in zip(pixel(bmp, column, row), GREEN)) < 8]
+    if not found:
+        return 0, 0
+    columns, rows = zip(*found)
+    return max(columns) - min(columns) + 1, max(rows) - min(rows) + 1
 
 
 def tag(item):
@@ -127,6 +176,16 @@ def keep_and_remove(port, capture):
     wait(lambda: "dock:chat" not in [c["tag"] for c in dock.icons()], "the icon of a closed app stays")
     print("PASS the menus keep programs in the dock and remove them without a gap", flush=True)
 
+    # The window of a label ends with the label. The blue wallpaper is below it.
+    x, y = d.center(d.control(tag="dock:files"))
+    d.post("/input", dict(type="mouse", action="move", x=x, y=y))
+    label = wait(lambda: d.controls(tag="dock:label"), "no label")[0]
+    shot = d.screen("dock-label", settle=0.5)
+    x, y = round(label["x"] + label["w"] / 2), round(label["y"] + label["h"])
+    below = [pixel(shot, x, y + step) for step in range(1, 5)]
+    assert all(blue - red > 20 for red, _, blue in below), (label, below)
+    print("PASS nothing covers the wallpaper below the label of an icon", flush=True)
+
     # The icons change places during a pull. The settings change at the end.
     release = dock.pull(DRAWING, files, release=False)
     dock.shows(DRAWING, files, models, NOTES)
@@ -174,7 +233,13 @@ def after_restart(port, capture):
     kept = tags[1:-1]
     assert len(kept) >= 8 and kept == shown[:len(kept)], tags
     dock.shows(*MANY[:5])
-    d.screen("dock-narrow")
+    # A picture keeps the size of the built-in icons. A program without a good picture has a letter.
+    names = [f"desktop/{program}" for program in PICTURES]
+    wait(lambda: d.get("/desktop")["pictures"] == names, lambda: d.get("/desktop")["pictures"])
+    bmp = d.screen("dock-narrow")
+    sizes = [green(bmp, d.control(tag=tag(item))) for item in CROWD[:4]]
+    assert all(38 <= side <= 42 for size in sizes[:2] for side in size) and sizes[2:] == [(0, 0)] * 2, sizes
+    print(f"PASS the dock shows the pictures of the programs ({sizes[:2]} pixels)", flush=True)
     d.press(tag="dock:more")
     rows = wait(lambda: [c["tag"] for c in d.controls(window="__dock_overflow", clickable=True)], "no list")
     assert sorted(rows) == sorted(name.replace("dock:", "more:", 1) for name in shown[len(kept):]), rows
@@ -211,7 +276,7 @@ def main():
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, image, exercise=lambda port: keep_and_remove(port, args.capture))
         # 832x624 is the largest mode in 2 MiB.
-        probe(tmp, image, esp_readonly=True, extra_devices=("-global", "VGA.vgamem_mb=2"),
+        probe(tmp, image, esp_readonly=True, model_disk=linux_image(tmp), extra_devices=("-global", "VGA.vgamem_mb=2"),
               exercise=lambda port: after_restart(port, args.capture))
 
 

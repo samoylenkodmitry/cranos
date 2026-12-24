@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod chunk_reader;
 mod clipboard;
 mod launcher;
 mod live_window;
@@ -114,6 +115,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod smp_selftest;
+mod spare_work;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
@@ -1079,8 +1081,9 @@ fn ensure_gpu_compute_for_llm(
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = false;
                 s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
+                kprintln!("[llm] keeping the graphics service: {}", reason);
                 s.desktop.show_toast(
-                    format!("The model runs on the processor. A Linux app uses the graphics card: {reason}"),
+                    cranos_runtime::user_message::gpu_busy_notice(),
                     cpu::now_nanos(),
                 );
                 s.notify();
@@ -2468,7 +2471,7 @@ fn kernel_main(
         2048
     };
 
-    // The session decides GPU attachment at construction time.
+    // The session can rebuild its cache when compute moves between devices.
     let mut session: Option<LlmSession> = None;
 
     let simd_label = if feats.avx_vnni {
@@ -5976,6 +5979,9 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                        continue;
+                    }
                     if !temporary
                         && let Some(idx) = entry
                         && let Some(binding) = live_window::running_binding_for_app(idx)
@@ -6000,6 +6006,8 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         s.actions.push(UiAction::FocusV2Window(window));
                         s.notify();
+                    } else if live_window::open_after_quit(idx, false) {
+                        continue;
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
@@ -7268,6 +7276,7 @@ fn kernel_main(
             && !svm_uefi::is_running()
             && !saving
             && !xhci::keeps_awake()
+            && !spare_work::is_busy()
             && !nvme::background::ready_before_idle()
         {
             if !offbsp_llm_inflight {

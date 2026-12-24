@@ -32,9 +32,9 @@
 
 #include "file_claims.h"
 #include "home_marks.h"
+#include "../linux_app/host_clock.h"
 
 #define HC_SHUTDOWN          0xC4A00003ULL
-#define HC_CLOCK             0xC4A00005ULL
 #define HC_STORAGE_SVC_HELLO 0xC4A00015ULL
 #define HC_STORAGE_SVC_RECV  0xC4A00016ULL
 #define HC_STORAGE_SVC_SEND  0xC4A00017ULL
@@ -586,6 +586,44 @@ static int real_place(const struct place *p, char *out, size_t cap) {
     return -1;
 }
 
+/* NTFS finds a folder under other spellings too. The number of a folder is always the same. */
+static int has_spellings(const char *fs) {
+    return strcmp(fs, "ntfs3") == 0;
+}
+
+/* Adds the numbers of `folder` and of the folders around it, up to the root of the volume. */
+static int climb(const char *folder, const struct mounted_part *part, struct way *way) {
+    struct stat root, st;
+    int fd = open(folder, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int status = fd >= 0 && stat(part->mp, &root) == 0 ? 0 : -errno;
+    while (status == 0) {
+        if (fstat(fd, &st) != 0) status = -errno;
+        else if (st.st_dev != root.st_dev) status = -EXDEV;
+        else if (way->count == MAX_WAY) status = -ENAMETOOLONG;
+        if (status != 0) break;
+        way->number[way->count++] = st.st_ino;
+        if (st.st_ino == root.st_ino) break;
+        int above = openat(fd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (above < 0) status = -errno;
+        else close(fd), fd = above;
+    }
+    if (fd >= 0) close(fd);
+    return status;
+}
+
+/* Removes the marks that a change of the entry at this real path makes wrong. `number` is 0 for a new
+ * entry. */
+static unsigned drop_place(const char *path, uint64_t number, int renamed, uint16_t origin) {
+    int part = part_of(path);
+    if (part < 0 || !has_spellings(g_parts[part].fs)) return drop_changed(&g_marks, path, renamed, origin);
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof(folder), "%.*s", (int)(strrchr(path, '/') - path), path);
+    struct way way = {.count = 1, .number = {number}};
+    /* Without the numbers a change could miss its mark. */
+    if (climb(folder, &g_parts[part], &way) != 0) return drop_part(&g_marks, part);
+    return drop_on_way(&g_marks, part, &way, renamed, origin);
+}
+
 /* Requests that change nothing. A new request that is not on one of these two lists removes every
  * mark, so a forgotten entry costs a fresh start and never old memory. */
 static int only_reads(uint16_t op) {
@@ -623,11 +661,11 @@ static int before_change(const struct place *p, uint16_t op, uint16_t origin) {
         return errno == ENOENT ? 0 : save_lost(drop_part(&g_marks, -1), ~0U);
     }
     int part = part_of(path);
-    unsigned parts = drop_changed(&g_marks, path, op == OP_RENAME, origin);
+    unsigned parts = drop_place(path, exists ? st.st_ino : 0, op == OP_RENAME, origin);
     /* The desktop follows a link at the end. */
     if (!p->guest && realpath(p->name, path)) {
-        parts |= drop_changed(&g_marks, path, 0, origin);
         exists = stat(path, &st) == 0;
+        parts |= drop_place(path, exists ? st.st_ino : 0, 0, origin);
     }
     /* The other name of this file can be in a home. The requests for a folder do not change the file. */
     int in_folder = op == OP_UNLINK || op == OP_RENAME || op == OP_SYMLINK || op == OP_MKDIR || op == OP_RMDIR
@@ -637,8 +675,8 @@ static int before_change(const struct place *p, uint16_t op, uint16_t origin) {
     return save_lost(parts, part < 0 ? ~0U : parts | 1U << part);
 }
 
-/* A file has one path here. FAT and NTFS find a file under other spellings too, so a change could miss
- * its mark. The desktop also writes FAT volumes by itself, past this service. */
+/* A file has one path here. FAT finds a file under other spellings too, so a change could miss its mark.
+ * The desktop also writes FAT volumes by itself, past this service. */
 static int has_exact_names(const char *fs) {
     return strcmp(fs, "ext4") == 0 || strcmp(fs, "btrfs") == 0 || strcmp(fs, "xfs") == 0 || strcmp(fs, "f2fs") == 0;
 }
@@ -651,15 +689,26 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     if (!realpath(p->name, folder)) return -errno;
     struct mark *mark = find_mark(&g_marks, number);
     int found = mark && strcmp(mark->folder, folder) == 0;
-    if (step == MARK_ASK) return found && mark->kept ? 0 : -ENOENT;
     int part = part_of(folder);
+    if (step == MARK_ASK) {
+        if (found && mark->kept) return 0;
+        /* A volume without a stamp lost its marks at the last restart. It cannot tell this from a change. */
+        return part >= 0 && !g_parts[part].stamped ? -ESTALE : -ENOENT;
+    }
     if (part < 0 || !g_parts[part].rw) return -EROFS;
     if (step == MARK_WATCH) {
+        int by_number = has_spellings(g_parts[part].fs);
         /* The desktop writes the disk files in this folder by itself, past this service. */
-        if (!has_exact_names(g_parts[part].fs) || is_within("/cranos/homes", folder + strlen(g_parts[part].root)))
+        if ((!by_number && !has_exact_names(g_parts[part].fs))
+            || is_within("/cranos/homes", folder + strlen(g_parts[part].root)))
             return -EOPNOTSUPP;
+        struct way way = {0};
+        int status = by_number ? climb(folder, &g_parts[part], &way) : 0;
+        if (status != 0) return status;
         int lost = watch_folder(&g_marks, part, folder, number, origin);
-        return lost < 0 ? -EINVAL : save_lost((unsigned)lost, (unsigned)lost);
+        if (lost < 0) return -EINVAL;
+        find_mark(&g_marks, number)->way = way;
+        return save_lost((unsigned)lost, (unsigned)lost);
     }
     if (step != MARK_KEEP || !found || mark->kept) return -ENOENT;
     /* The files come first. After a power loss a mark without them would be wrong. */
@@ -1027,15 +1076,6 @@ static int handle_rpc(uint8_t *buf) {
     return 0;
 }
 
-/* The dates of new files come from the clock of this service. CranOS can get the right time from the
- * network after the start of the service. An older CranOS answers with -1. */
-static void follow_clock(void) {
-    struct timespec now, right = {.tv_sec = (time_t)vmcall2(HC_CLOCK, 0, 0)};
-    if (right.tv_sec <= 0 || clock_gettime(CLOCK_REALTIME, &now) != 0) return;
-    /* The answer has whole seconds. */
-    if (labs((long)(right.tv_sec - now.tv_sec)) >= 2) clock_settime(CLOCK_REALTIME, &right);
-}
-
 int main(void) {
     mkdir("/proc", 0755);
     mkdir("/sys", 0755);
@@ -1084,7 +1124,8 @@ int main(void) {
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;
 #endif
-        if (!only_reads(rd_u16(buf + 4))) follow_clock();
+        /* The dates of new files come from the clock of this service. */
+        if (!only_reads(rd_u16(buf + 4))) follow_host_clock();
         int should_exit = handle_rpc(buf);
         uint32_t out_pay = rd_u32(buf + 20);
         buffer_call(HC_STORAGE_SVC_SEND, buf, VFS_HEADER_BYTES + out_pay);

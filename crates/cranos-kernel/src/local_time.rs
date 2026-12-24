@@ -7,10 +7,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use cranos_runtime::sntp::{Judge, NetworkClock, SntpSample};
+use cranos_runtime::sntp::{self, Judge, NetworkClock, SntpSample};
 use cranos_runtime::time_zone::{self, DateTime, Zone, offset_text};
 use cranos_runtime::unix_clock::UnixClock;
 use cranos_runtime::vfs_bridge::{OP_READDIR, OP_READLINK, STATUS_OK, unpack_readdir_page};
@@ -29,6 +29,7 @@ const BUILT: i64 = unix_time(env!("CRANOS_BUILD_TIME"));
 /// The rate of the processor and the one of the hardware clock differ by some seconds in a day.
 const HARDWARE_CLOCK_STEP_NS: u64 = 600 * 1_000_000_000;
 static NEXT_LOOK_NS: AtomicU64 = AtomicU64::new(0);
+static NO_SERVERS: AtomicBool = AtomicBool::new(false);
 
 /// Zones of the Linux systems on the disks of this computer.
 static FOUND: SpinMutex<Vec<Zone>> = SpinMutex::new(Vec::new());
@@ -63,9 +64,13 @@ static NETWORK_CLOCK: SpinMutex<NetworkClock> = SpinMutex::new(NetworkClock::new
 /// Count of malformed, spoofed, or unsynchronized SNTP replies rejected since boot.
 static SNTP_REJECTED: AtomicU32 = AtomicU32::new(0);
 
-/// Looks for the zone after the disks are ready. The result stays out of the settings file, so a
-/// change of the Linux system counts at the next start.
+/// Looks for the zone after the disks are ready, but only when the settings have none. The result goes
+/// into the settings, so CranOS reads the files of a Linux system one time.
 pub fn find_zone() {
+    if system_config::time().zone.is_some() {
+        SEARCH.lock().question = Question::Due;
+        return;
+    }
     let links = (0..ext4::volume_count()).filter_map(|vol| ext4::link_target(&format!("vol{vol}:{LINK}")));
     add_zones(links.filter_map(|target| Zone::from_link(&target)).collect());
     SEARCH.lock().question = Question::Due;
@@ -97,7 +102,7 @@ pub fn poll(shared: &Shared) -> bool {
         return false;
     }
     match &mut search.service {
-        Service::NotAsked if storage_bridge::is_service_ready() => {
+        Service::NotAsked if storage_bridge::is_service_ready() && system_config::time().zone.is_none() => {
             search.service = Service::Reads(Box::pin(zones_of_service()));
         }
         Service::Reads(work) => {
@@ -115,17 +120,25 @@ pub fn poll(shared: &Shared) -> bool {
     if search.question == Question::Done {
         return false;
     }
-    if system_config::time().zone.or_else(found_zone).is_some() {
+    // The service can still find a zone.
+    let later = matches!(search.service, Service::Reads(_))
+        || (tools::is_storage_service_running() && !storage_bridge::is_service_ready());
+    let chosen = system_config::time().zone;
+    if later && chosen.is_none() {
+        return false;
+    }
+    if let Some(zone) = chosen.or_else(found_zone) {
         search.question = Question::Done;
+        if chosen.is_none() {
+            system_config::guess(|config| config.time.zone = Some(zone));
+        }
         let mut s = shared.borrow_mut();
         s.desktop.notices.list.answered(system_ui::TIME_ZONE);
         s.notify();
         return true;
     }
-    // The service can still find a zone. Nobody sees a question behind the lock screen.
-    let later = matches!(search.service, Service::Reads(_))
-        || (tools::is_storage_service_running() && !storage_bridge::is_service_ready());
-    if search.question == Question::Asked || later || lock_screen::is_shown() {
+    // Nobody sees a question behind the lock screen.
+    if search.question == Question::Asked || lock_screen::is_shown() {
         return false;
     }
     search.question = Question::Asked;
@@ -214,6 +227,29 @@ pub fn unix_now_ns() -> Option<i64> {
 /// while the time is unknown. The network tool of a guest ends after the answer -1 and after a time in 1970.
 pub fn unix_or_built() -> u64 {
     unix_now().unwrap_or_else(|| BUILT + (cpu::now_nanos() / 1_000_000_000) as i64) as u64
+}
+
+/// The exact time for a guest that corrects its clock while it runs. Zero says that the time is unknown.
+/// The guest keeps its clock then.
+pub fn guest_ns() -> u64 {
+    unix_now_ns().and_then(|now| u64::try_from(now).ok()).unwrap_or(0)
+}
+
+/// The answer to `HC_CLOCK`: nanoseconds when the guest asks with `exact`, else seconds.
+pub fn guest_answer(exact: u64) -> u64 {
+    if exact == 1 { guest_ns() } else { unix_or_built() }
+}
+
+/// Text of the settings about the source of the time.
+pub fn source_text() -> String {
+    let answer = NETWORK_CLOCK.lock().sample().map(|sample| sample.unix_secs());
+    let at = answer.map(|at| system_config::time().clock.time(&DateTime::local(at, zone())));
+    sntp::source_text(system_config::time().network, !NO_SERVERS.load(Ordering::Relaxed), at.as_deref())
+}
+
+/// `net.cfg` turns the time servers off.
+pub fn set_no_servers() {
+    NO_SERVERS.store(true, Ordering::Relaxed);
 }
 
 /// Date and time in UTC, as in `2026-12-23 14:05:09 UTC`.

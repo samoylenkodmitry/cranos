@@ -7,6 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::app_model::{
     AddedToContainer, AppRecord, ContainerProfile, add_app_to_container,
@@ -146,22 +147,31 @@ pub enum ConfigChange {
         app: BootApp,
         onto: BootApp,
     },
-    /// `None` goes back to the zone that the system finds on the disks.
+    /// `None` goes back to the zone that the system finds on the disks at its next start.
     SetZone(Option<Zone>),
     SetClock(ClockStyle),
-    /// An empty list goes back to the layouts that the system finds on the disks.
+    /// Time servers on or off.
+    SetNetworkTime(bool),
+    /// An empty list goes back to the layouts that the system finds on the disks at its next start.
     SetKeyboardLayouts(Vec<Layout>),
     SetIdle(IdleConfig),
 }
+
+/// CranOS read the settings file, or the disk has none yet.
+static KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
 pub fn restore() {
     let raw = match fat32::read_file(STORE_PATH, MAX_BYTES + 1) {
         Ok(data) => data,
-        Err(_) => return,
+        Err(error) => {
+            KNOWN.store(error == fat32::NOT_FOUND, Ordering::Relaxed);
+            return;
+        }
     };
     match SystemConfig::decode(&raw) {
         Ok(cfg) => {
+            KNOWN.store(true, Ordering::Relaxed);
             kprintln!(
                 "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s), {} boot app(s), {} unknown key(s))",
                 STORE_PATH,
@@ -311,12 +321,24 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::MoveInDock { app, onto } => cfg.dock.move_to(&app, &onto),
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
+            ConfigChange::SetNetworkTime(on) => cfg.set_network_time(on),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
             ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
     })
+}
+
+/// Takes a first guess as if the person had chosen it. A settings file that CranOS could not read stays
+/// as it is, so the guess then counts until the end of this run.
+pub fn guess(set: impl FnOnce(&mut SystemConfig)) {
+    set(&mut CONFIG.lock());
+    if KNOWN.load(Ordering::Relaxed)
+        && let Err(error) = persist_config(snapshot())
+    {
+        kprintln!("[config] CranOS cannot keep its first guess: {error}");
+    }
 }
 
 /// Persists updated system audio settings triggered from the Audio panel, CranVR, or `/audio`.
@@ -707,11 +729,11 @@ pub fn status_json() -> String {
             "zone": cfg.time.zone.map(Zone::name),
             "found": crate::local_time::found_zone().map(Zone::name),
             "clock": cfg.time.clock.as_str(),
+            "network": cfg.time.network,
         },
         "keyboard": {
             "chosen": crate::keyboard::ids(&cfg.keyboard_layouts),
             "layouts": crate::keyboard::ids(&crate::keyboard::layouts()),
-            "found": crate::keyboard::is_found(),
         },
         "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,
@@ -753,6 +775,7 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "dock"
                 | "time_zone"
                 | "clock"
+                | "network_time"
                 | "keyboard_layouts"
         ) {
             return Err(format!("unknown config field: {key}"));
@@ -845,6 +868,9 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         if let Some(v) = obj.get("clock") {
             let name = v.as_str().ok_or("invalid clock")?;
             cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
+        }
+        if let Some(v) = obj.get("network_time") {
+            cfg.set_network_time(v.as_bool().ok_or("invalid network_time")?);
         }
         if let Some(v) = obj.get("keyboard_layouts") {
             cfg.set_keyboard_layouts(match v.as_str() {

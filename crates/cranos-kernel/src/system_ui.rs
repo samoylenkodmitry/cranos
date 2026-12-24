@@ -502,6 +502,8 @@ fn date_rows(shared: &Shared) {
     let hours = time.clock == ClockStyle::Hours24;
     let next = if hours { ClockStyle::Hours12 } else { ClockStyle::Hours24 };
     rows.switch("time:24h", "24-hour clock", "", hours, act(shared, UiAction::UpdateConfig(ConfigChange::SetClock(next))));
+    let turn = UiAction::UpdateConfig(ConfigChange::SetNetworkTime(!time.network));
+    rows.switch("time:network", "Set the time from the network", &crate::local_time::source_text(), time.network, act(shared, turn));
 }
 
 /// Menu with the containers that can hold an app.
@@ -734,9 +736,8 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
     Group(move || {
         let rows = Rows::default();
         let last = list.len() - 1;
-        let first = Layout::first(&list, crate::keyboard::is_found());
         for (index, layout) in list.iter().enumerate() {
-            let detail = if last > 0 && index == first { "Active after a start" } else { "" };
+            let detail = if last > 0 && index == 0 { "Active after a start" } else { "" };
             let (sh, list, id) = (Rc::clone(&sh), list.clone(), layout.id());
             rows.row(layout.name(), detail, move || {
                 let moved = |to: usize| {
@@ -752,9 +753,6 @@ fn keyboard_page(props: &SystemViewProps, shared: &Shared) {
             });
         }
     });
-    if crate::keyboard::is_found() {
-        Note("From your Linux system. A change here replaces the list.".into(), palette().label_secondary);
-    }
     if layouts.iter().any(|layout| *layout != Layout::us()) {
         for (guest, text) in [
             (GuestLayouts::Us, "Some open Linux programs use the English (US) layout. They come from an older Linux image."),

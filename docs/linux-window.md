@@ -312,7 +312,7 @@ A Linux program uses the existing x86-64 `vmmcall` interface. The program puts t
 | `0xc4a00001` | The same operation uses a guest physical address in RBX. |
 | `0xc4a00002` | RAX returns one input event. An empty queue returns zero and yields the guest to the desktop. |
 
-The maximum frame size is 1920 by 1080. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
+The maximum frame size is 3840 by 2160. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
 
 Each input event uses the high 16 bits for the kind. The next 24 bits hold A. The low 24 bits hold B. The queue holds 128 events. Consecutive motion samples coalesce. A loss of focus clears old input.
 
@@ -329,7 +329,7 @@ The host handles window controls. Closing the foreground surface cancels Linux e
 
 A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
 
-The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
+The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner. The desktop tells each program the size of the work area and the place of its windows. The program then opens its menus inside of the work area.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 
@@ -342,6 +342,37 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 ```
 
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
+
+### Guest tests on GitHub
+
+The workflow [Guest test](../.github/workflows/guest-test.yml) runs one test with real Linux programs in CranOS on a GitHub runner. It starts only by hand. The branch can have no pull request.
+
+```sh
+gh workflow run guest-test.yml -f branch=my-branch -f test=test_guest_windows_boot.py
+gh run list --workflow guest-test.yml --limit 1
+gh run download RUN_ID --dir result
+```
+
+The workflow builds the EFI from the branch. A second run of the same commit takes the EFI of the first one. The results are the output of the test, the log of CranOS and the pictures. GitHub keeps them for three days.
+
+| Path for the arguments | Content |
+| :--- | :--- |
+| `dist/cranos.efi` | EFI of the branch |
+| `guest/desktop.img` | Image with the GTK 3 and GTK 4 demos, KeePassXC, Firefox and Chromium. The folder `guest` serves as `--bundle`. |
+| `guest/vmlinuz`, `guest/CRANOSBL.CPO` | Guest kernel `linux-lts` of Arch Linux and the initial file system from the branch |
+| `result/` | Everything in this folder comes back as a result. |
+
+The default arguments are `--efi dist/cranos.efi --kernel guest/vmlinuz --initrd guest/CRANOSBL.CPO --bundle guest --capture result/pictures`. Another test gets its own arguments with `-f args='...'`. Spaces separate the arguments, and quotes have no meaning.
+
+The image comes from a cache. The source of `main` builds a new one each week. A test of the image builder needs another way.
+
+CranOS starts guests only on an AMD processor with SVM. A runner has AMD or Intel by chance. A job on Intel ends after some seconds, and the workflow starts it again at most four times. At most four runs work at a time. The next ones wait.
+
+These runs are emulator results. They cannot do the following:
+
+- They measure no times, because CranOS and its guests run inside of a virtual machine of GitHub.
+- They have no graphics card. A program draws with the processor. A test must start the display server with `--no-vulkan --drm /dev/null`, as `test_guest_windows_boot.py` does.
+- They have 4 processors and 15 GB of memory for everything.
 
 
 ## Steam VR through the CranOS host

@@ -826,6 +826,10 @@ fn poll_pooled_vfs(
                             finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
                             return true;
                         }
+                        crate::vfs_ro::DesktopDispatch::Later { .. } => {
+                            shared.pooled_vfs.lock().put_back(req);
+                            return false;
+                        }
                         crate::vfs_ro::DesktopDispatch::StorageService(fwd) => {
                             let op = fwd.opcode();
                             match fwd.submit(req.binding) {
@@ -3026,7 +3030,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             break;
                         }
                         HC_CLOCK => {
-                            wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
+                            wr_u64(v, SAVE_RAX, crate::local_time::guest_answer(regs.rcx));
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {

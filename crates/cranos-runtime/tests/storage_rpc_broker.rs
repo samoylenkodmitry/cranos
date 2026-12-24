@@ -578,6 +578,29 @@ fn guest_processor_answers_its_own_request() {
 }
 
 #[test]
+fn request_for_a_disk_during_its_unmount_waits_in_the_channel() {
+    let mut ch = PooledVfsChannel::new();
+    let first = req(0, 0x1000, 0x4004);
+    assert_eq!(ch.submit(first), PooledVfsSubmit::SubmittedYield);
+    for _ in 0..3 {
+        assert_eq!(ch.take_submitted(), Some(first));
+        ch.put_back(first);
+        assert!(ch.needs_bsp_poll());
+        assert_eq!(ch.finish_for_freeze(false), FreezeVfsAction::NeedDrain);
+    }
+    assert_eq!(ch.take_submitted(), Some(first));
+    assert!(ch.complete(0, 0));
+
+    // The end of the guest also ends the wait.
+    let mut ch = PooledVfsChannel::new();
+    assert_eq!(ch.submit(first), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(ch.take_submitted(), Some(first));
+    ch.abort();
+    ch.put_back(first);
+    assert_eq!(ch.take_submitted(), None);
+}
+
+#[test]
 fn request_reaches_the_desktop_core_one_time() {
     // Without a request in the service the desktop core starts from the hypercall.
     let mut ch = PooledVfsChannel::new();

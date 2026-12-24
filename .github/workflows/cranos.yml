@@ -199,6 +199,9 @@ jobs:
       - name: Build and exercise the pinned Venus renderer and server
         run: |
           bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
+          # The software driver gives its memory to another process through this device.
+          sudo modprobe udmabuf || true
+          ls -l /dev/udmabuf && sudo chmod 666 /dev/udmabuf
           python3 scripts/gpu_service/test_virgl_image.py
 
   pkgbuilder:
@@ -390,7 +393,7 @@ jobs:
           "$RUNNER_TEMP/gpu_status"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/wifi/rings.rs -o "$RUNNER_TEMP/wifi_rings"
           "$RUNNER_TEMP/wifi_rings"
-      - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
+      - run: cargo +nightly test --locked -p cranos-llm --test quant_simd_parity --test cancel_inference
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration

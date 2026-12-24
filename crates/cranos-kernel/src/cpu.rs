@@ -337,7 +337,8 @@ pub fn hypervisor_lapic_div16_hz() -> Option<u64> {
     (hz > 0).then_some(hz)
 }
 
-/// Measures the TSC for 2 ms. Returns `None` when the timer does not end.
+/// Measures the TSC for 2 ms. Returns `None` when the timer does not end, and zero after a pause at the
+/// start.
 fn calibrate_tsc_pit() -> Option<u64> {
     // Use PIT channel 2 one-shot for ~2 ms (2386 ticks at 1_193_182 Hz = 0.04% resolution).
     const PIT_HZ: u64 = 1_193_182;
@@ -350,8 +351,8 @@ fn calibrate_tsc_pit() -> Option<u64> {
         outb(0x42, (TICKS & 0xFF) as u8);
         outb(0x42, (TICKS >> 8) as u8);
         // Raise channel 2 gate to start countdown.
+        let before = _rdtsc();
         outb(0x61, (gate & !0x02) | 0x01);
-
         let start = _rdtsc();
         let mut spins = 0u32;
         while (inb(0x61) & 0x20) == 0 {
@@ -364,6 +365,10 @@ fn calibrate_tsc_pit() -> Option<u64> {
         let end = _rdtsc();
         outb(0x61, gate & !0x03);
         let delta = end.saturating_sub(start);
+        // The timer ran during a pause here, so the result would be too low.
+        if start.saturating_sub(before) > delta / 20 {
+            return Some(0);
+        }
         Some(((delta as u128) * (PIT_HZ as u128) / (TICKS as u128)) as u64)
     }
 }

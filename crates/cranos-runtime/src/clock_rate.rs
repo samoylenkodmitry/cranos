@@ -86,21 +86,23 @@ pub struct First {
 }
 
 impl First {
-    /// Measures until two results agree. `measure` returns `None` when the computer has no timer for it.
+    /// Measures until a result agrees with the lowest one. A pause makes a result higher, so two results
+    /// above a third one are false, also when they agree. `measure` returns `None` when the computer has
+    /// no timer for it.
     pub fn find(mut measure: impl FnMut() -> Option<u64>) -> Option<Self> {
-        let mut found = [0; SHORT_TRIES];
-        for at in 0..SHORT_TRIES {
+        let mut lowest = None;
+        for _ in 0..SHORT_TRIES {
             let hz = measure()?;
             if !POSSIBLE_HZ.contains(&hz) {
                 continue;
             }
-            if let Some(other) = found.into_iter().find(|&other| other != 0 && !differs(hz, other, SHORT_PPM)) {
-                return Some(Self { hz: hz.min(other), agree: true });
+            match lowest {
+                Some(other) if !differs(hz, other, SHORT_PPM) => return Some(Self { hz: hz.min(other), agree: true }),
+                Some(other) if other < hz => {}
+                _ => lowest = Some(hz),
             }
-            found[at] = hz;
         }
-        // Each result can have a pause. The lowest one has the shortest pause.
-        found.into_iter().filter(|&hz| hz != 0).min().map(|hz| Self { hz, agree: false })
+        lowest.map(|hz| Self { hz, agree: false })
     }
 }
 

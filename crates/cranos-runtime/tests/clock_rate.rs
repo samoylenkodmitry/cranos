@@ -48,6 +48,8 @@ fn two_short_measurements_agree_on_the_first_rate() {
     assert_eq!(find(&[4_724_000_000, TRUE_HZ, good]), Some(First { hz: TRUE_HZ, agree: true }));
     assert_eq!(find(&[TRUE_HZ, 4_724_000_000, good]), Some(First { hz: TRUE_HZ, agree: true }));
     assert_eq!(find(&[350_000_000_000, TRUE_HZ, 350_000_000_000, TRUE_HZ]), Some(First { hz: TRUE_HZ, agree: true }));
+    // Regular pauses give equal false results.
+    assert_eq!(find(&[7_578_000_000, TRUE_HZ, 7_579_000_000, good]), Some(First { hz: TRUE_HZ, agree: true }));
     // Every measurement has a pause of another length. The lowest rate is the nearest one.
     let paused: Vec<u64> = [9, 7, 5, 3, 1, 2, 4, 6].iter().map(|part| TRUE_HZ / 100 * (100 + part * 5)).collect();
     assert_eq!(find(&paused), Some(First { hz: TRUE_HZ / 100 * 105, agree: false }));

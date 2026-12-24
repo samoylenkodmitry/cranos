@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::block_volume::PhysicalExtent;
+use cranos_runtime::sleeping_linux::ASLEEP;
 use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FileMap, PartitionDesc, parts_from_bytes};
 use cranos_runtime::vfs_bridge::{OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK};
@@ -59,7 +60,12 @@ impl FileClaim {
         let extents = match map {
             FileMap::Later => return Err(LATER),
             FileMap::Host | FileMap::ReadOnly if !ext4::is_settled(disk, start)? => {
-                return Err(if map == FileMap::Host { NEEDS_SERVICE } else { READ_ONLY });
+                let asleep = LEASES.lock().linux_is_asleep;
+                return Err(match map {
+                    FileMap::Host => NEEDS_SERVICE,
+                    _ if asleep => ASLEEP,
+                    _ => READ_ONLY,
+                });
             }
             // Nobody changes the file system.
             FileMap::Host | FileMap::ReadOnly => ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)?.2,

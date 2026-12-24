@@ -10,6 +10,7 @@ use cranos_runtime::vm_snapshot::{
     SnapshotStoreIndex, SnapshotStoreSlot, VcpuSnapshot, encode_disk_snapshot, encode_store_index, newest_store_index,
     sha256_chunk,
 };
+use cranos_runtime::kept_memory::Rules;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vm_snapshot_host::LiveVmSnapshot;
@@ -854,6 +855,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     save::abandon();
     reset_probe();
+    vm_snapshot_store::wipe::set_rules(Rules::unknown());
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
     disk.flushed = disk.data.clone();
@@ -1943,6 +1945,230 @@ fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
     let writes_before = disk().svc_writes;
     assert!(save("two", 4).is_err());
     assert_eq!(disk().svc_writes, writes_before);
+}
+
+/// The person sets the switch "Keep programs after a close" of these programs.
+fn switch(rows: &[(&str, bool)]) {
+    let rows = rows.iter().map(|(key, keeps)| (key.to_string(), *keeps)).collect();
+    vm_snapshot_store::wipe::set_rules(Rules::new(rows));
+}
+
+/// Every block of the store that belongs to no entry must be zero on the disk, also after a power cut.
+fn check_free_blocks_are_zero(at: &str) {
+    let disk = disk();
+    assert_eq!(disk.unflushed.len(), 0, "{at}: a power cut can take a write back");
+    let slots = entries_in(&disk.flushed);
+    let mut place = 2 * MIB;
+    while place < CAPACITY {
+        let used = |s: &&SnapshotStoreSlot| (s.offset as usize..(s.offset + s.byte_len) as usize).contains(&place);
+        if slots.iter().find(used).is_none() {
+            let block = &disk.flushed[START as usize + place..][..4096];
+            assert!(block.iter().all(|byte| *byte == 0), "{at}: old memory at {place}");
+        }
+        place += 4096;
+    }
+}
+
+/// The bytes that are not zero behind the index.
+fn has_memory() -> bool {
+    disk().flushed[START as usize + 2 * MIB..].iter().any(|byte| *byte != 0)
+}
+
+#[test]
+fn the_memory_of_a_program_with_the_switch_off_leaves_the_disk() {
+    let _lock = boot();
+    // The first copy of the program lies in the free space after the second one.
+    save_large("safe/safe", 1, 3).unwrap();
+    save_large("notes/notes", 2, 2).unwrap();
+    save_large("safe/safe", 3, 4).unwrap();
+    // A copy that a start used has no entry any more.
+    save_large("bank/bank", 4, 2).unwrap();
+    assert!(forget("bank/bank"));
+    let rows = [("safe/safe", false), ("notes/notes", true), ("bank/bank", false)];
+    switch(&rows);
+    assert!(status_json().contains("\"wipes\":true"));
+    // Nobody can use the copy while it is still on the disk.
+    assert!(!vm_snapshot_store::has_slot("safe/safe"));
+    assert_eq!(load("safe/safe"), None);
+    while pass() {}
+    check_free_blocks_are_zero("after the wipe");
+    assert_eq!(entries().iter().map(|s| s.app_key.as_str()).collect::<Vec<_>>(), ["notes/notes"]);
+    assert_eq!(load("notes/notes"), Some(2));
+    assert!(status_json().contains("\"wipes\":false"));
+
+    // The next starts of the computer have nothing to do.
+    for _ in 0..2 {
+        restart();
+        switch(&rows);
+        disk().writes = 0;
+        assert_eq!(load("notes/notes"), Some(2));
+        while pass() {}
+        assert_eq!(disk().writes, 0);
+    }
+    // The program closes again. Its memory reaches neither the RAM nor the disk.
+    assert!(save("safe/safe", 5).is_err());
+    assert_eq!(disk().writes, 0);
+
+    // The person switches the copy on and off again.
+    switch(&[("safe/safe", true), ("notes/notes", true), ("bank/bank", false)]);
+    while pass() {}
+    assert_eq!(disk().writes, 0);
+    save("safe/safe", 6).unwrap();
+    assert_eq!(load("safe/safe"), Some(6));
+    switch(&rows);
+    while pass() {}
+    check_free_blocks_are_zero("after the second change");
+    assert_eq!((load("safe/safe"), load("notes/notes")), (None, Some(2)));
+}
+
+/// The index has its first 16 entries at another place than the later ones. A packed copy ends in the middle
+/// of its 2 MiB, and old memory can lie behind it.
+#[test]
+fn a_wipe_reaches_each_entry_and_the_rest_behind_a_packed_copy() {
+    let _lock = boot();
+    let key = |i: usize| format!("many/program{i}");
+    let off = [3, 20];
+    let set = |all: bool| {
+        let rows = (0..24).map(|i| (key(i), all || !off.contains(&i))).collect();
+        vm_snapshot_store::wipe::set_rules(Rules::new(rows));
+    };
+    // Old memory of the programs fills the store. Smaller copies take its place later.
+    disk().flushed[START as usize + 2 * MIB..].fill(0xEE);
+    disk().data[START as usize + 2 * MIB..].fill(0xEE);
+    set(true);
+    for i in 0..24 {
+        save(&key(i), i as u8 + 1).unwrap();
+    }
+    assert_eq!(entries().len(), 24);
+    assert!(entries().iter().any(|slot| slot.byte_len % (2 * MIB as u64) != 0));
+    set(false);
+    while pass() {}
+    check_free_blocks_are_zero("after the wipe");
+    restart();
+    set(false);
+    assert_eq!(entries().len(), 22);
+    for i in 0..24 {
+        assert_eq!(load(&key(i)), (!off.contains(&i)).then_some(i as u8 + 1), "program {i}");
+    }
+}
+
+#[test]
+fn a_program_continued_before_the_update_leaves_no_memory_on_the_disk() {
+    let _lock = boot();
+    // The older version of CranOS keeps each program and writes no marks.
+    switch(&[("safe/safe", true)]);
+    save_large("safe/safe", 1, 4).unwrap();
+    assert!(forget("safe/safe"));
+    restart();
+    assert!(entries().is_empty() && has_memory());
+    switch(&[("safe/safe", false)]);
+    assert_eq!(load("safe/safe"), None);
+    while pass() {}
+    assert!(!has_memory());
+    check_free_blocks_are_zero("after the update");
+}
+
+#[test]
+fn a_catalog_without_an_answer_destroys_no_copy() {
+    let _lock = boot();
+    switch(&[("safe/safe", true)]);
+    save("safe/safe", 1).unwrap();
+    restart();
+    vm_snapshot_store::wipe::set_rules(Rules::unknown());
+    disk().writes = 0;
+    idle(2_000);
+    assert_eq!((load("safe/safe"), disk().writes), (Some(1), 0));
+}
+
+#[test]
+fn a_power_cut_during_a_wipe_leaves_the_old_memory_for_the_next_wipe() {
+    for steps in (0..120).step_by(3) {
+        let _lock = boot();
+        let rows = [("safe/safe", false), ("notes/notes", true)];
+        save_large("safe/safe", 1, 3).unwrap();
+        save_large("notes/notes", 2, 2).unwrap();
+        save_large("safe/safe", 3, 4).unwrap();
+        switch(&rows);
+        for _ in 0..steps {
+            pass();
+        }
+        power_cut(|i, _| i % 2 == 0);
+        // No boot can continue the half memory.
+        switch(&rows);
+        assert_eq!((load("safe/safe"), load("notes/notes")), (None, Some(2)), "after {steps} steps");
+        while pass() {}
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+        assert_eq!(load("notes/notes"), Some(2), "after {steps} steps");
+    }
+}
+
+#[test]
+fn a_new_copy_during_a_wipe_keeps_all_of_its_blocks() {
+    for steps in 1..90 {
+        let _lock = boot();
+        save_large("safe/safe", 1, 5).unwrap();
+        switch(&[("safe/safe", false), ("notes/notes", true)]);
+        for _ in 0..steps {
+            pass();
+        }
+        // The copy goes to the place of the wipe at once. The answer of the disk can come late.
+        disk().silent = steps % 2 == 0;
+        start_large("notes/notes", 2, 6);
+        for _ in 0..5 {
+            pass();
+        }
+        disk().silent = false;
+        while !save::is_saved("notes/notes") {
+            assert!(pass(), "after {steps} steps");
+        }
+        assert_eq!(load("notes/notes"), Some(2), "after {steps} steps");
+        while pass() {}
+        assert_eq!(load("notes/notes"), Some(2), "after {steps} steps and the wipe");
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+    }
+}
+
+#[test]
+fn a_new_copy_never_ends_a_second_wipe_too_early() {
+    // The first wipe left its place at the end of the store. The second one stops after a few steps.
+    for steps in 0..30 {
+        let _lock = boot();
+        save_large("safe/safe", 1, 2).unwrap();
+        switch(&[("safe/safe", false), ("bank/bank", true), ("notes/notes", true)]);
+        while pass() {}
+        save_large("bank/bank", 2, 4).unwrap();
+        switch(&[("safe/safe", false), ("bank/bank", false), ("notes/notes", true)]);
+        for _ in 0..steps {
+            pass();
+        }
+        start("notes/notes", 3);
+        while pass() {}
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+        assert_eq!((load("bank/bank"), load("notes/notes")), (None, Some(3)), "after {steps} steps");
+    }
+}
+
+#[test]
+fn a_disk_that_refuses_the_zeros_gets_no_endless_work() {
+    let _lock = boot();
+    save("safe/safe", 1).unwrap();
+    let writes = disk().writes;
+    disk().failing_write = writes + 3;
+    switch(&[("safe/safe", false)]);
+    for _ in 0..5_000 {
+        pass();
+        disk().now += 100_000_000;
+    }
+    assert!(!pass());
+    assert_eq!(load("safe/safe"), None);
+    // The next boot tries again.
+    disk().failing_write = usize::MAX;
+    restart();
+    switch(&[("safe/safe", false)]);
+    idle(1);
+    assert_eq!(load("safe/safe"), None);
+    while pass() {}
+    assert!(!has_memory());
 }
 
 #[test]

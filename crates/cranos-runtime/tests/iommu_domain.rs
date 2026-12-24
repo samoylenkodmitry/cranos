@@ -9,7 +9,7 @@ use cranos_runtime::iommu_domain::{
     MSI_CTRL_PVM, MSIX_CTRL_ENABLE, MsiAttachError, PAGE_SIZE_2M, PAGE_SIZE_4K, PCI_CAP_ID_MSI,
     PCI_CAP_ID_MSIX, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE,
     PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, PciFunctionReservationTable, PciMsiConfigIo,
-    QuarantineReason, RamDisposition, TeardownReset, VTD_AW_39BIT, VTD_AW_48BIT,
+    QuarantineReason, RamDisposition, ReadWindow, TeardownReset, VTD_AW_39BIT, VTD_AW_48BIT,
     VTD_PASSTHROUGH_DOMID, VtdRegSnapshot, attach_and_verify_pci_msi, branch_iopt_entry,
     build_pci_msi_program, classify_driver_drain_evidence, disable_and_verify_pci_msi,
     dmar_rmrr_conflicts_bdf, driver_teardown_action, is_io_page_fault_for, isolated_v1_dte,
@@ -30,6 +30,7 @@ enum Event {
     FlrSilenced(u8),
     PassthroughDtes(Vec<u16>),
     ClearIoPt,
+    Window(Option<ReadWindow>),
     RestoreIommu,
     WriteCmd(u8, u16),
     QuarantineRam(u64, usize, QuarantineReason),
@@ -137,6 +138,11 @@ impl IommuHardware for FakeHw {
 
     fn read_event_log(&self) -> IommuEventLog {
         self.state.borrow().event_log
+    }
+
+    fn write_read_window(&mut self, window: Option<ReadWindow>) -> Result<(), String> {
+        self.state.borrow_mut().events.push(Event::Window(window));
+        Ok(())
     }
 
     fn clear_io_page_tables(&mut self) {
@@ -489,6 +495,89 @@ fn span_validation_and_descriptor_encodings_support_up_to_16gib() {
     assert_ne!(pde & (1 << 60), 0); // FC (Force Coherent)
     assert_ne!(pde & (1 << 61), 0); // IR
     assert_ne!(pde & (1 << 62), 0); // IW
+}
+
+#[test]
+fn a_read_window_has_no_writable_entry_and_only_whole_pages() {
+    const PAGE: u64 = PAGE_SIZE_2M as u64;
+    let window = ReadWindow::new(0x1_2340_0000, (40 << 30) + PAGE).expect("40 GiB and one page");
+    let entries: Vec<_> = window.entries().collect();
+    assert_eq!(entries.len(), 40 * 512 + 1);
+    assert_eq!((entries[511].0, entries[511].1), (0, 511));
+    assert_eq!((entries[512].0, entries[512].1), (1, 0));
+    assert_eq!((entries[40 * 512].0, entries[40 * 512].1), (40, 0));
+    for (i, (_, _, entry)) in entries.into_iter().enumerate() {
+        let writable = leaf_2m_pde(0x1_2340_0000 + i as u64 * PAGE);
+        assert_eq!(entry, writable & !(1 << 62), "entry {i} is a leaf without the right to write");
+    }
+
+    assert!(ReadWindow::new(PAGE, 64 << 30).is_some());
+    for (hpa, bytes) in [
+        (PAGE, 0),
+        (PAGE, PAGE / 2),
+        (PAGE / 2, PAGE),
+        (PAGE, PAGE + 4096),
+        (PAGE, (64 << 30) + PAGE),
+        (1 << 52, PAGE),
+        (u64::MAX - PAGE + 1, PAGE),
+    ] {
+        assert_eq!(ReadWindow::new(hpa, bytes), None, "{hpa:#x} + {bytes:#x}");
+    }
+}
+
+#[test]
+fn a_read_window_ends_only_after_the_answer_of_the_iommu() {
+    let state = Rc::new(RefCell::new(FakeState { cmds: [host_cmd(); 8], ..Default::default() }));
+    let mut session = IsolationSession::attach(
+        FakeHw::acquire(state.clone()).unwrap(),
+        rtx2070_slot_funcs(),
+        0x1_0000_0000,
+        256 << 20,
+    )
+    .unwrap();
+    let devids: Vec<u16> = rtx2070_slot_funcs().iter().map(|f| f.devid()).collect();
+    let window = ReadWindow::new(0x4_0000_0000, 20 << 30).unwrap();
+    let events = || std::mem::take(&mut state.borrow_mut().events);
+    let answers = |results: &[bool]| state.borrow_mut().flush_results = results.to_vec();
+
+    events();
+    assert!(session.close_read_window(), "nothing to close");
+    assert_eq!(events(), []);
+    session.open_read_window(window).unwrap();
+    assert_eq!(events(), [Event::Window(Some(window)), Event::Flush(devids.clone())]);
+    assert!(session.open_read_window(window).is_err(), "one window at a time");
+    assert_eq!(events(), []);
+
+    // The card may still know the old entries, so the memory is not free.
+    answers(&[false]);
+    assert!(!session.close_read_window());
+    assert!(session.open_read_window(window).is_err());
+    assert!(session.close_read_window());
+    let close = [Event::Window(None), Event::Flush(devids.clone())];
+    assert_eq!(events(), [close.clone(), close.clone()].concat());
+
+    // The open fails, but its own end gets an answer. So the memory is free and the next open works.
+    answers(&[false, true]);
+    assert!(session.open_read_window(window).is_err());
+    events();
+    assert!(session.close_read_window());
+    assert_eq!(events(), []);
+    // No answer at all: the memory stays with the card.
+    answers(&[false, false, false]);
+    assert!(session.open_read_window(window).is_err());
+    assert!(!session.close_read_window());
+    answers(&[]);
+    assert!(session.close_read_window());
+    session.open_read_window(window).unwrap();
+    events();
+
+    // The card does not stop. The IOMMU stays on, but the way to the window goes.
+    state.borrow_mut().quiesce_results = vec![false];
+    let outcome = session.release_with_reset(TeardownReset::QuiesceOnly);
+    assert_eq!(outcome.summary.ram_disposition, RamDisposition::Quarantine);
+    let events = events();
+    assert!(events.contains(&Event::Window(None)));
+    assert!(!events.contains(&Event::ClearIoPt));
 }
 
 #[test]
@@ -1983,6 +2072,9 @@ fn attach_driver_quarantines_ram_if_program_and_enable_fails_while_enabled() {
         fn write_passthrough_dtes(&mut self, _devids: &[u16]) {}
         fn read_event_log(&self) -> IommuEventLog {
             IommuEventLog::default()
+        }
+        fn write_read_window(&mut self, _window: Option<ReadWindow>) -> Result<(), String> {
+            Ok(())
         }
         fn clear_io_page_tables(&mut self) {}
         fn restore_iommu_registers(&mut self) {}

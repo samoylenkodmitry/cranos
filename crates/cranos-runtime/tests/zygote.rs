@@ -2,7 +2,7 @@ use cranos_runtime::zygote::{
     CAP_CGROUP2, CAP_VENUS, CAP_VFS, CAP_WAYLAND, CAP_X11, EVT_EXITED, EVT_SPAWNED,
     MAX_ZYGOTE_APPS_PER_GROUP, SPAWN_FLAG_DIR_HOME, SPAWN_FLAG_WAYLAND, ZYGOTE_MAGIC,
     ZygoteAppState, ZygoteCommand, ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_command, decode_event,
-    encode_command,
+    encode_command, keep_only,
 };
 
 #[test]
@@ -403,4 +403,16 @@ fn a_program_that_nobody_asked_for_ends_after_the_new_one_has_started() {
     table.apply_event(&ZygoteEvent::Spawned { app_id: 2, guest_pid: 42, spawn_us: 9 });
     table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 143 });
     assert!(!table.is_closing() && table.is_running("two") && !table.is_running("one"));
+}
+
+#[test]
+fn a_person_gets_a_window_only_from_a_guest_that_still_runs() {
+    let mut table = running_group();
+    assert!(keep_only(Some(&mut table), "two", Err(String::from("no place"))).is_err());
+    assert!(!table.has_pending_commands());
+    keep_only(Some(&mut table), "two", Ok(())).unwrap();
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 1 }));
+    assert!(!table.has_pending_commands());
+    // The guest took the order and then ended.
+    assert!(keep_only(None, "two", Ok(())).is_err());
 }

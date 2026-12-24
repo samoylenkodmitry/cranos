@@ -426,6 +426,23 @@ pub struct ZygoteGroupTable {
     apps: Vec<ZygoteAppRecord>,
 }
 
+/// A person opened `program` in a guest that CranOS prepared for another program of the same group.
+/// `ordered` is the answer to the start of `program`, `table` the group after it. The other programs end.
+/// A guest can end between the order and this call. Then no window comes, and the caller starts another guest.
+pub fn keep_only(
+    table: Option<&mut ZygoteGroupTable>,
+    program: &str,
+    ordered: Result<(), String>,
+) -> Result<(), String> {
+    ordered?;
+    let table = table.ok_or_else(|| String::from("its guest has ended"))?;
+    let others: Vec<u32> = table.active_apps().filter(|app| app.program != program).map(|app| app.app_id).collect();
+    for app_id in others {
+        let _ = table.enqueue_kill(app_id);
+    }
+    Ok(())
+}
+
 impl ZygoteGroupTable {
     pub fn new(group: String, image: String, generation: u64) -> Self {
         Self::new_with_caps(group, image, generation, ZygoteHostCaps::default())

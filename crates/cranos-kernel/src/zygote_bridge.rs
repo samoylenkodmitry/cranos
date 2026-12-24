@@ -322,18 +322,17 @@ pub(crate) fn reveal(surface: u64, index: usize, entry: &Entry) -> bool {
         group.binding
     };
     let ordered = enqueue_spawn_entry_on_binding(binding, Some(index), entry, None);
-    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
-        if let Err(reason) = ordered {
-            crate::kprintln!("[zygote] '{}' does not start: {reason}", entry.label);
+    let mut groups = GROUPS.lock();
+    let mut group = groups.iter_mut().find(|g| g.binding == binding);
+    let table = group.as_deref_mut().map(|g| &mut g.table);
+    if let Err(reason) = cranos_runtime::zygote::keep_only(table, entry.program(), ordered.map(|_| ())) {
+        crate::kprintln!("[zygote] '{}' does not start: {reason}", entry.label);
+        if let Some(group) = group {
             group.hidden = true;
-            return false;
         }
-        let others: Vec<u32> =
-            group.table.active_apps().filter(|app| app.program != entry.program()).map(|app| app.app_id).collect();
-        for app_id in others {
-            let _ = group.table.enqueue_kill(app_id);
-        }
+        return false;
     }
+    drop(groups);
     CHANGED.store(true, Ordering::Relaxed);
     true
 }

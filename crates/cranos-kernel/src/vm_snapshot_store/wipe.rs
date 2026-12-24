@@ -9,7 +9,7 @@
 //! command. The drive ends a command that it has before the next one, so zeros never land on a copy.
 
 use super::save::{self, Output};
-use super::{LOADS, STORE, cancel_prefetch_for};
+use super::{LOADS, STORE, cancel_prefetch_for, write_index};
 use crate::sync::SpinMutex;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -95,13 +95,18 @@ pub(super) fn step() -> bool {
 async fn wipe() -> Result<(), String> {
     let mut out = Output::open().await?;
     let rules = RULES.lock().clone();
-    if out.store(|store| store.index.clone().begin_wipe(&rules).is_some())? {
-        let removed = out.change_index(|store| store.index.begin_wipe(&rules)).await?;
-        *WIPED.lock() = (out.number, 0);
-        for key in removed.iter().flatten() {
-            crate::kprintln!("[vm-snapshot-store] '{key}' keeps no memory, so its copy goes away");
-        }
+    // A new copy can end this work at each `await`. The index and the start of the zeros change together.
+    let removed = out.store(|store| {
+        let removed = store.index.begin_wipe(&rules)?;
+        store.changes += 1;
+        *WIPED.lock() = (store.number, 0);
+        Some(removed)
+    })?;
+    for key in removed.iter().flatten() {
+        crate::kprintln!("[vm-snapshot-store] '{key}' keeps no memory, so its copy goes away");
     }
+    // No index on the disk may name a copy with zeros.
+    write_index(out.number).await.map_err(String::from)?;
     let mut at = Some(*WIPED.lock()).filter(|(number, _)| *number == out.number).map_or(0, |(_, at)| at);
     let zeros = vec![0; PIECE];
     let mut unflushed = 0;

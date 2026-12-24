@@ -1768,6 +1768,26 @@ fn a_new_copy_during_a_wipe_keeps_all_of_its_blocks() {
 }
 
 #[test]
+fn a_new_copy_never_ends_a_second_wipe_too_early() {
+    // The first wipe left its place at the end of the store. The second one stops after a few steps.
+    for steps in 0..30 {
+        let _lock = boot();
+        save_large("safe/safe", 1, 2).unwrap();
+        switch(&[("safe/safe", false), ("bank/bank", true), ("notes/notes", true)]);
+        while pass() {}
+        save_large("bank/bank", 2, 4).unwrap();
+        switch(&[("safe/safe", false), ("bank/bank", false), ("notes/notes", true)]);
+        for _ in 0..steps {
+            pass();
+        }
+        start("notes/notes", 3);
+        while pass() {}
+        check_free_blocks_are_zero(&format!("after {steps} steps"));
+        assert_eq!((load("bank/bank"), load("notes/notes")), (None, Some(3)), "after {steps} steps");
+    }
+}
+
+#[test]
 fn a_disk_that_refuses_the_zeros_gets_no_endless_work() {
     let _lock = boot();
     save("safe/safe", 1).unwrap();

@@ -444,7 +444,7 @@ fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
 /// The name and the folder of the volume `vol`, as the sidebar shows them.
 pub fn disk_of(disks: Disks, vol: &str) -> (String, String) {
     let root = |disk: &Volume| disk.root.trim_matches(['/', ':']) == vol;
-    volumes(disks).into_iter().find(root).map_or_else(
+    volumes(disks, sticks::rows()).into_iter().find(root).map_or_else(
         || (String::from(volume_name(vol)), format!("/{vol}/")),
         |disk| (disk.name, disk.root),
     )

@@ -66,7 +66,7 @@ class Desk(Person):
         self.wait(text, lambda: text in self.log(), timeout)
 
     def places(self):
-        return {w["title"]: (w["x"], w["y"], w["w"], w["h"]) for w in windows(self).values()}
+        return {w["title"]: (w["x"], w["y"], w["w"], w["h"], w["maximized"]) for w in windows(self).values()}
 
     def shows(self, *titles, timeout=60):
         """Wait until the desktop has exactly these windows of programs."""
@@ -84,8 +84,8 @@ class Desk(Person):
 
     def type(self, title, letters, at=None):
         """Type into the window with this title. Then move it."""
-        [host] = [host for host, w in windows(self).items() if w["title"] == title]
-        self.click(self.center(self.control(tag="window:title", window_id=host)))
+        host, bar = self.title_bar(title)
+        self.click(bar)
         for letter in letters:
             self.key(letter)
         after = title + letters if title != NEW else f"{NEW} {letters}"
@@ -97,6 +97,10 @@ class Desk(Person):
             for action, point in (("down", (x, y)), ("move", to), ("move", to), ("up", to)):
                 self.post("/input", dict(type="mouse", action=action, x=point[0], y=point[1]))
                 time.sleep(0.1)
+
+    def title_bar(self, title):
+        [host] = [host for host, w in windows(self).items() if w["title"] == title]
+        return host, self.center(self.control(tag="window:title", window_id=host))
 
     def two_programs(self):
         self.open("notes")
@@ -241,6 +245,7 @@ def normal(pc):
         d.screen("save-question")
         d.press(tag="restart:cancel")
         places.update(d.places())
+        assert not any(place[4] for place in places.values()), places
         d.screen("save-before")
         d.save_and_shut_down()
         d.turns_off()
@@ -252,6 +257,10 @@ def normal(pc):
         d.screen("save-after")
         print("PASS two programs and Files come back at their places after Save and Shut Down", flush=True)
         d.type("Typed abc", "d")
+        _, bar = d.title_bar("Typed xy")
+        d.click(bar)
+        d.click(bar)
+        d.wait("a window that fills the desktop", lambda: d.places()["Typed xy"][4])
         about = d.ask("restart")
         assert about == "Open programs come back at the next start.", about
         d.screen("restart-question")
@@ -259,7 +268,11 @@ def normal(pc):
         d.told("Clean teardown and reboot")
         d.wait("the next start", lambda: d.log().count("[CRANOS_READY]") == 2, 90)
         d.shows("Typed abcd", "Typed xy")
-        print("PASS the programs come back after a restart", flush=True)
+        d.wait("a window that fills the desktop again", lambda: d.places()["Typed xy"][4])
+        d.press(tag="window:zoom", window_id=d.title_bar("Typed xy")[0])
+        before = {"Typed abcd": places["Typed abc"], "Typed xy": places["Typed xy"]}
+        d.wait(f"the old places {before}", lambda: same_places(d, before), 10)
+        print("PASS the programs come back after a restart. A maximized window returns to its old size", flush=True)
         d.ask("restart")
         d.press(tag="restart:reopen")
         d.wait("the old question", lambda: d.controls(tag="restart:about")[0]["label"].startswith("Open programs can"))

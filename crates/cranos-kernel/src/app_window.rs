@@ -53,8 +53,8 @@ pub fn first_place(step: f32, width: f32, height: f32) -> Point {
     )
 }
 
-/// Runs an action after two presses of the primary button within 400 ms. Both are at one place of the
-/// screen, so a click after a pull of the window does not count.
+/// Runs an action at the release after two presses of the primary button within 400 ms. All are at one
+/// place of the screen, so a pull of the window before or after the second press does not count.
 pub fn on_double_press(modifier: Modifier, key: u64, run: Rc<dyn Fn()>) -> Modifier {
     modifier.pointer_input(key, move |scope| {
         let run = Rc::clone(&run);
@@ -62,20 +62,23 @@ pub fn on_double_press(modifier: Modifier, key: u64, run: Rc<dyn Fn()>) -> Modif
             scope
                 .await_pointer_event_scope(|events| async move {
                     let mut last = None;
+                    let mut second = None;
                     loop {
                         let ev = events.await_pointer_event().await;
-                        if ev.kind == PointerEventKind::Down
-                            && ev.buttons.contains(PointerButton::Primary)
-                        {
-                            let (now, (x, y)) = (crate::cpu::now_nanos(), crate::fb::live_cursor_pos());
-                            let double = last.is_some_and(|(at, (old_x, old_y))| {
-                                now.saturating_sub(at) < 400_000_000
-                                    && x.abs_diff(old_x).max(y.abs_diff(old_y)) <= 6
-                            });
-                            last = (!double).then_some((now, (x, y)));
-                            if double {
-                                run();
+                        let (now, (x, y)) = (crate::cpu::now_nanos(), crate::fb::live_cursor_pos());
+                        let same = |(old_x, old_y): (u32, u32)| {
+                            x.abs_diff(old_x).max(y.abs_diff(old_y)) <= 6
+                        };
+                        match ev.kind {
+                            PointerEventKind::Down if ev.buttons.contains(PointerButton::Primary) => {
+                                let double = last
+                                    .is_some_and(|(at, place)| now.saturating_sub(at) < 400_000_000 && same(place));
+                                last = (!double).then_some((now, (x, y)));
+                                second = double.then_some((x, y));
                             }
+                            PointerEventKind::Up if second.take().is_some_and(same) => run(),
+                            PointerEventKind::Cancel => second = None,
+                            _ => {}
                         }
                     }
                 })

@@ -1559,7 +1559,7 @@ pub fn desktop_status() -> crate::gpu_status::GpuStatus {
             svc.bridge
                 .as_ref()
                 .filter(|b| b.is_service_ready())
-                .map(VenusBridge::active_client_count),
+                .map(|b| b.active_client_count() - b.parked_count()),
         ),
     }
 }
@@ -3216,15 +3216,22 @@ fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
 /// Explicitly stops an idle resident GPU-service micro-VM when zero clients remain attached.
 /// Refuses to stop a healthy display-owning GPU-service unless `force` is `true`, because
 /// tearing it down runs PCIe FLR on Turing and resets `PDISP` (blanking eDP/HDMI until reboot).
+/// With `force` the closed programs lose the card that they keep, so they start new.
 pub fn stop_idle_service(force: bool) -> Result<bool, String> {
     let (started_stopping, suspend_gen) = {
         let mut guard = lock_state();
         let (started, gen_opt, should_reset) = match &mut *guard {
             ServiceState::Idle => return Ok(false),
             ServiceState::Active(svc) => {
-                if svc.refcount > 0 {
+                let kept = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
+                if svc.refcount as usize > kept {
                     return Err(String::from(
                         "GPU service has active clients; close them first",
+                    ));
+                }
+                if !force && kept > 0 {
+                    return Err(String::from(
+                        "closed programs keep the graphics card; end them first, or pass force=true to start them new",
                     ));
                 }
                 if !force

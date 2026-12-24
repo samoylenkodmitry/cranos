@@ -10,6 +10,10 @@ mod serial {
     }
 }
 
+mod pal {
+    pub fn event_time() {}
+}
+
 mod cpu {
     use std::sync::atomic::{AtomicU64, Ordering};
 

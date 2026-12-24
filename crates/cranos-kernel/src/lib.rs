@@ -7096,6 +7096,10 @@ fn kernel_main(
         {
             force_render = true;
         }
+        if vm_snapshot_store::load_percent_changed() {
+            shared.borrow_mut().notify();
+            force_render = true;
+        }
         if let Some(msg) = svm_uefi::take_temp_disk_fatal_notice()
             .or_else(svm_uefi::take_error_toast)
             .or_else(cranpose_services_host::take_toast)

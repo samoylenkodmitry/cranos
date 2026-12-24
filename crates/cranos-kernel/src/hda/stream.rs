@@ -175,7 +175,7 @@ fn service(player: &mut Player, route: Route, now: u64, desktop: bool) -> bool {
         core::slice::from_raw_parts_mut(c.pcm_phys as *mut Frame, PCM_BUF_BYTES / FRAME_BYTES)
     };
     if position.is_some() {
-        SPARE.steps(now, desktop);
+        SPARE.steps(now);
     }
     if !desktop {
         if position.is_some() && route.speakers {

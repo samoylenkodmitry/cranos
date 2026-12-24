@@ -20,7 +20,7 @@ pub struct Counts {
     pub refills: u64,
     /// Another core held a lock. The idle core looks again at its next turn.
     pub locked: u64,
-    /// No core refilled the device in time, so the late desktop core did it.
+    /// The step of a core came long after the step before it. The device can have run empty.
     pub missed: u64,
     /// The longest time for which the idle core held the locks.
     pub longest_ns: u64,
@@ -57,10 +57,10 @@ impl SpareCore {
         self.stepped_ns.store(now, Relaxed);
     }
 
-    /// A core moves the clock of the running device. `desktop` is the core that does it by default.
-    pub fn steps(&self, now: u64, desktop: bool) {
+    /// A core moves the clock of the running device.
+    pub fn steps(&self, now: u64) {
         let last = self.stepped_ns.swap(now, Relaxed);
-        if desktop && now.saturating_sub(last) > 2 * LATE_NS {
+        if now.saturating_sub(last) > 2 * LATE_NS {
             self.missed.fetch_add(1, Relaxed);
         }
     }

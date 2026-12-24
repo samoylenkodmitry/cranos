@@ -1640,10 +1640,7 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
 }
 
 /// Behind "Details" of an install without the graphics card.
-const NO_DRIVER: &str = "The file pkgbuilder.img has no driver for the graphics card. Copy a file with the driver to the disk. \
-    Set Graphics of the container to Venus GPU in Containers & Storage. Then install the program again. \
-    scripts/linux_app/build_pkgbuilder.py in the source of CranOS builds such a file with the option --venus. \
-    docs/venus-guest.md has the steps.";
+const NO_DRIVER: &str = "The file pkgbuilder.img has no driver for the graphics card.";
 
 /// Icon, name and description of a package with a button that selects it.
 #[composable]

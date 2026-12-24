@@ -270,7 +270,8 @@ pub fn refresh_partitions() {
         if parts.is_empty() {
             // Whole-disk filesystem (e.g. raw ISO-9660 or raw ext4/exfat USB flash).
             let total_bytes = info.total_sectors.saturating_mul(info.sector_size as u64);
-            let fs = crate::block::probe_partition_fs(disk_idx, 0, total_bytes);
+            let probe = crate::block::probe_partition(disk_idx, 0, total_bytes);
+            let fs = probe.kind();
             if fs != FsKind::Unknown {
                 let s = fs_slot(fs);
                 let num = next_idx[s];
@@ -285,12 +286,14 @@ pub fn refresh_partitions() {
                     fs_kind: fs,
                     is_esp: false,
                     writable_backing,
+                    volume_id: probe.volume_id().to_vec(),
                 });
             }
             continue;
         }
         for p in parts {
-            let fs = crate::block::probe_partition_fs(disk_idx, p.byte_start, p.byte_len);
+            let probe = crate::block::probe_partition(disk_idx, p.byte_start, p.byte_len);
+            let fs = probe.kind();
             if fs == FsKind::Unknown {
                 continue;
             }
@@ -312,6 +315,7 @@ pub fn refresh_partitions() {
                 fs_kind: fs,
                 is_esp: p.is_esp,
                 writable_backing,
+                volume_id: probe.volume_id().to_vec(),
             });
         }
     }
@@ -386,11 +390,10 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
 }
 
 /// The number that the format of this volume gave to it, or nothing. It stays when the disks change
-/// their order. This reads the disk.
+/// their order.
 pub fn volume_id(vol_name: &str) -> Vec<u8> {
-    let part = LEASES.lock().snapshot().into_iter().map(|(desc, _)| desc).find(|desc| desc.vol_name == vol_name);
-    part.map(|p| crate::block::probe_partition(p.disk_idx, p.byte_start, p.byte_len).volume_id().to_vec())
-        .unwrap_or_default()
+    let parts = LEASES.lock().snapshot();
+    parts.into_iter().find(|(part, _)| part.vol_name == vol_name).map(|(part, _)| part.volume_id).unwrap_or_default()
 }
 
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.

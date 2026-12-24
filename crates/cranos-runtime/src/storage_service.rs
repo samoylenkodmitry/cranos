@@ -189,6 +189,8 @@ pub struct PartitionDesc {
     pub fs_kind: FsKind,
     pub is_esp: bool,
     pub writable_backing: bool,
+    /// See [`FsProbe::volume_id`].
+    pub volume_id: Vec<u8>,
 }
 
 impl PartitionDesc {

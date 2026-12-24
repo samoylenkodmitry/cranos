@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::storage_service::{FsKind, FsProbe};
+use cranos_runtime::storage_service::FsProbe;
 
 use crate::ahci;
 use crate::nvme;
@@ -88,13 +88,8 @@ pub fn is_writable(disk_idx: usize) -> bool {
     disk_idx < nvme::disk_count()
 }
 
-/// Probes standard superblock offsets (`0`, `1 KiB`, `32 KiB`, `64 KiB`) inside a partition
-/// to classify `ext4`, `ntfs`, `btrfs`, `xfs`, `exfat`, `vfat`, `f2fs`, or `iso9660`.
-pub fn probe_partition_fs(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsKind {
-    probe_partition(disk_idx, byte_start, byte_len).kind()
-}
-
-/// Reads the places where file systems keep their names. A place that cannot be read stays empty.
+/// Reads the places of a partition where file systems keep their names. A place that cannot be read
+/// stays empty.
 pub fn probe_partition(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsProbe {
     let mut probe = FsProbe::EMPTY;
     let FsProbe { off_0, off_1024, off_32768, off_65536 } = &mut probe;

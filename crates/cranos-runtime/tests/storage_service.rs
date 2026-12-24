@@ -16,6 +16,7 @@ fn make_part(vol: &str, disk: usize, start: u64, len: u64, fs: FsKind, is_esp: b
         fs_kind: fs,
         is_esp,
         writable_backing: disk == 0,
+        volume_id: Vec::new(),
     }
 }
 

@@ -1,5 +1,4 @@
-//! Desktop outside the windows: menu bar, menus, Control Center, clipboard, notifications
-//! and dock.
+//! Desktop outside the windows: menu bar, menus, Control Center, clipboard and notifications.
 //!
 //! The design crate `cranos-shell` draws the parts. This module gives them the state of the
 //! kernel. Each part reads `UiShared` while it composes and compares `rev`, so it follows
@@ -13,9 +12,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::clipboard::ClipboardPolicy;
-use cranos_runtime::focus_contract::{
-    DockLayoutPlan, HostWindowId, V2DockTask, compute_dock_layout,
-};
+use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
+use cranos_runtime::session_end::{Goal, View};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
@@ -23,16 +21,13 @@ use cranos_shell::controls::{
 use cranos_shell::edge;
 use cranos_shell::icons::{AppIcon, Symbol, SymbolView};
 use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
-use cranos_shell::shell::{
-    self as parts, BarSymbol, BarText, ControlTile, Dock, DockItem, HoverLabel, HoverSink,
-};
+use cranos_shell::shell::{self as parts, BarSymbol, BarText, ControlTile};
 use cranos_shell::theme::{metric, palette, radius, size, space, strong, text};
 use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, prelude::*};
 
 use crate::applications::Entry;
 use crate::desktop::{
-    ALL_APPS, AppId, BarMenu, DAILY_DOCK_APPS, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone,
-    TOP_BAR_H,
+    AppId, BarMenu, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone, TOP_BAR_H,
 };
 use crate::llm_session::SessionPhase;
 use crate::system_ui::SystemTab;
@@ -154,9 +149,7 @@ impl Front {
     fn name(&self) -> String {
         match self {
             Self::Desktop => String::from("Desktop"),
-            Self::Builtin(AppId::Guest) => crate::live_window::focused_container_info()
-                .map_or_else(|| String::from(AppId::Guest.name()), |c| c.label),
-            Self::Builtin(id) => String::from(id.name()),
+            Self::Builtin(id) => window_name(*id),
             Self::Guest(_, name) | Self::Native(name) => name.clone(),
         }
     }
@@ -509,12 +502,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     } else if let Some(menu) = &d.choices {
         MenuPopover("__choices", menu.x - 16.0, menu.y + 8.0, screen, menu.items.clone());
     }
-    if d.dock_overflow_open {
-        let items = overflow_menu(&shared, &DockPlan::of(&s), d);
-        if !items.is_empty() {
-            let top = screen.height - DOCK_AREA_H - menu_height(&items);
-            MenuPopover("__dock_overflow", screen.width, top, screen, items);
-        }
+    if let Some((name, x, items)) = crate::dock_ui::open_menu(&shared, &s) {
+        let top = screen.height - DOCK_AREA_H - menu_height(&items);
+        MenuPopover(name, x, top, screen, items);
     }
     if d.power_menu_open {
         ControlCenter(&shared, &s);
@@ -539,15 +529,13 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);
     }
-    if d.restart_dialog {
-        RestartDialog(&shared, screen);
+    if let Some(goal) = d.end_dialog {
+        EndDialog(&shared, screen, goal);
     }
     if let Some(question) = &d.link_question {
         crate::links::QuestionPanel(&shared, question, screen);
     }
-    if !d.has_popover() || d.launcher.is_some() {
-        Notifications(&shared, &s);
-    }
+    Notifications(&shared, &s);
     if let Some(zone) = d.snap_preview {
         SnapPreview(zone, d);
     }
@@ -577,7 +565,10 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         workspace_command(shared, d, 0).into(),
         workspace_command(shared, d, 1).into(),
         MenuItem::Separator,
-        Command::new("Restart…", act(shared, UiAction::AskRestart)).tag("menu:restart").into(),
+        Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).tag("menu:restart").into(),
+        Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff)))
+            .tag("menu:shutdown")
+            .into(),
     ]
 }
 
@@ -612,22 +603,38 @@ pub fn launcher_shortcut() -> String {
         .unwrap_or_default()
 }
 
+/// Name of the program in the window of a built-in app.
+pub fn window_name(id: AppId) -> String {
+    let guest = (id == AppId::Guest).then(crate::live_window::common_window_name).flatten();
+    guest.unwrap_or_else(|| String::from(id.name()))
+}
+
+/// Action that ends the program in the window of a built-in app. The page with all containers ends
+/// no guest.
+pub fn quit(id: AppId) -> UiAction {
+    if id == AppId::Guest && crate::live_window::common_window_name().is_some() {
+        return quit_guest(crate::live_window::surface());
+    }
+    UiAction::WinClose(id)
+}
+
+/// Action of each "Quit" for a guest that uses the common window.
+pub fn quit_guest(surface: u64) -> UiAction {
+    UiAction::CloseGuest(surface)
+}
+
 /// Menu below the name of the front program.
 fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     match front {
         Front::Builtin(id) => {
             let name = front.name();
-            let close = match id {
-                AppId::Guest => UiAction::CloseGuest(crate::live_window::surface()),
-                id => UiAction::WinClose(*id),
-            };
             vec![
                 MenuItem::Title(String::from(id.summary())),
                 MenuItem::Separator,
                 Command::new(format!("Hide {name}"), act(shared, UiAction::WinMinimize(*id)))
                     .tag("menu:hide")
                     .into(),
-                Command::new(format!("Quit {name}"), act(shared, close)).tag("menu:quit").into(),
+                Command::new(format!("Quit {name}"), act(shared, quit(*id))).tag("menu:quit").into(),
             ]
         }
         _ => vec![
@@ -674,13 +681,15 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
     }
     items.push(tile_command(shared, d));
     let mut windows = Vec::new();
-    for id in ALL_APPS {
-        let w = d.windows[id.index()];
-        if w.open {
-            let command = Command::new(id.name(), act(shared, UiAction::WinOpen(id)))
-                .checked(matches!(front, Front::Builtin(f) if *f == id));
-            windows.push(command.into());
-        }
+    let is_front = |id| matches!(front, Front::Builtin(f) if *f == id);
+    for id in crate::dock_ui::open_apps(d) {
+        let command = Command::new(id.name(), act(shared, UiAction::WinOpen(id)));
+        windows.push(command.checked(is_front(id)).into());
+    }
+    for guest in crate::live_window::common_guests() {
+        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let command = Command::new(guest.label, act(shared, show));
+        windows.push(command.checked(guest.shown && is_front(AppId::Guest)).into());
     }
     for task in crate::live_window::v2_dock_tasks(48) {
         let command = Command::new(guest_name(&task), act(shared, UiAction::FocusV2Window(task.host_id)))
@@ -776,7 +785,8 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         )
         .into(),
         MenuItem::Separator,
-        Command::new("Restart…", act(shared, UiAction::AskRestart)).into(),
+        Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).into(),
+        Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff))).into(),
     ]
 }
 
@@ -1019,10 +1029,13 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     });
                 });
                 let facts = facts.clone();
-                let restart = Rc::new(act(&shared, UiAction::AskRestart));
+                let restart = Rc::new(act(&shared, UiAction::AskEnd(RESTART)));
+                let shut_down = Rc::new(act(&shared, UiAction::AskEnd(Goal::PowerOff)));
                 Row(
                     Modifier::empty().fill_max_width(),
-                    RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
                     move || {
                         Label(
                             facts.clone(),
@@ -1033,6 +1046,14 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         PushButton(
                             "control:restart".into(),
                             "Restart…".into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || run(),
+                        );
+                        let run = Rc::clone(&shut_down);
+                        PushButton(
+                            "control:shutdown".into(),
+                            "Shut Down…".into(),
                             ButtonKind::Normal,
                             true,
                             move || run(),
@@ -1132,10 +1153,24 @@ const CLIPBOARD_W: f32 = 400.0;
 const CLIPBOARD_ROWS: usize = 8;
 const CLIPBOARD_ROW_H: f32 = 46.0;
 
-/// Question before a restart. No key confirms it.
+const RESTART: Goal = Goal::Restart { entry: None };
+
+fn end_symbol(goal: Goal) -> Symbol {
+    if goal == Goal::PowerOff { Symbol::Power } else { Symbol::Restart }
+}
+
+/// Question before a restart or a power off. No key confirms it.
 #[composable(no_skip)]
-fn RestartDialog(shared: &Shared, screen: Size) {
-    let (width, height) = (260.0, 156.0);
+fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
+    let mut about = String::from("Open programs can save their work first.");
+    let (width, mut height) = (300.0, 172.0);
+    let lost = crate::vm_snapshot_host::only_in_ram();
+    if !lost.is_empty() {
+        let names = lost.join(", ");
+        let line = format!("{names} will start new, because no disk has a place for the memory.");
+        height += 16.0 * (1.0 + libm::floorf(parts::text_width(&line, size::CAPTION) / (width - 3.0 * space::L)));
+        about = format!("{about}\n{line}");
+    }
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
         y: libm::roundf((screen.height - height) * 0.38),
@@ -1144,7 +1179,7 @@ fn RestartDialog(shared: &Shared, screen: Size) {
     };
     let shared = Rc::clone(shared);
     Popover("__restart", place, move || {
-        let shared = Rc::clone(&shared);
+        let (shared, about) = (Rc::clone(&shared), about.clone());
         Column(
             Modifier::empty().fill_max_size().padding(space::L),
             ColumnSpec::default()
@@ -1152,13 +1187,9 @@ fn RestartDialog(shared: &Shared, screen: Size) {
                 .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
             move || {
                 let p = palette();
-                SymbolView(Symbol::Restart, 36.0, p.label);
-                Label("Restart the computer?".into(), strong(p.label, size::BODY), Modifier::empty());
-                Label(
-                    "Open programs will close.".into(),
-                    text(p.label_secondary, size::CAPTION),
-                    Modifier::empty(),
-                );
+                SymbolView(end_symbol(goal), 36.0, p.label);
+                Label(format!("{} the computer?", goal.verb()), strong(p.label, size::BODY), Modifier::empty());
+                Text(about.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
                 let shared = Rc::clone(&shared);
                 Row(
                     Modifier::empty().padding_each(0.0, space::S, 0.0, 0.0),
@@ -1168,10 +1199,10 @@ fn RestartDialog(shared: &Shared, screen: Size) {
                         PushButton("restart:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, cancel);
                         PushButton(
                             "restart:confirm".into(),
-                            "Restart".into(),
+                            goal.verb().into(),
                             ButtonKind::Destructive,
                             true,
-                            act(&shared, UiAction::Reboot),
+                            act(&shared, UiAction::EndSession(goal)),
                         );
                     },
                 );
@@ -1349,10 +1380,21 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         y += height + 2.0 * GAP;
         rect
     };
+    // This panel stays beside each window, so a program can still show its own question.
+    if let Some(view) = crate::session_end::view() {
+        let lines = end_lines(&view.lines);
+        let rows: usize = lines.iter().map(|line| banner_rows(line)).sum();
+        let shared = Rc::clone(shared);
+        Banner("__session_end", place(64.0 + 17.0 * rows as f32 + 34.0), move || {
+            EndPanel(&shared, view.clone(), lines.clone());
+        });
+    }
+    if s.desktop.has_popover() && s.desktop.launcher.is_none() {
+        return;
+    }
     let toast = s.desktop.toast_text.clone();
     if !toast.is_empty() {
-        let lines = (parts::text_width(&toast, size::BODY) / (BANNER_W - 80.0)) as usize + 1;
-        let height = 42.0 + 17.0 * lines.min(5) as f32;
+        let height = 42.0 + 17.0 * banner_rows(&toast).min(5) as f32;
         Banner("__toast", place(height), move || {
             Message(Symbol::Info, "CranOS".into(), toast.clone());
         });
@@ -1391,6 +1433,50 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         });
     }
     crate::notices::Banners(shared, &s.desktop, y);
+}
+
+fn banner_rows(line: &str) -> usize {
+    (parts::text_width(line, size::BODY) / (BANNER_W - 80.0)) as usize + 1
+}
+
+/// Many programs do not push the buttons off the screen.
+fn end_lines(lines: &[String]) -> Vec<String> {
+    const SHOWN: usize = 6;
+    let mut out: Vec<String> = lines.iter().take(SHOWN).cloned().collect();
+    if lines.len() > SHOWN {
+        out.push(format!("{} more programs still run.", lines.len() - SHOWN));
+    }
+    out
+}
+
+/// The programs and the disks that hold a restart.
+#[composable(no_skip)]
+fn EndPanel(shared: &Shared, view: View, lines: Vec<String>) {
+    let shared = Rc::clone(shared);
+    Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
+        let (title, text) = (String::from(view.title), lines.join("\n"));
+        let symbol = end_symbol(view.goal);
+        Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
+            Message(symbol, title.clone(), text.clone());
+        });
+        let shared = Rc::clone(&shared);
+        let (cancel, anyway) = (view.cancel, view.anyway);
+        Row(
+            Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
+            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
+            move || {
+                Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                if cancel {
+                    let cancel = act(&shared, UiAction::CancelEnd);
+                    PushButton("session-end:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, cancel);
+                }
+                if let Some(label) = anyway {
+                    let anyway = act(&shared, UiAction::EndAnyway);
+                    PushButton("session-end:anyway".into(), label.into(), ButtonKind::Destructive, true, anyway);
+                }
+            },
+        );
+    });
 }
 
 #[composable]
@@ -1465,7 +1551,7 @@ fn SnapPreview(zone: SnapZone, d: &DesktopState) {
 }
 
 /// Name of a guest window in the dock and in the menus.
-fn guest_name(task: &V2DockTask) -> String {
+pub fn guest_name(task: &V2DockTask) -> String {
     if task.title.is_empty() || task.title.eq_ignore_ascii_case(&task.app_label) {
         task.app_label.clone()
     } else if task.app_label.is_empty() {
@@ -1491,7 +1577,7 @@ pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
     programs.into_iter().zip(names).collect()
 }
 
-fn running_programs() -> Vec<(Entry, String)> {
+pub fn running_programs() -> Vec<(Entry, String)> {
     named_programs(|item| item.status.run.is_some())
 }
 
@@ -1514,271 +1600,6 @@ pub fn app_icon(id: AppId) -> AppIcon {
         AppId::Guest => AppIcon::Containers,
         AppId::CranVr => AppIcon::Headset,
     }
-}
-
-/// What the dock shows and what goes to its overflow list.
-struct DockPlan {
-    apps: Vec<AppId>,
-    programs: Vec<(Entry, String)>,
-    guests: Vec<V2DockTask>,
-    layout: DockLayoutPlan,
-    /// Free icon places after the running programs.
-    free: usize,
-}
-
-const DOCK_MARGIN: f32 = 12.0;
-
-impl DockPlan {
-    fn of(s: &UiShared) -> Self {
-        let d = &s.desktop;
-        let mut apps = d.dynamic_dock_apps();
-        let programs = running_programs();
-        let guests = crate::live_window::v2_dock_tasks(48);
-        let capacity = parts::dock_capacity(d.screen_w - 2.0 * DOCK_MARGIN);
-        let anchors = 1 + DAILY_DOCK_APPS.len();
-        let layout =
-            compute_dock_layout(capacity, anchors, apps.len(), programs.len(), guests.len());
-        // The app in front stays visible when the dock is full.
-        if let Some(at) = d.focused().and_then(|id| apps.iter().position(|&a| a == id))
-            && at >= layout.vis_dynamic_apps
-            && layout.vis_dynamic_apps > 0
-        {
-            apps.swap(at, layout.vis_dynamic_apps - 1);
-        }
-        let shown = anchors + layout.vis_dynamic_apps + layout.vis_running_native + layout.vis_v2_tasks;
-        Self { apps, programs, guests, layout, free: capacity.saturating_sub(shown + 1) }
-    }
-
-    fn hidden(&self) -> usize {
-        self.apps.len() - self.layout.vis_dynamic_apps + self.programs.len()
-            - self.layout.vis_running_native
-            + self.guests.len()
-            - self.layout.vis_v2_tasks
-    }
-}
-
-fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
-    let shared = Rc::clone(shared);
-    DockItem {
-        tag: format!("dock:{}", id.dock_label().to_ascii_lowercase()),
-        name: String::from(id.name()),
-        icon: app_icon(id),
-        badge: String::new(),
-        running: d.windows[id.index()].open,
-        open: false,
-        on_click: cranos_shell::controls::Action::new(move || {
-            shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
-        }),
-    }
-}
-
-/// Dock at the bottom of the screen with the label of the icon under the pointer. A window that
-/// reaches the bottom of the screen stays behind it.
-#[composable]
-pub fn DockArea(rev: u64, handle: UiHandle) {
-    let _ = rev;
-    let shared = handle.0;
-    let hovered = cranpose::rememberMutableStateOf(|| None::<String>);
-    let (groups, screen, list_open) = {
-        let s = shared.borrow();
-        let d = &s.desktop;
-        (dock_groups(&shared, &s), Size::new(d.screen_w, d.screen_h), d.dock_overflow_open)
-    };
-    let icons = groups.iter().map(Vec::len).sum();
-    let lines = groups.iter().filter(|g| !g.is_empty()).count() - 1;
-    let width = parts::dock_width(icons, lines);
-    let left = libm::roundf((screen.width - width) * 0.5);
-    let top = screen.height - DOCK_AREA_H + (DOCK_AREA_H - parts::DOCK_H) * 0.5;
-    let shown = groups.clone();
-    let config = WindowConfig::borderless("__dock", width, parts::DOCK_H)
-        .with_position(left, top)
-        .with_transparent(true)
-        .with_shadow(false)
-        .with_level(WindowLevel::AlwaysOnTop)
-        .with_focus(WindowFocus::Never);
-    Box(
-        Modifier::empty().window(config).size_points(width, parts::DOCK_H),
-        BoxSpec::default(),
-        move || {
-            let sink = HoverSink::new(move |tag, on| {
-                if on {
-                    hovered.set(Some(String::from(tag)));
-                } else if hovered.get_non_reactive().is_some_and(|shown| shown == tag) {
-                    hovered.set(None);
-                }
-            });
-            Dock(shown.clone(), sink);
-        },
-    );
-    if !list_open {
-        DockLabel(hovered, groups, left, screen.height - DOCK_AREA_H);
-    }
-}
-
-/// Label over the icon under the pointer. Only this composable reads the hover state. An icon can
-/// leave the dock or change its name under the pointer, so the label follows the current icons.
-#[composable]
-fn DockLabel(hovered: MutableState<Option<String>>, groups: Vec<Vec<DockItem>>, left: f32, top: f32) {
-    let Some((name, center)) = hovered.get().and_then(|tag| parts::dock_label(&groups, &tag)) else {
-        return;
-    };
-    let (width, height) = parts::hover_label_size(&name);
-    let config = WindowConfig::borderless("__dock_label", width, height)
-        .with_position(libm::roundf(left + center - width * 0.5), top - height - 2.0)
-        .with_shadow(true)
-        .with_level(WindowLevel::Overlay)
-        .with_focus(WindowFocus::Never);
-    Box(
-        Modifier::empty().window(config).size_points(width, height).test_tag("dock:label"),
-        BoxSpec::default(),
-        move || HoverLabel(name.clone()),
-    );
-}
-
-fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
-    use cranos_shell::controls::Action;
-    let d = &s.desktop;
-    let plan = DockPlan::of(s);
-    let launcher = DockItem {
-        tag: "dock:launcher".into(),
-        name: "Applications".into(),
-        icon: AppIcon::Launcher,
-        badge: String::new(),
-        running: false,
-        open: d.launcher.is_some(),
-        on_click: Action::new({
-            let shared = Rc::clone(shared);
-            move || {
-                let mut s = shared.borrow_mut();
-                s.desktop.toggle_launcher();
-                s.notify();
-            }
-        }),
-    };
-    let mut pinned = vec![launcher];
-    pinned.extend(DAILY_DOCK_APPS.iter().map(|&id| builtin_item(shared, d, id)));
-
-    let mut running: Vec<DockItem> = plan.apps[..plan.layout.vis_dynamic_apps]
-        .iter()
-        .map(|&id| builtin_item(shared, d, id))
-        .collect();
-    for (entry, name) in &plan.programs[..plan.layout.vis_running_native] {
-        let handle = entry.status.handle;
-        let badge = name.rsplit_once(" #").map_or("", |(_, run)| run);
-        running.push(DockItem {
-            tag: format!("dock:run:{handle}"),
-            name: name.clone(),
-            icon: program_icon(entry),
-            badge: String::from(badge),
-            running: true,
-            open: false,
-            on_click: Action::new(act(shared, UiAction::OpenApplication(handle))),
-        });
-    }
-    for task in &plan.guests[..plan.layout.vis_v2_tasks] {
-        running.push(guest_item(shared, task));
-    }
-
-    let apps = ALL_APPS
-        .into_iter()
-        .filter(|id| {
-            let w = d.windows[id.index()];
-            w.open && w.minimized && w.workspace == d.active_ws
-        })
-        .map(|id| DockItem {
-            tag: format!("dock:minimized:{}", id.dock_label().to_ascii_lowercase()),
-            name: format!("{} (minimized)", id.name()),
-            running: false,
-            ..builtin_item(shared, d, id)
-        });
-    let minimized = crate::live_window::v2_minimized();
-    let guests = plan.guests.iter().filter(|t| minimized.contains(&t.host_id)).map(|task| DockItem {
-        tag: format!("dock:minimized:window:{}", task.host_id.0),
-        name: format!("{} (minimized)", guest_name(task)),
-        running: false,
-        ..guest_item(shared, task)
-    });
-    let mut last: Vec<DockItem> = apps.chain(guests).take(plan.free).collect();
-    let hidden = plan.hidden();
-    if hidden > 0 {
-        let shared = Rc::clone(shared);
-        last.push(DockItem {
-            tag: "dock:more".into(),
-            name: format!("{hidden} more"),
-            icon: AppIcon::Launcher,
-            badge: format!("+{hidden}"),
-            running: false,
-            open: d.dock_overflow_open,
-            on_click: Action::new(move || {
-                let mut s = shared.borrow_mut();
-                let next = !s.desktop.dock_overflow_open;
-                s.desktop.close_popovers();
-                s.desktop.dock_overflow_open = next;
-                s.notify();
-            }),
-        });
-    }
-    vec![pinned, running, last]
-}
-
-fn guest_item(shared: &Shared, task: &V2DockTask) -> DockItem {
-    let label = if task.app_label.is_empty() { &task.title } else { &task.app_label };
-    DockItem {
-        tag: format!("dock:window:{}", task.host_id.0),
-        name: guest_name(task),
-        icon: AppIcon::Letter(label.clone()),
-        badge: String::new(),
-        running: true,
-        open: false,
-        on_click: cranos_shell::controls::Action::new(act(shared, UiAction::FocusV2Window(task.host_id))),
-    }
-}
-
-/// Running windows that have no place in the dock.
-fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<MenuItem> {
-    let mut items = Vec::new();
-    for &id in &plan.apps[plan.layout.vis_dynamic_apps..] {
-        let w = d.windows[id.index()];
-        let state = if w.minimized {
-            String::from("Minimized")
-        } else if w.workspace != d.active_ws {
-            format!("Desktop {}", w.workspace + 1)
-        } else {
-            String::new()
-        };
-        let shared = Rc::clone(shared);
-        items.push(
-            Command::new(id.name(), move || {
-                shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
-            })
-            .tag(format!("more:{}", id.dock_label().to_ascii_lowercase()))
-            .hint(state)
-            .into(),
-        );
-    }
-    for (entry, name) in &plan.programs[plan.layout.vis_running_native..] {
-        let handle = entry.status.handle;
-        let run = act(shared, UiAction::OpenApplication(handle));
-        items.push(Command::new(name.clone(), run).tag(format!("more:run:{handle}")).into());
-    }
-    let minimized = crate::live_window::v2_minimized();
-    for task in &plan.guests[plan.layout.vis_v2_tasks..] {
-        let run = act(shared, UiAction::FocusV2Window(task.host_id));
-        let state = if minimized.contains(&task.host_id) {
-            "Minimized"
-        } else if task.blocked_by_modal {
-            "Dialog"
-        } else {
-            ""
-        };
-        items.push(
-            Command::new(guest_name(task), run)
-                .tag(format!("more:window:{}", task.host_id.0))
-                .hint(state)
-                .into(),
-        );
-    }
-    items
 }
 
 /// Draws the wallpaper with all cores, because the first frame waits for it.

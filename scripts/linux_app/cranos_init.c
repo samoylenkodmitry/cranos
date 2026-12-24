@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "files_written.h"
 #include "open_file_stage.h"
 
 #ifdef __linux__
@@ -45,6 +46,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #endif
 
 /* Image.base() writes etc/cran-init-v1 only when this marker is present in the binary. */
@@ -95,6 +97,7 @@ struct cranos_init_cfg {
     const char *x11_pid_path;
     const char *wl_pid_path;
     const char *app_pid_path;
+    const char *programs_path; /* open_again.sh writes the group of each later program here. */
     const char *mode_marker_path;
     const char *xvfb_bin;
     const char *x11_bin;
@@ -133,6 +136,7 @@ static const struct cranos_init_cfg PROD_CFG = {
     .x11_pid_path = "/tmp/cranos-x11.pid",
     .wl_pid_path = "/tmp/cranos-wl.pid",
     .app_pid_path = "/tmp/cranos-app.pid",
+    .programs_path = "/tmp/cranos-programs",
     .mode_marker_path = "/tmp/cranos-init.mode",
     .xvfb_bin = "/usr/bin/Xvfb",
     .x11_bin = "/mnt/x11",
@@ -957,6 +961,7 @@ static pid_t spawn_client_app(
     pid_t p = fork();
     if (p < 0) return -1;
     if (p == 0) {
+        (void)setpgid(0, 0);
         int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append_output ? O_APPEND : O_TRUNC);
         int ofd = open(cfg->output_path, flags, 0644);
         if (ofd >= 0) {
@@ -975,68 +980,71 @@ static pid_t spawn_client_app(
         execv(argv[0], argv);
         _exit(127);
     }
+    /* Both processes do this, so the group exists before the first signal. */
+    (void)setpgid(p, p);
     write_pid_file(cfg->app_pid_path, p);
     return p;
 }
 
+/* A program that ends gets this time after its last write. */
+#define PROGRAM_QUIET_MS 5000
+
+/* Reaps the children that have ended. Returns the number of process groups that still run. */
+static size_t reap_groups(const pid_t *groups, size_t n) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    size_t live = 0;
+    for (size_t i = 0; i < n; i++) {
+        live += groups[i] > 1 && (kill(-groups[i], 0) == 0 || errno == EPERM);
+    }
+    return live;
+}
+
+/* Sends a signal to all programs. Waits for their end, or until nothing writes a file for this time. */
+static size_t end_groups(const pid_t *groups, size_t n, int signal_nr, int quiet_ms) {
+    for (size_t i = 0; i < n; i++) {
+        if (groups[i] > 1) (void)kill(-groups[i], signal_nr);
+    }
+    struct write_watch watch = {0};
+    size_t live;
+    while ((live = reap_groups(groups, n)) > 0 && ms_without_write(&watch, init_mono_ms()) < quiet_ms) {
+        struct timespec ts = {0, 2000000}; /* 2 ms */
+        nanosleep(&ts, NULL);
+    }
+    return live;
+}
+
+/* Adds the programs that open_again.sh started for a later file. Returns the new number of groups. */
+static size_t add_later_programs(const char *path, pid_t *groups, size_t n, size_t max) {
+    FILE *file = fopen(path, "r");
+    if (!file) return n;
+    char line[32];
+    while (n < max && fgets(line, sizeof(line), file)) {
+        long group = strtol(line, NULL, 10);
+        if (group > 1 && group <= INT32_MAX) groups[n++] = (pid_t)group;
+    }
+    fclose(file);
+    return n;
+}
+
+/* The programs end first, so they can write their files and still have their display. Each client is
+ * the first process of its own process group. */
 static void kill_all_session_procs(
+    const struct cranos_init_cfg *cfg,
     pid_t primary,
     pid_t bridge,
     pid_t xwl_pid,
     const pid_t *clients,
     size_t n_clients
 ) {
-    pid_t live[MAX_SPAWNED_PIDS + 4];
-    size_t n_live = 0;
-    for (size_t i = 0; i < n_clients && n_live < MAX_SPAWNED_PIDS; i++) {
-        if (clients[i] > 1) live[n_live++] = clients[i];
+    pid_t groups[2 * MAX_SPAWNED_PIDS];
+    for (size_t i = 0; i < n_clients; i++) groups[i] = clients[i];
+    size_t n = add_later_programs(cfg->programs_path, groups, n_clients, 2 * MAX_SPAWNED_PIDS);
+    if (end_groups(groups, n, SIGTERM, PROGRAM_QUIET_MS) > 0) {
+        (void)end_groups(groups, n, SIGKILL, 500);
     }
-    if (bridge > 1) live[n_live++] = bridge;
-    if (xwl_pid > 1) live[n_live++] = xwl_pid;
-    if (primary > 1) live[n_live++] = primary;
-
-    for (size_t i = 0; i < n_live; i++) {
-        if (waitpid(live[i], NULL, WNOHANG) == 0) {
-            (void)kill(live[i], SIGTERM);
-        } else {
-            live[i] = 0;
-        }
-    }
-
-    int all_reaped = 0;
-    int64_t deadline = init_mono_ms() + 250;
-    while (init_mono_ms() < deadline) {
-        pid_t w = waitpid(-1, NULL, WNOHANG);
-        if (w < 0 && errno == ECHILD) {
-            all_reaped = 1;
-            break;
-        }
-        if (w > 0) {
-            for (size_t i = 0; i < n_live; i++) {
-                if (live[i] == w) live[i] = 0;
-            }
-            continue;
-        }
-        struct timespec ts = {0, 2000000}; /* 2 ms */
-        nanosleep(&ts, NULL);
-    }
-    if (!all_reaped) {
-        for (size_t i = 0; i < n_live; i++) {
-            if (live[i] > 1 && waitpid(live[i], NULL, WNOHANG) == 0) {
-                (void)kill(live[i], SIGKILL);
-            } else {
-                live[i] = 0;
-            }
-        }
-        int64_t kill_deadline = init_mono_ms() + 500;
-        while (init_mono_ms() < kill_deadline) {
-            pid_t w = waitpid(-1, NULL, WNOHANG);
-            if (w < 0 && errno == ECHILD) break;
-            if (w <= 0) {
-                struct timespec ts = {0, 2000000}; /* 2 ms */
-                nanosleep(&ts, NULL);
-            }
-        }
+    const pid_t display[] = {bridge, xwl_pid, primary};
+    for (size_t i = 0; i < 3; i++) {
+        if (display[i] > 1 && kill(display[i], 0) == 0) terminate_and_reap_child(display[i], 250);
     }
 }
 
@@ -1173,10 +1181,10 @@ static void record_reaped_child(
             break;
         }
     }
-    for (size_t k = 0; k < sess->all_clients_cnt; k++) {
-        if (sess->all_clients[k] == w) {
+    /* The first process of a program can end before the rest of its group. */
+    for (size_t k = sess->all_clients_cnt; k-- > 0;) {
+        if (kill(-sess->all_clients[k], 0) != 0) {
             sess->all_clients[k] = sess->all_clients[--sess->all_clients_cnt];
-            break;
         }
     }
 }
@@ -1188,7 +1196,7 @@ static int run_session_supervisor(
 ) {
     pid_t first_client = spawn_client_app(cfg, sess->prog, 0, 0);
     if (first_client < 0) {
-        kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid, NULL, 0);
+        kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid, NULL, 0);
         return 127;
     }
     sess->all_clients[sess->all_clients_cnt++] = first_client;
@@ -1213,7 +1221,7 @@ static int run_session_supervisor(
                 break;
             }
         }
-        kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+        kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                                sess->all_clients, sess->all_clients_cnt);
         dump_output_tail(cfg->output_path);
         return rc;
@@ -1265,7 +1273,7 @@ static int run_session_supervisor(
                    sess->starting_cnt == 0) {
             if (sess->ctl_fd >= 0) close(sess->ctl_fd);
             free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
-            kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+            kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                                    sess->all_clients, sess->all_clients_cnt);
             dump_output_tail(cfg->output_path);
             printf("%s\n", sess->failed_msg);
@@ -1287,7 +1295,7 @@ static int run_session_supervisor(
 
     if (sess->ctl_fd >= 0) close(sess->ctl_fd);
     free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
-    kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+    kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                            sess->all_clients, sess->all_clients_cnt);
     dump_output_tail(cfg->output_path);
 
@@ -1325,6 +1333,15 @@ static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    /* The display process asks this process to end the session. */
+    char pid[16];
+    snprintf(pid, sizeof(pid), "%ld", (long)getpid());
+    setenv("CRANOS_SESSION_PID", pid, 1);
+    (void)unlink(cfg->programs_path);
+#ifdef __linux__
+    /* Reap the processes that outlive the first process of a program. */
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+#endif
     return 0;
 }
 

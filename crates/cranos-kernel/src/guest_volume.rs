@@ -298,6 +298,11 @@ pub fn poll_closing() {
     CLOSING.lock().append(&mut closing);
 }
 
+/// Returns true while a closed volume still saves its last changes.
+pub fn is_closing() -> bool {
+    !CLOSING.lock().is_empty()
+}
+
 /// Waits for the last flush of a program that used this volume before.
 pub async fn closed(id: Id) -> Result<(), &'static str> {
     let limit = crate::cpu::now_nanos() + CLOSE_WAIT;

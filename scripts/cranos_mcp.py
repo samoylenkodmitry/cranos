@@ -153,12 +153,13 @@ TOOLS = [
     },
     {
         "name": "cranos_reboot",
-        "description": "Cleanly reboot the target machine (optionally setting UEFI BootNext to a 4-digit hex entry id like '0003').",
+        "description": "Cleanly reboot the target machine (optionally setting UEFI BootNext to a 4-digit hex entry id like '0003'). Open programs save and end first. A program that stays open stops the restart after 75 seconds. The answer names it.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host": {"type": "string"},
                 "entry": {"type": "string"},
+                "force": {"type": "boolean", "description": "Do not wait for open programs. Their unsaved work is lost."},
             },
         },
     },
@@ -223,9 +224,8 @@ def handle_tool(name: str, args: dict) -> str:
     if name == "cranos_boot_entries":
         return c.get("/boot/entries")[0].decode("utf-8", errors="replace")
     if name == "cranos_reboot":
-        payload = {"entry": args["entry"]} if args.get("entry") else {}
-        _, body = c.post_json("/reboot", payload)
-        return body
+        payload = {key: args[key] for key in ("entry", "force") if args.get(key)}
+        return json.dumps(c.end_session("/reboot", payload))
     raise ValueError(f"unknown tool: {name}")
 
 

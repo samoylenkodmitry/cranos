@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "files_written.h"
 #include "open_file_stage.h"
 #include "open_inbox.h"
 
@@ -43,7 +44,7 @@
 #define ZYGOTE_HEADER_BYTES 24U
 #define MAX_ZYGOTE_MSG      4096U
 #define MAX_APPS            16
-#define APP_STOP_US         4000000ULL /* from SIGTERM to SIGKILL */
+#define APP_QUIET_MS        4000 /* from SIGTERM or the last write of a file to SIGKILL */
 
 #define CAP_WAYLAND (1U << 0)
 #define CAP_X11     (1U << 1)
@@ -221,7 +222,7 @@ struct child_slot {
     char cgroup_dir[128];
     int exited;
     int code;
-    uint64_t kill_at_us; /* 0: nobody asked it to end */
+    int ending; /* It got the signal to end. */
 };
 
 static struct child_slot g_children[MAX_APPS];
@@ -792,10 +793,14 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
     send_event(EVT_SPAWNED, req->app_id, (uint64_t)pid, spawn_us, NULL);
 }
 
+/* The time without a write since the last call of stop_child(). */
+static struct write_watch g_writes;
+
 /* Asks an application to end. reap_children() kills what is left after the time. */
 static void stop_child(struct child_slot *c) {
     kill(-c->pid, SIGTERM);
-    c->kill_at_us = monotonic_us() + APP_STOP_US;
+    c->ending = 1;
+    g_writes = (struct write_watch){0};
 }
 
 static void finish_child(struct child_slot *c) {
@@ -821,7 +826,7 @@ static int reap_children(void) {
             if (c->active && c->pid == pid) {
                 c->code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
                 c->exited = 1;
-                if (c->kill_at_us == 0) stop_child(c);
+                if (!c->ending) stop_child(c);
                 break;
             }
         }
@@ -835,9 +840,8 @@ static int reap_children(void) {
             continue;
         }
         active++;
-        if (c->kill_at_us != 0 && monotonic_us() >= c->kill_at_us) {
+        if (c->ending && ms_without_write(&g_writes, (int64_t)(monotonic_us() / 1000)) >= APP_QUIET_MS) {
             kill(-c->pid, SIGKILL);
-            c->kill_at_us = UINT64_MAX;
         }
     }
     return active;
@@ -852,12 +856,28 @@ static void handle_kill(uint32_t app_id) {
     }
 }
 
-static void shutdown_all(void) {
+static uint64_t receive(uint8_t *buf) {
+    /* Touch writable byte before VMMCALL so PTE.W is guaranteed 1 even without MADV_DONTFORK. */
+    *(volatile uint8_t *)buf = 0;
+    return vmcall2(HC_ZYGOTE_RECV, (uint64_t)(uintptr_t)buf, MAX_ZYGOTE_MSG);
+}
+
+static int is_shutdown(const uint8_t *buf, uint64_t len) {
+    return len != UINT64_MAX && len >= ZYGOTE_HEADER_BYTES && rd_u32(buf) == ZYGOTE_MAGIC &&
+           rd_u16(buf + 4) == CMD_SHUTDOWN;
+}
+
+/* The programs get time to write their files. A second order from the host ends this time. */
+static void shutdown_all(uint8_t *buf) {
     for (int i = 0; i < MAX_APPS; i++) {
         if (g_children[i].active) stop_child(&g_children[i]);
     }
-    uint64_t end = monotonic_us() + APP_STOP_US + 1000000ULL;
-    while (reap_children() > 0 && monotonic_us() < end) {
+    while (reap_children() > 0) {
+        if (is_shutdown(buf, receive(buf))) {
+            for (int i = 0; i < MAX_APPS; i++) {
+                if (g_children[i].active) kill(-g_children[i].pid, SIGKILL);
+            }
+        }
         struct timespec ts = {0, 5000000}; /* 5 ms */
         nanosleep(&ts, NULL);
     }
@@ -901,10 +921,7 @@ int main(void) {
     int chrome_prewarmed = 0;
     for (;;) {
         reap_children();
-        /* Touch writable byte before VMMCALL so PTE.W is guaranteed 1 even without MADV_DONTFORK. */
-        volatile uint8_t *touch = cmd_buf;
-        *touch = 0;
-        uint64_t got = vmcall2(HC_ZYGOTE_RECV, (uint64_t)(uintptr_t)cmd_buf, MAX_ZYGOTE_MSG);
+        uint64_t got = receive(cmd_buf);
         if (got == 0) {
             idle++;
             if (!chrome_prewarmed && idle == 64) {
@@ -945,7 +962,7 @@ int main(void) {
         }
     }
 
-    shutdown_all();
+    shutdown_all(cmd_buf);
     return 0;
 }
 

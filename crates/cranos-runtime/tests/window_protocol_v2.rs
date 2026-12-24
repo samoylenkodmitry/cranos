@@ -819,6 +819,23 @@ fn a_request_that_the_guest_never_saw_needs_no_answer() {
 }
 
 #[test]
+fn a_change_of_the_focus_keeps_a_waiting_request() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    window.answer = window.ask(SMALL, 0);
+    window.show(OWN);
+    window.push(window.id, RESIZE, LARGE.0, LARGE.1, 0);
+    window.push(window.id, FOCUS, 1, 0, 0);
+    let events = window.poll();
+    let [(RESIZE, w, h, sent), (FOCUS, ..)] = events[..] else { panic!("{events:?}") };
+    assert_eq!((w, h), LARGE);
+    assert_eq!(window.show(SMALL), None);
+    window.answer = (sent >> REQUEST_SHIFT) as u32;
+    assert_eq!(window.show(LARGE), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
 fn a_full_queue_keeps_the_size_of_each_window() {
     let mut window = Sized::new(true);
     window.show(SMALL);

@@ -6,6 +6,7 @@ from http.client import HTTPException
 import json
 from pathlib import Path
 import re
+import socket
 import struct
 import tempfile
 import time
@@ -13,6 +14,7 @@ import time
 from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
+from test_dock_boot import Dock, wait
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
 from test_task_boot import probe
@@ -33,6 +35,7 @@ POPOVER_TITLES = {
     "__app_menubar",
     "__context_menu",
     "__dock_overflow",
+    "__dock_menu",
     "__windows_launches",
     "__windows_temp_disk",
     "__toast",
@@ -130,6 +133,16 @@ def exercise_desktop(client, log_path, capture):
     grid = rows()
     assert "launcher:containers" in grid and "launcher:installer" in grid, grid
     assert not any(tag.startswith("launcher:settings:") for tag in grid), grid
+    # The secondary button opens the menu of a tile. Escape closes the menu and not the launcher.
+    x, y = d.center(d.control(tag="launcher:app:files"))
+    d.post("/input", dict(type="mouse", action="click", button=1, x=x, y=y))
+    d.control(tag="item:startup", window="__launcher_menu")
+    d.screen("launcher-menu")
+    menu = d.control(tag="item:open", window="__launcher_menu")
+    assert 0 <= menu["x"] - x < 24 and 0 <= menu["y"] - y < 24, ("the menu is away from the pointer", x, y, menu)
+    key("Escape")
+    wait(lambda: not d.controls(tag="item:startup"), "the menu stays open")
+    assert rows() == grid, rows()
     d.post("/input", dict(type="text", text="sound"))
     d.screen("launcher-search")
     assert d.get("/desktop")["launcher_query"] == "sound"
@@ -319,13 +332,33 @@ def exercise_desktop(client, log_path, capture):
     assert TEARDOWN not in log_path.read_text(errors="replace")
     print("PASS a restart asks first, and Escape or Cancel stops it", flush=True)
     d.press(tag="bar:control")
-    d.press(tag="control:restart")
+    d.press(tag="control:shutdown")
     point = d.center(d.control(tag="restart:confirm", clickable=True))
-    ends(log_path, lambda: d.click(point))
-    print("PASS the confirmed restart ends the desktop", flush=True)
+    turns_off(client, log_path, lambda: d.click(point))
+    print("PASS Shut Down turns the computer off", flush=True)
 
 
 TEARDOWN = "[cranos] Clean teardown and reboot"
+
+
+def turns_off(client, log_path, confirm):
+    """Run `confirm`. The emulator starts again after a restart. It ends only without power."""
+    try:
+        confirm()
+    except (OSError, HTTPException):
+        pass
+    end = time.monotonic() + 40
+    while True:
+        try:
+            socket.create_connection((client.host, client.port), timeout=1).close()
+        except ConnectionRefusedError:
+            break
+        except OSError:
+            pass
+        assert time.monotonic() < end, ("the computer is still on", log_path.read_text(errors="replace")[-1500:])
+        time.sleep(0.2)
+    text = log_path.read_text(errors="replace")
+    assert "[reboot] power off" in text and TEARDOWN not in text, text[-1500:]
 
 
 def ends(log_path, confirm):
@@ -468,6 +501,15 @@ def exercise_two_guests(client, log_path, capture):
             time.sleep(0.2)
         raise AssertionError(f"Guest did not present frame: {vm_win()}")
 
+    dock = Dock(d)
+
+    def shows(*icons):
+        """Wait for these icons of the common window of the guests, with their names."""
+        def found():
+            return [(c["tag"].removeprefix("dock:"), c["label"]) for c in dock.icons()
+                    if c["tag"].removeprefix("dock:minimized:").removeprefix("dock:").startswith("guest")]
+        wait(lambda: found() == list(icons), lambda: (icons, found()))
+
     # 1. Open __launcher via real bottom-dock Apps click, then click CONTAINERS row -> opens GuestView.
     d.press(tag="dock:launcher")
     wait_host(log_path, lambda _, ws: any(w["title"] == "__launcher" for w in ws), "launcher open (guests)")
@@ -489,15 +531,28 @@ def exercise_two_guests(client, log_path, capture):
     g1 = wait_guest_frame(0)
     assert g1["surface_id"] == s1, g1
     print(f"PASS Guest 1 launched (surface={s1})", flush=True)
+    # The dock, the title bar and the menu bar name the program and not the kind of its window.
+    page, calc = ("guest", "Containers"), (f"guest:{s1}", "Calculator")
+    shows(calc)
+    d.screen("guest-name")
 
     # 3. Open Guest titlebar Apps picker and launch Guest 2 (Chrome) concurrently via a real click.
     d.press(tag="guest:apps")
     assert vm_win()["menu"], vm_win()
+    shows(page, calc)
+    # The close button of the page ends no guest.
+    d.press(tag="window:close", owner="desktop:guest")
+    shows(calc)
+    assert surfaces(vm_win()) == {s1}, vm_win()
+    d.press(tag=f"dock:guest:{s1}")
+    d.press(tag="guest:apps")
     d.screen("guest-menu-2")
     d.press(tag=chrome_row)
     g2 = wait_guest_frame(1)
     s2 = g2["surface_id"]
     assert s2 != s1 and len(g2["sessions"]) == 2, g2
+    chrome_icon = (f"guest:{s2}", "Google Chrome")
+    shows(calc, chrome_icon)
     print(f"PASS Guest 2 launched concurrently (surface={s2}, sessions=2)", flush=True)
 
     # 4. Switch from Guest 2 back to Guest 1 via GuestView Resume button (green).
@@ -517,22 +572,27 @@ def exercise_two_guests(client, log_path, capture):
     one = app("open", first)
     presented(one)
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Example", "ONE.ELF over Guest")
-    # Dynamic items in dock: index 0 = Guest (Containers), index 1 = ONE.ELF (total dyn = 2).
-    d.press(tag="dock:guest")
+    # The icon of the other guest brings it to the front. The icons keep their order.
+    d.press(tag=f"dock:guest:{s2}")
+    wait(lambda: vm_win()["surface_id"] == s2, vm_win)
+    shows(calc, chrome_icon)
+    d.press(tag=f"dock:guest:{s1}")
+    wait(lambda: vm_win()["surface_id"] == s1, vm_win)
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Guest", "Guest raised over ONE.ELF")
-    # Click Containers dock button again while topmost -> minimizes Guest.
-    d.press(tag="dock:guest")
+    # A click on the icon of the guest in front minimizes the window.
+    d.press(tag=f"dock:guest:{s1}")
     wait_host(log_path, lambda _, ws: not any(w["title"] == "Guest" and w["v"] == 1 for w in ws), "Guest minimized")
-    # Click Containers dock button again -> restores Guest with both sessions intact!
-    d.press(tag="dock:guest")
+    shows(calc, chrome_icon, (f"minimized:guest:{s1}", "Calculator (minimized)"))
+    # Another click restores Guest with both sessions intact!
+    d.press(tag=f"dock:guest:{s1}")
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Guest", "Guest restored")
     assert len(vm_win()["sessions"]) == 2
-    print("PASS Containers dock click raises over native process, minimizes when topmost, and restores both guests", flush=True)
+    print("PASS a dock click raises a guest over a native process, minimizes it and restores it", flush=True)
 
-    # 6. Move Guest to workspace 2, switch to WS 1, click Containers dock button -> jumps to WS 2!
+    # 6. Move Guest to workspace 2, switch to WS 1, click its icon in the dock -> jumps to WS 2!
     d.post("/desktop", {"action": "move_ws", "app": "guest", "id": 2, "surface_id": vm_win()["surface_id"]})
     d.post("/desktop", {"action": "workspace", "id": 1})
-    d.press(tag="dock:guest")
+    d.press(tag=f"dock:guest:{s1}")
     end = time.monotonic() + 10
     while d.get("/desktop")["workspace"] != 2:
         assert time.monotonic() < end
@@ -543,13 +603,48 @@ def exercise_two_guests(client, log_path, capture):
 
     # 7. Close both running guests cleanly -> zero VM arena leaked. A close can wait two seconds
     #    for its snapshot, so request each close once and wait for that session to leave.
-    while (info := vm_win())["active"]:
-        closing = info["surface_id"]
-        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": closing})
+    def leaves(closing):
         end = time.monotonic() + 15
         while closing in surfaces(vm_win()):
             assert time.monotonic() < end, vm_win()
             time.sleep(0.05)
+
+    # The guest behind the closed one keeps the window. Chrome writes a snapshot before its end.
+    closing = s2
+    d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": closing})
+    x, y = d.center(d.control(tag="window:close", owner="desktop:guest"))
+    d.post("/input", dict(type="mouse", action="click", x=x, y=y))
+    # The closed guest needs time for its end. The window stays and shows the other guest.
+    looks, away, end = 0, [], time.monotonic() + 15
+    while closing in surfaces(info := vm_win()):
+        guest = next(w for w in d.get("/desktop")["windows"] if w["app"] == "guest")
+        looks += 1
+        if not guest["open"] or guest["minimized"]:
+            away.append(time.monotonic())
+        assert time.monotonic() < end, info
+    gap = away[-1] - away[0] if away else 0
+    assert looks and not away, f"the window is away in {len(away)} of {looks} looks, for {gap:.2f} s"
+    assert info["active"] and {info["surface_id"]} == {s1, s2} - {closing}, info
+    d.control(tag="window:close", owner="desktop:guest")
+    shows(calc)
+    d.screen("guest-next")
+    print("PASS a closed guest leaves the window to the other one", flush=True)
+
+    # Quit in the menu of an icon ends this guest, also when another one is in front.
+    s3 = start_entry(d, chrome)
+    shows(calc, (f"guest:{s3}", "Google Chrome"))
+    wait(lambda: vm_win()["surface_id"] == s3, vm_win)
+    dock.menu(f"dock:guest:{s1}")
+    dock.choose("item:quit")
+    shows((f"guest:{s3}", "Google Chrome"))
+    leaves(s1)
+    assert surfaces(vm_win()) == {s3} and vm_win()["surface_id"] == s3, vm_win()
+    print("PASS each guest has an own icon with its name", flush=True)
+
+    while (info := vm_win())["active"]:
+        closing = info["surface_id"]
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": closing})
+        leaves(closing)
     # Without the snapshots, the launch below is a cold start.
     wait_released(d)
 
@@ -602,6 +697,7 @@ def main():
             tmp,
             image,
             virtual_clock=True,
+            allow_reboot=True,
             exercise=lambda port: exercise_desktop(CranosClient("127.0.0.1", port), tmp / "serial.log", args.capture),
         )
         narrow_tmp = tmp / "narrow"

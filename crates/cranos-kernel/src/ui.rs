@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::session_end::Goal;
 use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
 
@@ -141,6 +142,8 @@ pub enum UiAction {
     StartGuest(Option<usize>, bool),
     OpenOrResumeContainer(usize),
     CloseGuest(u64),
+    /// Shows a guest in the common window. A dock click on the guest in front hides the window.
+    ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
     SelectGuest(u64, u64),
     WinMinimize(AppId),
     WinMaximize(AppId),
@@ -226,9 +229,13 @@ pub enum UiAction {
     HotkeyCancelRecord,
     HotkeyToggleGuest(String),
     HotkeyAddApp(String),
-    /// Asks the user before a restart.
-    AskRestart,
-    Reboot,
+    /// Asks the person before the end of the session.
+    AskEnd(Goal),
+    EndSession(Goal),
+    /// Keeps the programs that still run.
+    CancelEnd,
+    /// Goes on without the programs and the disks on the panel.
+    EndAnyway,
 }
 
 /// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the
@@ -1220,7 +1227,7 @@ pub fn CranosApp(handle: UiHandle) {
             if !crate::live_window::has_focused_fullscreen_v2_window()
                 || bar.0.borrow().desktop.has_popover()
             {
-                shell_ui::DockArea(rev.get(), bar.clone());
+                crate::dock_ui::DockArea(rev.get(), bar.clone());
             }
                 },
             );

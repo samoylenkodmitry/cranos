@@ -39,7 +39,7 @@ impl AppSource {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Native => "Native",
+            Self::Native => "Part of CranOS",
             Self::Linux => "Linux / AUR",
             Self::Windows => "Windows",
         }
@@ -75,7 +75,7 @@ impl AppBackend {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Native => "Native",
+            Self::Native => "Part of CranOS",
             Self::LinuxContainer => "Linux Container",
             Self::LinuxWine => "Linux + Wine",
             Self::Windows11Vm => "Windows 11 VM",

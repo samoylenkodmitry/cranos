@@ -3,6 +3,10 @@
 //! Translates 24 Global System Interrupts (GSIs) through 64-bit redirection table entries into
 //! LAPIC interrupt delivery descriptors (vector, destination APIC ID, delivery mode, logical/phys).
 
+use alloc::vec::Vec;
+
+use crate::win_snapshot::bin::{BinReader, BinWriter};
+
 pub const IOAPIC_MMIO_BASE: u64 = 0xFEC0_0000;
 pub const IOAPIC_MMIO_SIZE: u64 = 0x1000;
 pub const IOAPIC_NUM_PINS: usize = 24;
@@ -193,6 +197,32 @@ impl VirtualIoapic {
             dest_id: ((entry >> 56) & 0xFF) as u8,
             level_triggered: level,
         })
+    }
+
+    /// Serializes I/O APIC selector, ID, 24 redirection entries, and asserted pin levels.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(216);
+        w.put_u32(self.ioregsel);
+        w.put_u32(self.id);
+        for &entry in &self.redtbl {
+            w.put_u64(entry);
+        }
+        w.put_u32(self.pin_level);
+        w.into_vec()
+    }
+
+    /// Restores a [`VirtualIoapic`] from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let ioregsel = r.take_u32()?;
+        let id = r.take_u32()?;
+        let mut redtbl = [REDTBL_MASKED; IOAPIC_NUM_PINS];
+        for entry in &mut redtbl {
+            *entry = r.take_u64()?;
+        }
+        let pin_level = r.take_u32()?;
+        r.finish()?;
+        Ok(Self { ioregsel, id, redtbl, pin_level })
     }
 }
 

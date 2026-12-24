@@ -28,11 +28,11 @@ dependencies = [
 
 [[package]]
 name = "cranos-boot-info"
-version = "0.1.0"
+version = "0.22.0"
 
 [[package]]
 name = "cranos-hosted"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-runtime",
  "getrandom",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "cranos-runtime"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
  "libm",

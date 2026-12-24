@@ -17,7 +17,7 @@ import time
 from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
-from test_dock_boot import USUAL, Dock
+from test_dock_boot import USUAL, Dock, tag as dock_tag
 from test_dock_boot import wait as wait_until
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
@@ -69,8 +69,8 @@ exec /mnt/wl_headless.bin "$@" --no-vulkan --drm /dev/null
 WITH_CARD = """#!/bin/bash
 if [[ $1 == --live-session ]]; then
     mkdir -p /dev/dri
-    : >/dev/dri/renderD128
-    chmod 666 /dev/dri/renderD128
+    : >/dev/dri/card1
+    chmod 666 /dev/dri/card1
     mount -t tmpfs none /sys/bus/virtio/drivers
     mkdir -p /sys/bus/virtio/drivers/virtio_gpu/virtio9
 fi
@@ -482,7 +482,7 @@ def kept_in_dock(d, twins):
     """Keep a running program in the dock. Its three windows then have one icon together."""
     dock, program = Dock(d), "dock:container:desktop/twins"
     first, second, third = hosts = sorted(twins)
-    usual = ["dock:launcher", *(item.replace("builtin", "dock") for item in USUAL)]
+    usual = ["dock:launcher", *map(dock_tag, USUAL)]
     alone = usual + [f"dock:window:{host}" for host in hosts]
 
     def shows(*tags):
@@ -929,7 +929,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
     `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
     the programs of a shared guest use X11. `x11_programs` names the C file and the arguments of a
     program for the X11 display. Such a program has no windows of its own. Without `own_tools` a guest
-    takes the tools of the EFI. With `card` a program can open `/dev/dri/renderD128`. `settings`: the
+    takes the tools of the EFI. With `card` a program can open `/dev/dri/card1`. `settings`: the
     bytes of the settings file."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):

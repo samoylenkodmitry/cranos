@@ -1585,9 +1585,32 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        // The old per-image bases hold no user work. Retire them on upgrade only
+        // when the new system actually fits. A failed attempt leaves the index intact.
+        if key == crate::linux_base::KEY {
+            let mut kept = self.clone();
+            let mut removed = Vec::new();
+            kept.slots.retain(|s| {
+                if s.app_key == key {
+                    return false;
+                }
+                if s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@") {
+                    removed.push(s.app_key.clone());
+                    return false;
+                }
+                true
+            });
+            if kept.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
+                return None;
+            }
+            let at = kept.find_free_region(capacity_bytes, need_bytes, None)?;
+            *self = kept;
+            return Some((at, removed));
+        }
         self.slots.retain(|s| s.app_key != key);
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
-        self.slots.sort_by_key(|s| s.generation);
+        // A reproducible system copy always yields to the memory of a program.
+        self.slots.sort_by_key(|s| (!s.app_key.starts_with("base:"), s.generation));
         let mut removed = Vec::new();
         loop {
             let place = self

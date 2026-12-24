@@ -481,16 +481,19 @@ def slow_case(tmp, args, images):
 
     def exercise(p):
         open_files(p)
-        faulty.delay = 0.4
-        p.machine.plug("Camera", faulty, 1)
         p.d.get("/desktop/pause")
+        # The emulator itself reads the disk at the plug, and it stops all processors for this time.
+        p.machine.plug("Camera", faulty, 1)
+        faulty.delay = 0.4
+        print(f"  requests of the emulator at the plug: {faulty.count}", flush=True)
         vol = p.appears("Camera", 60)
         p.d.press(tag=f"files:place:{vol}")
         p.wait(lambda: "shopping list.txt" in p.rows(), "the slow stick does not open", 90)
         p.click("shopping list.txt")
         p.wait(lambda: p.says(TEXT), "the window does not show the text of the file", 60)
         pause = p.d.get("/desktop/pause")
-        print(f"  longest pause of the desktop: {pause['longest_us'] / 1000:.0f} ms", flush=True)
+        print(f"  {faulty.delayed} slow reads, longest pause of the desktop: {pause['longest_us'] / 1000:.0f} ms", flush=True)
+        assert faulty.delayed > 5
         assert pause["longest_us"] < 200_000, pause
 
     boot(tmp, args, person_disk(tmp), exercise, name="slow")

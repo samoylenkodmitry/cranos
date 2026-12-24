@@ -44,6 +44,7 @@
 #include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
+#include "session_end.h"
 #include "venus_output.h"
 
 #define DRM_FORMAT_XRGB8888 0x34325258U
@@ -291,6 +292,7 @@ struct server_state {
 
     int hypercall;
     int wm_v2;
+    bool ending;
     int disable_wm_v2;
     uint32_t next_local_win_id;
     int ctl_fd;
@@ -2660,13 +2662,14 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
 static int drain_hypercall_input(struct server_state *srv) {
     int any = 0;
     if (srv->wm_v2) {
-        while (srv->hypercall) {
+        while (srv->hypercall && !srv->ending) {
             uint64_t rdx = 0, r8 = 0, r9 = 0, r10 = 0;
             uint64_t e = cranos_vmmcall_poll_v2(&rdx, &r8, &r9, &r10);
             if (!e)
                 break;
             if (e == UINT64_MAX) {
-                if (srv->display)
+                srv->ending = true;
+                if (!ask_session_to_end() && srv->display)
                     wl_display_terminate(srv->display);
                 break;
             }

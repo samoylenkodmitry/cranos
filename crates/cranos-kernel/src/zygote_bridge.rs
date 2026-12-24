@@ -4,14 +4,15 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppState,
+    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppRecord,
+    ZygoteAppState,
     ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
 
@@ -33,6 +34,12 @@ struct GroupSlot {
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static GROUPS: SpinMutex<Vec<GroupSlot>> = SpinMutex::new(Vec::new());
 static NOTICE: SpinMutex<Option<String>> = SpinMutex::new(None);
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once after a program started or ended in a group. The dock shows each of them.
+pub fn take_change() -> bool {
+    CHANGED.swap(false, Ordering::Relaxed)
+}
 
 /// Returns and clears the message about an application that did not start in its group.
 pub fn take_notice() -> Option<String> {
@@ -163,6 +170,7 @@ pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
 
 /// Handles `HC_ZYGOTE_RECV`: pops and encodes the next queued host command for `binding`.
 pub(crate) fn handle_recv(binding: Binding, max_cap: usize) -> Option<Vec<u8>> {
+    crate::live_window::note_alive(binding);
     let mut guard = GROUPS.lock();
     let slot = guard.iter_mut().find(|g| g.binding == binding)?;
     let cmd = slot.table.pop_command()?;
@@ -190,6 +198,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     }
     let _ = slot.table.apply_event(&event);
     drop(guard);
+    CHANGED.store(true, Ordering::Relaxed);
     match event {
         ZygoteEvent::Spawned {
             app_id,
@@ -283,6 +292,35 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
         .map(String::from)
 }
 
+/// Catalog entry of the program that runs as `launch_id` in the shared guest `binding`. The entry
+/// can have another index than at the launch.
+pub fn entry_of_launch(catalog: &[Entry], binding: Binding, launch_id: u32) -> Option<usize> {
+    let guard = GROUPS.lock();
+    let table = &guard.iter().find(|g| g.binding == binding)?.table;
+    entry_of(catalog, table, table.apps().iter().find(|app| app.app_id == launch_id)?)
+}
+
+fn entry_of(catalog: &[Entry], table: &ZygoteGroupTable, app: &ZygoteAppRecord) -> Option<usize> {
+    let same = |entry: &Entry| {
+        entry.share_group.as_deref() == Some(table.group.as_str())
+            && entry.image() == table.image
+            && entry.program() == app.program
+    };
+    app.catalog_index
+        .filter(|&index| catalog.get(index).is_some_and(same))
+        .or_else(|| catalog.iter().position(same))
+}
+
+/// Programs that run in the shared guest `binding`: the launch, the name and the catalog entry.
+pub fn programs_of(catalog: &[Entry], binding: Binding) -> Vec<(u32, String, Option<usize>)> {
+    let guard = GROUPS.lock();
+    let Some(table) = guard.iter().find(|g| g.binding == binding).map(|g| &g.table) else {
+        return Vec::new();
+    };
+    let program = |app: &ZygoteAppRecord| (app.app_id, app.label.clone(), entry_of(catalog, table, app));
+    table.active_apps().map(program).collect()
+}
+
 /// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
 /// re-verifying readiness and `host_caps` under lock so a host restart between grant minting
 /// and enqueue never delivers to a replacement VM or mismatched policy.
@@ -292,6 +330,7 @@ pub fn enqueue_spawn_entry_on_binding(
     entry: &Entry,
     open_file: Option<&str>,
 ) -> Result<(Binding, u32), String> {
+    crate::session_end::may_start()?;
     let mut flags = 0u32;
     if entry.render == Some(Backend::Venus) {
         flags |= SPAWN_FLAG_WAYLAND | SPAWN_FLAG_VENUS;
@@ -403,6 +442,7 @@ pub fn enqueue_spawn_raw_with_wine(
     wine_workdir: &str,
     wine_args: &str,
 ) -> Result<(Binding, u32), String> {
+    crate::session_end::may_start()?;
     let mut guard = GROUPS.lock();
     let slot = by_name(&mut guard, group)?;
     if !slot.table.ready {
@@ -447,6 +487,24 @@ pub fn enqueue_kill(group: &str, app_id: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Ends one program of the shared guest `binding`. Returns `false` when no other program runs in
+/// it. The guest itself has to end then.
+pub fn end_launch(binding: Binding, launch_id: u32) -> bool {
+    let mut guard = GROUPS.lock();
+    let Some(slot) = guard.iter_mut().find(|g| g.binding == binding) else {
+        return false;
+    };
+    if slot.table.active_app_count() < 2 || slot.table.enqueue_kill(launch_id).is_err() {
+        return false;
+    }
+    let pooled = slot.pooled_slot;
+    drop(guard);
+    if let Some(p) = pooled {
+        let _ = crate::svm_smp::wake_app_vcpu0(p);
+    }
+    true
+}
+
 /// Gracefully shuts down a shared Zygote host VM.
 pub fn enqueue_shutdown(group: &str) -> Result<(), String> {
     let mut guard = GROUPS.lock();
@@ -473,6 +531,16 @@ pub fn request_shutdown(binding: Binding) -> bool {
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }
+    true
+}
+
+/// The second order to a group that ends already. It ends its programs at once and writes its files.
+pub fn end_programs(binding: Binding) -> bool {
+    let mut groups = GROUPS.lock();
+    let Some(slot) = groups.iter_mut().find(|g| g.binding == binding && g.table.is_closing()) else {
+        return false;
+    };
+    slot.table.enqueue_shutdown();
     true
 }
 

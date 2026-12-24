@@ -172,7 +172,9 @@ pub fn WindowFrame(
 
     let surface = (id == AppId::Guest).then(crate::live_window::surface);
     let current = move || surface.is_none_or(|old| old == crate::live_window::surface());
-    let close = move || surface.map_or(UiAction::WinClose(id), UiAction::CloseGuest);
+    let page = id == AppId::Guest && crate::live_window::common_window_name().is_none();
+    let close =
+        move || surface.filter(|_| !page).map_or(UiAction::WinClose(id), UiAction::CloseGuest);
     let movable = floating && !maximized;
 
     let (moved, resized, closed) = (Rc::clone(&shared), Rc::clone(&shared), Rc::clone(&shared));
@@ -219,7 +221,7 @@ pub fn WindowFrame(
     };
     let active = shared.borrow().desktop.shows_active(win_state, focused);
     let bar = (!is_csd).then(|| Bar {
-        title: String::from(id.name()),
+        title: crate::shell_ui::window_name(id),
         detail: subtitle,
         active,
         maximized,

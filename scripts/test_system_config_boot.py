@@ -288,6 +288,8 @@ def exercise_boot2_persisted(port):
     assert cfg["vr"]["codec"] == "h264", cfg["vr"]
     assert cfg["vr"]["predict_poses"] is True, cfg["vr"]
     assert cfg["vr"]["floor_offset_mm"] == -120, cfg["vr"]
+    # The file has no line for the dock, as each file of an older version.
+    assert cfg["dock"] == ["builtin:files", "builtin:chat", "builtin:models"], cfg["dock"]
     assert cfg["catalog"][0]["default_persistence"] == "temporary", cfg["catalog"][0]
     assert cfg["catalog"][0]["boot_on_start"] is True, cfg["catalog"][0]
     assert len(cfg["catalog"]) == 3, cfg["catalog"]

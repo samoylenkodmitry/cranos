@@ -17,6 +17,7 @@
 #include "frame_probe.h"
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
+#include "session_end.h"
 
 // The empty part of the display. It does not count as the first frame of an application.
 #define BACKGROUND 0x1e1e20u
@@ -31,6 +32,8 @@ static int is_app_window(const XWindowAttributes *attr) {
 #include "open_inbox.h"
 #define HC_SURFACE_META 0xc4a00021ULL
 #define SURFACE_META_CSD 1ULL
+// This program takes event 9. The number of windows is exact, also zero.
+#define SURFACE_META_ASKS 8ULL
 static volatile sig_atomic_t g_force_present = 0;
 static void on_x11_sighup(int sig) {
     (void)sig;
@@ -343,12 +346,11 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
     }
     if (children)
         XFree(children);
-    if (active_wins == 0)
-        active_wins = 1;
     if (top_csd != *last_csd || active_wins != *last_wins) {
         *last_csd = top_csd;
         *last_wins = active_wins;
-        (void)call(HC_SURFACE_META, (top_csd ? SURFACE_META_CSD : 0ULL) | SURFACE_META_LAYOUTS, (uint64_t)active_wins, 0);
+        (void)call(HC_SURFACE_META, SURFACE_META_ASKS | SURFACE_META_LAYOUTS | (top_csd ? SURFACE_META_CSD : 0ULL),
+                   (uint64_t)active_wins, 0);
     }
 }
 #endif
@@ -470,6 +472,57 @@ static void next_window(Display *d, Window root) {
         XFree(children);
 }
 
+static int takes_close_request(Display *d, Window w) {
+    Atom *protocols = NULL, close = XInternAtom(d, "WM_DELETE_WINDOW", False);
+    int count = 0, found = 0;
+    if (!XGetWMProtocols(d, w, &protocols, &count))
+        return 0;
+    for (int i = 0; i < count; ++i)
+        found |= protocols[i] == close;
+    XFree(protocols);
+    return found;
+}
+
+static void ask_window_to_close(Display *d, Window w) {
+    if (!takes_close_request(d, w))
+        return;
+    XEvent ev = {.xclient = {.type = ClientMessage, .window = w, .format = 32}};
+    ev.xclient.message_type = XInternAtom(d, "WM_PROTOCOLS", False);
+    ev.xclient.data.l[0] = (long)XInternAtom(d, "WM_DELETE_WINDOW", False);
+    ev.xclient.data.l[1] = CurrentTime;
+    XSendEvent(d, w, False, NoEventMask, &ev);
+}
+
+// Asks each window of a program to close. The program can show a question and stay.
+static void close_windows(Display *d, Window root) {
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, rest = 0;
+    unsigned char *list = NULL;
+    // A window manager puts each window into a frame, so its own list has the windows.
+    XGetWindowProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST", False), 0, 1024, False,
+                       XA_WINDOW, &type, &format, &count, &rest, &list);
+    if (type == XA_WINDOW && format == 32 && count) {
+        for (unsigned long i = 0; i < count; ++i)
+            ask_window_to_close(d, ((Window *)list)[i]);
+        XFree(list);
+        return;
+    }
+    if (list)
+        XFree(list);
+    Window r, p, *children = NULL;
+    unsigned n = 0;
+    if (!XQueryTree(d, root, &r, &p, &children, &n))
+        return;
+    for (unsigned i = 0; i < n; ++i) {
+        XWindowAttributes attr;
+        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr))
+            ask_window_to_close(d, children[i]);
+    }
+    if (children)
+        XFree(children);
+}
+
 // Reads a copy of the display. The X server paints a window with an alpha channel at the moment of the
 // read. That sends an XDamageNotify event. In XGetImage of the display the event lands between the
 // pixels, and libX11 ends the program.
@@ -566,7 +619,6 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     int last_meta_csd = -1;
     unsigned last_meta_wins = 0;
     unsigned meta_ticks = 0;
-    signal(SIGHUP, on_x11_sighup);
 #endif
     for (;;) {
         int forced = 0;
@@ -734,6 +786,12 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     }
                 }
                 break;
+            case 9:
+                if (!a)
+                    close_windows(d, root);
+                else if (!ask_session_to_end())
+                    return 0;
+                break;
             }
             XFlush(d);
             probe_flush(&probe);
@@ -745,6 +803,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 int main(int argc, char **argv) {
     /* A guest asks a new copy of this program if it starts with the libraries of its image. */
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
+    /* A Wayland program can show its window before this bridge has a display. A copy of the memory
+     * from that moment sends SIGHUP at its start. Without a handler the signal ends the session. */
+    signal(SIGHUP, on_x11_sighup);
     const char *ctl_fifo = "/tmp/cranos-ctl.fifo";
     unlink(ctl_fifo);
     (void)mkfifo(ctl_fifo, 0600);

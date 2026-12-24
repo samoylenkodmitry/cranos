@@ -2340,9 +2340,6 @@ fn sync_v2_windows(
         .iter()
         .map(|sn| resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id))
         .collect();
-    let behind: Vec<bool> =
-        snaps.iter().map(|sn| crate::zygote_bridge::comes_back_behind(sn.binding, sn.launch_id)).collect();
-    let mut came_forward = None;
     let work_w = s.desktop.screen_w.max(640.0);
     let work_h = s.desktop.workspace_h().max(400.0);
 
@@ -2380,7 +2377,7 @@ fn sync_v2_windows(
         }
 
         let mut newly_mapped: Vec<HostWindowId> = Vec::new();
-        for ((sn, app_label), &behind) in snaps.iter().zip(&snap_labels).zip(&behind) {
+        for (sn, app_label) in snaps.iter().zip(snap_labels.iter()) {
             let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
             let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
             let parent = sn
@@ -2388,13 +2385,10 @@ fn sync_v2_windows(
                 .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid));
             let parent_rect = parent.map(|w| w.rect);
             let parent_picture = parent.map(V2HostWindow::picture_pos);
-            let minimized = parent.map_or(behind, |w| w.minimized);
+            let minimized = parent.is_some_and(|w| w.minimized);
 
             if let Some(idx) = existing {
                 let hw = &mut st.windows[idx];
-                if behind && !hw.minimized {
-                    came_forward = Some((sn.binding, sn.launch_id));
-                }
                 if hw.title != sn.title
                     || hw.app_id != sn.app_id
                     || hw.app_label != *app_label
@@ -2564,9 +2558,6 @@ fn sync_v2_windows(
             changed = true;
         }
         st.synced_layout_rev = st.layout_rev;
-    }
-    if let Some((binding, launch_id)) = came_forward {
-        crate::zygote_bridge::came_forward(binding, launch_id);
     }
 
     if let Some(new_foc) = newly_focused {

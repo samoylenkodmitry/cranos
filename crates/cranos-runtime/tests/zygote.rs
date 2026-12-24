@@ -345,7 +345,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     // The person opens a program of the copy. The guest gets no command.
     let mut table = fresh();
     assert_eq!(launch(&mut table, "two", ""), 1);
-    assert_eq!(table.continue_from(&saved, 9), [1]);
+    table.continue_from(&saved, 9);
     assert!(table.ready && !table.has_pending_commands());
     assert_eq!(table.active_app_count(), 2);
     assert!(table.apps().iter().all(|app| app.surface_id == 9));
@@ -364,7 +364,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     assert_eq!(launch(&mut table, "three", ""), 1);
     assert_eq!(launch(&mut table, "one", "/grants/a.txt"), 2);
     assert_eq!(launch(&mut table, "one", ""), 3);
-    assert_eq!(table.continue_from(&saved, 9), [2]);
+    table.continue_from(&saved, 9);
     let spawned = spawns(&mut table);
     assert_eq!(spawned, [(3, "three".into(), String::new()), (4, "one".into(), "/grants/a.txt".into())]);
     assert_eq!(table.active_app_count(), 4);
@@ -373,7 +373,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     let mut table = fresh();
     launch(&mut table, "three", "");
     table.enqueue_kill(1).unwrap();
-    assert_eq!(table.continue_from(&saved, 9), [1, 2]);
+    table.continue_from(&saved, 9);
     assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id: 3, .. })));
     assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 3 }));
     assert_eq!(table.pop_command(), None);

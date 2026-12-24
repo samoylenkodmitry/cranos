@@ -476,9 +476,8 @@ impl ZygoteGroupTable {
     }
 
     /// The guest continues with these programs. A launch that waits for the guest gets a number after them.
-    /// A launch without a file ends here when its program runs already. Returns the programs that nobody
-    /// asked for.
-    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64) -> Vec<u32> {
+    /// A launch without a file ends here when its program runs already.
+    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64) {
         let mut next = saved.next_app_id;
         let mut apps: Vec<ZygoteAppRecord> = saved
             .apps
@@ -497,17 +496,13 @@ impl ZygoteGroupTable {
         let old = apps.len();
         // The number of each waiting launch before and after.
         let mut numbers = Vec::new();
-        let mut asked = Vec::new();
         for mut command in core::mem::take(&mut self.queue) {
             match &mut command {
                 ZygoteCommand::Spawn { app_id, program, open_file, .. } => {
                     let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else { continue };
                     let mut record = self.apps.swap_remove(at);
-                    let running = apps[..old].iter_mut().find(|app| app.program == *program);
-                    if let Some(running) = &running {
-                        asked.push(running.app_id);
-                    }
-                    if let Some(running) = running.filter(|_| open_file.is_empty()) {
+                    let running = apps[..old].iter_mut().find(|app| app.program == *program && open_file.is_empty());
+                    if let Some(running) = running {
                         numbers.push((*app_id, running.app_id));
                         running.catalog_index = record.catalog_index;
                         running.label = record.label;
@@ -528,11 +523,9 @@ impl ZygoteGroupTable {
             }
             self.queue.push(command);
         }
-        let behind = apps[..old].iter().map(|app| app.app_id).filter(|id| !asked.contains(id)).collect();
         self.apps = apps;
         self.next_app_id = next;
         self.mark_ready(saved.capabilities);
-        behind
     }
 
     pub fn mark_ready(&mut self, capabilities: u32) {

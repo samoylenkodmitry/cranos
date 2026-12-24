@@ -29,8 +29,6 @@ struct GroupSlot {
     binding: Binding,
     pooled_slot: Option<usize>,
     table: ZygoteGroupTable,
-    /// The programs that came back with the memory of the group and that nobody asked for.
-    behind: Vec<u32>,
 }
 
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -136,7 +134,7 @@ pub(crate) fn register_group_vm(
         host_caps,
     );
     table.on_demand = on_demand;
-    guard.push(GroupSlot { binding, pooled_slot: None, table, behind: Vec::new() });
+    guard.push(GroupSlot { binding, pooled_slot: None, table });
     Ok(ZygoteHostGuard { binding, generation })
 }
 
@@ -173,7 +171,7 @@ pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup) -> Option<Zygo
     let mut groups = GROUPS.lock();
     let group = groups.iter_mut().find(|g| g.binding == binding)?;
     let before = group.table.clone();
-    group.behind = group.table.continue_from(saved, binding.surface);
+    group.table.continue_from(saved, binding.surface);
     drop(groups);
     CHANGED.store(true, Ordering::Relaxed);
     Some(before)
@@ -183,19 +181,6 @@ pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup) -> Option<Zygo
 pub(crate) fn start_again(binding: Binding, before: ZygoteGroupTable) {
     if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
         group.table = before;
-        group.behind.clear();
-    }
-}
-
-/// True for a window that came back with the memory of its group and that nobody asked for.
-pub(crate) fn comes_back_behind(binding: Binding, launch_id: u32) -> bool {
-    GROUPS.lock().iter().any(|g| g.binding == binding && g.behind.contains(&launch_id))
-}
-
-/// A person brought this program to the front. Its next windows open in front too.
-pub(crate) fn came_forward(binding: Binding, launch_id: u32) {
-    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
-        group.behind.retain(|id| *id != launch_id);
     }
 }
 

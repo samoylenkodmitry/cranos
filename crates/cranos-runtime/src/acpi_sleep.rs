@@ -4,7 +4,7 @@
 //! The package is data in the byte code of the DSDT. This module reads only this one package. It runs
 //! no byte code, so it cannot call `_PTS`, the method that some firmware wants before the power goes.
 
-const HEADER: usize = 36;
+pub(crate) const HEADER: usize = 36;
 const SLEEP_TYPE: u16 = 0b111 << 10;
 const SLEEP_ENABLE: u16 = 1 << 13;
 
@@ -140,7 +140,7 @@ fn s5_at(code: &[u8]) -> Option<SleepType> {
 }
 
 /// The length counts its own bytes. The first byte holds the number of the bytes that follow.
-fn package_length(code: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn package_length(code: &[u8]) -> Option<(usize, usize)> {
     let first = *code.first()?;
     let more = usize::from(first >> 6);
     if more == 0 {
@@ -153,7 +153,7 @@ fn package_length(code: &[u8]) -> Option<(usize, usize)> {
     Some((len, 1 + more))
 }
 
-fn integer(code: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn integer(code: &[u8]) -> Option<(u64, usize)> {
     let bytes = match *code.first()? {
         0x00 => return Some((0, 1)),
         0x01 => return Some((1, 1)),

@@ -250,6 +250,8 @@ def own_title_bar(d):
         wait(f"{host} shows {numbers}", lambda ws: state(host)[:len(numbers)] == numbers)
 
     def button(host, from_right):
+        # A message covers the buttons of a large window for some seconds.
+        wait("no message", lambda ws: not d.controls(window="__toast"))
         view = d.control(window_id=host, tag="guest:view", reachable=True)
         d.click((round(view["x"] + view["w"]) - 32 * from_right + 16, round(view["y"]) + 16))
 
@@ -847,13 +849,16 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
-def run(doc, programs, exercise, scripts={}, x11={}, old_server=lambda source: None, **machine):
+def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
+        x11=False, x11_programs={}, own_tools=True, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
     `programs` is only in the image. A mode with "-old" at the end uses another display server.
-    `old_server` changes the text of its source. `x11` names the C file and the arguments of a
-    program for the X11 display. Such a program has no windows of its own."""
+    `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
+    the programs of a shared guest use X11. `x11_programs` names the C file and the arguments of a
+    program for the X11 display. Such a program has no windows of its own. Without `own_tools` a guest
+    takes the tools of the EFI."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -864,28 +869,29 @@ def run(doc, programs, exercise, scripts={}, x11={}, old_server=lambda source: N
         server, client = build_compositor(tmp), build_client(tmp)
         # An older bundle ends the session when the last client exits. The current
         # session script keeps it alive through the control FIFO created by x11.
-        bridge = tmp / "x11"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed",
-                        HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
-                       check=True)
+        bridge, source = tmp / "x11", tmp / "x11.c"
+        source.write_text(bridge_source((HERE / "linux_app/x11.c").read_text()))
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", f"-I{HERE / 'linux_app'}",
+                        source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         starts = {}
         texts = {}
-        for name in (name.split("+")[0] for name, _ in programs if name not in x11):
+        for name in (name.split("+")[0] for name, _ in programs if name not in x11_programs):
             mode, _, old = name.partition("-")
             text = START.replace("{arguments}", mode)
             texts[name] = text.replace("/wl_headless", "/wl_old") if old else text
         for name, text in {**texts, **scripts}.items():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(text)
-        for name, (source, *words) in x11.items():
-            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / source, "-o", tmp / name,
+        for name, (code, *words) in x11_programs.items():
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / code, "-o", tmp / name,
                             "-lX11"], check=True)
             starts[f"/x11-{name}"] = tmp / name
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(f"#!/bin/bash\nexec /mnt/x11-{name} {' '.join(words)}\n")
             starts[f"/apps/{name}.x11"] = mark = tmp / f"{name}.x11"
             mark.touch()
-        for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
+        wrappers = () if x11 else (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER))
+        for name, text in wrappers:
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)
         servers = {"/wl_headless.bin": server}
@@ -899,10 +905,10 @@ def run(doc, programs, exercise, scripts={}, x11={}, old_server=lambda source: N
         subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
-            # With this file the guest keeps the programs of its image and takes none from the EFI.
-            "/etc/cran-own-tools": HERE / "linux_app/session.sh",
             **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
+            # With this file the guest keeps the programs of its image and takes none from the EFI.
+            **({"/etc/cran-own-tools": source} if own_tools else {}),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))

@@ -216,7 +216,7 @@ def exercise(client, _, capture):
 def main():
     paint = "guest_windows/paint.c"
     run(__doc__, [("paint", "Paint"), ("twins", "Twins"), ("blue", "Blue"), ("columns", "Columns")], exercise,
-        x11={"paint": (paint, "0"), "blue": (paint, "2"), "columns": ("test_x11_window.c",)}, cpus=4)
+        x11_programs={"paint": (paint, "0"), "blue": (paint, "2"), "columns": ("test_x11_window.c",)}, cpus=4)
 
 
 if __name__ == "__main__":

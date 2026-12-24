@@ -558,8 +558,12 @@ impl DesktopState {
     }
 
     pub fn show_toast(&mut self, msg: String, now_ns: u64) {
+        self.show_toast_for(msg, now_ns, 3_500_000_000);
+    }
+
+    pub fn show_toast_for(&mut self, msg: String, now_ns: u64, time_ns: u64) {
         self.toast_text = msg;
-        self.toast_until_ns = now_ns.saturating_add(3_500_000_000);
+        self.toast_until_ns = now_ns.saturating_add(time_ns);
     }
 
     pub fn expire_toast(&mut self, now_ns: u64) -> bool {

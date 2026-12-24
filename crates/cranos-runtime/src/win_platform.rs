@@ -14,6 +14,7 @@ use crate::guest_acpi::{
     ACPI_PM1A_EVT_PORT, GuestAcpiConfig, build_fw_cfg_e820, build_guest_acpi,
 };
 use crate::guest_memory::GuestRamLayout;
+use crate::time_zone::DateTime;
 
 // ============================================================================
 // HPET (0xFED0_0000, 10 MHz counter => 100 ns per tick = 100_000_000 fs)
@@ -321,9 +322,61 @@ pub struct RtcUtc {
     pub second: u8,
 }
 
+impl RtcUtc {
+    pub fn from_unix(seconds: i64) -> Self {
+        let DateTime { year, month, day, hour, minute, second, .. } = DateTime::from_unix(seconds);
+        Self { year: year as u16, month, day, hour, minute, second }
+    }
+}
+
+/// The clock registers behind the ports 0x70 and 0x71. Windows and Linux guests share them. The clock
+/// gives UTC with 24 hours. The guest chooses between BCD numbers, the start value, and binary numbers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VirtualRtc {
+    index: u8,
+    binary: bool,
+}
+
+impl VirtualRtc {
+    pub fn write_index(&mut self, val: u8) {
+        self.index = val & 0x7F;
+    }
+
+    /// CranOS keeps its own time, so a guest cannot set the date.
+    pub fn write_data(&mut self, val: u8) {
+        if self.index == 0x0B {
+            self.binary = val & 0x04 != 0;
+        }
+    }
+
+    /// Returns `None` for a register that is no part of the clock.
+    pub fn read_data(&self, utc: RtcUtc) -> Option<u8> {
+        let number = |v: u8| if self.binary { v } else { ((v / 10) << 4) | (v % 10) };
+        Some(match self.index {
+            0x00 => number(utc.second),
+            0x02 => number(utc.minute),
+            0x04 => number(utc.hour),
+            0x07 => number(utc.day),
+            0x08 => number(utc.month),
+            0x09 => number((utc.year % 100) as u8),
+            0x0A => 0x26, // 32.768 kHz, UIP=0
+            0x0B => 0x02 | u8::from(self.binary) << 2, // 24-hour
+            0x0D => 0x80, // VRT=1 (battery good)
+            0x32 => number((utc.year / 100) as u8),
+            _ => return None,
+        })
+    }
+
+    /// The answer for a guest without other registers behind these ports. `unix` is the time of CranOS
+    /// in seconds. All registers are zero while CranOS does not know the time.
+    pub fn answer(&self, unix: Option<u64>) -> u8 {
+        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now as i64))).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VirtualCmos {
-    index: u8,
+    rtc: VirtualRtc,
     ram: GuestRamLayout,
     vcpu_count: u8,
 }
@@ -331,36 +384,28 @@ pub struct VirtualCmos {
 impl VirtualCmos {
     pub const fn new(ram: GuestRamLayout, vcpu_count: u8) -> Self {
         Self {
-            index: 0,
+            rtc: VirtualRtc { index: 0, binary: false },
             ram,
             vcpu_count,
         }
     }
 
     pub fn write_index(&mut self, val: u8) {
-        self.index = val & 0x7F;
+        self.rtc.write_index(val);
     }
 
     pub fn read_data(&self, utc: RtcUtc) -> u8 {
-        let bcd = |v: u8| ((v / 10) << 4) | (v % 10);
+        if let Some(value) = self.rtc.read_data(utc) {
+            return value;
+        }
         let low_mib = (self.ram.low_bytes() >> 20) as u32;
         let above_16m_64k = low_mib.saturating_sub(16) * 16; // 64 KiB blocks above 16 MiB
         let high_64k = self.ram.high_bytes() >> 16;
-        match self.index {
-            0x00 => bcd(utc.second),
-            0x02 => bcd(utc.minute),
-            0x04 => bcd(utc.hour),
-            0x07 => bcd(utc.day),
-            0x08 => bcd(utc.month),
-            0x09 => bcd((utc.year % 100) as u8),
-            0x0A => 0x26, // 32.768 kHz, UIP=0
-            0x0B => 0x02, // 24-hour BCD
-            0x0D => 0x80, // VRT=1 (battery good)
+        match self.rtc.index {
             0x15 => 0x80, // Base mem low (640 KiB = 0x0280)
             0x16 => 0x02,
             0x17 | 0x30 => 0xFF, // Extended mem > 1 MiB (capped at 64 MiB in legacy reg)
             0x18 | 0x31 => 0xFF,
-            0x32 => bcd((utc.year / 100) as u8),
             0x34 => (above_16m_64k & 0xFF) as u8,
             0x35 => ((above_16m_64k >> 8) & 0xFF) as u8,
             0x5B => (high_64k & 0xFF) as u8,

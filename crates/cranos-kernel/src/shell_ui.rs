@@ -90,7 +90,7 @@ pub fn Popover(name: &'static str, place: Rect, content: impl Fn() + 'static) {
 
 /// Panel that shows a message and never takes the keyboard.
 #[composable]
-fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
+pub fn Banner(name: String, place: Rect, content: impl Fn() + 'static) {
     let level = WindowLevel::Overlay;
     let config = WindowConfig::borderless(name.clone(), place.width, place.height)
         .with_position(place.x, place.y)
@@ -393,6 +393,11 @@ fn BarStatus(shared: &Shared) {
     let open = s.desktop.clipboard_open;
     status("bar:clipboard", "Clipboard", Symbol::Clipboard, tint, value, open, run);
 
+    let open = s.desktop.notices.open;
+    let value = crate::notices::unseen(&s.desktop);
+    let run = Rc::new(change(shared, move |d| crate::notices::toggle(d, open)));
+    status("bar:notices", "Messages", Symbol::Bell, None, value, open, run);
+
     let audio = crate::audio::config();
     let muted = audio.muted || audio.volume_pct == 0;
     let symbol = if muted { Symbol::SpeakerOff } else { Symbol::Speaker };
@@ -540,6 +545,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
             let turn = move |to| change(&turn, move |d| d.calendar = Some(to))();
             calendar::Calendar(now, crate::local_time::zone_text(), page, turn, open_settings(&shared, SystemTab::General));
         });
+    }
+    if d.notices.open {
+        crate::notices::Panel(&shared, d);
     }
     if d.clipboard_open {
         ClipboardPanel(&shared, screen, d.clipboard_target);
@@ -1508,6 +1516,7 @@ fn Notifications(shared: &Shared, s: &UiShared) {
             });
         });
     }
+    crate::notices::Banners(shared, &s.desktop, y);
 }
 
 /// The corner that leaves the window with the question free.

@@ -96,6 +96,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         ], check=True)
         wl_bin = linux_build.build_compositor(temp)
         shutil.copy2(wl_bin, prebuilt / "wl_headless")
+        linux_build.build_notify(prebuilt)
         if venus_dir is not None:
             subprocess.run([
                 "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
@@ -107,6 +108,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         img.network(temp, krel, None)
         img.vfs_ro(temp, krel)
 
+        # The new images get this program from the files of the builder.
+        img.binary("/usr/bin/dbus-daemon")
         # Copy prebuilt helpers & guest kernel modules into /mnt/prebuilt for arch_pkg.py.
         for helper in prebuilt.iterdir():
             if helper.is_file():

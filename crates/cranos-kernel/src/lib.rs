@@ -74,6 +74,7 @@ mod net;
 mod net_tasks;
 mod npt;
 mod ntfs;
+mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
@@ -6851,7 +6852,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared) | notices::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

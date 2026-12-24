@@ -267,7 +267,10 @@ def run(args, tmp, ram):
                 # CranOS must not say that nobody uses these pages.
                 wait(lambda: any("still uses this part" in c["label"] for c in d.controls()), "no notice")
                 d.screen("bad-memory-in-use")
-                in_use_text(d, in_use)
+                time.sleep(0.6)  # The banner takes no click at once.
+                d.press(tag=d.banner("still uses this part")[0])
+                still = f"The firmware or CranOS still uses {len(in_use)} of these pages."
+                wait(lambda: any(still in c["label"] for c in d.controls()), "the click does not open Diagnostics")
                 state["in_use"] = in_use
             else:
                 assert "the list of bad pages is damaged or belongs to other modules" in text, text[-3000:]

@@ -3822,6 +3822,7 @@ impl NetStack {
             let content = crate::tools::extract_json_str(trimmed, "content").unwrap_or_default();
             match crate::cranscript::ram_hot_reload(&file_path, &content) {
                 Ok(bytes) => {
+                    crate::work_state::mark_volatile_ram();
                     let body = format!(
                         "{{\"ok\":true,\"path\":\"{}\",\"bytes\":{}}}\n",
                         json_escape(&file_path),
@@ -4285,6 +4286,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/desktop/controls" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::DesktopControls { conn_idx });
+        } else if method == "GET" && path_base == "/desktop/work_state" {
+            let body = format!("{}\n", crate::work_state::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

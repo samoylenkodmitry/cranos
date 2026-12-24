@@ -166,6 +166,13 @@ pub fn relaunch(surface: u64, app: usize) {
     end_program(surface, None, Some(app));
 }
 
+/// Starts a program after the end of a run that a person has quit. Returns false for a run without a Quit.
+pub fn start_after_quit(surface: u64, app: usize) -> bool {
+    let mut quits = QUITS.lock();
+    let quit = quits.iter_mut().find(|quit| quit.id == surface);
+    quit.map(|quit| quit.relaunch = Some(app)).is_some()
+}
+
 fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>) {
     // The end of the session already asks each program.
     if is_active() {

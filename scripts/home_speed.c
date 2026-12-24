@@ -26,6 +26,7 @@
 #define ROWS 500
 #define LARGE (256u << 20)
 #define PORT 8123
+#define CLIENTS 16
 
 static FILE *result;
 
@@ -212,6 +213,7 @@ static int page(char *program)
 {
     struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons(PORT), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     int server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), on = 1, asked = 0, status;
+    int clients[CLIENTS];
     double start;
     pid_t child;
 
@@ -228,12 +230,12 @@ static int page(char *program)
         _exit(127);
     }
     signal(SIGPIPE, SIG_IGN);
+    memset(clients, -1, sizeof clients);
+    // A browser opens a connection early and sends its request later. So each connection waits for its request.
     for (;;) {
-        char request[2048];
-        ssize_t size;
         struct timeval limit = {.tv_sec = 1};
         fd_set ready;
-        int client;
+        int last = server;
 
         if (waitpid(child, &status, WNOHANG) == child) {
             if (result) fail("the browser ended with the status %d", status);
@@ -241,25 +243,40 @@ static int page(char *program)
         }
         FD_ZERO(&ready);
         FD_SET(server, &ready);
-        if (select(server + 1, &ready, NULL, NULL, &limit) <= 0) continue;
-        if ((client = accept4(server, NULL, NULL, SOCK_CLOEXEC)) < 0) continue;
-        /* A browser can open a connection and send nothing. */
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
-        size = read(client, request, sizeof request - 1);
-        request[size > 0 ? size : 0] = 0;
-        if (!strncmp(request, "GET / ", 6)) {
-            if (result && !asked++) line("page-asked", now() - start);
-            size = write(client, PAGE, sizeof PAGE - 1);
-        } else {
-            if (result && !strncmp(request, "GET /shown ", 11)) {
-                line("page-shown", now() - start);
-                fputs("end ok\n", result);
-                fclose(result);
-                result = NULL;
-            }
-            size = write(client, "HTTP/1.0 204 No Content\r\n\r\n", 28);
+        for (int i = 0; i < CLIENTS; i++) {
+            if (clients[i] < 0) continue;
+            FD_SET(clients[i], &ready);
+            if (clients[i] > last) last = clients[i];
         }
-        close(client);
+        if (select(last + 1, &ready, NULL, NULL, &limit) <= 0) continue;
+        for (int i = 0; i < CLIENTS; i++) {
+            char request[2048];
+            ssize_t size;
+
+            if (clients[i] < 0 || !FD_ISSET(clients[i], &ready)) continue;
+            size = read(clients[i], request, sizeof request - 1);
+            request[size > 0 ? size : 0] = 0;
+            if (!strncmp(request, "GET / ", 6)) {
+                if (result && !asked++) line("page-asked", now() - start);
+                size = write(clients[i], PAGE, sizeof PAGE - 1);
+            } else if (size > 0) {
+                if (result && !strncmp(request, "GET /shown ", 11)) {
+                    line("page-shown", now() - start);
+                    fputs("end ok\n", result);
+                    fclose(result);
+                    result = NULL;
+                }
+                size = write(clients[i], "HTTP/1.0 204 No Content\r\n\r\n", 27);
+            }
+            close(clients[i]);
+            clients[i] = -1;
+        }
+        if (FD_ISSET(server, &ready)) {
+            int client = accept4(server, NULL, NULL, SOCK_CLOEXEC), i = 0;
+            while (i < CLIENTS && clients[i] >= 0) i++;
+            if (i < CLIENTS) clients[i] = client;
+            else if (client >= 0) close(client);
+        }
     }
 }
 

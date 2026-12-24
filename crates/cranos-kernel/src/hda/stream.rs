@@ -46,6 +46,9 @@ pub unsafe fn packet(id: Binding, host: u64, len: usize) -> Option<u64> {
     if len == 0 || len > PACKET_BYTES || len % FRAME_BYTES != 0 {
         return None;
     }
+    if crate::live_window::is_hidden(id.surface) {
+        return Some(len as u64);
+    }
     let mut buf = [0u8; PACKET_BYTES];
     for (i, byte) in buf[..len].iter_mut().enumerate() {
         *byte = unsafe { (host as *const u8).add(i).read_volatile() };

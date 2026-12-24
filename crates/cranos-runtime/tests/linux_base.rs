@@ -92,6 +92,7 @@ fn no_space_for_a_template_keeps_a_saved_draft() {
     let mut index = SnapshotStoreIndex {
         slots: vec![draft.clone()],
         seq: 1,
+        ..Default::default()
     };
     assert_eq!(index.make_room(3 * unit, unit, KEY), None);
     assert_eq!(index.slots, [draft.clone()]);
@@ -130,6 +131,7 @@ fn migrate_per_image_bases_without_losing_older_work() {
     let mut index = SnapshotStoreIndex {
         slots: vec![draft.clone(), old],
         seq: 1,
+        ..Default::default()
     };
     let before = index.clone();
     assert_eq!(index.make_room(3 * unit, 2 * unit, KEY), None);

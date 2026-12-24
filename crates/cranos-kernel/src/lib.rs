@@ -3155,7 +3155,11 @@ fn kernel_main(
                     };
                     net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
                 }
-                net::PendingHttpAction::SaveCaptures { conn_idx } => vr_captures::retry_unsaved(conn_idx),
+                net::PendingHttpAction::SaveCaptures { conn_idx } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        vr_captures::retry_unsaved(client);
+                    }
+                }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     let list = zim::discover(rescan);
                     let body = zim::format_catalog_json(&list);

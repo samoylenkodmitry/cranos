@@ -27,6 +27,7 @@ use cranvr_proto::identity::{Identity, KEY_LEN, from_hex, to_hex};
 use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureEvent};
 use cranvr_proto::wire::Codec;
 
+use crate::net::HttpClient;
 use crate::read_later::Look;
 use crate::{cpu, fat32, fb, kprintln};
 
@@ -275,9 +276,9 @@ pub enum Then {
     /// The headset shows it, see [`take_headset_note`].
     Headset(CaptureKind, &'static str),
     /// The answer to a remote request that asked for this picture.
-    Answer(usize),
+    Answer(HttpClient),
     /// The answer to a remote request that tries all captures in the memory again.
-    AnswerAll(usize),
+    AnswerAll(HttpClient),
     Nothing,
 }
 
@@ -464,7 +465,7 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
     match then {
         Then::Toast(verb) => crate::cranpose_services_host::show_toast(saved.user_note(verb)),
         Then::Headset(kind, verb) => lock(&HEADSET_NOTES).push_back((kind, saved.user_note(verb))),
-        Then::Answer(conn_idx) => {
+        Then::Answer(client) => {
             let body = serde_json::json!({
                 "ok": true,
                 "name": saved.name,
@@ -475,31 +476,31 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
                 "note": saved.user_note("Saved"),
                 "url": format!("/vr/captures/{}", saved.name),
             });
-            answer(conn_idx, body);
+            answer(client, body);
         }
-        Then::AnswerAll(conn_idx) => {
+        Then::AnswerAll(client) => {
             let mut tried = lock(&TRIED);
             if saved.persisted_path.is_some() { tried.0 += 1 } else { tried.1 += 1 }
             if last_try {
-                answer_all(conn_idx, core::mem::take(&mut tried));
+                answer_all(client, core::mem::take(&mut tried));
             }
         }
         Then::Nothing => {}
     }
 }
 
-fn answer(conn_idx: usize, body: serde_json::Value) {
-    crate::net::finish_http_response(conn_idx, "200 OK", "application/json", format!("{body}\n").as_bytes());
+fn answer(client: HttpClient, body: serde_json::Value) {
+    client.answer(&format!("{body}\n"));
 }
 
-fn answer_all(conn_idx: usize, (persisted, failed): (usize, usize)) {
+fn answer_all(client: HttpClient, (persisted, failed): (usize, usize)) {
     let body = serde_json::json!({
         "ok": failed == 0,
         "persisted": persisted,
         "failed": failed,
         "storage_root": active_storage_root(),
     });
-    answer(conn_idx, body);
+    answer(client, body);
 }
 
 /// Waits for the captures. The desktop stands still for this time. Returns false when some of them are
@@ -530,7 +531,7 @@ pub fn capture_desktop_screenshot(prefix: &str, then: Then) -> Result<String, St
 }
 
 /// Tries all captures again that are only in the memory. The answer comes after the last one.
-pub fn retry_unsaved(conn_idx: usize) {
+pub fn retry_unsaved(client: HttpClient) {
     let unsaved: Vec<_> = {
         let jobs = lock(&JOBS);
         let st = store_lock();
@@ -541,10 +542,10 @@ pub fn retry_unsaved(conn_idx: usize) {
             .collect()
     };
     if unsaved.is_empty() {
-        return answer_all(conn_idx, (0, 0));
+        return answer_all(client, (0, 0));
     }
     for (name, kind, bytes) in unsaved {
-        add_job(name, kind, bytes, Then::AnswerAll(conn_idx));
+        add_job(name, kind, bytes, Then::AnswerAll(client));
     }
 }
 

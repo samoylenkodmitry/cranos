@@ -4740,7 +4740,8 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vr/captures/screenshot" {
             // The answer comes when the disk has the picture.
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            let then = crate::vr_captures::Then::Answer(conn_idx);
+            let client = HttpClient { conn_idx, token: self.api_conns[conn_idx].generation };
+            let then = crate::vr_captures::Then::Answer(client);
             if let Err(err) = crate::vr_captures::capture_desktop_screenshot("cranvr-screenshot", then) {
                 let body = format!("{}\n", serde_json::json!({ "ok": false, "error": err }));
                 self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
@@ -5993,6 +5994,29 @@ pub fn http_conn_waiting(conn_idx: usize, token: u64) -> bool {
         .as_ref()
         .and_then(|st| st.api_conns.get(conn_idx))
         .is_some_and(|c| c.state == ApiConnState::WaitingLlm && c.generation == token)
+}
+
+/// A client that waits for an answer. A later client on the same connection never gets it.
+#[derive(Clone, Copy, Debug)]
+pub struct HttpClient {
+    conn_idx: usize,
+    token: u64,
+}
+
+impl HttpClient {
+    pub fn new(conn_idx: usize) -> Option<Self> {
+        http_conn_token(conn_idx).map(|token| Self { conn_idx, token })
+    }
+
+    /// Sends the answer now. Its text tells what the disk did, so it waits for no change.
+    pub fn answer(self, body: &str) {
+        if let Some(conn) = NET_STATE.lock().as_mut().and_then(|net| net.api_conns.get_mut(self.conn_idx))
+            && conn.generation == self.token
+        {
+            conn.changes_before = u64::MAX;
+        }
+        finish_http_response_for(self.conn_idx, self.token, "200 OK", "application/json", body.as_bytes());
+    }
 }
 
 pub fn finish_http_response_for(

@@ -235,6 +235,8 @@ struct Reads {
     job_id: u64,
     package: String,
     started_ns: u64,
+    /// This client gets the message of the start.
+    client: Option<HttpClient>,
 }
 
 /// The use of the image before an install. It can change while the desktop reads the images.
@@ -276,7 +278,7 @@ struct Images {
 
 /// The disk work of an install, before and after its builder.
 enum Done {
-    Read { opts: InstallOptions, client: Option<HttpClient>, plan: Plan, images: Result<Images, String> },
+    Read { opts: InstallOptions, plan: Plan, images: Result<Images, String> },
     /// The number of the install, its message and the error for the page.
     Ended { job_id: u64, message: String, error: Option<String> },
 }
@@ -1081,10 +1083,10 @@ fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Opt
         st.storage_wait = Some(StorageWait { job_id, package, started_ns, payload: opts });
         return Ok(Some(status));
     }
-    STATE.lock().reads = Some(Reads { job_id, package, started_ns });
+    STATE.lock().reads = Some(Reads { job_id, package, started_ns, client });
     WORK.lock().start(async move {
         let images = read_later(|| read_images(&opts, &plan)).await;
-        Done::Read { opts, client, plan, images }
+        Done::Read { opts, plan, images }
     });
     Ok(None)
 }
@@ -1235,10 +1237,14 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
             st.search.status = msg.clone();
             return Ok(msg);
         }
-        if let Some(Reads { package, .. }) = st.reads.take_if(|reads| reads.job_id == job_id) {
-            *WORK.lock() = Look::new();
-            let msg = format!("Cancelled install of '{package}'");
+        if let Some(reads) = st.reads.take_if(|reads| reads.job_id == job_id) {
+            let msg = format!("Cancelled install of '{}'", reads.package);
             st.search.status = msg.clone();
+            drop(st);
+            *WORK.lock() = Look::new();
+            if let Some(client) = reads.client {
+                answer(client, Err(msg.clone()));
+            }
             return Ok(msg);
         }
         let res = st.lifecycle.request_cancel(job_id)?;
@@ -1394,6 +1400,9 @@ pub fn poll_install_completion() -> Option<String> {
         StorageWaitStep::Failed(error) => Some(Err(error)),
     };
     if let Some(started) = started {
+        if started.is_err() {
+            STATE.lock().target.install_ended();
+        }
         return show_start(started, None);
     }
     let mut work = WORK.lock();
@@ -1401,8 +1410,8 @@ pub fn poll_install_completion() -> Option<String> {
         let done = work.poll()?;
         drop(work);
         return match done {
-            Done::Read { opts, client, plan, images } => {
-                STATE.lock().reads = None;
+            Done::Read { opts, plan, images } => {
+                let client = STATE.lock().reads.take().and_then(|reads| reads.client);
                 show_start(images.and_then(|images| start_builder(opts, plan, images)), client)
             }
             Done::Ended { job_id, message, error } => {
@@ -1595,8 +1604,6 @@ fn join_container_profile(
     Ok(())
 }
 
-
-/// Formats a read-only `GET /apps/search` response without mutating desktop search state.
 /// Starts the install of a remote client.
 pub fn http_install(client: HttpClient, payload: &str) {
     let started = parse_install(payload).and_then(|opts| start_install(opts, Some(client)));

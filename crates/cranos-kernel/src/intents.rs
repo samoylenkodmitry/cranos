@@ -327,6 +327,7 @@ fn dispatch(
                 is_dir,
                 number: documents::number_of(p),
                 change: matches!(access, Access::Change),
+                program: String::from(key),
             };
             let number = grant.number;
             let status = documents::status(p, &entry.label, &access);

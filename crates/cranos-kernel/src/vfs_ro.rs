@@ -42,6 +42,8 @@ pub struct PendingGrant {
     pub number: u64,
     /// The program can change this file. See `documents::access`.
     pub change: bool,
+    /// The key of the program in which the person opens the file.
+    pub program: String,
 }
 
 impl PendingGrant {
@@ -70,6 +72,8 @@ struct OpenDocument {
     /// The folder of the document in the storage service.
     folder: String,
     rules: Document,
+    /// The programs of this guest in which the person opened the document.
+    programs: Vec<String>,
 }
 
 impl OpenDocument {
@@ -88,19 +92,23 @@ impl OpenDocument {
 
 impl SessionLease {
     /// Lets the guest change a granted file, or shows it again when the guest can already do it.
-    fn allow_changes(&mut self, grant: u64) {
+    fn allow_changes(&mut self, grant: u64, program: &str) {
         if self.old_bridge {
             return;
         }
+        let Some(g) = self.grants.iter_mut().find(|g| g.id == grant && !g.is_dir) else { return };
         if let Some(open) = self.documents.iter_mut().find(|d| d.grant == grant) {
+            g.writable = true;
+            if open.programs.iter().all(|known| known != program) {
+                open.programs.push(program.into());
+            }
             return open.rules.show_again();
         }
-        let Some(g) = self.grants.iter_mut().find(|g| g.id == grant && !g.is_dir) else { return };
         let Some((vol, folder, name)) = crate::documents::place(&g.target) else { return };
         g.writable = true;
         crate::documents::search(&vol, &folder, &name, (self.id, grant));
         let rules = Document::new(&g.display_name, &name, crate::cpu::now_nanos());
-        self.documents.push(OpenDocument { grant, vol, folder, rules });
+        self.documents.push(OpenDocument { grant, vol, folder, rules, programs: Vec::from([program.into()]) });
     }
 
     /// The oldest file that the program cannot change leaves a full list.
@@ -113,13 +121,22 @@ impl SessionLease {
         self.grants.push(grant);
     }
 
+    /// A request that already runs can still change the file. The document stays until the end of this
+    /// request, see [`AfterStep`].
     fn stop_changes(&mut self, grant: u64) {
         if let Some(g) = self.grants.iter_mut().find(|g| g.id == grant) {
             g.writable = false;
         }
-        if let Some(at) = self.documents.iter().position(|d| d.grant == grant) {
+        if let Some(at) = self.documents.iter().position(|d| d.grant == grant)
+            && self.documents[at].rules.stop()
+        {
             self.documents.remove(at).forget();
         }
+    }
+
+    /// The guest can change this file, or its last change still runs.
+    fn changes(&self, grant: u64) -> bool {
+        self.documents.iter().any(|d| d.grant == grant)
     }
 }
 
@@ -129,6 +146,9 @@ fn other_writer(sessions: &[SessionLease], id: Binding, target: &HostVfsTarget) 
     paths_of(sessions).any(|p| p.id != id && p.writable && p.vol == vol && p.holds(&path))
 }
 
+/// The desktop core and the processors of guests take this lock, so its holder reads no disk and waits
+/// for nothing else. Its holder can lock the queue of `documents` and the list of volumes in
+/// `storage_bridge`. Their holders do not take this lock.
 static GRANTS: SpinMutex<Vec<SessionLease>> = SpinMutex::new(Vec::new());
 
 /// Scoped host VFS capability lease tied to one Linux container's lifetime.
@@ -145,6 +165,7 @@ impl Lease {
         initial_grant: Option<PendingGrant>,
     ) -> Result<(Self, Option<String>), String> {
         let change = initial_grant.as_ref().is_some_and(|g| g.change);
+        let program = initial_grant.as_ref().map(|g| g.program.clone()).unwrap_or_default();
         let mut grants = Vec::new();
         let mut initial_guest_path = None;
         if let Some(pending) = initial_grant {
@@ -190,7 +211,7 @@ impl Lease {
             old_bridge: false,
         };
         if change && !other_writer(&guard, id, &session.grants[0].target) {
-            session.allow_changes(session.grants[0].id);
+            session.allow_changes(session.grants[0].id, &program);
         }
         guard.push(session);
         Ok((Self(id), initial_guest_path))
@@ -242,7 +263,7 @@ fn paths_of(sessions: &[SessionLease]) -> impl Iterator<Item = GuestPath> + '_ {
         let mounts = s.mounts.iter().filter_map(|m| {
             Some((parse_host_path(&m.host_path).ok()?, m.mode == MountMode::ReadWrite))
         });
-        let grants = s.grants.iter().map(|g| (g.target.clone(), g.writable));
+        let grants = s.grants.iter().map(|g| (g.target.clone(), s.changes(g.id)));
         home.chain(mounts).chain(grants).filter_map(|(target, writable)| {
             let (vol, path) = target.service_path()?;
             Some(GuestPath { id: s.id, vol, path, writable })
@@ -274,11 +295,11 @@ pub struct OpenFile {
 /// Lists the files that the person opened in running guests.
 pub fn open_files() -> Vec<OpenFile> {
     let guard = GRANTS.lock();
-    let files = guard.iter().flat_map(|s| s.grants.iter().filter(|g| !g.is_dir).map(|g| (s.id, g)));
+    let files = guard.iter().flat_map(|s| s.grants.iter().filter(|g| !g.is_dir).map(move |g| (s, g)));
     files
-        .map(|(guest, g)| {
+        .map(|(s, g)| {
             let path = g.target.service_path().map(|(vol, path)| format!("/{vol}{path}")).unwrap_or_default();
-            OpenFile { guest, grant: g.id, name: g.display_name.clone(), path, change: g.writable }
+            OpenFile { guest: s.id, grant: g.id, name: g.display_name.clone(), path, change: s.changes(g.id) }
         })
         .collect()
 }
@@ -306,7 +327,8 @@ pub fn take_back(number: u64, is_in: impl Fn(Binding) -> bool) {
     }
 }
 
-/// The person takes back the right to change this file. An open from Files gives it again.
+/// The person takes back the right to change this file. An open from Files gives it again. A change that
+/// already runs ends first, and `open_files` tells until then that the guest can change the file.
 pub fn stop_changes(guest: Binding, grant: u64) {
     if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest) {
         session.stop_changes(grant);
@@ -316,7 +338,7 @@ pub fn stop_changes(guest: Binding, grant: u64) {
 /// Mints a new live file or directory grant for a running container, returning its
 /// zero-copy guest path (`/grants/<id>/<name>`).
 pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, String> {
-    let PendingGrant { host_path, is_dir, change, number } = grant;
+    let PendingGrant { host_path, is_dir, change, number, program } = grant;
     let (host_path, is_dir) = (host_path.as_str(), *is_dir);
     let target = parse_host_path(host_path)
         .map_err(|_| String::from("invalid or restricted host grant path"))?;
@@ -340,7 +362,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
     {
         let (grant, path) = (existing.id, format!("/grants/{}/{}", existing.id, existing.display_name));
         if change {
-            sess.allow_changes(grant);
+            sess.allow_changes(grant, program);
         }
         return Ok(path);
     }
@@ -357,7 +379,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         writable: false,
     });
     if change {
-        sess.allow_changes(gid);
+        sess.allow_changes(gid, program);
     }
     Ok(format!("/grants/{gid}/{display_name}"))
 }
@@ -371,6 +393,14 @@ struct SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    /// The guest has no such file now, and it could have it from an earlier session. A temporary session
+    /// gets no file of an earlier one.
+    fn can_get_back(&self, guest_path: &str) -> bool {
+        self.dir_home.is_some()
+            && self.allow_grants
+            && grant_place(guest_path).is_some_and(|(number, _)| self.grants.iter().all(|g| g.id != number))
+    }
+
     fn access(&self, guest_path: &str) -> Result<ScopedAccess, i16> {
         resolve_scoped_access(
             guest_path,
@@ -425,7 +455,7 @@ pub struct VfsReply {
 }
 
 impl VfsReply {
-    fn error(op: u16, status: i16) -> Self {
+    pub fn error(op: u16, status: i16) -> Self {
         Self {
             op,
             status,
@@ -468,7 +498,10 @@ pub struct PendingStorageReply {
     after: Option<AfterStep>,
 }
 
-/// The names in a document folder change only after the volume did its part.
+/// A request that changes a file of a document. The names in its folder change only after the volume did
+/// its part. The end of this value ends the request, also without an answer.
+///
+/// The processor of the guest or the desktop core runs this.
 struct AfterStep {
     guest: Binding,
     grant: u64,
@@ -476,28 +509,45 @@ struct AfterStep {
 }
 
 impl AfterStep {
-    fn run(self, op: u16, res: &Result<VfsMessage, i16>) {
+    fn run(mut self, op: u16, res: &Result<VfsMessage, i16>) {
+        let change = core::mem::replace(&mut self.change, Change::None);
+        if change == Change::None {
+            return;
+        }
         let mut saved = None;
         let mut guard = GRANTS.lock();
         let session = guard.iter_mut().find(|s| s.id == self.guest);
         if let Some(open) = session.and_then(|s| s.documents.iter_mut().find(|d| d.grant == self.grant)) {
             match res {
                 Ok(answer) if answer.status == STATUS_OK => {
-                    open.rules.done(self.change, op == OP_REPLACE && answer.arg0 == 1);
+                    open.rules.done(change, op == OP_REPLACE && answer.arg0 == 1);
                     if op == OP_REPLACE {
                         let folder = open.folder.strip_prefix(&format!("/{}", open.vol)).unwrap_or(&open.folder);
-                        saved = Some((open.vol.clone(), format!("{folder}/{}", open.rules.real())));
+                        let path = format!("{folder}/{}", open.rules.real());
+                        saved = Some((open.programs.clone(), open.vol.clone(), path));
                     }
                 }
-                Ok(answer) if answer.status != STATUS_EEXIST => open.rules.refused(&self.change),
+                Ok(answer) if answer.status != STATUS_EEXIST => open.rules.refused(&change),
                 // Nobody knows if the volume made the file. The rules keep its name for the cleaning.
                 _ => {}
             }
             open.clean();
         }
         drop(guard);
-        if let Some((vol, path)) = saved {
-            crate::opened_files::saved(self.guest, &vol, &path, self.grant);
+        if let Some((programs, vol, path)) = saved {
+            crate::opened_files::saved(programs, &vol, &path, self.grant);
+        }
+    }
+}
+
+impl Drop for AfterStep {
+    fn drop(&mut self) {
+        let mut guard = GRANTS.lock();
+        let Some(session) = guard.iter_mut().find(|s| s.id == self.guest) else { return };
+        let Some(at) = session.documents.iter().position(|d| d.grant == self.grant) else { return };
+        if session.documents[at].rules.ended() {
+            session.documents.remove(at).forget();
+            crate::documents::tell_end();
         }
     }
 }
@@ -584,6 +634,16 @@ impl StorageVfsForward {
     /// Submits this request of the guest `id` to the single-owner storage RPC broker without blocking
     /// BSP.
     pub fn submit(self, id: Binding) -> Result<(RpcTicket, PendingStorageReply), i16> {
+        self.submit_while(id, None).unwrap_or(Err(STATUS_EIO))
+    }
+
+    /// Like [`Self::submit`] for the processor of a guest. Returns `None` without a request when
+    /// `go_on` ends the wait for the broker.
+    pub fn submit_while(
+        self,
+        id: Binding,
+        go_on: Option<&mut dyn FnMut() -> bool>,
+    ) -> Option<Result<(RpcTicket, PendingStorageReply), i16>> {
         let request = VfsMessage {
             status: cranos_runtime::home_mark::origin(id) as i16,
             arg0: self.arg0,
@@ -592,16 +652,10 @@ impl StorageVfsForward {
             aux1: self.aux1,
             payload: self.payload,
         };
-        let ticket =
-            crate::storage_bridge::submit_message(&self.vol, self.require_rw, self.op, request)?;
-        Ok((
-            ticket,
-            PendingStorageReply {
-                op: self.op,
-                kind: self.kind,
-                after: self.after,
-            },
-        ))
+        let reply = PendingStorageReply { op: self.op, kind: self.kind, after: self.after };
+        let sent =
+            crate::storage_bridge::submit_while(&self.vol, self.require_rw, self.op, request, go_on)?;
+        Some(sent.map(|ticket| (ticket, reply)))
     }
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
@@ -621,26 +675,62 @@ impl StorageVfsForward {
 
 /// Dispatch decision for one decoded `VFS2` guest hypercall.
 pub enum VfsRpcDispatch {
-    /// Completed immediately on host without contacting `storage-service`.
+    /// Completed immediately on host. The answer needed no disk.
     Immediate(VfsReply),
     /// Must be forwarded to `storage-service`.
     StorageService(StorageVfsForward),
+    /// Reads a disk with the drivers of the kernel. Only the desktop core may run it.
+    Local(LocalRequest),
+}
+
+/// A request on the desktop core, after its local work.
+pub enum DesktopDispatch {
+    Reply(VfsReply),
+    StorageService(StorageVfsForward),
+}
+
+impl VfsRpcDispatch {
+    /// Reads the disk of a local request. Only the desktop core may call this.
+    pub fn run_local(self) -> DesktopDispatch {
+        match self {
+            Self::Immediate(reply) => DesktopDispatch::Reply(reply),
+            Self::Local(request) => request.run(),
+            Self::StorageService(forward) => DesktopDispatch::StorageService(forward),
+        }
+    }
+}
+
+pub enum LocalRequest {
+    /// Reads a disk that the storage service does not have.
+    Read { snap: SessionSnapshot, acc: ScopedAccess, req: Vfs2Request, max_pay: usize },
+    /// Looks at a file that this guest does not have. The person could have opened it in an earlier
+    /// session. `status` is the answer when that is not so.
+    Remembered { guest: Binding, path: String, status: i16 },
+}
+
+impl LocalRequest {
+    fn run(self) -> DesktopDispatch {
+        match self {
+            Self::Read { snap, acc, req, max_pay } => {
+                DesktopDispatch::Reply(read_on_host(&snap, &acc, req, max_pay))
+            }
+            Self::Remembered { guest, path, status } => {
+                prepare_remembered(guest, &path).unwrap_or(DesktopDispatch::Reply(VfsReply::error(OP_STAT, status)))
+            }
+        }
+    }
 }
 
 /// Validates and prepares one decoded `VFS2` (or `VFS1`) request against `id`'s scoped lease.
 ///
-/// Local/virtual/read-only-fallback requests return [`VfsRpcDispatch::Immediate`]; requests backed
-/// by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests can submit and
-/// poll them without blocking BSP or pinning a pooled AP core.
+/// Each core can call this, because it reads no disk. Virtual folders and errors return
+/// [`VfsRpcDispatch::Immediate`], requests for a disk of the kernel [`VfsRpcDispatch::Local`].
+/// Requests backed by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests
+/// can submit and poll them without blocking BSP.
 pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
     if let Some(out) = prepare_document(id, &req, max_pay) {
-        return out;
-    }
-    if let Vfs2Request::Stat { path, .. } = &req
-        && let Some(out) = prepare_remembered(id, path)
-    {
         return out;
     }
     let Some(snap) = snapshot_session(id) else {
@@ -669,14 +759,27 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
             Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
         },
         req => {
-            let acc = match snap.access(one_path(&req)) {
-                Ok(acc) => acc,
-                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
+            let (acc, req) = match (snap.access(one_path(&req)), req) {
+                (Ok(acc), req) => (acc, req),
+                (Err(status), Vfs2Request::Stat { path, .. }) if snap.can_get_back(&path) => {
+                    return VfsRpcDispatch::Local(LocalRequest::Remembered { guest: id, path, status });
+                }
+                (Err(st), _) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
             };
             if let Some(place) = live_service_path(&acc) {
                 return VfsRpcDispatch::StorageService(one_file(place, req, acc.writable, max_pay));
             }
-            VfsRpcDispatch::Immediate(read_on_host(&snap, &acc, req, max_pay))
+            // The list of a virtual folder reads disks too.
+            let reads_disk = match req {
+                Vfs2Request::ReadDir { .. } => true,
+                Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => matches!(acc.target, ScopedVfsTarget::Host(_)),
+                _ => false,
+            };
+            if reads_disk {
+                VfsRpcDispatch::Local(LocalRequest::Read { snap, acc, req, max_pay })
+            } else {
+                VfsRpcDispatch::Immediate(read_on_host(&snap, &acc, req, max_pay))
+            }
         }
     }
 }
@@ -811,20 +914,13 @@ fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageV
 }
 
 /// Answers the first look at a file that the person opened in an earlier session of this program. Linux
-/// looks at each part of a path before it opens the file. Returns `None` for any other path.
-fn prepare_remembered(guest: Binding, path: &str) -> Option<VfsRpcDispatch> {
+/// looks at each part of a path before it opens the file. Only the desktop core calls this.
+fn prepare_remembered(guest: Binding, path: &str) -> Option<DesktopDispatch> {
     let (number, name) = grant_place(path)?;
-    {
-        let guard = GRANTS.lock();
-        let session = guard.iter().find(|s| s.id == guest)?;
-        if session.dir_home.is_none() || !session.allow_grants || session.grants.iter().any(|g| g.id == number) {
-            return None;
-        }
-    }
     let file = crate::opened_files::find(guest, number)?;
     if name.is_empty() {
         let folder = VfsReply { arg1: FLAG_IS_DIR, aux0: 0o040555, ..VfsReply::error(OP_STAT, STATUS_OK) };
-        return Some(VfsRpcDispatch::Immediate(folder));
+        return Some(DesktopDispatch::Reply(folder));
     }
     let vol = crate::storage_bridge::service_vol_with(&file.volume)?;
     let host_path = format!("/{vol}{}", file.path);
@@ -835,7 +931,7 @@ fn prepare_remembered(guest: Binding, path: &str) -> Option<VfsRpcDispatch> {
     }
     let grant = DynamicGrant { id: number, display_name, target, is_dir: false, writable: false };
     // The last part must be no link. A folder on the way was the choice of the person.
-    Some(VfsRpcDispatch::StorageService(StorageVfsForward {
+    Some(DesktopDispatch::StorageService(StorageVfsForward {
         vol,
         require_rw: false,
         op: OP_STAT,
@@ -850,6 +946,9 @@ fn prepare_remembered(guest: Binding, path: &str) -> Option<VfsRpcDispatch> {
 }
 
 /// Answers a request for a document that the guest can change. Returns `None` for any other path.
+///
+/// Each core can call this. The desktop core can prepare the same request once more, when the processor
+/// of the guest could not send it. The rules allow that: a plan without an answer changes no name.
 fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option<VfsRpcDispatch> {
     let op = req.opcode();
     let refuse = |status| Some(VfsRpcDispatch::Immediate(VfsReply::error(op, status)));
@@ -860,15 +959,14 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
         && session.documents.iter().any(|d| first.is_some_and(|(grant, _)| d.grant == grant))
     {
         session.old_bridge = true;
-        while let Some(grant) = session.documents.first().map(|d| d.grant) {
-            session.stop_changes(grant);
-        }
+        let open: Vec<u64> = session.documents.iter().map(|d| d.grant).collect();
+        open.into_iter().for_each(|grant| session.stop_changes(grant));
         crate::documents::tell_old_bridge(guest);
         return None;
     }
     let documents = &mut session.documents;
     let open_at = |place: Option<(u64, &str)>| {
-        place.and_then(|(grant, _)| documents.iter().position(|d| d.grant == grant))
+        place.and_then(|(grant, _)| documents.iter().position(|d| d.grant == grant && !d.rules.is_stopped()))
     };
     let at = if let Vfs2Request::Rename { new_path, .. } = req {
         let second = grant_place(new_path);
@@ -944,7 +1042,8 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
             two_paths(OP_REPLACE, service(&hidden), service(&document), keep)
         }
     };
-    if plan.change != Change::None {
+    if plan.change != Change::None || req.is_mutating() {
+        open.rules.began();
         forward.after = Some(AfterStep { guest, grant, change: plan.change });
     }
     Some(VfsRpcDispatch::StorageService(forward))
@@ -952,9 +1051,9 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
 
 /// Executes one decoded `VFS2` (or `VFS1`) request synchronously against `id`'s scoped lease.
 pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsReply {
-    match prepare_rpc_v2(id, req, max_payload) {
-        VfsRpcDispatch::Immediate(reply) => reply,
-        VfsRpcDispatch::StorageService(fwd) => fwd.execute_sync(id),
+    match prepare_rpc_v2(id, req, max_payload).run_local() {
+        DesktopDispatch::Reply(reply) => reply,
+        DesktopDispatch::StorageService(fwd) => fwd.execute_sync(id),
     }
 }
 

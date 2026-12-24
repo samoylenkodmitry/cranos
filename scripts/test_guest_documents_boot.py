@@ -66,7 +66,10 @@ other*)
     report "names=$(ls -A "$d" | tr '\n' ' ')" ;;
 hold*)
     if { printf '' >> "$f"; } 2>/dev/null; then
-        while { printf 'x' >> "$f"; } 2>/tmp/e; do sleep .2; done; report "stopped $(< /tmp/e)"
+        # Three processes work at the same time, on more than one processor.
+        while { printf 'y' >> "$f"; } 2>/dev/null; do :; done &
+        while { printf 'z' > "$d/new"; } 2>/dev/null; do rm -f "$d/new"; done &
+        while { printf 'x' >> "$f"; } 2>/tmp/e; do :; done; wait; report "stopped $(< /tmp/e)"
     fi
     report "refused" ;;
 esac
@@ -239,10 +242,18 @@ def first_boot(t, disk, addresses):
     t.wait("list of the open files", lambda: any("Editor can change this file" in label for label in t.labels()))
     t.d.screen("open-files")
     [stop] = [c for c in t.d.controls(clickable=True) if c["tag"].startswith("file:stop:")]
+    answered = t.d.get("/storage/service")["file_requests"]["answered"]
     t.d.press(tag=stop["tag"])
+    # A write that runs ends before the answer to the person.
+    t.wait("the answer", lambda: sum("Editor can only read this file" in label for label in t.labels()) == 1)
+    size = vfs(t.d.client, "stat", f"{FOLDER}/hold.txt")
+    time.sleep(1)
+    assert vfs(t.d.client, "stat", f"{FOLDER}/hold.txt") == size, "a write came after the answer to the person"
+    assert answered > 100, t.d.get("/storage/service")
     t.wait("the end of the writes of the first program",
            lambda: "REPORT hold.txt stopped" in t.log.read_text(errors="replace"))
-    print("PASS the second program could only read, and the person stopped the first one", flush=True)
+    t.wait("no hidden file", lambda: not t.hidden())
+    print(f"PASS the second program could only read, and the person stopped the first one at {size}", flush=True)
 
     # The power goes away while the program writes the new document.
     assert can in t.open("half.txt")

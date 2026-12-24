@@ -23,7 +23,7 @@ const MAX_WAITING: usize = 32;
 
 /// A file whose mark the storage service has to tell.
 struct Look {
-    program: String,
+    programs: Vec<String>,
     vol: String,
     /// The path on the volume. It starts with "/".
     path: String,
@@ -39,6 +39,7 @@ struct State {
     ticket: Option<RpcTicket>,
 }
 
+/// The processors of guests take this lock too. Its holder takes no other lock and uses no disk.
 static STATE: SpinMutex<State> = SpinMutex::new(State { files: OpenedFiles::new(), waiting: VecDeque::new(), ticket: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -73,24 +74,23 @@ fn now() -> u64 {
 
 /// The person opened this file in this program.
 pub fn opened(program: &str, host_path: &str, number: u64) {
-    look(program, host_path, number, false);
+    look(Vec::from([program.into()]), host_path, number, false);
 }
 
-/// A program in this guest saved a file through a new one.
-pub fn saved(guest: Binding, vol: &str, path: &str, number: u64) {
-    for program in live_window::containers_of(guest, 0) {
-        look(&program, &format!("/{vol}{path}"), number, true);
-    }
+/// A guest saved a file through a new one. The person opened it in these programs. The processor of the
+/// guest can call this.
+pub fn saved(programs: Vec<String>, vol: &str, path: &str, number: u64) {
+    look(programs, &format!("/{vol}{path}"), number, true);
 }
 
-fn look(program: &str, host_path: &str, number: u64, saved: bool) {
+fn look(programs: Vec<String>, host_path: &str, number: u64, saved: bool) {
     let Some((vol, path)) = parse_host_path(host_path).ok().and_then(|target| target.service_path()) else {
         return;
     };
     let mut state = STATE.lock();
     if state.waiting.len() < MAX_WAITING {
         let until_ns = now_nanos().saturating_add(LIMIT_NS);
-        state.waiting.push_back(Look { program: program.into(), vol, path, number, saved, until_ns });
+        state.waiting.push_back(Look { programs, vol, path, number, saved, until_ns });
         BUSY.store(true, Ordering::Release);
     }
 }
@@ -130,11 +130,16 @@ pub fn poll() {
         return;
     }
     if look.saved {
-        return change(|files| files.saved(&look.program, look.number, answer.payload));
+        let mark = answer.payload;
+        // Each program has its own entry.
+        return change(|files| {
+            look.programs.iter().fold(false, |changed, program| files.saved(program, look.number, mark.clone()) | changed)
+        });
     }
     let volume = storage_bridge::volume_id(&look.vol);
     let file = OpenedFile { volume, path: look.path, mark: answer.payload, number: look.number, opened_at: now() };
-    change(|files| files.opened(&look.program, file));
+    let Some(program) = look.programs.first() else { return };
+    change(|files| files.opened(program, file));
 }
 
 /// The person removed this program. A new program with its name starts with an empty list.

@@ -375,6 +375,50 @@ fn hidden_names_belong_to_one_document_and_one_session() {
 }
 
 #[test]
+fn the_right_ends_after_the_last_change() {
+    let mut doc = Document::new("note.txt", "note.txt", 7);
+    // Nothing runs, so the document ends at once.
+    assert!(doc.stop() && doc.is_stopped());
+
+    let mut doc = Document::new("note.txt", "note.txt", 7);
+    doc.began();
+    assert!(!doc.ended());
+    doc.began();
+    assert!(!doc.stop() && doc.is_stopped());
+    assert!(doc.ended());
+
+    // The person opens the document again before the last change ends.
+    let mut doc = Document::new("note.txt", "note.txt", 7);
+    doc.began();
+    assert!(!doc.stop());
+    doc.show_again();
+    assert!(!doc.is_stopped() && !doc.ended());
+}
+
+#[test]
+fn two_plans_for_one_request_change_the_names_once() {
+    let mut doc = Document::new("note.txt", "note.txt", 7);
+    let path = || String::from("/grants/1/new");
+    let create = Vfs2Request::Create { path: path(), mode: 0o644, flags: 0 };
+    // The processor of the guest could not send the first plan.
+    let first = doc.plan("new", &create).unwrap();
+    let second = doc.plan("new", &create).unwrap();
+    assert_ne!(first.step, second.step);
+    assert_eq!(doc.list(), ["note.txt"]);
+    doc.done(second.change, false);
+    assert_eq!(doc.list(), ["note.txt", "new"]);
+    // The file of the first plan can exist, so somebody deletes it.
+    let Step::Create(unused) = first.step else { panic!() };
+    assert_eq!(doc.take_waste(), [unused]);
+
+    let rename = |doc: &mut Document| doc.plan_rename("new", "note.txt", 0).unwrap();
+    assert_eq!(rename(&mut doc), rename(&mut doc));
+    let unlink = Vfs2Request::Unlink { path: path() };
+    assert_eq!(doc.plan("new", &unlink).unwrap(), doc.plan("new", &unlink).unwrap());
+    assert_eq!(doc.list(), ["note.txt", "new"]);
+}
+
+#[test]
 fn a_file_has_the_same_address_after_each_start() {
     let (secret, disk) = ([7; 32], [1; 16]);
     let number = grant_number(&secret, &disk, "/docs/letter.odt");
